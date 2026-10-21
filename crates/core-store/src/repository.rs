@@ -27,6 +27,22 @@ pub struct LoadedTree {
     pub quarantined: usize,
     /// Rows written by a newer app version; left untouched.
     pub newer_schema: usize,
+    /// Rows sealed with an envelope version or key this build can't use; left untouched.
+    pub unreadable: usize,
+}
+
+/// Quarantine reason that never embeds decrypted data.
+fn quarantine_reason(e: &RepoError) -> String {
+    match e {
+        RepoError::Vault(v) => format!("decrypt: {v}"),
+        RepoError::Json(j) => format!(
+            "parse: {:?} at line {} col {}",
+            j.classify(),
+            j.line(),
+            j.column()
+        ),
+        RepoError::Store(_) => "store".to_owned(),
+    }
 }
 
 /// Encrypted persistence for model types. Requires an unlocked Vault Key.
@@ -63,7 +79,9 @@ impl Repository {
 
     pub fn load_credential(&self, id: Uuid) -> Result<Option<Credential>, RepoError> {
         match self.store.get(id)? {
-            Some(row) if row.rtype == RTYPE_CREDENTIAL => Ok(Some(self.decrypt(&row)?)),
+            Some(row) if row.rtype == RTYPE_CREDENTIAL && !row.deleted => {
+                Ok(Some(self.decrypt(&row)?))
+            }
             _ => Ok(None),
         }
     }
@@ -72,6 +90,9 @@ impl Repository {
     pub fn load_tree(&mut self, now_ms: i64) -> Result<LoadedTree, RepoError> {
         let mut out = LoadedTree::default();
         for row in self.store.list_by_type(RTYPE_NODE)? {
+            if row.deleted {
+                continue;
+            }
             if row.schema > SCHEMA_VERSION {
                 out.newer_schema += 1;
                 continue;
@@ -83,8 +104,12 @@ impl Repository {
                         .quarantine(row.id, "record id mismatch", now_ms)?;
                     out.quarantined += 1;
                 }
+                Err(RepoError::Vault(
+                    VaultError::UnsupportedVersion(_) | VaultError::WrongKeyId { .. },
+                )) => out.unreadable += 1,
                 Err(e) => {
-                    self.store.quarantine(row.id, &e.to_string(), now_ms)?;
+                    self.store
+                        .quarantine(row.id, &quarantine_reason(&e), now_ms)?;
                     out.quarantined += 1;
                 }
             }
@@ -245,5 +270,88 @@ mod tests {
         assert_eq!(loaded.newer_schema, 1);
         assert_eq!(loaded.quarantined, 0);
         assert!(r.store().get(folder.id).unwrap().is_some());
+    }
+
+    fn seal_row(key: &VaultKey, key_id: u32, id: Uuid, payload: &[u8]) -> RecordRow {
+        let aad = RecordAad {
+            record_id: id,
+            record_type: RTYPE_NODE,
+            schema_version: SCHEMA_VERSION,
+        };
+        RecordRow {
+            id,
+            rtype: RTYPE_NODE.to_owned(),
+            schema: SCHEMA_VERSION,
+            envelope: seal(key, key_id, &aad, payload).unwrap().to_bytes(),
+            deleted: false,
+            remote_version: None,
+        }
+    }
+
+    #[test]
+    fn parse_failure_reason_contains_no_plaintext() {
+        let mut r = Repository::new(
+            Store::open_in_memory().unwrap(),
+            VaultKey::from_bytes([7; 32]),
+            1,
+        );
+        let id = Uuid::new_v4();
+        let row = seal_row(
+            &VaultKey::from_bytes([7; 32]),
+            1,
+            id,
+            br#"{"name":"very-secret-hostname"}"#,
+        );
+        r.store_mut().put_local(&row, 1).unwrap();
+        let loaded = r.load_tree(2).unwrap();
+        assert_eq!(loaded.quarantined, 1);
+        let q = r.store().quarantined().unwrap();
+        assert!(q[0].reason.starts_with("parse:"), "{}", q[0].reason);
+        assert!(!q[0].reason.contains("very-secret-hostname"));
+    }
+
+    #[test]
+    fn tombstones_are_skipped() {
+        let mut r = repo();
+        let (folder, _) = sample_tree();
+        r.save_node(&folder, 1).unwrap();
+        let mut row = r.store().get(folder.id).unwrap().unwrap();
+        row.deleted = true;
+        r.store_mut().put_local(&row, 2).unwrap();
+        let loaded = r.load_tree(3).unwrap();
+        assert_eq!(loaded.quarantined, 0);
+        assert!(loaded.tree.is_empty());
+        assert!(r.store().get(folder.id).unwrap().is_some());
+
+        let c = Credential {
+            id: Uuid::new_v4(),
+            name: "k".into(),
+            username: "u".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new("pw"),
+            },
+        };
+        r.save_credential(&c, 4).unwrap();
+        let mut crow = r.store().get(c.id).unwrap().unwrap();
+        crow.deleted = true;
+        r.store_mut().put_local(&crow, 5).unwrap();
+        assert_eq!(r.load_credential(c.id).unwrap(), None);
+    }
+
+    #[test]
+    fn wrong_key_id_rows_are_left_untouched() {
+        let mut r = Repository::new(
+            Store::open_in_memory().unwrap(),
+            VaultKey::from_bytes([7; 32]),
+            1,
+        );
+        let id = Uuid::new_v4();
+        let row = seal_row(&VaultKey::from_bytes([7; 32]), 2, id, b"{}");
+        r.store_mut().put_local(&row, 1).unwrap();
+        let loaded = r.load_tree(2).unwrap();
+        assert_eq!(loaded.unreadable, 1);
+        assert_eq!(loaded.quarantined, 0);
+        assert!(r.store().get(id).unwrap().is_some());
     }
 }
