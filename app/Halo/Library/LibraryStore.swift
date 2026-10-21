@@ -29,6 +29,13 @@ enum MainSheet: Identifiable {
     }
 }
 
+/// A node using a credential, for the editor's "Used by" list.
+struct CredentialUser {
+    let row: NodeRow
+    /// The node is in the Trash, or inside a trashed folder.
+    let inTrash: Bool
+}
+
 /// The unlocked vault's contents for the UI. Queries call Rust synchronously and
 /// read `revision`, so views refresh whenever the core reports a change.
 @MainActor
@@ -39,9 +46,14 @@ final class LibraryStore {
     var selection: SidebarItem?
     var searchText = ""
     var sheet: MainSheet?
-    /// The last command error, shown as a dismissible banner.
+    /// The last command error, shown as a dismissible banner (or inline in the open sheet).
     var message: String?
     private(set) var credentials: [CredentialRow] = []
+    /// Sidebar folders shown expanded.
+    var expandedFolders: Set<String> = []
+    /// False on iPhone, where the selection means "the folder on screen" and new items
+    /// must not replace it.
+    var selectsNewItems = true
 
     init(core: HaloCore) {
         self.core = core
@@ -58,20 +70,49 @@ final class LibraryStore {
     func orphans() -> [NodeRow] { query { try core.orphans() } ?? [] }
     func trash() -> [NodeRow] { query { try core.trash() } ?? [] }
 
-    var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var trimmedSearch: String { searchText.trimmingCharacters(in: .whitespaces) }
+
+    var isSearching: Bool { !trimmedSearch.isEmpty }
 
     func searchHits() -> [SearchHit] {
-        query { try core.search(text: searchText) } ?? []
+        let text = trimmedSearch
+        return query { try core.search(text: text) } ?? []
     }
 
     func inspector(_ target: Target) -> InspectorModel? {
         query { try core.inspector(target: target) }
     }
 
-    /// A live node by id; a trashed or missing node is nil.
+    /// A live node by id; a node that is (or sits inside) the Trash, or is missing, is nil.
     func row(_ id: String) -> NodeRow? {
-        guard let row = query({ try core.node(id: id) }), !row.deleted else { return nil }
+        guard let row = query({ try core.node(id: id) }), !row.deleted,
+              liveChain(from: row.parentId, seen: [id]) else { return nil }
         return row
+    }
+
+    /// True when the node exists and neither it nor any ancestor is in the Trash.
+    /// Rust marks only the trashed nodes themselves; their descendants are hidden.
+    func isLive(_ id: String) -> Bool {
+        _ = revision
+        return liveChain(from: id, seen: [])
+    }
+
+    /// Nodes using a credential, each flagged when it is (or sits inside) the Trash.
+    func credentialUsage(_ id: String) -> [CredentialUser] {
+        credentialUsers(id).map { CredentialUser(row: $0, inTrash: !isLive($0.id)) }
+    }
+
+    /// The display name of the credential a connection would use, inherited or its own.
+    func effectiveCredential(host: String, endpoint: String) -> String? {
+        guard let model = inspector(.endpoint(host: host, endpoint: endpoint)) else { return nil }
+        let field = model.sections.lazy.flatMap(\.fields).first { $0.key == "credential" }
+        guard case .credential(let choice, let name)? = field?.value else { return nil }
+        switch choice {
+        case .saved: return name ?? "Missing credential"
+        case .prompt: return "Ask when connecting"
+        case .noCredential: return "No credential"
+        case .inherit: return nil
+        }
     }
 
     /// Every live folder with its depth, for "Move to...".
@@ -104,22 +145,24 @@ final class LibraryStore {
 
     @discardableResult
     func newFolder(name: String, parent: String?) -> String? {
-        perform { try core.createFolder(parent: parent, name: name, position: .end) }
+        created(perform { try core.createFolder(parent: parent, name: name, position: .end) }, in: parent)
     }
 
     @discardableResult
     func newComputer(name: String, address: String, protocols: [ProtocolTag], parent: String?) -> String? {
-        perform {
+        created(perform {
             try core.createHost(parent: parent, name: name, address: address, protocols: protocols, position: .end)
-        }
+        }, in: parent)
     }
 
-    func rename(_ id: String, to name: String) {
-        perform { try core.rename(id: id, name: name) }
+    @discardableResult
+    func rename(_ id: String, to name: String) -> Bool {
+        perform { try core.rename(id: id, name: name) } != nil
     }
 
-    func move(_ ids: [String], into parent: String?) {
-        perform { try core.moveNodes(ids: ids, parent: parent, position: .end) }
+    @discardableResult
+    func move(_ ids: [String], into parent: String?) -> Bool {
+        perform { try core.moveNodes(ids: ids, parent: parent, position: .end) } != nil
     }
 
     /// Applies a List `onMove` to Rust sort keys.
@@ -142,7 +185,15 @@ final class LibraryStore {
         case .endpoint(let host, _): selected = host
         case .trash, nil: selected = nil
         }
-        if let selected, isHidden(selected) { selection = nil }
+        if let selected, !isLive(selected) { selection = nil }
+    }
+
+    /// ⌫ on the Mac sidebar: trashes the selected folder or computer (not a connection).
+    func trashSelection() {
+        switch selection {
+        case .node(let id), .folder(let id): trash([id])
+        case .endpoint, .trash, nil: break
+        }
     }
 
     func restore(_ ids: [String]) {
@@ -160,7 +211,7 @@ final class LibraryStore {
     }
 
     func removeEndpoint(host: String, endpoint: String) {
-        perform { try core.removeEndpoint(host: host, endpoint: endpoint) }
+        guard perform({ try core.removeEndpoint(host: host, endpoint: endpoint) }) != nil else { return }
         if selection == .endpoint(host: host, endpoint: endpoint) { selection = .node(host) }
     }
 
@@ -222,15 +273,30 @@ final class LibraryStore {
         return try? body()
     }
 
-    /// True when the node, or any ancestor, is in the Trash (or gone).
-    private func isHidden(_ id: String) -> Bool {
-        var next: String? = id
+    /// Walks from `id` up through its ancestors: false when one is missing or trashed.
+    /// `seen` bounds the walk, so a corrupt parent cycle ends (as not live) instead of hanging.
+    private func liveChain(from id: String?, seen: Set<String>) -> Bool {
+        var seen = seen
+        var next = id
         while let current = next {
-            guard let row = try? core.node(id: current) else { return true }
-            if row.deleted { return true }
+            guard seen.insert(current).inserted,
+                  let row = try? core.node(id: current), !row.deleted else { return false }
             next = row.parentId
         }
-        return false
+        return true
+    }
+
+    /// Selects a newly created node and opens its folders in the sidebar.
+    private func created(_ id: String?, in parent: String?) -> String? {
+        guard let id else { return nil }
+        var seen = Set<String>()
+        var next = parent
+        while let folder = next, seen.insert(folder).inserted {
+            expandedFolders.insert(folder)
+            next = (try? core.node(id: folder))?.parentId
+        }
+        if selectsNewItems { selection = .node(id) }
+        return id
     }
 
     private func credentialCommand<T>(_ body: () throws -> T) -> Bool {

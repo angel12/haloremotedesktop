@@ -102,4 +102,97 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(lib.deleteCredential(id: cred.id))
         XCTAssertTrue(try XCTUnwrap(lib.message).contains("empty the Trash"))
     }
+
+    /// Rust marks only the trashed folder; its children are hidden, not marked.
+    func testHostInsideTrashedFolderIsNotLive() async throws {
+        let (_, lib) = try await unlockedLibrary()
+        XCTAssertTrue(lib.createCredential(CredentialInput(
+            name: "k", username: "root", domain: nil, secret: .password(password: "pw"))))
+        let cred = try XCTUnwrap(lib.credentials.first)
+        let folder = try XCTUnwrap(lib.newFolder(name: "Prod", parent: nil))
+        let host = try XCTUnwrap(lib.newComputer(name: "db01", address: "10.99.4.21", protocols: [.ssh], parent: folder))
+        lib.setCredential(.node(id: host), choice: .saved(id: cred.id))
+        XCTAssertNotNil(lib.row(host))
+        XCTAssertTrue(lib.isLive(host))
+        XCTAssertEqual(lib.credentialUsage(cred.id).map(\.inTrash), [false])
+        lib.trash([folder])
+        XCTAssertNil(lib.row(host), "a host inside a trashed folder isn't live")
+        XCTAssertFalse(lib.isLive(host))
+        let usage = lib.credentialUsage(cred.id)
+        XCTAssertEqual(usage.map(\.row.id), [host])
+        XCTAssertEqual(usage.map(\.inTrash), [true], "Used by marks it (in Trash)")
+    }
+
+    func testRenameAndMoveReportSuccess() async throws {
+        let (_, lib) = try await unlockedLibrary()
+        let a = try XCTUnwrap(lib.newFolder(name: "A", parent: nil))
+        let b = try XCTUnwrap(lib.newFolder(name: "B", parent: nil))
+        XCTAssertTrue(lib.rename(a, to: "A2"))
+        XCTAssertFalse(lib.rename(a, to: "   "))
+        XCTAssertNotNil(lib.message)
+        XCTAssertTrue(lib.move([b], into: a))
+        XCTAssertFalse(lib.move([a], into: b), "a folder can't move into its own child")
+        XCTAssertEqual(lib.children(of: a).map(\.name), ["B"])
+    }
+
+    func testNewItemsAreSelectedAndParentExpanded() async throws {
+        let (_, lib) = try await unlockedLibrary()
+        let a = try XCTUnwrap(lib.newFolder(name: "A", parent: nil))
+        XCTAssertEqual(lib.selection, .node(a))
+        let b = try XCTUnwrap(lib.newFolder(name: "B", parent: a))
+        XCTAssertEqual(lib.selection, .node(b))
+        let host = try XCTUnwrap(lib.newComputer(name: "h", address: "h.local", protocols: [.ssh], parent: b))
+        XCTAssertEqual(lib.selection, .node(host))
+        XCTAssertTrue(lib.expandedFolders.isSuperset(of: [a, b]), "the new item's folders open")
+        // The iPhone list uses the selection as "the folder on screen"; it keeps it.
+        lib.selectsNewItems = false
+        lib.selection = .folder(a)
+        _ = lib.newFolder(name: "C", parent: a)
+        XCTAssertEqual(lib.selection, .folder(a))
+    }
+
+    func testTrashSelectionMovesTheSelectedNode() async throws {
+        let (_, lib) = try await unlockedLibrary()
+        let host = try XCTUnwrap(lib.newComputer(name: "h", address: "h.local", protocols: [.ssh, .rdp], parent: nil))
+        let endpoint = try XCTUnwrap(lib.row(host)?.endpoints.first?.id)
+        lib.selection = .endpoint(host: host, endpoint: endpoint)
+        lib.trashSelection()
+        XCTAssertNotNil(lib.row(host), "a selected connection isn't a node to trash")
+        lib.selection = .node(host)
+        lib.trashSelection()
+        XCTAssertNil(lib.row(host))
+        XCTAssertNil(lib.selection)
+    }
+
+    func testEffectiveCredentialNameForAConnection() async throws {
+        let (_, lib) = try await unlockedLibrary()
+        XCTAssertTrue(lib.createCredential(CredentialInput(
+            name: "root-key", username: "root", domain: nil, secret: .password(password: "pw"))))
+        let cred = try XCTUnwrap(lib.credentials.first)
+        let folder = try XCTUnwrap(lib.newFolder(name: "Prod", parent: nil))
+        let host = try XCTUnwrap(lib.newComputer(name: "h", address: "h.local", protocols: [.ssh], parent: folder))
+        let endpoint = try XCTUnwrap(lib.row(host)?.endpoints.first?.id)
+        XCTAssertEqual(lib.effectiveCredential(host: host, endpoint: endpoint), "Ask when connecting")
+        lib.setCredential(.node(id: folder), choice: .saved(id: cred.id))
+        XCTAssertEqual(lib.effectiveCredential(host: host, endpoint: endpoint), "root-key", "inherited from Prod")
+        lib.setCredential(.endpoint(host: host, endpoint: endpoint), choice: .noCredential)
+        XCTAssertEqual(lib.effectiveCredential(host: host, endpoint: endpoint), "No credential")
+    }
+
+    func testFailedRemoveEndpointKeepsSelection() async throws {
+        let (_, lib) = try await unlockedLibrary()
+        let host = try XCTUnwrap(lib.newComputer(name: "h", address: "h.local", protocols: [.ssh], parent: nil))
+        let missing = UUID().uuidString
+        lib.selection = .endpoint(host: host, endpoint: missing)
+        lib.removeEndpoint(host: host, endpoint: missing)
+        XCTAssertNotNil(lib.message)
+        XCTAssertEqual(lib.selection, .endpoint(host: host, endpoint: missing))
+    }
+
+    func testSearchIgnoresSurroundingSpaces() async throws {
+        let (_, lib) = try await unlockedLibrary()
+        _ = lib.newComputer(name: "db01", address: "10.99.4.21", protocols: [.ssh], parent: nil)
+        lib.searchText = "  10.99.4  "
+        XCTAssertEqual(lib.searchHits().map(\.row.name), ["db01"])
+    }
 }
