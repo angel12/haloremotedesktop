@@ -2,7 +2,9 @@
 
 **Status:** Design approved 2026-10-20; revised 2026-10-21 with spike findings (§10)
 **Name:** Halo
-**Platforms (v1):** macOS 14+, iPadOS 17+, iOS 17+
+**Platforms (v1):** macOS 26+, iPadOS 26+, iOS 26+ (raised from 14/17 on 2026-10-21)
+**Identifiers:** bundle `com.spencermcguire.halord`, iCloud container `iCloud.com.spencermcguire.halord`, team `Z4JCFHY88D`
+**App shell detail:** `docs/superpowers/specs/2026-10-21-halo-app-shell-design.md`
 
 ## 1. Summary
 
