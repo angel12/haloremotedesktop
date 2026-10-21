@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use halo_core_model::Tree;
+use halo_core_model::{Credential, Tree};
 use halo_core_store::{Repository, Store};
 use halo_core_vault::{create_vault, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey};
+use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::error::HaloError;
@@ -77,9 +79,8 @@ enum Phase {
     Unlocked {
         repo: Repository,
         header: VaultHeader,
-        // Read by Plan B's tree queries.
-        #[allow(dead_code)]
         tree: Tree,
+        credentials: BTreeMap<Uuid, Credential>,
         status: CoreStatus,
     },
     /// Only while a method swaps phases under the lock.
@@ -179,25 +180,30 @@ impl HaloCore {
                 }
             };
             let mut repo = Repository::new_verified(store, key, current.key_id);
-            let loaded = repo.load_tree(now_ms()).map_err(HaloError::from_repo);
-            let loaded = loaded.and_then(|loaded| {
-                let quarantined = repo
-                    .store()
-                    .quarantine_count()
-                    .map_err(HaloError::from_store)?;
-                Ok((loaded, quarantined))
-            });
+            let now = now_ms();
+            let loaded = repo
+                .load_tree(now)
+                .map_err(HaloError::from_repo)
+                .and_then(|tree| {
+                    let creds = repo.load_credentials(now).map_err(HaloError::from_repo)?;
+                    let quarantined = repo
+                        .store()
+                        .quarantine_count()
+                        .map_err(HaloError::from_store)?;
+                    Ok((tree, creds, quarantined))
+                });
             match loaded {
-                Ok((loaded, quarantined)) => {
+                Ok((loaded, creds, quarantined)) => {
                     let status = CoreStatus {
                         quarantined,
-                        unreadable: loaded.unreadable as u32,
-                        newer_schema: loaded.newer_schema as u32,
+                        unreadable: (loaded.unreadable + creds.unreadable) as u32,
+                        newer_schema: (loaded.newer_schema + creds.newer_schema) as u32,
                     };
                     inner.phase = Phase::Unlocked {
                         repo,
                         header: current,
                         tree: loaded.tree,
+                        credentials: creds.credentials.into_iter().map(|c| (c.id, c)).collect(),
                         status,
                     };
                 }
@@ -227,6 +233,47 @@ impl HaloCore {
             return Err(e);
         }
         Ok(handoff)
+    }
+
+    /// Runs a query against the unlocked vault.
+    #[allow(dead_code)] // first used in Task 5; remove this allow in Task 7
+    pub(crate) fn read<R>(
+        &self,
+        f: impl FnOnce(&Tree, &BTreeMap<Uuid, Credential>) -> Result<R, HaloError>,
+    ) -> Result<R, HaloError> {
+        match &self.lock_inner().phase {
+            Phase::Unlocked {
+                tree, credentials, ..
+            } => f(tree, credentials),
+            _ => Err(HaloError::locked()),
+        }
+    }
+
+    /// Runs a command against the unlocked vault, then notifies (lock released).
+    #[allow(dead_code)] // first used in Task 5; remove this allow in Task 7
+    pub(crate) fn write<R>(
+        &self,
+        f: impl FnOnce(
+            &mut Repository,
+            &mut Tree,
+            &mut BTreeMap<Uuid, Credential>,
+            i64,
+        ) -> Result<(R, ChangeSet), HaloError>,
+    ) -> Result<R, HaloError> {
+        let (result, change) = {
+            let mut inner = self.lock_inner();
+            match &mut inner.phase {
+                Phase::Unlocked {
+                    repo,
+                    tree,
+                    credentials,
+                    ..
+                } => f(repo, tree, credentials, now_ms())?,
+                _ => return Err(HaloError::locked()),
+            }
+        };
+        self.notify(change);
+        Ok(result)
     }
 }
 
@@ -285,6 +332,7 @@ impl HaloCore {
                 repo,
                 header: new.header,
                 tree: Tree::new(),
+                credentials: BTreeMap::new(),
                 status: CoreStatus::default(),
             };
         }
@@ -413,6 +461,14 @@ impl HaloCore {
 }
 
 #[cfg(test)]
+pub(crate) fn unlocked_test_core() -> (tempfile::TempDir, Arc<HaloCore>) {
+    let dir = tempfile::tempdir().unwrap();
+    let core = HaloCore::open_with_kdf(dir.path(), KdfParams::INSECURE_FOR_TESTS).unwrap();
+    core.create_vault("pw".into()).unwrap();
+    (dir, core)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ErrorKind;
@@ -424,6 +480,25 @@ mod tests {
 
     fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
         r.err().expect("expected an error").kind()
+    }
+
+    #[test]
+    fn read_and_write_need_an_unlocked_vault() {
+        let (_dir, c) = unlocked_test_core();
+        assert_eq!(
+            c.read(|tree, creds| Ok(tree.len() + creds.len())).unwrap(),
+            0
+        );
+        let n = c
+            .write(|_, _, _, now| Ok((now > 0, ChangeSet::default())))
+            .unwrap();
+        assert!(n);
+        c.lock();
+        assert_eq!(kind(c.read(|_, _| Ok(()))), ErrorKind::Locked);
+        assert_eq!(
+            kind(c.write(|_, _, _, _| Ok(((), ChangeSet::default())))),
+            ErrorKind::Locked
+        );
     }
 
     #[test]
