@@ -5,6 +5,7 @@ pub mod inherit;
 pub mod node;
 pub mod protocol;
 pub mod secret;
+pub mod sort_key;
 
 /// Version of the serialized record payloads produced by this crate.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -14,3 +15,4 @@ pub use inherit::{CredRef, Inheritable, Origin, Resolved};
 pub use node::{Endpoint, Folder, Host, Node, NodeKind};
 pub use protocol::*;
 pub use secret::SecretText;
+pub use sort_key::{key_between, SortKeyError};
