@@ -46,7 +46,10 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }.accessibilityIdentifier("settingsDone")
+                    Button("Done") { dismiss() }
+                        // A new Recovery Key must be confirmed before Settings closes.
+                        .disabled(store.recoveryKeyGateShown)
+                        .accessibilityIdentifier("settingsDone")
                 }
             }
             .onAppear { autoLock = store.autoLock.timeoutSeconds }
@@ -135,39 +138,56 @@ struct ChangePassphraseView: View {
 
 struct RegenerateRecoveryView: View {
     @Environment(CoreStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
     @State private var passphrase = ""
     @State private var code: String?
     @State private var error: String?
 
     var body: some View {
-        Form {
-            if let code {
-                Section {
-                    Text(code)
-                        .font(.system(.title3, design: .monospaced).bold())
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("newRecoveryCode")
-                    ShareLink("Share or save…", item: code)
-                } footer: {
-                    Text("Your old Recovery Key no longer works. Save this one now: Halo can't show it again.")
+        if let code {
+            // The same gate as setup: no way back until the last group is re-typed.
+            ScrollView {
+                RecoveryKeyConfirmation(
+                    code: code,
+                    intro: "Your old Recovery Key no longer works. Save this one now: Halo can't show it again.",
+                    codeIdentifier: "newRecoveryCode"
+                ) {
+                    store.recoveryKeyGateShown = false
+                    self.code = nil
+                    dismiss()
                 }
-            } else {
-                Section {
-                    SecureField("Passphrase", text: $passphrase).accessibilityIdentifier("regeneratePassphrase")
-                    AsyncActionButton(
-                        title: "Create New Recovery Key",
-                        identifier: "regenerateSubmit",
-                        disabled: passphrase.isEmpty,
-                        error: $error
-                    ) {
-                        code = try await store.regenerateRecoveryKey(passphrase: passphrase)
-                        passphrase = ""
-                    }
-                } footer: {
-                    Text("This replaces your current Recovery Key.")
-                }
-                if let error { Text(error).foregroundStyle(.red) }
+                .frame(maxWidth: .infinity)
             }
+            .navigationTitle("Recovery Key")
+            .navigationBarBackButtonHidden(true)
+            .interactiveDismissDisabled(true)
+            .onAppear { store.recoveryKeyGateShown = true }
+            .onDisappear { store.recoveryKeyGateShown = false }
+        } else {
+            form
+        }
+    }
+
+    private var form: some View {
+        Form {
+            Section {
+                SecureField("Passphrase", text: $passphrase).accessibilityIdentifier("regeneratePassphrase")
+                AsyncActionButton(
+                    title: "Create New Recovery Key",
+                    identifier: "regenerateSubmit",
+                    disabled: passphrase.isEmpty,
+                    error: $error
+                ) {
+                    let newCode = try await store.regenerateRecoveryKey(passphrase: passphrase)
+                    // Raise the auto-lock guard before the code reaches the screen.
+                    store.recoveryKeyGateShown = true
+                    code = newCode
+                    passphrase = ""
+                }
+            } footer: {
+                Text("This replaces your current Recovery Key.")
+            }
+            if let error { Text(error).foregroundStyle(.red) }
         }
         .formStyle(.grouped)
         .navigationTitle("Recovery Key")

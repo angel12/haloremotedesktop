@@ -82,6 +82,20 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertEqual(store.phase, .locked)
     }
 
+    /// Settings' Regenerate Recovery Key gate suppresses auto-lock like the setup screen.
+    func testRecoveryKeyGateSuppressesAutoLock() async throws {
+        let store = try await unlockedStoreWithImmediateTimeout()
+        store.recoveryKeyGateShown = true
+        store.scenePhaseChanged(.background)
+        store.scenePhaseChanged(.active)
+        XCTAssertEqual(store.phase, .unlocked, "no auto-lock while a new Recovery Key is on screen")
+        store.recoveryKeyGateShown = false
+        store.scenePhaseChanged(.background)
+        store.scenePhaseChanged(.active)
+        XCTAssertEqual(store.phase, .locked)
+        XCTAssertFalse(store.recoveryKeyGateShown, "locking drops the gate flag")
+    }
+
     #if os(iOS)
     func testInactiveDoesNotCountAsLeavingOnIOS() async throws {
         let store = try await unlockedStoreWithImmediateTimeout()

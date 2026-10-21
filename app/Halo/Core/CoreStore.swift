@@ -33,6 +33,9 @@ final class CoreStore {
     private(set) var authenticating = false
     /// The last user-facing error or notice; views show it and may clear it.
     var message: String?
+    /// True while Settings shows a newly generated Recovery Key for confirmation; like the
+    /// setup screen, it suppresses auto-lock. Cleared whenever the vault leaves `.unlocked`.
+    var recoveryKeyGateShown = false
 
     @ObservationIgnored private let core: HaloCore?
     @ObservationIgnored private let keyStore: VaultKeyStore
@@ -232,7 +235,7 @@ final class CoreStore {
 
     private var isShowingRecoveryKey: Bool {
         if case .recoveryKey = phase { return true }
-        return false
+        return recoveryKeyGateShown && phase == .unlocked
     }
 
     private func unlock(_ call: @escaping @Sendable (HaloCore) throws -> KeyHandoff) async -> Bool {
@@ -275,6 +278,7 @@ final class CoreStore {
             if library == nil, let core { library = LibraryStore(core: core) }
         } else {
             library = nil
+            recoveryKeyGateShown = false
         }
     }
 
