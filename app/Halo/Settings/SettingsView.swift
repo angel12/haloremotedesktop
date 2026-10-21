@@ -195,5 +195,6 @@ struct RegenerateRecoveryView: View {
         // Gate up with no code yet means a regenerate is running: leaving now would lose
         // the new key.
         .navigationBarBackButtonHidden(store.recoveryKeyGateShown)
+        .interactiveDismissDisabled(store.recoveryKeyGateShown)
     }
 }

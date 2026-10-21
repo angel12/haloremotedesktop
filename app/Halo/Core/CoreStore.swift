@@ -198,15 +198,11 @@ final class CoreStore {
         try await Task.detached { try core.changePassphrase(old: old, new: new) }.value
     }
 
-    func regenerateRecoveryKey(passphrase: String) async throws -> String {
-        let core = try unlockedCore
-        return try await Task.detached { try core.regenerateRecoveryKey(passphrase: passphrase) }.value
-    }
-
     /// Regenerates the Recovery Key with the gate up for the whole call, so auto-lock
     /// cannot fire in the window where the old key is dead and the new one isn't shown.
     /// Throws `.locked` when not unlocked. A failure lowers the gate. On success the gate
-    /// stays up and the code is returned, unless a lock landed meanwhile (then nil, flag down).
+    /// stays up and the code is returned, unless the gate was dropped meanwhile (a lock,
+    /// even one followed by a fast unlock): then nil, flag down.
     func regenerateRecoveryKeyBehindGate(passphrase: String) async throws -> String? {
         let core = try unlockedCore
         raiseRecoveryKeyGate()
@@ -217,7 +213,7 @@ final class CoreStore {
             recoveryKeyGateShown = false
             throw error
         }
-        guard phase == .unlocked else {
+        guard phase == .unlocked, recoveryKeyGateShown else {
             recoveryKeyGateShown = false
             return nil
         }

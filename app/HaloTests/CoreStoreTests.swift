@@ -141,14 +141,32 @@ final class CoreStoreTests: XCTestCase {
     /// The gate goes up synchronously before the first await, so a main-actor Task that
     /// has started is already holding it while the KDF runs.
     func testGateIsUpWhileRegenerateIsInFlight() async throws {
-        let store = try await TestVault.unlockedStore(passphrase: "pw")
+        let store = try await unlockedStoreWithImmediateTimeout()
         let task = Task { try await store.regenerateRecoveryKeyBehindGate(passphrase: "pw") }
-        await Task.yield()
+        for _ in 0..<100 where !store.recoveryKeyGateShown { await Task.yield() }
         XCTAssertTrue(store.recoveryKeyGateShown)
         store.scenePhaseChanged(.background)
         store.scenePhaseChanged(.active)
-        XCTAssertEqual(store.phase, .unlocked)
-        _ = try await task.value
+        XCTAssertEqual(store.phase, .unlocked, "no auto-lock mid-regenerate")
+        let code = try await task.value
+        XCTAssertNotNil(code)
+        XCTAssertTrue(store.recoveryKeyGateShown)
+    }
+
+    func testLockMidRegenerateDropsCodeAndGate() async throws {
+        let store = try await unlockedStoreWithImmediateTimeout()
+        let task = Task { try await store.regenerateRecoveryKeyBehindGate(passphrase: "pw") }
+        for _ in 0..<100 where !store.recoveryKeyGateShown { await Task.yield() }
+        XCTAssertTrue(store.recoveryKeyGateShown)
+        store.lock()
+        do {
+            let code = try await task.value
+            XCTAssertNil(code)
+        } catch {
+            // The core may refuse a regenerate that lands after the lock.
+        }
+        XCTAssertFalse(store.recoveryKeyGateShown)
+        XCTAssertEqual(store.phase, .locked)
     }
 
     /// New Computer / New Folder must not replace a sheet or the on-screen Recovery Key.
@@ -207,14 +225,16 @@ final class CoreStoreTests: XCTestCase {
     func testChangePassphraseAndRegenerateRecovery() async throws {
         let store = try await TestVault.unlockedStore(passphrase: "old")
         try await store.changePassphrase(old: "old", new: "new")
-        let code = try await store.regenerateRecoveryKey(passphrase: "new")
+        let maybeCode = try await store.regenerateRecoveryKeyBehindGate(passphrase: "new")
+        let code = try XCTUnwrap(maybeCode)
         XCTAssertEqual(code.count, 34)
         do {
-            _ = try await store.regenerateRecoveryKey(passphrase: "wrong")
+            _ = try await store.regenerateRecoveryKeyBehindGate(passphrase: "wrong")
             XCTFail("expected an error")
         } catch let error as HaloError {
             XCTAssertEqual(error.kind, .wrongPassphrase)
         }
+        XCTAssertFalse(store.recoveryKeyGateShown)
         store.lock()
         let unlocked = await store.unlockWithRecovery(code)
         XCTAssertTrue(unlocked)
