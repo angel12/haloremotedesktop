@@ -1,0 +1,6 @@
+rust/target/
+build/
+app/*.xcodeproj/
+app/Generated/
+app/Config.xcconfig
+DerivedData/

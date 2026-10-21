@@ -1,0 +1,56 @@
+name: SyncHarness
+options:
+  bundleIdPrefix: spike
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: $(HALO_TEAM_ID)
+    PRODUCT_BUNDLE_IDENTIFIER: $(HALO_BUNDLE_ID)
+    INFOPLIST_KEY_CFBundleDisplayName: SyncHarness
+    GENERATE_INFOPLIST_FILE: YES
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  SyncHarness-iOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources: [Sources, Generated]
+    dependencies:
+      - framework: ../build/HaloSyncSpike.xcframework
+        embed: false
+    entitlements:
+      path: Generated/iOS.entitlements
+      properties:
+        com.apple.developer.icloud-container-identifiers: [$(HALO_CLOUDKIT_CONTAINER)]
+        com.apple.developer.icloud-services: [CloudKit]
+        aps-environment: development
+    info:
+      path: Generated/iOS-Info.plist
+      properties:
+        UIBackgroundModes: [remote-notification]
+        UILaunchScreen: {}
+        HaloCloudKitContainer: $(HALO_CLOUDKIT_CONTAINER)
+  SyncHarness-macOS:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources: [Sources, Generated]
+    dependencies:
+      - framework: ../build/HaloSyncSpike.xcframework
+        embed: false
+    entitlements:
+      path: Generated/macOS.entitlements
+      properties:
+        com.apple.developer.icloud-container-identifiers: [$(HALO_CLOUDKIT_CONTAINER)]
+        com.apple.developer.icloud-services: [CloudKit]
+        com.apple.developer.aps-environment: development
+    info:
+      path: Generated/macOS-Info.plist
+      properties:
+        HaloCloudKitContainer: $(HALO_CLOUDKIT_CONTAINER)
