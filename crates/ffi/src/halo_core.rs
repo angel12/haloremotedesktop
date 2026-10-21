@@ -1,0 +1,541 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use halo_core_model::Tree;
+use halo_core_store::{Repository, Store};
+use halo_core_vault::{create_vault, KdfParams, RecoveryKey, VaultHeader, VaultKey};
+use zeroize::Zeroize;
+
+use crate::error::HaloError;
+
+const DB_FILE: &str = "halo.sqlite";
+const META_HEADER: &str = "vault_header";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum VaultState {
+    NoVault,
+    Locked,
+    Unlocked,
+}
+
+/// The 32-byte vault key, handed to Swift only so it can be stored in the Keychain.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct KeyHandoff {
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NewVaultInfo {
+    /// Shown once; never stored by Halo.
+    pub recovery_code: String,
+    pub key: KeyHandoff,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct CoreStatus {
+    pub quarantined: u32,
+    pub unreadable: u32,
+    pub newer_schema: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct ChangeSet {
+    pub nodes: Vec<String>,
+    pub structure: bool,
+    pub credentials: bool,
+    pub vault: bool,
+}
+
+/// Implemented in Swift. Called without any core lock held; may call back in.
+#[uniffi::export(with_foreign)]
+pub trait CoreListener: Send + Sync {
+    fn changed(&self, change: ChangeSet);
+}
+
+enum Phase {
+    NoVault {
+        store: Store,
+    },
+    Locked {
+        store: Store,
+        header: VaultHeader,
+    },
+    Unlocked {
+        repo: Repository,
+        header: VaultHeader,
+        // Read by Plan B's tree queries.
+        #[allow(dead_code)]
+        tree: Tree,
+        status: CoreStatus,
+    },
+    /// Only while a method swaps phases under the lock.
+    Swapping,
+}
+
+struct Inner {
+    phase: Phase,
+    kdf: KdfParams,
+}
+
+#[derive(uniffi::Object)]
+pub struct HaloCore {
+    inner: Mutex<Inner>,
+    listener: Mutex<Option<Arc<dyn CoreListener>>>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl HaloCore {
+    pub(crate) fn open_with_kdf(data_dir: &Path, kdf: KdfParams) -> Result<Arc<Self>, HaloError> {
+        std::fs::create_dir_all(data_dir).map_err(HaloError::io)?;
+        let store = Store::open(&data_dir.join(DB_FILE)).map_err(HaloError::from_store)?;
+        let phase = match store.meta_get(META_HEADER).map_err(HaloError::from_store)? {
+            None => Phase::NoVault { store },
+            Some(bytes) => Phase::Locked {
+                header: VaultHeader::from_json(&bytes).map_err(HaloError::from_vault)?,
+                store,
+            },
+        };
+        Ok(Arc::new(Self {
+            inner: Mutex::new(Inner { phase, kdf }),
+            listener: Mutex::new(None),
+        }))
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Calls the listener with no core lock held.
+    fn notify(&self, change: ChangeSet) {
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(listener) = listener {
+            listener.changed(change);
+        }
+    }
+
+    fn vault_changed(&self) {
+        self.notify(ChangeSet {
+            structure: true,
+            vault: true,
+            ..ChangeSet::default()
+        });
+    }
+
+    fn locked_header(&self) -> Result<VaultHeader, HaloError> {
+        match &self.lock_inner().phase {
+            Phase::Locked { header, .. } => Ok(header.clone()),
+            Phase::Unlocked { .. } => Err(HaloError::invalid("The vault is already unlocked.")),
+            Phase::NoVault { .. } => Err(HaloError::invalid("No vault exists yet.")),
+            Phase::Swapping => Err(HaloError::unexpected("The vault is changing state.")),
+        }
+    }
+
+    /// Installs a key already verified against `header` and loads the tree.
+    fn install(&self, header: &VaultHeader, key: VaultKey) -> Result<(), HaloError> {
+        {
+            let mut inner = self.lock_inner();
+            let (store, current) = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
+                Phase::Locked {
+                    store,
+                    header: current,
+                } if current.vault_id == header.vault_id => (store, current),
+                other => {
+                    inner.phase = other;
+                    return Err(HaloError::invalid("The vault changed while unlocking."));
+                }
+            };
+            let mut repo = Repository::new_verified(store, key, current.key_id);
+            match repo.load_tree(now_ms()) {
+                Ok(loaded) => {
+                    let status = CoreStatus {
+                        quarantined: repo.store().quarantine_count().unwrap_or(0),
+                        unreadable: loaded.unreadable as u32,
+                        newer_schema: loaded.newer_schema as u32,
+                    };
+                    inner.phase = Phase::Unlocked {
+                        repo,
+                        header: current,
+                        tree: loaded.tree,
+                        status,
+                    };
+                }
+                Err(e) => {
+                    inner.phase = Phase::Locked {
+                        store: repo.into_store(),
+                        header: current,
+                    };
+                    return Err(HaloError::from_repo(e));
+                }
+            }
+        }
+        self.vault_changed();
+        Ok(())
+    }
+
+    fn handoff_and_install(
+        &self,
+        header: &VaultHeader,
+        key: VaultKey,
+    ) -> Result<KeyHandoff, HaloError> {
+        let handoff = KeyHandoff {
+            bytes: key.as_bytes().to_vec(),
+        };
+        self.install(header, key)?;
+        Ok(handoff)
+    }
+}
+
+#[uniffi::export]
+impl HaloCore {
+    /// Opens (creating if needed) Halo's data folder.
+    #[uniffi::constructor]
+    pub fn open(data_dir: String) -> Result<Arc<Self>, HaloError> {
+        Self::open_with_kdf(Path::new(&data_dir), KdfParams::DEFAULT)
+    }
+
+    pub fn state(&self) -> VaultState {
+        match self.lock_inner().phase {
+            Phase::NoVault { .. } => VaultState::NoVault,
+            Phase::Locked { .. } | Phase::Swapping => VaultState::Locked,
+            Phase::Unlocked { .. } => VaultState::Unlocked,
+        }
+    }
+
+    /// Slow (key derivation). Call from a background task.
+    pub fn create_vault(&self, passphrase: String) -> Result<NewVaultInfo, HaloError> {
+        let kdf = {
+            let inner = self.lock_inner();
+            match inner.phase {
+                Phase::NoVault { .. } => inner.kdf,
+                _ => return Err(HaloError::invalid("A vault already exists.")),
+            }
+        };
+        let mut passphrase = passphrase;
+        let created = create_vault(&passphrase, kdf);
+        passphrase.zeroize();
+        let new = created.map_err(HaloError::from_vault)?;
+        let info = NewVaultInfo {
+            recovery_code: new.recovery_key.display(),
+            key: KeyHandoff {
+                bytes: new.key.as_bytes().to_vec(),
+            },
+        };
+        {
+            let mut inner = self.lock_inner();
+            let mut store = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
+                Phase::NoVault { store } => store,
+                other => {
+                    inner.phase = other;
+                    return Err(HaloError::invalid("A vault already exists."));
+                }
+            };
+            if let Err(e) = store.meta_set(META_HEADER, &new.header.to_json()) {
+                inner.phase = Phase::NoVault { store };
+                return Err(HaloError::from_store(e));
+            }
+            let repo = Repository::new_verified(store, new.key, new.header.key_id);
+            inner.phase = Phase::Unlocked {
+                repo,
+                header: new.header,
+                tree: Tree::new(),
+                status: CoreStatus::default(),
+            };
+        }
+        self.vault_changed();
+        Ok(info)
+    }
+
+    /// Unlocks with key bytes from the Keychain.
+    pub fn unlock_with_key(&self, key: Vec<u8>) -> Result<(), HaloError> {
+        let mut key = key;
+        let bytes: Result<[u8; 32], _> = key.as_slice().try_into();
+        key.zeroize();
+        let key = VaultKey::from_bytes(
+            bytes.map_err(|_| HaloError::invalid("A vault key is 32 bytes."))?,
+        );
+        let header = self.locked_header()?;
+        header.verify_key(&key).map_err(HaloError::from_vault)?;
+        self.install(&header, key)
+    }
+
+    /// Slow (key derivation). Returns the key so Swift can re-seed the Keychain.
+    pub fn unlock_with_passphrase(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
+        let header = self.locked_header()?;
+        let mut passphrase = passphrase;
+        let result = header.unlock_with_passphrase(&passphrase);
+        passphrase.zeroize();
+        let key = result.map_err(HaloError::from_vault)?;
+        self.handoff_and_install(&header, key)
+    }
+
+    /// Slow (key derivation). Returns the key so Swift can re-seed the Keychain.
+    pub fn unlock_with_recovery(&self, code: String) -> Result<KeyHandoff, HaloError> {
+        let header = self.locked_header()?;
+        let mut code = code;
+        let parsed = RecoveryKey::parse(&code);
+        code.zeroize();
+        let recovery = parsed.map_err(HaloError::from_vault)?;
+        let key = header
+            .unlock_with_recovery(&recovery)
+            .map_err(HaloError::from_vault)?;
+        self.handoff_and_install(&header, key)
+    }
+
+    /// Slow (key derivation). The vault key, and so the Keychain item, is unchanged.
+    pub fn change_passphrase(&self, old: String, new: String) -> Result<(), HaloError> {
+        let (header, kdf) = {
+            let inner = self.lock_inner();
+            match &inner.phase {
+                Phase::Unlocked { header, .. } => (header.clone(), inner.kdf),
+                _ => return Err(HaloError::locked()),
+            }
+        };
+        let (mut old, mut new) = (old, new);
+        let result = header.change_passphrase(&old, &new, kdf);
+        old.zeroize();
+        new.zeroize();
+        let next = result.map_err(HaloError::from_vault)?;
+        {
+            let mut inner = self.lock_inner();
+            match &mut inner.phase {
+                Phase::Unlocked {
+                    repo,
+                    header: current,
+                    ..
+                } if current.vault_id == next.vault_id => {
+                    repo.store_mut()
+                        .meta_set(META_HEADER, &next.to_json())
+                        .map_err(HaloError::from_store)?;
+                    *current = next;
+                }
+                _ => return Err(HaloError::locked()),
+            }
+        }
+        self.notify(ChangeSet {
+            vault: true,
+            ..ChangeSet::default()
+        });
+        Ok(())
+    }
+
+    /// Drops the unlocked state; the vault key is zeroized.
+    pub fn lock(&self) {
+        let changed = {
+            let mut inner = self.lock_inner();
+            match std::mem::replace(&mut inner.phase, Phase::Swapping) {
+                Phase::Unlocked { repo, header, .. } => {
+                    inner.phase = Phase::Locked {
+                        store: repo.into_store(),
+                        header,
+                    };
+                    true
+                }
+                other => {
+                    inner.phase = other;
+                    false
+                }
+            }
+        };
+        if changed {
+            self.vault_changed();
+        }
+    }
+
+    pub fn status(&self) -> CoreStatus {
+        match &self.lock_inner().phase {
+            Phase::Unlocked { status, .. } => status.clone(),
+            _ => CoreStatus::default(),
+        }
+    }
+
+    /// Writes quarantined records (still encrypted) as JSON Lines. Returns the count.
+    pub fn export_quarantine(&self, path: String) -> Result<u32, HaloError> {
+        match &self.lock_inner().phase {
+            Phase::Unlocked { repo, .. } => repo
+                .store()
+                .export_quarantine(Path::new(&path))
+                .map(|n| n as u32)
+                .map_err(HaloError::from_store),
+            _ => Err(HaloError::locked()),
+        }
+    }
+
+    pub fn set_listener(&self, listener: Option<Arc<dyn CoreListener>>) {
+        *self.listener.lock().unwrap_or_else(|e| e.into_inner()) = listener;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ErrorKind;
+    use std::sync::Weak;
+
+    fn core(dir: &Path) -> Arc<HaloCore> {
+        HaloCore::open_with_kdf(dir, KdfParams::INSECURE_FOR_TESTS).unwrap()
+    }
+
+    fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
+        r.err().expect("expected an error").kind()
+    }
+
+    #[test]
+    fn new_folder_has_no_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(core(dir.path()).state(), VaultState::NoVault);
+    }
+
+    #[test]
+    fn create_unlocks_and_returns_code_and_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        let info = c.create_vault("pw".into()).unwrap();
+        assert_eq!(c.state(), VaultState::Unlocked);
+        assert_eq!(info.recovery_code.len(), 34);
+        assert_eq!(info.key.bytes.len(), 32);
+        assert_eq!(kind(c.create_vault("again".into())), ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn reopen_is_locked_and_every_unlock_path_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = core(dir.path()).create_vault("pw".into()).unwrap();
+
+        let c = core(dir.path());
+        assert_eq!(c.state(), VaultState::Locked);
+        c.unlock_with_key(info.key.bytes.clone()).unwrap();
+        assert_eq!(c.state(), VaultState::Unlocked);
+
+        c.lock();
+        assert_eq!(c.state(), VaultState::Locked);
+        assert_eq!(
+            kind(c.unlock_with_passphrase("nope".into())),
+            ErrorKind::WrongPassphrase
+        );
+        let handoff = c.unlock_with_passphrase("pw".into()).unwrap();
+        assert_eq!(handoff.bytes, info.key.bytes);
+
+        c.lock();
+        let handoff = c
+            .unlock_with_recovery(info.recovery_code.to_lowercase())
+            .unwrap();
+        assert_eq!(handoff.bytes, info.key.bytes);
+    }
+
+    #[test]
+    fn wrong_or_malformed_key_keeps_the_vault_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        core(dir.path()).create_vault("pw".into()).unwrap();
+        let c = core(dir.path());
+        assert_eq!(
+            kind(c.unlock_with_key(vec![9; 32])),
+            ErrorKind::WrongVaultKey
+        );
+        assert_eq!(kind(c.unlock_with_key(vec![9; 31])), ErrorKind::Invalid);
+        assert_eq!(c.state(), VaultState::Locked);
+    }
+
+    #[test]
+    fn recovery_typo_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = core(dir.path()).create_vault("pw".into()).unwrap();
+        let c = core(dir.path());
+        let mut chars: Vec<char> = info.recovery_code.chars().collect();
+        chars[1] = if chars[1] == 'A' { 'C' } else { 'A' };
+        let typo: String = chars.into_iter().collect();
+        assert_eq!(
+            kind(c.unlock_with_recovery(typo)),
+            ErrorKind::RecoveryKeyTypo
+        );
+    }
+
+    #[test]
+    fn change_passphrase_requires_unlock_and_old_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        c.create_vault("old".into()).unwrap();
+        assert_eq!(
+            kind(c.change_passphrase("wrong".into(), "new".into())),
+            ErrorKind::WrongPassphrase
+        );
+        c.change_passphrase("old".into(), "new".into()).unwrap();
+        c.lock();
+        assert_eq!(
+            kind(c.change_passphrase("new".into(), "x".into())),
+            ErrorKind::Locked
+        );
+        assert_eq!(
+            kind(c.unlock_with_passphrase("old".into())),
+            ErrorKind::WrongPassphrase
+        );
+        c.unlock_with_passphrase("new".into()).unwrap();
+    }
+
+    #[test]
+    fn status_and_export_need_an_unlocked_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        c.create_vault("pw".into()).unwrap();
+        assert_eq!(c.status(), CoreStatus::default());
+        let out = dir.path().join("q.jsonl");
+        assert_eq!(
+            c.export_quarantine(out.to_string_lossy().into_owned())
+                .unwrap(),
+            0
+        );
+        c.lock();
+        assert_eq!(
+            kind(c.export_quarantine(out.to_string_lossy().into_owned())),
+            ErrorKind::Locked
+        );
+    }
+
+    struct Recorder {
+        core: Mutex<Option<Weak<HaloCore>>>,
+        seen: Mutex<Vec<(ChangeSet, VaultState)>>,
+    }
+
+    impl CoreListener for Recorder {
+        fn changed(&self, change: ChangeSet) {
+            // Re-enters the core from inside the callback: must not deadlock.
+            let state = self
+                .core
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|c| c.state())
+                .unwrap_or(VaultState::NoVault);
+            self.seen.lock().unwrap().push((change, state));
+        }
+    }
+
+    #[test]
+    fn listener_is_notified_and_may_reenter() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        let recorder = Arc::new(Recorder {
+            core: Mutex::new(Some(Arc::downgrade(&c))),
+            seen: Mutex::new(Vec::new()),
+        });
+        c.set_listener(Some(recorder.clone() as Arc<dyn CoreListener>));
+        c.create_vault("pw".into()).unwrap();
+        c.lock();
+        let seen = recorder.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.vault);
+        assert_eq!(seen[0].1, VaultState::Unlocked);
+        assert_eq!(seen[1].1, VaultState::Locked);
+    }
+}

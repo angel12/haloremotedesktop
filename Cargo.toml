@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core-model", "crates/core-vault", "crates/core-store"]
+members = ["crates/core-model", "crates/core-vault", "crates/core-store", "crates/ffi"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,8 @@ publish = false
 [workspace.dependencies]
 halo-core-model = { path = "crates/core-model" }
 halo-core-vault = { path = "crates/core-vault" }
+halo-core-store = { path = "crates/core-store" }
+uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }

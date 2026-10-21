@@ -1,0 +1,26 @@
+[package]
+name = "halo-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "halo_ffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+halo-core-model.workspace = true
+halo-core-vault.workspace = true
+halo-core-store.workspace = true
+uniffi.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+halo-core-vault = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
