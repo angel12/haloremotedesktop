@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/core-model", "crates/core-vault", "crates/core-store"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+
+[workspace.dependencies]
+halo-core-model = { path = "crates/core-model" }
+halo-core-vault = { path = "crates/core-vault" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+data-encoding = "2"
+rusqlite = { version = "0.32", features = ["bundled", "backup", "uuid"] }
+proptest = "1"
+tempfile = "3"
