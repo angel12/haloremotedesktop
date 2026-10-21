@@ -53,11 +53,34 @@ pub struct Repository {
     store: Store,
     key: VaultKey,
     key_id: u32,
+    /// True when the key was proven against the vault header (`VaultHeader::verify_key`).
+    key_verified: bool,
 }
 
 impl Repository {
-    pub fn new(store: Store, key: VaultKey, key_id: u32) -> Self {
-        Self { store, key, key_id }
+    /// The key was verified against the vault header, so every decrypt failure is corruption.
+    pub fn new_verified(store: Store, key: VaultKey, key_id: u32) -> Self {
+        Self {
+            store,
+            key,
+            key_id,
+            key_verified: true,
+        }
+    }
+
+    /// The key is unproven; a load where nothing decrypts is treated as a wrong key.
+    pub fn new_unverified(store: Store, key: VaultKey, key_id: u32) -> Self {
+        Self {
+            store,
+            key,
+            key_id,
+            key_verified: false,
+        }
+    }
+
+    /// Gives the store back, dropping (and zeroizing) the key.
+    pub fn into_store(self) -> Store {
+        self.store
     }
 
     pub fn store(&self) -> &Store {
@@ -91,8 +114,9 @@ impl Repository {
 
     /// Decrypts every node. Unreadable rows are quarantined, newer-schema rows skipped.
     ///
-    /// If every attempted row fails to decrypt and none succeeds, the key is
-    /// assumed wrong: returns [`RepoError::WrongVaultKey`] and quarantines nothing.
+    /// For an unverified key only: if every attempted row fails to decrypt and
+    /// none succeeds, the key is assumed wrong (the guard is skipped for keys
+    /// verified against the vault header): returns [`RepoError::WrongVaultKey`] and quarantines nothing.
     pub fn load_tree(&mut self, now_ms: i64) -> Result<LoadedTree, RepoError> {
         let mut out = LoadedTree::default();
         // Pass 1: classify every row without mutating the store.
@@ -120,14 +144,17 @@ impl Repository {
                     VaultError::UnsupportedVersion(_) | VaultError::WrongKeyId { .. },
                 )) => out.unreadable += 1,
                 Err(e) => {
-                    if matches!(e, RepoError::Vault(VaultError::Decrypt)) {
-                        decrypt_failures += 1;
+                    match &e {
+                        RepoError::Vault(VaultError::Decrypt) => decrypt_failures += 1,
+                        // A parse failure means the AEAD opened: the key is right.
+                        RepoError::Json(_) => decrypted += 1,
+                        _ => {}
                     }
                     failures.push((row.id, quarantine_reason(&e)));
                 }
             }
         }
-        if decrypt_failures > 0 && decrypted == 0 {
+        if !self.key_verified && decrypt_failures > 0 && decrypted == 0 {
             return Err(RepoError::WrongVaultKey);
         }
         // Pass 2: quarantine the failures.
@@ -181,7 +208,7 @@ mod tests {
     use halo_core_model::{CredentialSecret, Endpoint, Protocol, ProtocolSettings, SecretText};
 
     fn repo() -> Repository {
-        Repository::new(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
+        Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
     }
 
     fn sample_tree() -> (Node, Node) {
@@ -270,11 +297,13 @@ mod tests {
         let path = dir.path().join("halo.sqlite");
         let (folder, host) = sample_tree();
         {
-            let mut a = Repository::new(Store::open(&path).unwrap(), VaultKey::generate(), 1);
+            let mut a =
+                Repository::new_unverified(Store::open(&path).unwrap(), VaultKey::generate(), 1);
             a.save_node(&folder, 1).unwrap();
             a.save_node(&host, 2).unwrap();
         }
-        let mut b = Repository::new(Store::open(&path).unwrap(), VaultKey::generate(), 1);
+        let mut b =
+            Repository::new_unverified(Store::open(&path).unwrap(), VaultKey::generate(), 1);
         assert!(matches!(b.load_tree(3), Err(RepoError::WrongVaultKey)));
         assert!(b.store().quarantined().unwrap().is_empty());
         assert!(b.store().get(folder.id).unwrap().is_some());
@@ -331,7 +360,7 @@ mod tests {
 
     #[test]
     fn parse_failure_reason_contains_no_plaintext() {
-        let mut r = Repository::new(
+        let mut r = Repository::new_unverified(
             Store::open_in_memory().unwrap(),
             VaultKey::from_bytes([7; 32]),
             1,
@@ -382,7 +411,7 @@ mod tests {
 
     #[test]
     fn wrong_key_id_rows_are_left_untouched() {
-        let mut r = Repository::new(
+        let mut r = Repository::new_unverified(
             Store::open_in_memory().unwrap(),
             VaultKey::from_bytes([7; 32]),
             1,
@@ -394,5 +423,63 @@ mod tests {
         assert_eq!(loaded.unreadable, 1);
         assert_eq!(loaded.quarantined, 0);
         assert!(r.store().get(id).unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod key_verification_tests {
+    use super::*;
+
+    fn sealed_row(key: &VaultKey, plaintext: &[u8]) -> RecordRow {
+        let id = Uuid::new_v4();
+        let aad = RecordAad {
+            record_id: id,
+            record_type: RTYPE_NODE,
+            schema_version: SCHEMA_VERSION,
+        };
+        RecordRow {
+            id,
+            rtype: RTYPE_NODE.to_owned(),
+            schema: SCHEMA_VERSION,
+            envelope: seal(key, 1, &aad, plaintext).unwrap().to_bytes(),
+            deleted: false,
+            remote_version: None,
+        }
+    }
+
+    #[test]
+    fn verified_key_quarantines_even_when_every_row_fails() {
+        let mut r = Repository::new_verified(
+            Store::open_in_memory().unwrap(),
+            VaultKey::from_bytes([1; 32]),
+            1,
+        );
+        let foreign = sealed_row(&VaultKey::from_bytes([2; 32]), b"{}");
+        r.store_mut().put_local(&foreign, 1).unwrap();
+        let loaded = r.load_tree(2).unwrap();
+        assert_eq!(loaded.quarantined, 1);
+    }
+
+    #[test]
+    fn parse_failure_counts_as_decrypted_for_the_guard() {
+        let mut r = Repository::new_unverified(
+            Store::open_in_memory().unwrap(),
+            VaultKey::from_bytes([3; 32]),
+            1,
+        );
+        let parse_fail = sealed_row(&VaultKey::from_bytes([3; 32]), b"{\"not\":\"a node\"}");
+        let wrong_key = sealed_row(&VaultKey::from_bytes([4; 32]), b"{}");
+        r.store_mut().put_local(&parse_fail, 1).unwrap();
+        r.store_mut().put_local(&wrong_key, 2).unwrap();
+        let loaded = r.load_tree(3).unwrap();
+        assert_eq!(loaded.quarantined, 2);
+    }
+
+    #[test]
+    fn into_store_returns_the_store() {
+        let r =
+            Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
+        let store = r.into_store();
+        assert_eq!(store.quarantine_count().unwrap(), 0);
     }
 }
