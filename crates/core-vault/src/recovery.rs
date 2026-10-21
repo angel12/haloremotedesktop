@@ -124,9 +124,10 @@ mod tests {
 
     #[test]
     fn lookalikes_are_mapped() {
-        let rk = RecoveryKey::from_test_bytes([0x6b; 16]);
+        let rk = RecoveryKey::from_test_bytes([0x10; 16]);
         let shown = rk.display();
         let typed = shown.replace('O', "0").replace('I', "1").replace('B', "8");
+        assert_ne!(typed, shown);
         assert_eq!(
             RecoveryKey::parse(&typed).unwrap().as_bytes(),
             rk.as_bytes()
