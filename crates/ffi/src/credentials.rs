@@ -58,6 +58,7 @@ pub struct CredentialInput {
 pub struct CredentialUpdate {
     pub name: Option<String>,
     pub username: Option<String>,
+    /// `None` keeps the domain; an empty or whitespace-only value clears it.
     pub domain: Option<String>,
     pub clear_domain: bool,
     /// `None` keeps the existing secret.
@@ -97,12 +98,12 @@ fn clean_domain(domain: Option<String>) -> Option<String> {
         .filter(|d| !d.is_empty())
 }
 
-/// Ids of live nodes that reference `id` from any credential slot.
+/// Ids of nodes that reference `id` from any credential slot. Nodes in the
+/// Trash count too: restoring one must not leave a dangling reference.
 fn users(tree: &Tree, id: Uuid) -> Vec<Uuid> {
     let wanted = CredRef::Saved(id);
     let mut out: Vec<Uuid> = tree
         .iter()
-        .filter(|n| tree.is_live(n.id))
         .filter(|n| match &n.kind {
             NodeKind::Folder(f) => {
                 let d = &f.defaults;
@@ -219,7 +220,8 @@ impl HaloCore {
         })
     }
 
-    /// Refused with `InUse` while any live node references the credential.
+    /// Refused with `InUse` while any node references the credential,
+    /// including nodes in the Trash.
     pub fn delete_credential(&self, id: String) -> Result<(), HaloError> {
         let id = parse_id(&id)?;
         self.write(move |repo, tree, credentials, now| {
@@ -237,7 +239,7 @@ impl HaloCore {
                     String::new()
                 };
                 return Err(HaloError::in_use(format!(
-                    "This credential is used by {}{more}. Change those first.",
+                    "This credential is used by {}{more}. Change those first, or empty the Trash.",
                     names.join(", ")
                 )));
             }
@@ -341,6 +343,37 @@ mod tests {
         c.delete_credential(id.clone()).unwrap();
         assert!(c.credentials().unwrap().is_empty());
         assert_eq!(kind(c.delete_credential(id)), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn trashed_users_still_block_delete_until_the_trash_is_emptied() {
+        let (_d, c) = unlocked_test_core();
+        let id = c.create_credential(password("k")).unwrap();
+        let host = c
+            .create_host(
+                None,
+                "db01".into(),
+                "db".into(),
+                vec![ProtocolTag::Ssh],
+                Position::End,
+            )
+            .unwrap();
+        c.set_credential(
+            Target::Node { id: host.clone() },
+            CredChoice::Saved { id: id.clone() },
+        )
+        .unwrap();
+        c.trash_nodes(vec![host]).unwrap();
+        assert_eq!(c.credentials().unwrap()[0].used_by, 1);
+        assert_eq!(c.credential_users(id.clone()).unwrap().len(), 1);
+        let err = c.delete_credential(id.clone()).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::InUse);
+        assert!(err.to_string().contains("db01"));
+        assert!(err.to_string().contains("empty the Trash"));
+        assert_eq!(c.empty_trash().unwrap(), 1);
+        assert_eq!(c.credentials().unwrap()[0].used_by, 0);
+        c.delete_credential(id).unwrap();
+        assert!(c.credentials().unwrap().is_empty());
     }
 
     #[test]
