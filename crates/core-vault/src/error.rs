@@ -14,6 +14,8 @@ pub enum VaultError {
     BadSecret,
     #[error("invalid recovery key format")]
     BadRecoveryKeyFormat,
+    #[error("passphrase must not be empty")]
+    EmptyPassphrase,
     #[error("key derivation failed: {0}")]
     Kdf(String),
 }
