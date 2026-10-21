@@ -109,6 +109,49 @@ impl Tree {
         out
     }
 
+    /// The node exists, isn't in the Trash, and no ancestor is in the Trash.
+    pub fn is_live(&self, id: Uuid) -> bool {
+        match self.get(id) {
+            Some(node) if node.deleted_at.is_none() => {
+                self.ancestors(id).iter().all(|a| a.deleted_at.is_none())
+            }
+            _ => false,
+        }
+    }
+
+    /// `id` and every descendant (including trashed ones). Safe against cycles.
+    pub fn subtree(&self, id: Uuid) -> Vec<Uuid> {
+        let mut out = vec![id];
+        let mut seen = HashSet::from([id]);
+        let mut i = 0;
+        while i < out.len() {
+            let current = out[i];
+            i += 1;
+            for n in self.nodes.values() {
+                if n.parent_id == Some(current) && seen.insert(n.id) {
+                    out.push(n.id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Top-level Trash entries: trashed nodes whose parent isn't itself trashed.
+    pub fn trashed(&self) -> Vec<&Node> {
+        let mut out: Vec<&Node> = self
+            .nodes
+            .values()
+            .filter(|n| n.deleted_at.is_some())
+            .filter(|n| {
+                n.parent_id
+                    .and_then(|p| self.nodes.get(&p))
+                    .map_or(true, |p| p.deleted_at.is_none())
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        out
+    }
+
     pub fn move_node(
         &mut self,
         id: Uuid,
@@ -159,6 +202,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn liveness_subtree_and_trash() {
+        let mut t = Tree::new();
+        let a = folder("a", None, "V");
+        let b = folder("b", Some(a.id), "V");
+        let c = Node::new_host("c", Some(b.id), "V", "10.0.0.1");
+        let (a_id, b_id, c_id) = (a.id, b.id, c.id);
+        t.upsert(a);
+        t.upsert(b);
+        t.upsert(c);
+        assert!(t.is_live(c_id));
+        t.get_mut(b_id).unwrap().deleted_at = Some(1);
+        assert!(!t.is_live(b_id));
+        assert!(!t.is_live(c_id), "descendant of a trashed folder is hidden");
+        assert!(t.is_live(a_id));
+        let ids: Vec<Uuid> = t.trashed().iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![b_id]);
+        let mut sub = t.subtree(a_id);
+        sub.sort();
+        let mut expected = vec![a_id, b_id, c_id];
+        expected.sort();
+        assert_eq!(sub, expected);
+        assert!(!t.is_live(Uuid::new_v4()));
+    }
 
     fn folder(name: &str, parent: Option<Uuid>, key: &str) -> Node {
         Node::new_folder(name, parent, key)
