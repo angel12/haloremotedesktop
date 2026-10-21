@@ -34,6 +34,19 @@ impl KdfParams {
         t_cost: 1,
         p_cost: 1,
     };
+
+    /// Rejects parameters outside sane bounds so a corrupted or hostile
+    /// synced header cannot trigger huge allocations or endless hashing.
+    pub fn validate(&self) -> Result<(), VaultError> {
+        if (8..=1_048_576).contains(&self.m_cost_kib)
+            && (1..=10).contains(&self.t_cost)
+            && (1..=4).contains(&self.p_cost)
+        {
+            Ok(())
+        } else {
+            Err(VaultError::Malformed)
+        }
+    }
 }
 
 /// Synced record holding the Vault Key wrapped two ways.
@@ -61,6 +74,7 @@ fn random_salt() -> [u8; 16] {
 }
 
 fn derive_kek(secret: &[u8], salt: &[u8; 16], kdf: KdfParams) -> Result<VaultKey, VaultError> {
+    kdf.validate()?;
     let params = Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
         .map_err(|e| VaultError::Kdf(e.to_string()))?;
     let mut out = Zeroizing::new([0u8; 32]);
@@ -163,7 +177,9 @@ impl VaultHeader {
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, VaultError> {
-        serde_json::from_slice(bytes).map_err(|_| VaultError::Malformed)
+        let header: Self = serde_json::from_slice(bytes).map_err(|_| VaultError::Malformed)?;
+        header.kdf.validate()?;
+        Ok(header)
     }
 }
 
@@ -225,6 +241,54 @@ mod tests {
             VaultHeader::from_json(b"{nope").unwrap_err(),
             VaultError::Malformed
         );
+    }
+
+    fn header_json_with_kdf(kdf: KdfParams) -> Vec<u8> {
+        let mut h = create_vault("pw", KDF).unwrap().header;
+        h.kdf = kdf;
+        h.to_json()
+    }
+
+    #[test]
+    fn from_json_rejects_out_of_range_kdf() {
+        let huge = KdfParams {
+            m_cost_kib: u32::MAX,
+            ..KDF
+        };
+        assert_eq!(
+            VaultHeader::from_json(&header_json_with_kdf(huge)).unwrap_err(),
+            VaultError::Malformed
+        );
+        let t0 = KdfParams { t_cost: 0, ..KDF };
+        assert_eq!(
+            VaultHeader::from_json(&header_json_with_kdf(t0)).unwrap_err(),
+            VaultError::Malformed
+        );
+        let p0 = KdfParams { p_cost: 0, ..KDF };
+        assert_eq!(
+            VaultHeader::from_json(&header_json_with_kdf(p0)).unwrap_err(),
+            VaultError::Malformed
+        );
+    }
+
+    #[test]
+    fn unlock_rejects_out_of_range_kdf_without_hashing() {
+        let mut h = create_vault("pw", KDF).unwrap().header;
+        h.kdf = KdfParams {
+            m_cost_kib: u32::MAX,
+            t_cost: u32::MAX,
+            p_cost: 1,
+        };
+        assert_eq!(
+            h.unlock_with_passphrase("pw").unwrap_err(),
+            VaultError::Malformed
+        );
+    }
+
+    #[test]
+    fn kdf_constants_validate() {
+        assert!(KdfParams::DEFAULT.validate().is_ok());
+        assert!(KdfParams::INSECURE_FOR_TESTS.validate().is_ok());
     }
 
     #[test]
