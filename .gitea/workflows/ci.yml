@@ -49,6 +49,7 @@ jobs:
           -destination 'platform=macOS' -only-testing:HaloTests
           -resultBundlePath build/macos.xcresult
           CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
+          HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
       - name: Test (iOS Simulator, unit + UI)
         run: >
           xcodebuild test -project app/Halo.xcodeproj -scheme Halo

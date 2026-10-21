@@ -38,7 +38,10 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
-        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": Halo/Resources/Halo-macOS.entitlements
+        # Signed builds need keychain-access-groups for the data-protection Keychain; that
+        # entitlement stops ad-hoc builds launching, so automated runs pass the -adhoc file.
+        HALO_MAC_ENTITLEMENTS: Halo/Resources/Halo-macOS.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": $(HALO_MAC_ENTITLEMENTS)
         TARGETED_DEVICE_FAMILY: "1,2"
   HaloTests:
     type: bundle.unit-test
