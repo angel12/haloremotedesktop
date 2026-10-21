@@ -57,7 +57,15 @@ pub struct CoreStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct ChangeSet {
     pub nodes: Vec<String>,
+    /// True when any list may need re-fetching or re-sorting: parents, order,
+    /// visibility (Trash or restore) or the set of nodes changed, or any
+    /// shown-in-lists attribute changed (name, address, icon, color, favorite).
+    /// A name change always sets it, because some lists are sorted by name.
+    /// An endpoint label alone does not.
     pub structure: bool,
+    /// True when credentials or their `used_by` counts may have changed:
+    /// a credential was created, updated or deleted, a credential slot was set,
+    /// or nodes or endpoints that may reference a credential were removed.
     pub credentials: bool,
     pub vault: bool,
 }
@@ -273,6 +281,9 @@ impl HaloCore {
     }
 
     /// Runs a query against the unlocked vault.
+    ///
+    /// `f` runs while the core lock is held: it must not call back into
+    /// `HaloCore` (that would deadlock).
     pub(crate) fn read<R>(
         &self,
         f: impl FnOnce(&Tree, &BTreeMap<Uuid, Credential>) -> Result<R, HaloError>,
@@ -286,6 +297,10 @@ impl HaloCore {
     }
 
     /// Runs a command against the unlocked vault, then notifies (lock released).
+    ///
+    /// `f` runs while the core lock is held: it must not call back into
+    /// `HaloCore` (that would deadlock). The returned `ChangeSet` is sent once,
+    /// after the lock is released.
     pub(crate) fn write<R>(
         &self,
         f: impl FnOnce(

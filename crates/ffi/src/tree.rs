@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use halo_core_model::{key_between, Endpoint, Node, NodeKind, Protocol, ProtocolSettings, Tree};
 use halo_core_store::{Repository, RTYPE_NODE};
 use uuid::Uuid;
@@ -240,6 +242,36 @@ fn keys_at(
     Ok(keys)
 }
 
+/// `NotFound` unless every id names a node, so a batch fails before its first write.
+fn require_all(tree: &Tree, ids: &[Uuid]) -> Result<(), HaloError> {
+    for id in ids {
+        tree.get(*id).ok_or_else(HaloError::not_found)?;
+    }
+    Ok(())
+}
+
+/// Whether `id` can stay under its parent once every node in `batch` is
+/// restored: its parent exists, and walking up, a node in the batch is reached
+/// before any node still in the Trash. A batch node never stays in the Trash
+/// (it is restored in place or moved to the root), so it counts as live.
+fn restored_parent_ok(tree: &Tree, id: Uuid, batch: &HashSet<Uuid>) -> bool {
+    let Some(parent) = tree.get(id).and_then(|n| n.parent_id) else {
+        return true;
+    };
+    if tree.get(parent).is_none() {
+        return false;
+    }
+    for a in tree.ancestors(id) {
+        if batch.contains(&a.id) {
+            return true;
+        }
+        if a.deleted_at.is_some() {
+            return false;
+        }
+    }
+    true
+}
+
 fn changed(ids: &[Uuid], structure: bool) -> ChangeSet {
     ChangeSet {
         nodes: ids.iter().map(Uuid::to_string).collect(),
@@ -303,6 +335,15 @@ impl HaloCore {
                     .then(a.row.id.cmp(&b.row.id))
             });
             Ok(hits)
+        })
+    }
+
+    /// One node's row by id, including a node in the Trash (`deleted` is then true).
+    pub fn node(&self, id: String) -> Result<NodeRow, HaloError> {
+        let id = parse_id(&id)?;
+        self.read(|tree, _| {
+            let node = tree.get(id).ok_or_else(HaloError::not_found)?;
+            Ok(row(tree, node))
         })
     }
 
@@ -399,7 +440,12 @@ impl HaloCore {
                 }
                 Ok(())
             })?;
-            Ok(((), changed(&[host], false)))
+            // The endpoint may have referenced a credential, so usage counts change.
+            let change = ChangeSet {
+                credentials: true,
+                ..changed(&[host], false)
+            };
+            Ok(((), change))
         })
     }
 
@@ -429,7 +475,7 @@ impl HaloCore {
                 n.name = name;
                 Ok(())
             })?;
-            Ok(((), changed(&[id], false)))
+            Ok(((), changed(&[id], true)))
         })
     }
 
@@ -464,9 +510,11 @@ impl HaloCore {
         })
     }
 
+    /// Checks every node exists before changing any of them.
     pub fn set_favorite(&self, ids: Vec<String>, favorite: bool) -> Result<(), HaloError> {
         let ids = parse_ids(&ids)?;
         self.write(move |repo, tree, _, now| {
+            require_all(tree, &ids)?;
             for id in &ids {
                 update_node(repo, tree, *id, now, |n| {
                     n.favorite = favorite;
@@ -478,9 +526,11 @@ impl HaloCore {
     }
 
     /// Moves nodes to the Trash. Their descendants are hidden, not marked.
+    /// Checks every node exists before changing any of them.
     pub fn trash_nodes(&self, ids: Vec<String>) -> Result<(), HaloError> {
         let ids = parse_ids(&ids)?;
         self.write(move |repo, tree, _, now| {
+            require_all(tree, &ids)?;
             for id in &ids {
                 update_node(repo, tree, *id, now, |n| {
                     n.deleted_at = Some(now);
@@ -491,20 +541,33 @@ impl HaloCore {
         })
     }
 
-    /// Restores nodes; one whose parent is gone or trashed moves to the end of the root.
+    /// Restores nodes; one whose parent is gone, or still in the Trash after
+    /// the whole batch is restored, moves to the end of the root. The result
+    /// doesn't depend on the order of `ids`. Checks every node exists before
+    /// changing any of them.
     pub fn restore_nodes(&self, ids: Vec<String>) -> Result<(), HaloError> {
-        let ids = parse_ids(&ids)?;
+        let mut ids = parse_ids(&ids)?;
+        let mut unique = HashSet::new();
+        ids.retain(|id| unique.insert(*id));
         self.write(move |repo, tree, _, now| {
+            require_all(tree, &ids)?;
+            let to_root: Vec<Uuid> = ids
+                .iter()
+                .copied()
+                .filter(|id| !restored_parent_ok(tree, *id, &unique))
+                .collect();
+            // `to_root` keeps the batch order, so its keys are taken in the same order.
+            let mut root_keys = keys_at(
+                &sibling_keys(tree, None, &to_root),
+                &Position::End,
+                to_root.len(),
+            )?
+            .into_iter();
             for id in &ids {
-                let parent_ok = tree
-                    .get(*id)
-                    .ok_or_else(HaloError::not_found)?
-                    .parent_id
-                    .map_or(true, |p| tree.is_live(p));
-                let root_key = if parent_ok {
-                    None
+                let root_key = if to_root.contains(id) {
+                    root_keys.next()
                 } else {
-                    Some(keys_at(&sibling_keys(tree, None, &[*id]), &Position::End, 1)?.remove(0))
+                    None
                 };
                 update_node(repo, tree, *id, now, |n| {
                     n.deleted_at = None;
@@ -523,16 +586,25 @@ impl HaloCore {
     pub fn empty_trash(&self) -> Result<u32, HaloError> {
         self.write(|repo, tree, _, now| {
             let roots: Vec<Uuid> = tree.trashed().iter().map(|n| n.id).collect();
+            let mut seen = HashSet::new();
             let mut removed = Vec::new();
             for root in roots {
                 for id in tree.subtree(root) {
+                    if !seen.insert(id) {
+                        continue;
+                    }
                     repo.delete_record(id, RTYPE_NODE, now)
                         .map_err(HaloError::from_repo)?;
                     tree.remove(id);
                     removed.push(id);
                 }
             }
-            Ok((removed.len() as u32, changed(&removed, true)))
+            // Removed nodes may have referenced credentials, so usage counts change.
+            let change = ChangeSet {
+                credentials: true,
+                ..changed(&removed, true)
+            };
+            Ok((removed.len() as u32, change))
         })
     }
 }
@@ -734,9 +806,170 @@ mod tests {
         c.set_listener(Some(rec.clone() as Arc<dyn CoreListener>));
         let id = c.create_folder(None, "A".into(), Position::End).unwrap();
         c.rename(id.clone(), "B".into()).unwrap();
+        {
+            let seen = rec.0.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert!(seen[0].structure);
+            assert!(
+                seen[1].structure,
+                "a name change reorders name-sorted lists"
+            );
+            assert_eq!(seen[1].nodes, vec![id.clone()]);
+        }
+        let host = c
+            .create_host(
+                None,
+                "h".into(),
+                "h.local".into(),
+                vec![ProtocolTag::Ssh],
+                Position::End,
+            )
+            .unwrap();
+        let ssh = c
+            .children(None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == host)
+            .unwrap()
+            .endpoints[0]
+            .id
+            .clone();
+        rec.0.lock().unwrap().clear();
+        c.remove_endpoint(host.clone(), ssh).unwrap();
+        c.trash_nodes(vec![host]).unwrap();
+        c.empty_trash().unwrap();
         let seen = rec.0.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert!(seen[0].structure);
-        assert_eq!(seen[1].nodes, vec![id]);
+        assert_eq!(seen.len(), 3, "one ChangeSet per command");
+        assert!(
+            seen[0].credentials,
+            "remove_endpoint can change credential usage"
+        );
+        assert!(seen[2].credentials, "empty_trash changes credential usage");
+        assert!(seen[2].structure);
+    }
+
+    #[test]
+    fn empty_trash_counts_nested_trash_once() {
+        let (_d, c) = unlocked_test_core();
+        let a = c.create_folder(None, "A".into(), Position::End).unwrap();
+        let b = c
+            .create_folder(Some(a.clone()), "B".into(), Position::End)
+            .unwrap();
+        let h = c
+            .create_host(Some(b), "h".into(), "h.local".into(), vec![], Position::End)
+            .unwrap();
+        c.trash_nodes(vec![h]).unwrap();
+        c.trash_nodes(vec![a]).unwrap();
+        assert_eq!(names(&c.trash().unwrap()), ["A"]);
+        assert_eq!(c.empty_trash().unwrap(), 3);
+        assert!(c.trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn batches_check_every_id_before_writing() {
+        let (_d, c) = unlocked_test_core();
+        let a = c.create_folder(None, "A".into(), Position::End).unwrap();
+        let unknown = Uuid::new_v4().to_string();
+        assert_eq!(
+            kind(c.set_favorite(vec![a.clone(), unknown.clone()], true)),
+            ErrorKind::NotFound
+        );
+        assert!(c.favorites().unwrap().is_empty(), "nothing was favorited");
+        assert_eq!(
+            kind(c.trash_nodes(vec![a.clone(), unknown.clone()])),
+            ErrorKind::NotFound
+        );
+        assert!(c.trash().unwrap().is_empty(), "nothing was trashed");
+        c.trash_nodes(vec![a.clone()]).unwrap();
+        assert_eq!(
+            kind(c.restore_nodes(vec![a.clone(), unknown])),
+            ErrorKind::NotFound
+        );
+        assert_eq!(names(&c.trash().unwrap()), ["A"], "nothing was restored");
+    }
+
+    #[test]
+    fn restore_order_does_not_matter() {
+        for parent_first in [false, true] {
+            let (_d, c) = unlocked_test_core();
+            let a = c.create_folder(None, "A".into(), Position::End).unwrap();
+            let h = c
+                .create_host(
+                    Some(a.clone()),
+                    "h".into(),
+                    "h.local".into(),
+                    vec![],
+                    Position::End,
+                )
+                .unwrap();
+            c.trash_nodes(vec![h.clone()]).unwrap();
+            c.trash_nodes(vec![a.clone()]).unwrap();
+            let batch = if parent_first {
+                vec![a.clone(), h.clone()]
+            } else {
+                vec![h.clone(), a.clone()]
+            };
+            c.restore_nodes(batch).unwrap();
+            assert_eq!(names(&c.children(None).unwrap()), ["A"], "{parent_first}");
+            assert_eq!(
+                names(&c.children(Some(a)).unwrap()),
+                ["h"],
+                "{parent_first}"
+            );
+            assert!(c.trash().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn restore_with_a_trashed_grandparent_keeps_the_batch_together() {
+        for parent_first in [false, true] {
+            let (_d, c) = unlocked_test_core();
+            let g = c.create_folder(None, "G".into(), Position::End).unwrap();
+            let p = c
+                .create_folder(Some(g.clone()), "P".into(), Position::End)
+                .unwrap();
+            let h = c
+                .create_host(
+                    Some(p.clone()),
+                    "h".into(),
+                    "h.local".into(),
+                    vec![],
+                    Position::End,
+                )
+                .unwrap();
+            c.trash_nodes(vec![h.clone()]).unwrap();
+            c.trash_nodes(vec![p.clone()]).unwrap();
+            c.trash_nodes(vec![g.clone()]).unwrap();
+            let batch = if parent_first {
+                vec![p.clone(), h.clone()]
+            } else {
+                vec![h.clone(), p.clone()]
+            };
+            c.restore_nodes(batch).unwrap();
+            assert_eq!(names(&c.children(None).unwrap()), ["P"], "{parent_first}");
+            assert_eq!(
+                names(&c.children(Some(p)).unwrap()),
+                ["h"],
+                "{parent_first}"
+            );
+            assert_eq!(names(&c.trash().unwrap()), ["G"]);
+        }
+    }
+
+    #[test]
+    fn node_returns_any_row_by_id() {
+        let (_d, c) = unlocked_test_core();
+        let a = c.create_folder(None, "A".into(), Position::End).unwrap();
+        let row = c.node(a.clone()).unwrap();
+        assert_eq!(row.name, "A");
+        assert!(!row.deleted);
+        c.trash_nodes(vec![a.clone()]).unwrap();
+        let row = c.node(a).unwrap();
+        assert!(row.deleted, "trashed nodes are still returned");
+        assert_eq!(kind(c.node("nope".into())), ErrorKind::Invalid);
+        assert_eq!(
+            kind(c.node(Uuid::new_v4().to_string())),
+            ErrorKind::NotFound
+        );
     }
 }
