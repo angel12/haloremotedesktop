@@ -1,0 +1,19 @@
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VaultError {
+    #[error("encryption failed")]
+    Encrypt,
+    #[error("decryption failed (wrong key or tampered data)")]
+    Decrypt,
+    #[error("unsupported envelope version {0}")]
+    UnsupportedVersion(u8),
+    #[error("envelope uses key {found}, expected {expected}")]
+    WrongKeyId { found: u32, expected: u32 },
+    #[error("malformed data")]
+    Malformed,
+    #[error("wrong passphrase or recovery key")]
+    BadSecret,
+    #[error("invalid recovery key format")]
+    BadRecoveryKeyFormat,
+    #[error("key derivation failed: {0}")]
+    Kdf(String),
+}
