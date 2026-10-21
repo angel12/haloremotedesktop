@@ -1,0 +1,25 @@
+name: HaloMetalSpike
+options:
+  bundleIdPrefix: com.example.spike
+  deploymentTarget:
+    iOS: "26.0"
+targets:
+  HaloMetalSpike:
+    type: application
+    platform: iOS
+    sources: [Spike.swift]
+    settings:
+      base:
+        SWIFT_VERSION: "5"
+        SWIFT_OBJC_BRIDGING_HEADER: halo_fb.h
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.spike.halometal
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: Z4JCFHY88D
+        OTHER_LDFLAGS[sdk=iphoneos*]: $(SRCROOT)/../rust/target/aarch64-apple-ios/release/libhalo_fb_spike.a
+        OTHER_LDFLAGS[sdk=iphonesimulator*]: $(SRCROOT)/../rust/target/aarch64-apple-ios-sim/release/libhalo_fb_spike.a
+        ARCHS: arm64

@@ -1,0 +1,59 @@
+device=Apple A19 Pro GPU unified=true page=16384 minLinearTexAlign(bgra8)=64 maxBufferLength=6442450944
+2026-10-21 08:43:10.917 HaloMetalSpike[76103:45664091] device=Apple A19 Pro GPU unified=true page=16384 minLinearTexAlign(bgra8)=64 maxBufferLength=6442450944
+probe aligned ptr, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+probe aligned ptr, len=page+4, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+probe ptr+4096, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+probe ptr+64, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+screen maxFPS=120
+2026-10-21 08:43:10.920 HaloMetalSpike[76103:45664091] probe aligned ptr, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+2026-10-21 08:43:10.921 HaloMetalSpike[76103:45664091] probe aligned ptr, len=page+4, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+2026-10-21 08:43:10.921 HaloMetalSpike[76103:45664091] probe ptr+4096, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+2026-10-21 08:43:10.922 HaloMetalSpike[76103:45664091] probe ptr+64, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+2026-10-21 08:43:10.926 HaloMetalSpike[76103:45664091] screen maxFPS=120
+wrapped fb 1920x1080 stride=7680 len=8306688 ptr=0x000000010f800000 page=16384
+2026-10-21 08:43:10.936 HaloMetalSpike[76103:45664091] wrapped fb 1920x1080 stride=7680 len=8306688 ptr=0x000000010f800000 page=16384
+2026-10-21 08:43:10.964 HaloMetalSpike[76103:45664106] TORN lock=encode rect 0/1 523,537 1002x542 rowsDiffering=540/542
+TORN lock=encode rect 0/1 523,537 1002x542 rowsDiffering=540/542
+TORN lock=encode rect 0/1 565,534 1016x543 rowsDiffering=514/543
+2026-10-21 08:43:10.981 HaloMetalSpike[76103:45664107] TORN lock=encode rect 0/1 565,534 1016x543 rowsDiffering=514/543
+TORN lock=encode rect 0/1 621,528 1014x546 rowsDiffering=540/546
+2026-10-21 08:43:10.997 HaloMetalSpike[76103:45664116] TORN lock=encode rect 0/1 621,528 1014x546 rowsDiffering=540/546
+2026-10-21 08:43:11.014 HaloMetalSpike[76103:45664107] TORN lock=encode rect 0/1 675,520 1011x548 rowsDiffering=367/548
+TORN lock=encode rect 0/1 675,520 1011x548 rowsDiffering=367/548
+2026-10-21 08:43:11.031 HaloMetalSpike[76103:45664107] TORN lock=encode rect 0/1 726,511 1008x549 rowsDiffering=540/549
+TORN lock=encode rect 0/1 726,511 1008x549 rowsDiffering=540/549
+TORN lock=encode rect 0/1 15,241 978x563 rowsDiffering=208/563
+2026-10-21 08:43:12.529 HaloMetalSpike[76103:45664104] TORN lock=encode rect 0/1 15,241 978x563 rowsDiffering=208/563
+TORN lock=encode rect 0/1 683,172 998x556 rowsDiffering=37/556
+2026-10-21 08:43:13.111 HaloMetalSpike[76103:45664104] TORN lock=encode rect 0/1 683,172 998x556 rowsDiffering=37/556
+TORN lock=encode rect 0/1 445,260 1018x563 rowsDiffering=267/563
+2026-10-21 08:43:13.212 HaloMetalSpike[76103:45664102] TORN lock=encode rect 0/1 445,260 1018x563 rowsDiffering=267/563
+2026-10-21 08:43:13.228 HaloMetalSpike[76103:45664104] TORN lock=encode rect 0/1 388,283 1017x563 rowsDiffering=497/563
+TORN lock=encode rect 0/1 388,283 1017x563 rowsDiffering=497/563
+2026-10-21 08:43:13.444 HaloMetalSpike[76103:45664104] TORN lock=encode rect 0/1 0,515 967x549 rowsDiffering=90/549
+TORN lock=encode rect 0/1 0,515 967x549 rowsDiffering=90/549
+RACE b-window damage lock=encode writer=240Hz | fps 59.9 | frame ms mean 16.68 p99 16.67 max 33.34 | main-thread CPU 2.3% | process CPU 18.4% | writer CPU 10.1% (239 upd/s) | render-side CPU 8.3% | blit GPU ms 0.163 | render GPU ms 1.185 | damage Mpx/tick 0.552 | lock hold ms mean 1.256 max 2.199 | main lock wait ms p99 0.001 | writer lock wait max ms 0.021 | footprint MB 189 | verified 1198 torn 68
+2026-10-21 08:43:32.444 HaloMetalSpike[76103:45664091] RACE b-window damage lock=encode writer=240Hz | fps 59.9 | frame ms mean 16.68 p99 16.67 max 33.34 | main-thread CPU 2.3% | process CPU 18.4% | writer CPU 10.1% (239 upd/s) | render-side CPU 8.3% | blit GPU ms 0.163 | render GPU ms 1.185 | damage Mpx/tick 0.552 | lock hold ms mean 1.256 max 2.199 | main lock wait ms p99 0.001 | writer lock wait max ms 0.021 | footprint MB 189 | verified 1198 torn 68
+TORN lock=gpu rect 0/1 223,0 1011x540 rowsDiffering=8/540
+2026-10-21 08:43:40.346 HaloMetalSpike[76103:45664106] TORN lock=gpu rect 0/1 223,0 1011x540 rowsDiffering=8/540
+2026-10-21 08:43:49.380 HaloMetalSpike[76103:45664106] TORN lock=gpu rect 0/1 254,262 1012x562 rowsDiffering=8/562
+TORN lock=gpu rect 0/1 254,262 1012x562 rowsDiffering=8/562
+RACE b-window damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 2.1% | process CPU 17.9% | writer CPU 10.0% (240 upd/s) | render-side CPU 7.8% | blit GPU ms 0.163 | render GPU ms 1.190 | damage Mpx/tick 0.553 | lock hold ms mean 1.200 max 1.827 | main lock wait ms p99 0.000 | writer lock wait max ms 1.390 | footprint MB 187 | verified 1200 torn 2
+2026-10-21 08:43:53.946 HaloMetalSpike[76103:45664091] RACE b-window damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 2.1% | process CPU 17.9% | writer CPU 10.0% (240 upd/s) | render-side CPU 7.8% | blit GPU ms 0.163 | render GPU ms 1.190 | damage Mpx/tick 0.553 | lock hold ms mean 1.200 max 1.827 | main lock wait ms p99 0.000 | writer lock wait max ms 1.390 | footprint MB 187 | verified 1200 torn 2
+TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=540/1080
+2026-10-21 08:43:53.952 HaloMetalSpike[76103:45664106] TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=540/1080
+TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=3/1080
+2026-10-21 08:43:55.968 HaloMetalSpike[76103:45664103] TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=3/1080
+TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=61/1080
+2026-10-21 08:43:56.001 HaloMetalSpike[76103:45664105] TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=61/1080
+TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=252/1080
+2026-10-21 08:43:56.018 HaloMetalSpike[76103:45664105] TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=252/1080
+TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=374/1080
+2026-10-21 08:43:56.035 HaloMetalSpike[76103:45664105] TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=374/1080
+2026-10-21 08:43:56.084 HaloMetalSpike[76103:45664106] TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=333/1080
+TORN lock=encode rect 0/1 0,0 1920x1080 rowsDiffering=333/1080
+RACE c-scroll damage lock=encode writer=240Hz | fps 59.8 | frame ms mean 16.72 p99 16.67 max 83.34 | main-thread CPU 7.2% | process CPU 37.6% | writer CPU 12.3% (237 upd/s) | render-side CPU 25.3% | blit GPU ms 0.707 | render GPU ms 1.729 | damage Mpx/tick 2.074 | lock hold ms mean 3.307 max 5.624 | main lock wait ms p99 0.418 | writer lock wait max ms 2.731 | footprint MB 194 | verified 1194 torn 731
+2026-10-21 08:44:15.531 HaloMetalSpike[76103:45664091] RACE c-scroll damage lock=encode writer=240Hz | fps 59.8 | frame ms mean 16.72 p99 16.67 max 83.34 | main-thread CPU 7.2% | process CPU 37.6% | writer CPU 12.3% (237 upd/s) | render-side CPU 25.3% | blit GPU ms 0.707 | render GPU ms 1.729 | damage Mpx/tick 2.074 | lock hold ms mean 3.307 max 5.624 | main lock wait ms p99 0.418 | writer lock wait max ms 2.731 | footprint MB 194 | verified 1194 torn 731
+Launched application with com.example.spike.halometal bundle identifier.
+Waiting for the application to terminate...
+App terminated due to signal 15.

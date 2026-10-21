@@ -1,0 +1,27 @@
+device=Apple A19 Pro GPU unified=true page=16384 minLinearTexAlign(bgra8)=64 maxBufferLength=6442450944
+2026-10-21 08:55:47.491 HaloMetalSpike[76151:45675765] device=Apple A19 Pro GPU unified=true page=16384 minLinearTexAlign(bgra8)=64 maxBufferLength=6442450944
+probe aligned ptr, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+probe aligned ptr, len=page+4, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+probe ptr+4096, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+probe ptr+64, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+screen maxFPS=120
+2026-10-21 08:55:47.494 HaloMetalSpike[76151:45675765] probe aligned ptr, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+2026-10-21 08:55:47.494 HaloMetalSpike[76151:45675765] probe aligned ptr, len=page+4, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+2026-10-21 08:55:47.494 HaloMetalSpike[76151:45675765] probe ptr+4096, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+2026-10-21 08:55:47.495 HaloMetalSpike[76151:45675765] probe ptr+64, len=page, shared: ok contents==ptr true gpuSeesLaterWrite true err=nil
+2026-10-21 08:55:47.499 HaloMetalSpike[76151:45675765] screen maxFPS=120
+wrapped fb 1920x1080 stride=7680 len=8306688 ptr=0x000000011f000000 page=16384
+2026-10-21 08:55:47.509 HaloMetalSpike[76151:45675765] wrapped fb 1920x1080 stride=7680 len=8306688 ptr=0x000000011f000000 page=16384
+RACE b-window damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 2.9% | process CPU 22.6% | writer CPU 10.2% (240 upd/s) | render-side CPU 12.4% | blit GPU ms 0.072 | render GPU ms 1.032 | damage Mpx/tick 0.553 | lock hold ms mean 2.051 max 2.430 | main lock wait ms p99 0.734 | writer lock wait max ms 3.257 | footprint MB 187 | verified 1200 torn 0
+2026-10-21 08:56:09.017 HaloMetalSpike[76151:45675765] RACE b-window damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 2.9% | process CPU 22.6% | writer CPU 10.2% (240 upd/s) | render-side CPU 12.4% | blit GPU ms 0.072 | render GPU ms 1.032 | damage Mpx/tick 0.553 | lock hold ms mean 2.051 max 2.430 | main lock wait ms p99 0.734 | writer lock wait max ms 3.257 | footprint MB 187 | verified 1200 torn 0
+RACE b-window damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 2.6% | process CPU 21.5% | writer CPU 10.0% (240 upd/s) | render-side CPU 11.4% | blit GPU ms 0.072 | render GPU ms 1.033 | damage Mpx/tick 0.553 | lock hold ms mean 2.079 max 2.404 | main lock wait ms p99 0.000 | writer lock wait max ms 1.884 | footprint MB 187 | verified 1200 torn 0
+2026-10-21 08:56:30.518 HaloMetalSpike[76151:45675765] RACE b-window damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 2.6% | process CPU 21.5% | writer CPU 10.0% (240 upd/s) | render-side CPU 11.4% | blit GPU ms 0.072 | render GPU ms 1.033 | damage Mpx/tick 0.553 | lock hold ms mean 2.079 max 2.404 | main lock wait ms p99 0.000 | writer lock wait max ms 1.884 | footprint MB 187 | verified 1200 torn 0
+RACE c-scroll damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 7.3% | process CPU 49.2% | writer CPU 9.8% (239 upd/s) | render-side CPU 39.3% | blit GPU ms 0.277 | render GPU ms 1.047 | damage Mpx/tick 2.074 | lock hold ms mean 4.923 max 6.396 | main lock wait ms p99 0.224 | writer lock wait max ms 4.927 | footprint MB 203 | verified 1200 torn 0
+2026-10-21 08:56:52.020 HaloMetalSpike[76151:45675765] RACE c-scroll damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 7.3% | process CPU 49.2% | writer CPU 9.8% (239 upd/s) | render-side CPU 39.3% | blit GPU ms 0.277 | render GPU ms 1.047 | damage Mpx/tick 2.074 | lock hold ms mean 4.923 max 6.396 | main lock wait ms p99 0.224 | writer lock wait max ms 4.927 | footprint MB 203 | verified 1200 torn 0
+2026-10-21 08:57:13.522 HaloMetalSpike[76151:45675765] RACE c-scroll damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 7.1% | process CPU 48.8% | writer CPU 9.7% (240 upd/s) | render-side CPU 39.1% | blit GPU ms 0.277 | render GPU ms 1.046 | damage Mpx/tick 2.074 | lock hold ms mean 4.895 max 6.224 | main lock wait ms p99 0.329 | writer lock wait max ms 7.163 | footprint MB 203 | verified 1200 torn 0
+RACE c-scroll damage lock=gpu writer=240Hz | fps 60.0 | frame ms mean 16.67 p99 16.67 max 16.67 | main-thread CPU 7.1% | process CPU 48.8% | writer CPU 9.7% (240 upd/s) | render-side CPU 39.1% | blit GPU ms 0.277 | render GPU ms 1.046 | damage Mpx/tick 2.074 | lock hold ms mean 4.895 max 6.224 | main lock wait ms p99 0.329 | writer lock wait max ms 7.163 | footprint MB 203 | verified 1200 torn 0
+2026-10-21 08:57:13.522 HaloMetalSpike[76151:45675765] SWEEP DONE
+SWEEP DONE
+Launched application with com.example.spike.halometal bundle identifier.
+Waiting for the application to terminate...
+App terminated due to signal 15.
