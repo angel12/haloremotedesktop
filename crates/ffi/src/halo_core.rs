@@ -8,7 +8,7 @@ use halo_core_model::{Credential, Tree};
 use halo_core_store::{Repository, Store};
 use halo_core_vault::{create_vault, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey};
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::HaloError;
 
@@ -101,6 +101,14 @@ pub struct HaloCore {
 /// Maps an error from a passphrase or Recovery Key unlock. The secret already
 /// unwrapped the key, so a failed key check means the header is damaged, not
 /// that a saved key belongs to another vault.
+fn header_changed() -> HaloError {
+    HaloError::new(
+        crate::error::ErrorKind::Invalid,
+        "The vault changed while this was running. Try again.",
+        true,
+    )
+}
+
 fn from_header_unlock(e: VaultError) -> HaloError {
     match e {
         VaultError::WrongVaultKey => HaloError::from_vault(VaultError::Malformed),
@@ -395,12 +403,13 @@ impl HaloCore {
                     repo,
                     header: current,
                     ..
-                } if current.vault_id == next.vault_id => {
+                } if *current == header => {
                     repo.store_mut()
                         .meta_set(META_HEADER, &next.to_json())
                         .map_err(HaloError::from_store)?;
                     *current = next;
                 }
+                Phase::Unlocked { .. } => return Err(header_changed()),
                 _ => return Err(HaloError::locked()),
             }
         }
@@ -413,6 +422,7 @@ impl HaloCore {
 
     /// Slow (key derivation). Replaces the Recovery Key and returns the new code.
     pub fn regenerate_recovery_key(&self, passphrase: String) -> Result<String, HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
         let (header, kdf) = {
             let inner = self.lock_inner();
             match &inner.phase {
@@ -420,9 +430,7 @@ impl HaloCore {
                 _ => return Err(HaloError::locked()),
             }
         };
-        let mut passphrase = passphrase;
         let result = header.regenerate_recovery(&passphrase, kdf);
-        passphrase.zeroize();
         let (next, recovery) = result.map_err(from_header_unlock)?;
         {
             let mut inner = self.lock_inner();
@@ -431,7 +439,7 @@ impl HaloCore {
                     repo,
                     header: current,
                     ..
-                } if current.vault_id == next.vault_id => {
+                } if *current == header => {
                     repo.store_mut()
                         .meta_set(META_HEADER, &next.to_json())
                         .map_err(HaloError::from_store)?;
@@ -732,6 +740,44 @@ mod tests {
                 .unwrap_or(VaultState::NoVault);
             self.seen.lock().unwrap().push((change, state));
         }
+    }
+
+    #[test]
+    fn regenerate_recovery_key_persists_and_notifies_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        c.create_vault("pw".into()).unwrap();
+        let recorder = Arc::new(Recorder {
+            core: Mutex::new(Some(Arc::downgrade(&c))),
+            seen: Mutex::new(Vec::new()),
+        });
+        c.set_listener(Some(recorder.clone() as Arc<dyn CoreListener>));
+        let code = c.regenerate_recovery_key("pw".into()).unwrap();
+        {
+            let seen = recorder.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].0.vault);
+        }
+        c.lock();
+        c.unlock_with_passphrase("pw".into()).unwrap();
+        drop(c);
+        let reopened = core(dir.path());
+        reopened.unlock_with_recovery(code).unwrap();
+    }
+
+    #[test]
+    fn change_passphrase_then_regenerate_both_stick() {
+        // The snapshot guard cannot be raced deterministically, so this checks
+        // the sequential case: each call starts from the previous header.
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        c.create_vault("old".into()).unwrap();
+        c.change_passphrase("old".into(), "new".into()).unwrap();
+        let code = c.regenerate_recovery_key("new".into()).unwrap();
+        c.lock();
+        c.unlock_with_passphrase("new".into()).unwrap();
+        c.lock();
+        c.unlock_with_recovery(code).unwrap();
     }
 
     #[test]

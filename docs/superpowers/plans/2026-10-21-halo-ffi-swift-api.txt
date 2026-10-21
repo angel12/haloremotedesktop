@@ -288,6 +288,7 @@
 2881:public struct FfiConverterTypeFieldValue: FfiConverterRustBuffer {
 2968:public func FfiConverterTypeFieldValue_lift(_ buf: RustBuffer) throws -> FieldValue {
 2975:public func FfiConverterTypeFieldValue_lower(_ value: FieldValue) -> RustBuffer {
+2985:enum HaloError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 2989:    case Failed(kind: ErrorKind, message: String, retryable: Bool
 2997:    public var errorDescription: String? {
 3010:public struct FfiConverterTypeHaloError: FfiConverterRustBuffer {
