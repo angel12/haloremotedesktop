@@ -18,6 +18,8 @@ pub enum VaultError {
     EmptyPassphrase,
     #[error("key derivation settings are weaker than the minimum for a new passphrase")]
     WeakKdf,
+    #[error("this key does not belong to this vault")]
+    WrongVaultKey,
     #[error("key derivation failed: {0}")]
     Kdf(String),
 }
