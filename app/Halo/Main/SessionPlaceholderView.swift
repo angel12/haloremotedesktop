@@ -29,10 +29,18 @@ struct SessionPlaceholderView: View {
                     Text("\(library.children(of: row.id).count) items").foregroundStyle(.secondary)
                 } else {
                     ForEach(row.endpoints.filter { endpoint == nil || $0.id == endpoint }, id: \.id) { ep in
-                        Button("Connect with \(ep.label ?? ep.protocol.title)", systemImage: ep.protocol.symbol) {}
-                            .buttonStyle(.borderedProminent)
-                            .disabled(true)
-                            .accessibilityIdentifier("connect-\(ep.protocol.title)")
+                        VStack(spacing: 4) {
+                            Button("Connect with \(ep.label ?? ep.protocol.title)", systemImage: ep.protocol.symbol) {}
+                                .buttonStyle(.borderedProminent)
+                                .disabled(true)
+                                .accessibilityIdentifier("connect-\(ep.protocol.title)")
+                            if let credential = library.effectiveCredential(host: row.id, endpoint: ep.id) {
+                                Label(credential, systemImage: "key")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("effectiveCredential-\(ep.protocol.title)")
+                            }
+                        }
                     }
                     Text("Sessions arrive in the next milestone.").font(.footnote).foregroundStyle(.secondary)
                 }

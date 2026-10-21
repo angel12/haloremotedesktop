@@ -10,9 +10,7 @@ struct CredentialsView: View {
     var body: some View {
         NavigationStack {
             List {
-                if let message = library.message {
-                    Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.red)
-                }
+                SheetErrorRow()
                 if library.credentials.isEmpty {
                     ContentUnavailableView("No saved credentials", systemImage: "key",
                                            description: Text("Add a password or SSH key to reuse it across computers."))
@@ -58,7 +56,6 @@ struct CredentialsView: View {
             ), presenting: pendingDelete) { c in
                 Button("Delete \(c.name)", role: .destructive) { _ = library.deleteCredential(id: c.id) }
             }
-            .onAppear { library.message = nil }
         }
     }
 }

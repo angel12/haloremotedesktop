@@ -11,12 +11,17 @@ struct MainToolbar: ToolbarContent {
                 Button("New Computer", systemImage: "desktopcomputer") {
                     library.sheet = .newComputer(parent: library.parentForNew())
                 }
+                // On macOS, ⌘N / ⇧⌘N belong to LibraryCommands (the File menu).
+                #if os(iOS)
                 .keyboardShortcut("n", modifiers: .command)
+                #endif
                 .accessibilityIdentifier("newComputer")
                 Button("New Folder", systemImage: "folder.badge.plus") {
                     library.sheet = .newFolder(parent: library.parentForNew())
                 }
+                #if os(iOS)
                 .keyboardShortcut("n", modifiers: [.command, .shift])
+                #endif
                 .accessibilityIdentifier("newFolder")
             } label: {
                 Label("Add", systemImage: "plus")

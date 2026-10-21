@@ -37,6 +37,9 @@ struct SidebarView: View {
             }
         }
         .searchable(text: $library.searchText, placement: .sidebar, prompt: "Search connections")
+        #if os(macOS)
+        .onDeleteCommand { library.trashSelection() }
+        #endif
         .navigationTitle("Halo")
     }
 }
@@ -60,7 +63,7 @@ struct NodeTreeRow: View {
 
     var body: some View {
         if row.isFolder && row.hasChildren {
-            DisclosureGroup(isExpanded: $expanded) { NodeOutline(parent: row.id) } label: { label }
+            DisclosureGroup(isExpanded: folderExpanded) { NodeOutline(parent: row.id) } label: { label }
         } else if !row.isFolder && row.endpoints.count > 1 {
             DisclosureGroup(isExpanded: $expanded) {
                 ForEach(row.endpoints, id: \.id) { endpoint in
@@ -71,6 +74,16 @@ struct NodeTreeRow: View {
         } else {
             label
         }
+    }
+
+    /// Folders keep their open state in the store, so a new item can reveal its folder.
+    private var folderExpanded: Binding<Bool> {
+        Binding(
+            get: { library.expandedFolders.contains(row.id) },
+            set: { open in
+                if open { library.expandedFolders.insert(row.id) } else { library.expandedFolders.remove(row.id) }
+            }
+        )
     }
 
     private var label: some View {

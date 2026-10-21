@@ -18,7 +18,7 @@ struct NodeLabel: View {
         } icon: {
             Image(systemName: row.symbol)
         }
-        .accessibilityIdentifier(identified ? "node-\(row.name)" : "")
+        .modify(if: identified) { $0.accessibilityIdentifier("node-\(row.name)") }
     }
 }
 
@@ -41,6 +41,13 @@ struct NodeActions: ViewModifier {
             if row.isFolder {
                 Button("New Computer Here", systemImage: "desktopcomputer") { library.sheet = .newComputer(parent: row.id) }
                 Button("New Folder Here", systemImage: "folder.badge.plus") { library.sheet = .newFolder(parent: row.id) }
+                Divider()
+            } else {
+                Menu("Add Connection", systemImage: "plus") {
+                    ForEach(ProtocolTag.all, id: \.self) { tag in
+                        Button(tag.title, systemImage: tag.symbol) { library.addEndpoint(host: row.id, protocol: tag) }
+                    }
+                }
                 Divider()
             }
             Button("Rename…", systemImage: "pencil") { library.sheet = .rename(id: row.id, name: row.name) }
@@ -101,8 +108,9 @@ struct FavoritesSection: View {
                 ForEach(favorites, id: \.id) { row in
                     if navigates {
                         NavigationLink(value: row.isFolder ? SidebarItem.folder(row.id) : SidebarItem.node(row.id)) {
-                            NodeLabel(row: row)
+                            NodeLabel(row: row, identified: false)
                         }
+                        .accessibilityIdentifier("node-\(row.name)")
                         .nodeActions(row)
                     } else {
                         NodeLabel(row: row).tag(SidebarItem.node(row.id)).nodeActions(row)

@@ -20,6 +20,7 @@ struct EndpointsSection: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                    .accessibilityLabel("Connection actions")
                 }
             }
             Menu("Add Connection", systemImage: "plus") {

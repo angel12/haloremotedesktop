@@ -10,6 +10,7 @@ struct NewFolderSheet: View {
         NavigationStack {
             Form {
                 TextField("Name", text: $name).accessibilityIdentifier("newFolderName")
+                SheetErrorRow()
             }
             .formStyle(.grouped)
             .navigationTitle("New Folder")
@@ -59,6 +60,7 @@ struct NewComputerSheet: View {
                         .accessibilityIdentifier("protocol-\(String(describing: tag))")
                     }
                 }
+                SheetErrorRow()
             }
             .formStyle(.grouped)
             .navigationTitle("New Computer")
@@ -88,19 +90,22 @@ struct RenameSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form { TextField("Name", text: $name).accessibilityIdentifier("renameField") }
-                .formStyle(.grouped)
-                .navigationTitle("Rename")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") {
-                            library.rename(id, to: name)
-                            if library.message == nil { dismiss() }
-                        }
-                        .accessibilityIdentifier("renameSave")
+            Form {
+                TextField("Name", text: $name).accessibilityIdentifier("renameField")
+                SheetErrorRow()
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Rename")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        if library.rename(id, to: name) { dismiss() }
                     }
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityIdentifier("renameSave")
                 }
+            }
         }
     }
 }
@@ -113,6 +118,7 @@ struct MoveSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                SheetErrorRow()
                 Button("Top level") { move(to: nil) }.accessibilityIdentifier("moveToRoot")
                 ForEach(library.allFolders().filter { !ids.contains($0.row.id) }, id: \.row.id) { entry in
                     Button {
@@ -129,7 +135,6 @@ struct MoveSheet: View {
     }
 
     private func move(to parent: String?) {
-        library.move(ids, into: parent)
-        if library.message == nil { dismiss() }
+        if library.move(ids, into: parent) { dismiss() }
     }
 }

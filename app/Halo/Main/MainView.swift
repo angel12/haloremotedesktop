@@ -56,6 +56,7 @@ struct RegularMainView: View {
             }
         }
         .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
+        .onAppear { library.selectsNewItems = true }
     }
 }
 
@@ -70,5 +71,7 @@ struct CompactMainView: View {
                 .navigationDestination(for: Target.self) { InspectorView(target: $0) }
         }
         .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
+        // The selection here means "the folder on screen", so new items don't take it.
+        .onAppear { library.selectsNewItems = false }
     }
 }

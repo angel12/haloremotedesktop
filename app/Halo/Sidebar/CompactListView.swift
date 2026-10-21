@@ -38,7 +38,8 @@ struct CompactListView: View {
             }
         }
         .navigationTitle(title)
-        .searchable(text: $library.searchText, prompt: "Search connections")
+        // Results show only at the root, so only the root offers search.
+        .modify(if: parent == nil) { $0.searchable(text: $library.searchText, prompt: "Search connections") }
         .toolbar {
             MainToolbar(library: library)
             if let parent {
