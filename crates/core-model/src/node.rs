@@ -18,6 +18,9 @@ pub struct Node {
     pub color: Option<String>,
     pub notes: String,
     pub tags: Vec<String>,
+    /// Shown in the sidebar's Favorites group. Synced.
+    #[serde(default)]
+    pub favorite: bool,
     /// Unix milliseconds when moved to Trash.
     pub deleted_at: Option<i64>,
     pub kind: NodeKind,
@@ -70,6 +73,7 @@ impl Node {
             color: None,
             notes: String::new(),
             tags: Vec::new(),
+            favorite: false,
             deleted_at: None,
             kind,
         }
@@ -179,6 +183,16 @@ impl Endpoint {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn favorite_defaults_to_false_and_old_json_still_parses() {
+        let node = Node::new_folder("Prod", None, "V");
+        assert!(!node.favorite);
+        let mut json: serde_json::Value = serde_json::to_value(&node).unwrap();
+        json.as_object_mut().unwrap().remove("favorite");
+        let back: Node = serde_json::from_value(json).unwrap();
+        assert!(!back.favorite);
+    }
+
     use super::*;
     use crate::protocol::Protocol;
 
