@@ -16,3 +16,7 @@ argon2.workspace = true
 rand.workspace = true
 data-encoding.workspace = true
 unicode-normalization.workspace = true
+
+[features]
+# Exposes KdfParams::INSECURE_FOR_TESTS to dependent crates' tests. Never enable in app builds.
+test-support = []

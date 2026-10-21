@@ -16,6 +16,8 @@ pub enum VaultError {
     BadRecoveryKeyFormat,
     #[error("passphrase must not be empty")]
     EmptyPassphrase,
+    #[error("key derivation settings are weaker than the minimum for a new passphrase")]
+    WeakKdf,
     #[error("key derivation failed: {0}")]
     Kdf(String),
 }

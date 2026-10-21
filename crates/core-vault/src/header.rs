@@ -31,12 +31,44 @@ impl KdfParams {
         t_cost: 3,
         p_cost: 1,
     };
+    /// Minimum strength for creating a vault or setting a passphrase (OWASP Argon2id floor).
+    pub const MIN_CREATE: KdfParams = KdfParams {
+        m_cost_kib: 19_456,
+        t_cost: 2,
+        p_cost: 1,
+    };
     /// Fast and insecure. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
     pub const INSECURE_FOR_TESTS: KdfParams = KdfParams {
         m_cost_kib: 8,
         t_cost: 1,
         p_cost: 1,
     };
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn is_test_params(&self) -> bool {
+        *self == Self::INSECURE_FOR_TESTS
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn is_test_params(&self) -> bool {
+        false
+    }
+
+    /// Rejects parameters that are invalid or weaker than [`Self::MIN_CREATE`].
+    fn check_create(&self) -> Result<(), VaultError> {
+        self.validate()?;
+        let min = Self::MIN_CREATE;
+        if self.is_test_params()
+            || (self.m_cost_kib >= min.m_cost_kib
+                && self.t_cost >= min.t_cost
+                && self.p_cost >= min.p_cost)
+        {
+            Ok(())
+        } else {
+            Err(VaultError::WeakKdf)
+        }
+    }
 
     /// Rejects parameters outside sane bounds so a corrupted or hostile
     /// synced header cannot trigger huge allocations or endless hashing.
@@ -141,6 +173,7 @@ fn unwrap(
 
 pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultError> {
     let passphrase = normalize_new(passphrase)?;
+    kdf.check_create()?;
     let key = VaultKey::generate();
     let recovery_key = RecoveryKey::generate();
     let vault_id = Uuid::new_v4();
@@ -208,6 +241,7 @@ impl VaultHeader {
         kdf: KdfParams,
     ) -> Result<VaultHeader, VaultError> {
         let new_passphrase = normalize_new(new_passphrase)?;
+        kdf.check_create()?;
         let key = self.unlock_with_passphrase(old_passphrase)?;
         let mut next = self.clone();
         next.passphrase_salt = random_salt();
@@ -237,6 +271,55 @@ mod tests {
     use super::*;
 
     const KDF: KdfParams = KdfParams::INSECURE_FOR_TESTS;
+
+    #[test]
+    fn create_rejects_kdf_below_minimum() {
+        let weak = KdfParams {
+            m_cost_kib: 16,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        assert_eq!(create_vault("pw", weak).err().unwrap(), VaultError::WeakKdf);
+        let low_t = KdfParams {
+            t_cost: 1,
+            ..KdfParams::MIN_CREATE
+        };
+        assert_eq!(
+            create_vault("pw", low_t).err().unwrap(),
+            VaultError::WeakKdf
+        );
+    }
+
+    #[test]
+    fn create_accepts_minimum() {
+        assert!(create_vault("pw", KdfParams::MIN_CREATE).is_ok());
+    }
+
+    #[test]
+    fn change_rejects_kdf_below_minimum() {
+        let v = create_vault("old", KDF).unwrap();
+        let weak = KdfParams {
+            m_cost_kib: 16,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        assert_eq!(
+            v.header.change_passphrase("old", "new", weak).unwrap_err(),
+            VaultError::WeakKdf
+        );
+    }
+
+    #[test]
+    fn min_create_matches_spec() {
+        assert_eq!(
+            KdfParams::MIN_CREATE,
+            KdfParams {
+                m_cost_kib: 19_456,
+                t_cost: 2,
+                p_cost: 1
+            }
+        );
+    }
 
     #[test]
     fn passphrase_unlocks_same_key() {
@@ -296,11 +379,7 @@ mod tests {
     #[test]
     fn change_passphrase_can_strengthen_kdf() {
         let v = create_vault("old", KDF).unwrap();
-        let stronger = KdfParams {
-            m_cost_kib: 16,
-            t_cost: 1,
-            p_cost: 1,
-        };
+        let stronger = KdfParams::MIN_CREATE;
         let h2 = v.header.change_passphrase("old", "new", stronger).unwrap();
         assert_eq!(h2.passphrase_kdf, stronger);
         assert_eq!(h2.recovery_kdf, v.header.recovery_kdf);
