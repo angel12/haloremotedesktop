@@ -203,6 +203,11 @@ final class LibraryStore {
         credentialCommand { try core.deleteCredential(id: id) }
     }
 
+    /// Nodes using a credential, including trashed ones (`deleted == true`).
+    func credentialUsers(_ id: String) -> [NodeRow] {
+        query { try core.credentialUsers(id: id) } ?? []
+    }
+
     // MARK: Changes
 
     func apply(_ change: ChangeSet) {

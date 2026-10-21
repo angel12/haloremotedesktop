@@ -9,7 +9,7 @@ struct SheetHost: View {
         case .newComputer(let parent): NewComputerSheet(parent: parent)
         case .rename(let id, let name): RenameSheet(id: id, name: name)
         case .move(let ids): MoveSheet(ids: ids)
-        case .credentials: Text("Credentials")
+        case .credentials: CredentialsView()
         case .settings: Text("Settings")
         }
     }

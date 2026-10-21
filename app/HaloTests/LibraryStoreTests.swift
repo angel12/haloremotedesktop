@@ -89,4 +89,21 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertNil(lib.message, "credential reset must not go through setField")
         XCTAssertFalse(try credentialField().overridden)
     }
+
+    func testCredentialUsersIncludeTrashedHostsAndBlockDelete() async throws {
+        let (_, lib) = try await unlockedLibrary()
+        XCTAssertTrue(lib.createCredential(CredentialInput(
+            name: "k", username: "root", domain: nil, secret: .password(password: "pw"))))
+        let cred = try XCTUnwrap(lib.credentials.first)
+        let host = try XCTUnwrap(lib.newComputer(name: "h", address: "h.local", protocols: [.ssh], parent: nil))
+        lib.setCredential(.node(id: host), choice: .saved(id: cred.id))
+        XCTAssertEqual(lib.credentialUsers(cred.id).map(\.id), [host])
+        XCTAssertEqual(lib.credentialUsers(cred.id).first?.deleted, false)
+        lib.trash([host])
+        let users = lib.credentialUsers(cred.id)
+        XCTAssertEqual(users.map(\.id), [host])
+        XCTAssertEqual(users.first?.deleted, true)
+        XCTAssertFalse(lib.deleteCredential(id: cred.id))
+        XCTAssertTrue(try XCTUnwrap(lib.message).contains("empty the Trash"))
+    }
 }
