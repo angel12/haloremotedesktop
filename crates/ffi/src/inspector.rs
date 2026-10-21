@@ -682,6 +682,31 @@ fn port_field(tree: &Tree, own: &Inheritable<u16>, resolved: Resolved<u16>) -> F
     }
 }
 
+fn credential_section(
+    tree: &Tree,
+    credentials: &BTreeMap<Uuid, Credential>,
+    own: CredRef,
+    resolved: Resolved<CredRef>,
+) -> InspectorSection {
+    InspectorSection {
+        id: "credential".into(),
+        title: "Credential".into(),
+        fields: vec![credential_field(tree, credentials, own, resolved)],
+    }
+}
+
+/// A port edit: `Inherit` clears the override, `Set` needs an integer in 1..=65535.
+fn port_input(input: &FieldInput) -> Result<Inheritable<u16>, HaloError> {
+    Ok(match input {
+        FieldInput::Inherit => Inheritable::Inherit,
+        FieldInput::Set { value } => Inheritable::Value(
+            u16::from_value(value)
+                .filter(|p| *p > 0)
+                .ok_or_else(bad_value)?,
+        ),
+    })
+}
+
 fn node_model(
     tree: &Tree,
     credentials: &BTreeMap<Uuid, Credential>,
@@ -693,16 +718,12 @@ fn node_model(
         NodeKind::Folder(f) => {
             let resolved =
                 tree.resolve_generic_credential_under(node.parent_id, f.defaults.credential);
-            sections.push(InspectorSection {
-                id: "credential".into(),
-                title: "Credential".into(),
-                fields: vec![credential_field(
-                    tree,
-                    credentials,
-                    f.defaults.credential,
-                    resolved,
-                )],
-            });
+            sections.push(credential_section(
+                tree,
+                credentials,
+                f.defaults.credential,
+                resolved,
+            ));
             for p in [
                 Protocol::Rdp,
                 Protocol::Ssh,
@@ -720,11 +741,12 @@ fn node_model(
         }
         NodeKind::Host(h) => {
             let resolved = tree.resolve_generic_credential_under(node.parent_id, h.credential);
-            sections.push(InspectorSection {
-                id: "credential".into(),
-                title: "Credential".into(),
-                fields: vec![credential_field(tree, credentials, h.credential, resolved)],
-            });
+            sections.push(credential_section(
+                tree,
+                credentials,
+                h.credential,
+                resolved,
+            ));
             for ep in h.endpoints.values() {
                 let default = if h.default_endpoint == Some(ep.id) {
                     " (default)"
@@ -941,14 +963,7 @@ impl HaloCore {
                         .ok_or_else(HaloError::not_found)?;
                     match key.as_str() {
                         "port" => {
-                            ep.port = match &value {
-                                FieldInput::Inherit => Inheritable::Inherit,
-                                FieldInput::Set { value } => Inheritable::Value(
-                                    u16::from_value(value)
-                                        .filter(|p| *p > 0)
-                                        .ok_or_else(bad_value)?,
-                                ),
-                            };
+                            ep.port = port_input(&value)?;
                             Ok(())
                         }
                         "label" | "address_override" => {
@@ -972,14 +987,7 @@ impl HaloCore {
                         .as_folder_mut()
                         .ok_or_else(|| HaloError::invalid("Only folders have defaults."))?;
                     if key == "port" {
-                        *folder_port_mut(&mut f.defaults, p) = match &value {
-                            FieldInput::Inherit => Inheritable::Inherit,
-                            FieldInput::Set { value } => Inheritable::Value(
-                                u16::from_value(value)
-                                    .filter(|p| *p > 0)
-                                    .ok_or_else(bad_value)?,
-                            ),
-                        };
+                        *folder_port_mut(&mut f.defaults, p) = port_input(&value)?;
                         return Ok(());
                     }
                     let mut settings = folder_settings(&f.defaults, p);
