@@ -2,6 +2,8 @@ import SwiftUI
 
 struct NodeLabel: View {
     let row: NodeRow
+    /// False when the enclosing link carries the `node-` id itself (avoids a doubled id).
+    var identified = true
 
     var body: some View {
         Label {
@@ -16,7 +18,7 @@ struct NodeLabel: View {
         } icon: {
             Image(systemName: row.symbol)
         }
-        .accessibilityIdentifier("node-\(row.name)")
+        .accessibilityIdentifier(identified ? "node-\(row.name)" : "")
     }
 }
 

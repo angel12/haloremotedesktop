@@ -59,8 +59,9 @@ struct CompactListView: View {
 
     private func link(_ row: NodeRow) -> some View {
         NavigationLink(value: row.isFolder ? SidebarItem.folder(row.id) : SidebarItem.node(row.id)) {
-            NodeLabel(row: row)
+            NodeLabel(row: row, identified: false)
         }
+        .accessibilityIdentifier("node-\(row.name)")
         .nodeActions(row)
     }
 }
