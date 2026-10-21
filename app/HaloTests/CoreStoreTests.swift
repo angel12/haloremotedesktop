@@ -108,6 +108,49 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertFalse(store.recoveryKeyGateShown, "no flag while locked")
     }
 
+    func testGatedRegenerateKeepsGateUpAndReturnsCode() async throws {
+        let store = try await TestVault.unlockedStore(passphrase: "pw")
+        let code = try await store.regenerateRecoveryKeyBehindGate(passphrase: "pw")
+        XCTAssertEqual(code?.count, 34)
+        XCTAssertTrue(store.recoveryKeyGateShown)
+    }
+
+    func testGatedRegenerateWrongPassphraseLowersGate() async throws {
+        let store = try await TestVault.unlockedStore(passphrase: "pw")
+        do {
+            _ = try await store.regenerateRecoveryKeyBehindGate(passphrase: "wrong")
+            XCTFail("expected an error")
+        } catch let error as HaloError {
+            XCTAssertEqual(error.kind, .wrongPassphrase)
+        }
+        XCTAssertFalse(store.recoveryKeyGateShown)
+    }
+
+    func testGatedRegenerateRefusedWhenLocked() async throws {
+        let store = try await TestVault.unlockedStore(passphrase: "pw")
+        store.lock()
+        do {
+            _ = try await store.regenerateRecoveryKeyBehindGate(passphrase: "pw")
+            XCTFail("expected a refusal")
+        } catch let error as HaloError {
+            XCTAssertEqual(error.kind, .locked)
+        }
+        XCTAssertFalse(store.recoveryKeyGateShown)
+    }
+
+    /// The gate goes up synchronously before the first await, so a main-actor Task that
+    /// has started is already holding it while the KDF runs.
+    func testGateIsUpWhileRegenerateIsInFlight() async throws {
+        let store = try await TestVault.unlockedStore(passphrase: "pw")
+        let task = Task { try await store.regenerateRecoveryKeyBehindGate(passphrase: "pw") }
+        await Task.yield()
+        XCTAssertTrue(store.recoveryKeyGateShown)
+        store.scenePhaseChanged(.background)
+        store.scenePhaseChanged(.active)
+        XCTAssertEqual(store.phase, .unlocked)
+        _ = try await task.value
+    }
+
     /// New Computer / New Folder must not replace a sheet or the on-screen Recovery Key.
     func testCanCreateItemsGuards() async throws {
         let store = try await unlockedStoreWithImmediateTimeout()

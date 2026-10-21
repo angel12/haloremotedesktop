@@ -203,6 +203,27 @@ final class CoreStore {
         return try await Task.detached { try core.regenerateRecoveryKey(passphrase: passphrase) }.value
     }
 
+    /// Regenerates the Recovery Key with the gate up for the whole call, so auto-lock
+    /// cannot fire in the window where the old key is dead and the new one isn't shown.
+    /// Throws `.locked` when not unlocked. A failure lowers the gate. On success the gate
+    /// stays up and the code is returned, unless a lock landed meanwhile (then nil, flag down).
+    func regenerateRecoveryKeyBehindGate(passphrase: String) async throws -> String? {
+        let core = try unlockedCore
+        raiseRecoveryKeyGate()
+        let code: String
+        do {
+            code = try await Task.detached { try core.regenerateRecoveryKey(passphrase: passphrase) }.value
+        } catch {
+            recoveryKeyGateShown = false
+            throw error
+        }
+        guard phase == .unlocked else {
+            recoveryKeyGateShown = false
+            return nil
+        }
+        return code
+    }
+
     /// Writes unreadable records (still encrypted) to a temporary file for sharing.
     func exportQuarantine() throws -> URL {
         let core = try unlockedCore

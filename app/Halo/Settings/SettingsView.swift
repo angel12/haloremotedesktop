@@ -178,11 +178,11 @@ struct RegenerateRecoveryView: View {
                     disabled: passphrase.isEmpty,
                     error: $error
                 ) {
-                    let newCode = try await store.regenerateRecoveryKey(passphrase: passphrase)
+                    // The store holds the gate up for the whole call; nil means the vault
+                    // locked meanwhile, so there is nothing to show.
+                    guard let newCode = try await store.regenerateRecoveryKeyBehindGate(passphrase: passphrase)
+                    else { return }
                     passphrase = ""
-                    // Raise the auto-lock guard before the code reaches the screen; if
-                    // the vault locked meanwhile, there is nothing to show.
-                    guard store.raiseRecoveryKeyGate() else { return }
                     code = newCode
                 }
             } footer: {
@@ -192,5 +192,8 @@ struct RegenerateRecoveryView: View {
         }
         .formStyle(.grouped)
         .navigationTitle("Recovery Key")
+        // Gate up with no code yet means a regenerate is running: leaving now would lose
+        // the new key.
+        .navigationBarBackButtonHidden(store.recoveryKeyGateShown)
     }
 }
