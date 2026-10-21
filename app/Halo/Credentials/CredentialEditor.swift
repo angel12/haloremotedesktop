@@ -11,11 +11,19 @@ struct CredentialEditor: View {
     @State private var kind = CredKindTag.password
     @State private var password = ""
     @State private var privateKey = ""
+    /// An imported key file's contents: kept apart from the text field and never rendered.
+    @State private var importedKey: String?
+    @State private var importedFileName = ""
     @State private var keyPassphrase = ""
     @State private var importing = false
     @State private var error: String?
 
     private var isEditing: Bool { existing != nil }
+
+    private var form: CredentialSecretForm {
+        CredentialSecretForm(kind: kind, password: password, privateKey: importedKey ?? privateKey,
+                             keyPassphrase: keyPassphrase, existingKind: existing?.kind)
+    }
 
     var body: some View {
         NavigationStack {
@@ -35,17 +43,31 @@ struct CredentialEditor: View {
                         Text("SSH key").tag(CredKindTag.sshKey)
                     }
                     .accessibilityIdentifier("credKind")
+                    let keep = form.keepsStoredSecret
                     if kind == .password {
-                        SecureField(isEditing ? "New password (leave blank to keep)" : "Password", text: $password)
+                        SecureField(keep ? "New password (leave blank to keep)" : "Password", text: $password)
                             .accessibilityIdentifier("credPassword")
                     } else {
-                        TextField(isEditing ? "New private key (leave blank to keep)" : "Private key",
-                                  text: $privateKey, axis: .vertical)
-                            .font(.system(.footnote, design: .monospaced))
-                            .lineLimit(4...10)
-                            .autocorrectionDisabled()
-                            .accessibilityIdentifier("credKey")
-                        Button("Import Key File…", systemImage: "doc") { importing = true }
+                        if importedKey != nil {
+                            HStack {
+                                Label("Imported \(importedFileName)", systemImage: "doc.badge.checkmark")
+                                Spacer()
+                                Button("Clear") {
+                                    importedKey = nil
+                                    importedFileName = ""
+                                }
+                                .accessibilityIdentifier("credKeyClear")
+                            }
+                            .accessibilityIdentifier("credKeyImported")
+                        } else {
+                            TextField(keep ? "New private key (leave blank to keep)" : "Private key",
+                                      text: $privateKey, axis: .vertical)
+                                .font(.system(.footnote, design: .monospaced))
+                                .lineLimit(4...10)
+                                .autocorrectionDisabled()
+                                .accessibilityIdentifier("credKey")
+                            Button("Import Key File…", systemImage: "doc") { importing = true }
+                        }
                         SecureField("Key passphrase (optional)", text: $keyPassphrase)
                             .accessibilityIdentifier("credKeyPassphrase")
                     }
@@ -54,12 +76,12 @@ struct CredentialEditor: View {
                 }
                 if let existing {
                     Section("Used by") {
-                        let users = library.credentialUsers(existing.id)
+                        let users = library.credentialUsage(existing.id)
                         if users.isEmpty {
                             Text("Not used").foregroundStyle(.secondary)
                         }
-                        ForEach(users, id: \.id) { node in
-                            Text(node.deleted ? "\(node.name) (in Trash)" : node.name)
+                        ForEach(users, id: \.row.id) { user in
+                            Text(user.inTrash ? "\(user.row.name) (in Trash)" : user.row.name)
                         }
                     }
                     .accessibilityIdentifier("credUsedBy")
@@ -76,18 +98,15 @@ struct CredentialEditor: View {
                         .accessibilityIdentifier("credSave")
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .text, .item]) { result in
-                guard case .success(let url) = result else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let text = try? String(contentsOf: url, encoding: .utf8) {
-                    privateKey = text
-                } else {
-                    error = "That file couldn't be read as a key."
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
+                switch result {
+                case .success(let url): importKey(from: url)
+                case .failure(let failure): error = presentableMessage(failure)
                 }
             }
             .onAppear(perform: load)
         }
+        .sheetScopedMessage()
     }
 
     private func load() {
@@ -98,17 +117,27 @@ struct CredentialEditor: View {
         kind = existing.kind
     }
 
-    private var secret: SecretInput? {
-        switch kind {
-        case .password:
-            return password.isEmpty ? nil : .password(password: password)
-        case .sshKey:
-            return privateKey.isEmpty ? nil : .sshKey(privateKey: privateKey,
-                                                     passphrase: keyPassphrase.isEmpty ? nil : keyPassphrase)
+    private func importKey(from url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if let text = try? String(contentsOf: url, encoding: .utf8),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            importedKey = text
+            importedFileName = url.lastPathComponent
+            error = nil
+        } else {
+            error = "That file couldn't be read as a key."
         }
     }
 
     private func save() {
+        let secret: SecretInput?
+        switch form.validate() {
+        case .ok(let checked): secret = checked
+        case .invalid(let message):
+            error = message
+            return
+        }
         let ok: Bool
         if let existing {
             ok = library.updateCredential(id: existing.id, update: CredentialUpdate(
@@ -116,16 +145,14 @@ struct CredentialEditor: View {
                 domain: domain.isEmpty ? nil : domain, clearDomain: domain.isEmpty,
                 secret: secret))
         } else {
-            guard let secret else {
-                error = kind == .password ? "Enter a password." : "Paste or import a private key."
-                return
-            }
+            guard let secret else { return }
             ok = library.createCredential(CredentialInput(
                 name: name, username: username, domain: domain.isEmpty ? nil : domain, secret: secret))
         }
         if ok {
             password = ""
             privateKey = ""
+            importedKey = nil
             keyPassphrase = ""
             dismiss()
         } else {
