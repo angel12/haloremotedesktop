@@ -100,11 +100,7 @@ impl Tree {
             .ok_or(TreeError::EndpointNotFound(endpoint_id))?;
         let protocol = ep.protocol();
 
-        let folders: Vec<(Origin, &Defaults)> = self
-            .ancestors(host_id)
-            .into_iter()
-            .filter_map(|n| n.as_folder().map(|f| (Origin::Folder(n.id), &f.defaults)))
-            .collect();
+        let folders = self.folder_chain(node.parent_id);
 
         let address = match &ep.address_override {
             Some(a) => Resolved {
@@ -116,20 +112,9 @@ impl Tree {
                 origin: Origin::Host,
             },
         };
-        let port = first_set(
-            std::iter::once((Origin::Own, &ep.port))
-                .chain(folders.iter().map(|(o, d)| (*o, d.port_for(protocol)))),
-            protocol.default_port(),
-        );
+        let port = self.resolve_port_under(node.parent_id, &ep.port, protocol);
         let credential = resolve_credential(ep, host, &folders, protocol);
-        let settings = match &ep.settings {
-            ProtocolSettings::Rdp(s) => EffectiveSettings::Rdp(resolve_rdp(s, &folders)),
-            ProtocolSettings::Ssh(s) => EffectiveSettings::Ssh(resolve_ssh(s, &folders)),
-            ProtocolSettings::Vnc(s) => EffectiveSettings::Vnc(resolve_vnc(s, &folders)),
-            ProtocolSettings::ScreenSharing(s) => {
-                EffectiveSettings::ScreenSharing(resolve_screen_sharing(s, &folders))
-            }
-        };
+        let settings = self.resolve_settings_under(node.parent_id, &ep.settings);
 
         Ok(EffectiveConnection {
             host_id,
