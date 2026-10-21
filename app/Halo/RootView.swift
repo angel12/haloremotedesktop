@@ -25,7 +25,7 @@ struct RootView: View {
                 )
             }
             #if os(iOS)
-            if scenePhase != .active && store.phase == .unlocked {
+            if scenePhase != .active {
                 PrivacyOverlay()
             }
             #endif

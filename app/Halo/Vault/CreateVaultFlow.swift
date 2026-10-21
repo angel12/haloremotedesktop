@@ -43,6 +43,15 @@ struct CreateVaultFlow: View {
             }
         }
         .formStyle(.grouped)
+        .disabled(store.busy)
+        .overlay {
+            if store.busy {
+                ZStack {
+                    Rectangle().fill(.regularMaterial).ignoresSafeArea()
+                    ProgressView("Creating your vault…")
+                }
+            }
+        }
         .frame(maxWidth: 520)
     }
 }
