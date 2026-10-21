@@ -67,6 +67,7 @@ struct LockView: View {
     }
 
     private func submitPassphrase() {
+        guard !store.busy, !passphrase.isEmpty else { return }
         let entered = passphrase
         Task {
             if await store.unlockWithPassphrase(entered) { passphrase = "" }

@@ -16,9 +16,16 @@ enum AppPhase: Equatable {
 @MainActor
 @Observable
 final class CoreStore {
-    private(set) var phase: AppPhase = .loading
+    /// Changing phase clears `message`: a notice belongs to the screen that showed it.
+    /// Set a notice for the new screen after assigning the phase.
+    private(set) var phase: AppPhase = .loading {
+        didSet { if phase != oldValue { message = nil } }
+    }
     private(set) var status = CoreStatus(quarantined: 0, unreadable: 0, newerSchema: 0)
     private(set) var busy = false
+    /// True while a Face ID / Touch ID prompt may be on screen; its sheet makes the
+    /// scene inactive, which must not count as leaving on macOS.
+    private(set) var authenticating = false
     /// The last user-facing error or notice; views show it and may clear it.
     var message: String?
 
@@ -26,6 +33,9 @@ final class CoreStore {
     @ObservationIgnored private let keyStore: VaultKeyStore
     @ObservationIgnored let autoLock: AutoLock
     @ObservationIgnored private var bridge: CoreBridge?
+    /// True while `createVault` runs, so a listener-driven `.unlocked` can't flash
+    /// before the Recovery Key screen.
+    @ObservationIgnored private var creating = false
 
     init(core: HaloCore, keyStore: VaultKeyStore, autoLock: AutoLock = AutoLock()) {
         self.core = core
@@ -72,15 +82,21 @@ final class CoreStore {
     func createVault(passphrase: String) async {
         guard let core else { return }
         busy = true
-        defer { busy = false }
+        creating = true
+        defer {
+            busy = false
+            creating = false
+        }
         do {
             let info = try await Task.detached { try core.createVault(passphrase: passphrase) }.value
+            var saved = true
             do {
                 try keyStore.save(key: info.key.bytes)
             } catch {
-                message = "Face ID / Touch ID unlock isn't available on this device; use your passphrase."
+                saved = false
             }
             phase = .recoveryKey(code: info.recoveryCode)
+            if !saved { message = Self.biometricsUnavailable }
         } catch {
             message = presentableMessage(error)
         }
@@ -99,6 +115,12 @@ final class CoreStore {
 
     func unlockWithBiometrics() async {
         guard let core, phase == .locked else { return }
+        busy = true
+        authenticating = true
+        defer {
+            busy = false
+            authenticating = false
+        }
         do {
             guard let key = try await keyStore.load(reason: "Unlock your Halo vault") else { return }
             try await Task.detached { try core.unlockWithKey(key: key) }.value
@@ -137,10 +159,15 @@ final class CoreStore {
                 Task { await unlockWithBiometrics() }
             }
         case .background:
-            // Only a real backgrounding counts as leaving: the Face ID sheet makes the
-            // scene `.inactive`, which would otherwise loop with a 0-second timeout.
             autoLock.didLeave()
         case .inactive:
+            // iOS: only a real backgrounding counts as leaving; the Face ID sheet and the
+            // app switcher make the scene `.inactive`, which would loop with a 0-second
+            // timeout. macOS apps rarely reach `.background`, so switching away (inactive)
+            // counts, except while our own Touch ID prompt is up.
+            #if os(macOS)
+            if !authenticating { autoLock.didLeave() }
+            #endif
             break
         @unknown default:
             break
@@ -148,6 +175,9 @@ final class CoreStore {
     }
 
     // MARK: Private
+
+    private static let biometricsUnavailable =
+        "Face ID / Touch ID unlock isn't available on this device; use your passphrase."
 
     private var isShowingRecoveryKey: Bool {
         if case .recoveryKey = phase { return true }
@@ -160,13 +190,14 @@ final class CoreStore {
         defer { busy = false }
         do {
             let handoff = try await Task.detached { try call(core) }.value
-            message = nil
+            var saved = true
             do {
                 try keyStore.save(key: handoff.bytes)
             } catch {
-                message = "Face ID / Touch ID unlock isn't available on this device; use your passphrase."
+                saved = false
             }
             phase = .unlocked
+            if !saved { message = Self.biometricsUnavailable }
             refreshStatus()
             return true
         } catch {
@@ -176,7 +207,7 @@ final class CoreStore {
     }
 
     private func apply(_ change: ChangeSet) {
-        guard change.vault, let core else { return }
+        guard change.vault, !creating, let core else { return }
         if case .recoveryKey = phase { return }
         switch core.state() {
         case .noVault: phase = .welcome

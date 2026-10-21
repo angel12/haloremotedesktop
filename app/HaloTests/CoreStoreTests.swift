@@ -63,7 +63,7 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertEqual(store.phase, .locked)
     }
 
-    func testOnlyBackgroundCountsAsLeavingWithImmediateTimeout() async throws {
+    private func unlockedStoreWithImmediateTimeout() async throws -> CoreStore {
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let auto = AutoLock(defaults: defaults)
         auto.timeoutSeconds = 0
@@ -72,11 +72,58 @@ final class CoreStoreTests: XCTestCase {
         await store.createVault(passphrase: "pw")
         store.confirmRecoveryKeySaved()
         XCTAssertEqual(store.phase, .unlocked)
-        store.scenePhaseChanged(.inactive)
-        store.scenePhaseChanged(.active)
-        XCTAssertEqual(store.phase, .unlocked)
+        return store
+    }
+
+    func testBackgroundCountsAsLeavingWithImmediateTimeout() async throws {
+        let store = try await unlockedStoreWithImmediateTimeout()
         store.scenePhaseChanged(.background)
         store.scenePhaseChanged(.active)
         XCTAssertEqual(store.phase, .locked)
     }
+
+    #if os(iOS)
+    func testInactiveDoesNotCountAsLeavingOnIOS() async throws {
+        let store = try await unlockedStoreWithImmediateTimeout()
+        store.scenePhaseChanged(.inactive)
+        store.scenePhaseChanged(.active)
+        XCTAssertEqual(store.phase, .unlocked)
+    }
+    #endif
+
+    #if os(macOS)
+    func testInactiveCountsAsLeavingOnMacOS() async throws {
+        let store = try await unlockedStoreWithImmediateTimeout()
+        store.scenePhaseChanged(.inactive)
+        store.scenePhaseChanged(.active)
+        XCTAssertEqual(store.phase, .locked)
+    }
+    #endif
+
+    func testKeychainSaveFailureNoticeSurvivesPhaseChange() async throws {
+        let store = CoreStore(core: try HaloCore.open(dataDir: freshDir()), keyStore: FailingKeyStore())
+        await store.start()
+        await store.createVault(passphrase: "pw")
+        guard case .recoveryKey = store.phase else { return XCTFail("expected recovery key, got \(store.phase)") }
+        XCTAssertNotNil(store.message, "the Keychain notice is shown on the Recovery Key screen")
+        store.confirmRecoveryKeySaved()
+        XCTAssertNil(store.message, "changing screens clears the notice")
+        store.lock()
+        let ok = await store.unlockWithPassphrase("pw")
+        XCTAssertTrue(ok)
+        XCTAssertEqual(store.phase, .unlocked)
+        XCTAssertNotNil(store.message, "the Keychain notice is shown after unlocking")
+    }
+
+    func testKeychainErrorIsPresentable() {
+        let message = presentableMessage(KeychainError(status: -34018))
+        XCTAssertTrue(message.contains("Keychain error -34018"), message)
+    }
+}
+
+/// Every save fails, as on a Mac build without a keychain access group.
+private struct FailingKeyStore: VaultKeyStore {
+    func save(key: Data) throws { throw KeychainError(status: -34018) }
+    func load(reason: String) async throws -> Data? { nil }
+    func delete() {}
 }

@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Stands in for the tree and inspector until Plan B.
 struct MainPlaceholderView: View {
+    @Environment(CoreStore.self) private var store
     var onLock: () -> Void = {}
 
     var body: some View {
@@ -14,6 +15,12 @@ struct MainPlaceholderView: View {
                 .accessibilityIdentifier("unlockedTitle")
             Text("Your connections will appear here in the next update.")
                 .foregroundStyle(.secondary)
+            if let message = store.message {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
             Button("Lock", systemImage: "lock", action: onLock)
                 .accessibilityIdentifier("lock")
         }

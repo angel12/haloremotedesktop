@@ -10,9 +10,10 @@ protocol VaultKeyStore: Sendable {
     func delete()
 }
 
-struct KeychainError: Error, CustomStringConvertible {
+struct KeychainError: LocalizedError, CustomStringConvertible {
     let status: OSStatus
     var description: String { "Keychain error \(status)" }
+    var errorDescription: String? { description }
 }
 
 /// The real store: device-only Keychain item behind Face ID / Touch ID / passcode.

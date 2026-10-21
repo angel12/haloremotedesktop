@@ -1,6 +1,7 @@
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
+import UniformTypeIdentifiers
 #else
 import AppKit
 #endif
@@ -11,7 +12,9 @@ struct RecoveryKeyView: View {
     @State private var typedLastGroup = ""
 
     private var lastGroup: String { String(code.split(separator: "-").last ?? "") }
-    private var confirmed: Bool { typedLastGroup.uppercased() == lastGroup }
+    private var confirmed: Bool {
+        typedLastGroup.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == lastGroup
+    }
 
     var body: some View {
         VStack(spacing: 20) {
@@ -49,10 +52,19 @@ struct RecoveryKeyView: View {
 
     private func copy() {
         #if canImport(UIKit)
-        UIPasteboard.general.string = code
+        // Not synced to other devices via Universal Clipboard, and gone after two minutes.
+        UIPasteboard.general.setItems(
+            [[UTType.plainText.identifier: code]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
+        )
         #else
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(code, forType: .string)
+        // The concealed marker asks clipboard managers not to record the code.
+        let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.declareTypes([.string, concealed], owner: nil)
+        pasteboard.setString(code, forType: .string)
+        pasteboard.setString("", forType: concealed)
         #endif
     }
 }
