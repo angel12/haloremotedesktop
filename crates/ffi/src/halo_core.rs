@@ -20,12 +20,12 @@ pub enum VaultState {
 }
 
 /// The 32-byte vault key, handed to Swift only so it can be stored in the Keychain.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, Zeroize, uniffi::Record)]
 pub struct KeyHandoff {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, Zeroize, uniffi::Record)]
 pub struct NewVaultInfo {
     /// Shown once; never stored by Halo.
     pub recovery_code: String,
@@ -156,10 +156,18 @@ impl HaloCore {
                 }
             };
             let mut repo = Repository::new_verified(store, key, current.key_id);
-            match repo.load_tree(now_ms()) {
-                Ok(loaded) => {
+            let loaded = repo.load_tree(now_ms()).map_err(HaloError::from_repo);
+            let loaded = loaded.and_then(|loaded| {
+                let quarantined = repo
+                    .store()
+                    .quarantine_count()
+                    .map_err(HaloError::from_store)?;
+                Ok((loaded, quarantined))
+            });
+            match loaded {
+                Ok((loaded, quarantined)) => {
                     let status = CoreStatus {
-                        quarantined: repo.store().quarantine_count().unwrap_or(0),
+                        quarantined,
                         unreadable: loaded.unreadable as u32,
                         newer_schema: loaded.newer_schema as u32,
                     };
@@ -175,7 +183,7 @@ impl HaloCore {
                         store: repo.into_store(),
                         header: current,
                     };
-                    return Err(HaloError::from_repo(e));
+                    return Err(e);
                 }
             }
         }
@@ -188,10 +196,13 @@ impl HaloCore {
         header: &VaultHeader,
         key: VaultKey,
     ) -> Result<KeyHandoff, HaloError> {
-        let handoff = KeyHandoff {
+        let mut handoff = KeyHandoff {
             bytes: key.as_bytes().to_vec(),
         };
-        self.install(header, key)?;
+        if let Err(e) = self.install(header, key) {
+            handoff.zeroize();
+            return Err(e);
+        }
         Ok(handoff)
     }
 }
@@ -225,7 +236,7 @@ impl HaloCore {
         let created = create_vault(&passphrase, kdf);
         passphrase.zeroize();
         let new = created.map_err(HaloError::from_vault)?;
-        let info = NewVaultInfo {
+        let mut info = NewVaultInfo {
             recovery_code: new.recovery_key.display(),
             key: KeyHandoff {
                 bytes: new.key.as_bytes().to_vec(),
@@ -237,11 +248,13 @@ impl HaloCore {
                 Phase::NoVault { store } => store,
                 other => {
                     inner.phase = other;
+                    info.zeroize();
                     return Err(HaloError::invalid("A vault already exists."));
                 }
             };
             if let Err(e) = store.meta_set(META_HEADER, &new.header.to_json()) {
                 inner.phase = Phase::NoVault { store };
+                info.zeroize();
                 return Err(HaloError::from_store(e));
             }
             let repo = Repository::new_verified(store, new.key, new.header.key_id);
