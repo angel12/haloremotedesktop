@@ -12,4 +12,6 @@ pub enum StoreError {
         source: rusqlite::Error,
         backup: Option<PathBuf>,
     },
+    #[error("database schema v{found} is newer than this app supports (v{supported})")]
+    TooNew { found: u32, supported: u32 },
 }

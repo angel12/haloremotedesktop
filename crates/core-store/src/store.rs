@@ -22,6 +22,7 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// Fails with [`StoreError::TooNew`] if the database was written by a newer build.
     pub(crate) fn open_with(path: &Path, migrations: &[&str]) -> Result<Self, StoreError> {
         let mut conn = Connection::open(path)?;
         let current = user_version(&conn)? as usize;
@@ -51,6 +52,12 @@ fn migrate(
     backup: Option<PathBuf>,
 ) -> Result<(), StoreError> {
     let current = user_version(conn)? as usize;
+    if current > migrations.len() {
+        return Err(StoreError::TooNew {
+            found: current as u32,
+            supported: migrations.len() as u32,
+        });
+    }
     for (i, sql) in migrations.iter().enumerate().skip(current) {
         let version = (i + 1) as u32;
         let step = |conn: &mut Connection| -> rusqlite::Result<()> {
@@ -107,6 +114,20 @@ mod tests {
         let s = Store::open_with(&path, &[V1, "CREATE TABLE extra (x INTEGER);"]).unwrap();
         assert_eq!(s.schema_version().unwrap(), 2);
         assert!(path.with_extension("pre-v2.bak").exists());
+    }
+
+    #[test]
+    fn newer_database_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.sqlite");
+        drop(Store::open_with(&path, &[V1, "CREATE TABLE extra (x INTEGER);"]).unwrap());
+        match Store::open_with(&path, &[V1]).err().unwrap() {
+            StoreError::TooNew { found, supported } => {
+                assert_eq!(found, 2);
+                assert_eq!(supported, 1);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]

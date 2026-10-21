@@ -1,3 +1,5 @@
+-- Migrations are frozen once the first TestFlight build ships: never edit a
+-- shipped migration; add a new numbered file instead.
 CREATE TABLE records (
     id             BLOB PRIMARY KEY,
     rtype          TEXT NOT NULL,
