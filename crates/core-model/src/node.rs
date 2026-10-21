@@ -1,0 +1,214 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::inherit::{CredRef, Inheritable};
+use crate::protocol::{Defaults, Protocol, ProtocolSettings};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    pub id: Uuid,
+    /// `None` = top level of the tree.
+    pub parent_id: Option<Uuid>,
+    /// Fractional index among siblings (see `sort_key`).
+    pub sort_key: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub notes: String,
+    pub tags: Vec<String>,
+    /// Unix milliseconds when moved to Trash.
+    pub deleted_at: Option<i64>,
+    pub kind: NodeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NodeKind {
+    Folder(Folder),
+    Host(Host),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Folder {
+    pub defaults: Defaults,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Host {
+    pub address: String,
+    pub credential: CredRef,
+    /// What a double-click opens.
+    pub default_endpoint: Option<Uuid>,
+    pub endpoints: BTreeMap<Uuid, Endpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub id: Uuid,
+    pub label: Option<String>,
+    pub port: Inheritable<u16>,
+    pub address_override: Option<String>,
+    pub credential: CredRef,
+    pub settings: ProtocolSettings,
+}
+
+impl Node {
+    fn new(
+        name: impl Into<String>,
+        parent_id: Option<Uuid>,
+        sort_key: impl Into<String>,
+        kind: NodeKind,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            parent_id,
+            sort_key: sort_key.into(),
+            name: name.into(),
+            icon: None,
+            color: None,
+            notes: String::new(),
+            tags: Vec::new(),
+            deleted_at: None,
+            kind,
+        }
+    }
+
+    pub fn new_folder(
+        name: impl Into<String>,
+        parent_id: Option<Uuid>,
+        sort_key: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            name,
+            parent_id,
+            sort_key,
+            NodeKind::Folder(Folder::default()),
+        )
+    }
+
+    pub fn new_host(
+        name: impl Into<String>,
+        parent_id: Option<Uuid>,
+        sort_key: impl Into<String>,
+        address: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            name,
+            parent_id,
+            sort_key,
+            NodeKind::Host(Host::new(address)),
+        )
+    }
+
+    pub fn is_folder(&self) -> bool {
+        matches!(self.kind, NodeKind::Folder(_))
+    }
+
+    pub fn as_folder(&self) -> Option<&Folder> {
+        match &self.kind {
+            NodeKind::Folder(f) => Some(f),
+            NodeKind::Host(_) => None,
+        }
+    }
+
+    pub fn as_folder_mut(&mut self) -> Option<&mut Folder> {
+        match &mut self.kind {
+            NodeKind::Folder(f) => Some(f),
+            NodeKind::Host(_) => None,
+        }
+    }
+
+    pub fn as_host(&self) -> Option<&Host> {
+        match &self.kind {
+            NodeKind::Host(h) => Some(h),
+            NodeKind::Folder(_) => None,
+        }
+    }
+
+    pub fn as_host_mut(&mut self) -> Option<&mut Host> {
+        match &mut self.kind {
+            NodeKind::Host(h) => Some(h),
+            NodeKind::Folder(_) => None,
+        }
+    }
+}
+
+impl Host {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            credential: CredRef::Inherit,
+            default_endpoint: None,
+            endpoints: BTreeMap::new(),
+        }
+    }
+
+    /// Adds an endpoint; the first one added becomes the default.
+    pub fn add_endpoint(&mut self, endpoint: Endpoint) -> Uuid {
+        let id = endpoint.id;
+        self.endpoints.insert(id, endpoint);
+        if self.default_endpoint.is_none() {
+            self.default_endpoint = Some(id);
+        }
+        id
+    }
+
+    pub fn primary_endpoint(&self) -> Option<&Endpoint> {
+        self.default_endpoint.and_then(|id| self.endpoints.get(&id))
+    }
+}
+
+impl Endpoint {
+    pub fn new(settings: ProtocolSettings) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            label: None,
+            port: Inheritable::Inherit,
+            address_override: None,
+            credential: CredRef::Inherit,
+            settings,
+        }
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        self.settings.protocol()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Protocol;
+
+    #[test]
+    fn first_endpoint_becomes_default() {
+        let mut host = Host::new("10.99.4.21");
+        let ssh = host.add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Ssh)));
+        let vnc = host.add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Vnc)));
+        assert_eq!(host.default_endpoint, Some(ssh));
+        assert_eq!(host.primary_endpoint().unwrap().id, ssh);
+        assert_eq!(host.endpoints[&vnc].protocol(), Protocol::Vnc);
+    }
+
+    #[test]
+    fn host_node_roundtrips_with_two_endpoints() {
+        let mut node = Node::new_host("db01", None, "V", "10.99.4.21");
+        let h = node.as_host_mut().unwrap();
+        h.add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Ssh)));
+        h.add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Vnc)));
+        let json = serde_json::to_string(&node).unwrap();
+        let back: Node = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, node);
+        assert_eq!(back.as_host().unwrap().endpoints.len(), 2);
+    }
+
+    #[test]
+    fn folder_accessors() {
+        let f = Node::new_folder("Prod", None, "V");
+        assert!(f.is_folder());
+        assert!(f.as_host().is_none());
+        assert_eq!(f.as_folder().unwrap().defaults, Defaults::default());
+    }
+}

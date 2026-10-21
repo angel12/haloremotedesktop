@@ -1,4 +1,16 @@
 #![forbid(unsafe_code)]
 
+pub mod credential;
 pub mod inherit;
+pub mod node;
 pub mod protocol;
+pub mod secret;
+
+/// Version of the serialized record payloads produced by this crate.
+pub const SCHEMA_VERSION: u32 = 1;
+
+pub use credential::{Credential, CredentialSecret};
+pub use inherit::{CredRef, Inheritable, Origin, Resolved};
+pub use node::{Endpoint, Folder, Host, Node, NodeKind};
+pub use protocol::*;
+pub use secret::SecretText;
