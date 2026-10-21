@@ -17,6 +17,7 @@ pub struct RecordRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuarantinedRow {
+    pub qid: i64,
     pub id: Uuid,
     pub rtype: String,
     pub schema: u32,
@@ -126,21 +127,36 @@ impl Store {
         Ok(())
     }
 
+    /// Moves a quarantine entry back into `records`. Does not touch the outbox.
+    pub fn unquarantine(&mut self, qid: i64) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO records (id, rtype, schema, envelope, deleted, remote_version)
+             SELECT id, rtype, schema, envelope, deleted, remote_version
+             FROM quarantine WHERE qid = ?1",
+            [qid],
+        )?;
+        tx.execute("DELETE FROM quarantine WHERE qid = ?1", [qid])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn quarantined(&self) -> Result<Vec<QuarantinedRow>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, rtype, schema, envelope, deleted, remote_version, reason, at FROM quarantine ORDER BY at, qid")?;
+            .prepare("SELECT qid, id, rtype, schema, envelope, deleted, remote_version, reason, at FROM quarantine ORDER BY at, qid")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(QuarantinedRow {
-                    id: r.get(0)?,
-                    rtype: r.get(1)?,
-                    schema: r.get(2)?,
-                    envelope: r.get(3)?,
-                    deleted: r.get(4)?,
-                    remote_version: r.get(5)?,
-                    reason: r.get(6)?,
-                    at_ms: r.get(7)?,
+                    qid: r.get(0)?,
+                    id: r.get(1)?,
+                    rtype: r.get(2)?,
+                    schema: r.get(3)?,
+                    envelope: r.get(4)?,
+                    deleted: r.get(5)?,
+                    remote_version: r.get(6)?,
+                    reason: r.get(7)?,
+                    at_ms: r.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -252,6 +268,22 @@ mod tests {
         assert!(q.iter().all(|r| r.id == a.id));
         assert_eq!(q[0].envelope, b"v1");
         assert_eq!(q[1].envelope, b"v2");
+    }
+
+    #[test]
+    fn unquarantine_restores_row() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = row("node", b"payload");
+        s.put_local(&a, 1).unwrap();
+        s.mark_pushed(a.id, "ck-3").unwrap();
+        s.quarantine(a.id, "decrypt: wrong key", 2).unwrap();
+        let qid = s.quarantined().unwrap()[0].qid;
+        s.unquarantine(qid).unwrap();
+        let restored = s.get(a.id).unwrap().unwrap();
+        assert_eq!(restored.envelope, b"payload");
+        assert_eq!(restored.remote_version.as_deref(), Some("ck-3"));
+        assert!(s.quarantined().unwrap().is_empty());
+        assert!(s.outbox(10).unwrap().is_empty());
     }
 
     #[test]

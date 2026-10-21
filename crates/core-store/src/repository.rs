@@ -18,6 +18,8 @@ pub enum RepoError {
     Vault(#[from] VaultError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error("vault key does not match this store")]
+    WrongVaultKey,
 }
 
 #[derive(Debug, Default)]
@@ -42,6 +44,7 @@ fn quarantine_reason(e: &RepoError) -> String {
             j.column()
         ),
         RepoError::Store(_) => "store".to_owned(),
+        RepoError::WrongVaultKey => "wrong vault key".to_owned(),
     }
 }
 
@@ -87,8 +90,15 @@ impl Repository {
     }
 
     /// Decrypts every node. Unreadable rows are quarantined, newer-schema rows skipped.
+    ///
+    /// If every attempted row fails to decrypt and none succeeds, the key is
+    /// assumed wrong: returns [`RepoError::WrongVaultKey`] and quarantines nothing.
     pub fn load_tree(&mut self, now_ms: i64) -> Result<LoadedTree, RepoError> {
         let mut out = LoadedTree::default();
+        // Pass 1: classify every row without mutating the store.
+        let mut failures: Vec<(Uuid, String)> = Vec::new();
+        let mut decrypted = 0usize;
+        let mut decrypt_failures = 0usize;
         for row in self.store.list_by_type(RTYPE_NODE)? {
             if row.deleted {
                 continue;
@@ -98,21 +108,32 @@ impl Repository {
                 continue;
             }
             match self.decrypt::<Node>(&row) {
-                Ok(node) if node.id == row.id => out.tree.upsert(node),
+                Ok(node) if node.id == row.id => {
+                    decrypted += 1;
+                    out.tree.upsert(node);
+                }
                 Ok(_) => {
-                    self.store
-                        .quarantine(row.id, "record id mismatch", now_ms)?;
-                    out.quarantined += 1;
+                    decrypted += 1;
+                    failures.push((row.id, "record id mismatch".to_owned()));
                 }
                 Err(RepoError::Vault(
                     VaultError::UnsupportedVersion(_) | VaultError::WrongKeyId { .. },
                 )) => out.unreadable += 1,
                 Err(e) => {
-                    self.store
-                        .quarantine(row.id, &quarantine_reason(&e), now_ms)?;
-                    out.quarantined += 1;
+                    if matches!(e, RepoError::Vault(VaultError::Decrypt)) {
+                        decrypt_failures += 1;
+                    }
+                    failures.push((row.id, quarantine_reason(&e)));
                 }
             }
+        }
+        if decrypt_failures > 0 && decrypted == 0 {
+            return Err(RepoError::WrongVaultKey);
+        }
+        // Pass 2: quarantine the failures.
+        for (id, reason) in failures {
+            self.store.quarantine(id, &reason, now_ms)?;
+            out.quarantined += 1;
         }
         Ok(out)
     }
@@ -225,8 +246,10 @@ mod tests {
     #[test]
     fn corrupt_record_is_quarantined_not_deleted() {
         let mut r = repo();
-        let (folder, _) = sample_tree();
+        let (folder, host) = sample_tree();
         r.save_node(&folder, 1).unwrap();
+        // An intact row proves the key is right, so the corrupt one is quarantined.
+        r.save_node(&host, 1).unwrap();
         let mut row = r.store().get(folder.id).unwrap().unwrap();
         let last = row.envelope.len() - 1;
         row.envelope[last] ^= 0xFF;
@@ -234,10 +257,28 @@ mod tests {
 
         let loaded = r.load_tree(3).unwrap();
         assert_eq!(loaded.quarantined, 1);
-        assert!(loaded.tree.is_empty());
+        assert_eq!(loaded.tree.len(), 1);
+        assert!(loaded.tree.get(host.id).is_some());
         let q = r.store().quarantined().unwrap();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].id, folder.id);
+    }
+
+    #[test]
+    fn wrong_key_quarantines_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.sqlite");
+        let (folder, host) = sample_tree();
+        {
+            let mut a = Repository::new(Store::open(&path).unwrap(), VaultKey::generate(), 1);
+            a.save_node(&folder, 1).unwrap();
+            a.save_node(&host, 2).unwrap();
+        }
+        let mut b = Repository::new(Store::open(&path).unwrap(), VaultKey::generate(), 1);
+        assert!(matches!(b.load_tree(3), Err(RepoError::WrongVaultKey)));
+        assert!(b.store().quarantined().unwrap().is_empty());
+        assert!(b.store().get(folder.id).unwrap().is_some());
+        assert!(b.store().get(host.id).unwrap().is_some());
     }
 
     #[test]
