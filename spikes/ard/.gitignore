@@ -1,0 +1,6 @@
+/target/
+# frame.png shows the user's real screen — never commit it.
+frame.png
+*.png
+# never commit any copied credentials
+.env

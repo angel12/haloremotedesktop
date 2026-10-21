@@ -1,0 +1,20 @@
+# Throwaway spike 2 — NOT part of the Halo workspace, never merged or pushed.
+# Empty [workspace] makes this crate independent of the repo root workspace.
+[workspace]
+
+[package]
+name = "ard-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+num-bigint = "0.4"
+num-traits = "0.2"
+rand = "0.8"
+md-5 = "0.10"
+aes = "0.8"
+des = "0.8"
+cipher = "0.4"
+flate2 = "1"
+png = "0.17"
