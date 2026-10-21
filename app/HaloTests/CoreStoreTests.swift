@@ -119,6 +119,33 @@ final class CoreStoreTests: XCTestCase {
         let message = presentableMessage(KeychainError(status: -34018))
         XCTAssertTrue(message.contains("Keychain error -34018"), message)
     }
+
+    func testChangePassphraseAndRegenerateRecovery() async throws {
+        let store = try await TestVault.unlockedStore(passphrase: "old")
+        try await store.changePassphrase(old: "old", new: "new")
+        let code = try await store.regenerateRecoveryKey(passphrase: "new")
+        XCTAssertEqual(code.count, 34)
+        do {
+            _ = try await store.regenerateRecoveryKey(passphrase: "wrong")
+            XCTFail("expected an error")
+        } catch let error as HaloError {
+            XCTAssertEqual(error.kind, .wrongPassphrase)
+        }
+        store.lock()
+        let unlocked = await store.unlockWithRecovery(code)
+        XCTAssertTrue(unlocked)
+    }
+
+    func testExportsWriteFiles() async throws {
+        let store = try await TestVault.unlockedStore()
+        let q = try store.exportQuarantine()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: q.path(percentEncoded: false)))
+        let d = try store.diagnosticsReport()
+        let lines = try String(contentsOf: d, encoding: .utf8).components(separatedBy: "\n")
+        XCTAssertTrue(lines.contains("Unreadable items: 0"))
+        XCTAssertTrue(lines.contains("Items needing a newer version: 0"))
+        XCTAssertTrue(lines.contains("Vault: unlocked"))
+    }
 }
 
 /// Every save fails, as on a Mac build without a keychain access group.

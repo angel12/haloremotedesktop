@@ -1,0 +1,175 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @Environment(CoreStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var autoLock = 300
+    @State private var quarantineURL: URL?
+    @State private var diagnosticsURL: URL?
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Security") {
+                    Picker("Auto-lock", selection: $autoLock) {
+                        ForEach(AutoLock.choices.filter(isAvailable), id: \.self) { Text(label(for: $0)).tag($0) }
+                    }
+                    .accessibilityIdentifier("autoLockPicker")
+                    NavigationLink("Change Passphrase") { ChangePassphraseView() }
+                        .accessibilityIdentifier("changePassphrase")
+                    NavigationLink("Regenerate Recovery Key") { RegenerateRecoveryView() }
+                        .accessibilityIdentifier("regenerateRecovery")
+                }
+                Section("Diagnostics") {
+                    LabeledContent("Unreadable items", value: "\(store.status.quarantined)")
+                    if let quarantineURL {
+                        ShareLink("Share unreadable items", item: quarantineURL)
+                    } else {
+                        Button("Export Unreadable Items…") { run { quarantineURL = try store.exportQuarantine() } }
+                            .disabled(store.status.quarantined == 0)
+                            .accessibilityIdentifier("exportQuarantine")
+                    }
+                    if let diagnosticsURL {
+                        ShareLink("Share diagnostics", item: diagnosticsURL)
+                    } else {
+                        Button("Export Diagnostics…") { run { diagnosticsURL = try store.diagnosticsReport() } }
+                            .accessibilityIdentifier("exportDiagnostics")
+                    }
+                }
+                Section("Snapshots") {
+                    Text("Automatic local snapshots arrive in a later update.").foregroundStyle(.secondary)
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.accessibilityIdentifier("settingsDone")
+                }
+            }
+            .onAppear { autoLock = store.autoLock.timeoutSeconds }
+            .onChange(of: autoLock) { _, new in store.autoLock.timeoutSeconds = new }
+        }
+    }
+
+    private func isAvailable(_ seconds: Int) -> Bool {
+        #if os(iOS)
+        return seconds != AutoLock.never
+        #else
+        return true
+        #endif
+    }
+
+    private func label(for seconds: Int) -> String {
+        switch seconds {
+        case AutoLock.never: "Never"
+        case 0: "Immediately"
+        case 60: "After 1 minute"
+        case 3600: "After 1 hour"
+        default: "After \(seconds / 60) minutes"
+        }
+    }
+
+    private func run(_ body: () throws -> Void) {
+        do { try body(); error = nil } catch { self.error = presentableMessage(error) }
+    }
+}
+
+/// A button that runs a slow async action, shows a spinner while it runs and reports a
+/// failure through `error`, leaving the surrounding form editable so the user can retry.
+struct AsyncActionButton: View {
+    let title: String
+    let identifier: String
+    var disabled = false
+    @Binding var error: String?
+    let action: () async throws -> Void
+    @State private var working = false
+
+    var body: some View {
+        Button {
+            Task {
+                working = true
+                error = nil
+                defer { working = false }
+                do { try await action() } catch { self.error = presentableMessage(error) }
+            }
+        } label: {
+            if working { ProgressView() } else { Text(title) }
+        }
+        .disabled(disabled || working)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+struct ChangePassphraseView: View {
+    @Environment(CoreStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var old = ""
+    @State private var new = ""
+    @State private var confirm = ""
+    @State private var error: String?
+
+    var body: some View {
+        Form {
+            SecureField("Current passphrase", text: $old).accessibilityIdentifier("oldPassphrase")
+            SecureField("New passphrase", text: $new).accessibilityIdentifier("newPassphrase")
+            SecureField("Confirm new passphrase", text: $confirm).accessibilityIdentifier("confirmNewPassphrase")
+            if !confirm.isEmpty && new != confirm { Text("The new passphrases don't match.").foregroundStyle(.red) }
+            if let error { Text(error).foregroundStyle(.red) }
+            AsyncActionButton(
+                title: "Change Passphrase",
+                identifier: "savePassphrase",
+                disabled: old.isEmpty || new.isEmpty || new != confirm,
+                error: $error
+            ) {
+                try await store.changePassphrase(old: old, new: new)
+                dismiss()
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Change Passphrase")
+    }
+}
+
+struct RegenerateRecoveryView: View {
+    @Environment(CoreStore.self) private var store
+    @State private var passphrase = ""
+    @State private var code: String?
+    @State private var error: String?
+
+    var body: some View {
+        Form {
+            if let code {
+                Section {
+                    Text(code)
+                        .font(.system(.title3, design: .monospaced).bold())
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("newRecoveryCode")
+                    ShareLink("Share or save…", item: code)
+                } footer: {
+                    Text("Your old Recovery Key no longer works. Save this one now: Halo can't show it again.")
+                }
+            } else {
+                Section {
+                    SecureField("Passphrase", text: $passphrase).accessibilityIdentifier("regeneratePassphrase")
+                    AsyncActionButton(
+                        title: "Create New Recovery Key",
+                        identifier: "regenerateSubmit",
+                        disabled: passphrase.isEmpty,
+                        error: $error
+                    ) {
+                        code = try await store.regenerateRecoveryKey(passphrase: passphrase)
+                        passphrase = ""
+                    }
+                } footer: {
+                    Text("This replaces your current Recovery Key.")
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Recovery Key")
+    }
+}

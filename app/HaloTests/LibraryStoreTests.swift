@@ -4,11 +4,7 @@ import XCTest
 @MainActor
 final class LibraryStoreTests: XCTestCase {
     private func unlockedLibrary() async throws -> (CoreStore, LibraryStore) {
-        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString).path(percentEncoded: false)
-        let store = CoreStore(core: try HaloCore.open(dataDir: dir), keyStore: EphemeralKeyStore())
-        await store.start()
-        await store.createVault(passphrase: "pw")
-        store.confirmRecoveryKeySaved()
+        let store = try await TestVault.unlockedStore()
         let library = try XCTUnwrap(store.library)
         return (store, library)
     }

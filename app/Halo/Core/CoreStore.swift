@@ -179,6 +179,52 @@ final class CoreStore {
         }
     }
 
+    // MARK: Settings
+
+    private var unlockedCore: HaloCore {
+        get throws {
+            guard let core, phase == .unlocked else {
+                throw HaloError.Failed(kind: .locked, message: "The vault is locked.", retryable: false)
+            }
+            return core
+        }
+    }
+
+    func changePassphrase(old: String, new: String) async throws {
+        let core = try unlockedCore
+        try await Task.detached { try core.changePassphrase(old: old, new: new) }.value
+    }
+
+    func regenerateRecoveryKey(passphrase: String) async throws -> String {
+        let core = try unlockedCore
+        return try await Task.detached { try core.regenerateRecoveryKey(passphrase: passphrase) }.value
+    }
+
+    /// Writes unreadable records (still encrypted) to a temporary file for sharing.
+    func exportQuarantine() throws -> URL {
+        let core = try unlockedCore
+        let url = FileManager.default.temporaryDirectory.appending(path: "halo-unreadable-items.jsonl")
+        _ = try core.exportQuarantine(path: url.path(percentEncoded: false))
+        return url
+    }
+
+    /// A plain-text report with no addresses or secrets.
+    func diagnosticsReport() throws -> URL {
+        let info = Bundle.main.infoDictionary
+        let version = "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))"
+        let report = """
+        Halo diagnostics
+        App version: \(version)
+        OS: \(ProcessInfo.processInfo.operatingSystemVersionString)
+        Vault: \(phase == .unlocked ? "unlocked" : "locked")
+        Unreadable items: \(status.quarantined)
+        Items needing a newer version: \(status.unreadable + status.newerSchema)
+        """
+        let url = FileManager.default.temporaryDirectory.appending(path: "halo-diagnostics.txt")
+        try report.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
     // MARK: Private
 
     private static let biometricsUnavailable =
