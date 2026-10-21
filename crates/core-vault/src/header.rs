@@ -2,6 +2,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -73,6 +74,14 @@ fn random_salt() -> [u8; 16] {
     salt
 }
 
+/// NFC-normalizes a passphrase so visually identical input from different
+/// keyboards or platforms derives the same key.
+fn normalize(passphrase: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(passphrase.len()));
+    out.extend(passphrase.nfc());
+    out
+}
+
 fn derive_kek(secret: &[u8], salt: &[u8; 16], kdf: KdfParams) -> Result<VaultKey, VaultError> {
     kdf.validate()?;
     let params = Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
@@ -120,6 +129,7 @@ pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultE
     let vault_id = Uuid::new_v4();
     let passphrase_salt = random_salt();
     let recovery_salt = random_salt();
+    let passphrase = normalize(passphrase);
     let pkek = derive_kek(passphrase.as_bytes(), &passphrase_salt, kdf)?;
     let rkek = derive_kek(recovery_key.as_bytes(), &recovery_salt, kdf)?;
     let header = VaultHeader {
@@ -140,6 +150,7 @@ pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultE
 
 impl VaultHeader {
     pub fn unlock_with_passphrase(&self, passphrase: &str) -> Result<VaultKey, VaultError> {
+        let passphrase = normalize(passphrase);
         let kek = derive_kek(passphrase.as_bytes(), &self.passphrase_salt, self.kdf)?;
         unwrap(
             &kek,
@@ -167,6 +178,7 @@ impl VaultHeader {
     ) -> Result<VaultHeader, VaultError> {
         let mut next = self.clone();
         next.passphrase_salt = random_salt();
+        let new_passphrase = normalize(new_passphrase);
         let kek = derive_kek(new_passphrase.as_bytes(), &next.passphrase_salt, next.kdf)?;
         next.wrapped_by_passphrase = wrap(&kek, next.vault_id, RT_WRAP_PASSPHRASE, key)?;
         Ok(next)
@@ -230,6 +242,13 @@ mod tests {
         assert_eq!(h2.wrapped_by_recovery, v.header.wrapped_by_recovery);
         assert_eq!(h2.vault_id, v.header.vault_id);
         assert_ne!(h2.passphrase_salt, v.header.passphrase_salt);
+    }
+
+    #[test]
+    fn nfc_and_nfd_passphrases_are_equivalent() {
+        let v = create_vault("caf\u{e9}", KDF).unwrap();
+        let k = v.header.unlock_with_passphrase("cafe\u{301}").unwrap();
+        assert_eq!(k.as_bytes(), v.key.as_bytes());
     }
 
     #[test]

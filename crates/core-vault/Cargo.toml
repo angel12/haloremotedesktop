@@ -15,3 +15,4 @@ chacha20poly1305.workspace = true
 argon2.workspace = true
 rand.workspace = true
 data-encoding.workspace = true
+unicode-normalization.workspace = true
