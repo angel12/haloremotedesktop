@@ -318,6 +318,24 @@ impl VaultHeader {
         Ok(next)
     }
 
+    /// Replaces the Recovery Key. Requires the passphrase; the passphrase wrap is unchanged.
+    pub fn regenerate_recovery(
+        &self,
+        passphrase: &str,
+        kdf: KdfParams,
+    ) -> Result<(VaultHeader, RecoveryKey), VaultError> {
+        kdf.check_create()?;
+        let key = self.unlock_with_passphrase(passphrase)?;
+        let recovery_key = RecoveryKey::generate();
+        let mut next = self.clone();
+        next.recovery_salt = random_salt();
+        next.recovery_kdf = kdf;
+        let rkek = derive_kek(recovery_key.as_bytes(), &next.recovery_salt, kdf)?;
+        next.wrapped_by_recovery = wrap(&rkek, next.vault_id, RT_WRAP_RECOVERY, &key)?;
+        next.seal_check(&key)?;
+        Ok((next, recovery_key))
+    }
+
     pub fn to_json(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("header always serializes")
     }
@@ -457,6 +475,47 @@ mod tests {
         assert_eq!(
             spliced.unlock_with_passphrase("new").unwrap_err(),
             VaultError::WrongVaultKey
+        );
+    }
+
+    #[test]
+    fn regenerate_recovery_replaces_only_the_recovery_wrap() {
+        let v = create_vault("pw", KDF).unwrap();
+        let (h2, new_code) = v.header.regenerate_recovery("pw", KDF).unwrap();
+        assert_eq!(h2.wrapped_by_passphrase, v.header.wrapped_by_passphrase);
+        assert_ne!(h2.recovery_salt, v.header.recovery_salt);
+        h2.verify_key(&v.key).unwrap();
+        let typed = RecoveryKey::parse(&new_code.display()).unwrap();
+        assert_eq!(
+            h2.unlock_with_recovery(&typed).unwrap().as_bytes(),
+            v.key.as_bytes()
+        );
+        let old = RecoveryKey::parse(&v.recovery_key.display()).unwrap();
+        assert_eq!(
+            h2.unlock_with_recovery(&old).unwrap_err(),
+            VaultError::BadSecret
+        );
+        assert_eq!(
+            h2.unlock_with_passphrase("pw").unwrap().as_bytes(),
+            v.key.as_bytes()
+        );
+    }
+
+    #[test]
+    fn regenerate_recovery_checks_passphrase_and_kdf() {
+        let v = create_vault("pw", KDF).unwrap();
+        assert_eq!(
+            v.header.regenerate_recovery("nope", KDF).err().unwrap(),
+            VaultError::BadSecret
+        );
+        let weak = KdfParams {
+            m_cost_kib: 16,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        assert_eq!(
+            v.header.regenerate_recovery("pw", weak).err().unwrap(),
+            VaultError::WeakKdf
         );
     }
 
