@@ -33,6 +33,21 @@ pub struct LoadedTree {
     pub unreadable: usize,
 }
 
+#[derive(Debug, Default)]
+pub struct LoadedCredentials {
+    pub credentials: Vec<Credential>,
+    pub quarantined: usize,
+    pub newer_schema: usize,
+    pub unreadable: usize,
+}
+
+#[derive(Debug, Default)]
+struct LoadCounts {
+    quarantined: usize,
+    newer_schema: usize,
+    unreadable: usize,
+}
+
 /// Quarantine reason that never embeds decrypted data.
 fn quarantine_reason(e: &RepoError) -> String {
     match e {
@@ -118,23 +133,69 @@ impl Repository {
     /// none succeeds, the key is assumed wrong (the guard is skipped for keys
     /// verified against the vault header): returns [`RepoError::WrongVaultKey`] and quarantines nothing.
     pub fn load_tree(&mut self, now_ms: i64) -> Result<LoadedTree, RepoError> {
-        let mut out = LoadedTree::default();
+        let (nodes, counts) = self.load_rows::<Node>(RTYPE_NODE, now_ms, |n| n.id)?;
+        let mut tree = Tree::new();
+        for node in nodes {
+            tree.upsert(node);
+        }
+        Ok(LoadedTree {
+            tree,
+            quarantined: counts.quarantined,
+            newer_schema: counts.newer_schema,
+            unreadable: counts.unreadable,
+        })
+    }
+
+    /// Decrypts every live credential, with the same rules as [`Self::load_tree`].
+    pub fn load_credentials(&mut self, now_ms: i64) -> Result<LoadedCredentials, RepoError> {
+        let (credentials, counts) =
+            self.load_rows::<Credential>(RTYPE_CREDENTIAL, now_ms, |c| c.id)?;
+        Ok(LoadedCredentials {
+            credentials,
+            quarantined: counts.quarantined,
+            newer_schema: counts.newer_schema,
+            unreadable: counts.unreadable,
+        })
+    }
+
+    /// Replaces a record with a sync tombstone (empty envelope, `deleted = true`) and queues it.
+    pub fn delete_record(&mut self, id: Uuid, rtype: &str, now_ms: i64) -> Result<(), RepoError> {
+        let row = RecordRow {
+            id,
+            rtype: rtype.to_owned(),
+            schema: SCHEMA_VERSION,
+            envelope: Vec::new(),
+            deleted: true,
+            remote_version: None,
+        };
+        self.store.put_local(&row, now_ms)?;
+        Ok(())
+    }
+
+    fn load_rows<T: DeserializeOwned>(
+        &mut self,
+        rtype: &str,
+        now_ms: i64,
+        id_of: fn(&T) -> Uuid,
+    ) -> Result<(Vec<T>, LoadCounts), RepoError> {
+        let mut counts = LoadCounts::default();
+        let mut items = Vec::new();
         // Pass 1: classify every row without mutating the store.
         let mut failures: Vec<(Uuid, String)> = Vec::new();
         let mut decrypted = 0usize;
         let mut decrypt_failures = 0usize;
-        for row in self.store.list_by_type(RTYPE_NODE)? {
+        for row in self.store.list_by_type(rtype)? {
             if row.deleted {
                 continue;
             }
             if row.schema > SCHEMA_VERSION {
-                out.newer_schema += 1;
+                counts.newer_schema += 1;
                 continue;
             }
-            match self.decrypt::<Node>(&row) {
-                Ok(node) if node.id == row.id => {
+            match self.decrypt::<T>(&row) {
+                Ok(item) if id_of(&item) == row.id => {
                     decrypted += 1;
-                    out.tree.upsert(node);
+                    items.push(item);
                 }
                 Ok(_) => {
                     decrypted += 1;
@@ -142,7 +203,7 @@ impl Repository {
                 }
                 Err(RepoError::Vault(
                     VaultError::UnsupportedVersion(_) | VaultError::WrongKeyId { .. },
-                )) => out.unreadable += 1,
+                )) => counts.unreadable += 1,
                 Err(e) => {
                     match &e {
                         RepoError::Vault(VaultError::Decrypt) => decrypt_failures += 1,
@@ -160,9 +221,9 @@ impl Repository {
         // Pass 2: quarantine the failures.
         for (id, reason) in failures {
             self.store.quarantine(id, &reason, now_ms)?;
-            out.quarantined += 1;
+            counts.quarantined += 1;
         }
-        Ok(out)
+        Ok((items, counts))
     }
 
     fn put<T: Serialize>(
@@ -481,5 +542,67 @@ mod key_verification_tests {
             Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
         let store = r.into_store();
         assert_eq!(store.quarantine_count().unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod delete_and_credential_tests {
+    use super::*;
+    use halo_core_model::{CredentialSecret, SecretText};
+
+    fn cred(name: &str) -> Credential {
+        Credential {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            username: "admin".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new("pw"),
+            },
+        }
+    }
+
+    #[test]
+    fn delete_record_tombstones_and_queues() {
+        let mut r =
+            Repository::new_verified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
+        let node = Node::new_folder("Prod", None, "V");
+        r.save_node(&node, 1).unwrap();
+        r.store_mut().mark_pushed(node.id, "v1").unwrap();
+        r.delete_record(node.id, RTYPE_NODE, 2).unwrap();
+        let row = r.store().get(node.id).unwrap().unwrap();
+        assert!(row.deleted);
+        assert!(row.envelope.is_empty());
+        assert_eq!(row.remote_version.as_deref(), Some("v1"));
+        assert_eq!(r.store().outbox(10).unwrap(), vec![node.id]);
+        assert!(r.load_tree(3).unwrap().tree.is_empty());
+    }
+
+    #[test]
+    fn load_credentials_returns_live_credentials() {
+        let mut r =
+            Repository::new_verified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
+        let (a, b) = (cred("a"), cred("b"));
+        r.save_credential(&a, 1).unwrap();
+        r.save_credential(&b, 2).unwrap();
+        r.delete_record(b.id, RTYPE_CREDENTIAL, 3).unwrap();
+        let loaded = r.load_credentials(4).unwrap();
+        assert_eq!(loaded.credentials, vec![a]);
+        assert_eq!(loaded.quarantined, 0);
+    }
+
+    #[test]
+    fn corrupt_credential_is_quarantined() {
+        let mut r =
+            Repository::new_verified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
+        let a = cred("a");
+        r.save_credential(&a, 1).unwrap();
+        let mut row = r.store().get(a.id).unwrap().unwrap();
+        let last = row.envelope.len() - 1;
+        row.envelope[last] ^= 0xFF;
+        r.store_mut().put_local(&row, 2).unwrap();
+        let loaded = r.load_credentials(3).unwrap();
+        assert!(loaded.credentials.is_empty());
+        assert_eq!(loaded.quarantined, 1);
     }
 }
