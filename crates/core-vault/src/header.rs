@@ -1,0 +1,241 @@
+use argon2::{Algorithm, Argon2, Params, Version};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::envelope::{open, seal, Envelope, RecordAad};
+use crate::{RecoveryKey, VaultError, VaultKey};
+
+const RT_WRAP_PASSPHRASE: &str = "vault-key/passphrase";
+const RT_WRAP_RECOVERY: &str = "vault-key/recovery";
+/// key_id used for the wrapping envelopes themselves.
+const WRAP_KEY_ID: u32 = 0;
+/// key_id of the first Vault Key; records are sealed with this.
+const FIRST_KEY_ID: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KdfParams {
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+impl KdfParams {
+    pub const DEFAULT: KdfParams = KdfParams {
+        m_cost_kib: 64 * 1024,
+        t_cost: 3,
+        p_cost: 1,
+    };
+    /// Fast and insecure. Tests only.
+    pub const INSECURE_FOR_TESTS: KdfParams = KdfParams {
+        m_cost_kib: 8,
+        t_cost: 1,
+        p_cost: 1,
+    };
+}
+
+/// Synced record holding the Vault Key wrapped two ways.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultHeader {
+    pub vault_id: Uuid,
+    pub key_id: u32,
+    pub kdf: KdfParams,
+    pub passphrase_salt: [u8; 16],
+    pub recovery_salt: [u8; 16],
+    pub wrapped_by_passphrase: Vec<u8>,
+    pub wrapped_by_recovery: Vec<u8>,
+}
+
+pub struct NewVault {
+    pub key: VaultKey,
+    pub header: VaultHeader,
+    pub recovery_key: RecoveryKey,
+}
+
+fn random_salt() -> [u8; 16] {
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    salt
+}
+
+fn derive_kek(secret: &[u8], salt: &[u8; 16], kdf: KdfParams) -> Result<VaultKey, VaultError> {
+    let params = Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
+        .map_err(|e| VaultError::Kdf(e.to_string()))?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(secret, salt, &mut out[..])
+        .map_err(|e| VaultError::Kdf(e.to_string()))?;
+    Ok(VaultKey::from_bytes(*out))
+}
+
+fn wrap_aad(vault_id: Uuid, rtype: &str) -> RecordAad<'_> {
+    RecordAad {
+        record_id: vault_id,
+        record_type: rtype,
+        schema_version: 1,
+    }
+}
+
+fn wrap(kek: &VaultKey, vault_id: Uuid, rtype: &str, vk: &VaultKey) -> Result<Vec<u8>, VaultError> {
+    Ok(seal(kek, WRAP_KEY_ID, &wrap_aad(vault_id, rtype), vk.as_bytes())?.to_bytes())
+}
+
+fn unwrap(
+    kek: &VaultKey,
+    vault_id: Uuid,
+    rtype: &str,
+    wrapped: &[u8],
+) -> Result<VaultKey, VaultError> {
+    let env = Envelope::from_bytes(wrapped)?;
+    let plain = open(kek, WRAP_KEY_ID, &wrap_aad(vault_id, rtype), &env).map_err(|e| match e {
+        VaultError::Decrypt => VaultError::BadSecret,
+        other => other,
+    })?;
+    let bytes: [u8; 32] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| VaultError::Malformed)?;
+    Ok(VaultKey::from_bytes(bytes))
+}
+
+pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultError> {
+    let key = VaultKey::generate();
+    let recovery_key = RecoveryKey::generate();
+    let vault_id = Uuid::new_v4();
+    let passphrase_salt = random_salt();
+    let recovery_salt = random_salt();
+    let pkek = derive_kek(passphrase.as_bytes(), &passphrase_salt, kdf)?;
+    let rkek = derive_kek(recovery_key.as_bytes(), &recovery_salt, kdf)?;
+    let header = VaultHeader {
+        vault_id,
+        key_id: FIRST_KEY_ID,
+        kdf,
+        passphrase_salt,
+        recovery_salt,
+        wrapped_by_passphrase: wrap(&pkek, vault_id, RT_WRAP_PASSPHRASE, &key)?,
+        wrapped_by_recovery: wrap(&rkek, vault_id, RT_WRAP_RECOVERY, &key)?,
+    };
+    Ok(NewVault {
+        key,
+        header,
+        recovery_key,
+    })
+}
+
+impl VaultHeader {
+    pub fn unlock_with_passphrase(&self, passphrase: &str) -> Result<VaultKey, VaultError> {
+        let kek = derive_kek(passphrase.as_bytes(), &self.passphrase_salt, self.kdf)?;
+        unwrap(
+            &kek,
+            self.vault_id,
+            RT_WRAP_PASSPHRASE,
+            &self.wrapped_by_passphrase,
+        )
+    }
+
+    pub fn unlock_with_recovery(&self, recovery_key: &RecoveryKey) -> Result<VaultKey, VaultError> {
+        let kek = derive_kek(recovery_key.as_bytes(), &self.recovery_salt, self.kdf)?;
+        unwrap(
+            &kek,
+            self.vault_id,
+            RT_WRAP_RECOVERY,
+            &self.wrapped_by_recovery,
+        )
+    }
+
+    /// Re-wraps the existing Vault Key under a new passphrase. Records are untouched.
+    pub fn change_passphrase(
+        &self,
+        key: &VaultKey,
+        new_passphrase: &str,
+    ) -> Result<VaultHeader, VaultError> {
+        let mut next = self.clone();
+        next.passphrase_salt = random_salt();
+        let kek = derive_kek(new_passphrase.as_bytes(), &next.passphrase_salt, next.kdf)?;
+        next.wrapped_by_passphrase = wrap(&kek, next.vault_id, RT_WRAP_PASSPHRASE, key)?;
+        Ok(next)
+    }
+
+    pub fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("header always serializes")
+    }
+
+    pub fn from_json(bytes: &[u8]) -> Result<Self, VaultError> {
+        serde_json::from_slice(bytes).map_err(|_| VaultError::Malformed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KDF: KdfParams = KdfParams::INSECURE_FOR_TESTS;
+
+    #[test]
+    fn passphrase_unlocks_same_key() {
+        let v = create_vault("correct horse", KDF).unwrap();
+        let k = v.header.unlock_with_passphrase("correct horse").unwrap();
+        assert_eq!(k.as_bytes(), v.key.as_bytes());
+        assert_eq!(v.header.key_id, 1);
+    }
+
+    #[test]
+    fn wrong_passphrase_is_bad_secret() {
+        let v = create_vault("correct horse", KDF).unwrap();
+        assert_eq!(
+            v.header.unlock_with_passphrase("wrong").unwrap_err(),
+            VaultError::BadSecret
+        );
+    }
+
+    #[test]
+    fn recovery_key_unlocks_same_key() {
+        let v = create_vault("pw", KDF).unwrap();
+        let typed = RecoveryKey::parse(&v.recovery_key.display()).unwrap();
+        let k = v.header.unlock_with_recovery(&typed).unwrap();
+        assert_eq!(k.as_bytes(), v.key.as_bytes());
+    }
+
+    #[test]
+    fn change_passphrase_rewraps_only() {
+        let v = create_vault("old", KDF).unwrap();
+        let h2 = v.header.change_passphrase(&v.key, "new").unwrap();
+        assert_eq!(
+            h2.unlock_with_passphrase("old").unwrap_err(),
+            VaultError::BadSecret
+        );
+        assert_eq!(
+            h2.unlock_with_passphrase("new").unwrap().as_bytes(),
+            v.key.as_bytes()
+        );
+        // Recovery path and identity are unchanged.
+        assert_eq!(h2.wrapped_by_recovery, v.header.wrapped_by_recovery);
+        assert_eq!(h2.vault_id, v.header.vault_id);
+        assert_ne!(h2.passphrase_salt, v.header.passphrase_salt);
+    }
+
+    #[test]
+    fn header_json_roundtrip() {
+        let v = create_vault("pw", KDF).unwrap();
+        let back = VaultHeader::from_json(&v.header.to_json()).unwrap();
+        assert_eq!(back, v.header);
+        assert_eq!(
+            VaultHeader::from_json(b"{nope").unwrap_err(),
+            VaultError::Malformed
+        );
+    }
+
+    #[test]
+    fn default_kdf_matches_spec() {
+        assert_eq!(
+            KdfParams::DEFAULT,
+            KdfParams {
+                m_cost_kib: 65536,
+                t_cost: 3,
+                p_cost: 1
+            }
+        );
+    }
+}
