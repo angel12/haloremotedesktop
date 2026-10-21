@@ -92,7 +92,7 @@ fn opt_id(s: Option<String>) -> Result<Option<Uuid>, HaloError> {
     s.as_deref().map(parse_id).transpose()
 }
 
-fn clean(text: &str, empty_message: &str) -> Result<String, HaloError> {
+pub(crate) fn clean(text: &str, empty_message: &str) -> Result<String, HaloError> {
     let t = text.trim();
     if t.is_empty() {
         Err(HaloError::invalid(empty_message))

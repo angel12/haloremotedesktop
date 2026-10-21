@@ -236,7 +236,6 @@ impl HaloCore {
     }
 
     /// Runs a query against the unlocked vault.
-    #[allow(dead_code)] // first used in Task 5; remove this allow in Task 7
     pub(crate) fn read<R>(
         &self,
         f: impl FnOnce(&Tree, &BTreeMap<Uuid, Credential>) -> Result<R, HaloError>,
@@ -250,7 +249,6 @@ impl HaloCore {
     }
 
     /// Runs a command against the unlocked vault, then notifies (lock released).
-    #[allow(dead_code)] // first used in Task 5; remove this allow in Task 7
     pub(crate) fn write<R>(
         &self,
         f: impl FnOnce(

@@ -48,12 +48,10 @@ impl HaloError {
         Self::new(ErrorKind::Invalid, message, false)
     }
 
-    #[allow(dead_code)] // first used in Task 5; remove this allow in Task 7
     pub(crate) fn not_found() -> Self {
         Self::new(ErrorKind::NotFound, "That item no longer exists.", false)
     }
 
-    #[allow(dead_code)] // first used in Task 7; remove this allow in Task 7
     pub(crate) fn in_use(message: String) -> Self {
         Self::new(ErrorKind::InUse, message, false)
     }
