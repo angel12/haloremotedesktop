@@ -136,17 +136,14 @@ impl Tree {
         out
     }
 
-    /// Top-level Trash entries: trashed nodes whose parent isn't itself trashed.
+    /// Top-level Trash entries: trashed nodes with no trashed ancestor. A node
+    /// whose parent is missing still counts as top-level.
     pub fn trashed(&self) -> Vec<&Node> {
         let mut out: Vec<&Node> = self
             .nodes
             .values()
             .filter(|n| n.deleted_at.is_some())
-            .filter(|n| {
-                n.parent_id
-                    .and_then(|p| self.nodes.get(&p))
-                    .map_or(true, |p| p.deleted_at.is_none())
-            })
+            .filter(|n| self.ancestors(n.id).iter().all(|a| a.deleted_at.is_none()))
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         out
@@ -230,6 +227,25 @@ mod tests {
 
     fn folder(name: &str, parent: Option<Uuid>, key: &str) -> Node {
         Node::new_folder(name, parent, key)
+    }
+
+    #[test]
+    fn trashed_skips_entries_under_a_trashed_ancestor() {
+        let mut t = Tree::new();
+        let mut a = folder("a", None, "V");
+        a.deleted_at = Some(2);
+        let b = folder("b", Some(a.id), "V");
+        let mut h = Node::new_host("h", Some(b.id), "V", "10.0.0.1");
+        h.deleted_at = Some(1);
+        let mut lost = Node::new_host("lost", Some(Uuid::new_v4()), "V", "10.0.0.2");
+        lost.deleted_at = Some(1);
+        let (a_id, lost_id) = (a.id, lost.id);
+        t.upsert(a);
+        t.upsert(b);
+        t.upsert(h);
+        t.upsert(lost);
+        let ids: Vec<Uuid> = t.trashed().iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![a_id, lost_id], "nested h is covered by a");
     }
 
     #[test]

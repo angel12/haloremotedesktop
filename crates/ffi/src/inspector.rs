@@ -74,6 +74,7 @@ pub enum FieldKind {
     },
     Resolution,
     Tags,
+    /// The `credential` field. Change it with `set_credential`, not `set_field`.
     Credential,
 }
 
@@ -853,7 +854,7 @@ fn folder_protocol_model(
             tree,
             credentials,
             own_cred,
-            tree.resolve_protocol_credential_under(node.parent_id, own_cred, p),
+            tree.resolve_protocol_credential_under(folder_id, p),
         ),
     ];
     Ok(InspectorModel {
@@ -1303,6 +1304,57 @@ mod tests {
             )),
             ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn folder_protocol_credential_falls_back_to_the_folders_own_generic() {
+        let f = fx();
+        let cred =
+            f.c.create_credential(crate::credentials::CredentialInput {
+                name: "k".into(),
+                username: "root".into(),
+                domain: None,
+                secret: crate::credentials::SecretInput::Password {
+                    password: "pw".into(),
+                },
+            })
+            .unwrap();
+        f.c.set_credential(
+            Target::Node {
+                id: f.folder.clone(),
+            },
+            CredChoice::Saved { id: cred.clone() },
+        )
+        .unwrap();
+        let expected_value = FieldValue::Credential {
+            choice: CredChoice::Saved { id: cred.clone() },
+            name: Some("k".into()),
+        };
+        let expected_origin = OriginModel::Folder {
+            id: f.folder.clone(),
+            name: "Prod".into(),
+        };
+        let ep = Target::Endpoint {
+            host: f.host.clone(),
+            endpoint: f.ssh.clone(),
+        };
+        let c = field(&f.c.inspector(ep).unwrap(), "credential").clone();
+        assert_eq!(c.value, expected_value);
+        assert_eq!(c.origin, expected_origin);
+
+        let fp = Target::FolderProtocol {
+            id: f.folder.clone(),
+            protocol: ProtocolTag::Ssh,
+        };
+        let c = field(&f.c.inspector(fp.clone()).unwrap(), "credential").clone();
+        assert_eq!(c.value, expected_value, "same as the endpoint under it");
+        assert_eq!(c.origin, expected_origin);
+        assert!(!c.overridden);
+
+        f.c.set_credential(fp.clone(), CredChoice::Prompt).unwrap();
+        let c = field(&f.c.inspector(fp).unwrap(), "credential").clone();
+        assert_eq!(c.origin, OriginModel::Own);
+        assert!(c.overridden);
     }
 
     #[test]
