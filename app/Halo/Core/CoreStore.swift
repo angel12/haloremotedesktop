@@ -87,9 +87,14 @@ final class CoreStore {
     }
 
     func confirmRecoveryKeySaved() {
-        guard case .recoveryKey = phase else { return }
-        phase = .unlocked
-        refreshStatus()
+        guard case .recoveryKey = phase, let core else { return }
+        switch core.state() {
+        case .unlocked:
+            phase = .unlocked
+            refreshStatus()
+        case .locked: phase = .locked
+        case .noVault: phase = .welcome
+        }
     }
 
     func unlockWithBiometrics() async {
@@ -125,12 +130,18 @@ final class CoreStore {
         case .active:
             // Prompt only right after an auto-lock: the Face ID sheet itself makes the
             // scene inactive, so prompting on every return would loop after a cancel.
-            if autoLock.shouldLockOnReturn() {
+            // Always consume the pending leave, but never auto-lock on the Recovery Key screen.
+            let shouldLock = autoLock.shouldLockOnReturn()
+            if shouldLock, !isShowingRecoveryKey {
                 lock()
                 Task { await unlockWithBiometrics() }
             }
-        case .inactive, .background:
+        case .background:
+            // Only a real backgrounding counts as leaving: the Face ID sheet makes the
+            // scene `.inactive`, which would otherwise loop with a 0-second timeout.
             autoLock.didLeave()
+        case .inactive:
+            break
         @unknown default:
             break
         }
@@ -138,14 +149,23 @@ final class CoreStore {
 
     // MARK: Private
 
+    private var isShowingRecoveryKey: Bool {
+        if case .recoveryKey = phase { return true }
+        return false
+    }
+
     private func unlock(_ call: @escaping @Sendable (HaloCore) throws -> KeyHandoff) async -> Bool {
         guard let core, phase == .locked else { return false }
         busy = true
         defer { busy = false }
         do {
             let handoff = try await Task.detached { try call(core) }.value
-            try? keyStore.save(key: handoff.bytes)
             message = nil
+            do {
+                try keyStore.save(key: handoff.bytes)
+            } catch {
+                message = "Face ID / Touch ID unlock isn't available on this device; use your passphrase."
+            }
             phase = .unlocked
             refreshStatus()
             return true

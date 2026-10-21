@@ -52,4 +52,31 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertEqual(second.phase, .locked)
         XCTAssertNil(keys.stored, "a key that doesn't verify is removed")
     }
+
+    func testLockOnRecoveryScreenThenConfirmLeavesLocked() async throws {
+        let store = CoreStore(core: try HaloCore.open(dataDir: freshDir()), keyStore: EphemeralKeyStore())
+        await store.start()
+        await store.createVault(passphrase: "pw")
+        store.lock()
+        guard case .recoveryKey = store.phase else { return XCTFail("phase changed: \(store.phase)") }
+        store.confirmRecoveryKeySaved()
+        XCTAssertEqual(store.phase, .locked)
+    }
+
+    func testOnlyBackgroundCountsAsLeavingWithImmediateTimeout() async throws {
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let auto = AutoLock(defaults: defaults)
+        auto.timeoutSeconds = 0
+        let store = CoreStore(core: try HaloCore.open(dataDir: freshDir()), keyStore: NullKeyStore(), autoLock: auto)
+        await store.start()
+        await store.createVault(passphrase: "pw")
+        store.confirmRecoveryKeySaved()
+        XCTAssertEqual(store.phase, .unlocked)
+        store.scenePhaseChanged(.inactive)
+        store.scenePhaseChanged(.active)
+        XCTAssertEqual(store.phase, .unlocked)
+        store.scenePhaseChanged(.background)
+        store.scenePhaseChanged(.active)
+        XCTAssertEqual(store.phase, .locked)
+    }
 }
