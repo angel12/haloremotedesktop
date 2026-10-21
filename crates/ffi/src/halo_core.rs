@@ -1,10 +1,11 @@
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use halo_core_model::Tree;
 use halo_core_store::{Repository, Store};
-use halo_core_vault::{create_vault, KdfParams, RecoveryKey, VaultHeader, VaultKey};
+use halo_core_vault::{create_vault, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey};
 use zeroize::Zeroize;
 
 use crate::error::HaloError;
@@ -20,16 +21,28 @@ pub enum VaultState {
 }
 
 /// The 32-byte vault key, handed to Swift only so it can be stored in the Keychain.
-#[derive(Debug, Clone, Zeroize, uniffi::Record)]
+#[derive(Clone, Zeroize, uniffi::Record)]
 pub struct KeyHandoff {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Zeroize, uniffi::Record)]
+impl fmt::Debug for KeyHandoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyHandoff(***)")
+    }
+}
+
+#[derive(Clone, Zeroize, uniffi::Record)]
 pub struct NewVaultInfo {
     /// Shown once; never stored by Halo.
     pub recovery_code: String,
     pub key: KeyHandoff,
+}
+
+impl fmt::Debug for NewVaultInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NewVaultInfo { recovery_code: ***, key: *** }")
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
@@ -82,6 +95,16 @@ struct Inner {
 pub struct HaloCore {
     inner: Mutex<Inner>,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
+}
+
+/// Maps an error from a passphrase or Recovery Key unlock. The secret already
+/// unwrapped the key, so a failed key check means the header is damaged, not
+/// that a saved key belongs to another vault.
+fn from_header_unlock(e: VaultError) -> HaloError {
+    match e {
+        VaultError::WrongVaultKey => HaloError::from_vault(VaultError::Malformed),
+        other => HaloError::from_vault(other),
+    }
 }
 
 fn now_ms() -> i64 {
@@ -288,7 +311,7 @@ impl HaloCore {
         let mut passphrase = passphrase;
         let result = header.unlock_with_passphrase(&passphrase);
         passphrase.zeroize();
-        let key = result.map_err(HaloError::from_vault)?;
+        let key = result.map_err(from_header_unlock)?;
         self.handoff_and_install(&header, key)
     }
 
@@ -301,7 +324,7 @@ impl HaloCore {
         let recovery = parsed.map_err(HaloError::from_vault)?;
         let key = header
             .unlock_with_recovery(&recovery)
-            .map_err(HaloError::from_vault)?;
+            .map_err(from_header_unlock)?;
         self.handoff_and_install(&header, key)
     }
 
@@ -511,6 +534,51 @@ mod tests {
         assert_eq!(
             kind(c.export_quarantine(out.to_string_lossy().into_owned())),
             ErrorKind::Locked
+        );
+    }
+
+    #[test]
+    fn spliced_key_check_is_reported_as_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        core(dir.path()).create_vault("pw".into()).unwrap();
+        core(other_dir.path()).create_vault("pw".into()).unwrap();
+
+        let read_header = |d: &Path| {
+            let store = Store::open(&d.join(DB_FILE)).unwrap();
+            VaultHeader::from_json(&store.meta_get(META_HEADER).unwrap().unwrap()).unwrap()
+        };
+        let spliced = VaultHeader {
+            key_check: read_header(other_dir.path()).key_check,
+            ..read_header(dir.path())
+        };
+        Store::open(&dir.path().join(DB_FILE))
+            .unwrap()
+            .meta_set(META_HEADER, &spliced.to_json())
+            .unwrap();
+
+        let c = core(dir.path());
+        let err = c.unlock_with_passphrase("pw".into()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt);
+        assert_eq!(
+            err.to_string(),
+            "The vault data is damaged or from a newer version of Halo."
+        );
+        assert_eq!(c.state(), VaultState::Locked);
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_debug_output() {
+        let info = NewVaultInfo {
+            recovery_code: "ABCDE-FGHIJ".into(),
+            key: KeyHandoff {
+                bytes: vec![0xAB; 32],
+            },
+        };
+        assert_eq!(format!("{:?}", info.key), "KeyHandoff(***)");
+        assert_eq!(
+            format!("{info:?}"),
+            "NewVaultInfo { recovery_code: ***, key: *** }"
         );
     }
 
