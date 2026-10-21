@@ -19,8 +19,13 @@ final class CoreStore {
     /// Changing phase clears `message`: a notice belongs to the screen that showed it.
     /// Set a notice for the new screen after assigning the phase.
     private(set) var phase: AppPhase = .loading {
-        didSet { if phase != oldValue { message = nil } }
+        didSet {
+            if phase != oldValue { message = nil }
+            syncLibrary()
+        }
     }
+    /// Non-nil exactly while unlocked.
+    private(set) var library: LibraryStore?
     private(set) var status = CoreStatus(quarantined: 0, unreadable: 0, newerSchema: 0)
     private(set) var busy = false
     /// True while a Face ID / Touch ID prompt may be on screen; its sheet makes the
@@ -207,6 +212,7 @@ final class CoreStore {
     }
 
     private func apply(_ change: ChangeSet) {
+        library?.apply(change)
         guard change.vault, !creating, let core else { return }
         if case .recoveryKey = phase { return }
         switch core.state() {
@@ -215,6 +221,15 @@ final class CoreStore {
         case .unlocked: phase = .unlocked
         }
         refreshStatus()
+    }
+
+    /// A library exists exactly while unlocked; locking drops every cached name.
+    private func syncLibrary() {
+        if phase == .unlocked {
+            if library == nil, let core { library = LibraryStore(core: core) }
+        } else {
+            library = nil
+        }
     }
 
     private func refreshStatus() {

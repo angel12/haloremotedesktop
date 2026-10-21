@@ -27,7 +27,7 @@ final class VaultFlowTests: XCTestCase {
         field.tap(); field.typeText(lastGroup.lowercased())
         app.buttons["continue"].tap()
 
-        XCTAssertTrue(app.staticTexts["unlockedTitle"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["lock"].waitForExistence(timeout: 5))
         app.buttons["lock"].tap()
         XCTAssertTrue(app.staticTexts["lockTitle"].waitForExistence(timeout: 5))
 
@@ -36,6 +36,6 @@ final class VaultFlowTests: XCTestCase {
         XCTAssertTrue(unlock.waitForExistence(timeout: 5))
         unlock.tap(); unlock.typeText("correct horse battery")
         app.buttons["unlockSubmit"].tap()
-        XCTAssertTrue(app.staticTexts["unlockedTitle"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons["lock"].waitForExistence(timeout: 20))
     }
 }
