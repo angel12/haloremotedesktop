@@ -134,7 +134,7 @@ RdpDisplay {
 | Passphrase KEK | Argon2id(passphrase, salt), parameters stored in the header | Never stored |
 | Recovery Key | 128-bit random, shown once as a grouped base32 code | User keeps it (paper or password manager) |
 
-The **vault header** record (synced) holds: `vault_id`, KDF parameters and salt, the VK wrapped by the passphrase KEK, the VK wrapped by the Recovery Key, and the current `key_id`.
+The **vault header** record (synced) holds: a format `version` (currently 1), `vault_id`, separate KDF parameters and salts for the passphrase wrap and the recovery wrap, the VK wrapped by the passphrase KEK, the VK wrapped by the Recovery Key, and the current `key_id`. The header is untrusted input. KDF parameters outside fixed bounds (memory 8 KiB–256 MiB, iterations 1–10, parallelism 1–4) are rejected before any hashing. Passphrases are Unicode NFC-normalized before hashing, so the same passphrase typed on different devices always matches. Empty passphrases are rejected.
 
 **Envelope:** `{ version, key_id, nonce(24B), ciphertext }`, XChaCha20-Poly1305 under the VK. The associated data is `record_id ‖ record_type ‖ schema_version`, so swapped or replayed records fail to decrypt.
 
@@ -144,9 +144,10 @@ The **vault header** record (synced) holds: `vault_id`, KDF parameters and salt,
 - **Create vault:** first fetch the remote header. If none exists: set a passphrase → generate the VK → show the Recovery Key and require the user to confirm it → store the VK in the Keychain.
 - **Join vault:** fetch the header → passphrase or Recovery Key → unwrap the VK → store it in the Keychain.
 - **Unlock:** Face ID or Touch ID → Swift reads the VK → passes it to Rust. **Auto-lock** after 5 minutes in the background (configurable); Rust wipes the VK from memory.
-- **Change passphrase:** re-wrap the VK only. (Replacing the VK itself is supported by `key_id` but has no UI in v1.)
+- **Change passphrase:** requires the current passphrase. Unwrapping with it proves the header is genuine. The VK is then re-wrapped under the new passphrase, optionally with stronger KDF parameters. The recovery wrap is left unchanged. (Replacing the VK itself is supported by `key_id` but has no UI in v1.)
+- **Wrong key:** if a load decrypts no records at all and at least one fails authentication, the store reports a vault-key mismatch and quarantines nothing.
 
-**Secret hygiene:** names and addresses are decrypted at unlock and cached in memory for the tree and search. `Credential.secret` is decrypted only at connect time, held in `secrecy::Secret`, wiped after handoff, never logged, and has no `Debug` output. SQLite holds envelopes only.
+**Secret hygiene:** names and addresses are decrypted at unlock and cached in memory for the tree and search. `Credential.secret` is decrypted only at connect time, held in a zeroizing secret type (`SecretText`), wiped after handoff, never logged, and has no `Debug` output. SQLite holds envelopes only.
 
 **Trust:** accepted SSH host keys and pinned certificates sync between devices. A mismatch is a hard, blocking warning; it is never silently replaced.
 
