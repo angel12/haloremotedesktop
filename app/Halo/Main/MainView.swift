@@ -68,17 +68,12 @@ struct CompactMainView: View {
             CompactListView(parent: nil, title: "Halo")
                 .navigationDestination(for: SidebarItem.self) { CompactDestination(item: $0) }
                 .navigationDestination(for: Target.self) { InspectorView(target: $0) }
-                .toolbar { MainToolbar(library: library) }
         }
         .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
     }
 }
 
 // MARK: Stubs, replaced by Tasks 2-5
-
-struct SidebarView: View {
-    var body: some View { Text("Sidebar") }
-}
 
 struct SessionPlaceholderView: View {
     let item: SidebarItem?
@@ -88,22 +83,6 @@ struct SessionPlaceholderView: View {
 struct InspectorPane: View {
     let item: SidebarItem?
     var body: some View { Text("Inspector") }
-}
-
-struct SheetHost: View {
-    let sheet: MainSheet
-    var body: some View { Text("Sheet") }
-}
-
-struct CompactListView: View {
-    let parent: String?
-    let title: String
-    var body: some View { Text(title) }
-}
-
-struct CompactDestination: View {
-    let item: SidebarItem
-    var body: some View { Text("Destination") }
 }
 
 struct InspectorView: View {

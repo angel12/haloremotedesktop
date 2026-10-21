@@ -1,0 +1,117 @@
+import SwiftUI
+
+struct NodeLabel: View {
+    let row: NodeRow
+
+    var body: some View {
+        Label {
+            HStack {
+                Text(row.name)
+                if row.favorite { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
+                Spacer()
+                if let address = row.address {
+                    Text(address).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        } icon: {
+            Image(systemName: row.symbol)
+        }
+        .accessibilityIdentifier("node-\(row.name)")
+    }
+}
+
+struct EndpointLabel: View {
+    let endpoint: EndpointRow
+
+    var body: some View {
+        Label(endpoint.label ?? endpoint.protocol.title, systemImage: endpoint.protocol.symbol)
+            .badge(endpoint.isDefault ? Text("default") : nil)
+    }
+}
+
+/// Context menu shared by the sidebar and iPhone lists.
+struct NodeActions: ViewModifier {
+    @Environment(LibraryStore.self) private var library
+    let row: NodeRow
+
+    func body(content: Content) -> some View {
+        content.contextMenu {
+            if row.isFolder {
+                Button("New Computer Here", systemImage: "desktopcomputer") { library.sheet = .newComputer(parent: row.id) }
+                Button("New Folder Here", systemImage: "folder.badge.plus") { library.sheet = .newFolder(parent: row.id) }
+                Divider()
+            }
+            Button("Rename…", systemImage: "pencil") { library.sheet = .rename(id: row.id, name: row.name) }
+            Button("Move to…", systemImage: "folder") { library.sheet = .move(ids: [row.id]) }
+            Button(row.favorite ? "Remove from Favorites" : "Add to Favorites",
+                   systemImage: row.favorite ? "star.slash" : "star") {
+                library.setFavorite([row.id], !row.favorite)
+            }
+            Divider()
+            Button("Move to Trash", systemImage: "trash", role: .destructive) { library.trash([row.id]) }
+        }
+    }
+}
+
+extension View {
+    func nodeActions(_ row: NodeRow) -> some View { modifier(NodeActions(row: row)) }
+}
+
+/// Search results, shared by the sidebar (selection tags) and the iPhone list (links).
+struct SearchResultsSection: View {
+    @Environment(LibraryStore.self) private var library
+    let navigates: Bool
+
+    var body: some View {
+        Section("Results") {
+            ForEach(library.searchHits(), id: \.row.id) { hit in
+                Group {
+                    if navigates {
+                        NavigationLink(value: SidebarItem.node(hit.row.id)) { content(hit) }
+                    } else {
+                        content(hit).tag(SidebarItem.node(hit.row.id))
+                    }
+                }
+                .accessibilityIdentifier("hit-\(hit.row.name)")
+            }
+        }
+    }
+
+    private func content(_ hit: SearchHit) -> some View {
+        VStack(alignment: .leading) {
+            NodeLabel(row: hit.row)
+            if !hit.path.isEmpty {
+                Text(hit.path.joined(separator: " › ")).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Favorites, shared by the sidebar (selection tags) and the iPhone list (links).
+struct FavoritesSection: View {
+    @Environment(LibraryStore.self) private var library
+    let navigates: Bool
+
+    var body: some View {
+        let favorites = library.favorites()
+        if !favorites.isEmpty {
+            Section("Favorites") {
+                ForEach(favorites, id: \.id) { row in
+                    if navigates {
+                        NavigationLink(value: row.isFolder ? SidebarItem.folder(row.id) : SidebarItem.node(row.id)) {
+                            NodeLabel(row: row)
+                        }
+                        .nodeActions(row)
+                    } else {
+                        NodeLabel(row: row).tag(SidebarItem.node(row.id)).nodeActions(row)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Keeps only dropped strings that are node ids (UUIDs).
+func droppedIds(_ items: [String]) -> [String] {
+    items.filter { UUID(uuidString: $0) != nil }
+}

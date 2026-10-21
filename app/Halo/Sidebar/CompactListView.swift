@@ -1,0 +1,85 @@
+import SwiftUI
+
+/// iPhone: one folder level as a drill-down list.
+struct CompactListView: View {
+    @Environment(LibraryStore.self) private var library
+    let parent: String?
+    let title: String
+
+    var body: some View {
+        @Bindable var library = library
+        let rows = library.children(of: parent)
+        List {
+            if parent == nil {
+                BannerSection()
+                if library.isSearching {
+                    SearchResultsSection(navigates: true)
+                } else {
+                    FavoritesSection(navigates: true)
+                }
+            }
+            if !library.isSearching || parent != nil {
+                Section {
+                    ForEach(rows, id: \.id) { row in link(row) }
+                        .onMove { from, to in library.reorder(rows: rows, from: from, to: to, parent: parent) }
+                }
+                if parent == nil {
+                    let orphans = library.orphans()
+                    if !orphans.isEmpty {
+                        Section("Unfiled") { ForEach(orphans, id: \.id) { row in link(row) } }
+                    }
+                    Section {
+                        NavigationLink(value: SidebarItem.trash) {
+                            Label("Trash", systemImage: "trash").badge(library.trash().count)
+                        }
+                        .accessibilityIdentifier("trashRow")
+                    }
+                }
+            }
+        }
+        .navigationTitle(title)
+        .searchable(text: $library.searchText, prompt: "Search connections")
+        .toolbar {
+            MainToolbar(library: library)
+            if let parent {
+                ToolbarItem(placement: .secondaryAction) {
+                    NavigationLink(value: SidebarItem.node(parent)) { Label("Folder Info", systemImage: "info.circle") }
+                        .accessibilityIdentifier("folderInfo")
+                }
+            }
+            #if os(iOS)
+            ToolbarItem(placement: .secondaryAction) { EditButton() }
+            #endif
+        }
+        .onAppear {
+            // New items made from this screen go into this folder.
+            library.selection = parent.map { .folder($0) }
+        }
+    }
+
+    private func link(_ row: NodeRow) -> some View {
+        NavigationLink(value: row.isFolder ? SidebarItem.folder(row.id) : SidebarItem.node(row.id)) {
+            NodeLabel(row: row)
+        }
+        .nodeActions(row)
+    }
+}
+
+/// iPhone push destinations.
+struct CompactDestination: View {
+    @Environment(LibraryStore.self) private var library
+    let item: SidebarItem
+
+    var body: some View {
+        switch item {
+        case .folder(let id):
+            CompactListView(parent: id, title: library.row(id)?.name ?? "Folder")
+        case .node(let id):
+            InspectorView(target: .node(id: id))
+        case .endpoint(let host, let endpoint):
+            InspectorView(target: .endpoint(host: host, endpoint: endpoint))
+        case .trash:
+            TrashView()
+        }
+    }
+}
