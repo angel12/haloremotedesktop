@@ -411,6 +411,42 @@ impl HaloCore {
         Ok(())
     }
 
+    /// Slow (key derivation). Replaces the Recovery Key and returns the new code.
+    pub fn regenerate_recovery_key(&self, passphrase: String) -> Result<String, HaloError> {
+        let (header, kdf) = {
+            let inner = self.lock_inner();
+            match &inner.phase {
+                Phase::Unlocked { header, .. } => (header.clone(), inner.kdf),
+                _ => return Err(HaloError::locked()),
+            }
+        };
+        let mut passphrase = passphrase;
+        let result = header.regenerate_recovery(&passphrase, kdf);
+        passphrase.zeroize();
+        let (next, recovery) = result.map_err(from_header_unlock)?;
+        {
+            let mut inner = self.lock_inner();
+            match &mut inner.phase {
+                Phase::Unlocked {
+                    repo,
+                    header: current,
+                    ..
+                } if current.vault_id == next.vault_id => {
+                    repo.store_mut()
+                        .meta_set(META_HEADER, &next.to_json())
+                        .map_err(HaloError::from_store)?;
+                    *current = next;
+                }
+                _ => return Err(HaloError::locked()),
+            }
+        }
+        self.notify(ChangeSet {
+            vault: true,
+            ..ChangeSet::default()
+        });
+        Ok(recovery.display())
+    }
+
     /// Drops the unlocked state; the vault key is zeroized.
     pub fn lock(&self) {
         let changed = {
@@ -589,6 +625,29 @@ mod tests {
             ErrorKind::WrongPassphrase
         );
         c.unlock_with_passphrase("new".into()).unwrap();
+    }
+
+    #[test]
+    fn regenerate_recovery_key_replaces_the_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        let info = c.create_vault("pw".into()).unwrap();
+        assert_eq!(
+            kind(c.regenerate_recovery_key("nope".into())),
+            ErrorKind::WrongPassphrase
+        );
+        let code = c.regenerate_recovery_key("pw".into()).unwrap();
+        assert_eq!(code.len(), 34);
+        c.lock();
+        assert_eq!(
+            kind(c.regenerate_recovery_key("pw".into())),
+            ErrorKind::Locked
+        );
+        assert_eq!(
+            kind(c.unlock_with_recovery(info.recovery_code.clone())),
+            ErrorKind::WrongPassphrase
+        );
+        c.unlock_with_recovery(code).unwrap();
     }
 
     #[test]
