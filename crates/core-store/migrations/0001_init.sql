@@ -14,12 +14,17 @@ CREATE TABLE outbox (
 );
 
 CREATE TABLE quarantine (
-    id       BLOB PRIMARY KEY,
-    rtype    TEXT NOT NULL,
-    envelope BLOB NOT NULL,
-    reason   TEXT NOT NULL,
-    at       INTEGER NOT NULL
+    qid            INTEGER PRIMARY KEY AUTOINCREMENT,
+    id             BLOB NOT NULL,
+    rtype          TEXT NOT NULL,
+    schema         INTEGER NOT NULL,
+    envelope       BLOB NOT NULL,
+    deleted        INTEGER NOT NULL,
+    remote_version TEXT,
+    reason         TEXT NOT NULL,
+    at             INTEGER NOT NULL
 );
+CREATE INDEX quarantine_id ON quarantine (id);
 
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
