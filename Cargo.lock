@@ -366,6 +366,7 @@ dependencies = [
 name = "halo-core-store"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "halo-core-model",
  "halo-core-vault",
  "rusqlite",
