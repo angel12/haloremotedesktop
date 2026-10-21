@@ -14,6 +14,8 @@ pub enum VaultError {
     BadSecret,
     #[error("invalid recovery key format")]
     BadRecoveryKeyFormat,
+    #[error("the recovery key has a typo")]
+    RecoveryKeyTypo,
     #[error("passphrase must not be empty")]
     EmptyPassphrase,
     #[error("key derivation settings are weaker than the minimum for a new passphrase")]
