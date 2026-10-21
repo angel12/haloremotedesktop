@@ -1,6 +1,9 @@
 import XCTest
 
 final class LibraryFlowTests: XCTestCase {
+    // These flows drive the iPhone (compact) drill-down list. The regular-width layout
+    // (Mac, iPad sidebar + inspector) has no UI test coverage yet.
+    #if os(iOS)
     /// Flow 2: a folder's SSH port default is inherited by a computer's SSH connection.
     @MainActor
     func testFolderDefaultIsInherited() throws {
@@ -68,6 +71,9 @@ final class LibraryFlowTests: XCTestCase {
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
         search.typeText("10.99.4")
-        XCTAssertTrue(app.buttons["hit-db01"].waitForExistence(timeout: 5))
+        let hit = app.buttons["hit-db01"]
+        XCTAssertTrue(hit.waitForExistence(timeout: 5))
+        XCTAssertTrue(hit.label.contains("Prod"), "the hit shows its path: \(hit.label)")
     }
+    #endif
 }
