@@ -72,20 +72,3 @@ struct CompactMainView: View {
         .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
     }
 }
-
-// MARK: Stubs, replaced by Tasks 2-5
-
-struct SessionPlaceholderView: View {
-    let item: SidebarItem?
-    var body: some View { Text("Select a computer") }
-}
-
-struct InspectorPane: View {
-    let item: SidebarItem?
-    var body: some View { Text("Inspector") }
-}
-
-struct InspectorView: View {
-    let target: Target
-    var body: some View { Text("Inspector") }
-}

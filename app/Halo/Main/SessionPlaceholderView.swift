@@ -1,0 +1,46 @@
+import SwiftUI
+
+/// Centre column until sessions arrive: the selection's summary with disabled Connect buttons.
+struct SessionPlaceholderView: View {
+    @Environment(LibraryStore.self) private var library
+    let item: SidebarItem?
+
+    var body: some View {
+        switch item {
+        case .trash:
+            TrashView()
+        case .node(let id), .folder(let id):
+            summary(id: id, endpoint: nil)
+        case .endpoint(let host, let endpoint):
+            summary(id: host, endpoint: endpoint)
+        case nil:
+            ContentUnavailableView("Select a computer", systemImage: "desktopcomputer",
+                                   description: Text("Choose a computer in the sidebar to see its connections."))
+        }
+    }
+
+    @ViewBuilder private func summary(id: String, endpoint: String?) -> some View {
+        if let row = library.row(id) {
+            VStack(spacing: 16) {
+                Image(systemName: row.symbol).font(.system(size: 48)).foregroundStyle(.tint)
+                Text(row.name).font(.title.bold())
+                if let address = row.address { Text(address).foregroundStyle(.secondary) }
+                if row.isFolder {
+                    Text("\(library.children(of: row.id).count) items").foregroundStyle(.secondary)
+                } else {
+                    ForEach(row.endpoints.filter { endpoint == nil || $0.id == endpoint }, id: \.id) { ep in
+                        Button("Connect with \(ep.label ?? ep.protocol.title)", systemImage: ep.protocol.symbol) {}
+                            .buttonStyle(.borderedProminent)
+                            .disabled(true)
+                            .accessibilityIdentifier("connect-\(ep.protocol.title)")
+                    }
+                    Text("Sessions arrive in the next milestone.").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView("Select a computer", systemImage: "desktopcomputer")
+        }
+    }
+}

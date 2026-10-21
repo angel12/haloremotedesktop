@@ -176,6 +176,15 @@ final class LibraryStore {
         perform { try core.setCredential(target: target, choice: choice) }
     }
 
+    /// Clears an override. Credentials have their own command; Rust rejects `setField` on them.
+    func resetToInherited(target: Target, field: FieldModel) {
+        if case .credential = field.kind {
+            setCredential(target, choice: .inherit)
+        } else {
+            setField(target, key: field.key, input: .inherit)
+        }
+    }
+
     // MARK: Credentials
 
     func refreshCredentials() {

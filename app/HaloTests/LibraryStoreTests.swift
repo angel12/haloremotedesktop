@@ -72,4 +72,21 @@ final class LibraryStoreTests: XCTestCase {
             secret: .password(password: "pw"))))
         XCTAssertEqual(lib.credentials.map(\.name), ["root-key"])
     }
+
+    func testResetCredentialToInheritedUsesCredentialPath() async throws {
+        let (_, lib) = try await unlockedLibrary()
+        let host = try XCTUnwrap(lib.newComputer(name: "h", address: "h.local", protocols: [.ssh], parent: nil))
+        let target = Target.node(id: host)
+        func credentialField() throws -> FieldModel {
+            let model = try XCTUnwrap(lib.inspector(target))
+            let fields = model.sections.flatMap(\.fields)
+            return try XCTUnwrap(fields.first { if case .credential = $0.kind { true } else { false } })
+        }
+        lib.setCredential(target, choice: .prompt)
+        XCTAssertNil(lib.message)
+        XCTAssertTrue(try credentialField().overridden)
+        lib.resetToInherited(target: target, field: try credentialField())
+        XCTAssertNil(lib.message, "credential reset must not go through setField")
+        XCTAssertFalse(try credentialField().overridden)
+    }
 }
