@@ -98,9 +98,7 @@ pub struct HaloCore {
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
 }
 
-/// Maps an error from a passphrase or Recovery Key unlock. The secret already
-/// unwrapped the key, so a failed key check means the header is damaged, not
-/// that a saved key belongs to another vault.
+/// The header changed while a slow header update was running; retryable.
 fn header_changed() -> HaloError {
     HaloError::new(
         crate::error::ErrorKind::Invalid,
@@ -109,6 +107,9 @@ fn header_changed() -> HaloError {
     )
 }
 
+/// Maps an error from a passphrase or Recovery Key unlock. The secret already
+/// unwrapped the key, so a failed key check means the header is damaged, not
+/// that a saved key belongs to another vault.
 fn from_header_unlock(e: VaultError) -> HaloError {
     match e {
         VaultError::WrongVaultKey => HaloError::from_vault(VaultError::Malformed),
@@ -142,6 +143,34 @@ impl HaloCore {
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Persists `next` and installs it, only if the unlocked vault's header is
+    /// still `snapshot` (the one the slow derivation started from). Notifies
+    /// `vault` after releasing the lock.
+    fn replace_header(&self, snapshot: &VaultHeader, next: VaultHeader) -> Result<(), HaloError> {
+        {
+            let mut inner = self.lock_inner();
+            match &mut inner.phase {
+                Phase::Unlocked {
+                    repo,
+                    header: current,
+                    ..
+                } if *current == *snapshot => {
+                    repo.store_mut()
+                        .meta_set(META_HEADER, &next.to_json())
+                        .map_err(HaloError::from_store)?;
+                    *current = next;
+                }
+                Phase::Unlocked { .. } => return Err(header_changed()),
+                _ => return Err(HaloError::locked()),
+            }
+        }
+        self.notify(ChangeSet {
+            vault: true,
+            ..ChangeSet::default()
+        });
+        Ok(())
     }
 
     /// Calls the listener with no core lock held.
@@ -396,28 +425,7 @@ impl HaloCore {
         old.zeroize();
         new.zeroize();
         let next = result.map_err(HaloError::from_vault)?;
-        {
-            let mut inner = self.lock_inner();
-            match &mut inner.phase {
-                Phase::Unlocked {
-                    repo,
-                    header: current,
-                    ..
-                } if *current == header => {
-                    repo.store_mut()
-                        .meta_set(META_HEADER, &next.to_json())
-                        .map_err(HaloError::from_store)?;
-                    *current = next;
-                }
-                Phase::Unlocked { .. } => return Err(header_changed()),
-                _ => return Err(HaloError::locked()),
-            }
-        }
-        self.notify(ChangeSet {
-            vault: true,
-            ..ChangeSet::default()
-        });
-        Ok(())
+        self.replace_header(&header, next)
     }
 
     /// Slow (key derivation). Replaces the Recovery Key and returns the new code.
@@ -432,26 +440,7 @@ impl HaloCore {
         };
         let result = header.regenerate_recovery(&passphrase, kdf);
         let (next, recovery) = result.map_err(from_header_unlock)?;
-        {
-            let mut inner = self.lock_inner();
-            match &mut inner.phase {
-                Phase::Unlocked {
-                    repo,
-                    header: current,
-                    ..
-                } if *current == header => {
-                    repo.store_mut()
-                        .meta_set(META_HEADER, &next.to_json())
-                        .map_err(HaloError::from_store)?;
-                    *current = next;
-                }
-                _ => return Err(HaloError::locked()),
-            }
-        }
-        self.notify(ChangeSet {
-            vault: true,
-            ..ChangeSet::default()
-        });
+        self.replace_header(&header, next)?;
         Ok(recovery.display())
     }
 
@@ -763,6 +752,29 @@ mod tests {
         drop(c);
         let reopened = core(dir.path());
         reopened.unlock_with_recovery(code).unwrap();
+    }
+
+    #[test]
+    fn replace_header_rejects_a_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        c.create_vault("pw".into()).unwrap();
+        let snapshot = match &c.lock_inner().phase {
+            Phase::Unlocked { header, .. } => header.clone(),
+            _ => unreachable!(),
+        };
+        // Another update lands first, so `snapshot` is now stale.
+        c.change_passphrase("pw".into(), "pw2".into()).unwrap();
+        let (stale_next, _) = snapshot
+            .regenerate_recovery("pw", KdfParams::INSECURE_FOR_TESTS)
+            .unwrap();
+        let err = c.replace_header(&snapshot, stale_next).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+        c.lock();
+        assert_eq!(
+            kind(c.replace_header(&snapshot, snapshot.clone())),
+            ErrorKind::Locked
+        );
     }
 
     #[test]
