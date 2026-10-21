@@ -1,0 +1,238 @@
+use rusqlite::{params, OptionalExtension, Row};
+use uuid::Uuid;
+
+use crate::{Store, StoreError};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordRow {
+    pub id: Uuid,
+    pub rtype: String,
+    pub schema: u32,
+    pub envelope: Vec<u8>,
+    /// Hard-deleted (purged) record kept as a tombstone for sync.
+    pub deleted: bool,
+    /// Backend version (CloudKit change tag / server etag) of the last push or pull.
+    pub remote_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantinedRow {
+    pub id: Uuid,
+    pub rtype: String,
+    pub envelope: Vec<u8>,
+    pub reason: String,
+    pub at_ms: i64,
+}
+
+const RECORD_COLUMNS: &str = "id, rtype, schema, envelope, deleted, remote_version";
+
+fn to_record(r: &Row<'_>) -> rusqlite::Result<RecordRow> {
+    Ok(RecordRow {
+        id: r.get(0)?,
+        rtype: r.get(1)?,
+        schema: r.get(2)?,
+        envelope: r.get(3)?,
+        deleted: r.get(4)?,
+        remote_version: r.get(5)?,
+    })
+}
+
+impl Store {
+    /// Local edit: write the record and queue it for sync, atomically.
+    pub fn put_local(&mut self, row: &RecordRow, now_ms: i64) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO records (id, rtype, schema, envelope, deleted, remote_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 rtype = excluded.rtype,
+                 schema = excluded.schema,
+                 envelope = excluded.envelope,
+                 deleted = excluded.deleted",
+            params![
+                row.id,
+                row.rtype,
+                row.schema,
+                row.envelope,
+                row.deleted,
+                row.remote_version
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO outbox (id, queued_at) VALUES (?1, ?2) ON CONFLICT(id) DO NOTHING",
+            params![row.id, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get(&self, id: Uuid) -> Result<Option<RecordRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {RECORD_COLUMNS} FROM records WHERE id = ?1"),
+                [id],
+                to_record,
+            )
+            .optional()?)
+    }
+
+    pub fn list_by_type(&self, rtype: &str) -> Result<Vec<RecordRow>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {RECORD_COLUMNS} FROM records WHERE rtype = ?1 ORDER BY id"
+        ))?;
+        let rows = stmt
+            .query_map([rtype], to_record)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn outbox(&self, limit: u32) -> Result<Vec<Uuid>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM outbox ORDER BY queued_at, id LIMIT ?1")?;
+        let ids = stmt
+            .query_map([limit], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+        Ok(ids)
+    }
+
+    pub fn mark_pushed(&mut self, id: Uuid, remote_version: &str) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE records SET remote_version = ?2 WHERE id = ?1",
+            params![id, remote_version],
+        )?;
+        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves an unreadable record aside. Never deletes the data.
+    pub fn quarantine(&mut self, id: Uuid, reason: &str, now_ms: i64) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO quarantine (id, rtype, envelope, reason, at)
+             SELECT id, rtype, envelope, ?2, ?3 FROM records WHERE id = ?1",
+            params![id, reason, now_ms],
+        )?;
+        tx.execute("DELETE FROM records WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn quarantined(&self) -> Result<Vec<QuarantinedRow>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, rtype, envelope, reason, at FROM quarantine ORDER BY at, id")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(QuarantinedRow {
+                    id: r.get(0)?,
+                    rtype: r.get(1)?,
+                    envelope: r.get(2)?,
+                    reason: r.get(3)?,
+                    at_ms: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn meta_get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn meta_set(&mut self, key: &str, value: &[u8]) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(rtype: &str, payload: &[u8]) -> RecordRow {
+        RecordRow {
+            id: Uuid::new_v4(),
+            rtype: rtype.into(),
+            schema: 1,
+            envelope: payload.to_vec(),
+            deleted: false,
+            remote_version: None,
+        }
+    }
+
+    #[test]
+    fn put_get_and_list_by_type() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = row("node", b"a");
+        let c = row("credential", b"c");
+        s.put_local(&a, 1).unwrap();
+        s.put_local(&c, 2).unwrap();
+        assert_eq!(s.get(a.id).unwrap(), Some(a.clone()));
+        assert_eq!(s.get(Uuid::new_v4()).unwrap(), None);
+        assert_eq!(s.list_by_type("node").unwrap(), vec![a]);
+    }
+
+    #[test]
+    fn outbox_dedupes_and_keeps_first_queue_time() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = row("node", b"a");
+        let b = row("node", b"b");
+        s.put_local(&a, 10).unwrap();
+        s.put_local(&b, 20).unwrap();
+        s.put_local(&a, 30).unwrap(); // edit again: still ahead of b
+        assert_eq!(s.outbox(10).unwrap(), vec![a.id, b.id]);
+        assert_eq!(s.outbox(1).unwrap(), vec![a.id]);
+    }
+
+    #[test]
+    fn mark_pushed_clears_outbox_and_survives_local_edits() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mut a = row("node", b"a");
+        s.put_local(&a, 1).unwrap();
+        s.mark_pushed(a.id, "ck-tag-1").unwrap();
+        assert!(s.outbox(10).unwrap().is_empty());
+        a.envelope = b"a2".to_vec();
+        s.put_local(&a, 2).unwrap();
+        let stored = s.get(a.id).unwrap().unwrap();
+        assert_eq!(stored.envelope, b"a2");
+        assert_eq!(stored.remote_version.as_deref(), Some("ck-tag-1"));
+        assert_eq!(s.outbox(10).unwrap(), vec![a.id]);
+    }
+
+    #[test]
+    fn quarantine_moves_row_without_losing_it() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = row("node", b"garbage");
+        s.put_local(&a, 1).unwrap();
+        s.quarantine(a.id, "decryption failed", 5).unwrap();
+        assert_eq!(s.get(a.id).unwrap(), None);
+        assert!(s.outbox(10).unwrap().is_empty());
+        let q = s.quarantined().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, a.id);
+        assert_eq!(q[0].envelope, b"garbage");
+        assert_eq!(q[0].reason, "decryption failed");
+        assert_eq!(q[0].at_ms, 5);
+    }
+
+    #[test]
+    fn meta_roundtrip() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert_eq!(s.meta_get("vault_header").unwrap(), None);
+        s.meta_set("vault_header", b"v1").unwrap();
+        s.meta_set("vault_header", b"v2").unwrap();
+        assert_eq!(s.meta_get("vault_header").unwrap(), Some(b"v2".to_vec()));
+    }
+}
