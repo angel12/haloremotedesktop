@@ -1,3 +1,6 @@
+use std::io::Write;
+use std::path::Path;
+
 use rusqlite::{params, OptionalExtension, Row};
 use uuid::Uuid;
 
@@ -163,6 +166,34 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn quarantine_count(&self) -> Result<u32, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM quarantine", [], |r| r.get(0))?)
+    }
+
+    /// Writes every quarantined entry as one JSON object per line. Envelopes stay encrypted.
+    pub fn export_quarantine(&self, path: &Path) -> Result<usize, StoreError> {
+        let rows = self.quarantined()?;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        for q in &rows {
+            let line = serde_json::json!({
+                "qid": q.qid,
+                "id": q.id.to_string(),
+                "rtype": q.rtype,
+                "schema": q.schema,
+                "deleted": q.deleted,
+                "remote_version": q.remote_version,
+                "reason": q.reason,
+                "at_ms": q.at_ms,
+                "envelope_b64": data_encoding::BASE64.encode(&q.envelope),
+            });
+            writeln!(out, "{line}")?;
+        }
+        out.flush()?;
+        Ok(rows.len())
+    }
+
     pub fn meta_get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self
             .conn
@@ -183,6 +214,29 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_quarantine_writes_encrypted_json_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        let a = row("node", b"sealed-bytes");
+        s.put_local(&a, 1).unwrap();
+        s.quarantine(a.id, "decrypt: bad", 5).unwrap();
+        assert_eq!(s.quarantine_count().unwrap(), 1);
+
+        let path = dir.path().join("quarantine.jsonl");
+        assert_eq!(s.export_quarantine(&path).unwrap(), 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v["id"], a.id.to_string());
+        assert_eq!(v["reason"], "decrypt: bad");
+        let env = data_encoding::BASE64
+            .decode(v["envelope_b64"].as_str().unwrap().as_bytes())
+            .unwrap();
+        assert_eq!(env, b"sealed-bytes");
+    }
 
     fn row(rtype: &str, payload: &[u8]) -> RecordRow {
         RecordRow {

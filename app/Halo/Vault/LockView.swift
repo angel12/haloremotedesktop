@@ -1,0 +1,76 @@
+import SwiftUI
+
+struct LockView: View {
+    @Environment(CoreStore.self) private var store
+    private enum Mode { case biometric, passphrase, recovery }
+    @State private var mode = Mode.biometric
+    @State private var passphrase = ""
+    @State private var recoveryCode = ""
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 48))
+                .foregroundStyle(.tint)
+            Text("Halo is locked")
+                .font(.title.bold())
+                .accessibilityIdentifier("lockTitle")
+            switch mode {
+            case .biometric:
+                Button("Unlock", systemImage: "faceid") {
+                    Task { await store.unlockWithBiometrics() }
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("unlockBiometric")
+                Button("Use passphrase") { mode = .passphrase }
+                    .accessibilityIdentifier("usePassphrase")
+            case .passphrase:
+                SecureField("Passphrase", text: $passphrase)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 320)
+                    .onSubmit(submitPassphrase)
+                    .accessibilityIdentifier("unlockPassphrase")
+                Button(action: submitPassphrase) {
+                    if store.busy { ProgressView() } else { Text("Unlock") }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(passphrase.isEmpty || store.busy)
+                .accessibilityIdentifier("unlockSubmit")
+                Button("Use Recovery Key") { mode = .recovery }
+                    .accessibilityIdentifier("useRecovery")
+            case .recovery:
+                TextField("XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXX", text: $recoveryCode)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .frame(maxWidth: 380)
+                    .accessibilityIdentifier("recoveryInput")
+                Button("Unlock with Recovery Key") {
+                    Task {
+                        if await store.unlockWithRecovery(recoveryCode) { recoveryCode = "" }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(recoveryCode.isEmpty || store.busy)
+                .accessibilityIdentifier("recoverySubmit")
+                Button("Use passphrase") { mode = .passphrase }
+            }
+            if let message = store.message {
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .padding(32)
+        .frame(maxWidth: 520)
+    }
+
+    private func submitPassphrase() {
+        guard !store.busy, !passphrase.isEmpty else { return }
+        let entered = passphrase
+        Task {
+            if await store.unlockWithPassphrase(entered) { passphrase = "" }
+        }
+    }
+}

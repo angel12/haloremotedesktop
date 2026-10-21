@@ -1,3 +1,7 @@
 .superpowers/
 .DS_Store
 /target/
+/app/Generated/
+/app/*.xcodeproj
+/app/build/
+DerivedData/

@@ -33,6 +33,17 @@ impl Tree {
         self.nodes.insert(node.id, node);
     }
 
+    /// Live favorites, sorted by name.
+    pub fn favorites(&self) -> Vec<&Node> {
+        let mut out: Vec<&Node> = self
+            .nodes
+            .values()
+            .filter(|n| n.favorite && n.deleted_at.is_none())
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        out
+    }
+
     pub fn get(&self, id: Uuid) -> Option<&Node> {
         self.nodes.get(&id)
     }
@@ -128,6 +139,25 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn favorites_are_live_and_sorted() {
+        let mut t = Tree::new();
+        let mut b = folder("b", None, "V");
+        let mut a = folder("a", None, "k");
+        let mut gone = folder("gone", None, "F");
+        b.favorite = true;
+        a.favorite = true;
+        gone.favorite = true;
+        gone.deleted_at = Some(1);
+        let (a_id, b_id) = (a.id, b.id);
+        t.upsert(b);
+        t.upsert(a);
+        t.upsert(gone);
+        t.upsert(folder("plain", None, "z"));
+        let ids: Vec<Uuid> = t.favorites().iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![a_id, b_id]);
+    }
+
     use super::*;
 
     fn folder(name: &str, parent: Option<Uuid>, key: &str) -> Node {

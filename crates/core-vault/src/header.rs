@@ -2,6 +2,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -11,6 +12,7 @@ use crate::{RecoveryKey, VaultError, VaultKey};
 
 const RT_WRAP_PASSPHRASE: &str = "vault-key/passphrase";
 const RT_WRAP_RECOVERY: &str = "vault-key/recovery";
+const RT_KEY_CHECK: &str = "vault-header/check";
 /// key_id used for the wrapping envelopes themselves.
 const WRAP_KEY_ID: u32 = 0;
 /// key_id of the first Vault Key; records are sealed with this.
@@ -31,12 +33,44 @@ impl KdfParams {
         t_cost: 3,
         p_cost: 1,
     };
+    /// Minimum strength for creating a vault or setting a passphrase (OWASP Argon2id floor).
+    pub const MIN_CREATE: KdfParams = KdfParams {
+        m_cost_kib: 19_456,
+        t_cost: 2,
+        p_cost: 1,
+    };
     /// Fast and insecure. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
     pub const INSECURE_FOR_TESTS: KdfParams = KdfParams {
         m_cost_kib: 8,
         t_cost: 1,
         p_cost: 1,
     };
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn is_test_params(&self) -> bool {
+        *self == Self::INSECURE_FOR_TESTS
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn is_test_params(&self) -> bool {
+        false
+    }
+
+    /// Rejects parameters that are invalid or weaker than [`Self::MIN_CREATE`].
+    fn check_create(&self) -> Result<(), VaultError> {
+        self.validate()?;
+        let min = Self::MIN_CREATE;
+        if self.is_test_params()
+            || (self.m_cost_kib >= min.m_cost_kib
+                && self.t_cost >= min.t_cost
+                && self.p_cost >= min.p_cost)
+        {
+            Ok(())
+        } else {
+            Err(VaultError::WeakKdf)
+        }
+    }
 
     /// Rejects parameters outside sane bounds so a corrupted or hostile
     /// synced header cannot trigger huge allocations or endless hashing.
@@ -66,6 +100,8 @@ pub struct VaultHeader {
     pub recovery_salt: [u8; 16],
     pub wrapped_by_passphrase: Vec<u8>,
     pub wrapped_by_recovery: Vec<u8>,
+    /// Envelope sealed with the Vault Key over a digest of every other field.
+    pub key_check: Vec<u8>,
 }
 
 pub struct NewVault {
@@ -141,6 +177,7 @@ fn unwrap(
 
 pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultError> {
     let passphrase = normalize_new(passphrase)?;
+    kdf.check_create()?;
     let key = VaultKey::generate();
     let recovery_key = RecoveryKey::generate();
     let vault_id = Uuid::new_v4();
@@ -148,7 +185,7 @@ pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultE
     let recovery_salt = random_salt();
     let pkek = derive_kek(passphrase.as_bytes(), &passphrase_salt, kdf)?;
     let rkek = derive_kek(recovery_key.as_bytes(), &recovery_salt, kdf)?;
-    let header = VaultHeader {
+    let mut header = VaultHeader {
         version: HEADER_VERSION,
         vault_id,
         key_id: FIRST_KEY_ID,
@@ -158,7 +195,9 @@ pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultE
         recovery_salt,
         wrapped_by_passphrase: wrap(&pkek, vault_id, RT_WRAP_PASSPHRASE, &key)?,
         wrapped_by_recovery: wrap(&rkek, vault_id, RT_WRAP_RECOVERY, &key)?,
+        key_check: Vec::new(),
     };
+    header.seal_check(&key)?;
     Ok(NewVault {
         key,
         header,
@@ -167,6 +206,62 @@ pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultE
 }
 
 impl VaultHeader {
+    /// SHA-256 over every field except `key_check`, in a fixed order with length prefixes.
+    fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            hasher.update((bytes.len() as u32).to_be_bytes());
+            hasher.update(bytes);
+        };
+        field(&self.version.to_be_bytes());
+        field(self.vault_id.as_bytes());
+        field(&self.key_id.to_be_bytes());
+        for kdf in [self.passphrase_kdf, self.recovery_kdf] {
+            field(&kdf.m_cost_kib.to_be_bytes());
+            field(&kdf.t_cost.to_be_bytes());
+            field(&kdf.p_cost.to_be_bytes());
+        }
+        field(&self.passphrase_salt);
+        field(&self.recovery_salt);
+        field(&self.wrapped_by_passphrase);
+        field(&self.wrapped_by_recovery);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&hasher.finalize());
+        out
+    }
+
+    fn seal_check(&mut self, key: &VaultKey) -> Result<(), VaultError> {
+        let digest = self.digest();
+        let env = seal(
+            key,
+            self.key_id,
+            &wrap_aad(self.vault_id, RT_KEY_CHECK),
+            &digest,
+        )?;
+        self.key_check = env.to_bytes();
+        Ok(())
+    }
+
+    /// Proves `key` belongs to this vault and that no header field was altered.
+    pub fn verify_key(&self, key: &VaultKey) -> Result<(), VaultError> {
+        let env = Envelope::from_bytes(&self.key_check).map_err(|_| VaultError::Malformed)?;
+        let plain = open(
+            key,
+            self.key_id,
+            &wrap_aad(self.vault_id, RT_KEY_CHECK),
+            &env,
+        )
+        .map_err(|e| match e {
+            VaultError::Decrypt => VaultError::WrongVaultKey,
+            other => other,
+        })?;
+        if plain.as_slice() == self.digest().as_slice() {
+            Ok(())
+        } else {
+            Err(VaultError::Malformed)
+        }
+    }
+
     pub fn unlock_with_passphrase(&self, passphrase: &str) -> Result<VaultKey, VaultError> {
         let passphrase = normalize(passphrase);
         let kek = derive_kek(
@@ -174,12 +269,14 @@ impl VaultHeader {
             &self.passphrase_salt,
             self.passphrase_kdf,
         )?;
-        unwrap(
+        let key = unwrap(
             &kek,
             self.vault_id,
             RT_WRAP_PASSPHRASE,
             &self.wrapped_by_passphrase,
-        )
+        )?;
+        self.verify_key(&key)?;
+        Ok(key)
     }
 
     pub fn unlock_with_recovery(&self, recovery_key: &RecoveryKey) -> Result<VaultKey, VaultError> {
@@ -188,12 +285,14 @@ impl VaultHeader {
             &self.recovery_salt,
             self.recovery_kdf,
         )?;
-        unwrap(
+        let key = unwrap(
             &kek,
             self.vault_id,
             RT_WRAP_RECOVERY,
             &self.wrapped_by_recovery,
-        )
+        )?;
+        self.verify_key(&key)?;
+        Ok(key)
     }
 
     /// Re-wraps the Vault Key under a new passphrase and KDF. Records are untouched.
@@ -208,12 +307,14 @@ impl VaultHeader {
         kdf: KdfParams,
     ) -> Result<VaultHeader, VaultError> {
         let new_passphrase = normalize_new(new_passphrase)?;
+        kdf.check_create()?;
         let key = self.unlock_with_passphrase(old_passphrase)?;
         let mut next = self.clone();
         next.passphrase_salt = random_salt();
         next.passphrase_kdf = kdf;
         let kek = derive_kek(new_passphrase.as_bytes(), &next.passphrase_salt, kdf)?;
         next.wrapped_by_passphrase = wrap(&kek, next.vault_id, RT_WRAP_PASSPHRASE, &key)?;
+        next.seal_check(&key)?;
         Ok(next)
     }
 
@@ -237,6 +338,127 @@ mod tests {
     use super::*;
 
     const KDF: KdfParams = KdfParams::INSECURE_FOR_TESTS;
+
+    #[test]
+    fn create_rejects_kdf_below_minimum() {
+        let weak = KdfParams {
+            m_cost_kib: 16,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        assert_eq!(create_vault("pw", weak).err().unwrap(), VaultError::WeakKdf);
+        let low_t = KdfParams {
+            t_cost: 1,
+            ..KdfParams::MIN_CREATE
+        };
+        assert_eq!(
+            create_vault("pw", low_t).err().unwrap(),
+            VaultError::WeakKdf
+        );
+    }
+
+    #[test]
+    fn create_accepts_minimum() {
+        assert!(create_vault("pw", KdfParams::MIN_CREATE).is_ok());
+    }
+
+    #[test]
+    fn change_rejects_kdf_below_minimum() {
+        let v = create_vault("old", KDF).unwrap();
+        let weak = KdfParams {
+            m_cost_kib: 16,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        assert_eq!(
+            v.header.change_passphrase("old", "new", weak).unwrap_err(),
+            VaultError::WeakKdf
+        );
+    }
+
+    #[test]
+    fn min_create_matches_spec() {
+        assert_eq!(
+            KdfParams::MIN_CREATE,
+            KdfParams {
+                m_cost_kib: 19_456,
+                t_cost: 2,
+                p_cost: 1
+            }
+        );
+    }
+
+    #[test]
+    fn verify_key_accepts_own_key() {
+        let v = create_vault("pw", KDF).unwrap();
+        v.header.verify_key(&v.key).unwrap();
+    }
+
+    #[test]
+    fn verify_key_rejects_another_vaults_key() {
+        let a = create_vault("pw", KDF).unwrap();
+        let b = create_vault("pw", KDF).unwrap();
+        assert_eq!(
+            a.header.verify_key(&b.key).unwrap_err(),
+            VaultError::WrongVaultKey
+        );
+        assert_eq!(
+            b.header.verify_key(&a.key).unwrap_err(),
+            VaultError::WrongVaultKey
+        );
+    }
+
+    #[test]
+    fn verify_key_detects_tampered_fields() {
+        let v = create_vault("pw", KDF).unwrap();
+        let tampered: Vec<VaultHeader> = vec![
+            VaultHeader {
+                passphrase_kdf: KdfParams { t_cost: 2, ..KDF },
+                ..v.header.clone()
+            },
+            VaultHeader {
+                recovery_kdf: KdfParams { t_cost: 2, ..KDF },
+                ..v.header.clone()
+            },
+            VaultHeader {
+                passphrase_salt: [9; 16],
+                ..v.header.clone()
+            },
+            VaultHeader {
+                recovery_salt: [9; 16],
+                ..v.header.clone()
+            },
+            VaultHeader {
+                version: 2,
+                ..v.header.clone()
+            },
+            VaultHeader {
+                wrapped_by_recovery: vec![1, 2, 3],
+                ..v.header.clone()
+            },
+        ];
+        for h in tampered {
+            assert_eq!(h.verify_key(&v.key).unwrap_err(), VaultError::Malformed);
+        }
+    }
+
+    #[test]
+    fn unlock_paths_verify_and_change_rewrites_check() {
+        let v = create_vault("old", KDF).unwrap();
+        let h2 = v.header.change_passphrase("old", "new", KDF).unwrap();
+        assert_ne!(h2.key_check, v.header.key_check);
+        h2.verify_key(&v.key).unwrap();
+        // A header whose check was swapped in from another vault fails on unlock.
+        let other = create_vault("new", KDF).unwrap();
+        let spliced = VaultHeader {
+            key_check: other.header.key_check.clone(),
+            ..h2.clone()
+        };
+        assert_eq!(
+            spliced.unlock_with_passphrase("new").unwrap_err(),
+            VaultError::WrongVaultKey
+        );
+    }
 
     #[test]
     fn passphrase_unlocks_same_key() {
@@ -296,11 +518,7 @@ mod tests {
     #[test]
     fn change_passphrase_can_strengthen_kdf() {
         let v = create_vault("old", KDF).unwrap();
-        let stronger = KdfParams {
-            m_cost_kib: 16,
-            t_cost: 1,
-            p_cost: 1,
-        };
+        let stronger = KdfParams::MIN_CREATE;
         let h2 = v.header.change_passphrase("old", "new", stronger).unwrap();
         assert_eq!(h2.passphrase_kdf, stronger);
         assert_eq!(h2.recovery_kdf, v.header.recovery_kdf);

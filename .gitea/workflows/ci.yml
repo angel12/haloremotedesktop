@@ -14,3 +14,50 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  apple:
+    needs: rust
+    runs-on: macos
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            [ -x /opt/homebrew/opt/rustup/bin/rustup ] || brew install rustup
+            echo "/opt/homebrew/opt/rustup/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Rust targets
+        run: |
+          export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+          rustup show active-toolchain || rustup default stable
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin
+      - name: XcodeGen
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: apple-${{ hashFiles('Cargo.lock') }}
+      - name: Build XCFramework
+        run: scripts/build-xcframework.sh
+      - name: Generate project
+        run: xcodegen generate --spec app/project.yml
+      - name: Test (macOS unit tests)
+        run: >
+          xcodebuild test -project app/Halo.xcodeproj -scheme Halo
+          -destination 'platform=macOS' -only-testing:HaloTests
+          -resultBundlePath build/macos.xcresult
+          CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
+          HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
+      - name: Test (iOS Simulator, unit + UI)
+        run: >
+          xcodebuild test -project app/Halo.xcodeproj -scheme Halo
+          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=latest'
+          -resultBundlePath build/ios.xcresult
+          CODE_SIGNING_ALLOWED=NO
+      - uses: actions/upload-artifact@v3
+        if: failure()
+        with:
+          name: xcresults
+          path: build/*.xcresult
