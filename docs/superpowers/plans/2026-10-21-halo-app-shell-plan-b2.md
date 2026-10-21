@@ -55,6 +55,9 @@ If the API file disagrees, the API file wins. Adjust the call, record it in the 
   - An Icon Composer `.icon` with Liquid Glass layers is deferred, because the source is a single flattened artwork with no separate layers.
 - **The credentials manager is a sheet on every platform.** There is no separate Mac window yet.
 - **`VaultFlowTests`** now treats "unlocked" as the `lock` toolbar button existing, because the placeholder `unlockedTitle` text is gone.
+- **Sidebar multi-select is deferred** (pending the user's agreement): no Mac/iPad multi-item drag, and no iPhone Edit-mode multi-select feeding Move to…. Every command acts on one node.
+- **Banner Retry for retryable errors is deferred** (pending the user's agreement). The banner shows the message and the user repeats the action.
+- **iPad multiple windows share one library selection and sheet state** (pending the user's agreement). On macOS, File ▸ New Window is replaced by New Computer (⌘N) and New Folder (⇧⌘N), so the Mac has one window.
 
 ---
 
