@@ -161,7 +161,7 @@ struct RegenerateRecoveryView: View {
             .navigationTitle("Recovery Key")
             .navigationBarBackButtonHidden(true)
             .interactiveDismissDisabled(true)
-            .onAppear { store.recoveryKeyGateShown = true }
+            .onAppear { store.raiseRecoveryKeyGate() }
             .onDisappear { store.recoveryKeyGateShown = false }
         } else {
             form
@@ -179,10 +179,11 @@ struct RegenerateRecoveryView: View {
                     error: $error
                 ) {
                     let newCode = try await store.regenerateRecoveryKey(passphrase: passphrase)
-                    // Raise the auto-lock guard before the code reaches the screen.
-                    store.recoveryKeyGateShown = true
-                    code = newCode
                     passphrase = ""
+                    // Raise the auto-lock guard before the code reaches the screen; if
+                    // the vault locked meanwhile, there is nothing to show.
+                    guard store.raiseRecoveryKeyGate() else { return }
+                    code = newCode
                 }
             } footer: {
                 Text("This replaces your current Recovery Key.")

@@ -28,13 +28,13 @@ struct LibraryCommands: Commands {
                 library.sheet = .newComputer(parent: library.parentForNew())
             }
             .keyboardShortcut("n", modifiers: .command)
-            .disabled(store.library == nil)
+            .disabled(!store.canCreateItems)
             Button("New Folder") {
                 guard let library = store.library else { return }
                 library.sheet = .newFolder(parent: library.parentForNew())
             }
             .keyboardShortcut("n", modifiers: [.command, .shift])
-            .disabled(store.library == nil)
+            .disabled(!store.canCreateItems)
         }
     }
 }

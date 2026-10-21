@@ -15,6 +15,7 @@ struct MainToolbar: ToolbarContent {
                 #if os(iOS)
                 .keyboardShortcut("n", modifiers: .command)
                 #endif
+                .disabled(!store.canCreateItems)
                 .accessibilityIdentifier("newComputer")
                 Button("New Folder", systemImage: "folder.badge.plus") {
                     library.sheet = .newFolder(parent: library.parentForNew())
@@ -22,6 +23,7 @@ struct MainToolbar: ToolbarContent {
                 #if os(iOS)
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 #endif
+                .disabled(!store.canCreateItems)
                 .accessibilityIdentifier("newFolder")
             } label: {
                 Label("Add", systemImage: "plus")

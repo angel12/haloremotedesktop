@@ -228,6 +228,22 @@ final class CoreStore {
         return url
     }
 
+    /// Raises the Recovery Key gate flag, but only while unlocked: a lock that landed
+    /// while a regenerate was running has already cleared it and must stay cleared.
+    @discardableResult
+    func raiseRecoveryKeyGate() -> Bool {
+        guard phase == .unlocked else { return false }
+        recoveryKeyGateShown = true
+        return true
+    }
+
+    /// New Computer / New Folder are allowed only with a library, no sheet up (menu
+    /// commands and iPad keyboard shortcuts stay live under one) and no Recovery Key gate.
+    var canCreateItems: Bool {
+        guard let library else { return false }
+        return library.sheet == nil && !recoveryKeyGateShown
+    }
+
     // MARK: Private
 
     private static let biometricsUnavailable =

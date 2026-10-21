@@ -96,6 +96,33 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertFalse(store.recoveryKeyGateShown, "locking drops the gate flag")
     }
 
+    /// A regenerate that finishes after a lock must not re-raise the flag (it would
+    /// silently disable auto-lock after the next unlock).
+    func testRaiseGateRefusedWhenNotUnlocked() async throws {
+        let store = try await unlockedStoreWithImmediateTimeout()
+        XCTAssertTrue(store.raiseRecoveryKeyGate())
+        XCTAssertTrue(store.recoveryKeyGateShown)
+        store.lock()
+        XCTAssertFalse(store.recoveryKeyGateShown)
+        XCTAssertFalse(store.raiseRecoveryKeyGate())
+        XCTAssertFalse(store.recoveryKeyGateShown, "no flag while locked")
+    }
+
+    /// New Computer / New Folder must not replace a sheet or the on-screen Recovery Key.
+    func testCanCreateItemsGuards() async throws {
+        let store = try await unlockedStoreWithImmediateTimeout()
+        XCTAssertTrue(store.canCreateItems)
+        store.library?.sheet = .settings
+        XCTAssertFalse(store.canCreateItems, "a sheet is up")
+        store.library?.sheet = nil
+        XCTAssertTrue(store.canCreateItems)
+        store.recoveryKeyGateShown = true
+        XCTAssertFalse(store.canCreateItems, "the Recovery Key gate is up")
+        store.recoveryKeyGateShown = false
+        store.lock()
+        XCTAssertFalse(store.canCreateItems, "locked")
+    }
+
     #if os(iOS)
     func testInactiveDoesNotCountAsLeavingOnIOS() async throws {
         let store = try await unlockedStoreWithImmediateTimeout()
