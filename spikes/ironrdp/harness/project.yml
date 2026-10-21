@@ -1,0 +1,26 @@
+name: RDPSpike
+options:
+  bundleIdPrefix: com.example.halo.spike
+  deploymentTarget:
+    iOS: "18.0"
+targets:
+  RDPSpike:
+    type: application
+    platform: iOS
+    sources: [RDPSpike]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.halo.spike.rdp
+        SWIFT_OBJC_BRIDGING_HEADER: RDPSpike/Bridging.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/../rdpspike/include
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to the RDP test host.
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": $(SRCROOT)/../rdpspike/target/aarch64-apple-ios/release
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": $(SRCROOT)/../rdpspike/target/aarch64-apple-ios-sim/release
+        OTHER_LDFLAGS: -lrdpspike
+        ARCHS: arm64
+        DEAD_CODE_STRIPPING: YES
