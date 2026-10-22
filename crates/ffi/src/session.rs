@@ -102,6 +102,10 @@ pub enum SessionEvent {
     Closed {
         reason: CloseReason,
     },
+    /// A non-fatal message for the user, shown as a banner. Never contains secrets.
+    Notice {
+        message: String,
+    },
 }
 
 /// The user's answer to a credential prompt. For a key passphrase, `username` is ignored.
@@ -237,6 +241,7 @@ impl From<hs::SessionEvent> for SessionEvent {
             hs::SessionEvent::Closed(reason) => Self::Closed {
                 reason: reason.into(),
             },
+            hs::SessionEvent::Notice { message } => Self::Notice { message },
         }
     }
 }
@@ -579,6 +584,15 @@ impl HaloCore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_notice_converts_with_its_message() {
+        let e: super::SessionEvent = super::hs::SessionEvent::Notice {
+            message: "hi.".into(),
+        }
+        .into();
+        assert!(matches!(e, super::SessionEvent::Notice { message } if message == "hi."));
+    }
+
     use halo_core_model::{Endpoint, Inheritable, Protocol, ProtocolSettings};
     use halo_ssh_testserver::{TestServer, TestUser};
 

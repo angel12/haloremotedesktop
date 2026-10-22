@@ -91,6 +91,12 @@ fn from_ssh(e: SshError) -> ConnectError {
     }
 }
 
+/// "Halo couldn't <what>: <error>." with exactly one closing full stop.
+fn notice_text(what: &str, e: &EnvError) -> String {
+    let reason = e.to_string();
+    format!("Halo couldn't {what}: {}.", reason.trim_end_matches('.'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GateOutcome {
     Accepted(HostKeyInfo),
@@ -104,11 +110,24 @@ struct TrustGate<E: SshEnvironment> {
     port: u16,
     accepted: Option<HostKeyInfo>,
     outcome: Mutex<Option<GateOutcome>>,
+    /// Non-fatal problems, pushed as notices once `connect` returns.
+    notices: Mutex<Vec<String>>,
 }
 
 impl<E: SshEnvironment> TrustGate<E> {
     fn set(&self, outcome: GateOutcome) {
         *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+    }
+
+    fn notice(&self, message: String) {
+        self.notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(message);
+    }
+
+    fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notices.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn outcome(&self) -> Option<GateOutcome> {
@@ -153,7 +172,9 @@ impl<E: SshEnvironment> HostKeyCheck for TrustGate<E> {
                 })
                 .await;
             if trusted {
-                let _ = self.env.trust_host(&self.host, self.port, &key);
+                if let Err(e) = self.env.trust_host(&self.host, self.port, &key) {
+                    self.notice(notice_text("remember this host key", &e));
+                }
                 self.set(GateOutcome::Accepted(key));
             } else {
                 self.set(GateOutcome::Declined { changed });
@@ -256,11 +277,16 @@ impl<E: SshEnvironment> Driver for SshDriver<E> {
             port: target.port,
             accepted: self.accepted.clone(),
             outcome: Mutex::new(None),
+            notices: Mutex::new(Vec::new()),
         });
         let mut params = ConnectParams::new(target.host.clone(), target.port);
         params.keepalive =
             (target.keepalive_secs > 0).then(|| Duration::from_secs(target.keepalive_secs.into()));
-        let mut conn = match connect(&params, gate.clone()).await {
+        let connected = connect(&params, gate.clone()).await;
+        for message in gate.take_notices() {
+            ctx.events.push(SessionEvent::Notice { message });
+        }
+        let mut conn = match connected {
             Ok(conn) => conn,
             Err(SshError::HostKeyRejected) => {
                 return Err(match gate.outcome() {
@@ -298,7 +324,15 @@ impl<E: SshEnvironment> Driver for SshDriver<E> {
             AuthOutcome::Success { typed } => {
                 if let Some(typed) = typed {
                     if ui.save {
-                        let _ = self.env.save_typed(&typed);
+                        if let Err(e) = self.env.save_typed(&typed) {
+                            let what = match typed {
+                                Typed::Password { .. } => "save the password",
+                                Typed::KeyPassphrase(_) => "save the passphrase",
+                            };
+                            ctx.events.push(SessionEvent::Notice {
+                                message: notice_text(what, &e),
+                            });
+                        }
                     }
                     self.typed = Some(typed);
                 }
@@ -355,6 +389,18 @@ impl Writer for SshWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_end_in_one_full_stop() {
+        assert_eq!(
+            notice_text("save the password", &EnvError::Locked),
+            "Halo couldn't save the password: the vault is locked."
+        );
+        assert_eq!(
+            notice_text("x", &EnvError::Other("bad.".into())),
+            "Halo couldn't x: bad."
+        );
+    }
 
     #[test]
     fn ssh_errors_map_to_connect_errors() {

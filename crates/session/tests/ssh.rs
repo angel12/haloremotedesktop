@@ -17,6 +17,8 @@ struct Env {
     known: Mutex<HashMap<(String, u16), String>>,
     saved: Mutex<Vec<Typed>>,
     known_locked: Mutex<bool>,
+    fail_trust: Mutex<bool>,
+    fail_save: Mutex<bool>,
 }
 
 impl Env {
@@ -26,6 +28,8 @@ impl Env {
             known: Mutex::new(HashMap::new()),
             saved: Mutex::new(Vec::new()),
             known_locked: Mutex::new(false),
+            fail_trust: Mutex::new(false),
+            fail_save: Mutex::new(false),
         })
     }
 
@@ -39,6 +43,16 @@ impl Env {
     /// Makes known-host lookups fail as they do when the vault is locked.
     fn lock_known_hosts(&self) {
         *self.known_locked.lock().unwrap() = true;
+    }
+
+    /// Makes `trust_host` fail, as when the vault can't be written.
+    fn fail_trust_host(&self) {
+        *self.fail_trust.lock().unwrap() = true;
+    }
+
+    /// Makes `save_typed` fail.
+    fn fail_save_typed(&self) {
+        *self.fail_save.lock().unwrap() = true;
     }
 
     fn lock_vault(&self) {
@@ -64,6 +78,9 @@ impl SshEnvironment for Env {
     }
 
     fn trust_host(&self, host: &str, port: u16, key: &HostKeyInfo) -> Result<(), EnvError> {
+        if *self.fail_trust.lock().unwrap() {
+            return Err(EnvError::Other("disk full.".into()));
+        }
         self.known
             .lock()
             .unwrap()
@@ -72,6 +89,9 @@ impl SshEnvironment for Env {
     }
 
     fn save_typed(&self, typed: &Typed) -> Result<(), EnvError> {
+        if *self.fail_save.lock().unwrap() {
+            return Err(EnvError::Locked);
+        }
         self.saved.lock().unwrap().push(typed.clone());
         Ok(())
     }
@@ -531,4 +551,89 @@ async fn a_big_paste_is_echoed_in_full_and_close_still_works() {
     h.close();
     let closed = tokio::time::timeout(Duration::from_secs(5), next_non_output(&h)).await;
     assert_eq!(closed, Ok(SessionEvent::Closed(CloseReason::UserClosed)));
+}
+
+#[tokio::test]
+async fn a_failed_host_key_save_is_a_notice_and_the_key_is_still_remembered() {
+    let s = server().await;
+    let first = host_fingerprint(&s);
+    let env = Env::new(target(s.port(), Some(saved_password("alice", "pw"))));
+    env.fail_trust_host();
+    let m = manager();
+    let h = open(&m, &env);
+    assert_eq!(
+        next_non_output(&h).await,
+        SessionEvent::State(SessionState::Connecting)
+    );
+    let SessionEvent::TrustPrompt { prompt_id, .. } = next_non_output(&h).await else {
+        panic!("expected a trust prompt");
+    };
+    h.answer_trust(prompt_id, true);
+    assert_eq!(
+        next_non_output(&h).await,
+        SessionEvent::Notice {
+            message: "Halo couldn't remember this host key: disk full.".into()
+        }
+    );
+    assert_eq!(
+        next_non_output(&h).await,
+        SessionEvent::State(SessionState::Authenticating)
+    );
+    assert_eq!(
+        next_non_output(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+    assert!(env.known.lock().unwrap().is_empty());
+
+    // The vault never learned key A, but this session did: a new key is a change.
+    s.rotate_host_key();
+    s.drop_connections();
+    assert!(matches!(
+        next_non_output(&h).await,
+        SessionEvent::State(SessionState::Reconnecting { .. })
+    ));
+    let SessionEvent::TrustPrompt { kind, .. } = next_non_output(&h).await else {
+        panic!("expected a trust prompt");
+    };
+    assert_eq!(
+        kind,
+        TrustKind::Changed {
+            old_fingerprint: first
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_failed_password_save_is_a_notice_without_the_password() {
+    let s = server().await;
+    let env = Env::new(target(s.port(), None));
+    env.know(s.port(), &host_fingerprint(&s));
+    env.fail_save_typed();
+    let m = manager();
+    let h = open(&m, &env);
+    h.next_event().await; // Connecting
+    h.next_event().await; // Authenticating
+    let SessionEvent::CredentialPrompt { prompt_id, .. } = h.next_event().await else {
+        panic!("expected a credential prompt");
+    };
+    h.answer_credential(
+        prompt_id,
+        Some(CredentialAnswer {
+            username: "alice".into(),
+            secret: Zeroizing::new("pw".into()),
+            save: true,
+        }),
+    );
+    let SessionEvent::Notice { message } = next_non_output(&h).await else {
+        panic!("expected a notice");
+    };
+    assert_eq!(
+        message,
+        "Halo couldn't save the password: the vault is locked."
+    );
+    assert!(!message.contains("pw"));
+    assert_eq!(
+        next_non_output(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
 }

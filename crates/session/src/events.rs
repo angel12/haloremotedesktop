@@ -101,6 +101,10 @@ pub enum SessionEvent {
         prompts: Vec<KbdQuestion>,
     },
     Closed(CloseReason),
+    /// A non-fatal message for the user, shown as a banner. Never contains secrets.
+    Notice {
+        message: String,
+    },
 }
 
 /// The user's answer to a credential prompt. For a key passphrase, `username` is ignored.
