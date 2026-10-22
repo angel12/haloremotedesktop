@@ -26,6 +26,8 @@ final class CoreStore {
     }
     /// Non-nil exactly while unlocked.
     private(set) var library: LibraryStore?
+    /// The open session tabs; they keep running while the vault is locked.
+    private(set) var sessions: SessionStore?
     private(set) var status = CoreStatus(quarantined: 0, unreadable: 0, newerSchema: 0)
     private(set) var busy = false
     /// True while a Face ID / Touch ID prompt may be on screen; its sheet makes the
@@ -44,11 +46,14 @@ final class CoreStore {
     /// True while `createVault` runs, so a listener-driven `.unlocked` can't flash
     /// before the Recovery Key screen.
     @ObservationIgnored private var creating = false
+    @ObservationIgnored private var wasInBackground = false
 
-    init(core: HaloCore, keyStore: VaultKeyStore, autoLock: AutoLock = AutoLock()) {
+    /// `dataDir` is where open tabs are remembered; nil keeps them in memory (tests).
+    init(core: HaloCore, keyStore: VaultKeyStore, autoLock: AutoLock = AutoLock(), dataDir: URL? = nil) {
         self.core = core
         self.keyStore = keyStore
         self.autoLock = autoLock
+        sessions = SessionStore(core: core, dataDir: dataDir)
         let bridge = CoreBridge { [weak self] change in
             Task { @MainActor in self?.apply(change) }
         }
@@ -68,7 +73,9 @@ final class CoreStore {
         let config = LaunchConfig.current()
         do {
             let core = try HaloCore.open(dataDir: config.dataDir.path(percentEncoded: false))
-            return CoreStore(core: core, keyStore: config.keyStore)
+            let store = CoreStore(core: core, keyStore: config.keyStore, dataDir: config.dataDir)
+            store.sessions?.startNetworkMonitor()
+            return store
         } catch {
             return CoreStore(failure: presentableMessage(error))
         }
@@ -161,6 +168,10 @@ final class CoreStore {
             // Prompt only right after an auto-lock: the Face ID sheet itself makes the
             // scene inactive, so prompting on every return would loop after a cancel.
             // Always consume the pending leave, but never auto-lock on the Recovery Key screen.
+            if wasInBackground {
+                wasInBackground = false
+                sessions?.willEnterForeground()
+            }
             let shouldLock = autoLock.shouldLockOnReturn()
             if shouldLock, !isShowingRecoveryKey {
                 lock()
@@ -168,6 +179,8 @@ final class CoreStore {
             }
         case .background:
             autoLock.didLeave()
+            wasInBackground = true
+            sessions?.didEnterBackground()
         case .inactive:
             // iOS: only a real backgrounding counts as leaving; the Face ID sheet and the
             // app switcher make the scene `.inactive`, which would loop with a 0-second
@@ -308,7 +321,11 @@ final class CoreStore {
     /// A library exists exactly while unlocked; locking drops every cached name.
     private func syncLibrary() {
         if phase == .unlocked {
-            if library == nil, let core { library = LibraryStore(core: core) }
+            if library == nil, let core {
+                let library = LibraryStore(core: core)
+                self.library = library
+                sessions?.restoreIfNeeded(library: library)
+            }
         } else {
             library = nil
             recoveryKeyGateShown = false
