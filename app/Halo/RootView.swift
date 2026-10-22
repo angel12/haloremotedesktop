@@ -16,7 +16,11 @@ struct RootView: View {
             case .locked:
                 LockView()
             case .unlocked:
-                if let library = store.library { MainView(library: library) } else { ProgressView() }
+                if let library = store.library, let sessions = store.sessions {
+                    MainView(library: library, sessions: sessions)
+                } else {
+                    ProgressView()
+                }
             case .failed(let message):
                 ContentUnavailableView(
                     "Halo can't open its data",

@@ -58,12 +58,16 @@ struct CompactListView: View {
         }
     }
 
-    private func link(_ row: NodeRow) -> some View {
-        NavigationLink(value: row.isFolder ? SidebarItem.folder(row.id) : SidebarItem.node(row.id)) {
-            NodeLabel(row: row, identified: false)
+    @ViewBuilder private func link(_ row: NodeRow) -> some View {
+        if row.isFolder {
+            NavigationLink(value: SidebarItem.folder(row.id)) {
+                NodeLabel(row: row, identified: false)
+            }
+            .accessibilityIdentifier("node-\(row.name)")
+            .nodeActions(row)
+        } else {
+            CompactHostRow(row: row)
         }
-        .accessibilityIdentifier("node-\(row.name)")
-        .nodeActions(row)
     }
 }
 

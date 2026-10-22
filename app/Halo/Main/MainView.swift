@@ -3,6 +3,7 @@ import SwiftUI
 struct MainView: View {
     @Environment(CoreStore.self) private var store
     let library: LibraryStore
+    let sessions: SessionStore
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
@@ -16,6 +17,7 @@ struct MainView: View {
             #endif
         }
         .environment(library)
+        .environment(sessions)
         .safeAreaInset(edge: .bottom) {
             if let message = store.message {
                 Text(message)
@@ -28,12 +30,15 @@ struct MainView: View {
                     .accessibilityIdentifier("coreNotice")
             }
         }
+        // A container, so overlays like the sessions pill keep their own identifiers.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("mainView")
     }
 }
 
 struct RegularMainView: View {
     @Environment(LibraryStore.self) private var library
+    @Environment(SessionStore.self) private var sessions
     @State private var showInspector = true
 
     var body: some View {
@@ -42,7 +47,11 @@ struct RegularMainView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260)
         } detail: {
-            SessionPlaceholderView(item: library.selection)
+            if sessions.tabs.isEmpty {
+                SessionPlaceholderView(item: library.selection)
+            } else {
+                SessionArea()
+            }
         }
         .inspector(isPresented: $showInspector) {
             InspectorPane(item: library.selection)
@@ -56,21 +65,56 @@ struct RegularMainView: View {
             }
         }
         .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
+        .closeTabConfirmation()
+        .onChange(of: sessions.editRequest) { _, request in
+            guard let request else { return }
+            library.selection = .endpoint(host: request.host, endpoint: request.endpoint)
+            showInspector = true
+            sessions.editRequest = nil
+        }
         .onAppear { library.selectsNewItems = true }
     }
 }
 
+/// iPhone navigation state, so rows and Edit Connection can push the editor.
+@MainActor
+@Observable
+final class CompactNavigation {
+    var path = NavigationPath()
+}
+
 struct CompactMainView: View {
     @Environment(LibraryStore.self) private var library
+    @Environment(SessionStore.self) private var sessions
+    @State private var navigation = CompactNavigation()
 
     var body: some View {
         @Bindable var library = library
-        NavigationStack {
+        @Bindable var sessions = sessions
+        @Bindable var navigation = navigation
+        NavigationStack(path: $navigation.path) {
             CompactListView(parent: nil, title: "Halo")
                 .navigationDestination(for: SidebarItem.self) { CompactDestination(item: $0) }
                 .navigationDestination(for: Target.self) { InspectorView(target: $0) }
         }
+        .overlay(alignment: .bottom) {
+            if !sessions.showingSessions { SessionsPill() }
+        }
+        .environment(navigation)
         .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $sessions.showingSessions) {
+            CompactSessionsView()
+                .environment(library)
+                .environment(sessions)
+        }
+        #endif
+        .onChange(of: sessions.editRequest) { _, request in
+            guard let request else { return }
+            sessions.showingSessions = false
+            navigation.path.append(Target.endpoint(host: request.host, endpoint: request.endpoint))
+            sessions.editRequest = nil
+        }
         // The selection here means "the folder on screen", so new items don't take it.
         .onAppear { library.selectsNewItems = false }
     }

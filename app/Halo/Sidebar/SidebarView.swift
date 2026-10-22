@@ -69,6 +69,7 @@ struct NodeTreeRow: View {
                 ForEach(row.endpoints, id: \.id) { endpoint in
                     EndpointLabel(endpoint: endpoint)
                         .tag(SidebarItem.endpoint(host: row.id, endpoint: endpoint.id))
+                        .connectOnDoubleClick(.endpoint(host: row.id, endpoint: endpoint.id))
                 }
             } label: { label }
         } else {
@@ -90,6 +91,7 @@ struct NodeTreeRow: View {
         NodeLabel(row: row)
             .tag(SidebarItem.node(row.id))
             .nodeActions(row)
+            .connectOnDoubleClick(.node(row.id))
             .draggable(row.id)
             .dropDestination(for: String.self) { items, _ in
                 guard row.isFolder else { return false }
