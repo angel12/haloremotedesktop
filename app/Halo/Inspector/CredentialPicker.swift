@@ -28,7 +28,7 @@ struct CredentialPicker: View {
     }
 
     var body: some View {
-        Picker(field.label, selection: Binding(get: { current }, set: choose)) {
+        Picker(field.label, selection: Binding(get: { current }, set: { choose($0) })) {
             Text(field.overridden ? "Inherit" : inheritedLabel).tag("inherit")
             Text("Ask when connecting").tag("prompt")
             Text("No credential").tag("none")
