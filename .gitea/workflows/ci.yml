@@ -53,6 +53,10 @@ jobs:
           nohup target/debug/test-sshd --port 2222 > build/test-sshd.log 2>&1 &
           for i in $(seq 1 40); do nc -z 127.0.0.1 2222 && exit 0; sleep 0.5; done
           cat build/test-sshd.log; exit 1
+      - name: Metal Toolchain
+        # SwiftTerm compiles a Metal shader. Since Xcode 26 the Metal toolchain is a separate
+        # download; install it once on this runner if it's missing.
+        run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
       - name: Generate project
         run: xcodegen generate --spec app/project.yml
       - name: Test (macOS unit tests)
