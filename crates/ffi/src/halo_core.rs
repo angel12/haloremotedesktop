@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use halo_core_model::{Credential, Tree};
@@ -104,6 +104,8 @@ struct Inner {
 pub struct HaloCore {
     inner: Mutex<Inner>,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
+    /// Created on the first `open_ssh`; owns the session runtime.
+    sessions: OnceLock<halo_session::SessionManager>,
 }
 
 /// The header changed while a slow header update was running; retryable.
@@ -146,6 +148,7 @@ impl HaloCore {
         Ok(Arc::new(Self {
             inner: Mutex::new(Inner { phase, kdf }),
             listener: Mutex::new(None),
+            sessions: OnceLock::new(),
         }))
     }
 
@@ -294,6 +297,36 @@ impl HaloCore {
             } => f(tree, credentials),
             _ => Err(HaloError::locked()),
         }
+    }
+
+    /// Runs `f` against the unlocked repository without notifying: for records
+    /// no list shows, such as trusted host keys. Same locking rules as `read`.
+    pub(crate) fn with_repo<R>(
+        &self,
+        f: impl FnOnce(&mut Repository, i64) -> Result<R, HaloError>,
+    ) -> Result<R, HaloError> {
+        match &mut self.lock_inner().phase {
+            Phase::Unlocked { repo, .. } => f(repo, now_ms()),
+            _ => Err(HaloError::locked()),
+        }
+    }
+
+    /// The session manager, if any session was ever opened.
+    pub(crate) fn started_session_manager(&self) -> Option<&halo_session::SessionManager> {
+        self.sessions.get()
+    }
+
+    /// The session manager, created on first use.
+    pub(crate) fn session_manager(&self) -> Result<&halo_session::SessionManager, HaloError> {
+        if let Some(m) = self.sessions.get() {
+            return Ok(m);
+        }
+        let m = halo_session::SessionManager::new()
+            .map_err(|e| HaloError::unexpected(&format!("Couldn't start sessions: {e}")))?;
+        let _ = self.sessions.set(m);
+        self.sessions
+            .get()
+            .ok_or_else(|| HaloError::unexpected("Couldn't start sessions."))
     }
 
     /// Runs a command against the unlocked vault, then notifies (lock released).

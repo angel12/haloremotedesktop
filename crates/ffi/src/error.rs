@@ -16,6 +16,12 @@ pub enum ErrorKind {
     Storage,
     Corrupt,
     Unexpected,
+    /// The computer has no address to connect to.
+    NoAddress,
+    InvalidKey,
+    /// The key needs a passphrase, or the one given is wrong.
+    WrongKeyPassphrase,
+    UnsupportedKeyType,
 }
 
 /// The only error type that crosses into Swift. `message` is user-presentable.
