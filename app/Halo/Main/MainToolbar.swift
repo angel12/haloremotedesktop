@@ -3,6 +3,10 @@ import SwiftUI
 /// Add, credentials, settings and lock, shared by both layouts.
 struct MainToolbar: ToolbarContent {
     @Environment(CoreStore.self) private var store
+    @Environment(SessionStore.self) private var sessions
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
     let library: LibraryStore
 
     var body: some ToolbarContent {
@@ -29,6 +33,15 @@ struct MainToolbar: ToolbarContent {
                 Label("Add", systemImage: "plus")
             }
             .accessibilityIdentifier("addMenu")
+            #if os(iOS)
+            // On macOS, ⌘↩ belongs to the Session menu (SessionCommands); iPhone rows connect on tap.
+            if sizeClass != .compact {
+                Button("Connect", systemImage: "play.fill") { sessions.connectSelection(library: library) }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!sessions.canConnectSelection(library: library))
+                    .accessibilityIdentifier("connectSelection")
+            }
+            #endif
             Button("Credentials", systemImage: "key") { library.sheet = .credentials }
                 .accessibilityIdentifier("credentialsButton")
             Button("Settings", systemImage: "gearshape") { library.sheet = .settings }

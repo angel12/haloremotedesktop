@@ -1,0 +1,211 @@
+import XCTest
+@testable import Halo
+
+@MainActor
+final class SessionStoreTests: XCTestCase {
+    private var defaults: UserDefaults!
+
+    override func setUp() async throws {
+        defaults = UserDefaults(suiteName: "SessionStoreTests-\(UUID().uuidString)")
+    }
+
+    private struct Fixture {
+        let core: HaloCore
+        let store: CoreStore
+        let library: LibraryStore
+        let sessions: SessionStore
+    }
+
+    /// An unlocked vault and a session store remembering tabs in `dataDir`.
+    private func fixture(dataDir: URL? = nil) async throws -> Fixture {
+        let dir = dataDir ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let core = try HaloCore.open(dataDir: dir.path(percentEncoded: false))
+        let store = CoreStore(core: core, keyStore: EphemeralKeyStore())
+        await store.start()
+        if store.phase == .welcome {
+            await store.createVault(passphrase: "pw")
+            store.confirmRecoveryKeySaved()
+        } else {
+            _ = await store.unlockWithPassphrase("pw")
+        }
+        let library = try XCTUnwrap(store.library)
+        let sessions = SessionStore(core: core, dataDir: dir, defaults: defaults)
+        return Fixture(core: core, store: store, library: library, sessions: sessions)
+    }
+
+    /// A computer at 127.0.0.1 whose one connection uses `port`.
+    private func computer(_ name: String, port: Int64, protocol tag: ProtocolTag = .ssh,
+                          in f: Fixture) throws -> (NodeRow, EndpointRow) {
+        let id = try XCTUnwrap(f.library.newComputer(name: name, address: "127.0.0.1", protocols: [tag], parent: nil))
+        let endpoint = try XCTUnwrap(f.library.row(id)?.endpoints.first)
+        f.library.setField(.endpoint(host: id, endpoint: endpoint.id), key: "port",
+                           input: .set(value: .integer(value: port)))
+        return (try XCTUnwrap(f.library.row(id)), endpoint)
+    }
+
+    private func waitUntil(_ timeout: TimeInterval = 10, _ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    private static func screen(of tab: SessionTab) -> String {
+        String(decoding: tab.terminal.view.getTerminal().getBufferAsData(), as: UTF8.self)
+    }
+
+    // Port 9 (discard) is closed on test machines: connections are refused at once.
+
+    func testOpenFocusesAnExistingTabUnlessANewOneIsAsked() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("a", port: 9, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        XCTAssertEqual(f.sessions.tabs.count, 1)
+        XCTAssertEqual(f.sessions.selected?.title, "a · SSH")
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        XCTAssertEqual(f.sessions.tabs.count, 1, "the existing tab is focused")
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library, newTab: true)
+        XCTAssertEqual(f.sessions.tabs.count, 2)
+        XCTAssertEqual(f.sessions.selectedId, f.sessions.tabs[1].id)
+    }
+
+    func testOnlySSHConnects() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("rdp", port: 3389, protocol: .rdp, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        XCTAssertTrue(f.sessions.tabs.isEmpty)
+    }
+
+    func testARefusedConnectionShowsWhy() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("closed", port: 9, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
+    }
+
+    func testSelectingAndReordering() async throws {
+        let f = try await fixture()
+        for name in ["a", "b", "c"] {
+            let (host, endpoint) = try computer(name, port: 9, in: f)
+            f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        }
+        let names = { f.sessions.tabs.map(\.hostName) }
+        XCTAssertEqual(f.sessions.selected?.hostName, "c")
+        f.sessions.selectNumber(1)
+        XCTAssertEqual(f.sessions.selected?.hostName, "a")
+        f.sessions.selectNumber(9)
+        XCTAssertEqual(f.sessions.selected?.hostName, "c", "⌘9 is the last tab")
+        f.sessions.selectNext()
+        XCTAssertEqual(f.sessions.selected?.hostName, "a", "next wraps around")
+        f.sessions.selectPrevious()
+        XCTAssertEqual(f.sessions.selected?.hostName, "c")
+        f.sessions.move(f.sessions.tabs[2], to: f.sessions.tabs[0])
+        XCTAssertEqual(names(), ["c", "a", "b"])
+        f.sessions.move(f.sessions.tabs[0], to: f.sessions.tabs[2])
+        XCTAssertEqual(names(), ["a", "b", "c"])
+    }
+
+    func testClosingAsksOnlyForConnectedTabsAndSelectsANeighbour() async throws {
+        let f = try await fixture()
+        for name in ["a", "b"] {
+            let (host, endpoint) = try computer(name, port: 9, in: f)
+            f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        }
+        let b = try XCTUnwrap(f.sessions.selected)
+        b.phase = .connected
+        f.sessions.requestClose(b)
+        XCTAssertEqual(f.sessions.pendingClose?.id, b.id, "a connected tab asks first")
+        f.sessions.close(b)
+        XCTAssertNil(f.sessions.pendingClose)
+        XCTAssertEqual(f.sessions.selected?.hostName, "a")
+
+        defaults.set(false, forKey: SessionStore.confirmCloseKey)
+        let a = try XCTUnwrap(f.sessions.selected)
+        a.phase = .connected
+        f.sessions.requestClose(a)
+        XCTAssertNil(f.sessions.pendingClose, "the setting turns the question off")
+        XCTAssertTrue(f.sessions.tabs.isEmpty)
+        XCTAssertNil(f.sessions.selectedId)
+    }
+
+    func testTabsComeBackDisconnectedAndTrashedOnesCanOnlyClose() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        var trashedId = ""
+        do {
+            let f = try await fixture(dataDir: dir)
+            for name in ["kept", "trashed", "deleted"] {
+                let (host, endpoint) = try computer(name, port: 9, in: f)
+                f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+                if name == "trashed" { trashedId = host.id }
+            }
+            f.sessions.selectNumber(1)
+            let deleted = try XCTUnwrap(f.library.children(of: nil).first { $0.name == "deleted" })
+            f.library.trash([deleted.id])
+            f.library.emptyTrash()
+            f.library.trash([trashedId])
+        }
+        let f = try await fixture(dataDir: dir)
+        f.sessions.restoreIfNeeded(library: f.library)
+        XCTAssertEqual(f.sessions.tabs.map(\.hostName), ["kept", "trashed"], "deleted connections are dropped")
+        XCTAssertEqual(f.sessions.tabs[0].phase, .notConnected)
+        XCTAssertEqual(f.sessions.tabs[1].phase, .unavailable("This connection is in the Trash."))
+        XCTAssertEqual(f.sessions.selected?.hostName, "kept")
+        f.sessions.restoreIfNeeded(library: f.library)
+        XCTAssertEqual(f.sessions.tabs.count, 2, "restores once per launch")
+    }
+
+    func testNoticesAreKeptForTheBannerAndSurviveOutput() async throws {
+        let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "db01", protocolTitle: "SSH",
+                             appearance: .standard)
+        tab.apply(.notice(message: "Halo couldn't save the password."))
+        tab.apply(.output(bytes: Data("hi".utf8)))
+        XCTAssertEqual(tab.notice, "Halo couldn't save the password.")
+        tab.apply(.state(state: .connected))
+        XCTAssertEqual(tab.phase, .connected)
+        XCTAssertEqual(tab.notice, "Halo couldn't save the password.")
+    }
+
+    func testAppearanceComesFromTheConnectionSettings() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("styled", port: 9, in: f)
+        let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
+        XCTAssertEqual(TerminalAppearance(model: f.library.inspector(target)), .standard)
+        f.library.setField(target, key: "ssh.theme", input: .set(value: .choice(id: "dracula")))
+        f.library.setField(target, key: "ssh.font_size", input: .set(value: .integer(value: 16)))
+        let appearance = TerminalAppearance(model: f.library.inspector(target))
+        XCTAssertEqual(appearance.theme, .dracula)
+        XCTAssertEqual(appearance.fontSize, 16)
+        XCTAssertEqual(appearance.fontFamily, "SF Mono")
+    }
+
+    /// End to end against `test-sshd` (CI starts it; locally run
+    /// `cargo run -p halo-ssh-testserver --bin test-sshd`). Skipped when it isn't running.
+    func testSignInSavesTheCredentialAndConnects() async throws {
+        try XCTSkipUnless(TestServer.isRunning, "test-sshd isn't listening on 127.0.0.1:2222")
+        let f = try await fixture()
+        let (host, endpoint) = try computer("local", port: 2222, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+
+        await waitUntil { if case .trust? = tab.prompt { true } else { false } }
+        tab.answerTrust(true)
+        await waitUntil { if case .credential? = tab.prompt { true } else { false } }
+        guard case .credential(_, _, let reason, let canSave, _)? = tab.prompt else {
+            return XCTFail("expected a credential prompt, got \(String(describing: tab.prompt))")
+        }
+        XCTAssertEqual(reason, .missing)
+        XCTAssertTrue(canSave)
+        tab.answerCredential(CredentialAnswer(username: "halo", secret: "halo-test", save: true))
+        await waitUntil { tab.phase == .connected }
+        XCTAssertEqual(tab.phase, .connected)
+        // test-sshd echoes its input, so typed text must come back onto the screen.
+        tab.terminal.type(Array("echo hello\r".utf8))
+        await waitUntil { Self.screen(of: tab).contains("hello") }
+        XCTAssertTrue(Self.screen(of: tab).contains("hello"))
+        await waitUntil { f.library.credentials.contains { $0.name == "halo@127.0.0.1" } }
+        XCTAssertTrue(f.library.credentials.contains { $0.name == "halo@127.0.0.1" })
+        f.sessions.close(tab)
+    }
+}

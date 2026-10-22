@@ -34,6 +34,7 @@ struct EndpointLabel: View {
 /// Context menu shared by the sidebar and iPhone lists.
 struct NodeActions: ViewModifier {
     @Environment(LibraryStore.self) private var library
+    @Environment(SessionStore.self) private var sessions
     let row: NodeRow
 
     func body(content: Content) -> some View {
@@ -43,6 +44,28 @@ struct NodeActions: ViewModifier {
                 Button("New Folder Here", systemImage: "folder.badge.plus") { library.sheet = .newFolder(parent: row.id) }
                 Divider()
             } else {
+                if let endpoint = SessionStore.defaultEndpoint(of: row), SessionStore.canConnect(endpoint) {
+                    Button("Connect", systemImage: "play.fill") {
+                        sessions.open(host: row, endpoint: endpoint, library: library)
+                        sessions.showingSessions = true
+                    }
+                    Button("Open in New Tab", systemImage: "plus.rectangle.on.rectangle") {
+                        sessions.open(host: row, endpoint: endpoint, library: library, newTab: true)
+                        sessions.showingSessions = true
+                    }
+                }
+                if row.endpoints.count > 1 {
+                    Menu("Connect With", systemImage: "point.3.connected.trianglepath.dotted") {
+                        ForEach(row.endpoints, id: \.id) { endpoint in
+                            Button(endpoint.label ?? endpoint.protocol.title, systemImage: endpoint.protocol.symbol) {
+                                sessions.open(host: row, endpoint: endpoint, library: library)
+                                sessions.showingSessions = true
+                            }
+                            .disabled(!SessionStore.canConnect(endpoint))
+                        }
+                    }
+                }
+                Divider()
                 Menu("Add Connection", systemImage: "plus") {
                     ForEach(ProtocolTag.all, id: \.self) { tag in
                         Button(tag.title, systemImage: tag.symbol) { library.addEndpoint(host: row.id, protocol: tag) }
@@ -106,14 +129,17 @@ struct FavoritesSection: View {
         if !favorites.isEmpty {
             Section("Favorites") {
                 ForEach(favorites, id: \.id) { row in
-                    if navigates {
-                        NavigationLink(value: row.isFolder ? SidebarItem.folder(row.id) : SidebarItem.node(row.id)) {
+                    if navigates && !row.isFolder {
+                        CompactHostRow(row: row)
+                    } else if navigates {
+                        NavigationLink(value: SidebarItem.folder(row.id)) {
                             NodeLabel(row: row, identified: false)
                         }
                         .accessibilityIdentifier("node-\(row.name)")
                         .nodeActions(row)
                     } else {
                         NodeLabel(row: row).tag(SidebarItem.node(row.id)).nodeActions(row)
+                            .connectOnDoubleClick(.node(row.id))
                     }
                 }
             }

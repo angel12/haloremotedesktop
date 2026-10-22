@@ -1,0 +1,122 @@
+import SwiftUI
+
+/// One tab's terminal, its status overlay and its prompt sheets.
+struct SessionContentView: View {
+    @Environment(SessionStore.self) private var sessions
+    @Environment(LibraryStore.self) private var library
+    @Environment(\.colorScheme) private var colorScheme
+    let tab: SessionTab
+
+    var body: some View {
+        @Bindable var tab = tab
+        ZStack {
+            TerminalHostView(terminal: tab.terminal, focused: tab.phase == .connected && tab.prompt == nil)
+            if tab.phase != .connected {
+                SessionStatusOverlay(tab: tab)
+            }
+        }
+        .overlay(alignment: .top) {
+            if let notice = tab.notice {
+                NoticeBanner(message: notice) { tab.notice = nil }
+                    // Notices are informational: they fade after a while.
+                    .task(id: notice) {
+                        try? await Task.sleep(for: .seconds(10))
+                        if tab.notice == notice { tab.notice = nil }
+                    }
+            }
+        }
+        .background(Color(white: colorScheme == .dark ? 0.12 : 1))
+        .onAppear { tab.terminal.setDarkMode(colorScheme == .dark) }
+        .onChange(of: colorScheme) { _, scheme in tab.terminal.setDarkMode(scheme == .dark) }
+        .sheet(item: Binding(get: { tab.prompt }, set: { _ in })) { prompt in
+            SessionPromptSheet(tab: tab, prompt: prompt)
+        }
+    }
+}
+
+/// Connecting, reconnecting, closed and not-connected states, over the scrollback.
+struct SessionStatusOverlay: View {
+    @Environment(SessionStore.self) private var sessions
+    @Environment(LibraryStore.self) private var library
+    let tab: SessionTab
+
+    var body: some View {
+        VStack(spacing: 12) {
+            switch tab.phase {
+            case .connecting, .authenticating:
+                ProgressView()
+                Text(tab.phase == .connecting ? "Connecting to \(tab.hostName)…" : "Signing in…")
+                Button("Cancel") { sessions.close(tab) }
+                    .accessibilityIdentifier("overlayCancel")
+            case .reconnecting(let attempt, let secs):
+                ProgressView()
+                Text("Reconnecting… (attempt \(attempt), next try in \(secs) s)")
+                HStack {
+                    Button("Retry Now") { tab.retryNow() }
+                        .accessibilityIdentifier("overlayRetry")
+                    Button("Cancel") { sessions.close(tab) }
+                }
+            case .closed(let reason):
+                Text(reason.message(host: tab.hostName)).multilineTextAlignment(.center)
+                    .accessibilityIdentifier("overlayMessage")
+                HStack {
+                    Button("Reconnect") { sessions.connect(tab, library: library) }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("overlayReconnect")
+                    if reason.offersEdit { editButton }
+                }
+            case .notConnected:
+                Text("Not connected")
+                HStack {
+                    Button("Connect") { sessions.connect(tab, library: library) }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("overlayConnect")
+                    editButton
+                }
+            case .unavailable(let message):
+                Text(message).multilineTextAlignment(.center)
+                    .accessibilityIdentifier("overlayMessage")
+                Button("Close Tab") { sessions.close(tab) }
+                    .accessibilityIdentifier("overlayClose")
+            case .connected:
+                EmptyView()
+            }
+        }
+        .padding(20)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .padding()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sessionOverlay")
+    }
+
+    private var editButton: some View {
+        Button("Edit Connection") {
+            sessions.editRequest = EditRequest(host: tab.hostId, endpoint: tab.endpointId)
+        }
+        .accessibilityIdentifier("overlayEdit")
+    }
+}
+
+/// A dismissible line over the terminal, for `SessionEvent.notice`.
+struct NoticeBanner: View {
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text(message).font(.callout)
+            Spacer(minLength: 0)
+            Button(action: dismiss) {
+                Image(systemName: "xmark").font(.caption.bold())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .padding(8)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("sessionNotice")
+    }
+}

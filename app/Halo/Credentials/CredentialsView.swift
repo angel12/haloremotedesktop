@@ -5,6 +5,7 @@ struct CredentialsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var editing: CredentialRow?
     @State private var adding = false
+    @State private var generating = false
     @State private var pendingDelete: CredentialRow?
 
     var body: some View {
@@ -46,10 +47,19 @@ struct CredentialsView: View {
                     Button("Done") { dismiss() }.accessibilityIdentifier("credentialsDone")
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button("Add", systemImage: "plus") { adding = true }.accessibilityIdentifier("addCredential")
+                    Menu {
+                        Button("Password or Key…", systemImage: "key") { adding = true }
+                            .accessibilityIdentifier("addPasswordOrKey")
+                        Button("Generate SSH Key…", systemImage: "key.horizontal") { generating = true }
+                            .accessibilityIdentifier("generateSshKey")
+                    } label: {
+                        Label("Add", systemImage: "plus")
+                    }
+                    .accessibilityIdentifier("addCredential")
                 }
             }
             .sheet(isPresented: $adding) { CredentialEditor(existing: nil) }
+            .sheet(isPresented: $generating) { GenerateKeySheet() }
             .sheet(item: $editing) { CredentialEditor(existing: $0) }
             .confirmationDialog("Delete this credential?", isPresented: Binding(
                 get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }

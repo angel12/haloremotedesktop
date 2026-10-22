@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Centre column until sessions arrive: the selection's summary with disabled Connect buttons.
+/// Centre column while no tabs are open: the selection's summary with Connect buttons.
 struct SessionPlaceholderView: View {
     @Environment(LibraryStore.self) private var library
+    @Environment(SessionStore.self) private var sessions
     let item: SidebarItem?
 
     var body: some View {
@@ -30,10 +31,17 @@ struct SessionPlaceholderView: View {
                 } else {
                     ForEach(row.endpoints.filter { endpoint == nil || $0.id == endpoint }, id: \.id) { ep in
                         VStack(spacing: 4) {
-                            Button("Connect with \(ep.label ?? ep.protocol.title)", systemImage: ep.protocol.symbol) {}
-                                .buttonStyle(.borderedProminent)
-                                .disabled(true)
-                                .accessibilityIdentifier("connect-\(ep.protocol.title)")
+                            Button("Connect with \(ep.label ?? ep.protocol.title)", systemImage: ep.protocol.symbol) {
+                                sessions.open(host: row, endpoint: ep, library: library)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!SessionStore.canConnect(ep))
+                            .accessibilityIdentifier("connect-\(ep.protocol.title)")
+                            if !SessionStore.canConnect(ep) {
+                                Text("\(ep.protocol.title) arrives in a later update.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             if let credential = library.effectiveCredential(host: row.id, endpoint: ep.id) {
                                 Label(credential, systemImage: "key")
                                     .font(.caption)
@@ -42,7 +50,6 @@ struct SessionPlaceholderView: View {
                             }
                         }
                     }
-                    Text("Sessions arrive in the next milestone.").font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .padding()

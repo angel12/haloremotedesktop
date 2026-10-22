@@ -32,8 +32,9 @@ final class LibraryFlowTests: XCTestCase {
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
-        // Computer -> its SSH connection shows 2222 from Prod.
-        app.buttons["node-db01"].tap()
+        // Computer -> its SSH connection shows 2222 from Prod. A tap would connect, so swipe for Edit.
+        app.buttons["node-db01"].swipeLeft()
+        app.buttons["edit-db01"].tap()
         let sshLink = app.buttons["link-SSH (default)"]
         sshLink.scrollIntoView(in: app)
         XCTAssertTrue(sshLink.exists, app.debugDescription)

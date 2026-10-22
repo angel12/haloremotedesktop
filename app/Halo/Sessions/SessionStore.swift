@@ -1,0 +1,258 @@
+import Foundation
+import Network
+import Observation
+#if os(iOS)
+import UIKit
+#endif
+
+/// A request to show a connection's settings (from a tab's Edit Connection).
+struct EditRequest: Identifiable, Equatable {
+    let id = UUID()
+    let host: String
+    let endpoint: String
+}
+
+/// The open tabs. Lives as long as the core, so sessions keep running while the
+/// vault is locked; the lock screen covers them.
+@MainActor
+@Observable
+final class SessionStore {
+    private(set) var tabs: [SessionTab] = []
+    var selectedId: SessionTab.ID? {
+        didSet {
+            selected?.bell = false
+            save()
+        }
+    }
+    /// iPhone: the sessions screen is in front of the tree.
+    var showingSessions = false
+    /// Set by Edit Connection; the main view shows that connection's settings.
+    var editRequest: EditRequest?
+    /// A connected tab waiting for the user to confirm closing it.
+    var pendingClose: SessionTab?
+
+    @ObservationIgnored private let core: HaloCore
+    @ObservationIgnored private let tabsURL: URL?
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var restored = false
+    @ObservationIgnored private var monitor: NWPathMonitor?
+    @ObservationIgnored private var networkAvailable: Bool?
+    #if os(iOS)
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    #endif
+
+    static let confirmCloseKey = "confirmCloseConnectedTab"
+
+    /// `dataDir` nil keeps tabs in memory only (tests).
+    init(core: HaloCore, dataDir: URL?, defaults: UserDefaults = .standard) {
+        self.core = core
+        tabsURL = dataDir?.appending(path: TabsFile.fileName)
+        self.defaults = defaults
+    }
+
+    var selected: SessionTab? { tabs.first { $0.id == selectedId } }
+
+    /// Tabs with a working connection, for the quit confirmation.
+    var connectedCount: Int { tabs.filter { $0.phase == .connected }.count }
+
+    /// "Confirm before closing a connected tab" (Settings), on unless turned off.
+    var confirmsClose: Bool {
+        defaults.object(forKey: Self.confirmCloseKey) as? Bool ?? true
+    }
+
+    // MARK: Opening
+
+    /// The connection a tap opens: the default one, else the first.
+    static func defaultEndpoint(of row: NodeRow) -> EndpointRow? {
+        row.endpoints.first(where: \.isDefault) ?? row.endpoints.first
+    }
+
+    /// Only SSH can connect in this version.
+    static func canConnect(_ endpoint: EndpointRow) -> Bool { endpoint.protocol == .ssh }
+
+    /// Opens a connection: focuses its existing tab unless `newTab`, else adds one and connects.
+    func open(host: NodeRow, endpoint: EndpointRow, library: LibraryStore, newTab: Bool = false) {
+        guard Self.canConnect(endpoint) else { return }
+        if !newTab, let existing = tabs.first(where: { $0.endpointId == endpoint.id }) {
+            select(existing)
+            if !existing.phase.isLive, existing.prompt == nil { connect(existing, library: library) }
+            return
+        }
+        let tab = makeTab(hostId: host.id, endpoint: endpoint, hostName: host.name, library: library)
+        tabs.append(tab)
+        select(tab)
+        connect(tab, library: library)
+    }
+
+    /// Starts a new session for the tab (Connect, Reconnect). Its scrollback stays.
+    func connect(_ tab: SessionTab, library: LibraryStore) {
+        if let row = library.row(tab.hostId) { tab.hostName = row.name }
+        tab.terminal.update(appearance: TerminalAppearance(
+            model: library.inspector(.endpoint(host: tab.hostId, endpoint: tab.endpointId))))
+        do {
+            let session = try core.openSsh(endpointId: tab.endpointId,
+                                           cols: UInt16(clamping: tab.terminal.cols),
+                                           rows: UInt16(clamping: tab.terminal.rows))
+            tab.attach(session)
+        } catch {
+            tab.detach()
+            tab.phase = .unavailable(presentableMessage(error))
+        }
+    }
+
+    func duplicate(_ tab: SessionTab, library: LibraryStore) {
+        guard let host = library.row(tab.hostId),
+              let endpoint = host.endpoints.first(where: { $0.id == tab.endpointId }) else { return }
+        open(host: host, endpoint: endpoint, library: library, newTab: true)
+    }
+
+    private func makeTab(hostId: String, endpoint: EndpointRow, hostName: String, library: LibraryStore?) -> SessionTab {
+        let model = library?.inspector(.endpoint(host: hostId, endpoint: endpoint.id))
+        let tab = SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
+                             protocolTitle: endpoint.protocol.title, appearance: TerminalAppearance(model: model))
+        tab.onBell = { [weak self, weak tab] in
+            guard let self, let tab, tab.id != self.selectedId else { return }
+            tab.bell = true
+        }
+        return tab
+    }
+
+    // MARK: Closing
+
+    /// Closes a tab, first asking if it's connected and the setting says to.
+    func requestClose(_ tab: SessionTab) {
+        if tab.phase == .connected && confirmsClose {
+            pendingClose = tab
+        } else {
+            close(tab)
+        }
+    }
+
+    func close(_ tab: SessionTab) {
+        if pendingClose?.id == tab.id { pendingClose = nil }
+        tab.detach()
+        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        tabs.remove(at: index)
+        if selectedId == tab.id {
+            selectedId = tabs.isEmpty ? nil : tabs[min(index, tabs.count - 1)].id
+        }
+        if tabs.isEmpty { showingSessions = false }
+        save()
+    }
+
+    // MARK: Selection and order
+
+    func select(_ tab: SessionTab) {
+        selectedId = tab.id
+    }
+
+    /// ⌘1–⌘9: the n-th tab (1-based); ⌘9 is always the last one, as in browsers.
+    func selectNumber(_ n: Int) {
+        guard !tabs.isEmpty, n >= 1 else { return }
+        let index = n == 9 ? tabs.count - 1 : n - 1
+        guard tabs.indices.contains(index) else { return }
+        selectedId = tabs[index].id
+    }
+
+    func selectNext() { step(1) }
+    func selectPrevious() { step(-1) }
+
+    private func step(_ delta: Int) {
+        guard !tabs.isEmpty else { return }
+        let current = tabs.firstIndex { $0.id == selectedId } ?? 0
+        selectedId = tabs[(current + delta + tabs.count) % tabs.count].id
+    }
+
+    /// Drag to reorder: puts `tab` where `target` is.
+    func move(_ tab: SessionTab, to target: SessionTab) {
+        guard tab.id != target.id,
+              let from = tabs.firstIndex(where: { $0.id == tab.id }),
+              let to = tabs.firstIndex(where: { $0.id == target.id }) else { return }
+        tabs.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+        save()
+    }
+
+    // MARK: Persistence
+
+    private func save() {
+        guard let tabsURL else { return }
+        let file = TabsFile(
+            tabs: tabs.map { TabsFile.Entry(hostId: $0.hostId, endpointId: $0.endpointId) },
+            selected: tabs.firstIndex { $0.id == selectedId })
+        file.save(to: tabsURL)
+    }
+
+    /// Brings back last launch's tabs, disconnected, the first time the vault unlocks.
+    /// Tabs for deleted connections are dropped; ones in the Trash can only be closed.
+    func restoreIfNeeded(library: LibraryStore) {
+        guard !restored else { return }
+        restored = true
+        guard tabs.isEmpty, let tabsURL, let file = TabsFile.load(from: tabsURL) else { return }
+        var restoredTabs: [SessionTab] = []
+        for entry in file.tabs {
+            if let row = library.row(entry.hostId),
+               let endpoint = row.endpoints.first(where: { $0.id == entry.endpointId }) {
+                restoredTabs.append(makeTab(hostId: row.id, endpoint: endpoint, hostName: row.name, library: library))
+            } else if let node = try? core.node(id: entry.hostId),
+                      let endpoint = node.endpoints.first(where: { $0.id == entry.endpointId }) {
+                let tab = makeTab(hostId: node.id, endpoint: endpoint, hostName: node.name, library: nil)
+                tab.phase = .unavailable("This connection is in the Trash.")
+                restoredTabs.append(tab)
+            }
+        }
+        tabs = restoredTabs
+        if let i = file.selected, tabs.indices.contains(i) {
+            selectedId = tabs[i].id
+        } else {
+            selectedId = tabs.first?.id
+        }
+    }
+
+    // MARK: Platform events
+
+    /// Watches reachability and tells the core when the network comes back.
+    func startNetworkMonitor() {
+        guard monitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied
+            Task { @MainActor in self?.networkChanged(available) }
+        }
+        monitor.start(queue: DispatchQueue(label: "halo.network"))
+        self.monitor = monitor
+    }
+
+    func networkChanged(_ available: Bool) {
+        guard available != networkAvailable else { return }
+        networkAvailable = available
+        core.networkChanged(available: available)
+    }
+
+    /// iOS: asks for a little time so a quick app switch doesn't drop sessions.
+    func didEnterBackground() {
+        #if os(iOS)
+        guard backgroundTask == .invalid, tabs.contains(where: { $0.phase.isLive }) else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Halo sessions") { [weak self] in
+            MainActor.assumeIsolated { self?.endBackgroundTask() }
+        }
+        #endif
+    }
+
+    /// Back in front: sessions waiting to reconnect retry at once.
+    func willEnterForeground() {
+        #if os(iOS)
+        endBackgroundTask()
+        #endif
+        if tabs.contains(where: { $0.phase.isLive }) {
+            core.networkChanged(available: true)
+        }
+    }
+
+    #if os(iOS)
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+    #endif
+}

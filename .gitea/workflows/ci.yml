@@ -46,12 +46,24 @@ jobs:
         run: |
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
           cargo build --locked -p halo-ssh-testserver --bin test-sshd
+      - name: Start test-sshd
+        # UI and session tests sign in to it on 127.0.0.1:2222 (the simulator shares this network).
+        run: |
+          mkdir -p build
+          nohup target/debug/test-sshd --port 2222 > build/test-sshd.log 2>&1 &
+          for i in $(seq 1 40); do nc -z 127.0.0.1 2222 && exit 0; sleep 0.5; done
+          cat build/test-sshd.log; exit 1
+      - name: Metal Toolchain
+        # SwiftTerm compiles a Metal shader. Since Xcode 26 the Metal toolchain is a separate
+        # download; install it once on this runner if it's missing.
+        run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
       - name: Generate project
         run: xcodegen generate --spec app/project.yml
       - name: Test (macOS unit tests)
         run: >
           xcodebuild test -project app/Halo.xcodeproj -scheme Halo
           -destination 'platform=macOS' -only-testing:HaloTests
+          -skipPackagePluginValidation
           -resultBundlePath build/macos.xcresult
           CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
           HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
@@ -59,8 +71,12 @@ jobs:
         run: >
           xcodebuild test -project app/Halo.xcodeproj -scheme Halo
           -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=latest'
+          -skipPackagePluginValidation
           -resultBundlePath build/ios.xcresult
           CODE_SIGNING_ALLOWED=NO
+      - name: Stop test-sshd
+        if: always()
+        run: pkill -f "test-sshd --port 2222" || true
       - uses: actions/upload-artifact@v3
         if: failure()
         with:

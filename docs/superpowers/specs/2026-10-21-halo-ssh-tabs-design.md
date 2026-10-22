@@ -398,3 +398,19 @@ Add `com.apple.security.network.client` to both macOS entitlements files (signed
 - **Malformed SSH:** errors (`Protocol`) close as `Internal` and are not retried.
 - **Vault locked during a reconnect:** the session uses the last resolved target, and the host key it already accepted.
 - **`KnownHost.added_at_ms`** is spelled out in milliseconds (the spec said `added_at`).
+
+## 12. Changes made while planning C2
+
+- **Saved tabs file:** `session-tabs.json` in Halo's data folder stores each tab's **host id and endpoint id**. The spec said endpoint ids only; there's no FFI lookup from endpoint to host.
+- **Cursor:** the terminal uses a **steady block cursor**. It's Terminal.app's default and saves battery, and a blinking caret also keeps XCUITest from ever seeing the app idle (each UI step then waits 60 s). Programs can still change the cursor style.
+- **iPhone taps:** tapping a computer in the tree, or in Favorites, connects its default connection when that connection is SSH, and otherwise opens the editor. Swiping offers **Edit**. Search results still open the editor.
+- **Mac menus:** ⌘W closes the selected tab, or the window when no tabs are open. It replaces File ▸ Close. A new **Session** menu has:
+  - Connect (⌘↩) and Connect in New Tab (⌥⌘↩);
+  - next and previous tab (⌃Tab / ⌃⇧Tab), and tabs 1–9 (⌘9 is the last tab);
+  - Bigger, Smaller and Actual Size (⌘+ / ⌘− / ⌘0).
+
+  On iPad, the same shortcuts come from hidden buttons, and a toolbar **Connect** button handles ⌘↩.
+- **Edit Connection:** on Mac and iPad it selects that connection in the sidebar and opens the inspector. On iPhone it closes the sessions screen and pushes the connection's editor.
+- **Notice banners** (C1 fix round): `SessionEvent.notice` shows a dismissible banner over the terminal, which fades after 10 s.
+- **New SSH keys in the credential editor** go through `importSshKey`, which checks the key and its passphrase. The editor offers **Save passphrase**, on by default. Editing an existing key credential still uses `updateCredential`.
+- **Returning to the foreground** calls `networkChanged(true)`, so sessions already waiting to reconnect retry at once. A connection that iOS killed while suspended is noticed when the socket errors, or by keepalive within about 90 s. Checking a session on return is a follow-up; see the manual checklist.
