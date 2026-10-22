@@ -1107,6 +1107,7 @@ dependencies = [
 name = "halo-proto-ssh"
 version = "0.1.0"
 dependencies = [
+ "halo-ssh-testserver",
  "rand 0.8.8",
  "russh",
  "thiserror",

@@ -11,3 +11,6 @@ tokio.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 rand.workspace = true
+
+[dev-dependencies]
+halo-ssh-testserver.workspace = true
