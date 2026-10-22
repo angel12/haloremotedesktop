@@ -1,0 +1,453 @@
+//! The session state machine, driven by a scripted fake protocol on a paused clock.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use halo_session::{
+    CloseReason, ConnectCtx, ConnectError, Driver, NetworkKind, ReadEvent, Reader, SessionEvent,
+    SessionHandle, SessionManager, SessionState, TermSize, TrustKind, TrustRequest, Writer,
+};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+#[derive(Debug, Clone)]
+enum Attempt {
+    Ok,
+    Fail(ConnectError),
+    /// Ask a trust prompt; connect if trusted, else TrustRejected.
+    AskTrust,
+    Panic,
+}
+
+#[derive(Default)]
+struct World {
+    script: Mutex<VecDeque<Attempt>>,
+    log: Mutex<Vec<String>>,
+    /// Feeds the reader of each successful connection, newest last.
+    feeds: Mutex<Vec<mpsc::UnboundedSender<ReadEvent>>>,
+    taken: AtomicUsize,
+}
+
+impl World {
+    fn new(script: &[Attempt]) -> Arc<Self> {
+        let w = Arc::new(Self::default());
+        w.script.lock().unwrap().extend(script.iter().cloned());
+        w
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn feed(&self, event: ReadEvent) {
+        let feeds = self.feeds.lock().unwrap();
+        let _ = feeds.last().expect("no connection yet").send(event);
+    }
+
+    fn connects(&self) -> usize {
+        self.log()
+            .iter()
+            .filter(|l| l.starts_with("connect"))
+            .count()
+    }
+}
+
+struct Fake(Arc<World>);
+struct FakeReader(mpsc::UnboundedReceiver<ReadEvent>, Arc<World>);
+struct FakeWriter(Arc<World>);
+
+impl Driver for Fake {
+    type Reader = FakeReader;
+    type Writer = FakeWriter;
+
+    async fn connect(
+        &mut self,
+        ctx: ConnectCtx<'_>,
+    ) -> Result<(FakeReader, FakeWriter), ConnectError> {
+        let w = self.0.clone();
+        w.log.lock().unwrap().push(format!(
+            "connect {}x{} reconnect={}",
+            ctx.size.cols, ctx.size.rows, ctx.reconnect
+        ));
+        // An empty script keeps failing, like an unreachable server.
+        let next = w
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Attempt::Fail(ConnectError::Network(NetworkKind::Refused)));
+        match next {
+            Attempt::Fail(e) => return Err(e),
+            Attempt::Panic => panic!("driver bug"),
+            Attempt::AskTrust => {
+                let trusted = ctx
+                    .prompts
+                    .trust(TrustRequest {
+                        host: "db01".into(),
+                        port: 22,
+                        key_type: "ssh-ed25519".into(),
+                        fingerprint: "SHA256:abc".into(),
+                        kind: TrustKind::New,
+                    })
+                    .await;
+                if !trusted {
+                    return Err(ConnectError::TrustRejected);
+                }
+            }
+            Attempt::Ok => {}
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        w.feeds.lock().unwrap().push(tx);
+        Ok((FakeReader(rx, w.clone()), FakeWriter(w)))
+    }
+}
+
+impl Reader for FakeReader {
+    async fn next(&mut self) -> ReadEvent {
+        let event = self.0.recv().await.unwrap_or(ReadEvent::Lost);
+        self.1.taken.fetch_add(1, Ordering::SeqCst);
+        event
+    }
+}
+
+impl Writer for FakeWriter {
+    async fn write(&mut self, data: Vec<u8>) {
+        self.0
+            .log
+            .lock()
+            .unwrap()
+            .push(format!("write {}", String::from_utf8_lossy(&data)));
+    }
+
+    async fn resize(&mut self, size: TermSize) {
+        self.0
+            .log
+            .lock()
+            .unwrap()
+            .push(format!("resize {}x{}", size.cols, size.rows));
+    }
+
+    async fn close(&mut self) {
+        self.0.log.lock().unwrap().push("close".into());
+    }
+}
+
+fn manager() -> SessionManager {
+    SessionManager::with_handle(tokio::runtime::Handle::current())
+}
+
+fn open(m: &SessionManager, world: &Arc<World>) -> SessionHandle {
+    m.open(Fake(world.clone()), TermSize::DEFAULT)
+}
+
+fn connected() -> SessionEvent {
+    SessionEvent::State(SessionState::Connected)
+}
+
+fn connecting() -> SessionEvent {
+    SessionEvent::State(SessionState::Connecting)
+}
+
+/// Skips output and prompts; returns the next state or close event.
+async fn next_state(h: &SessionHandle) -> SessionEvent {
+    loop {
+        match h.next_event().await {
+            e @ (SessionEvent::State(_)
+            | SessionEvent::Closed(_)
+            | SessionEvent::Reconnected { .. }) => return e,
+            _ => continue,
+        }
+    }
+}
+
+/// Lets the session task run (time is paused, so this costs nothing).
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn relays_output_input_and_resize_then_closes() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(h.next_event().await, connecting());
+    assert_eq!(h.next_event().await, connected());
+
+    world.feed(ReadEvent::Data(b"hi".to_vec()));
+    assert_eq!(h.next_event().await, SessionEvent::Output(b"hi".to_vec()));
+    h.send(b"ls\r".to_vec());
+    h.resize(TermSize::new(120, 40));
+    h.close();
+    assert_eq!(
+        h.next_event().await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+    assert_eq!(
+        h.next_event().await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+    assert_eq!(
+        world.log(),
+        vec![
+            "connect 80x24 reconnect=false",
+            "write ls\r",
+            "resize 120x40",
+            "close"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_failure_closes_without_retrying() {
+    let m = manager();
+    let world = World::new(&[Attempt::Fail(ConnectError::Network(NetworkKind::Refused))]);
+    let h = open(&m, &world);
+    assert_eq!(h.next_event().await, connecting());
+    assert_eq!(
+        h.next_event().await,
+        SessionEvent::Closed(CloseReason::Network(NetworkKind::Refused))
+    );
+    settle().await;
+    assert_eq!(world.connects(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clean_remote_exit_does_not_reconnect() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::Exited(Some(3)));
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::RemoteClosed {
+            exit_status: Some(3)
+        })
+    );
+    settle().await;
+    assert_eq!(world.connects(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn backs_off_then_gives_up_after_five_minutes() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    let lost_at = Instant::now();
+    world.feed(ReadEvent::Lost);
+
+    let mut delays = Vec::new();
+    let end = loop {
+        match next_state(&h).await {
+            SessionEvent::State(SessionState::Reconnecting {
+                attempt,
+                next_retry_secs,
+            }) => {
+                assert_eq!(attempt as usize, delays.len() + 1);
+                delays.push(next_retry_secs);
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(delays, vec![1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30, 30, 30]);
+    assert_eq!(
+        end,
+        SessionEvent::Closed(CloseReason::Network(NetworkKind::Lost))
+    );
+    assert_eq!(lost_at.elapsed().as_secs(), 271);
+    assert!(world
+        .log()
+        .iter()
+        .skip(1)
+        .all(|l| l == "connect 80x24 reconnect=true"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_announces_itself() {
+    let m = manager();
+    let world = World::new(&[
+        Attempt::Ok,
+        Attempt::Fail(ConnectError::Network(NetworkKind::Timeout)),
+        Attempt::Ok,
+    ]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::Lost);
+    for (attempt, secs) in [(1, 1), (2, 2)] {
+        assert_eq!(
+            next_state(&h).await,
+            SessionEvent::State(SessionState::Reconnecting {
+                attempt,
+                next_retry_secs: secs
+            })
+        );
+    }
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::Reconnected { .. }
+    ));
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::Data(b"again".to_vec()));
+    assert_eq!(
+        h.next_event().await,
+        SessionEvent::Output(b"again".to_vec())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_network_returning_or_a_reconnect_command_skips_the_wait() {
+    let m = manager();
+    let world = World::new(&[
+        Attempt::Ok,
+        Attempt::Fail(ConnectError::Network(NetworkKind::Unreachable)),
+        Attempt::Fail(ConnectError::Network(NetworkKind::Unreachable)),
+        Attempt::Ok,
+    ]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    world.feed(ReadEvent::Lost);
+    next_state(&h).await; // attempt 1, 1 s
+    next_state(&h).await; // attempt 2, 2 s
+    let t = Instant::now();
+    m.network_changed(true);
+    next_state(&h).await; // attempt 3, 4 s
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let t = Instant::now();
+    h.reconnect();
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::Reconnected { .. }
+    ));
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_network_failures_while_reconnecting_stop_retries() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok, Attempt::Fail(ConnectError::HostKeyChanged)]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    world.feed(ReadEvent::Lost);
+    next_state(&h).await; // Reconnecting
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::HostKeyChanged)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_works_while_waiting_and_while_prompting() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    world.feed(ReadEvent::Lost);
+    next_state(&h).await; // Reconnecting
+    h.close();
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+
+    let world = World::new(&[Attempt::AskTrust]);
+    let h = open(&m, &world);
+    assert_eq!(h.next_event().await, connecting());
+    assert!(matches!(
+        h.next_event().await,
+        SessionEvent::TrustPrompt { .. }
+    ));
+    h.close();
+    assert_eq!(
+        h.next_event().await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resize_during_a_prompt_is_applied_once_connected() {
+    let m = manager();
+    let world = World::new(&[Attempt::AskTrust]);
+    let h = open(&m, &world);
+    assert_eq!(h.next_event().await, connecting());
+    let SessionEvent::TrustPrompt { prompt_id, .. } = h.next_event().await else {
+        panic!("expected a trust prompt");
+    };
+    h.resize(TermSize::new(100, 30));
+    settle().await;
+    h.answer_trust(prompt_id, true);
+    assert_eq!(h.next_event().await, connected());
+    settle().await;
+    assert_eq!(
+        world.log(),
+        vec!["connect 80x24 reconnect=false", "resize 100x30"]
+    );
+
+    let world = World::new(&[Attempt::AskTrust]);
+    let h = open(&m, &world);
+    h.next_event().await;
+    let SessionEvent::TrustPrompt { prompt_id, .. } = h.next_event().await else {
+        panic!("expected a trust prompt");
+    };
+    h.answer_trust(prompt_id, false);
+    assert_eq!(
+        h.next_event().await,
+        SessionEvent::Closed(CloseReason::TrustRejected)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_backlog_stops_reading_until_the_ui_catches_up() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    let chunk = vec![b'x'; 128 * 1024];
+    for _ in 0..20 {
+        world.feed(ReadEvent::Data(chunk.clone()));
+    }
+    settle().await;
+    let taken = world.taken.load(Ordering::SeqCst);
+    assert!(taken <= 9, "read {taken} chunks past a 1 MiB backlog");
+    let mut received = 0;
+    while received < 20 * chunk.len() {
+        match h.next_event().await {
+            SessionEvent::Output(bytes) => received += bytes.len(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(world.taken.load(Ordering::SeqCst), 20);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_driver_closes_as_internal() {
+    let m = manager();
+    let world = World::new(&[Attempt::Panic]);
+    let h = open(&m, &world);
+    assert_eq!(h.next_event().await, connecting());
+    assert!(matches!(
+        h.next_event().await,
+        SessionEvent::Closed(CloseReason::Internal(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_handle_closes_the_connection() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    drop(h);
+    settle().await;
+    assert_eq!(world.log().last().map(String::as_str), Some("close"));
+}
