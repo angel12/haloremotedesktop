@@ -233,7 +233,7 @@ final class SessionStore {
         #if os(iOS)
         guard backgroundTask == .invalid, tabs.contains(where: { $0.phase.isLive }) else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Halo sessions") { [weak self] in
-            Task { @MainActor in self?.endBackgroundTask() }
+            MainActor.assumeIsolated { self?.endBackgroundTask() }
         }
         #endif
     }
