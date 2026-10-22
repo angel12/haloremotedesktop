@@ -380,3 +380,21 @@ Add `com.apple.security.network.client` to both macOS entitlements files (signed
   - The entitlement, the UI tests, and CI starting `test-sshd`.
 - C2 depends on C1's FFI. It can be written while C1 is being built, using the generated Swift API from C1's FFI task as its reference, as B2 did with B1.
 - The workspace MSRV stays as it is unless russh requires more. Raise `rust-version` if it does.
+
+## 11. Changes made while planning C1
+
+- **Test server crate:** it is `crates/ssh-testserver` (`halo-ssh-testserver`), and the `test-sshd` binary lives inside it. The spec named a separate `crates/test-sshd` and a shared module.
+- **Key generation and import:**
+  - `generate_ssh_key(name, username)` takes no passphrase. The vault already encrypts the key, and there's no key export in this milestone.
+  - `import_ssh_key` gains `save_passphrase: bool`. The passphrase is always checked, and kept only if asked.
+- **`SshSession.reconnect()`** only skips the current backoff wait. Reconnecting a `Closed` tab means opening a new session; Plan C2 swaps the tab's session object.
+- **Initial command:** it is sent followed by `\r`, as if the user pressed Return, not `\n`.
+- **Saving a typed password:**
+  - It updates the host's or connection's own *password* credential.
+  - Otherwise it creates a new credential named `user@address`. The new credential is set on the connection when the connection has its own credential setting, and on the host otherwise.
+  - A rejected key credential is never turned into a password credential.
+  - A typed key passphrase is offered for saving only when the key credential is the host's or connection's own.
+- **Connect timeout (15 s):** it covers name lookup, TCP and the handshake up to the host-key check. It stops while the user decides about the key.
+- **Malformed SSH:** errors (`Protocol`) close as `Internal` and are not retried.
+- **Vault locked during a reconnect:** the session uses the last resolved target, and the host key it already accepted.
+- **`KnownHost.added_at_ms`** is spelled out in milliseconds (the spec said `added_at`).
