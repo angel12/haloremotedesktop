@@ -577,6 +577,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "uniffi",
+ "uuid",
  "zeroize",
 ]
 

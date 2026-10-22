@@ -100,11 +100,7 @@ impl Tree {
             .ok_or(TreeError::EndpointNotFound(endpoint_id))?;
         let protocol = ep.protocol();
 
-        let folders: Vec<(Origin, &Defaults)> = self
-            .ancestors(host_id)
-            .into_iter()
-            .filter_map(|n| n.as_folder().map(|f| (Origin::Folder(n.id), &f.defaults)))
-            .collect();
+        let folders = self.folder_chain(node.parent_id);
 
         let address = match &ep.address_override {
             Some(a) => Resolved {
@@ -116,20 +112,9 @@ impl Tree {
                 origin: Origin::Host,
             },
         };
-        let port = first_set(
-            std::iter::once((Origin::Own, &ep.port))
-                .chain(folders.iter().map(|(o, d)| (*o, d.port_for(protocol)))),
-            protocol.default_port(),
-        );
+        let port = self.resolve_port_under(node.parent_id, &ep.port, protocol);
         let credential = resolve_credential(ep, host, &folders, protocol);
-        let settings = match &ep.settings {
-            ProtocolSettings::Rdp(s) => EffectiveSettings::Rdp(resolve_rdp(s, &folders)),
-            ProtocolSettings::Ssh(s) => EffectiveSettings::Ssh(resolve_ssh(s, &folders)),
-            ProtocolSettings::Vnc(s) => EffectiveSettings::Vnc(resolve_vnc(s, &folders)),
-            ProtocolSettings::ScreenSharing(s) => {
-                EffectiveSettings::ScreenSharing(resolve_screen_sharing(s, &folders))
-            }
-        };
+        let settings = self.resolve_settings_under(node.parent_id, &ep.settings);
 
         Ok(EffectiveConnection {
             host_id,
@@ -143,38 +128,44 @@ impl Tree {
     }
 }
 
+/// First layer that isn't `Inherit` wins; otherwise `Prompt` (built in).
+fn first_credential(layers: impl IntoIterator<Item = (Origin, CredRef)>) -> Resolved<CredRef> {
+    layers
+        .into_iter()
+        .find(|(_, c)| *c != CredRef::Inherit)
+        .map_or(
+            Resolved {
+                value: CredRef::Prompt,
+                origin: Origin::BuiltIn,
+            },
+            |(origin, value)| Resolved { value, origin },
+        )
+}
+
+/// Each folder's credential for `protocol`, then its generic one, nearest folder first.
+fn protocol_layers<'a>(
+    folders: &'a [(Origin, &'a Defaults)],
+    protocol: Protocol,
+) -> impl Iterator<Item = (Origin, CredRef)> + 'a {
+    folders
+        .iter()
+        .flat_map(move |(o, d)| [(*o, d.credential_for(protocol)), (*o, d.credential)])
+}
+
 fn resolve_credential(
     ep: &Endpoint,
     host: &Host,
     folders: &[(Origin, &Defaults)],
     protocol: Protocol,
 ) -> Resolved<CredRef> {
-    if ep.credential != CredRef::Inherit {
-        return Resolved {
-            value: ep.credential,
-            origin: Origin::Own,
-        };
-    }
-    if host.credential != CredRef::Inherit {
-        return Resolved {
-            value: host.credential,
-            origin: Origin::Host,
-        };
-    }
-    for (origin, defaults) in folders {
-        for c in [defaults.credential_for(protocol), defaults.credential] {
-            if c != CredRef::Inherit {
-                return Resolved {
-                    value: c,
-                    origin: *origin,
-                };
-            }
-        }
-    }
-    Resolved {
-        value: CredRef::Prompt,
-        origin: Origin::BuiltIn,
-    }
+    first_credential(
+        [
+            (Origin::Own, ep.credential),
+            (Origin::Host, host.credential),
+        ]
+        .into_iter()
+        .chain(protocol_layers(folders, protocol)),
+    )
 }
 
 fn resolve_rdp(own: &RdpSettings, folders: &[(Origin, &Defaults)]) -> EffectiveRdp {
@@ -280,11 +271,226 @@ fn resolve_screen_sharing(
     }
 }
 
+impl Tree {
+    /// Folder defaults that apply under `start`: `start` itself (if a folder),
+    /// then its ancestor folders, nearest first.
+    pub fn folder_chain(&self, start: Option<Uuid>) -> Vec<(Origin, &Defaults)> {
+        let Some(start) = start else {
+            return Vec::new();
+        };
+        let Some(node) = self.get(start) else {
+            return Vec::new();
+        };
+        std::iter::once(node)
+            .chain(self.ancestors(start))
+            .filter_map(|n| n.as_folder().map(|f| (Origin::Folder(n.id), &f.defaults)))
+            .collect()
+    }
+
+    /// Resolves `settings` as if they belonged to an endpoint directly under `parent`.
+    /// For a folder's own defaults, pass the folder's parent: its values report `Own`.
+    pub fn resolve_settings_under(
+        &self,
+        parent: Option<Uuid>,
+        settings: &ProtocolSettings,
+    ) -> EffectiveSettings {
+        let folders = self.folder_chain(parent);
+        match settings {
+            ProtocolSettings::Rdp(s) => EffectiveSettings::Rdp(resolve_rdp(s, &folders)),
+            ProtocolSettings::Ssh(s) => EffectiveSettings::Ssh(resolve_ssh(s, &folders)),
+            ProtocolSettings::Vnc(s) => EffectiveSettings::Vnc(resolve_vnc(s, &folders)),
+            ProtocolSettings::ScreenSharing(s) => {
+                EffectiveSettings::ScreenSharing(resolve_screen_sharing(s, &folders))
+            }
+        }
+    }
+
+    pub fn resolve_port_under(
+        &self,
+        parent: Option<Uuid>,
+        own: &Inheritable<u16>,
+        protocol: Protocol,
+    ) -> Resolved<u16> {
+        let folders = self.folder_chain(parent);
+        first_set(
+            std::iter::once((Origin::Own, own))
+                .chain(folders.iter().map(|(o, d)| (*o, d.port_for(protocol)))),
+            protocol.default_port(),
+        )
+    }
+
+    /// A folder's or host's own credential, inherited through folders' generic credentials.
+    pub fn resolve_generic_credential_under(
+        &self,
+        parent: Option<Uuid>,
+        own: CredRef,
+    ) -> Resolved<CredRef> {
+        first_credential(
+            std::iter::once((Origin::Own, own)).chain(
+                self.folder_chain(parent)
+                    .into_iter()
+                    .map(|(o, d)| (o, d.credential)),
+            ),
+        )
+    }
+
+    /// Folder `folder`'s credential for `protocol`, as an endpoint directly
+    /// inside it would see it: the folder's own protocol credential (`Own`),
+    /// then its own generic credential (`Folder(folder)`), then each ancestor
+    /// folder's protocol and generic credential, nearest first.
+    pub fn resolve_protocol_credential_under(
+        &self,
+        folder: Uuid,
+        protocol: Protocol,
+    ) -> Resolved<CredRef> {
+        let own = self
+            .get(folder)
+            .and_then(|n| n.as_folder())
+            .map_or(CredRef::Inherit, |f| f.defaults.credential_for(protocol));
+        // The chain starts with the folder itself; its protocol credential was
+        // checked as `own` above, so only its generic credential can match there.
+        let folders = self.folder_chain(Some(folder));
+        first_credential(
+            std::iter::once((Origin::Own, own)).chain(protocol_layers(&folders, protocol)),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::node::{Endpoint, Node};
     use crate::protocol::{ProtocolSettings, Resolution};
+
+    #[test]
+    fn resolve_under_folder_uses_folder_then_ancestors() {
+        let mut fx = fixture();
+        fx.tree
+            .get_mut(fx.prod)
+            .unwrap()
+            .as_folder_mut()
+            .unwrap()
+            .defaults
+            .ssh
+            .port = Inheritable::Value(2222);
+        let own = Inheritable::Inherit;
+        assert_eq!(
+            fx.tree
+                .resolve_port_under(Some(fx.linux), &own, Protocol::Ssh),
+            Resolved {
+                value: 2222,
+                origin: Origin::Folder(fx.prod)
+            }
+        );
+        assert_eq!(
+            fx.tree.resolve_port_under(None, &own, Protocol::Ssh),
+            Resolved {
+                value: 22,
+                origin: Origin::BuiltIn
+            }
+        );
+        let settings = ProtocolSettings::new_default(Protocol::Rdp);
+        let EffectiveSettings::Rdp(rdp) = fx.tree.resolve_settings_under(Some(fx.linux), &settings)
+        else {
+            panic!("not rdp")
+        };
+        assert_eq!(rdp.resolution.origin, Origin::BuiltIn);
+    }
+
+    #[test]
+    fn credential_chains_under_folder() {
+        let fx = fixture();
+        assert_eq!(
+            fx.tree
+                .resolve_generic_credential_under(Some(fx.linux), CredRef::Inherit),
+            Resolved {
+                value: CredRef::Saved(fx.root_key),
+                origin: Origin::Folder(fx.linux)
+            }
+        );
+        assert_eq!(
+            fx.tree
+                .resolve_generic_credential_under(None, CredRef::Inherit),
+            Resolved {
+                value: CredRef::Prompt,
+                origin: Origin::BuiltIn
+            }
+        );
+    }
+
+    #[test]
+    fn folder_protocol_credential_starts_at_the_folder() {
+        let mut fx = fixture();
+        // Linux: generic root-key, SSH inherits -> the folder's own generic.
+        assert_eq!(
+            fx.tree
+                .resolve_protocol_credential_under(fx.linux, Protocol::Ssh),
+            Resolved {
+                value: CredRef::Saved(fx.root_key),
+                origin: Origin::Folder(fx.linux)
+            }
+        );
+        // Matches what an endpoint under Linux resolves to.
+        assert_eq!(
+            fx.tree.resolve(fx.db01, fx.db01_ssh).unwrap().credential,
+            fx.tree
+                .resolve_protocol_credential_under(fx.linux, Protocol::Ssh)
+        );
+        // An ancestor's protocol credential beats its own generic one.
+        let rdp_admin = Uuid::new_v4();
+        let prod = fx.tree.get_mut(fx.prod).unwrap().as_folder_mut().unwrap();
+        prod.defaults.rdp.credential = CredRef::Saved(rdp_admin);
+        fx.tree
+            .get_mut(fx.linux)
+            .unwrap()
+            .as_folder_mut()
+            .unwrap()
+            .defaults
+            .credential = CredRef::Inherit;
+        assert_eq!(
+            fx.tree
+                .resolve_protocol_credential_under(fx.linux, Protocol::Rdp),
+            Resolved {
+                value: CredRef::Saved(rdp_admin),
+                origin: Origin::Folder(fx.prod)
+            }
+        );
+        assert_eq!(
+            fx.tree
+                .resolve_protocol_credential_under(fx.linux, Protocol::Ssh),
+            Resolved {
+                value: CredRef::Saved(fx.domain_admin),
+                origin: Origin::Folder(fx.prod)
+            }
+        );
+        // The folder's own protocol credential wins and reports `Own`.
+        let id = Uuid::new_v4();
+        fx.tree
+            .get_mut(fx.linux)
+            .unwrap()
+            .as_folder_mut()
+            .unwrap()
+            .defaults
+            .ssh
+            .credential = CredRef::Saved(id);
+        assert_eq!(
+            fx.tree
+                .resolve_protocol_credential_under(fx.linux, Protocol::Ssh),
+            Resolved {
+                value: CredRef::Saved(id),
+                origin: Origin::Own
+            }
+        );
+        // Not a folder: nothing applies.
+        assert_eq!(
+            fx.tree
+                .resolve_protocol_credential_under(Uuid::new_v4(), Protocol::Ssh),
+            Resolved {
+                value: CredRef::Prompt,
+                origin: Origin::BuiltIn
+            }
+        );
+    }
 
     struct Fx {
         tree: Tree,

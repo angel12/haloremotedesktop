@@ -48,6 +48,14 @@ impl HaloError {
         Self::new(ErrorKind::Invalid, message, false)
     }
 
+    pub(crate) fn not_found() -> Self {
+        Self::new(ErrorKind::NotFound, "That item no longer exists.", false)
+    }
+
+    pub(crate) fn in_use(message: String) -> Self {
+        Self::new(ErrorKind::InUse, message, false)
+    }
+
     pub(crate) fn locked() -> Self {
         Self::new(ErrorKind::Locked, "The vault is locked.", false)
     }

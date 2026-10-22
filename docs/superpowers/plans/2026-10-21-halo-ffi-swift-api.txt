@@ -1,0 +1,357 @@
+33:    func deallocate() {
+129:    let range = reader.offset..<reader.offset + MemoryLayout<T>.size
+138:    var value: T = 0
+139:    let _ = withUnsafeMutableBytes(of: &value, { reader.data.copyBytes(to: $0, from: range)})
+147:    let range = reader.offset..<(reader.offset+count)
+151:    var value = [UInt8](repeating: 0, count: count)
+191:    var value = value.bigEndian
+264:    case bufferOverflow
+265:    case incompleteData
+266:    case unexpectedOptionalTag
+267:    case unexpectedEnumCase
+268:    case unexpectedNullPointer
+269:    case unexpectedRustCallStatusCode
+270:    case unexpectedRustCallError
+271:    case unexpectedStaleHandle
+272:    case rustPanic(_ message: String)
+274:    public var errorDescription: String? {
+290:    func withLock<T>(f: () throws -> T) rethrows -> T {
+316:    let neverThrow: ((RustBuffer) throws -> Never)? = nil
+331:    var callStatus = RustCallStatus.init()
+332:    let returnedVal = callback(&callStatus)
+412:    func insert(obj: T) -> UInt64 {
+445:    func remove(handle: UInt64) throws -> T {
+454:    var count: Int {
+597:public protocol CoreListener: AnyObject, Sendable {
+599:    func changed(change: ChangeSet) 
+605:open class CoreListenerImpl: CoreListener, @unchecked Sendable {
+641:    public func uniffiCloneHandle() -> UInt64 {
+658:open func changed(change: ChangeSet)  {try! rustCall() {
+741:public struct FfiConverterTypeCoreListener: FfiConverter {
+782:public func FfiConverterTypeCoreListener_lift(_ handle: UInt64) throws -> CoreListener {
+789:public func FfiConverterTypeCoreListener_lower(_ value: CoreListener) -> UInt64 {
+798:public protocol HaloCoreProtocol: AnyObject, Sendable {
+800:    func createCredential(input: CredentialInput) throws  -> String
+802:    func credentialUsers(id: String) throws  -> [NodeRow]
+804:    func credentials() throws  -> [CredentialRow]
+810:    func deleteCredential(id: String) throws 
+812:    func updateCredential(id: String, update: CredentialUpdate) throws 
+817:    func changePassphrase(old: String, new: String) throws 
+822:    func createVault(passphrase: String) throws  -> NewVaultInfo
+827:    func exportQuarantine(path: String) throws  -> UInt32
+832:    func lock() 
+837:    func regenerateRecoveryKey(passphrase: String) throws  -> String
+839:    func setListener(listener: CoreListener?) 
+841:    func state()  -> VaultState
+843:    func status()  -> CoreStatus
+848:    func unlockWithKey(key: Data) throws 
+853:    func unlockWithPassphrase(passphrase: String) throws  -> KeyHandoff
+858:    func unlockWithRecovery(code: String) throws  -> KeyHandoff
+860:    func inspector(target: Target) throws  -> InspectorModel
+862:    func setCredential(target: Target, choice: CredChoice) throws 
+864:    func setField(target: Target, key: String, value: FieldInput) throws 
+866:    func addEndpoint(host: String, `protocol`: ProtocolTag) throws  -> String
+868:    func children(parent: String?) throws  -> [NodeRow]
+870:    func createFolder(parent: String?, name: String, position: Position) throws  -> String
+872:    func createHost(parent: String?, name: String, address: String, protocols: [ProtocolTag], position: Position) throws  -> String
+877:    func emptyTrash() throws  -> UInt32
+879:    func favorites() throws  -> [NodeRow]
+884:    func moveNodes(ids: [String], parent: String?, position: Position) throws 
+889:    func node(id: String) throws  -> NodeRow
+891:    func orphans() throws  -> [NodeRow]
+893:    func path(id: String) throws  -> [String]
+895:    func removeEndpoint(host: String, endpoint: String) throws 
+897:    func rename(id: String, name: String) throws 
+905:    func restoreNodes(ids: [String]) throws 
+910:    func search(text: String) throws  -> [SearchHit]
+912:    func setDefaultEndpoint(host: String, endpoint: String) throws 
+917:    func setFavorite(ids: [String], favorite: Bool) throws 
+919:    func trash() throws  -> [NodeRow]
+925:    func trashNodes(ids: [String]) throws 
+928:open class HaloCore: HaloCoreProtocol, @unchecked Sendable {
+964:    public func uniffiCloneHandle() -> UInt64 {
+993:open func createCredential(input: CredentialInput)throws  -> String  {
+1003:open func credentialUsers(id: String)throws  -> [NodeRow]  {
+1013:open func credentials()throws  -> [CredentialRow]  {
+1026:open func deleteCredential(id: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1035:open func updateCredential(id: String, update: CredentialUpdate)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1048:open func changePassphrase(old: String, new: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1061:open func createVault(passphrase: String)throws  -> NewVaultInfo  {
+1074:open func exportQuarantine(path: String)throws  -> UInt32  {
+1087:open func lock()  {try! rustCall() {
+1098:open func regenerateRecoveryKey(passphrase: String)throws  -> String  {
+1108:open func setListener(listener: CoreListener?)  {try! rustCall() {
+1117:open func state() -> VaultState  {
+1126:open func status() -> CoreStatus  {
+1138:open func unlockWithKey(key: Data)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1150:open func unlockWithPassphrase(passphrase: String)throws  -> KeyHandoff  {
+1163:open func unlockWithRecovery(code: String)throws  -> KeyHandoff  {
+1173:open func inspector(target: Target)throws  -> InspectorModel  {
+1183:open func setCredential(target: Target, choice: CredChoice)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1193:open func setField(target: Target, key: String, value: FieldInput)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1204:open func addEndpoint(host: String, `protocol`: ProtocolTag)throws  -> String  {
+1215:open func children(parent: String?)throws  -> [NodeRow]  {
+1225:open func createFolder(parent: String?, name: String, position: Position)throws  -> String  {
+1237:open func createHost(parent: String?, name: String, address: String, protocols: [ProtocolTag], position: Position)throws  -> String  {
+1254:open func emptyTrash()throws  -> UInt32  {
+1263:open func favorites()throws  -> [NodeRow]  {
+1275:open func moveNodes(ids: [String], parent: String?, position: Position)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1289:open func node(id: String)throws  -> NodeRow  {
+1299:open func orphans()throws  -> [NodeRow]  {
+1308:open func path(id: String)throws  -> [String]  {
+1318:open func removeEndpoint(host: String, endpoint: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1328:open func rename(id: String, name: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1344:open func restoreNodes(ids: [String])throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1356:open func search(text: String)throws  -> [SearchHit]  {
+1366:open func setDefaultEndpoint(host: String, endpoint: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1379:open func setFavorite(ids: [String], favorite: Bool)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1389:open func trash()throws  -> [NodeRow]  {
+1402:open func trashNodes(ids: [String])throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1419:public struct FfiConverterTypeHaloCore: FfiConverter {
+1445:public func FfiConverterTypeHaloCore_lift(_ handle: UInt64) throws -> HaloCore {
+1452:public func FfiConverterTypeHaloCore_lower(_ value: HaloCore) -> UInt64 {
+1459:public struct ChangeSet: Equatable, Hashable {
+1460:    public var nodes: [String]
+1468:    public var structure: Bool
+1474:    public var credentials: Bool
+1475:    public var vault: Bool
+1510:public struct FfiConverterTypeChangeSet: FfiConverterRustBuffer {
+1533:public func FfiConverterTypeChangeSet_lift(_ buf: RustBuffer) throws -> ChangeSet {
+1540:public func FfiConverterTypeChangeSet_lower(_ value: ChangeSet) -> RustBuffer {
+1545:public struct ChoiceOption: Equatable, Hashable {
+1546:    public var id: String
+1547:    public var label: String
+1568:public struct FfiConverterTypeChoiceOption: FfiConverterRustBuffer {
+1587:public func FfiConverterTypeChoiceOption_lift(_ buf: RustBuffer) throws -> ChoiceOption {
+1594:public func FfiConverterTypeChoiceOption_lower(_ value: ChoiceOption) -> RustBuffer {
+1599:public struct CoreStatus: Equatable, Hashable {
+1600:    public var quarantined: UInt32
+1601:    public var unreadable: UInt32
+1602:    public var newerSchema: UInt32
+1624:public struct FfiConverterTypeCoreStatus: FfiConverterRustBuffer {
+1645:public func FfiConverterTypeCoreStatus_lift(_ buf: RustBuffer) throws -> CoreStatus {
+1652:public func FfiConverterTypeCoreStatus_lower(_ value: CoreStatus) -> RustBuffer {
+1657:public struct CredentialInput: Equatable, Hashable {
+1658:    public var name: String
+1659:    public var username: String
+1660:    public var domain: String?
+1661:    public var secret: SecretInput
+1684:public struct FfiConverterTypeCredentialInput: FfiConverterRustBuffer {
+1707:public func FfiConverterTypeCredentialInput_lift(_ buf: RustBuffer) throws -> CredentialInput {
+1714:public func FfiConverterTypeCredentialInput_lower(_ value: CredentialInput) -> RustBuffer {
+1719:public struct CredentialRow: Equatable, Hashable {
+1720:    public var id: String
+1721:    public var name: String
+1722:    public var username: String
+1723:    public var domain: String?
+1724:    public var kind: CredKindTag
+1725:    public var usedBy: UInt32
+1750:public struct FfiConverterTypeCredentialRow: FfiConverterRustBuffer {
+1777:public func FfiConverterTypeCredentialRow_lift(_ buf: RustBuffer) throws -> CredentialRow {
+1784:public func FfiConverterTypeCredentialRow_lower(_ value: CredentialRow) -> RustBuffer {
+1789:public struct CredentialUpdate: Equatable, Hashable {
+1790:    public var name: String?
+1791:    public var username: String?
+1795:    public var domain: String?
+1796:    public var clearDomain: Bool
+1800:    public var secret: SecretInput?
+1830:public struct FfiConverterTypeCredentialUpdate: FfiConverterRustBuffer {
+1855:public func FfiConverterTypeCredentialUpdate_lift(_ buf: RustBuffer) throws -> CredentialUpdate {
+1862:public func FfiConverterTypeCredentialUpdate_lower(_ value: CredentialUpdate) -> RustBuffer {
+1867:public struct EndpointRow: Equatable, Hashable {
+1868:    public var id: String
+1869:    public var `protocol`: ProtocolTag
+1870:    public var label: String?
+1871:    public var isDefault: Bool
+1894:public struct FfiConverterTypeEndpointRow: FfiConverterRustBuffer {
+1917:public func FfiConverterTypeEndpointRow_lift(_ buf: RustBuffer) throws -> EndpointRow {
+1924:public func FfiConverterTypeEndpointRow_lower(_ value: EndpointRow) -> RustBuffer {
+1929:public struct FieldModel: Equatable, Hashable {
+1930:    public var key: String
+1931:    public var label: String
+1932:    public var kind: FieldKind
+1933:    public var value: FieldValue
+1934:    public var origin: OriginModel
+1935:    public var inheritable: Bool
+1936:    public var overridden: Bool
+1962:public struct FfiConverterTypeFieldModel: FfiConverterRustBuffer {
+1991:public func FfiConverterTypeFieldModel_lift(_ buf: RustBuffer) throws -> FieldModel {
+1998:public func FfiConverterTypeFieldModel_lower(_ value: FieldModel) -> RustBuffer {
+2003:public struct InspectorLink: Equatable, Hashable {
+2004:    public var title: String
+2005:    public var target: Target
+2026:public struct FfiConverterTypeInspectorLink: FfiConverterRustBuffer {
+2045:public func FfiConverterTypeInspectorLink_lift(_ buf: RustBuffer) throws -> InspectorLink {
+2052:public func FfiConverterTypeInspectorLink_lower(_ value: InspectorLink) -> RustBuffer {
+2057:public struct InspectorModel: Equatable, Hashable {
+2058:    public var title: String
+2059:    public var sections: [InspectorSection]
+2060:    public var links: [InspectorLink]
+2082:public struct FfiConverterTypeInspectorModel: FfiConverterRustBuffer {
+2103:public func FfiConverterTypeInspectorModel_lift(_ buf: RustBuffer) throws -> InspectorModel {
+2110:public func FfiConverterTypeInspectorModel_lower(_ value: InspectorModel) -> RustBuffer {
+2115:public struct InspectorSection: Equatable, Hashable {
+2116:    public var id: String
+2117:    public var title: String
+2118:    public var fields: [FieldModel]
+2140:public struct FfiConverterTypeInspectorSection: FfiConverterRustBuffer {
+2161:public func FfiConverterTypeInspectorSection_lift(_ buf: RustBuffer) throws -> InspectorSection {
+2168:public func FfiConverterTypeInspectorSection_lower(_ value: InspectorSection) -> RustBuffer {
+2176:public struct KeyHandoff: Equatable, Hashable {
+2177:    public var bytes: Data
+2197:public struct FfiConverterTypeKeyHandoff: FfiConverterRustBuffer {
+2214:public func FfiConverterTypeKeyHandoff_lift(_ buf: RustBuffer) throws -> KeyHandoff {
+2221:public func FfiConverterTypeKeyHandoff_lower(_ value: KeyHandoff) -> RustBuffer {
+2226:public struct NewVaultInfo: Equatable, Hashable {
+2230:    public var recoveryCode: String
+2231:    public var key: KeyHandoff
+2255:public struct FfiConverterTypeNewVaultInfo: FfiConverterRustBuffer {
+2274:public func FfiConverterTypeNewVaultInfo_lift(_ buf: RustBuffer) throws -> NewVaultInfo {
+2281:public func FfiConverterTypeNewVaultInfo_lower(_ value: NewVaultInfo) -> RustBuffer {
+2286:public struct NodeRow: Equatable, Hashable {
+2287:    public var id: String
+2288:    public var parentId: String?
+2289:    public var kind: NodeKindTag
+2290:    public var name: String
+2291:    public var icon: String?
+2292:    public var color: String?
+2293:    public var address: String?
+2294:    public var protocols: [ProtocolTag]
+2295:    public var endpoints: [EndpointRow]
+2296:    public var hasChildren: Bool
+2297:    public var favorite: Bool
+2298:    public var deleted: Bool
+2329:public struct FfiConverterTypeNodeRow: FfiConverterRustBuffer {
+2368:public func FfiConverterTypeNodeRow_lift(_ buf: RustBuffer) throws -> NodeRow {
+2375:public func FfiConverterTypeNodeRow_lower(_ value: NodeRow) -> RustBuffer {
+2380:public struct SearchHit: Equatable, Hashable {
+2381:    public var row: NodeRow
+2385:    public var path: [String]
+2409:public struct FfiConverterTypeSearchHit: FfiConverterRustBuffer {
+2428:public func FfiConverterTypeSearchHit_lift(_ buf: RustBuffer) throws -> SearchHit {
+2435:public func FfiConverterTypeSearchHit_lower(_ value: SearchHit) -> RustBuffer {
+2441:public enum CredChoice: Equatable, Hashable {
+2443:    case inherit
+2444:    case saved(id: String
+2446:    case prompt
+2447:    case noCredential
+2462:public struct FfiConverterTypeCredChoice: FfiConverterRustBuffer {
+2510:public func FfiConverterTypeCredChoice_lift(_ buf: RustBuffer) throws -> CredChoice {
+2517:public func FfiConverterTypeCredChoice_lower(_ value: CredChoice) -> RustBuffer {
+2524:public enum CredKindTag: Equatable, Hashable {
+2526:    case password
+2527:    case sshKey
+2542:public struct FfiConverterTypeCredKindTag: FfiConverterRustBuffer {
+2576:public func FfiConverterTypeCredKindTag_lift(_ buf: RustBuffer) throws -> CredKindTag {
+2583:public func FfiConverterTypeCredKindTag_lower(_ value: CredKindTag) -> RustBuffer {
+2590:public enum ErrorKind: Equatable, Hashable {
+2592:    case wrongPassphrase
+2593:    case recoveryKeyTypo
+2594:    case recoveryKeyFormat
+2595:    case wrongVaultKey
+2596:    case weakPassphrase
+2597:    case weakKdf
+2598:    case locked
+2599:    case notFound
+2600:    case inUse
+2601:    case invalid
+2602:    case storage
+2603:    case corrupt
+2604:    case unexpected
+2619:public struct FfiConverterTypeErrorKind: FfiConverterRustBuffer {
+2719:public func FfiConverterTypeErrorKind_lift(_ buf: RustBuffer) throws -> ErrorKind {
+2726:public func FfiConverterTypeErrorKind_lower(_ value: ErrorKind) -> RustBuffer {
+2733:public enum FieldInput: Equatable, Hashable {
+2735:    case set(value: FieldValue
+2737:    case inherit
+2752:public struct FfiConverterTypeFieldInput: FfiConverterRustBuffer {
+2788:public func FfiConverterTypeFieldInput_lift(_ buf: RustBuffer) throws -> FieldInput {
+2795:public func FfiConverterTypeFieldInput_lower(_ value: FieldInput) -> RustBuffer {
+2802:public enum FieldKind: Equatable, Hashable {
+2804:    case text(multiline: Bool, placeholder: String
+2806:    case integer(min: Int64, max: Int64
+2808:    case toggle
+2809:    case choice(options: [ChoiceOption]
+2811:    case resolution
+2812:    case tags
+2816:    case credential
+2831:public struct FfiConverterTypeFieldKind: FfiConverterRustBuffer {
+2903:public func FfiConverterTypeFieldKind_lift(_ buf: RustBuffer) throws -> FieldKind {
+2910:public func FfiConverterTypeFieldKind_lower(_ value: FieldKind) -> RustBuffer {
+2917:public enum FieldValue: Equatable, Hashable {
+2919:    case text(value: String
+2921:    case integer(value: Int64
+2923:    case bool(value: Bool
+2925:    case choice(id: String
+2927:    case resolution(mode: String, width: UInt32, height: UInt32
+2929:    case tags(values: [String]
+2931:    case credential(choice: CredChoice, name: String?
+2933:    case empty
+2948:public struct FfiConverterTypeFieldValue: FfiConverterRustBuffer {
+3035:public func FfiConverterTypeFieldValue_lift(_ buf: RustBuffer) throws -> FieldValue {
+3042:public func FfiConverterTypeFieldValue_lower(_ value: FieldValue) -> RustBuffer {
+3052:enum HaloError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+3056:    case Failed(kind: ErrorKind, message: String, retryable: Bool
+3064:    public var errorDescription: String? {
+3077:public struct FfiConverterTypeHaloError: FfiConverterRustBuffer {
+3118:public func FfiConverterTypeHaloError_lift(_ buf: RustBuffer) throws -> HaloError {
+3125:public func FfiConverterTypeHaloError_lower(_ value: HaloError) -> RustBuffer {
+3131:public enum NodeKindTag: Equatable, Hashable {
+3133:    case folder
+3134:    case host
+3149:public struct FfiConverterTypeNodeKindTag: FfiConverterRustBuffer {
+3183:public func FfiConverterTypeNodeKindTag_lift(_ buf: RustBuffer) throws -> NodeKindTag {
+3190:public func FfiConverterTypeNodeKindTag_lower(_ value: NodeKindTag) -> RustBuffer {
+3197:public enum OriginModel: Equatable, Hashable {
+3199:    case own
+3200:    case host
+3201:    case folder(id: String, name: String
+3203:    case builtIn
+3218:public struct FfiConverterTypeOriginModel: FfiConverterRustBuffer {
+3267:public func FfiConverterTypeOriginModel_lift(_ buf: RustBuffer) throws -> OriginModel {
+3274:public func FfiConverterTypeOriginModel_lower(_ value: OriginModel) -> RustBuffer {
+3281:public enum Position: Equatable, Hashable {
+3283:    case start
+3284:    case end
+3285:    case before(id: String
+3287:    case after(id: String
+3303:public struct FfiConverterTypePosition: FfiConverterRustBuffer {
+3353:public func FfiConverterTypePosition_lift(_ buf: RustBuffer) throws -> Position {
+3360:public func FfiConverterTypePosition_lower(_ value: Position) -> RustBuffer {
+3367:public enum ProtocolTag: Equatable, Hashable {
+3369:    case rdp
+3370:    case ssh
+3371:    case vnc
+3372:    case screenSharing
+3387:public struct FfiConverterTypeProtocolTag: FfiConverterRustBuffer {
+3433:public func FfiConverterTypeProtocolTag_lift(_ buf: RustBuffer) throws -> ProtocolTag {
+3440:public func FfiConverterTypeProtocolTag_lower(_ value: ProtocolTag) -> RustBuffer {
+3450:public enum SecretInput: Equatable, Hashable {
+3452:    case password(password: String
+3454:    case sshKey(privateKey: String, passphrase: String?
+3470:public struct FfiConverterTypeSecretInput: FfiConverterRustBuffer {
+3509:public func FfiConverterTypeSecretInput_lift(_ buf: RustBuffer) throws -> SecretInput {
+3516:public func FfiConverterTypeSecretInput_lower(_ value: SecretInput) -> RustBuffer {
+3523:public enum Target: Equatable, Hashable {
+3525:    case node(id: String
+3527:    case endpoint(host: String, endpoint: String
+3529:    case folderProtocol(id: String, `protocol`: ProtocolTag
+3545:public struct FfiConverterTypeTarget: FfiConverterRustBuffer {
+3593:public func FfiConverterTypeTarget_lift(_ buf: RustBuffer) throws -> Target {
+3600:public func FfiConverterTypeTarget_lower(_ value: Target) -> RustBuffer {
+3607:public enum VaultState: Equatable, Hashable {
+3609:    case noVault
+3610:    case locked
+3611:    case unlocked
+3626:public struct FfiConverterTypeVaultState: FfiConverterRustBuffer {
+3666:public func FfiConverterTypeVaultState_lift(_ buf: RustBuffer) throws -> VaultState {
+3673:public func FfiConverterTypeVaultState_lower(_ value: VaultState) -> RustBuffer {
+4001:    case ok
+4002:    case contractVersionMismatch
+4003:    case apiChecksumMismatch
+4009:    let bindings_contract_version = 30
+4011:    let scaffolding_contract_version = ffi_halo_ffi_uniffi_contract_version()
+4139:public func uniffiEnsureHaloFfiInitialized() {
+4141:    case .ok:
+4143:    case .contractVersionMismatch:
+4145:    case .apiChecksumMismatch:

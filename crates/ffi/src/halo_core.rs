@@ -1,12 +1,14 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use halo_core_model::Tree;
+use halo_core_model::{Credential, Tree};
 use halo_core_store::{Repository, Store};
 use halo_core_vault::{create_vault, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey};
-use zeroize::Zeroize;
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::HaloError;
 
@@ -55,7 +57,15 @@ pub struct CoreStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct ChangeSet {
     pub nodes: Vec<String>,
+    /// True when any list may need re-fetching or re-sorting: parents, order,
+    /// visibility (Trash or restore) or the set of nodes changed, or any
+    /// shown-in-lists attribute changed (name, address, icon, color, favorite).
+    /// A name change always sets it, because some lists are sorted by name.
+    /// An endpoint label alone does not.
     pub structure: bool,
+    /// True when credentials or their `used_by` counts may have changed:
+    /// a credential was created, updated or deleted, a credential slot was set,
+    /// or nodes or endpoints that may reference a credential were removed.
     pub credentials: bool,
     pub vault: bool,
 }
@@ -77,9 +87,8 @@ enum Phase {
     Unlocked {
         repo: Repository,
         header: VaultHeader,
-        // Read by Plan B's tree queries.
-        #[allow(dead_code)]
         tree: Tree,
+        credentials: BTreeMap<Uuid, Credential>,
         status: CoreStatus,
     },
     /// Only while a method swaps phases under the lock.
@@ -95,6 +104,15 @@ struct Inner {
 pub struct HaloCore {
     inner: Mutex<Inner>,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
+}
+
+/// The header changed while a slow header update was running; retryable.
+fn header_changed() -> HaloError {
+    HaloError::new(
+        crate::error::ErrorKind::Invalid,
+        "The vault changed while this was running. Try again.",
+        true,
+    )
 }
 
 /// Maps an error from a passphrase or Recovery Key unlock. The secret already
@@ -133,6 +151,34 @@ impl HaloCore {
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Persists `next` and installs it, only if the unlocked vault's header is
+    /// still `snapshot` (the one the slow derivation started from). Notifies
+    /// `vault` after releasing the lock.
+    fn replace_header(&self, snapshot: &VaultHeader, next: VaultHeader) -> Result<(), HaloError> {
+        {
+            let mut inner = self.lock_inner();
+            match &mut inner.phase {
+                Phase::Unlocked {
+                    repo,
+                    header: current,
+                    ..
+                } if *current == *snapshot => {
+                    repo.store_mut()
+                        .meta_set(META_HEADER, &next.to_json())
+                        .map_err(HaloError::from_store)?;
+                    *current = next;
+                }
+                Phase::Unlocked { .. } => return Err(header_changed()),
+                _ => return Err(HaloError::locked()),
+            }
+        }
+        self.notify(ChangeSet {
+            vault: true,
+            ..ChangeSet::default()
+        });
+        Ok(())
     }
 
     /// Calls the listener with no core lock held.
@@ -179,25 +225,30 @@ impl HaloCore {
                 }
             };
             let mut repo = Repository::new_verified(store, key, current.key_id);
-            let loaded = repo.load_tree(now_ms()).map_err(HaloError::from_repo);
-            let loaded = loaded.and_then(|loaded| {
-                let quarantined = repo
-                    .store()
-                    .quarantine_count()
-                    .map_err(HaloError::from_store)?;
-                Ok((loaded, quarantined))
-            });
+            let now = now_ms();
+            let loaded = repo
+                .load_tree(now)
+                .map_err(HaloError::from_repo)
+                .and_then(|tree| {
+                    let creds = repo.load_credentials(now).map_err(HaloError::from_repo)?;
+                    let quarantined = repo
+                        .store()
+                        .quarantine_count()
+                        .map_err(HaloError::from_store)?;
+                    Ok((tree, creds, quarantined))
+                });
             match loaded {
-                Ok((loaded, quarantined)) => {
+                Ok((loaded, creds, quarantined)) => {
                     let status = CoreStatus {
                         quarantined,
-                        unreadable: loaded.unreadable as u32,
-                        newer_schema: loaded.newer_schema as u32,
+                        unreadable: (loaded.unreadable + creds.unreadable) as u32,
+                        newer_schema: (loaded.newer_schema + creds.newer_schema) as u32,
                     };
                     inner.phase = Phase::Unlocked {
                         repo,
                         header: current,
                         tree: loaded.tree,
+                        credentials: creds.credentials.into_iter().map(|c| (c.id, c)).collect(),
                         status,
                     };
                 }
@@ -227,6 +278,52 @@ impl HaloCore {
             return Err(e);
         }
         Ok(handoff)
+    }
+
+    /// Runs a query against the unlocked vault.
+    ///
+    /// `f` runs while the core lock is held: it must not call back into
+    /// `HaloCore` (that would deadlock).
+    pub(crate) fn read<R>(
+        &self,
+        f: impl FnOnce(&Tree, &BTreeMap<Uuid, Credential>) -> Result<R, HaloError>,
+    ) -> Result<R, HaloError> {
+        match &self.lock_inner().phase {
+            Phase::Unlocked {
+                tree, credentials, ..
+            } => f(tree, credentials),
+            _ => Err(HaloError::locked()),
+        }
+    }
+
+    /// Runs a command against the unlocked vault, then notifies (lock released).
+    ///
+    /// `f` runs while the core lock is held: it must not call back into
+    /// `HaloCore` (that would deadlock). The returned `ChangeSet` is sent once,
+    /// after the lock is released.
+    pub(crate) fn write<R>(
+        &self,
+        f: impl FnOnce(
+            &mut Repository,
+            &mut Tree,
+            &mut BTreeMap<Uuid, Credential>,
+            i64,
+        ) -> Result<(R, ChangeSet), HaloError>,
+    ) -> Result<R, HaloError> {
+        let (result, change) = {
+            let mut inner = self.lock_inner();
+            match &mut inner.phase {
+                Phase::Unlocked {
+                    repo,
+                    tree,
+                    credentials,
+                    ..
+                } => f(repo, tree, credentials, now_ms())?,
+                _ => return Err(HaloError::locked()),
+            }
+        };
+        self.notify(change);
+        Ok(result)
     }
 }
 
@@ -285,6 +382,7 @@ impl HaloCore {
                 repo,
                 header: new.header,
                 tree: Tree::new(),
+                credentials: BTreeMap::new(),
                 status: CoreStatus::default(),
             };
         }
@@ -342,27 +440,23 @@ impl HaloCore {
         old.zeroize();
         new.zeroize();
         let next = result.map_err(HaloError::from_vault)?;
-        {
-            let mut inner = self.lock_inner();
-            match &mut inner.phase {
-                Phase::Unlocked {
-                    repo,
-                    header: current,
-                    ..
-                } if current.vault_id == next.vault_id => {
-                    repo.store_mut()
-                        .meta_set(META_HEADER, &next.to_json())
-                        .map_err(HaloError::from_store)?;
-                    *current = next;
-                }
+        self.replace_header(&header, next)
+    }
+
+    /// Slow (key derivation). Replaces the Recovery Key and returns the new code.
+    pub fn regenerate_recovery_key(&self, passphrase: String) -> Result<String, HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
+        let (header, kdf) = {
+            let inner = self.lock_inner();
+            match &inner.phase {
+                Phase::Unlocked { header, .. } => (header.clone(), inner.kdf),
                 _ => return Err(HaloError::locked()),
             }
-        }
-        self.notify(ChangeSet {
-            vault: true,
-            ..ChangeSet::default()
-        });
-        Ok(())
+        };
+        let result = header.regenerate_recovery(&passphrase, kdf);
+        let (next, recovery) = result.map_err(from_header_unlock)?;
+        self.replace_header(&header, next)?;
+        Ok(recovery.display())
     }
 
     /// Drops the unlocked state; the vault key is zeroized.
@@ -413,6 +507,14 @@ impl HaloCore {
 }
 
 #[cfg(test)]
+pub(crate) fn unlocked_test_core() -> (tempfile::TempDir, Arc<HaloCore>) {
+    let dir = tempfile::tempdir().unwrap();
+    let core = HaloCore::open_with_kdf(dir.path(), KdfParams::INSECURE_FOR_TESTS).unwrap();
+    core.create_vault("pw".into()).unwrap();
+    (dir, core)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ErrorKind;
@@ -424,6 +526,25 @@ mod tests {
 
     fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
         r.err().expect("expected an error").kind()
+    }
+
+    #[test]
+    fn read_and_write_need_an_unlocked_vault() {
+        let (_dir, c) = unlocked_test_core();
+        assert_eq!(
+            c.read(|tree, creds| Ok(tree.len() + creds.len())).unwrap(),
+            0
+        );
+        let n = c
+            .write(|_, _, _, now| Ok((now > 0, ChangeSet::default())))
+            .unwrap();
+        assert!(n);
+        c.lock();
+        assert_eq!(kind(c.read(|_, _| Ok(()))), ErrorKind::Locked);
+        assert_eq!(
+            kind(c.write(|_, _, _, _| Ok(((), ChangeSet::default())))),
+            ErrorKind::Locked
+        );
     }
 
     #[test]
@@ -519,6 +640,29 @@ mod tests {
     }
 
     #[test]
+    fn regenerate_recovery_key_replaces_the_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        let info = c.create_vault("pw".into()).unwrap();
+        assert_eq!(
+            kind(c.regenerate_recovery_key("nope".into())),
+            ErrorKind::WrongPassphrase
+        );
+        let code = c.regenerate_recovery_key("pw".into()).unwrap();
+        assert_eq!(code.len(), 34);
+        c.lock();
+        assert_eq!(
+            kind(c.regenerate_recovery_key("pw".into())),
+            ErrorKind::Locked
+        );
+        assert_eq!(
+            kind(c.unlock_with_recovery(info.recovery_code.clone())),
+            ErrorKind::WrongPassphrase
+        );
+        c.unlock_with_recovery(code).unwrap();
+    }
+
+    #[test]
     fn status_and_export_need_an_unlocked_vault() {
         let dir = tempfile::tempdir().unwrap();
         let c = core(dir.path());
@@ -600,6 +744,67 @@ mod tests {
                 .unwrap_or(VaultState::NoVault);
             self.seen.lock().unwrap().push((change, state));
         }
+    }
+
+    #[test]
+    fn regenerate_recovery_key_persists_and_notifies_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        c.create_vault("pw".into()).unwrap();
+        let recorder = Arc::new(Recorder {
+            core: Mutex::new(Some(Arc::downgrade(&c))),
+            seen: Mutex::new(Vec::new()),
+        });
+        c.set_listener(Some(recorder.clone() as Arc<dyn CoreListener>));
+        let code = c.regenerate_recovery_key("pw".into()).unwrap();
+        {
+            let seen = recorder.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].0.vault);
+        }
+        c.lock();
+        c.unlock_with_passphrase("pw".into()).unwrap();
+        drop(c);
+        let reopened = core(dir.path());
+        reopened.unlock_with_recovery(code).unwrap();
+    }
+
+    #[test]
+    fn replace_header_rejects_a_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        c.create_vault("pw".into()).unwrap();
+        let snapshot = match &c.lock_inner().phase {
+            Phase::Unlocked { header, .. } => header.clone(),
+            _ => unreachable!(),
+        };
+        // Another update lands first, so `snapshot` is now stale.
+        c.change_passphrase("pw".into(), "pw2".into()).unwrap();
+        let (stale_next, _) = snapshot
+            .regenerate_recovery("pw", KdfParams::INSECURE_FOR_TESTS)
+            .unwrap();
+        let err = c.replace_header(&snapshot, stale_next).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+        c.lock();
+        assert_eq!(
+            kind(c.replace_header(&snapshot, snapshot.clone())),
+            ErrorKind::Locked
+        );
+    }
+
+    #[test]
+    fn change_passphrase_then_regenerate_both_stick() {
+        // The snapshot guard cannot be raced deterministically, so this checks
+        // the sequential case: each call starts from the previous header.
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        c.create_vault("old".into()).unwrap();
+        c.change_passphrase("old".into(), "new".into()).unwrap();
+        let code = c.regenerate_recovery_key("new".into()).unwrap();
+        c.lock();
+        c.unlock_with_passphrase("new".into()).unwrap();
+        c.lock();
+        c.unlock_with_recovery(code).unwrap();
     }
 
     #[test]

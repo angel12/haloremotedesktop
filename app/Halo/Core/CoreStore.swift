@@ -19,8 +19,13 @@ final class CoreStore {
     /// Changing phase clears `message`: a notice belongs to the screen that showed it.
     /// Set a notice for the new screen after assigning the phase.
     private(set) var phase: AppPhase = .loading {
-        didSet { if phase != oldValue { message = nil } }
+        didSet {
+            if phase != oldValue { message = nil }
+            syncLibrary()
+        }
     }
+    /// Non-nil exactly while unlocked.
+    private(set) var library: LibraryStore?
     private(set) var status = CoreStatus(quarantined: 0, unreadable: 0, newerSchema: 0)
     private(set) var busy = false
     /// True while a Face ID / Touch ID prompt may be on screen; its sheet makes the
@@ -28,6 +33,9 @@ final class CoreStore {
     private(set) var authenticating = false
     /// The last user-facing error or notice; views show it and may clear it.
     var message: String?
+    /// True while Settings shows a newly generated Recovery Key for confirmation; like the
+    /// setup screen, it suppresses auto-lock. Cleared whenever the vault leaves `.unlocked`.
+    var recoveryKeyGateShown = false
 
     @ObservationIgnored private let core: HaloCore?
     @ObservationIgnored private let keyStore: VaultKeyStore
@@ -174,6 +182,85 @@ final class CoreStore {
         }
     }
 
+    // MARK: Settings
+
+    private var unlockedCore: HaloCore {
+        get throws {
+            guard let core, phase == .unlocked else {
+                throw HaloError.Failed(kind: .locked, message: "The vault is locked.", retryable: false)
+            }
+            return core
+        }
+    }
+
+    func changePassphrase(old: String, new: String) async throws {
+        let core = try unlockedCore
+        try await Task.detached { try core.changePassphrase(old: old, new: new) }.value
+    }
+
+    /// Regenerates the Recovery Key with the gate up for the whole call, so auto-lock
+    /// cannot fire in the window where the old key is dead and the new one isn't shown.
+    /// Throws `.locked` when not unlocked. A failure lowers the gate. On success the gate
+    /// stays up and the code is returned, unless the gate was dropped meanwhile (a lock,
+    /// even one followed by a fast unlock): then nil, flag down.
+    func regenerateRecoveryKeyBehindGate(passphrase: String) async throws -> String? {
+        let core = try unlockedCore
+        raiseRecoveryKeyGate()
+        let code: String
+        do {
+            code = try await Task.detached { try core.regenerateRecoveryKey(passphrase: passphrase) }.value
+        } catch {
+            recoveryKeyGateShown = false
+            throw error
+        }
+        guard phase == .unlocked, recoveryKeyGateShown else {
+            recoveryKeyGateShown = false
+            return nil
+        }
+        return code
+    }
+
+    /// Writes unreadable records (still encrypted) to a temporary file for sharing.
+    func exportQuarantine() throws -> URL {
+        let core = try unlockedCore
+        let url = FileManager.default.temporaryDirectory.appending(path: "halo-unreadable-items.jsonl")
+        _ = try core.exportQuarantine(path: url.path(percentEncoded: false))
+        return url
+    }
+
+    /// A plain-text report with no addresses or secrets.
+    func diagnosticsReport() throws -> URL {
+        let info = Bundle.main.infoDictionary
+        let version = "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))"
+        let report = """
+        Halo diagnostics
+        App version: \(version)
+        OS: \(ProcessInfo.processInfo.operatingSystemVersionString)
+        Vault: \(phase == .unlocked ? "unlocked" : "locked")
+        Unreadable items: \(status.quarantined)
+        Items needing a newer version: \(status.unreadable + status.newerSchema)
+        """
+        let url = FileManager.default.temporaryDirectory.appending(path: "halo-diagnostics.txt")
+        try report.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    /// Raises the Recovery Key gate flag, but only while unlocked: a lock that landed
+    /// while a regenerate was running has already cleared it and must stay cleared.
+    @discardableResult
+    func raiseRecoveryKeyGate() -> Bool {
+        guard phase == .unlocked else { return false }
+        recoveryKeyGateShown = true
+        return true
+    }
+
+    /// New Computer / New Folder are allowed only with a library, no sheet up (menu
+    /// commands and iPad keyboard shortcuts stay live under one) and no Recovery Key gate.
+    var canCreateItems: Bool {
+        guard let library else { return false }
+        return library.sheet == nil && !recoveryKeyGateShown
+    }
+
     // MARK: Private
 
     private static let biometricsUnavailable =
@@ -181,7 +268,7 @@ final class CoreStore {
 
     private var isShowingRecoveryKey: Bool {
         if case .recoveryKey = phase { return true }
-        return false
+        return recoveryKeyGateShown && phase == .unlocked
     }
 
     private func unlock(_ call: @escaping @Sendable (HaloCore) throws -> KeyHandoff) async -> Bool {
@@ -207,6 +294,7 @@ final class CoreStore {
     }
 
     private func apply(_ change: ChangeSet) {
+        library?.apply(change)
         guard change.vault, !creating, let core else { return }
         if case .recoveryKey = phase { return }
         switch core.state() {
@@ -215,6 +303,16 @@ final class CoreStore {
         case .unlocked: phase = .unlocked
         }
         refreshStatus()
+    }
+
+    /// A library exists exactly while unlocked; locking drops every cached name.
+    private func syncLibrary() {
+        if phase == .unlocked {
+            if library == nil, let core { library = LibraryStore(core: core) }
+        } else {
+            library = nil
+            recoveryKeyGateShown = false
+        }
     }
 
     private func refreshStatus() {

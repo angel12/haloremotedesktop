@@ -5,10 +5,19 @@
 
 uniffi::setup_scaffolding!();
 
+mod credentials;
 mod error;
 mod halo_core;
+mod inspector;
+mod tree;
 
+pub use credentials::{CredKindTag, CredentialInput, CredentialRow, CredentialUpdate, SecretInput};
 pub use error::{ErrorKind, HaloError};
 pub use halo_core::{
     ChangeSet, CoreListener, CoreStatus, HaloCore, KeyHandoff, NewVaultInfo, VaultState,
 };
+pub use inspector::{
+    ChoiceOption, CredChoice, FieldInput, FieldKind, FieldModel, FieldValue, InspectorLink,
+    InspectorModel, InspectorSection, OriginModel, Target,
+};
+pub use tree::{EndpointRow, NodeKindTag, NodeRow, Position, ProtocolTag, SearchHit};
