@@ -437,6 +437,62 @@ fn any<T>(_: &T) -> bool {
 
 type Fields<S, E> = Vec<Box<dyn SettingField<S, E>>>;
 
+/// The terminal themes the app ships (`TerminalTheme` in Swift).
+fn theme_options() -> Vec<ChoiceOption> {
+    [
+        ("default", "Match system"),
+        ("solarized-dark", "Solarized Dark"),
+        ("solarized-light", "Solarized Light"),
+        ("dracula", "Dracula"),
+    ]
+    .into_iter()
+    .map(|(id, label)| ChoiceOption {
+        id: id.into(),
+        label: label.into(),
+    })
+    .collect()
+}
+
+fn is_theme(s: &String) -> bool {
+    theme_options().iter().any(|o| o.id == *s)
+}
+
+/// A free-text setting shown and set as a choice among known values. A stored
+/// value outside the list (say, from a newer version) still shows, as its id.
+struct TextChoice<S, E> {
+    inner: Box<dyn SettingField<S, E>>,
+    options: fn() -> Vec<ChoiceOption>,
+}
+
+impl<S, E> SettingField<S, E> for TextChoice<S, E> {
+    fn key(&self) -> &'static str {
+        self.inner.key()
+    }
+
+    fn model(&self, own: &S, eff: &E, tree: &Tree) -> FieldModel {
+        let mut model = self.inner.model(own, eff, tree);
+        model.kind = FieldKind::Choice {
+            options: (self.options)(),
+        };
+        if let FieldValue::Text { value } = &model.value {
+            model.value = FieldValue::Choice { id: value.clone() };
+        }
+        model
+    }
+
+    fn set(&self, own: &mut S, input: &FieldInput) -> Result<(), HaloError> {
+        let input = match input {
+            FieldInput::Set {
+                value: FieldValue::Choice { id },
+            } => FieldInput::Set {
+                value: FieldValue::Text { value: id.clone() },
+            },
+            other => other.clone(),
+        };
+        self.inner.set(own, &input)
+    }
+}
+
 fn rdp_fields() -> Fields<RdpSettings, EffectiveRdp> {
     vec![
         field!("rdp.resolution", "Resolution", FieldKind::Resolution, any, RdpSettings, EffectiveRdp, display.resolution; resolution),
@@ -455,7 +511,10 @@ fn ssh_fields() -> Fields<SshSettings, EffectiveSsh> {
         field!("ssh.term_type", "Terminal type", text("xterm-256color"), |s: &String| !s.is_empty(), SshSettings, EffectiveSsh, term_type; term_type),
         field!("ssh.font_family", "Font", text("SF Mono"), |s: &String| !s.is_empty(), SshSettings, EffectiveSsh, font_family; font_family),
         field!("ssh.font_size", "Font size", FieldKind::Integer { min: 6, max: 72 }, |v: &u16| (6..=72).contains(v), SshSettings, EffectiveSsh, font_size; font_size),
-        field!("ssh.theme", "Theme", text("default"), |s: &String| !s.is_empty(), SshSettings, EffectiveSsh, theme; theme),
+        Box::new(TextChoice {
+            inner: field!("ssh.theme", "Theme", text("default"), is_theme, SshSettings, EffectiveSsh, theme; theme),
+            options: theme_options,
+        }),
         field!("ssh.keepalive_secs", "Keep-alive (seconds)", FieldKind::Integer { min: 0, max: 3600 }, |v: &u32| *v <= 3600, SshSettings, EffectiveSsh, keepalive_secs; keepalive_secs),
         field!("ssh.initial_command", "Command after login", text("none"), any, SshSettings, EffectiveSsh, initial_command; initial_command),
     ]
@@ -1145,6 +1204,51 @@ mod tests {
             field(&f.c.inspector(ep).unwrap(), "port").value,
             FieldValue::Integer { value: 2222 }
         );
+    }
+
+    #[test]
+    fn the_terminal_theme_is_a_choice() {
+        let f = fx();
+        let ep = Target::Endpoint {
+            host: f.host.clone(),
+            endpoint: f.ssh.clone(),
+        };
+        let m = f.c.inspector(ep.clone()).unwrap();
+        let theme = field(&m, "ssh.theme");
+        let FieldKind::Choice { options } = &theme.kind else {
+            panic!("theme should be a choice");
+        };
+        let ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["default", "solarized-dark", "solarized-light", "dracula"]
+        );
+        assert_eq!(
+            theme.value,
+            FieldValue::Choice {
+                id: "default".into()
+            }
+        );
+        let set = |id: &str| {
+            f.c.set_field(
+                ep.clone(),
+                "ssh.theme".into(),
+                FieldInput::Set {
+                    value: FieldValue::Choice { id: id.into() },
+                },
+            )
+        };
+        set("dracula").unwrap();
+        let m = f.c.inspector(ep.clone()).unwrap();
+        let theme = field(&m, "ssh.theme");
+        assert_eq!(
+            theme.value,
+            FieldValue::Choice {
+                id: "dracula".into()
+            }
+        );
+        assert!(theme.overridden);
+        assert_eq!(kind(set("neon")), ErrorKind::Invalid);
     }
 
     #[test]
