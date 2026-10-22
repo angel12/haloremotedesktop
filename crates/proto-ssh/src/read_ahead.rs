@@ -19,6 +19,8 @@ use tokio::task::AbortHandle;
 /// Most bytes read ahead and not yet taken by the session. Flow control keeps
 /// an honest server far below this: it may only send what our windows
 /// (2 MiB per channel) allow before the session takes it and grants more.
+/// Going past it ends the stream with an error, which the session reports as
+/// a lost connection.
 pub(crate) const READ_AHEAD_LIMIT: usize = 16 << 20;
 
 const READ_SIZE: usize = 64 * 1024;
@@ -27,7 +29,10 @@ pub(crate) struct ReadAhead<S> {
     chunks: mpsc::UnboundedReceiver<io::Result<Vec<u8>>>,
     chunk: Vec<u8>,
     pos: usize,
+    /// One permit per byte of capacity held by queued chunks.
     room: Arc<Semaphore>,
+    #[cfg(test)]
+    limit: usize,
     write: WriteHalf<S>,
     reader: AbortHandle,
 }
@@ -38,24 +43,32 @@ where
 {
     /// Starts reading `stream` on its own task. Call within a Tokio runtime.
     pub(crate) fn new(stream: S) -> Self {
+        Self::with_limit(stream, READ_AHEAD_LIMIT)
+    }
+
+    fn with_limit(stream: S, limit: usize) -> Self {
         let (mut read, write) = tokio::io::split(stream);
         let (tx, chunks) = mpsc::unbounded_channel();
-        let room = Arc::new(Semaphore::new(READ_AHEAD_LIMIT));
+        let room = Arc::new(Semaphore::new(limit));
         let reader_room = room.clone();
         let reader = tokio::spawn(async move {
+            let mut buf = vec![0; READ_SIZE];
             loop {
-                let Ok(permits) = reader_room.acquire_many(READ_SIZE as u32).await else {
-                    return;
-                };
-                let mut buf = vec![0; READ_SIZE];
                 let result = match read.read(&mut buf).await {
                     Ok(0) => return,
+                    // Each chunk holds just what was read, and its capacity is
+                    // what counts against the limit.
                     Ok(n) => {
-                        // Keep the permits for the bytes held; the rest go back.
-                        permits.forget();
-                        reader_room.add_permits(READ_SIZE - n);
-                        buf.truncate(n);
-                        Ok(buf)
+                        let chunk = buf[..n].to_vec();
+                        match reader_room.try_acquire_many(chunk.capacity() as u32) {
+                            Ok(permits) => {
+                                permits.forget();
+                                Ok(chunk)
+                            }
+                            Err(_) => Err(io::Error::other(
+                                "the server sent more than Halo can buffer",
+                            )),
+                        }
                     }
                     Err(e) => Err(e),
                 };
@@ -71,9 +84,19 @@ where
             chunk: Vec::new(),
             pos: 0,
             room,
+            #[cfg(test)]
+            limit,
             write,
             reader,
         }
+    }
+}
+
+#[cfg(test)]
+impl<S> ReadAhead<S> {
+    /// Bytes of capacity held by chunks read ahead and not yet taken.
+    fn held(&self) -> usize {
+        self.limit - self.room.available_permits()
     }
 }
 
@@ -95,7 +118,10 @@ impl<S: AsyncRead> AsyncRead for ReadAhead<S> {
                 let n = buf.remaining().min(this.chunk.len() - this.pos);
                 buf.put_slice(&this.chunk[this.pos..this.pos + n]);
                 this.pos += n;
-                this.room.add_permits(n);
+                if this.pos == this.chunk.len() {
+                    this.room.add_permits(this.chunk.capacity());
+                    (this.chunk, this.pos) = (Vec::new(), 0);
+                }
                 return Poll::Ready(Ok(()));
             }
             match ready!(this.chunks.poll_recv(cx)) {
@@ -134,10 +160,54 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn the_limit_is_well_above_the_ssh_window() {
-        let window = russh::client::Config::default().window_size as usize;
-        assert!(READ_AHEAD_LIMIT >= 4 * window);
+    /// Reads `ahead` until it holds `bytes` bytes, or panics after 5 s.
+    async fn wait_until_held<S>(ahead: &ReadAhead<S>, bytes: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ahead.held() < bytes {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the reader catches up");
+    }
+
+    #[tokio::test]
+    async fn many_small_reads_hold_only_what_was_read() {
+        const WRITES: usize = 1000;
+        const SIZE: usize = 100;
+        let (ours, mut theirs) = tokio::io::duplex(1024 * 1024);
+        let mut ours = ReadAhead::new(ours);
+        for _ in 0..WRITES {
+            theirs.write_all(&[7u8; SIZE]).await.unwrap();
+            // Let the reader take each write on its own.
+            tokio::task::yield_now().await;
+        }
+        wait_until_held(&ours, WRITES * SIZE).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(ours.held(), WRITES * SIZE);
+        let mut got = vec![0u8; WRITES * SIZE];
+        ours.read_exact(&mut got).await.unwrap();
+        assert_eq!(ours.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn more_than_the_limit_ends_the_stream_with_an_error() {
+        let (ours, mut theirs) = tokio::io::duplex(1024);
+        let mut ours = ReadAhead::with_limit(ours, 4096);
+        let peer = tokio::spawn(async move {
+            // Kept open, so the reader can't just see the end of the stream.
+            theirs.write_all(&[1u8; 8192]).await.unwrap();
+            theirs
+        });
+        let mut got = Vec::new();
+        let err = tokio::time::timeout(Duration::from_secs(5), ours.read_to_end(&mut got))
+            .await
+            .expect("no stall")
+            .expect_err("the stream ends with an error");
+        assert_eq!(err.to_string(), "the server sent more than Halo can buffer");
+        assert!(got.len() <= 4096, "{} bytes", got.len());
+        assert!(got.iter().all(|&b| b == 1));
+        drop(peer);
     }
 
     /// Each end writes everything before reading, through 1 KiB of buffering.
