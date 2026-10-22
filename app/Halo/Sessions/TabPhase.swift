@@ -1,0 +1,101 @@
+import Foundation
+
+/// Where a tab's session stands, as the tab bar and overlays show it.
+enum TabPhase: Equatable {
+    /// Restored from the last launch, or closed from a prompt: offers Connect.
+    case notConnected
+    case connecting
+    case authenticating
+    case connected
+    case reconnecting(attempt: UInt32, nextRetrySecs: UInt32)
+    case closed(CloseReason)
+    /// The connection can't be opened (in the Trash, no address, locked...): offers only Close.
+    case unavailable(String)
+
+    init(_ state: SessionState) {
+        switch state {
+        case .connecting: self = .connecting
+        case .authenticating: self = .authenticating
+        case .connected: self = .connected
+        case .reconnecting(let attempt, let secs): self = .reconnecting(attempt: attempt, nextRetrySecs: secs)
+        }
+    }
+
+    enum Dot: Equatable {
+        case green, amber, red, grey
+    }
+
+    var dot: Dot {
+        switch self {
+        case .connected: .green
+        case .connecting, .authenticating, .reconnecting: .amber
+        case .closed, .unavailable: .red
+        case .notConnected: .grey
+        }
+    }
+
+    /// A session object exists and may still produce events.
+    var isLive: Bool {
+        switch self {
+        case .connecting, .authenticating, .connected, .reconnecting: true
+        case .notConnected, .closed, .unavailable: false
+        }
+    }
+
+    /// For VoiceOver and UI tests.
+    var accessibilityValue: String {
+        switch self {
+        case .notConnected: "not connected"
+        case .connecting: "connecting"
+        case .authenticating: "signing in"
+        case .connected: "connected"
+        case .reconnecting: "reconnecting"
+        case .closed: "closed"
+        case .unavailable: "unavailable"
+        }
+    }
+}
+
+/// A question a session is waiting on.
+enum TabPrompt: Equatable, Identifiable {
+    case trust(promptId: UInt64, host: String, port: UInt16, keyType: String, fingerprint: String, kind: TrustKind)
+    case credential(promptId: UInt64, kind: CredentialPromptKind, reason: PromptReason, canSave: Bool, savingReplaces: Bool)
+    case kbd(promptId: UInt64, name: String, instructions: String, prompts: [KbdQuestion])
+
+    var id: UInt64 {
+        switch self {
+        case .trust(let id, _, _, _, _, _), .credential(let id, _, _, _, _), .kbd(let id, _, _, _): id
+        }
+    }
+}
+
+extension CloseReason {
+    /// A plain-language sentence for the closed overlay (spec §8).
+    func message(host: String) -> String {
+        switch self {
+        case .network(let kind):
+            switch kind {
+            case .dns: "Couldn't find \(host)."
+            case .refused: "\(host) refused the connection."
+            case .timeout, .unreachable: "\(host) didn't respond."
+            case .lost: "The connection to \(host) was lost."
+            }
+        case .authFailed: "Sign-in to \(host) failed."
+        case .trustRejected, .hostKeyChanged: "Not connected: the host key wasn't trusted."
+        case .unsupported(let what): "\(host) needs something Halo doesn't support yet: \(what)"
+        case .remoteClosed(let status):
+            if let status, status != 0 { "Session ended (exit status \(status))." } else { "Session ended." }
+        case .userClosed: "Not connected."
+        case .internal: "Something went wrong in Halo."
+        }
+    }
+
+    /// Whether "Edit Connection" is worth offering next to Reconnect.
+    var offersEdit: Bool {
+        switch self {
+        case .network(let kind): kind != .lost
+        case .authFailed, .unsupported: true
+        case .trustRejected, .hostKeyChanged, .remoteClosed, .userClosed, .internal: false
+        }
+    }
+}
