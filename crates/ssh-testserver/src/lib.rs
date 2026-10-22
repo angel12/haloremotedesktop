@@ -13,6 +13,7 @@ use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::task::AbortHandle;
 
@@ -129,12 +130,6 @@ impl TestServer {
                     continue;
                 }
                 lock(&accept_state.log).connections += 1;
-                let config = Arc::new(config(lock(&accept_state.host_key).clone()));
-                let handler = Handler {
-                    state: accept_state.clone(),
-                    kbd_round: 0,
-                    lines: HashMap::new(),
-                };
                 // russh runs the session on its own task, so the socket goes
                 // through a pipe this server can cut to simulate a lost network.
                 let (ours, theirs) = tokio::io::duplex(64 * 1024);
@@ -142,11 +137,7 @@ impl TestServer {
                     let (mut tcp, mut ours) = (stream, ours);
                     let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ours).await;
                 });
-                tokio::spawn(async move {
-                    if let Ok(running) = server::run_stream(config, theirs, handler).await {
-                        let _ = running.await;
-                    }
-                });
+                run_session(&accept_state, theirs);
                 lock(&accept_state.sessions).push(pipe.abort_handle());
             }
         })
@@ -156,6 +147,16 @@ impl TestServer {
             state,
             accept_loop,
         })
+    }
+
+    /// Serves one SSH connection over `stream`, bypassing TCP and the pipe.
+    /// Like any stock russh server, it reads nothing from `stream` while one
+    /// of its writes is blocked. Not counted in [`ServerLog::connections`].
+    pub fn serve<S>(&self, stream: S)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        run_session(&self.state, stream);
     }
 
     pub fn port(&self) -> u16 {
@@ -189,6 +190,24 @@ impl TestServer {
     pub fn log(&self) -> ServerLog {
         lock(&self.state.log).clone()
     }
+}
+
+/// Runs the SSH session for one connection on its own task.
+fn run_session<S>(state: &Arc<State>, stream: S)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let config = Arc::new(config(lock(&state.host_key).clone()));
+    let handler = Handler {
+        state: state.clone(),
+        kbd_round: 0,
+        lines: HashMap::new(),
+    };
+    tokio::spawn(async move {
+        if let Ok(running) = server::run_stream(config, stream, handler).await {
+            let _ = running.await;
+        }
+    });
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

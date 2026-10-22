@@ -5,6 +5,7 @@ mod auth;
 mod client;
 mod error;
 pub mod keys;
+mod read_ahead;
 mod shell;
 
 pub use auth::{
