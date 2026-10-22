@@ -192,22 +192,36 @@ mod tests {
 
     #[tokio::test]
     async fn more_than_the_limit_ends_the_stream_with_an_error() {
+        const LIMIT: usize = 4096;
         let (ours, mut theirs) = tokio::io::duplex(1024);
-        let mut ours = ReadAhead::with_limit(ours, 4096);
-        let peer = tokio::spawn(async move {
-            // Kept open, so the reader can't just see the end of the stream.
-            theirs.write_all(&[1u8; 8192]).await.unwrap();
-            theirs
-        });
+        let mut ours = ReadAhead::with_limit(ours, LIMIT);
+        let wait = Duration::from_secs(5);
+        // Nothing is read from `ours` until the error is queued, so no permit
+        // comes back and the cap is certain to be hit.
+        tokio::time::timeout(wait, theirs.write_all(&[1u8; LIMIT]))
+            .await
+            .expect("the reader takes the first bytes")
+            .unwrap();
+        wait_until_held(&ours, LIMIT).await;
+        // One byte more than fits; `theirs` stays open, so this isn't an end.
+        theirs.write_all(&[2u8]).await.unwrap();
+        // The reader stops only once it has queued the error.
+        tokio::time::timeout(wait, async {
+            while !ours.reader.is_finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the reader gives up at the cap");
         let mut got = Vec::new();
-        let err = tokio::time::timeout(Duration::from_secs(5), ours.read_to_end(&mut got))
+        let err = tokio::time::timeout(wait, ours.read_to_end(&mut got))
             .await
             .expect("no stall")
             .expect_err("the stream ends with an error");
         assert_eq!(err.to_string(), "the server sent more than Halo can buffer");
-        assert!(got.len() <= 4096, "{} bytes", got.len());
-        assert!(got.iter().all(|&b| b == 1));
-        drop(peer);
+        assert!(!got.is_empty(), "data arrives before the error");
+        assert_eq!(got, vec![1u8; LIMIT]);
+        drop(theirs);
     }
 
     /// Each end writes everything before reading, through 1 KiB of buffering.
