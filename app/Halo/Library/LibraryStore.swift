@@ -254,6 +254,30 @@ final class LibraryStore {
         credentialCommand { try core.deleteCredential(id: id) }
     }
 
+    /// A new Ed25519 key credential; returns its id.
+    func generateSshKey(name: String, username: String) -> String? {
+        let id = perform { try core.generateSshKey(name: name, username: username) }
+        refreshCredentials()
+        return id
+    }
+
+    /// Imports a private key file, checking it (and its passphrase) first; returns the id.
+    func importSshKey(name: String, username: String, key: String, passphrase: String?,
+                      savePassphrase: Bool) -> String? {
+        let id = perform {
+            try core.importSshKey(name: name, username: username, key: Data(key.utf8),
+                                  passphrase: passphrase, savePassphrase: savePassphrase)
+        }
+        refreshCredentials()
+        return id
+    }
+
+    /// The public half of an SSH key credential, for `authorized_keys`.
+    func sshPublicKey(_ id: String) -> Result<SshPublicKeyInfo, Error> {
+        _ = revision
+        return Result { try core.sshPublicKey(credentialId: id) }
+    }
+
     /// Nodes using a credential, including trashed ones (`deleted == true`).
     func credentialUsers(_ id: String) -> [NodeRow] {
         query { try core.credentialUsers(id: id) } ?? []

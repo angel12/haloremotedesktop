@@ -15,6 +15,8 @@ struct CredentialEditor: View {
     @State private var importedKey: String?
     @State private var importedFileName = ""
     @State private var keyPassphrase = ""
+    /// New SSH keys: keep the passphrase in the vault so connecting doesn't ask.
+    @State private var savePassphrase = true
     @State private var importing = false
     @State private var error: String?
 
@@ -70,9 +72,16 @@ struct CredentialEditor: View {
                         }
                         SecureField("Key passphrase (optional)", text: $keyPassphrase)
                             .accessibilityIdentifier("credKeyPassphrase")
+                        if !isEditing && !keyPassphrase.isEmpty {
+                            Toggle("Save passphrase", isOn: $savePassphrase)
+                                .accessibilityIdentifier("credSavePassphrase")
+                        }
                     }
                 } footer: {
                     Text("Secrets are stored in your encrypted vault and can't be shown again.")
+                }
+                if let existing, existing.kind == .sshKey, kind == .sshKey {
+                    PublicKeySection(credentialId: existing.id)
                 }
                 if let existing {
                     Section("Used by") {
@@ -144,6 +153,10 @@ struct CredentialEditor: View {
                 name: name, username: username,
                 domain: domain.isEmpty ? nil : domain, clearDomain: domain.isEmpty,
                 secret: secret))
+        } else if case .sshKey(let key, let passphrase)? = secret {
+            // New keys go through the key importer, which checks the key and its passphrase.
+            ok = library.importSshKey(name: name, username: username, key: key, passphrase: passphrase,
+                                      savePassphrase: savePassphrase) != nil
         } else {
             guard let secret else { return }
             ok = library.createCredential(CredentialInput(

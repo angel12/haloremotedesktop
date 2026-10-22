@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var quarantineURL: URL?
     @State private var diagnosticsURL: URL?
     @State private var error: String?
+    @AppStorage(SessionStore.confirmCloseKey) private var confirmClose = true
 
     var body: some View {
         NavigationStack {
@@ -20,6 +21,10 @@ struct SettingsView: View {
                         .accessibilityIdentifier("changePassphrase")
                     NavigationLink("Regenerate Recovery Key") { RegenerateRecoveryView() }
                         .accessibilityIdentifier("regenerateRecovery")
+                }
+                Section("Sessions") {
+                    Toggle("Confirm before closing a connected tab", isOn: $confirmClose)
+                        .accessibilityIdentifier("confirmCloseToggle")
                 }
                 Section("Diagnostics") {
                     LabeledContent("Unreadable items", value: "\(store.status.quarantined)")
