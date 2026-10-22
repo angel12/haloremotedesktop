@@ -12,6 +12,7 @@ Run on real hardware before calling the SSH milestone done. Note the device, OS 
 - [ ] iPad with a hardware keyboard: the extra keys row hides; ⌘W, ⌘1–9, ⌃Tab and ⌘+/−/0 work.
 - [ ] iPhone landscape: the tab strip hides; the tabs button brings it back.
 - [ ] Lock the vault with sessions open: they keep running; unlocking shows them unchanged.
+- [ ] Lock the vault with a trust or sign-in prompt open, then unlock: the prompt is still there and still answerable.
 - [ ] Mac: ⌘W asks before closing a connected tab; turning the setting off skips the question;
       quitting with connected sessions asks first.
 - [ ] Changed host key: the red warning shows both fingerprints; Cancel is the default.

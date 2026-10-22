@@ -50,6 +50,10 @@ final class SessionStoreTests: XCTestCase {
         }
     }
 
+    private static func screen(of tab: SessionTab) -> String {
+        String(decoding: tab.terminal.view.getTerminal().getBufferAsData(), as: UTF8.self)
+    }
+
     // Port 9 (discard) is closed on test machines: connections are refused at once.
 
     func testOpenFocusesAnExistingTabUnlessANewOneIsAsked() async throws {
@@ -196,6 +200,10 @@ final class SessionStoreTests: XCTestCase {
         tab.answerCredential(CredentialAnswer(username: "halo", secret: "halo-test", save: true))
         await waitUntil { tab.phase == .connected }
         XCTAssertEqual(tab.phase, .connected)
+        // test-sshd echoes its input, so typed text must come back onto the screen.
+        tab.terminal.type(Array("echo hello\r".utf8))
+        await waitUntil { Self.screen(of: tab).contains("hello") }
+        XCTAssertTrue(Self.screen(of: tab).contains("hello"))
         await waitUntil { f.library.credentials.contains { $0.name == "halo@127.0.0.1" } }
         XCTAssertTrue(f.library.credentials.contains { $0.name == "halo@127.0.0.1" })
         f.sessions.close(tab)

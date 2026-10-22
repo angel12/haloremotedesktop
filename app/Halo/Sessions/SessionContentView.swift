@@ -28,7 +28,7 @@ struct SessionContentView: View {
         .background(Color(white: colorScheme == .dark ? 0.12 : 1))
         .onAppear { tab.terminal.setDarkMode(colorScheme == .dark) }
         .onChange(of: colorScheme) { _, scheme in tab.terminal.setDarkMode(scheme == .dark) }
-        .sheet(item: $tab.prompt) { prompt in
+        .sheet(item: Binding(get: { tab.prompt }, set: { _ in })) { prompt in
             SessionPromptSheet(tab: tab, prompt: prompt)
         }
     }

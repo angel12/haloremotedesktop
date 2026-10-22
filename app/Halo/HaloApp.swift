@@ -58,8 +58,8 @@ struct SessionCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .saveItem) {
-            Button(sessions?.selected == nil ? "Close Window" : "Close Tab") {
-                if let sessions, let tab = sessions.selected, unlocked {
+            Button(closesTab ? "Close Tab" : "Close Window") {
+                if closesTab, let sessions, let tab = sessions.selected {
                     sessions.requestClose(tab)
                 } else {
                     NSApp.keyWindow?.performClose(nil)
@@ -93,15 +93,21 @@ struct SessionCommands: Commands {
             Divider()
             Button("Bigger") { sessions?.selected?.terminal.adjustFont(by: 1) }
                 .keyboardShortcut("+", modifiers: .command)
-                .disabled(sessions?.selected == nil)
+                .disabled(!canSize)
             Button("Smaller") { sessions?.selected?.terminal.adjustFont(by: -1) }
                 .keyboardShortcut("-", modifiers: .command)
-                .disabled(sessions?.selected == nil)
+                .disabled(!canSize)
             Button("Actual Size") { sessions?.selected?.terminal.resetFont() }
                 .keyboardShortcut("0", modifiers: .command)
-                .disabled(sessions?.selected == nil)
+                .disabled(!canSize)
         }
     }
+
+    private var closesTab: Bool {
+        unlocked && sessions?.selected != nil && store.library?.sheet == nil
+    }
+
+    private var canSize: Bool { unlocked && sessions?.selected != nil }
 
     private var hasTabs: Bool { unlocked && !(sessions?.tabs.isEmpty ?? true) }
 
