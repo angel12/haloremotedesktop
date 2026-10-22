@@ -51,7 +51,7 @@ The Rust core is built as an XCFramework for `aarch64-apple-ios`, `aarch64-apple
 - Build the Rust side with `IPHONEOS_DEPLOYMENT_TARGET` and `MACOSX_DEPLOYMENT_TARGET` matching the app. Otherwise ring's C and assembly objects target the SDK's minimum OS, and the linker warns.
 - TLS is rustls with the ring provider everywhere. There is no OpenSSL or aws-lc dependency.
 
-**Rule:** Swift never sees decrypted secrets except when passing the Vault Key from the Keychain to Rust, and when the user types a passphrase or password into a prompt. All merging, inheritance and protocol logic lives in Rust.
+**Rule:** Swift never sees decrypted secrets except when passing the Vault Key from the Keychain to Rust, when the user types a passphrase, password or keyboard-interactive answer into a prompt, and when the user imports a private key file (passed straight to Rust). Swift never reads a saved secret back. All merging, inheritance and protocol logic lives in Rust.
 
 ## 3. Data model and inheritance
 
@@ -220,7 +220,7 @@ Drivers (CloudKit in Swift now, an HTTP client in Rust later) handle the transpo
 
 - `SessionManager` runs on a shared multi-threaded Tokio runtime owned by the core. `open_session(endpoint_id, delegate) -> SessionHandle`.
 - States: `Connecting → Authenticating → (TrustPrompt | CredentialPrompt) → Connected ⇄ Reconnecting → Closed(reason)`.
-- `SessionDelegate` (a UniFFI callback interface implemented in Swift): `on_state`, `on_trust_prompt` (async decision), `on_credential_prompt` (async), `on_frame_ready`, `on_resize`, `on_clipboard_text`, `on_terminal_output` (SSH bytes), `on_title`/`on_bell`.
+- Events flow as a **pulled stream**: Swift awaits `session.next_event()` (`State`, `Output`, `TrustPrompt`, `CredentialPrompt`, `KbdInteractivePrompt`, `Reconnected`, `Closed`; later `FrameReady`, `Resize`, `Clipboard`), and answers prompts or sends input with plain method calls. This replaced the earlier `SessionDelegate` callback design; see `2026-10-21-halo-ssh-tabs-design.md` §5.
 - A session is separate from its view. Tabs can be moved between windows or scenes without reconnecting.
 
 ### Graphical fast path (RDP, VNC, Screen Sharing)
@@ -407,8 +407,8 @@ The findings are in `docs/superpowers/spikes/`. Their decisions are folded into 
 
 1. ~~Workspace and CI skeleton; `core-model` with inheritance; `core-vault`; `core-store`.~~ Done (main, 2026-10-20).
 2. ~~Spikes 1–4.~~ Done (2026-10-21).
-3. SwiftUI shell: lock/unlock, tree, inspector, credentials manager (local only).
-4. SSH sessions with SwiftTerm, then tabs on all platforms.
+3. ~~SwiftUI shell: lock/unlock, tree, inspector, credentials manager (local only).~~ Done (main, 2026-10-21).
+4. SSH sessions with SwiftTerm, then tabs on all platforms. Design: `2026-10-21-halo-ssh-tabs-design.md`.
 5. VNC and Screen Sharing, then RDP, using the Metal pipeline.
 6. `core-sync` and the CloudKit driver; snapshots, quarantine, diagnostics.
 7. Polish, accessibility, TestFlight.
