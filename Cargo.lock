@@ -1116,6 +1116,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-session"
+version = "0.1.0"
+dependencies = [
+ "halo-proto-ssh",
+ "halo-ssh-testserver",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "halo-ssh-testserver"
 version = "0.1.0"
 dependencies = [
