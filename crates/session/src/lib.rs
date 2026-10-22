@@ -8,6 +8,7 @@ mod machine;
 mod manager;
 mod prompts;
 mod queue;
+mod ssh;
 
 pub use driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 pub use events::{
@@ -18,3 +19,6 @@ pub use machine::{BACKOFF_SECS, GIVE_UP_AFTER};
 pub use manager::{SessionHandle, SessionManager};
 pub use prompts::{CredentialRequest, Prompts, TrustRequest};
 pub use queue::{EventQueue, MAX_BACKLOG, OUTPUT_CHUNK};
+pub use ssh::{EnvError, SaveOffer, SshDriver, SshEnvironment, SshReader, SshTarget, SshWriter};
+// Credential types the environment builds and receives.
+pub use halo_proto_ssh::{HostKeyInfo, SavedCredential, SavedSecret, Typed};
