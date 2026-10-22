@@ -9,6 +9,7 @@ mod credentials;
 mod error;
 mod halo_core;
 mod inspector;
+mod keys;
 mod session;
 mod tree;
 
@@ -21,6 +22,7 @@ pub use inspector::{
     ChoiceOption, CredChoice, FieldInput, FieldKind, FieldModel, FieldValue, InspectorLink,
     InspectorModel, InspectorSection, OriginModel, Target,
 };
+pub use keys::SshPublicKeyInfo;
 pub use session::{
     CloseReason, CredentialAnswer, CredentialPromptKind, KbdQuestion, NetworkKind, PromptReason,
     SessionEvent, SessionState, SshSession, TrustKind,
