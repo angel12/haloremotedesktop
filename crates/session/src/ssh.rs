@@ -126,14 +126,20 @@ impl<E: SshEnvironment> HostKeyCheck for TrustGate<E> {
                 self.set(GateOutcome::Accepted(key));
                 return true;
             }
-            // A locked vault can't be checked: ask as if the host were new.
+            // A key that differs from one accepted earlier in this session is
+            // a change, whatever the vault says (it may be locked, or the earlier
+            // save may have failed). Otherwise an unreadable vault can't be
+            // checked: ask as if the host were new.
+            let earlier = self.accepted.as_ref().map(|old| TrustKind::Changed {
+                old_fingerprint: old.fingerprint.clone(),
+            });
             let kind = match self.env.known_host(&self.host, self.port) {
                 Ok(Some(fp)) if fp == key.fingerprint => {
                     self.set(GateOutcome::Accepted(key));
                     return true;
                 }
                 Ok(Some(old_fingerprint)) => TrustKind::Changed { old_fingerprint },
-                Ok(None) | Err(_) => TrustKind::New,
+                Ok(None) | Err(_) => earlier.unwrap_or(TrustKind::New),
             };
             let changed = matches!(kind, TrustKind::Changed { .. });
             let trusted = self

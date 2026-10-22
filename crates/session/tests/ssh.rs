@@ -16,6 +16,7 @@ struct Env {
     target: Mutex<Result<SshTarget, EnvError>>,
     known: Mutex<HashMap<(String, u16), String>>,
     saved: Mutex<Vec<Typed>>,
+    known_locked: Mutex<bool>,
 }
 
 impl Env {
@@ -24,6 +25,7 @@ impl Env {
             target: Mutex::new(Ok(target)),
             known: Mutex::new(HashMap::new()),
             saved: Mutex::new(Vec::new()),
+            known_locked: Mutex::new(false),
         })
     }
 
@@ -32,6 +34,11 @@ impl Env {
             .lock()
             .unwrap()
             .insert(("127.0.0.1".into(), port), fingerprint.into());
+    }
+
+    /// Makes known-host lookups fail as they do when the vault is locked.
+    fn lock_known_hosts(&self) {
+        *self.known_locked.lock().unwrap() = true;
     }
 
     fn lock_vault(&self) {
@@ -45,6 +52,9 @@ impl SshEnvironment for Env {
     }
 
     fn known_host(&self, host: &str, port: u16) -> Result<Option<String>, EnvError> {
+        if *self.known_locked.lock().unwrap() {
+            return Err(EnvError::Locked);
+        }
         Ok(self
             .known
             .lock()
@@ -406,6 +416,56 @@ async fn a_new_host_key_during_a_reconnect_stops_at_the_warning() {
         panic!("expected a trust prompt");
     };
     assert!(matches!(kind, TrustKind::Changed { .. }));
+    h.answer_trust(prompt_id, false);
+    assert_eq!(
+        next_non_output(&h).await,
+        SessionEvent::Closed(CloseReason::HostKeyChanged)
+    );
+}
+
+#[tokio::test]
+async fn a_changed_key_with_the_vault_locked_is_changed_not_new() {
+    let s = server().await;
+    let first = host_fingerprint(&s);
+    let env = Env::new(target(s.port(), Some(saved_password("alice", "pw"))));
+    let m = manager();
+    let h = open(&m, &env);
+    assert_eq!(
+        next_non_output(&h).await,
+        SessionEvent::State(SessionState::Connecting)
+    );
+    let SessionEvent::TrustPrompt { prompt_id, .. } = next_non_output(&h).await else {
+        panic!("expected a trust prompt");
+    };
+    h.answer_trust(prompt_id, true);
+    assert_eq!(
+        next_non_output(&h).await,
+        SessionEvent::State(SessionState::Authenticating)
+    );
+    assert_eq!(
+        next_non_output(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+
+    env.lock_known_hosts();
+    s.rotate_host_key();
+    s.drop_connections();
+    assert!(matches!(
+        next_non_output(&h).await,
+        SessionEvent::State(SessionState::Reconnecting { .. })
+    ));
+    let SessionEvent::TrustPrompt {
+        prompt_id, kind, ..
+    } = next_non_output(&h).await
+    else {
+        panic!("expected a trust prompt");
+    };
+    assert_eq!(
+        kind,
+        TrustKind::Changed {
+            old_fingerprint: first
+        }
+    );
     h.answer_trust(prompt_id, false);
     assert_eq!(
         next_non_output(&h).await,
