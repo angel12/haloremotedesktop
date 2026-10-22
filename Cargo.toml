@@ -1,17 +1,26 @@
 [workspace]
 resolver = "2"
-members = ["crates/core-model", "crates/core-vault", "crates/core-store", "crates/ffi"]
+members = [
+    "crates/core-model",
+    "crates/core-vault",
+    "crates/core-store",
+    "crates/proto-ssh",
+    "crates/ffi",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 publish = false
 
 [workspace.dependencies]
 halo-core-model = { path = "crates/core-model" }
 halo-core-vault = { path = "crates/core-vault" }
 halo-core-store = { path = "crates/core-store" }
+halo-proto-ssh = { path = "crates/proto-ssh" }
+halo-ssh-testserver = { path = "crates/ssh-testserver" }
+halo-session = { path = "crates/session" }
 uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -27,3 +36,6 @@ sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled", "backup", "uuid"] }
 proptest = "1"
 tempfile = "3"
+# ring only: no aws-lc or OpenSSL anywhere (spec §2).
+russh = { version = "0.64.1", default-features = false, features = ["ring", "rsa", "flate2"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
