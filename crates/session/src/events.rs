@@ -1,0 +1,156 @@
+use std::fmt;
+
+use zeroize::Zeroizing;
+
+/// Terminal size in character cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermSize {
+    pub cols: u32,
+    pub rows: u32,
+}
+
+impl TermSize {
+    pub const DEFAULT: TermSize = TermSize { cols: 80, rows: 24 };
+
+    /// Zero sizes (a view that hasn't laid out yet) become 80×24.
+    pub fn new(cols: u32, rows: u32) -> Self {
+        if cols == 0 || rows == 0 {
+            Self::DEFAULT
+        } else {
+            Self { cols, rows }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionState {
+    Connecting,
+    Authenticating,
+    Connected,
+    Reconnecting { attempt: u32, next_retry_secs: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkKind {
+    Dns,
+    Refused,
+    Timeout,
+    Unreachable,
+    Lost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseReason {
+    Network(NetworkKind),
+    AuthFailed,
+    TrustRejected,
+    HostKeyChanged,
+    Unsupported(String),
+    RemoteClosed { exit_status: Option<u32> },
+    UserClosed,
+    Internal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustKind {
+    New,
+    Changed { old_fingerprint: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialPromptKind {
+    UsernamePassword { username_hint: Option<String> },
+    KeyPassphrase { key_name: String },
+}
+
+pub use halo_proto_ssh::PromptReason;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbdQuestion {
+    pub text: String,
+    pub echo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    State(SessionState),
+    Output(Vec<u8>),
+    /// A reconnect succeeded: the shell is new. `at_ms` is Unix time.
+    Reconnected {
+        at_ms: i64,
+    },
+    TrustPrompt {
+        prompt_id: u64,
+        host: String,
+        port: u16,
+        key_type: String,
+        fingerprint: String,
+        kind: TrustKind,
+    },
+    CredentialPrompt {
+        prompt_id: u64,
+        kind: CredentialPromptKind,
+        reason: PromptReason,
+        can_save: bool,
+        saving_replaces: bool,
+    },
+    KbdInteractivePrompt {
+        prompt_id: u64,
+        name: String,
+        instructions: String,
+        prompts: Vec<KbdQuestion>,
+    },
+    Closed(CloseReason),
+    /// A non-fatal message for the user, shown as a banner. Never contains secrets.
+    Notice {
+        message: String,
+    },
+}
+
+/// The user's answer to a credential prompt. For a key passphrase, `username` is ignored.
+#[derive(Clone)]
+pub struct CredentialAnswer {
+    pub username: String,
+    pub secret: Zeroizing<String>,
+    pub save: bool,
+}
+
+impl fmt::Debug for CredentialAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialAnswer")
+            .field("username", &self.username)
+            .field("secret", &"***")
+            .field("save", &self.save)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_sizes_fall_back_to_80_by_24() {
+        assert_eq!(TermSize::new(0, 0), TermSize::DEFAULT);
+        assert_eq!(TermSize::new(120, 0), TermSize::DEFAULT);
+        assert_eq!(
+            TermSize::new(120, 40),
+            TermSize {
+                cols: 120,
+                rows: 40
+            }
+        );
+    }
+
+    #[test]
+    fn answers_hide_the_secret() {
+        let a = CredentialAnswer {
+            username: "alice".into(),
+            secret: Zeroizing::new("hunter2".into()),
+            save: true,
+        };
+        let text = format!("{a:?}");
+        assert!(!text.contains("hunter2"));
+        assert!(text.contains("alice"));
+    }
+}

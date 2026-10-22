@@ -1,0 +1,16 @@
+[package]
+name = "halo-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+halo-proto-ssh.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+halo-ssh-testserver.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

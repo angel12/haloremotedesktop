@@ -8,6 +8,7 @@ pub mod resolve;
 pub mod secret;
 pub mod sort_key;
 pub mod tree;
+pub mod trust;
 
 /// Version of the serialized record payloads produced by this crate.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -20,3 +21,4 @@ pub use resolve::*;
 pub use secret::SecretText;
 pub use sort_key::{key_between, SortKeyError};
 pub use tree::{Tree, TreeError};
+pub use trust::KnownHost;

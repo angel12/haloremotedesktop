@@ -1,4 +1,4 @@
-use halo_core_model::{Credential, Node, Tree, SCHEMA_VERSION};
+use halo_core_model::{Credential, KnownHost, Node, Tree, SCHEMA_VERSION};
 use halo_core_vault::{open, seal, Envelope, RecordAad, VaultError, VaultKey};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -9,6 +9,7 @@ use crate::{RecordRow, Store, StoreError};
 
 pub const RTYPE_NODE: &str = "node";
 pub const RTYPE_CREDENTIAL: &str = "credential";
+pub const RTYPE_KNOWN_HOST: &str = "known_host";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
@@ -156,6 +157,47 @@ impl Repository {
             newer_schema: counts.newer_schema,
             unreadable: counts.unreadable,
         })
+    }
+
+    /// Every live trusted host key, with the same quarantine rules as [`Self::load_tree`].
+    pub fn load_known_hosts(&mut self, now_ms: i64) -> Result<Vec<KnownHost>, RepoError> {
+        let (hosts, _) = self.load_rows::<KnownHost>(RTYPE_KNOWN_HOST, now_ms, |k| k.id)?;
+        Ok(hosts)
+    }
+
+    /// The trusted key for `(host, port)`, if any. `host` is normalized first.
+    pub fn find_known_host(
+        &mut self,
+        host: &str,
+        port: u16,
+        now_ms: i64,
+    ) -> Result<Option<KnownHost>, RepoError> {
+        Ok(self
+            .load_known_hosts(now_ms)?
+            .into_iter()
+            .find(|k| k.matches(host, port)))
+    }
+
+    /// Trusts a key for `(host, port)`, replacing any key already trusted there
+    /// (the record keeps its id, so sync sees an update, not a new record).
+    pub fn trust_host(
+        &mut self,
+        host: &str,
+        port: u16,
+        key_type: &str,
+        fingerprint: &str,
+        now_ms: i64,
+    ) -> Result<KnownHost, RepoError> {
+        let mut record = KnownHost::new(host, port, key_type, fingerprint, now_ms);
+        if let Some(existing) = self.find_known_host(host, port, now_ms)? {
+            record.id = existing.id;
+        }
+        self.put(record.id, RTYPE_KNOWN_HOST, &record, now_ms)?;
+        Ok(record)
+    }
+
+    pub fn forget_known_host(&mut self, id: Uuid, now_ms: i64) -> Result<(), RepoError> {
+        self.delete_record(id, RTYPE_KNOWN_HOST, now_ms)
     }
 
     /// Replaces a record with a sync tombstone (empty envelope, `deleted = true`) and queues it.
@@ -604,5 +646,49 @@ mod delete_and_credential_tests {
         let loaded = r.load_credentials(3).unwrap();
         assert!(loaded.credentials.is_empty());
         assert_eq!(loaded.quarantined, 1);
+    }
+}
+
+#[cfg(test)]
+mod known_host_tests {
+    use super::*;
+
+    fn repo() -> Repository {
+        Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
+    }
+
+    #[test]
+    fn known_hosts_are_found_replaced_and_forgotten() {
+        let mut r = repo();
+        assert_eq!(r.find_known_host("db01", 22, 1).unwrap(), None);
+        let first = r
+            .trust_host("DB01", 22, "ssh-ed25519", "SHA256:old", 1)
+            .unwrap();
+        let found = r.find_known_host("db01", 22, 2).unwrap().unwrap();
+        assert_eq!(found, first);
+        assert_eq!(r.find_known_host("db01", 2222, 2).unwrap(), None);
+
+        let second = r
+            .trust_host("db01", 22, "ssh-rsa", "SHA256:new", 3)
+            .unwrap();
+        assert_eq!(second.id, first.id, "replacing keeps the record id");
+        let hosts = r.load_known_hosts(4).unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].fingerprint, "SHA256:new");
+
+        r.forget_known_host(first.id, 5).unwrap();
+        assert_eq!(r.find_known_host("db01", 22, 6).unwrap(), None);
+    }
+
+    #[test]
+    fn known_hosts_are_encrypted_at_rest() {
+        let mut r = repo();
+        let k = r
+            .trust_host("very-secret-host", 22, "ssh-ed25519", "SHA256:abc", 1)
+            .unwrap();
+        let row = r.store().get(k.id).unwrap().unwrap();
+        assert_eq!(row.rtype, RTYPE_KNOWN_HOST);
+        let needle = b"very-secret-host";
+        assert!(!row.envelope.windows(needle.len()).any(|w| w == needle));
     }
 }

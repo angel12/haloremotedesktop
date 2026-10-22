@@ -1,5 +1,6 @@
 use halo_core_store::{RepoError, StoreError};
 use halo_core_vault::VaultError;
+use halo_proto_ssh::KeyError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ErrorKind {
@@ -16,6 +17,12 @@ pub enum ErrorKind {
     Storage,
     Corrupt,
     Unexpected,
+    /// The computer has no address to connect to.
+    NoAddress,
+    InvalidKey,
+    /// The key needs a passphrase, or the one given is wrong.
+    WrongKeyPassphrase,
+    UnsupportedKeyType,
 }
 
 /// The only error type that crosses into Swift. `message` is user-presentable.
@@ -117,6 +124,31 @@ impl HaloError {
             }
         };
         Self::new(kind, message, retryable)
+    }
+
+    pub(crate) fn from_key(e: KeyError) -> Self {
+        match e {
+            KeyError::Invalid => Self::new(
+                ErrorKind::InvalidKey,
+                "That isn't a private key Halo can read.",
+                false,
+            ),
+            KeyError::NeedsPassphrase => Self::new(
+                ErrorKind::WrongKeyPassphrase,
+                "This key is encrypted. Enter its passphrase.",
+                true,
+            ),
+            KeyError::WrongPassphrase => Self::new(
+                ErrorKind::WrongKeyPassphrase,
+                "That passphrase doesn't unlock the key.",
+                true,
+            ),
+            KeyError::Unsupported(kind) => Self::new(
+                ErrorKind::UnsupportedKeyType,
+                format!("Halo doesn't support {kind} keys yet."),
+                false,
+            ),
+        }
     }
 
     pub(crate) fn from_repo(e: RepoError) -> Self {

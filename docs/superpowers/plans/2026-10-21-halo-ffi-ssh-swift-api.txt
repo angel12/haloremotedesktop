@@ -1,0 +1,108 @@
+902:    func generateSshKey(name: String, username: String) throws  -> String
+909:    func importSshKey(name: String, username: String, key: Data, passphrase: String?, savePassphrase: Bool) throws  -> String
+914:    func sshPublicKey(credentialId: String) throws  -> SshPublicKeyInfo
+919:    func networkChanged(available: Bool) 
+926:    func openSsh(endpointId: String, cols: UInt16, rows: UInt16) throws  -> SshSession
+1270:open func generateSshKey(name: String, username: String)throws  -> String  {
+1286:open func importSshKey(name: String, username: String, key: Data, passphrase: String?, savePassphrase: Bool)throws  -> String  {
+1303:open func sshPublicKey(credentialId: String)throws  -> SshPublicKeyInfo  {
+1316:open func networkChanged(available: Bool)  {try! rustCall() {
+1330:open func openSsh(endpointId: String, cols: UInt16, rows: UInt16)throws  -> SshSession  {
+1602:public protocol SshSessionProtocol: AnyObject, Sendable {
+1607:    func answerCredential(promptId: UInt64, answer: CredentialAnswer?) 
+1612:    func answerKbdInteractive(promptId: UInt64, answers: [String]?) 
+1614:    func answerTrust(promptId: UInt64, trust: Bool) 
+1621:    func nextEvent() async  -> SessionEvent
+1639:open class SshSession: SshSessionProtocol, @unchecked Sendable {
+1695:open func answerCredential(promptId: UInt64, answer: CredentialAnswer?)  {try! rustCall() {
+1708:open func answerKbdInteractive(promptId: UInt64, answers: [String]?)  {try! rustCall() {
+1718:open func answerTrust(promptId: UInt64, trust: Bool)  {try! rustCall() {
+1739:open func nextEvent()async  -> SessionEvent  {
+1797:public struct FfiConverterTypeSshSession: FfiConverter {
+1823:public func FfiConverterTypeSshSession_lift(_ handle: UInt64) throws -> SshSession {
+1830:public func FfiConverterTypeSshSession_lower(_ value: SshSession) -> UInt64 {
+2038:public struct CredentialAnswer: Equatable, Hashable {
+2057:extension CredentialAnswer: Sendable {}
+2063:public struct FfiConverterTypeCredentialAnswer: FfiConverterRustBuffer {
+2084:public func FfiConverterTypeCredentialAnswer_lift(_ buf: RustBuffer) throws -> CredentialAnswer {
+2091:public func FfiConverterTypeCredentialAnswer_lower(_ value: CredentialAnswer) -> RustBuffer {
+2612:public struct KbdQuestion: Equatable, Hashable {
+2629:extension KbdQuestion: Sendable {}
+2635:public struct FfiConverterTypeKbdQuestion: FfiConverterRustBuffer {
+2654:public func FfiConverterTypeKbdQuestion_lift(_ buf: RustBuffer) throws -> KbdQuestion {
+2661:public func FfiConverterTypeKbdQuestion_lower(_ value: KbdQuestion) -> RustBuffer {
+2936:public struct SshPublicKeyInfo: Equatable, Hashable {
+2973:extension SshPublicKeyInfo: Sendable {}
+2979:public struct FfiConverterTypeSshPublicKeyInfo: FfiConverterRustBuffer {
+3000:public func FfiConverterTypeSshPublicKeyInfo_lift(_ buf: RustBuffer) throws -> SshPublicKeyInfo {
+3007:public func FfiConverterTypeSshPublicKeyInfo_lower(_ value: SshPublicKeyInfo) -> RustBuffer {
+3013:public enum CloseReason: Equatable, Hashable {
+3015:    case network(kind: NetworkKind
+3035:extension CloseReason: Sendable {}
+3041:public struct FfiConverterTypeCloseReason: FfiConverterRustBuffer {
+3048:        case 1: return .network(kind: try FfiConverterTypeNetworkKind.read(from: &buf)
+3119:public func FfiConverterTypeCloseReason_lift(_ buf: RustBuffer) throws -> CloseReason {
+3126:public func FfiConverterTypeCloseReason_lower(_ value: CloseReason) -> RustBuffer {
+3282:public enum CredentialPromptKind: Equatable, Hashable {
+3296:extension CredentialPromptKind: Sendable {}
+3302:public struct FfiConverterTypeCredentialPromptKind: FfiConverterRustBuffer {
+3340:public func FfiConverterTypeCredentialPromptKind_lift(_ buf: RustBuffer) throws -> CredentialPromptKind {
+3347:public func FfiConverterTypeCredentialPromptKind_lower(_ value: CredentialPromptKind) -> RustBuffer {
+3354:public enum ErrorKind: Equatable, Hashable {
+3372:    case noAddress
+3373:    case invalidKey
+3377:    case wrongKeyPassphrase
+3378:    case unsupportedKeyType
+3387:extension ErrorKind: Sendable {}
+3393:public struct FfiConverterTypeErrorKind: FfiConverterRustBuffer {
+3426:        case 14: return .noAddress
+3428:        case 15: return .invalidKey
+3430:        case 16: return .wrongKeyPassphrase
+3432:        case 17: return .unsupportedKeyType
+3494:        case .noAddress:
+3498:        case .invalidKey:
+3502:        case .wrongKeyPassphrase:
+3506:        case .unsupportedKeyType:
+3517:public func FfiConverterTypeErrorKind_lift(_ buf: RustBuffer) throws -> ErrorKind {
+3524:public func FfiConverterTypeErrorKind_lower(_ value: ErrorKind) -> RustBuffer {
+3854:    case Failed(kind: ErrorKind, message: String, retryable: Bool
+3929:public enum NetworkKind: Equatable, Hashable {
+3944:extension NetworkKind: Sendable {}
+3950:public struct FfiConverterTypeNetworkKind: FfiConverterRustBuffer {
+4002:public func FfiConverterTypeNetworkKind_lift(_ buf: RustBuffer) throws -> NetworkKind {
+4009:public func FfiConverterTypeNetworkKind_lower(_ value: NetworkKind) -> RustBuffer {
+4252:public enum PromptReason: Equatable, Hashable {
+4264:extension PromptReason: Sendable {}
+4270:public struct FfiConverterTypePromptReason: FfiConverterRustBuffer {
+4304:public func FfiConverterTypePromptReason_lift(_ buf: RustBuffer) throws -> PromptReason {
+4311:public func FfiConverterTypePromptReason_lower(_ value: PromptReason) -> RustBuffer {
+4474:public enum SessionEvent: Equatable, Hashable {
+4476:    case state(state: SessionState
+4485:    case trustPrompt(promptId: UInt64, host: String, port: UInt16, keyType: String, fingerprint: String, kind: TrustKind
+4487:    case credentialPrompt(promptId: UInt64, kind: CredentialPromptKind, reason: PromptReason, canSave: Bool, savingReplaces: Bool
+4489:    case kbdInteractivePrompt(promptId: UInt64, name: String, instructions: String, prompts: [KbdQuestion]
+4491:    case closed(reason: CloseReason
+4496:    case notice(message: String
+4506:extension SessionEvent: Sendable {}
+4512:public struct FfiConverterTypeSessionEvent: FfiConverterRustBuffer {
+4519:        case 1: return .state(state: try FfiConverterTypeSessionState.read(from: &buf)
+4528:        case 4: return .trustPrompt(promptId: try FfiConverterUInt64.read(from: &buf), host: try FfiConverterString.read(from: &buf), port: try FfiConverterUInt16.read(from: &buf), keyType: try FfiConverterString.read(from: &buf), fingerprint: try FfiConverterString.read(from: &buf), kind: try FfiConverterTypeTrustKind.read(from: &buf)
+4531:        case 5: return .credentialPrompt(promptId: try FfiConverterUInt64.read(from: &buf), kind: try FfiConverterTypeCredentialPromptKind.read(from: &buf), reason: try FfiConverterTypePromptReason.read(from: &buf), canSave: try FfiConverterBool.read(from: &buf), savingReplaces: try FfiConverterBool.read(from: &buf)
+4534:        case 6: return .kbdInteractivePrompt(promptId: try FfiConverterUInt64.read(from: &buf), name: try FfiConverterString.read(from: &buf), instructions: try FfiConverterString.read(from: &buf), prompts: try FfiConverterSequenceTypeKbdQuestion.read(from: &buf)
+4537:        case 7: return .closed(reason: try FfiConverterTypeCloseReason.read(from: &buf)
+4540:        case 8: return .notice(message: try FfiConverterString.read(from: &buf)
+4598:        case let .notice(message):
+4610:public func FfiConverterTypeSessionEvent_lift(_ buf: RustBuffer) throws -> SessionEvent {
+4617:public func FfiConverterTypeSessionEvent_lower(_ value: SessionEvent) -> RustBuffer {
+4624:public enum SessionState: Equatable, Hashable {
+4639:extension SessionState: Sendable {}
+4645:public struct FfiConverterTypeSessionState: FfiConverterRustBuffer {
+4694:public func FfiConverterTypeSessionState_lift(_ buf: RustBuffer) throws -> SessionState {
+4701:public func FfiConverterTypeSessionState_lower(_ value: SessionState) -> RustBuffer {
+4792:public enum TrustKind: Equatable, Hashable {
+4805:extension TrustKind: Sendable {}
+4811:public struct FfiConverterTypeTrustKind: FfiConverterRustBuffer {
+4847:public func FfiConverterTypeTrustKind_lift(_ buf: RustBuffer) throws -> TrustKind {
+4854:public func FfiConverterTypeTrustKind_lower(_ value: TrustKind) -> RustBuffer {
+5022:        case 1: return try FfiConverterTypeCredentialAnswer.read(from: &buf)
+5267:        var seq = [KbdQuestion]()

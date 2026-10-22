@@ -42,6 +42,10 @@ jobs:
           key: apple-${{ hashFiles('Cargo.lock') }}
       - name: Build XCFramework
         run: scripts/build-xcframework.sh
+      - name: Build test-sshd
+        run: |
+          export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+          cargo build --locked -p halo-ssh-testserver --bin test-sshd
       - name: Generate project
         run: xcodegen generate --spec app/project.yml
       - name: Test (macOS unit tests)

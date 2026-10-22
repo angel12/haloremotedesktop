@@ -17,6 +17,8 @@ path = "src/bin/uniffi-bindgen.rs"
 halo-core-model.workspace = true
 halo-core-vault.workspace = true
 halo-core-store.workspace = true
+halo-proto-ssh.workspace = true
+halo-session.workspace = true
 uniffi.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
@@ -24,4 +26,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 halo-core-vault = { workspace = true, features = ["test-support"] }
+halo-ssh-testserver.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
