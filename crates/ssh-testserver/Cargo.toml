@@ -1,0 +1,17 @@
+[package]
+name = "halo-ssh-testserver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "In-process SSH server for Halo's tests, and the test-sshd binary for UI tests. Never shipped."
+
+[dependencies]
+russh.workspace = true
+tokio.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+
+[[bin]]
+name = "test-sshd"
+path = "src/bin/test-sshd.rs"

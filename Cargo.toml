@@ -5,6 +5,7 @@ members = [
     "crates/core-vault",
     "crates/core-store",
     "crates/proto-ssh",
+    "crates/ssh-testserver",
     "crates/ffi",
 ]
 
