@@ -14,3 +14,4 @@ rand.workspace = true
 
 [dev-dependencies]
 halo-ssh-testserver.workspace = true
+zeroize.workspace = true

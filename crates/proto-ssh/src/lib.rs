@@ -1,11 +1,16 @@
 //! SSH client for Halo: connect, host-key check, sign-in, PTY shell, and key files.
 #![forbid(unsafe_code)]
 
+mod auth;
 mod client;
 mod error;
 pub mod keys;
 mod shell;
 
+pub use auth::{
+    authenticate, AuthOutcome, NoPrompts, PromptReason, Prompter, SavedCredential, SavedSecret,
+    Secret, Typed,
+};
 pub use client::{
     connect, BoxFuture, ConnectParams, Connection, HostKeyCheck, HostKeyInfo, KbdPrompt, KbdStep,
 };
