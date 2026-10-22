@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use halo_session::{
     CloseReason, CredentialAnswer, CredentialPromptKind, EnvError, HostKeyInfo, NetworkKind,
@@ -428,4 +429,46 @@ async fn an_unknown_host_fails_without_retrying() {
         h.next_event().await,
         SessionEvent::Closed(CloseReason::Network(NetworkKind::Dns))
     );
+}
+
+#[tokio::test]
+async fn a_big_paste_is_echoed_in_full_and_close_still_works() {
+    const PASTE: usize = 6 << 20;
+    const WELCOME: usize = b"welcome\r\n".len();
+    let s = server().await;
+    let env = Env::new(target(s.port(), Some(saved_password("alice", "pw"))));
+    env.know(s.port(), &host_fingerprint(&s));
+    let m = manager();
+    let h = open(&m, &env);
+    loop {
+        match h.next_event().await {
+            SessionEvent::State(SessionState::Connected) => break,
+            SessionEvent::Closed(r) => panic!("closed early: {r:?}"),
+            _ => {}
+        }
+    }
+    // No line break, so the shell never sees an `exit` line.
+    h.send(vec![b'a'; PASTE]);
+    let mut got = 0;
+    let echoed = tokio::time::timeout(Duration::from_secs(30), async {
+        while got < WELCOME + PASTE {
+            match h.next_event().await {
+                SessionEvent::Output(bytes) => got += bytes.len(),
+                SessionEvent::Closed(r) => panic!("closed early: {r:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        echoed.is_ok(),
+        "stalled after {got} of {} bytes",
+        WELCOME + PASTE
+    );
+    assert_eq!(got, WELCOME + PASTE);
+    assert_eq!(s.log().received.len(), PASTE);
+
+    h.close();
+    let closed = tokio::time::timeout(Duration::from_secs(5), next_non_output(&h)).await;
+    assert_eq!(closed, Ok(SessionEvent::Closed(CloseReason::UserClosed)));
 }

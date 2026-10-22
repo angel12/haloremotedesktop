@@ -1,7 +1,7 @@
 //! The session state machine, driven by a scripted fake protocol on a paused clock.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,8 +9,8 @@ use halo_session::{
     CloseReason, ConnectCtx, ConnectError, Driver, NetworkKind, ReadEvent, Reader, SessionEvent,
     SessionHandle, SessionManager, SessionState, TermSize, TrustKind, TrustRequest, Writer,
 };
-use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::sync::{mpsc, Notify};
+use tokio::time::{timeout, Instant};
 
 #[derive(Debug, Clone)]
 enum Attempt {
@@ -28,6 +28,10 @@ struct World {
     /// Feeds the reader of each successful connection, newest last.
     feeds: Mutex<Vec<mpsc::UnboundedSender<ReadEvent>>>,
     taken: AtomicUsize,
+    /// While set, writes hang like a write waiting on flow control.
+    stall_writes: AtomicBool,
+    unstall: Notify,
+    writers_dropped: AtomicUsize,
 }
 
 impl World {
@@ -44,6 +48,13 @@ impl World {
     fn feed(&self, event: ReadEvent) {
         let feeds = self.feeds.lock().unwrap();
         let _ = feeds.last().expect("no connection yet").send(event);
+    }
+
+    fn stall_writes(&self, stall: bool) {
+        self.stall_writes.store(stall, Ordering::SeqCst);
+        if !stall {
+            self.unstall.notify_waiters();
+        }
     }
 
     fn connects(&self) -> usize {
@@ -114,6 +125,13 @@ impl Reader for FakeReader {
 
 impl Writer for FakeWriter {
     async fn write(&mut self, data: Vec<u8>) {
+        loop {
+            let unstalled = self.0.unstall.notified();
+            if !self.0.stall_writes.load(Ordering::SeqCst) {
+                break;
+            }
+            unstalled.await;
+        }
         self.0
             .log
             .lock()
@@ -131,6 +149,12 @@ impl Writer for FakeWriter {
 
     async fn close(&mut self) {
         self.0.log.lock().unwrap().push("close".into());
+    }
+}
+
+impl Drop for FakeWriter {
+    fn drop(&mut self) {
+        self.0.writers_dropped.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -450,4 +474,135 @@ async fn dropping_the_handle_closes_the_connection() {
     drop(h);
     settle().await;
     assert_eq!(world.log().last().map(String::as_str), Some("close"));
+}
+
+/// Fails a test that would otherwise hang.
+async fn soon<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+    timeout(Duration::from_secs(10), f)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_write_neither_blocks_output_nor_close() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    world.stall_writes(true);
+    h.send(b"paste".to_vec());
+    settle().await;
+
+    world.feed(ReadEvent::Data(b"echo".to_vec()));
+    assert_eq!(
+        soon("output", h.next_event()).await,
+        SessionEvent::Output(b"echo".to_vec())
+    );
+    h.resize(TermSize::new(100, 30));
+    let t = Instant::now();
+    h.close();
+    assert_eq!(
+        soon("close", h.next_event()).await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+    assert!(t.elapsed() <= Duration::from_secs(3), "{:?}", t.elapsed());
+    settle().await;
+    // The stuck write never finished; dropping the writer tears the connection down.
+    assert_eq!(world.log(), vec!["connect 80x24 reconnect=false"]);
+    assert_eq!(world.writers_dropped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn input_queued_behind_a_slow_write_keeps_its_order() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    world.stall_writes(true);
+    h.send(b"a".to_vec());
+    h.send(b"b".to_vec());
+    h.resize(TermSize::new(100, 30));
+    h.send(b"c".to_vec());
+    settle().await;
+    world.feed(ReadEvent::Data(b"still reading".to_vec()));
+    assert_eq!(
+        soon("output", h.next_event()).await,
+        SessionEvent::Output(b"still reading".to_vec())
+    );
+    assert_eq!(world.log(), vec!["connect 80x24 reconnect=false"]);
+
+    world.stall_writes(false);
+    settle().await;
+    h.close();
+    assert_eq!(
+        soon("close", h.next_event()).await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+    settle().await;
+    assert_eq!(
+        world.log(),
+        vec![
+            "connect 80x24 reconnect=false",
+            "write a",
+            "write b",
+            "resize 100x30",
+            "write c",
+            "close"
+        ]
+    );
+    assert_eq!(world.writers_dropped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_handle_during_a_stuck_write_drops_the_connection() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    world.stall_writes(true);
+    h.send(b"paste".to_vec());
+    settle().await;
+    drop(h);
+    soon("the writer to drop", async {
+        while world.writers_dropped.load(Ordering::SeqCst) == 0 {
+            settle().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_during_a_stuck_write_still_reconnects() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok, Attempt::Ok]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    world.stall_writes(true);
+    h.send(b"paste".to_vec());
+    settle().await;
+    world.feed(ReadEvent::Lost);
+    assert!(matches!(
+        soon("reconnecting", next_state(&h)).await,
+        SessionEvent::State(SessionState::Reconnecting { .. })
+    ));
+    assert!(matches!(
+        soon("reconnected", next_state(&h)).await,
+        SessionEvent::Reconnected { .. }
+    ));
+    assert_eq!(soon("connected", next_state(&h)).await, connected());
+    world.stall_writes(false);
+    h.send(b"after".to_vec());
+    settle().await;
+    assert_eq!(world.writers_dropped.load(Ordering::SeqCst), 1);
+    let log = world.log();
+    assert_eq!(
+        log.last().map(String::as_str),
+        Some("write after"),
+        "{log:?}"
+    );
+    assert!(!log.iter().any(|l| l == "write paste"), "{log:?}");
 }

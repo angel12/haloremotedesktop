@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
@@ -27,6 +28,9 @@ pub const BACKOFF_SECS: [u32; 6] = [1, 2, 4, 8, 16, 30];
 /// No retry starts later than this after the connection was lost.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(300);
 
+/// How long a polite close may take before the connection is just dropped.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub(crate) fn backoff_secs(attempt: u32) -> u32 {
     let i = (attempt.max(1) - 1) as usize;
     BACKOFF_SECS[i.min(BACKOFF_SECS.len() - 1)]
@@ -40,7 +44,7 @@ fn now_ms() -> i64 {
 }
 
 enum Step<D: Driver> {
-    Ready(D::Reader, D::Writer),
+    Ready(D::Reader, WriterTask),
     Failed(ConnectError),
     UserClosed,
 }
@@ -49,6 +53,53 @@ enum End {
     Exited(Option<u32>),
     Lost,
     UserClosed,
+}
+
+enum WriteOp {
+    Write(Vec<u8>),
+    Resize(TermSize),
+    Close,
+}
+
+/// Runs a connection's writer on its own task, in order. A write can wait on
+/// flow control that only reading unblocks, so the session task never awaits
+/// one. Dropping this drops the writer, which tears the connection down.
+struct WriterTask {
+    ops: mpsc::UnboundedSender<WriteOp>,
+    task: JoinHandle<()>,
+}
+
+impl WriterTask {
+    fn spawn<W: Writer>(mut writer: W) -> Self {
+        let (ops, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            while let Some(op) = rx.recv().await {
+                match op {
+                    WriteOp::Write(bytes) => writer.write(bytes).await,
+                    WriteOp::Resize(size) => writer.resize(size).await,
+                    WriteOp::Close => return writer.close().await,
+                }
+            }
+        });
+        Self { ops, task }
+    }
+
+    fn send(&self, op: WriteOp) {
+        // Fails only once the task has ended, when the connection is gone.
+        let _ = self.ops.send(op);
+    }
+
+    /// Closes politely after the queued input, or gives up after [`CLOSE_TIMEOUT`].
+    async fn close(mut self) {
+        self.send(WriteOp::Close);
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, &mut self.task).await;
+    }
+}
+
+impl Drop for WriterTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct Ctl<'a> {
@@ -87,7 +138,7 @@ pub(crate) async fn run<D: Driver>(
     };
     events.push(SessionEvent::State(SessionState::Connected));
     loop {
-        match pump(&mut reader, &mut writer, &mut ctl).await {
+        match pump(&mut reader, &writer, &mut ctl).await {
             End::UserClosed => {
                 writer.close().await;
                 events.close(CloseReason::UserClosed);
@@ -97,7 +148,8 @@ pub(crate) async fn run<D: Driver>(
                 events.close(CloseReason::RemoteClosed { exit_status });
                 return;
             }
-            End::Lost => {}
+            // Drop the old connection's pending input now.
+            End::Lost => drop(writer),
         }
         match reconnect(&mut driver, &mut ctl).await {
             Step::Ready(r, w) => {
@@ -140,9 +192,10 @@ async fn connect_once<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>, reconnect: b
         }
     };
     match result {
-        Ok((reader, mut writer)) => {
+        Ok((reader, writer)) => {
+            let writer = WriterTask::spawn(writer);
             if ctl.size != used {
-                writer.resize(ctl.size).await;
+                writer.send(WriteOp::Resize(ctl.size));
             }
             Step::Ready(reader, writer)
         }
@@ -151,7 +204,7 @@ async fn connect_once<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>, reconnect: b
 }
 
 /// Relays output and input until the connection ends or the user closes.
-async fn pump<R: Reader, W: Writer>(reader: &mut R, writer: &mut W, ctl: &mut Ctl<'_>) -> End {
+async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>) -> End {
     loop {
         let room = ctl.shared.events.has_room();
         tokio::select! {
@@ -163,10 +216,10 @@ async fn pump<R: Reader, W: Writer>(reader: &mut R, writer: &mut W, ctl: &mut Ct
             _ = ctl.shared.events.wait_for_room(), if !room => {}
             cmd = ctl.cmds.recv() => match cmd {
                 None | Some(Command::Close) => return End::UserClosed,
-                Some(Command::Send(bytes)) => writer.write(bytes).await,
+                Some(Command::Send(bytes)) => writer.send(WriteOp::Write(bytes)),
                 Some(Command::Resize(size)) => {
                     ctl.size = size;
-                    writer.resize(size).await;
+                    writer.send(WriteOp::Resize(size));
                 }
                 Some(Command::Reconnect) => {}
             },
