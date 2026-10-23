@@ -408,7 +408,7 @@ The findings are in `docs/superpowers/spikes/`. Their decisions are folded into 
 1. ~~Workspace and CI skeleton; `core-model` with inheritance; `core-vault`; `core-store`.~~ Done (main, 2026-10-20).
 2. ~~Spikes 1–4.~~ Done (2026-10-21).
 3. ~~SwiftUI shell: lock/unlock, tree, inspector, credentials manager (local only).~~ Done (main, 2026-10-21).
-4. SSH sessions with SwiftTerm, then tabs on all platforms. Design: `2026-10-21-halo-ssh-tabs-design.md`.
-5. VNC and Screen Sharing, then RDP, using the Metal pipeline.
+4. ~~SSH sessions with SwiftTerm, then tabs on all platforms.~~ Done (main, 2026-10-23). Design: `2026-10-21-halo-ssh-tabs-design.md`.
+5. VNC and Screen Sharing, then RDP, using the Metal pipeline. VNC and Screen Sharing design: `2026-10-23-halo-vnc-screen-sharing-design.md` (Hextile and Tight deferred).
 6. `core-sync` and the CloudKit driver; snapshots, quarantine, diagnostics.
 7. Polish, accessibility, TestFlight.

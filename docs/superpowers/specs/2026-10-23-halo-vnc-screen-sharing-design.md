@@ -1,0 +1,333 @@
+# Halo VNC and Screen Sharing — Design
+
+**Status:** Design approved, 2026-10-23
+**Parent spec:** `docs/superpowers/specs/2026-10-20-halo-remote-desktop-design.md`. This is the first half of build step 5 ("VNC and Screen Sharing, then RDP, using the Metal pipeline"), and it refines parent §2, §3, §6 and §7.
+**Builds on:**
+- the SSH milestone (`2026-10-21-halo-ssh-tabs-design.md`, merged at `d4c5e11`): the session layer, the pulled event stream, prompts, reconnects and tabs;
+- spikes 2 (ARD sign-in) and 4 (zero-copy Metal) in `docs/superpowers/spikes/`, whose code is archived as tags `archive/spike-ard` and `archive/spike-metal`.
+
+## 1. Goal and scope
+
+The goal is to view and control remote desktops over **VNC** and **Apple Screen Sharing**, in the same tabs as SSH. This milestone also builds the graphical groundwork RDP will reuse:
+- a zero-copy framebuffer shared with Metal;
+- display modes and local zoom;
+- one cross-platform input model;
+- clipboard sync.
+
+**In scope**
+- The `framebuffer` crate and its C interface (§3).
+- The `proto-vnc` crate (§4):
+  - RFB 3.8, including Apple's `003.889`;
+  - security types 30 (ARD), 2 (VNC password) and 1 (none, after approval);
+  - Raw, CopyRect and ZRLE;
+  - the Cursor, DesktopSize and ExtendedDesktopSize pseudo-encodings;
+  - cut text both ways.
+- Session and FFI additions for graphical sessions (§5).
+- The `InsecureAck` trust record (§6).
+- `MetalSessionView`, display modes, pinch and pan, and live resize (§7).
+- The input model:
+  - Mac keyboard capture with an escape shortcut;
+  - trackpad and direct touch on iOS;
+  - extra keys;
+  - clipboard (§8).
+- Graphical tabs and the session toolbar (§9).
+- The `vnc-testserver` crate with its `test-vncd` binary, the tests, and a manual checklist (§11).
+
+**Out of scope:**
+- Hextile and Tight/JPEG encodings, so the `quality` setting has no effect until Tight arrives;
+- Apple security types 33, 35 and 36 (type 36 would give encrypted Screen Sharing);
+- UTF-8 extended clipboard;
+- RDP;
+- file transfer, audio, and multiple monitors;
+- tearing graphical tabs off into their own windows;
+- syncing `InsecureAck` records, which are stored ready for `core-sync` as `KnownHost` records are.
+
+**Decisions**
+
+| Topic | Decision |
+|---|---|
+| Pixel path | Approach A: a Rust-owned, page-aligned BGRA framebuffer, read zero-copy by Metal through a small C interface (`lock` / `unlock` / `ack_epoch` / `release`). Everything else — state, prompts, resize, cursor, clipboard — goes on the existing pulled event stream. |
+| Encodings | ZRLE, CopyRect, Raw, plus the Cursor, DesktopSize and ExtendedDesktopSize pseudo-encodings. |
+| Screen Sharing sign-in | The connection's "Sign in with" setting picks type 30 (Mac user name and password) or type 2 (VNC password). Halo doesn't guess. |
+| Plain VNC sign-in | Type 2. Type 1 (no password) only after a one-time approval per host. |
+| Encryption | RFB is cleartext after sign-in. A one-time "isn't encrypted" acknowledgement per server, stored as `InsecureAck`, replaces the host-key check. |
+| Touch | Trackpad mode by default (relative cursor); a toolbar toggle switches to direct touch. |
+| Live resize | ExtendedDesktopSize when the server supports it and the scaling is Smart sizing; controlled by a new connection setting, **Resize remote to window** (on by default). |
+| Clipboard | Text only, Latin-1 per RFB. On iOS, sending to the remote only on an explicit "Paste to remote" or ⌘V. |
+| Mac keyboard | All keys go to the remote while the view is focused; pressing ⌃⌥⌘ together releases the keyboard. |
+| Tests | An in-process `vnc-testserver` for Rust tests, `test-vncd` on 127.0.0.1:5900 for UI tests, and an offscreen Metal pixel-hash test. |
+| Delivery | Plans **D1** (Rust), **D2** (Swift display) and **D3** (Swift input, UI tests, CI). See §12. |
+
+## 2. Repository layout
+
+```
+crates/framebuffer/            halo-framebuffer: Framebuffer, damage, raw lock, C interface (#[no_mangle])
+crates/proto-vnc/              halo-proto-vnc
+  src/handshake.rs             version, security negotiation, ClientInit/ServerInit, SetPixelFormat, SetEncodings
+  src/auth.rs                  type 30 (DH + MD5 + AES-128-ECB, num-bigint), type 2 (DES), type 1
+  src/decode/{zrle,raw,copyrect}.rs
+  src/messages.rs              client and server messages (big-endian)
+  src/input.rs                 HID usage → keysym table, text → keysyms, pointer mask, scroll accumulation
+  src/client.rs                connection, update loop, writer task, timeouts
+crates/vnc-testserver/         in-process RFB server for tests; bin `test-vncd`
+crates/core-model, core-store  InsecureAck record; `resize_to_window` setting on VNC and Screen Sharing
+crates/session                 GraphicalDriver, new events and commands
+crates/ffi                     GraphicalSession object, open_graphical, framebuffer_handle, InputEvent
+app/Halo/Graphics/             MetalSessionView, renderer, transforms, gestures, cursor overlay, toolbar
+```
+
+## 3. Framebuffer (`framebuffer` crate)
+
+Everything below follows parent §6 "Graphical fast path" and spike 4.
+
+- **Buffer:** one BGRA8 buffer per session.
+  - Its base is aligned to `getpagesize()` (16 KB on Apple Silicon).
+  - Its length is rounded up to whole pages.
+  - The row stride is rounded up to 256 bytes.
+- **`Framebuffer`:**
+  - `new(w, h)`;
+  - `resize(w, h)`, which allocates a new buffer and bumps `epoch`;
+  - `write(batch: &[(Rect, &[u8])])` under a brief lock;
+  - `copy_rect(src, dst)` for CopyRect;
+  - `take_damage(max) -> Vec<Rect>`. Damage merges between ticks, and more than 32 rects collapse to one bounding box.
+- **Lock:** a raw lock (a mutex flag plus a condition variable), so it can be unlocked from any thread. A "UI waiting" flag makes writers yield.
+- **Epochs:** after a resize, the old allocation stays alive until the UI acknowledges the new epoch.
+- **C interface** (`halo_ffi` exports it with `#[no_mangle]`; the header is generated next to the UniFFI header):
+
+```c
+typedef struct { uint8_t *ptr; uint32_t width, height, stride; size_t len; uint64_t epoch; } HaloFb;
+typedef struct { uint32_t x, y, w, h; } HaloRect;
+bool halo_fb_lock(HaloFbHandle *h, HaloFb *out, HaloRect *rects, uint32_t max, uint32_t *n);
+void halo_fb_unlock(HaloFbHandle *h);              // any thread
+void halo_fb_ack_epoch(HaloFbHandle *h, uint64_t epoch);
+void halo_fb_release(HaloFbHandle *h);             // exactly once
+```
+
+`GraphicalSession.framebuffer_handle() -> u64` returns an owned pointer, which Swift converts with `OpaquePointer(bitPattern:)` and passes back to `halo_fb_release` exactly once.
+
+## 4. `proto-vnc`
+
+- **Connect:** TCP with a 15 s timeout, then 15 s read/write timeouts during the handshake.
+- **Version:** read the server's version and reply `RFB 003.008`, including to Apple's `003.889`.
+- **Security, by protocol:**
+  - **Screen Sharing:** type 30 or type 2, as the connection's setting says. If the server doesn't offer it, close as `Unsupported("security type")`.
+  - **VNC:** type 2 if offered; otherwise type 1 when the host's "no password" approval exists, or after asking for it.
+- **Type 30:**
+  1. Read the generator (u16), key length (u16), prime and server key. **Read the key length from the wire;** current macOS uses 512 bytes.
+  2. Pick a random private key; compute `clientPub = g^a mod p` and `secret = serverPub^a mod p`.
+  3. The AES key is `MD5(secret)`, with the secret left-padded to exactly the key length.
+  4. Build the credentials block: `user[64] ‖ pass[64]`, each NUL-terminated with random bytes after it.
+  5. Send that block encrypted with AES-128-ECB, then `clientPub` left-padded to the key length.
+  6. Read SecurityResult; RFB 3.8 adds a reason string on failure.
+- **Type 2:** the 16-byte challenge, encrypted with DES using the bit-reversed 8-byte key. Passwords are truncated to 8 bytes; the prompt says so.
+- **Setup:**
+  - ClientInit with `shared = 1`;
+  - ServerInit gives the size and name;
+  - SetPixelFormat to 32 bpp BGRX, little-endian;
+  - SetEncodings: ZRLE, CopyRect, Raw, Cursor, DesktopSize and ExtendedDesktopSize.
+- **Update loop:**
+  - Exactly one FramebufferUpdateRequest is outstanding at a time. The first asks for a full update, the rest are incremental.
+  - Decoders write into scratch space, then `Framebuffer::write` in batches.
+  - ZRLE uses one zlib inflater for the whole session and handles 3-byte CPIXEL.
+  - Bell, ServerCutText and SetColourMapEntries are handled. The colour map is ignored, since the client always uses true colour.
+- **Writer:** input, cut text and SetDesktopSize go through a writer task, so reading never waits on writing (the same lesson as C1's paste fix).
+- **Keepalive:** none needed. A dropped connection shows up as a read error, or after 30 s with no server message while a request is outstanding.
+
+## 5. Session and FFI
+
+- **`GraphicalDriver`** in `halo-session` is the same lifecycle as `Driver`, plus `framebuffer() -> Arc<Framebuffer>`. Reconnects keep the same `Framebuffer`, so its last image stays under the overlay, and ask for a full update afterwards.
+- **New events:**
+  - `DesktopResized { width, height }`;
+  - `Cursor { width, height, hotspot_x, hotspot_y, rgba }`, which is empty to hide the cursor;
+  - `Clipboard { text }`.
+- **New prompt events:**
+  - `InsecurePrompt { prompt_id, host, port, kind: Unencrypted | NoPassword }`, answered with the existing `answer_trust`.
+  - `CredentialPrompt` gains `PasswordOnly { max_len: Option<u8> }`, which is `Some(8)` for type 2.
+- **New commands:** `input(InputEvent)`, `send_clipboard(text)` and `request_size(w, h)`.
+- **`InputEvent`** (UniFFI enum):
+  - `Key { usage: u32, down: bool }`, a USB HID usage;
+  - `Text { text: String }`;
+  - `PointerMove { x: u32, y: u32 }`, in framebuffer pixels;
+  - `Button { button: MouseButton, down: bool }`;
+  - `Scroll { dx: f32, dy: f32 }`, in points.
+- **FFI:**
+  - `HaloCore.open_graphical(endpoint_id, width, height) -> GraphicalSession`, for VNC and Screen Sharing endpoints. SSH endpoints are refused with `Invalid`, and `open_ssh` refuses graphical ones.
+  - `GraphicalSession` has `next_event()`, `answer_trust`, `answer_credential`, `reconnect`, `close`, `input`, `send_clipboard`, `request_size` and `framebuffer_handle() -> u64`.
+
+## 6. Trust: `InsecureAck`
+
+- **Record:** `InsecureAck { id, host, port, protocol, kind: Unencrypted | NoPassword, added_at_ms }`. It's encrypted and stored like `KnownHost`, with one record per `(host, port, kind)`.
+- **Unencrypted:** asked before sign-in the first time Halo connects to a host and port over VNC or Screen Sharing.
+  - It reads: "This connection isn't encrypted. Your password is protected (Screen Sharing), but the screen and keyboard aren't. Use it on trusted networks or through a VPN." (For VNC, the second sentence starts "The screen, keyboard and password aren't".)
+  - The choices are **Continue** (stored) and **Cancel**.
+- **NoPassword:** asked when a VNC server offers only type 1: "This VNC server doesn't ask for a password." The choices are **Connect** (stored) and **Cancel**.
+- **Locked vault:** works as for SSH. A reconnect while locked uses the acknowledgement already accepted in this session.
+
+## 7. Display
+
+- **`MetalSessionView`** (an `MTKView` with `isPaused`, driven by a display link) is one long-lived view per graphical tab, owned by the tab like `TerminalController`. Each tick:
+  1. `halo_fb_lock` and take the damage.
+  2. Blit the damaged rects from the `bytesNoCopy` shared `MTLBuffer` into a `.private` texture, in the upload's own command buffer.
+  3. `halo_fb_unlock` in that buffer's completion handler.
+  4. In a second command buffer, draw the texture with the current transform, plus the cursor overlay.
+- **Epoch change:** re-wrap the buffer, recreate the texture, blit the full frame, then `halo_fb_ack_epoch`.
+- **Never** hold the lock while waiting for a drawable.
+- **Closing:** stop the display link, wait for in-flight command buffers, `halo_fb_release`, then `close()`.
+- **Display modes** use the existing `scaling` setting:
+  - **Smart sizing** (default): aspect-fit with letterboxing.
+  - **Actual size:** 1:1 in pixels. On Mac, scroll bars and trackpad panning; on iOS, two-finger panning.
+  - **Pinch-to-zoom** (iOS) changes only the local transform. A two-finger double-tap resets it.
+  - The toolbar switches modes and offers **Save as connection default**.
+- **Live resize:**
+  - The new boolean setting `resize_to_window` is added to VNC and Screen Sharing, built-in default `true`.
+  - With Smart sizing and a server that supports ExtendedDesktopSize, the view's size in pixels is requested 500 ms after the last layout change, and on rotation.
+  - A refusal or no support leaves the size as it is, and Smart sizing scales.
+- **Cursor:** a server cursor shape is drawn as an overlay at the local pointer position, so it moves with no network round trip.
+  - In trackpad mode the overlay is the trackpad cursor.
+  - With no server cursor, a default arrow is shown.
+- **Memory (iOS):** warn above 6 graphical tabs. On a low-memory warning, background graphical tabs drop their texture; Rust's buffer stays, and the full frame is uploaded again when the tab is shown.
+
+## 8. Input and clipboard
+
+**Mapping in Rust** (`proto-vnc::input`):
+- **Keys:** HID usage → X11 keysym. The table covers letters, digits, punctuation, F1–F24, navigation, the keypad and the modifiers.
+- **Text:** a character in Latin-1 is its own keysym; others are `0x01000000 | codepoint`. Shift is added only for software-keyboard text that needs it.
+- **Modifiers:** ⌘ → Super_L, ⌥ → Alt_L, ⌃ → Control_L, ⇧ → Shift_L. Apple's server maps Super back to Command.
+- **Pointer:** move and button events become PointerEvent with a button mask. Moves are coalesced to at most 120 per second.
+- **Scroll:** one press-release on button 4/5 (vertical) or 6/7 (horizontal) per 10 points, with the remainder carried forward.
+
+**Mac:**
+- While the session view is first responder, every key event, including ⌘Q, ⌘W and ⌘Tab (via an event tap on the view's window), goes to the remote.
+- Pressing **⌃⌥⌘ together and releasing them** returns keyboard control to Halo. A hint at the top of the view says so for 3 s whenever capture starts.
+- The **Send keys** toolbar menu has ⌘Q, ⌘Tab, ⌃⌥Delete, ⌘Space and F1–F12.
+
+**iOS touch:**
+- **Trackpad mode** (default):
+  - One-finger drag moves the cursor relatively, with acceleration; the view pans when the cursor nears an edge while zoomed.
+  - Tap: left click. Two-finger tap: right click.
+  - Long press then drag: left drag.
+  - Two-finger drag: scroll. Pinch: zoom.
+- **Direct touch:** a tap clicks where you touch; long press then drag drags; two-finger gestures are as in trackpad mode.
+- **Hardware keyboard and trackpad:** keys map as on the Mac. The pointer is locked while the session is full screen.
+- **Extra keys row:** gains ⌘/Win and ⌥, and sends `Key` events for graphical tabs. The toolbar has a keyboard button.
+
+**Clipboard** (the existing per-connection `clipboard` setting, on by default; sends nothing when off):
+- **Remote to local:** ServerCutText goes on the pasteboard. On iOS only while the tab is in front; on the Mac always.
+- **Local to remote:**
+  - On the Mac, sent when the tab gains focus and whenever the pasteboard changes while it has focus.
+  - On iOS, sent only through **Paste to remote** (toolbar) or ⌘V on a hardware keyboard, so the system paste prompt only appears when the user asks.
+- **Encoding:** Latin-1; other characters become `?`.
+
+**View-only** (VNC setting): no input or clipboard is sent, and the toolbar shows a lock.
+
+## 9. Tabs and toolbar
+
+- **Tabs:** graphical tabs reuse `SessionStore`, `SessionTab`, the tab bar and iPhone strip, overlays, prompt sheets, persistence, close confirmation and Notice banners from the SSH milestone.
+  - A tab holds either a `TerminalController` or a `MetalSessionView`.
+  - Titles read "db01 · VNC" or "db01 · Screen Sharing".
+  - `SessionStore.canConnect` becomes true for VNC and Screen Sharing.
+- **Session toolbar:** a floating, draggable bar on iPhone; on Mac and iPad it's in the window toolbar. It has:
+  - display mode;
+  - Send keys;
+  - Paste to remote;
+  - keyboard (iOS);
+  - trackpad/touch (iOS);
+  - full screen;
+  - a view-only indicator.
+- **Screen Sharing badge:** Screen Sharing tabs show a small "Not encrypted" badge in the tab tooltip, and in the iPhone chip's context menu header.
+
+## 10. Errors
+
+The `CloseReason` cases are reused:
+- **Sign-in failure:** `AuthFailed`, carrying the server's reason (Apple sends text such as "too many viewers"). It's shown when short and printable, as "Sign-in to db01 failed: …".
+- **Missing support:** `Unsupported("security type")` and `Unsupported("encoding …")`.
+- **Clean server close:** `RemoteClosed`.
+- **Malformed data:** `Internal`, not retried.
+- **Network errors:** classified and retried as for SSH.
+
+## 11. Testing
+
+**Rust (Linux CI):**
+- **`framebuffer`:**
+  - alignment and length on 4 KB and 16 KB pages, and stride rounding;
+  - damage merging and the collapse past 32 rects;
+  - lock and unlock across threads;
+  - epochs kept until acknowledged;
+  - the C interface, through an FFI-shaped test.
+- **`proto-vnc`:**
+  - type 30 known-answer vectors from a fixed key, prime and server key, through to the AES key, ciphertext and padded public key, including at 4096 bits;
+  - DES for type 2;
+  - ZRLE on hand-built streams: raw, solid, packed palette, plain RLE, palette RLE, 3-byte CPIXEL, and the zlib stream across rectangles;
+  - CopyRect overlaps, and Raw;
+  - the keysym table, text to keysyms, scroll accumulation and move coalescing.
+- **`vnc-testserver`** (in-process, scriptable):
+  - versions `003.008` and `003.889`;
+  - types 30 (fixed test user, real DH), 2 and 1;
+  - a fixed test pattern as ZRLE, Raw and CopyRect;
+  - ExtendedDesktopSize, server cut text, a cursor shape, and a "drop the connection" switch;
+  - a log of keysyms, pointer events and client cut text.
+
+  It ships the `test-vncd` binary on 127.0.0.1:5900, with Screen Sharing user `halo` and password `halo-test`, and VNC password `halotest`.
+- **End to end:**
+  - the handshake per type;
+  - the first frame matching by pixel hash;
+  - resize bumping the epoch;
+  - clipboard both ways;
+  - input arriving as the expected keysyms and masks;
+  - reconnect after a drop;
+  - `InsecureAck` asked once, then stored;
+  - one re-prompt after rejected credentials.
+
+**App:**
+- **Unit tests:**
+  - transforms for Smart sizing, Actual size and zoom;
+  - trackpad acceleration and edge panning;
+  - sticky modifiers turning into `Key` events;
+  - the clipboard rules;
+  - graphical tabs in `SessionStore`: open, restore and close.
+- **Offscreen Metal test (macOS):** render `MetalSessionView` against a live test session, read the texture back, and compare a pixel hash with the test pattern, including after a resize.
+- **UI tests (iPhone and Mac, against `test-vncd`):**
+  - Screen Sharing sign-in with Save;
+  - the "isn't encrypted" prompt asked once only;
+  - switching display mode;
+  - Paste to remote showing in the server log;
+  - an SSH tab and a graphical tab side by side;
+  - tabs restored after relaunch.
+- **CI:** the `apple` job starts `test-vncd` next to `test-sshd`.
+
+**Manual checklist** (the user's Mac with Screen Sharing, and Linux VNC):
+- both sign-in types;
+- 60 fps full-screen video on the Mac, and 1080p on iPhone, with CPU measured in Instruments;
+- live resize against a server with ExtendedDesktopSize and one without;
+- the ⌃⌥⌘ escape;
+- ⌘C and ⌘V on the remote Mac;
+- trackpad and direct touch on iPhone and iPad, and an iPad with a hardware keyboard and trackpad;
+- clipboard both ways, and view-only;
+- Wi-Fi to cellular reconnect;
+- low memory with 6 or more tabs.
+
+## 12. Delivery
+
+- **D1 (Rust):**
+  - `framebuffer` and its C interface;
+  - `proto-vnc`;
+  - `vnc-testserver` and `test-vncd`;
+  - the `InsecureAck` record and the `resize_to_window` setting;
+  - session `GraphicalDriver`, events and commands;
+  - the FFI `GraphicalSession`, `open_graphical` and `InputEvent`;
+  - building `test-vncd` in CI.
+- **D2 (Swift display):**
+  - `MetalSessionView` and the renderer;
+  - epoch handling and the cursor overlay;
+  - display modes, zoom and live resize;
+  - graphical tabs in `SessionStore` and the views;
+  - the toolbar shell;
+  - the Metal pixel test.
+- **D3 (Swift input):**
+  - Mac keyboard capture and escape;
+  - iOS trackpad and direct touch;
+  - the extra keys additions and Send keys;
+  - clipboard;
+  - UI tests, CI starting `test-vncd`, and the manual checklist.
+
+Each plan is written from code that has already been drafted and verified, then replayed task by task, as C1 and C2 were.
