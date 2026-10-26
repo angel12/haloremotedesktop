@@ -9,7 +9,7 @@ pub const TILE: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DecodeError {
-    #[error("corrupt ZRLE data: {0}")]
+    #[error("corrupt pixel data: {0}")]
     Corrupt(&'static str),
     #[error("zlib error")]
     Inflate,
@@ -66,12 +66,31 @@ impl Cursor<'_> {
 }
 
 impl ZrleDecoder {
-    fn inflate(&mut self, compressed: &[u8]) -> Result<Vec<u8>, DecodeError> {
-        let mut out = Vec::with_capacity(compressed.len() * 4 + 1024);
+    /// Most inflated bytes a valid `w * h` rectangle can need: per tile one
+    /// subencoding byte, a 127-entry palette and 4 bytes per pixel (plain RLE
+    /// with run length 1 is the worst case).
+    fn max_inflated(w: usize, h: usize) -> usize {
+        let mut total = 0usize;
+        for ty in (0..h).step_by(TILE) {
+            for tx in (0..w).step_by(TILE) {
+                let n = TILE.min(w - tx).saturating_mul(TILE.min(h - ty));
+                let tile = n.saturating_mul(4).saturating_add(1 + 127 * 3);
+                total = total.saturating_add(tile);
+            }
+        }
+        total
+    }
+
+    fn inflate(&mut self, compressed: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
+        let cap = (compressed.len().saturating_mul(4).saturating_add(1024)).min(limit + 1);
+        let mut out = Vec::with_capacity(cap);
         let mut used = 0usize;
         loop {
+            if out.len() > limit {
+                return Err(DecodeError::Corrupt("ZRLE data too large"));
+            }
             if out.len() == out.capacity() {
-                out.reserve(64 * 1024);
+                out.reserve_exact((64 * 1024).min(limit + 1 - out.len()));
             }
             let (in_before, out_before) = (self.inflater.total_in(), out.len());
             let status = self
@@ -79,6 +98,9 @@ impl ZrleDecoder {
                 .decompress_vec(&compressed[used..], &mut out, FlushDecompress::Sync)
                 .map_err(|_| DecodeError::Inflate)?;
             used += (self.inflater.total_in() - in_before) as usize;
+            if out.len() > limit {
+                return Err(DecodeError::Corrupt("ZRLE data too large"));
+            }
             let progressed =
                 used > 0 && (self.inflater.total_in() > in_before || out.len() > out_before);
             if status == Status::StreamEnd
@@ -100,7 +122,7 @@ impl ZrleDecoder {
         h: usize,
         compressed: &[u8],
     ) -> Result<Vec<u8>, DecodeError> {
-        let data = self.inflate(compressed)?;
+        let data = self.inflate(compressed, Self::max_inflated(w, h))?;
         let mut cur = Cursor { data: &data, at: 0 };
         let mut out = vec![0u8; w * h * 4];
         for ty in (0..h).step_by(TILE) {
@@ -406,6 +428,17 @@ mod tests {
         assert!(
             dec.decode(100, 70, &fresh[4..]).is_err(),
             "a new stream's header isn't valid mid-stream"
+        );
+    }
+
+    #[test]
+    fn inflate_output_is_bounded() {
+        let zeros = vec![0u8; 100_000_000];
+        let body = ZrleEncoder::default().compress(&zeros);
+        assert!(body.len() < 1_000_000, "compresses ~1000:1");
+        assert_eq!(
+            ZrleDecoder::default().decode(1, 1, &body[4..]).unwrap_err(),
+            DecodeError::Corrupt("ZRLE data too large")
         );
     }
 
