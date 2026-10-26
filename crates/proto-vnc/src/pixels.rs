@@ -1,12 +1,18 @@
 //! Each connection's pixel thread: it inflates ZRLE and writes into the
 //! framebuffer, and allocates the new buffer when the desktop resizes, so this
 //! CPU-heavy work never runs on the async runtime every session shares.
+//!
+//! Queued pixel data is bounded by bytes: the reader takes permits from a
+//! shared budget before it allocates a rectangle's buffer, and the pixel thread
+//! returns them once the piece is drawn. So the memory held for a connection is
+//! at most `QUEUE_BYTES` plus one piece bigger than the budget (which waits
+//! for an empty queue), however fast the server sends.
 
 use std::sync::Arc;
 use std::thread;
 
 use halo_framebuffer::{Framebuffer, Rect};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::decode::ZrleDecoder;
 use crate::VncError;
@@ -21,6 +27,8 @@ pub(crate) enum Work {
     Raw {
         rect: Rect,
         pixels: Vec<u8>,
+        /// Held until the piece is drawn.
+        _permit: OwnedSemaphorePermit,
     },
     Copy {
         src_x: u32,
@@ -30,19 +38,43 @@ pub(crate) enum Work {
     Zrle {
         rect: Rect,
         body: Vec<u8>,
+        /// Held until the piece is drawn.
+        _permit: OwnedSemaphorePermit,
     },
     /// Answers once everything sent before it is in the framebuffer, or with
     /// the first error since the last flush.
     Flush(oneshot::Sender<Result<(), VncError>>),
 }
 
-/// How much work may wait for the thread. Each piece is at most `MAX_BODY`
-/// bytes, so a fast server can't make the queue grow without bound.
+/// How many pieces may wait for the thread (the byte budget below bounds their
+/// size; this bounds their number, including the small ones that cost nothing).
 pub(crate) const QUEUE: usize = 4;
 
+/// The byte budget for queued and in-flight pixel data. A piece bigger than
+/// this takes the whole budget, so it waits until the queue is empty.
+pub(crate) const QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+/// What a piece of `len` bytes costs against the budget.
+pub(crate) fn cost(len: usize) -> u32 {
+    len.min(QUEUE_BYTES) as u32
+}
+
+/// Takes the budget for a piece of `len` bytes. Call it before allocating the
+/// piece's buffer.
+pub(crate) async fn acquire(
+    budget: &Arc<Semaphore>,
+    len: usize,
+) -> Result<OwnedSemaphorePermit, VncError> {
+    budget
+        .clone()
+        .acquire_many_owned(cost(len))
+        .await
+        .map_err(|_| stopped())
+}
+
 /// Starts the pixel thread for one connection. It ends when the sender is
-/// dropped (the connection closed).
-pub(crate) fn spawn(fb: Arc<Framebuffer>) -> mpsc::Sender<Work> {
+/// dropped (the connection closed). Returns the queue and its byte budget.
+pub(crate) fn spawn(fb: Arc<Framebuffer>) -> (mpsc::Sender<Work>, Arc<Semaphore>) {
     let (tx, mut rx) = mpsc::channel(QUEUE);
     // If the thread can't start, `rx` is dropped with the closure and the
     // reader's next send fails, which ends the connection.
@@ -58,7 +90,7 @@ pub(crate) fn spawn(fb: Arc<Framebuffer>) -> mpsc::Sender<Work> {
                 pixels.apply(work);
             }
         });
-    tx
+    (tx, Arc::new(Semaphore::new(QUEUE_BYTES)))
 }
 
 /// The error when the pixel thread has gone (it couldn't start, or panicked).
@@ -82,9 +114,10 @@ impl Pixels {
             }
             _ if self.failed.is_some() => {}
             Work::Resize { width, height } => self.fb.resize(width, height),
-            Work::Raw { rect, pixels } => self.fb.write(|p| p.put_bgrx(rect, &pixels)),
+            // The permit is dropped with the piece, returning its budget.
+            Work::Raw { rect, pixels, .. } => self.fb.write(|p| p.put_bgrx(rect, &pixels)),
             Work::Copy { src_x, src_y, rect } => self.fb.write(|p| p.copy_rect(src_x, src_y, rect)),
-            Work::Zrle { rect, body } => {
+            Work::Zrle { rect, body, .. } => {
                 match self.zrle.decode(rect.w as usize, rect.h as usize, &body) {
                     Ok(px) => self.fb.write(|p| p.put_bgrx(rect, &px)),
                     Err(e) => self.failed = Some(e.into()),
@@ -99,6 +132,10 @@ mod tests {
     use super::*;
     use crate::decode::ZrleEncoder;
 
+    fn permit(budget: &Arc<Semaphore>, len: usize) -> OwnedSemaphorePermit {
+        budget.clone().try_acquire_many_owned(cost(len)).unwrap()
+    }
+
     fn flush(tx: &mpsc::Sender<Work>) -> Result<(), VncError> {
         let (reply, rx) = oneshot::channel();
         tx.blocking_send(Work::Flush(reply)).unwrap();
@@ -108,7 +145,7 @@ mod tests {
     #[test]
     fn work_is_applied_in_order_off_the_caller_thread() {
         let fb = Arc::new(Framebuffer::new(1, 1));
-        let tx = spawn(fb.clone());
+        let (tx, budget) = spawn(fb.clone());
         tx.blocking_send(Work::Resize {
             width: 4,
             height: 2,
@@ -117,6 +154,7 @@ mod tests {
         tx.blocking_send(Work::Raw {
             rect: Rect::new(0, 0, 1, 1),
             pixels: vec![1, 2, 3, 0],
+            _permit: permit(&budget, 4),
         })
         .unwrap();
         tx.blocking_send(Work::Copy {
@@ -130,6 +168,7 @@ mod tests {
         tx.blocking_send(Work::Zrle {
             rect: Rect::new(1, 0, 1, 1),
             body,
+            _permit: permit(&budget, 16),
         })
         .unwrap();
         assert_eq!(flush(&tx), Ok(()));
@@ -144,15 +183,17 @@ mod tests {
     #[test]
     fn a_decoding_error_is_reported_at_the_next_flush() {
         let fb = Arc::new(Framebuffer::new(2, 2));
-        let tx = spawn(fb.clone());
+        let (tx, budget) = spawn(fb.clone());
         tx.blocking_send(Work::Zrle {
             rect: Rect::new(0, 0, 2, 2),
             body: vec![0xFF; 16],
+            _permit: permit(&budget, 16),
         })
         .unwrap();
         tx.blocking_send(Work::Raw {
             rect: Rect::new(0, 0, 1, 1),
             pixels: vec![1, 2, 3, 0],
+            _permit: permit(&budget, 4),
         })
         .unwrap();
         assert!(flush(&tx).is_err());
@@ -167,7 +208,7 @@ mod tests {
     #[test]
     fn the_thread_ends_with_the_connection() {
         let fb = Arc::new(Framebuffer::new(1, 1));
-        let tx = spawn(fb.clone());
+        let (tx, _) = spawn(fb.clone());
         assert_eq!(flush(&tx), Ok(()));
         drop(tx);
         // The thread held the only other reference to the framebuffer.
@@ -178,5 +219,46 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the pixel thread didn't end");
+    }
+
+    #[test]
+    fn the_cost_clamps_at_the_budget() {
+        assert_eq!(cost(0), 0);
+        assert_eq!(cost(10), 10);
+        assert_eq!(cost(QUEUE_BYTES), QUEUE_BYTES as u32);
+        assert_eq!(cost(QUEUE_BYTES + 1), QUEUE_BYTES as u32);
+        assert_eq!(cost(usize::MAX), QUEUE_BYTES as u32);
+    }
+
+    #[test]
+    fn permits_return_once_the_work_is_applied() {
+        let fb = Arc::new(Framebuffer::new(2, 2));
+        let (tx, budget) = spawn(fb);
+        tx.blocking_send(Work::Raw {
+            rect: Rect::new(0, 0, 1, 1),
+            pixels: vec![1, 2, 3, 0],
+            _permit: permit(&budget, 4),
+        })
+        .unwrap();
+        assert_eq!(flush(&tx), Ok(()));
+        assert_eq!(budget.available_permits(), QUEUE_BYTES);
+    }
+
+    #[test]
+    fn a_full_budget_blocks_until_the_held_work_is_applied() {
+        let fb = Arc::new(Framebuffer::new(2, 2));
+        let (tx, budget) = spawn(fb);
+        // A piece bigger than the budget takes all of it.
+        let held = permit(&budget, QUEUE_BYTES * 2);
+        assert!(budget.clone().try_acquire_many_owned(1).is_err());
+        tx.blocking_send(Work::Raw {
+            rect: Rect::new(0, 0, 1, 1),
+            pixels: vec![1, 2, 3, 0],
+            _permit: held,
+        })
+        .unwrap();
+        // Once the thread has applied it, the budget is whole again.
+        assert_eq!(flush(&tx), Ok(()));
+        assert!(budget.clone().try_acquire_many_owned(1).is_ok());
     }
 }

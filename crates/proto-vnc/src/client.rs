@@ -12,7 +12,7 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::Zeroizing;
@@ -296,7 +296,7 @@ impl Authed {
     pub fn start(self, fb: Arc<Framebuffer>) -> (VncReader, VncWriter) {
         let (w, h) = (self.width, self.height);
         let size = (u32::from(w), u32::from(h));
-        let pixels = pixels::spawn(fb.clone());
+        let (pixels, budget) = pixels::spawn(fb.clone());
         if fb.size() != size {
             // The queue is new and empty, so this can't fail for lack of room.
             let _ = pixels.try_send(Work::Resize {
@@ -317,6 +317,7 @@ impl Authed {
             rd,
             out: out_tx.clone(),
             pixels,
+            budget,
             size,
             events: ev_tx,
             layout: layout.clone(),
@@ -413,6 +414,8 @@ struct ReadCtx {
     rd: OwnedReadHalf,
     out: mpsc::UnboundedSender<Vec<u8>>,
     pixels: mpsc::Sender<Work>,
+    /// Bytes of pixel data that may be queued; see [`pixels::QUEUE_BYTES`].
+    budget: Arc<Semaphore>,
     /// The desktop size once the queued work is done: rectangles are checked
     /// against it before their pixels are read.
     size: (u32, u32),
@@ -501,8 +504,7 @@ async fn read_body_len(rd: &mut OwnedReadHalf) -> Result<usize, VncError> {
     Ok(len)
 }
 
-async fn read_body(rd: &mut OwnedReadHalf) -> Result<Vec<u8>, VncError> {
-    let len = read_body_len(rd).await?;
+async fn read_body(rd: &mut OwnedReadHalf, len: usize) -> Result<Vec<u8>, VncError> {
     let mut body = vec![0u8; len];
     rd.read_exact(&mut body).await?;
     Ok(body)
@@ -548,9 +550,17 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
     match encoding {
         m::ENC_RAW => {
             inside()?;
-            let mut pixels = vec![0u8; raw_len(w as usize, h as usize)];
+            let len = raw_len(w as usize, h as usize);
+            // Take the budget before allocating the buffer.
+            let permit = pixels::acquire(&cx.budget, len).await?;
+            let mut pixels = vec![0u8; len];
             rd.read_exact(&mut pixels).await?;
-            queue(&cx.pixels, Work::Raw { rect, pixels }).await?;
+            let work = Work::Raw {
+                rect,
+                pixels,
+                _permit: permit,
+            };
+            queue(&cx.pixels, work).await?;
         }
         m::ENC_COPYRECT => {
             inside()?;
@@ -570,8 +580,15 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
         }
         m::ENC_ZRLE => {
             inside()?;
-            let body = read_body(rd).await?;
-            queue(&cx.pixels, Work::Zrle { rect, body }).await?;
+            let len = read_body_len(rd).await?;
+            let permit = pixels::acquire(&cx.budget, len).await?;
+            let body = read_body(rd, len).await?;
+            let work = Work::Zrle {
+                rect,
+                body,
+                _permit: permit,
+            };
+            queue(&cx.pixels, work).await?;
         }
         m::ENC_CURSOR => {
             if w > MAX_CURSOR || h > MAX_CURSOR {
