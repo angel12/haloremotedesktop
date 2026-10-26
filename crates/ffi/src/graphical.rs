@@ -1,8 +1,8 @@
 use std::sync::{Arc, Weak};
 
 use halo_core_model::{
-    ArdAuthMode, CredRef, Credential, CredentialSecret, EffectiveSettings, InsecureKind, Protocol,
-    Tree,
+    ArdAuthMode, CredRef, Credential, CredentialSecret, EffectiveSettings, InsecureKind, Origin,
+    Protocol, Tree,
 };
 use halo_framebuffer::Framebuffer;
 use halo_proto_ssh::Typed;
@@ -181,7 +181,9 @@ fn resolve_target(
         CredRef::Saved(id) => credentials.get(&id),
         _ => None,
     };
+    // Only the connection's own password is ever overwritten by a save.
     let own = own_credential(eff.credential.origin, eff.credential.value)
+        .filter(|_| eff.credential.origin == Origin::Own)
         .and_then(|id| credentials.get(&id));
     Ok((
         VncTarget {
@@ -265,7 +267,7 @@ impl VncEnvironment for GraphicalEnv {
         };
         self.core()?
             .write(move |repo, tree, credentials, now| {
-                save_typed(repo, tree, credentials, host, endpoint, typed, now)?;
+                save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
                 Ok((
                     (),
                     ChangeSet {
@@ -302,6 +304,7 @@ impl HaloCore {
         let fb = Arc::new(Framebuffer::new(1, 1));
         let handle = self
             .session_manager()?
+            // The size is unused by the graphical driver.
             .open(hs::VncDriver::new(env, fb.clone()), hs::TermSize::DEFAULT);
         Ok(Arc::new(GraphicalSession { handle, fb }))
     }
@@ -504,9 +507,10 @@ mod tests {
         );
         let (name, pw) = core
             .read(|tree, creds| {
-                let CredRef::Saved(id) = tree.get(host).unwrap().as_host().unwrap().credential
-                else {
-                    panic!("no credential set on the host");
+                let h = tree.get(host).unwrap().as_host().unwrap();
+                assert_eq!(h.credential, CredRef::Inherit);
+                let CredRef::Saved(id) = h.endpoints[&endpoint].credential else {
+                    panic!("no credential set on the connection");
                 };
                 let c = &creds[&id];
                 let CredentialSecret::Password { password } = &c.secret else {
@@ -518,5 +522,46 @@ mod tests {
         assert_eq!(name, "Password for 127.0.0.1");
         assert_eq!(pw, "halotest");
         s.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_typed_vnc_password_leaves_the_hosts_ssh_key_alone() {
+        let server = TestVncServer::start(TestVncConfig::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let key = Credential {
+            id: Uuid::new_v4(),
+            name: "key".into(),
+            username: "me".into(),
+            domain: None,
+            secret: CredentialSecret::SshKey {
+                private_key: SecretText::new("k"),
+                passphrase: None,
+            },
+        };
+        let key_id = key.id;
+        let (host, endpoint) = add_host(&core, server.port(), Protocol::Vnc, Some(key));
+        let env = GraphicalEnv {
+            core: Arc::downgrade(&core),
+            host,
+            endpoint,
+            protocol: Protocol::Vnc,
+        };
+        env.save_typed(&VncCredential {
+            username: String::new(),
+            password: Zeroizing::new("halotest".into()),
+        })
+        .unwrap();
+        core.read(|tree, creds| {
+            let h = tree.get(host).unwrap().as_host().unwrap();
+            assert_eq!(h.credential, CredRef::Saved(key_id));
+            let CredRef::Saved(id) = h.endpoints[&endpoint].credential else {
+                panic!("endpoint has no credential");
+            };
+            assert_eq!(creds[&id].name, "Password for 127.0.0.1");
+            assert!(is_password(creds.get(&id)));
+            assert!(creds.contains_key(&key_id));
+            Ok(())
+        })
+        .unwrap();
     }
 }

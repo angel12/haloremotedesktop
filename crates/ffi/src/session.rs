@@ -538,7 +538,7 @@ impl SshEnvironment for CoreEnv {
         let typed = typed.clone();
         self.core()?
             .write(move |repo, tree, credentials, now| {
-                save_typed(repo, tree, credentials, host, endpoint, typed, now)?;
+                save_typed(repo, tree, credentials, host, endpoint, false, typed, now)?;
                 Ok((
                     (),
                     ChangeSet {
@@ -558,20 +558,26 @@ impl SshEnvironment for CoreEnv {
 ///   when the connection names its own credential setting;
 /// - a key passphrase updates the host's or connection's own key credential.
 ///
-/// A folder's credential is never changed.
+/// A folder's credential is never changed. With `endpoint_only` (graphical
+/// sessions) a host's credential is never changed either: the password updates
+/// the connection's own password credential or becomes a new one on the
+/// connection.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn save_typed(
     repo: &mut halo_core_store::Repository,
     tree: &mut Tree,
     credentials: &mut std::collections::BTreeMap<Uuid, Credential>,
     host: Uuid,
     endpoint: Uuid,
+    endpoint_only: bool,
     typed: Typed,
     now: i64,
 ) -> Result<(), HaloError> {
     let eff = tree
         .resolve(host, endpoint)
         .map_err(|_| HaloError::not_found())?;
-    let own = own_credential(eff.credential.origin, eff.credential.value);
+    let own = own_credential(eff.credential.origin, eff.credential.value)
+        .filter(|_| !endpoint_only || eff.credential.origin == Origin::Own);
     let mut existing = own.and_then(|id| credentials.get(&id).cloned());
     match typed {
         Typed::Password { username, password } => {
@@ -601,7 +607,7 @@ pub(crate) fn save_typed(
                 .map_err(HaloError::from_repo)?;
             let id = credential.id;
             credentials.insert(id, credential);
-            let on_endpoint = eff.credential.origin == Origin::Own;
+            let on_endpoint = endpoint_only || eff.credential.origin == Origin::Own;
             update_node(repo, tree, host, now, |n: &mut Node| {
                 let h = n
                     .as_host_mut()

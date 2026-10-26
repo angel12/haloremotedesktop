@@ -1,7 +1,7 @@
 // Zero-copy access to a graphical session's framebuffer, for the Metal view.
 // Implemented in crates/ffi/src/fb.rs. Pixels are BGRA8, rows `stride` bytes
-// apart, at a page-aligned `ptr` valid until the epoch after it is
-// acknowledged.
+// apart, at a page-aligned `ptr`. The memory stays allocated until a newer
+// epoch is acknowledged; read pixels only between lock and unlock.
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -21,7 +21,10 @@ typedef struct {
 } HaloRect;
 
 // Locks the pixels and takes the damage since the last call (at most `max`
-// rects; more become one bounding box). False if an argument is null.
+// rects; more become one bounding box). Blocks while a previous lock is
+// outstanding: pair every successful lock with exactly one unlock before the
+// next lock (skip a frame while a GPU upload is in flight). False, locking
+// nothing, if an argument is null or `max` is 0.
 bool halo_fb_lock(HaloFbHandle *h, HaloFb *out, HaloRect *rects, uint32_t max, uint32_t *n);
 // Ends a lock; callable from any thread.
 void halo_fb_unlock(HaloFbHandle *h);

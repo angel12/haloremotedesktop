@@ -50,11 +50,17 @@ pub(crate) fn new_handle(fb: Arc<Framebuffer>) -> u64 {
 
 /// Locks the pixels for the GPU and takes the damage since the last call:
 /// at most `max` rects into `rects`, their count into `n` (more become one
-/// bounding box). Waits only for a decoder's brief write. Returns false (and
-/// locks nothing) if an argument is null. Pair with `halo_fb_unlock`.
+/// bounding box). Blocks while a decoder is writing, and while a previous lock
+/// is still outstanding: each successful lock must be followed by exactly one
+/// `halo_fb_unlock` before the next lock (two locks in a row deadlock), so a
+/// caller that unlocks from a GPU completion handler must skip a frame while
+/// an upload is in flight. Returns false (and locks nothing) if an argument
+/// is null or `max` is 0.
 ///
 /// # Safety
-/// `h` is a live handle; `out` and `n` are writable; `rects` has room for `max`.
+/// `h` is a live handle that has not been released and stays live for the
+/// call; `out` and `n` are writable and properly aligned; `rects` is properly
+/// aligned with room for `max` rects.
 #[no_mangle]
 pub unsafe extern "C" fn halo_fb_lock(
     h: *mut HaloFbHandle,
@@ -63,7 +69,7 @@ pub unsafe extern "C" fn halo_fb_lock(
     max: u32,
     n: *mut u32,
 ) -> bool {
-    if h.is_null() || out.is_null() || n.is_null() || (rects.is_null() && max > 0) {
+    if h.is_null() || out.is_null() || n.is_null() || rects.is_null() || max == 0 {
         return false;
     }
     let fb = &(*h).0;
@@ -169,6 +175,7 @@ mod tests {
             halo_fb_ack_epoch(h, 2);
             assert_eq!(fb.retired_count(), 0);
             assert!(!halo_fb_lock(h, &mut out, std::ptr::null_mut(), 4, &mut n));
+            assert!(!halo_fb_lock(h, &mut out, rects.as_mut_ptr(), 0, &mut n));
             halo_fb_release(h);
         }
         assert_eq!(
