@@ -106,6 +106,11 @@ struct CredentialPromptView: View {
         return false
     }
 
+    private var needsUsername: Bool {
+        if case .usernamePassword = kind { return true }
+        return false
+    }
+
     var body: some View {
         Form {
             if reason == .rejected {
@@ -129,6 +134,14 @@ struct CredentialPromptView: View {
                     Text("The key \u{201C}\(keyName)\u{201D} is encrypted.")
                     SecureField("Passphrase", text: $secret)
                         .accessibilityIdentifier("promptSecret")
+                case .passwordOnly(let maxLen):
+                    SecureField("Password", text: $secret)
+                        .accessibilityIdentifier("promptSecret")
+                    if let maxLen {
+                        Text("Only the first \(maxLen) characters are used.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 if canSave {
                     Toggle(saveLabel, isOn: $save).accessibilityIdentifier("promptSave")
@@ -147,7 +160,7 @@ struct CredentialPromptView: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Connect", action: connect)
-                    .disabled(secret.isEmpty || (!isPassphrase && username.isEmpty))
+                    .disabled(secret.isEmpty || (needsUsername && username.isEmpty))
                     .accessibilityIdentifier("promptConnect")
             }
         }

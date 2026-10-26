@@ -86,6 +86,8 @@ final class SessionTab: Identifiable {
             prompt = .kbd(promptId: id, name: name, instructions: instructions, prompts: prompts)
         case .notice(let message):
             notice = message
+        case .insecurePrompt, .desktopResized, .cursor, .clipboard, .bell:
+            break // Graphical sessions only; terminal tabs never see these.
         case .closed(let reason):
             prompt = nil
             session = nil

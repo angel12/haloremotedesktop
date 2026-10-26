@@ -20,6 +20,10 @@ cargo run --locked --release -q -p halo-ffi --bin uniffi-bindgen -- generate \
 cp $out/gen/halo_ffiFFI.h $out/headers/
 # Xcode looks for module.modulemap inside each slice's Headers.
 cp $out/gen/halo_ffiFFI.modulemap $out/headers/module.modulemap
+# The framebuffer's C interface (crates/ffi/src/fb.rs) joins the same module.
+cp crates/ffi/include/halo_fb.h $out/headers/
+perl -0pi -e 's/(header "halo_ffiFFI.h"\n)/$1    header "halo_fb.h"\n/' $out/headers/module.modulemap
+grep -q 'header "halo_fb.h"' $out/headers/module.modulemap || { echo "halo_fb.h missing from the modulemap"; exit 1; }
 lipo -create target/aarch64-apple-darwin/release/$lib target/x86_64-apple-darwin/release/$lib \
   -output $out/macos/$lib
 xcodebuild -create-xcframework \
