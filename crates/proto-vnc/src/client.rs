@@ -25,8 +25,14 @@ use crate::VncError;
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Largest desktop width or height the client accepts from a server.
 pub const MAX_DIMENSION: u32 = 16384;
-/// Largest cursor width or height the client accepts.
+/// Largest cursor width or height the client shows. Bigger cursors are read
+/// and ignored.
 pub const MAX_CURSOR: u32 = 256;
+/// Largest server clipboard text the client passes on. Longer text (up to
+/// [`MAX_BODY`]) is read and ignored.
+pub const MAX_CUT_TEXT: usize = 8 * 1024 * 1024;
+/// Chunk size for reading and discarding ignored data.
+const SKIP_CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ConnectParams {
@@ -456,7 +462,13 @@ async fn read_message(cx: &mut ReadCtx) -> Result<Option<bool>, VncError> {
         m::S_CUT_TEXT => {
             let mut pad = [0u8; 3];
             rd.read_exact(&mut pad).await?;
-            let text = read_body(rd).await?;
+            let len = read_body_len(rd).await?;
+            if len > MAX_CUT_TEXT {
+                skip(rd, len as u64).await?;
+                return Ok(None);
+            }
+            let mut text = vec![0u8; len];
+            rd.read_exact(&mut text).await?;
             let _ = cx
                 .events
                 .send(VncEvent::ClipboardText(m::from_latin1(&text)));
@@ -466,14 +478,31 @@ async fn read_message(cx: &mut ReadCtx) -> Result<Option<bool>, VncError> {
     }
 }
 
-async fn read_body(rd: &mut OwnedReadHalf) -> Result<Vec<u8>, VncError> {
+/// Reads a body's u32 length, refusing anything over [`MAX_BODY`].
+async fn read_body_len(rd: &mut OwnedReadHalf) -> Result<usize, VncError> {
     let len = rd.read_u32().await? as usize;
     if len > MAX_BODY {
         return Err(VncError::Protocol("message too large".into()));
     }
+    Ok(len)
+}
+
+async fn read_body(rd: &mut OwnedReadHalf) -> Result<Vec<u8>, VncError> {
+    let len = read_body_len(rd).await?;
     let mut body = vec![0u8; len];
     rd.read_exact(&mut body).await?;
     Ok(body)
+}
+
+/// Reads and drops `n` bytes in bounded chunks, never allocating `n`.
+async fn skip(rd: &mut OwnedReadHalf, mut n: u64) -> Result<(), VncError> {
+    let mut buf = vec![0u8; SKIP_CHUNK];
+    while n > 0 {
+        let take = n.min(SKIP_CHUNK as u64) as usize;
+        rd.read_exact(&mut buf[..take]).await?;
+        n -= take as u64;
+    }
+    Ok(())
 }
 
 /// Reads and applies one rectangle. True if it changed the desktop size.
@@ -524,7 +553,11 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
         }
         m::ENC_CURSOR => {
             if w > MAX_CURSOR || h > MAX_CURSOR {
-                return Err(VncError::Protocol("cursor too large".into()));
+                // Too big to show: drop its pixels and mask, keep the session.
+                // w, h <= 65535, so this can't overflow a u64.
+                let (w, h) = (u64::from(w), u64::from(h));
+                skip(rd, w * h * 4 + w.div_ceil(8) * h).await?;
+                return Ok(false);
             }
             let mut data = vec![0u8; cursor_len(w as usize, h as usize)];
             rd.read_exact(&mut data).await?;

@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use halo_framebuffer::Framebuffer;
+use halo_proto_vnc::client::{MAX_BODY, MAX_CUT_TEXT};
 use halo_proto_vnc::messages::{self as m, PixelFormat};
 use halo_proto_vnc::{connect, ConnectParams, VncError, VncEvent, VncReader, VncWriter};
 use halo_vnc_testserver::{TestVncConfig, TestVncServer};
@@ -296,15 +297,90 @@ async fn an_oversized_desktop_in_server_init_is_rejected() {
     );
 }
 
+/// Waits for the first Bell or Lost; a Bell means the session stayed up.
+async fn stays_up(reader: &mut VncReader) -> Vec<VncEvent> {
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let e = reader.next().await;
+            match e {
+                VncEvent::Bell => return,
+                VncEvent::Lost(e) => panic!("session lost: {e:?}"),
+                other => seen.push(other),
+            }
+        }
+    })
+    .await
+    .expect("bell in time");
+    seen
+}
+
 #[tokio::test]
-async fn an_oversized_cursor_ends_the_connection() {
+async fn an_oversized_cursor_is_ignored() {
     let port = fake_server(8, 8, |mut s| async move {
         let mut buf = [0u8; 256];
         let _ = s.read(&mut buf).await;
-        // One FramebufferUpdate with one 257x1 cursor rectangle.
-        let mut u = vec![0u8, 0, 0, 1];
-        u.extend_from_slice(&[0, 0, 0, 0, 1, 1, 0, 1]);
+        // One FramebufferUpdate with a 300x257 cursor rectangle and its data,
+        // then a Bell.
+        let (w, h) = (300u16, 257u16);
+        let mut u = vec![0u8, 0, 0, 1, 0, 0, 0, 0];
+        u.extend_from_slice(&w.to_be_bytes());
+        u.extend_from_slice(&h.to_be_bytes());
         u.extend_from_slice(&m::ENC_CURSOR.to_be_bytes());
+        let (w, h) = (usize::from(w), usize::from(h));
+        u.resize(u.len() + w * h * 4 + w.div_ceil(8) * h, 0xab);
+        u.push(m::S_BELL);
+        s.write_all(&u).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let seen = stays_up(&mut reader).await;
+    assert!(
+        !seen.iter().any(|e| matches!(e, VncEvent::Cursor { .. })),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn oversized_clipboard_text_is_dropped_without_closing() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        let long = MAX_CUT_TEXT + 1;
+        let mut u = vec![m::S_CUT_TEXT, 0, 0, 0];
+        u.extend_from_slice(&(long as u32).to_be_bytes());
+        u.resize(u.len() + long, b'a');
+        u.extend_from_slice(&m::server_cut_text("short"));
+        u.push(m::S_BELL);
+        s.write_all(&u).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let clips: Vec<_> = stays_up(&mut reader)
+        .await
+        .into_iter()
+        .filter(|e| matches!(e, VncEvent::ClipboardText(_)))
+        .collect();
+    assert_eq!(clips, vec![VncEvent::ClipboardText("short".into())]);
+}
+
+#[tokio::test]
+async fn clipboard_text_over_the_body_limit_is_a_protocol_error() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        let mut u = vec![m::S_CUT_TEXT, 0, 0, 0];
+        u.extend_from_slice(&(MAX_BODY as u32 + 1).to_be_bytes());
         s.write_all(&u).await.unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
     })
@@ -317,6 +393,6 @@ async fn an_oversized_cursor_ends_the_connection() {
     let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
     assert_eq!(
         e,
-        VncEvent::Lost(VncError::Protocol("cursor too large".into()))
+        VncEvent::Lost(VncError::Protocol("message too large".into()))
     );
 }
