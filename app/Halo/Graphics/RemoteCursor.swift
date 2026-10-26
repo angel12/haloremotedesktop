@@ -13,7 +13,10 @@ struct RemoteCursor: Equatable {
     /// (an empty shape) or the pixels don't match the size.
     init?(width: UInt32, height: UInt32, hotspotX: UInt32, hotspotY: UInt32, rgba: Data) {
         let w = Int(width), h = Int(height)
-        guard w > 0, h > 0, rgba.count == w * h * 4 else { return nil }
+        // The sizes are untrusted: a huge pair must not overflow the product.
+        let (pixels, o1) = w.multipliedReportingOverflow(by: h)
+        let (bytes, o2) = pixels.multipliedReportingOverflow(by: 4)
+        guard w > 0, h > 0, !o1, !o2, rgba.count == bytes else { return nil }
         self.width = w
         self.height = h
         // The server may put the hotspot outside the shape; drawing must not.

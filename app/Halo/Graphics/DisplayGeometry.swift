@@ -65,6 +65,8 @@ struct DisplayGeometry: Equatable {
 
     /// The desktop pixel under a view point, clamped to the desktop.
     func desktopPoint(at point: CGPoint) -> PixelPoint {
+        // A collapsed view has no scale; dividing by it would give inf or NaN.
+        guard scale.isFinite, scale > 0 else { return PixelPoint(x: 0, y: 0) }
         let f = frame
         let x = ((point.x - f.minX) / scale).rounded(.down)
         let y = ((point.y - f.minY) / scale).rounded(.down)

@@ -34,6 +34,14 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(g.desktopPoint(at: CGPoint(x: 0, y: 0)), PixelPoint(x: 250, y: 0))
     }
 
+    func testAZeroSizedViewMapsToTheOrigin() {
+        let smart = DisplayGeometry(desktop: CGSize(width: 1000, height: 500), view: .zero)
+        XCTAssertEqual(smart.desktopPoint(at: CGPoint(x: 5, y: 5)), PixelPoint(x: 0, y: 0), "scale is 0: no trap")
+        // Actual size stays 1:1 (centred on a zero view), so it maps normally.
+        let actual = DisplayGeometry(desktop: CGSize(width: 1000, height: 500), view: .zero, mode: .actualSize)
+        XCTAssertEqual(actual.desktopPoint(at: CGPoint(x: 5, y: 5)), PixelPoint(x: 505, y: 255))
+    }
+
     func testZoomKeepsTheAnchorStillAndResets() {
         var g = DisplayGeometry(desktop: CGSize(width: 400, height: 400), view: CGSize(width: 400, height: 400))
         let anchor = CGPoint(x: 100, y: 300)
@@ -89,6 +97,7 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(c.hotspotY, 1)
         XCTAssertNil(RemoteCursor(width: 0, height: 0, hotspotX: 0, hotspotY: 0, rgba: Data()), "hidden")
         XCTAssertNil(RemoteCursor(width: 4, height: 3, hotspotX: 0, hotspotY: 0, rgba: rgba), "wrong length")
+        XCTAssertNil(RemoteCursor(width: .max, height: .max, hotspotX: 0, hotspotY: 0, rgba: Data()), "no overflow")
         let arrow = RemoteCursor.arrow
         XCTAssertEqual(arrow.rgba.count, arrow.width * arrow.height * 4)
         XCTAssertEqual(arrow.hotspotX, 0)
