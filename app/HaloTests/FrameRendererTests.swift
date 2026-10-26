@@ -73,8 +73,9 @@ final class TestFramebuffer: FramebufferSource, @unchecked Sendable {
             if $0.held { $0.lockedTwice += 1 }
             $0.held = true
             $0.locks += 1
-            defer { $0.damage = [] }
-            return $0.damage
+            let damage = $0.damage
+            $0.damage = []
+            return damage
         }
         return LockedFrame(pixels: memory!, width: width, height: height, stride: stride, length: length,
                            epoch: epoch, damage: damage)
