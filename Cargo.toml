@@ -4,6 +4,7 @@ members = [
     "crates/core-model",
     "crates/core-vault",
     "crates/core-store",
+    "crates/framebuffer",
     "crates/proto-ssh",
     "crates/ssh-testserver",
     "crates/session",
@@ -20,6 +21,7 @@ publish = false
 halo-core-model = { path = "crates/core-model" }
 halo-core-vault = { path = "crates/core-vault" }
 halo-core-store = { path = "crates/core-store" }
+halo-framebuffer = { path = "crates/framebuffer" }
 halo-proto-ssh = { path = "crates/proto-ssh" }
 halo-ssh-testserver = { path = "crates/ssh-testserver" }
 halo-session = { path = "crates/session" }
@@ -41,3 +43,4 @@ tempfile = "3"
 # ring only: no aws-lc or OpenSSL anywhere (spec §2).
 russh = { version = "0.64.1", default-features = false, features = ["ring", "rsa", "flate2"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+libc = "0.2"

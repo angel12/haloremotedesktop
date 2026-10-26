@@ -1108,6 +1108,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-framebuffer"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "halo-proto-ssh"
 version = "0.1.0"
 dependencies = [
