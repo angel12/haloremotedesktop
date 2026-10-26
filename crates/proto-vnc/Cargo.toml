@@ -13,5 +13,6 @@ num-bigint.workspace = true
 md-5.workspace = true
 aes.workspace = true
 des.workspace = true
+flate2.workspace = true
 rand.workspace = true
 zeroize.workspace = true

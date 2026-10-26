@@ -1153,6 +1153,7 @@ version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "des 0.8.1",
+ "flate2",
  "halo-framebuffer",
  "md-5",
  "num-bigint 0.4.8",
