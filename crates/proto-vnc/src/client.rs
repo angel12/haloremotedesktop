@@ -14,16 +14,19 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tokio::time::{timeout, timeout_at, Instant};
+use zeroize::Zeroizing;
 
-use crate::auth::{ard_response, vnc_response, ArdChallenge, AuthError};
+use crate::auth::{ard_response, vnc_response, ArdChallenge, AuthError, MAX_ARD_KEY_LEN};
 use crate::decode::{cursor_len, cursor_rgba, raw_len, ZrleDecoder};
 use crate::messages as m;
 use crate::VncError;
 
 /// Largest message body the client accepts (cut text, a ZRLE rectangle).
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
-/// Largest key the type-30 sign-in accepts (macOS uses 512 bytes).
-const MAX_ARD_KEY: usize = 1024;
+/// Largest desktop width or height the client accepts from a server.
+pub const MAX_DIMENSION: u32 = 16384;
+/// Largest cursor width or height the client accepts.
+pub const MAX_CURSOR: u32 = 256;
 
 #[derive(Debug, Clone)]
 pub struct ConnectParams {
@@ -208,7 +211,7 @@ impl Handshake {
             s.write_all(&[m::SEC_ARD]).await?;
             let generator = s.read_u16().await?;
             let key_len = usize::from(s.read_u16().await?);
-            if key_len == 0 || key_len > MAX_ARD_KEY {
+            if key_len == 0 || key_len > MAX_ARD_KEY_LEN {
                 return Err(VncError::Protocol("bad key length".into()));
             }
             let mut prime = vec![0u8; key_len];
@@ -221,10 +224,15 @@ impl Handshake {
                 prime,
                 server_pub,
             };
-            let reply = ard_response(&ch, user, password).map_err(|e| match e {
-                AuthError::TooLong => VncError::AuthFailed(e.to_string()),
-                AuthError::BadChallenge => VncError::Protocol(e.to_string()),
-            })?;
+            let user = user.to_owned();
+            let password = Zeroizing::new(password.to_owned());
+            let reply = tokio::task::spawn_blocking(move || ard_response(&ch, &user, &password))
+                .await
+                .map_err(|_| VncError::Lost)?
+                .map_err(|e| match e {
+                    AuthError::TooLong => VncError::AuthFailed(e.to_string()),
+                    AuthError::BadChallenge => VncError::Protocol(e.to_string()),
+                })?;
             s.write_all(&reply).await?;
             Ok(())
         })
@@ -242,6 +250,9 @@ impl Handshake {
             }
             s.write_all(&[1]).await?; // shared
             let (w, h) = (s.read_u16().await?, s.read_u16().await?);
+            if u32::from(w) > MAX_DIMENSION || u32::from(h) > MAX_DIMENSION {
+                return Err(VncError::Protocol("desktop too large".into()));
+            }
             let mut pf = [0u8; 16];
             s.read_exact(&mut pf).await?;
             Ok((w, h, read_reason(s).await?))
@@ -512,6 +523,9 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
             cx.fb.write(|p| p.put_bgrx(rect, &px));
         }
         m::ENC_CURSOR => {
+            if w > MAX_CURSOR || h > MAX_CURSOR {
+                return Err(VncError::Protocol("cursor too large".into()));
+            }
             let mut data = vec![0u8; cursor_len(w as usize, h as usize)];
             rd.read_exact(&mut data).await?;
             let (pixels, mask) = data.split_at(w as usize * h as usize * 4);
@@ -524,7 +538,7 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
                 rgba,
             });
         }
-        m::ENC_DESKTOP_SIZE => return Ok(resize(cx, w, h)),
+        m::ENC_DESKTOP_SIZE => return resize(cx, w, h),
         m::ENC_EXTENDED_DESKTOP_SIZE => {
             // x is the reason, y the status; then the screen layout.
             let screens = rd.read_u8().await?;
@@ -546,7 +560,7 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
                 }
             }
             if y == 0 {
-                return Ok(resize(cx, w, h));
+                return resize(cx, w, h);
             }
         }
         other => return Err(VncError::Protocol(format!("encoding {other}"))),
@@ -554,14 +568,17 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
     Ok(false)
 }
 
-fn resize(cx: &mut ReadCtx, w: u32, h: u32) -> bool {
+fn resize(cx: &mut ReadCtx, w: u32, h: u32) -> Result<bool, VncError> {
+    if w > MAX_DIMENSION || h > MAX_DIMENSION {
+        return Err(VncError::Protocol("desktop too large".into()));
+    }
     if cx.fb.size() == (w, h) || w == 0 || h == 0 {
-        return false;
+        return Ok(false);
     }
     cx.fb.resize(w, h);
     let _ = cx.events.send(VncEvent::Resized {
         width: w,
         height: h,
     });
-    true
+    Ok(true)
 }

@@ -3,6 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
 use halo_framebuffer::Framebuffer;
 use halo_proto_vnc::messages::{self as m, PixelFormat};
 use halo_proto_vnc::{connect, ConnectParams, VncError, VncEvent, VncReader, VncWriter};
@@ -247,4 +250,73 @@ async fn a_dropped_connection_is_lost_and_close_ends_it() {
     writer.close();
     let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
     assert_eq!(e, VncEvent::Lost(VncError::Lost));
+}
+
+/// A fake server that does the 3.8 handshake with security type 1, sends a
+/// ServerInit of `w` x `h`, and then runs `after` on the socket.
+async fn fake_server<F, Fut>(w: u16, h: u16, after: F) -> u16
+where
+    F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).await.unwrap();
+        s.write_all(&[1, m::SEC_NONE]).await.unwrap();
+        let mut ty = [0u8; 1];
+        s.read_exact(&mut ty).await.unwrap();
+        s.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let mut shared = [0u8; 1];
+        s.read_exact(&mut shared).await.unwrap();
+        let mut init = Vec::new();
+        init.extend_from_slice(&w.to_be_bytes());
+        init.extend_from_slice(&h.to_be_bytes());
+        init.extend_from_slice(&[0u8; 16]);
+        init.extend_from_slice(&1u32.to_be_bytes());
+        init.push(b'x');
+        s.write_all(&init).await.unwrap();
+        after(s).await;
+    });
+    port
+}
+
+#[tokio::test]
+async fn an_oversized_desktop_in_server_init_is_rejected() {
+    let port = fake_server(16385, 1, |_s| async {}).await;
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    assert_eq!(
+        hs.auth_none().await.err(),
+        Some(VncError::Protocol("desktop too large".into()))
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_cursor_ends_the_connection() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        // One FramebufferUpdate with one 257x1 cursor rectangle.
+        let mut u = vec![0u8, 0, 0, 1];
+        u.extend_from_slice(&[0, 0, 0, 0, 1, 1, 0, 1]);
+        u.extend_from_slice(&m::ENC_CURSOR.to_be_bytes());
+        s.write_all(&u).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert_eq!(
+        e,
+        VncEvent::Lost(VncError::Protocol("cursor too large".into()))
+    );
 }
