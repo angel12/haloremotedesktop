@@ -6,13 +6,16 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
-use crate::events::{CloseReason, NetworkKind, SessionEvent, SessionState, TermSize};
+use crate::events::{CloseReason, InputEvent, NetworkKind, SessionEvent, SessionState, TermSize};
 use crate::prompts::Prompts;
 use crate::queue::EventQueue;
 
 pub(crate) enum Command {
     Send(Vec<u8>),
     Resize(TermSize),
+    Input(InputEvent),
+    Clipboard(String),
+    RequestSize(u32, u32),
     /// Skip the current backoff wait.
     Reconnect,
     Close,
@@ -58,6 +61,9 @@ enum End {
 enum WriteOp {
     Write(Vec<u8>),
     Resize(TermSize),
+    Input(InputEvent),
+    Clipboard(String),
+    RequestSize(u32, u32),
     Close,
 }
 
@@ -77,6 +83,9 @@ impl WriterTask {
                 match op {
                     WriteOp::Write(bytes) => writer.write(bytes).await,
                     WriteOp::Resize(size) => writer.resize(size).await,
+                    WriteOp::Input(event) => writer.input(event).await,
+                    WriteOp::Clipboard(text) => writer.send_clipboard(text).await,
+                    WriteOp::RequestSize(w, h) => writer.request_size(w, h).await,
                     WriteOp::Close => return writer.close().await,
                 }
             }
@@ -107,6 +116,24 @@ struct Ctl<'a> {
     cmds: &'a mut mpsc::UnboundedReceiver<Command>,
     network: &'a mut watch::Receiver<u64>,
     size: TermSize,
+    /// The last remote desktop size asked for; asked again after a reconnect.
+    wanted: Option<(u32, u32)>,
+}
+
+impl Ctl<'_> {
+    /// A command while not connected: sizes are kept for the next connection;
+    /// input, clipboard and Reconnect mean nothing yet.
+    fn remember(&mut self, cmd: Command) {
+        match cmd {
+            Command::Resize(size) => self.size = size,
+            Command::RequestSize(w, h) => self.wanted = Some((w, h)),
+            Command::Send(_)
+            | Command::Input(_)
+            | Command::Clipboard(_)
+            | Command::Reconnect
+            | Command::Close => {}
+        }
+    }
 }
 
 /// The session task: connect, relay, reconnect, until closed.
@@ -122,6 +149,7 @@ pub(crate) async fn run<D: Driver>(
         cmds: &mut cmds,
         network: &mut network,
         size,
+        wanted: None,
     };
     let events = &shared.events;
     events.push(SessionEvent::State(SessionState::Connecting));
@@ -185,8 +213,7 @@ async fn connect_once<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>, reconnect: b
                 r = &mut attempt => break r,
                 cmd = ctl.cmds.recv() => match cmd {
                     None | Some(Command::Close) => return Step::UserClosed,
-                    Some(Command::Resize(size)) => ctl.size = size,
-                    Some(Command::Send(_) | Command::Reconnect) => {}
+                    Some(cmd) => ctl.remember(cmd),
                 },
             }
         }
@@ -196,6 +223,9 @@ async fn connect_once<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>, reconnect: b
             let writer = WriterTask::spawn(writer);
             if ctl.size != used {
                 writer.send(WriteOp::Resize(ctl.size));
+            }
+            if let Some((w, h)) = ctl.wanted {
+                writer.send(WriteOp::RequestSize(w, h));
             }
             Step::Ready(reader, writer)
         }
@@ -212,6 +242,7 @@ async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>)
                 ReadEvent::Data(bytes) => ctl.shared.events.push_output(&bytes),
                 ReadEvent::Exited(status) => return End::Exited(status),
                 ReadEvent::Lost => return End::Lost,
+                ReadEvent::Event(e) => ctl.shared.events.push(e),
             },
             _ = ctl.shared.events.wait_for_room(), if !room => {}
             cmd = ctl.cmds.recv() => match cmd {
@@ -220,6 +251,12 @@ async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>)
                 Some(Command::Resize(size)) => {
                     ctl.size = size;
                     writer.send(WriteOp::Resize(size));
+                }
+                Some(Command::Input(event)) => writer.send(WriteOp::Input(event)),
+                Some(Command::Clipboard(text)) => writer.send(WriteOp::Clipboard(text)),
+                Some(Command::RequestSize(w, h)) => {
+                    ctl.wanted = Some((w, h));
+                    writer.send(WriteOp::RequestSize(w, h));
                 }
                 Some(Command::Reconnect) => {}
             },
@@ -256,8 +293,7 @@ async fn reconnect<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>) -> Step<D> {
                 cmd = ctl.cmds.recv() => match cmd {
                     None | Some(Command::Close) => return Step::UserClosed,
                     Some(Command::Reconnect) => break,
-                    Some(Command::Resize(size)) => ctl.size = size,
-                    Some(Command::Send(_)) => {}
+                    Some(cmd) => ctl.remember(cmd),
                 },
             }
         }

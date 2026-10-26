@@ -12,8 +12,8 @@ mod ssh;
 
 pub use driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 pub use events::{
-    CloseReason, CredentialAnswer, CredentialPromptKind, KbdQuestion, NetworkKind, PromptReason,
-    SessionEvent, SessionState, TermSize, TrustKind,
+    CloseReason, CredentialAnswer, CredentialPromptKind, InputEvent, InsecureKind, KbdQuestion,
+    MouseButton, NetworkKind, PromptReason, SessionEvent, SessionState, TermSize, TrustKind,
 };
 pub use machine::{BACKOFF_SECS, GIVE_UP_AFTER};
 pub use manager::{SessionHandle, SessionManager};

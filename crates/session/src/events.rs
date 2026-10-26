@@ -59,8 +59,62 @@ pub enum TrustKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialPromptKind {
-    UsernamePassword { username_hint: Option<String> },
-    KeyPassphrase { key_name: String },
+    UsernamePassword {
+        username_hint: Option<String>,
+    },
+    KeyPassphrase {
+        key_name: String,
+    },
+    /// A password with no user name (VNC). `max_len`: only that many bytes count.
+    PasswordOnly {
+        max_len: Option<u8>,
+    },
+}
+
+/// Why a connection needs the user's one-time approval before it goes ahead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InsecureKind {
+    /// The protocol doesn't encrypt the session.
+    Unencrypted,
+    /// The server doesn't ask for a password.
+    NoPassword,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    Back,
+    Forward,
+}
+
+/// Input for a graphical session, in protocol-neutral terms.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputEvent {
+    /// A USB HID usage (page 7).
+    Key {
+        usage: u32,
+        down: bool,
+    },
+    /// Typed text (software keyboard, dictation, paste-as-keys).
+    Text {
+        text: String,
+    },
+    /// In framebuffer pixels.
+    PointerMove {
+        x: u32,
+        y: u32,
+    },
+    Button {
+        button: MouseButton,
+        down: bool,
+    },
+    /// In points; positive `dy` scrolls down.
+    Scroll {
+        dx: f32,
+        dy: f32,
+    },
 }
 
 pub use halo_proto_ssh::PromptReason;
@@ -100,6 +154,32 @@ pub enum SessionEvent {
         instructions: String,
         prompts: Vec<KbdQuestion>,
     },
+    /// Asks to go ahead with an unencrypted or passwordless connection;
+    /// answered with `answer_trust`.
+    InsecurePrompt {
+        prompt_id: u64,
+        host: String,
+        port: u16,
+        kind: InsecureKind,
+    },
+    /// The remote desktop has a new size (and the framebuffer a new epoch).
+    DesktopResized {
+        width: u32,
+        height: u32,
+    },
+    /// The remote cursor's shape as straight RGBA; empty to hide it.
+    Cursor {
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        rgba: Vec<u8>,
+    },
+    /// The remote clipboard changed.
+    Clipboard {
+        text: String,
+    },
+    Bell,
     Closed(CloseReason),
     /// A non-fatal message for the user, shown as a banner. Never contains secrets.
     Notice {

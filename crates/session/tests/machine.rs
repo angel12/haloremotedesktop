@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use halo_session::{
-    CloseReason, ConnectCtx, ConnectError, Driver, NetworkKind, ReadEvent, Reader, SessionEvent,
-    SessionHandle, SessionManager, SessionState, TermSize, TrustKind, TrustRequest, Writer,
+    CloseReason, ConnectCtx, ConnectError, Driver, InputEvent, MouseButton, NetworkKind, ReadEvent,
+    Reader, SessionEvent, SessionHandle, SessionManager, SessionState, TermSize, TrustKind,
+    TrustRequest, Writer,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{timeout, Instant};
@@ -149,6 +150,22 @@ impl Writer for FakeWriter {
 
     async fn close(&mut self) {
         self.0.log.lock().unwrap().push("close".into());
+    }
+
+    async fn input(&mut self, event: InputEvent) {
+        self.0.log.lock().unwrap().push(format!("input {event:?}"));
+    }
+
+    async fn send_clipboard(&mut self, text: String) {
+        self.0.log.lock().unwrap().push(format!("clipboard {text}"));
+    }
+
+    async fn request_size(&mut self, width: u32, height: u32) {
+        self.0
+            .log
+            .lock()
+            .unwrap()
+            .push(format!("size {width}x{height}"));
     }
 }
 
@@ -605,4 +622,65 @@ async fn a_lost_connection_during_a_stuck_write_still_reconnects() {
         "{log:?}"
     );
     assert!(!log.iter().any(|l| l == "write paste"), "{log:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn graphical_input_and_events_are_relayed() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    let resized = SessionEvent::DesktopResized {
+        width: 1440,
+        height: 900,
+    };
+    world.feed(ReadEvent::Event(resized.clone()));
+    assert_eq!(h.next_event().await, resized);
+    h.input(InputEvent::Button {
+        button: MouseButton::Left,
+        down: true,
+    });
+    h.send_clipboard("copied".into());
+    h.request_size(1280, 800);
+    settle().await;
+    assert_eq!(
+        world.log()[1..],
+        [
+            "input Button { button: Left, down: true }",
+            "clipboard copied",
+            "size 1280x800",
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_requested_size_is_asked_again_after_a_reconnect() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok, Attempt::Ok]);
+    let h = open(&m, &world);
+    // Asked before the first connection is up: sent once it is.
+    h.request_size(800, 600);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::Lost);
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::State(SessionState::Reconnecting { .. })
+    ));
+    h.request_size(1024, 768);
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::Reconnected { .. }
+    ));
+    settle().await;
+    assert_eq!(
+        world.log(),
+        vec![
+            "connect 80x24 reconnect=false",
+            "size 800x600",
+            "connect 80x24 reconnect=true",
+            "size 1024x768",
+        ]
+    );
 }

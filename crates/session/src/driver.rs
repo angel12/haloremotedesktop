@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::events::{CloseReason, NetworkKind, TermSize};
+use crate::events::{CloseReason, InputEvent, NetworkKind, SessionEvent, TermSize};
 use crate::prompts::Prompts;
 use crate::queue::EventQueue;
 
@@ -43,6 +43,8 @@ pub enum ReadEvent {
     Exited(Option<u32>),
     /// The connection dropped.
     Lost,
+    /// Anything else for the UI (graphical sessions: size, cursor, clipboard, bell).
+    Event(SessionEvent),
 }
 
 /// What a connect attempt may use.
@@ -77,6 +79,21 @@ pub trait Writer: Send + 'static {
     fn write(&mut self, data: Vec<u8>) -> impl Future<Output = ()> + Send;
     fn resize(&mut self, size: TermSize) -> impl Future<Output = ()> + Send;
     fn close(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// Graphical sessions: keyboard and pointer input.
+    fn input(&mut self, _event: InputEvent) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Graphical sessions: the local clipboard, sent to the remote.
+    fn send_clipboard(&mut self, _text: String) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Graphical sessions: ask the remote desktop to take this size in pixels.
+    fn request_size(&mut self, _width: u32, _height: u32) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 #[cfg(test)]

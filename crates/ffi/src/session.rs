@@ -50,8 +50,22 @@ pub enum TrustKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum CredentialPromptKind {
-    UsernamePassword { username_hint: Option<String> },
-    KeyPassphrase { key_name: String },
+    UsernamePassword {
+        username_hint: Option<String>,
+    },
+    KeyPassphrase {
+        key_name: String,
+    },
+    /// A password with no user name (VNC). Only `max_len` bytes count, if set.
+    PasswordOnly {
+        max_len: Option<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InsecureKind {
+    Unencrypted,
+    NoPassword,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -106,6 +120,31 @@ pub enum SessionEvent {
     Notice {
         message: String,
     },
+    /// Go ahead with an unencrypted or passwordless connection? Answer with `answer_trust`.
+    InsecurePrompt {
+        prompt_id: u64,
+        host: String,
+        port: u16,
+        kind: InsecureKind,
+    },
+    /// The remote desktop has a new size; the framebuffer has a new epoch.
+    DesktopResized {
+        width: u32,
+        height: u32,
+    },
+    /// The remote cursor as straight RGBA; empty `rgba` hides it.
+    Cursor {
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        rgba: Vec<u8>,
+    },
+    /// The remote clipboard changed.
+    Clipboard {
+        text: String,
+    },
+    Bell,
 }
 
 /// The user's answer to a credential prompt. For a key passphrase, `username` is ignored.
@@ -213,6 +252,9 @@ impl From<hs::SessionEvent> for SessionEvent {
                     hs::CredentialPromptKind::KeyPassphrase { key_name } => {
                         CredentialPromptKind::KeyPassphrase { key_name }
                     }
+                    hs::CredentialPromptKind::PasswordOnly { max_len } => {
+                        CredentialPromptKind::PasswordOnly { max_len }
+                    }
                 },
                 reason: match reason {
                     hs::PromptReason::Missing => PromptReason::Missing,
@@ -242,6 +284,38 @@ impl From<hs::SessionEvent> for SessionEvent {
                 reason: reason.into(),
             },
             hs::SessionEvent::Notice { message } => Self::Notice { message },
+            hs::SessionEvent::InsecurePrompt {
+                prompt_id,
+                host,
+                port,
+                kind,
+            } => Self::InsecurePrompt {
+                prompt_id,
+                host,
+                port,
+                kind: match kind {
+                    hs::InsecureKind::Unencrypted => InsecureKind::Unencrypted,
+                    hs::InsecureKind::NoPassword => InsecureKind::NoPassword,
+                },
+            },
+            hs::SessionEvent::DesktopResized { width, height } => {
+                Self::DesktopResized { width, height }
+            }
+            hs::SessionEvent::Cursor {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            } => Self::Cursor {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            },
+            hs::SessionEvent::Clipboard { text } => Self::Clipboard { text },
+            hs::SessionEvent::Bell => Self::Bell,
         }
     }
 }
