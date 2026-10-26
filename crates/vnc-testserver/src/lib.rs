@@ -1,0 +1,457 @@
+//! A scriptable RFB server for tests. TEST-ONLY: fixed passwords, a generated
+//! test pattern, and nothing from the real screen.
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use halo_proto_vnc::auth::{ard_server_open, vnc_response, ArdChallenge};
+use halo_proto_vnc::decode::ZrleEncoder;
+use halo_proto_vnc::messages::{self as m, PixelFormat};
+use num_bigint::{BigUint, RandBigInt};
+use rand::RngCore;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+
+#[derive(Debug, Clone)]
+pub struct TestVncConfig {
+    /// Announce Apple's `RFB 003.889` instead of `RFB 003.008`.
+    pub apple_version: bool,
+    /// Offered security types, in order.
+    pub security: Vec<u8>,
+    pub ard_user: String,
+    pub ard_password: String,
+    pub vnc_password: String,
+    /// Bytes in the type-30 prime (macOS uses 512; tests use less for speed).
+    pub ard_key_len: usize,
+    pub width: u16,
+    pub height: u16,
+    pub extended_desktop_size: bool,
+    pub name: String,
+}
+
+impl Default for TestVncConfig {
+    fn default() -> Self {
+        Self {
+            apple_version: false,
+            security: vec![m::SEC_ARD, m::SEC_VNC],
+            ard_user: "halo".into(),
+            ard_password: "halo-test".into(),
+            vnc_password: "halotest".into(),
+            ard_key_len: 128,
+            width: 320,
+            height: 200,
+            extended_desktop_size: true,
+            name: "Halo test".into(),
+        }
+    }
+}
+
+/// What clients sent, for assertions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VncLog {
+    pub connections: u32,
+    pub chosen_security: Vec<u8>,
+    pub signed_in: u32,
+    pub pixel_format: Option<PixelFormat>,
+    pub encodings: Vec<i32>,
+    pub keys: Vec<(bool, u32)>,
+    pub pointer: Vec<(u8, u16, u16)>,
+    pub cut_text: Vec<String>,
+    pub size_requests: Vec<(u16, u16)>,
+    pub updates_sent: u32,
+}
+
+/// The test pattern: B = x, G = y, R = x ^ y (low bytes), as BGRX.
+pub fn pattern(w: u16, h: u16) -> Vec<u8> {
+    let mut px = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+    for y in 0..h {
+        for x in 0..w {
+            px.extend_from_slice(&[x as u8, y as u8, (x ^ y) as u8, 0]);
+        }
+    }
+    px
+}
+
+struct Frame {
+    w: u16,
+    h: u16,
+    pixels: Vec<u8>,
+}
+
+enum Push {
+    Request(bool),
+    Changed,
+    Clipboard(String),
+    /// ExtendedDesktopSize reply to a SetDesktopSize: reason 1, `status`.
+    Resized(u32),
+}
+
+struct State {
+    config: TestVncConfig,
+    frame: Mutex<Frame>,
+    accepting: AtomicBool,
+    sessions: Mutex<Vec<(AbortHandle, mpsc::UnboundedSender<Push>)>>,
+    log: Mutex<VncLog>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl State {
+    fn notify_all(&self, make: impl Fn() -> Push) {
+        lock(&self.sessions).retain(|(_, tx)| tx.send(make()).is_ok());
+    }
+}
+
+pub struct TestVncServer {
+    port: u16,
+    state: Arc<State>,
+    accept_loop: AbortHandle,
+}
+
+impl Drop for TestVncServer {
+    fn drop(&mut self) {
+        self.accept_loop.abort();
+        self.drop_connections();
+    }
+}
+
+impl TestVncServer {
+    pub async fn start(config: TestVncConfig) -> TestVncServer {
+        Self::start_on("127.0.0.1:0", config)
+            .await
+            .expect("bind a local port")
+    }
+
+    pub async fn start_on(addr: &str, config: TestVncConfig) -> std::io::Result<TestVncServer> {
+        let listener = TcpListener::bind(addr).await?;
+        let port = listener.local_addr()?.port();
+        let frame = Frame {
+            w: config.width,
+            h: config.height,
+            pixels: pattern(config.width, config.height),
+        };
+        let state = Arc::new(State {
+            config,
+            frame: Mutex::new(frame),
+            accepting: AtomicBool::new(true),
+            sessions: Mutex::new(Vec::new()),
+            log: Mutex::new(VncLog::default()),
+        });
+        let accept_state = state.clone();
+        let accept_loop = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if !accept_state.accepting.load(Ordering::SeqCst) {
+                    drop(stream);
+                    continue;
+                }
+                lock(&accept_state.log).connections += 1;
+                // A pipe the server can cut, so tests can simulate a lost network.
+                let (ours, theirs) = tokio::io::duplex(256 * 1024);
+                let pipe = tokio::spawn(async move {
+                    let (mut tcp, mut ours) = (stream, ours);
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ours).await;
+                });
+                let (tx, rx) = mpsc::unbounded_channel();
+                lock(&accept_state.sessions).push((pipe.abort_handle(), tx.clone()));
+                tokio::spawn(serve(accept_state.clone(), theirs, tx, rx));
+            }
+        })
+        .abort_handle();
+        Ok(TestVncServer {
+            port,
+            state,
+            accept_loop,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn log(&self) -> VncLog {
+        lock(&self.state.log).clone()
+    }
+
+    /// The current frame as BGRX (alpha bytes are 0).
+    pub fn frame(&self) -> (u16, u16, Vec<u8>) {
+        let f = lock(&self.state.frame);
+        (f.w, f.h, f.pixels.clone())
+    }
+
+    /// Paints a rectangle and tells every client the screen changed.
+    pub fn fill(&self, x: u16, y: u16, w: u16, h: u16, bgr: [u8; 3]) {
+        {
+            let mut f = lock(&self.state.frame);
+            let fw = usize::from(f.w);
+            for row in y..(y + h).min(f.h) {
+                for col in x..(x + w).min(f.w) {
+                    let i = (usize::from(row) * fw + usize::from(col)) * 4;
+                    f.pixels[i..i + 3].copy_from_slice(&bgr);
+                }
+            }
+        }
+        self.state.notify_all(|| Push::Changed);
+    }
+
+    pub fn send_clipboard(&self, text: &str) {
+        let text = text.to_owned();
+        self.state.notify_all(|| Push::Clipboard(text.clone()));
+    }
+
+    pub fn set_accepting(&self, accepting: bool) {
+        self.state.accepting.store(accepting, Ordering::SeqCst);
+    }
+
+    /// Cuts every live connection: clients see their TCP stream end.
+    pub fn drop_connections(&self) {
+        for (pipe, _) in lock(&self.state.sessions).drain(..) {
+            pipe.abort();
+        }
+    }
+}
+
+async fn serve(
+    state: Arc<State>,
+    stream: DuplexStream,
+    tx: mpsc::UnboundedSender<Push>,
+    rx: mpsc::UnboundedReceiver<Push>,
+) {
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    if handshake(&state, &mut rd, &mut wr).await.is_err() {
+        return;
+    }
+    let encodings = Arc::new(Mutex::new(Vec::new()));
+    tokio::spawn(writer(state.clone(), wr, rx, encodings.clone()));
+    let _ = reader(&state, &mut rd, &tx, &encodings).await;
+}
+
+async fn handshake(
+    state: &State,
+    rd: &mut ReadHalf<DuplexStream>,
+    wr: &mut WriteHalf<DuplexStream>,
+) -> std::io::Result<()> {
+    let config = &state.config;
+    let version: &[u8] = if config.apple_version {
+        b"RFB 003.889\n"
+    } else {
+        b"RFB 003.008\n"
+    };
+    wr.write_all(version).await?;
+    let mut client_version = [0u8; 12];
+    rd.read_exact(&mut client_version).await?;
+    if &client_version != b"RFB 003.008\n" {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut offer = vec![config.security.len() as u8];
+    offer.extend_from_slice(&config.security);
+    wr.write_all(&offer).await?;
+    let chosen = rd.read_u8().await?;
+    lock(&state.log).chosen_security.push(chosen);
+    let ok = match chosen {
+        m::SEC_NONE if config.security.contains(&m::SEC_NONE) => true,
+        m::SEC_VNC if config.security.contains(&m::SEC_VNC) => {
+            let mut challenge = [0u8; 16];
+            rand::rngs::OsRng.fill_bytes(&mut challenge);
+            wr.write_all(&challenge).await?;
+            let mut reply = [0u8; 16];
+            rd.read_exact(&mut reply).await?;
+            reply == vnc_response(&challenge, &config.vnc_password)
+        }
+        m::SEC_ARD if config.security.contains(&m::SEC_ARD) => {
+            let len = config.ard_key_len;
+            let prime = vec![0xffu8; len];
+            let p = BigUint::from_bytes_be(&prime);
+            let b = rand::rngs::OsRng.gen_biguint_below(&p);
+            let server_pub = BigUint::from(2u8).modpow(&b, &p).to_bytes_be();
+            let mut padded = vec![0u8; len - server_pub.len()];
+            padded.extend_from_slice(&server_pub);
+            let mut msg = 2u16.to_be_bytes().to_vec();
+            msg.extend_from_slice(&(len as u16).to_be_bytes());
+            msg.extend_from_slice(&prime);
+            msg.extend_from_slice(&padded);
+            wr.write_all(&msg).await?;
+            let mut reply = vec![0u8; 128 + len];
+            rd.read_exact(&mut reply).await?;
+            let ch = ArdChallenge {
+                generator: 2,
+                key_len: len,
+                prime,
+                server_pub: padded,
+            };
+            ard_server_open(&ch, &b, &reply)
+                .is_ok_and(|(u, p)| u == config.ard_user && p == config.ard_password)
+        }
+        _ => return Err(std::io::ErrorKind::InvalidData.into()),
+    };
+    if !ok {
+        let reason = b"Authentication failed";
+        let mut msg = 1u32.to_be_bytes().to_vec();
+        msg.extend_from_slice(&(reason.len() as u32).to_be_bytes());
+        msg.extend_from_slice(reason);
+        wr.write_all(&msg).await?;
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    wr.write_all(&0u32.to_be_bytes()).await?;
+    lock(&state.log).signed_in += 1;
+    let _shared = rd.read_u8().await?;
+    let (w, h) = {
+        let f = lock(&state.frame);
+        (f.w, f.h)
+    };
+    wr.write_all(&m::server_init(w, h, &PixelFormat::BGRX, &config.name))
+        .await?;
+    Ok(())
+}
+
+async fn reader(
+    state: &State,
+    rd: &mut ReadHalf<DuplexStream>,
+    tx: &mpsc::UnboundedSender<Push>,
+    encodings: &Mutex<Vec<i32>>,
+) -> std::io::Result<()> {
+    loop {
+        match rd.read_u8().await? {
+            m::C_SET_PIXEL_FORMAT => {
+                let mut b = [0u8; 19];
+                rd.read_exact(&mut b).await?;
+                let pf: [u8; 16] = b[3..].try_into().expect("16 bytes");
+                lock(&state.log).pixel_format = Some(PixelFormat::from_bytes(&pf));
+            }
+            m::C_SET_ENCODINGS => {
+                rd.read_u8().await?;
+                let n = rd.read_u16().await?;
+                let mut list = Vec::new();
+                for _ in 0..n {
+                    list.push(rd.read_i32().await?);
+                }
+                lock(&state.log).encodings = list.clone();
+                *lock(encodings) = list;
+            }
+            m::C_UPDATE_REQUEST => {
+                let incremental = rd.read_u8().await? != 0;
+                let mut b = [0u8; 8];
+                rd.read_exact(&mut b).await?;
+                let _ = tx.send(Push::Request(incremental));
+            }
+            m::C_KEY => {
+                let down = rd.read_u8().await? != 0;
+                rd.read_u16().await?;
+                let sym = rd.read_u32().await?;
+                lock(&state.log).keys.push((down, sym));
+            }
+            m::C_POINTER => {
+                let mask = rd.read_u8().await?;
+                let (x, y) = (rd.read_u16().await?, rd.read_u16().await?);
+                lock(&state.log).pointer.push((mask, x, y));
+            }
+            m::C_CUT_TEXT => {
+                let mut pad = [0u8; 3];
+                rd.read_exact(&mut pad).await?;
+                let len = rd.read_u32().await? as usize;
+                let mut text = vec![0u8; len];
+                rd.read_exact(&mut text).await?;
+                lock(&state.log).cut_text.push(m::from_latin1(&text));
+            }
+            m::C_SET_DESKTOP_SIZE => {
+                rd.read_u8().await?;
+                let (w, h) = (rd.read_u16().await?, rd.read_u16().await?);
+                let screens = rd.read_u8().await?;
+                rd.read_u8().await?;
+                let mut s = vec![0u8; usize::from(screens) * 16];
+                rd.read_exact(&mut s).await?;
+                lock(&state.log).size_requests.push((w, h));
+                let ok = state.config.extended_desktop_size
+                    && (1..=8192).contains(&w)
+                    && (1..=8192).contains(&h);
+                if ok {
+                    let mut f = lock(&state.frame);
+                    *f = Frame {
+                        w,
+                        h,
+                        pixels: pattern(w, h),
+                    };
+                }
+                let _ = tx.send(Push::Resized(if ok { 0 } else { 1 }));
+            }
+            _ => return Err(std::io::ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+async fn writer(
+    state: Arc<State>,
+    mut wr: WriteHalf<DuplexStream>,
+    mut rx: mpsc::UnboundedReceiver<Push>,
+    encodings: Arc<Mutex<Vec<i32>>>,
+) -> std::io::Result<()> {
+    let mut zrle = ZrleEncoder::default();
+    let mut pending: Option<bool> = None;
+    let mut dirty = false;
+    let mut first = true;
+    let mut ext_status: Option<u32> = None;
+    while let Some(push) = rx.recv().await {
+        match push {
+            Push::Request(incremental) => pending = Some(incremental),
+            Push::Changed => dirty = true,
+            Push::Resized(status) => ext_status = Some(status),
+            Push::Clipboard(text) => {
+                wr.write_all(&m::server_cut_text(&text)).await?;
+                continue;
+            }
+        }
+        let Some(incremental) = pending else { continue };
+        if incremental && !dirty && !first && ext_status.is_none() {
+            continue;
+        }
+        let encs = lock(&encodings).clone();
+        let (w, h, pixels) = {
+            let f = lock(&state.frame);
+            (f.w, f.h, f.pixels.clone())
+        };
+        let mut rects: Vec<Vec<u8>> = Vec::new();
+        if first && encs.contains(&m::ENC_CURSOR) {
+            // A 2×2 cursor, hotspot (1, 1): white pixels, top-left one hidden.
+            let mut r = m::rect_header(1, 1, 2, 2, m::ENC_CURSOR);
+            r.extend_from_slice(&[255; 16]);
+            r.extend_from_slice(&[0b0100_0000, 0b1100_0000]);
+            rects.push(r);
+        }
+        let ext =
+            state.config.extended_desktop_size && encs.contains(&m::ENC_EXTENDED_DESKTOP_SIZE);
+        if ext && (first || ext_status.is_some()) {
+            let (reason, status) = match ext_status {
+                Some(s) => (1, s),
+                None => (0, 0),
+            };
+            let mut r = m::rect_header(reason, status as u16, w, h, m::ENC_EXTENDED_DESKTOP_SIZE);
+            r.extend_from_slice(&[1, 0, 0, 0]);
+            r.extend_from_slice(&m::screen(1, 0, 0, w, h, 0));
+            rects.push(r);
+        }
+        if encs.contains(&m::ENC_ZRLE) {
+            let mut r = m::rect_header(0, 0, w, h, m::ENC_ZRLE);
+            r.extend_from_slice(&zrle.encode(usize::from(w), usize::from(h), &pixels));
+            rects.push(r);
+        } else {
+            let mut r = m::rect_header(0, 0, w, h, m::ENC_RAW);
+            r.extend_from_slice(&pixels);
+            rects.push(r);
+        }
+        let mut msg = m::update_header(rects.len() as u16);
+        for r in rects {
+            msg.extend_from_slice(&r);
+        }
+        wr.write_all(&msg).await?;
+        lock(&state.log).updates_sent += 1;
+        pending = None;
+        dirty = false;
+        first = false;
+        ext_status = None;
+    }
+    Ok(())
+}

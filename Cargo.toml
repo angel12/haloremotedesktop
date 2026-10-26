@@ -8,6 +8,7 @@ members = [
     "crates/proto-ssh",
     "crates/proto-vnc",
     "crates/ssh-testserver",
+    "crates/vnc-testserver",
     "crates/session",
     "crates/ffi",
 ]
@@ -26,6 +27,7 @@ halo-framebuffer = { path = "crates/framebuffer" }
 halo-proto-ssh = { path = "crates/proto-ssh" }
 halo-proto-vnc = { path = "crates/proto-vnc" }
 halo-ssh-testserver = { path = "crates/ssh-testserver" }
+halo-vnc-testserver = { path = "crates/vnc-testserver" }
 halo-session = { path = "crates/session" }
 uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }
