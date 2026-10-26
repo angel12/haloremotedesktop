@@ -2,7 +2,8 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 
 use halo_core_model::{
-    CredRef, Credential, CredentialSecret, EffectiveSettings, Node, Origin, SecretText, Tree,
+    CredRef, Credential, CredentialSecret, EffectiveConnection, EffectiveSettings, Node, Origin,
+    SecretText, Tree,
 };
 use halo_session as hs;
 use halo_session::{EnvError, HostKeyInfo, SaveOffer, SshEnvironment, SshTarget, Typed};
@@ -375,7 +376,7 @@ impl SshSession {
 }
 
 /// The host that owns `endpoint`, if any.
-fn host_of(tree: &Tree, endpoint: Uuid) -> Option<Uuid> {
+pub(crate) fn host_of(tree: &Tree, endpoint: Uuid) -> Option<Uuid> {
     tree.iter()
         .find(|n| {
             n.as_host()
@@ -407,14 +408,14 @@ fn saved_credential(c: &Credential) -> hs::SavedCredential {
 
 /// A credential a prompt may update in place: one set on this host or
 /// connection, never one inherited from a folder.
-fn own_credential(origin: Origin, cred: CredRef) -> Option<Uuid> {
+pub(crate) fn own_credential(origin: Origin, cred: CredRef) -> Option<Uuid> {
     match (cred, origin) {
         (CredRef::Saved(id), Origin::Own | Origin::Host) => Some(id),
         _ => None,
     }
 }
 
-fn is_password(c: Option<&Credential>) -> bool {
+pub(crate) fn is_password(c: Option<&Credential>) -> bool {
     matches!(
         c.map(|c| &c.secret),
         Some(CredentialSecret::Password { .. })
@@ -425,24 +426,18 @@ fn is_key(c: Option<&Credential>) -> bool {
     matches!(c.map(|c| &c.secret), Some(CredentialSecret::SshKey { .. }))
 }
 
-/// Resolves one SSH connection into a session target. Runs under the core lock.
-fn resolve_target(
+/// A live connection's effective settings and its trimmed address.
+pub(crate) fn openable(
     tree: &Tree,
-    credentials: &std::collections::BTreeMap<Uuid, Credential>,
     host: Uuid,
     endpoint: Uuid,
-) -> Result<SshTarget, HaloError> {
+) -> Result<(EffectiveConnection, String), HaloError> {
     if !tree.is_live(host) {
         return Err(HaloError::invalid("This connection is in the Trash."));
     }
     let eff = tree
         .resolve(host, endpoint)
         .map_err(|_| HaloError::not_found())?;
-    let EffectiveSettings::Ssh(ssh) = &eff.settings else {
-        return Err(HaloError::invalid(
-            "Only SSH connections can be opened so far.",
-        ));
-    };
     let address = eff.address.value.trim().to_owned();
     if address.is_empty() {
         return Err(HaloError::new(
@@ -451,6 +446,20 @@ fn resolve_target(
             false,
         ));
     }
+    Ok((eff, address))
+}
+
+/// Resolves one SSH connection into a session target. Runs under the core lock.
+fn resolve_target(
+    tree: &Tree,
+    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    host: Uuid,
+    endpoint: Uuid,
+) -> Result<SshTarget, HaloError> {
+    let (eff, address) = openable(tree, host, endpoint)?;
+    let EffectiveSettings::Ssh(ssh) = &eff.settings else {
+        return Err(HaloError::invalid("This isn't an SSH connection."));
+    };
     let cred = match eff.credential.value {
         CredRef::Saved(id) => credentials.get(&id),
         _ => None,
@@ -490,7 +499,7 @@ impl CoreEnv {
     }
 }
 
-fn env_error(e: HaloError) -> EnvError {
+pub(crate) fn env_error(e: HaloError) -> EnvError {
     match e.kind() {
         ErrorKind::Locked => EnvError::Locked,
         _ => EnvError::Other(e.to_string()),
@@ -550,7 +559,7 @@ impl SshEnvironment for CoreEnv {
 /// - a key passphrase updates the host's or connection's own key credential.
 ///
 /// A folder's credential is never changed.
-fn save_typed(
+pub(crate) fn save_typed(
     repo: &mut halo_core_store::Repository,
     tree: &mut Tree,
     credentials: &mut std::collections::BTreeMap<Uuid, Credential>,
@@ -577,7 +586,11 @@ fn save_typed(
             }
             let credential = Credential {
                 id: Uuid::new_v4(),
-                name: format!("{username}@{}", eff.address.value.trim()),
+                name: if username.is_empty() {
+                    format!("Password for {}", eff.address.value.trim())
+                } else {
+                    format!("{username}@{}", eff.address.value.trim())
+                },
                 username,
                 domain: None,
                 secret: CredentialSecret::Password {
