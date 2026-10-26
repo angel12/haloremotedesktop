@@ -1,0 +1,32 @@
+865:public protocol GraphicalSessionProtocol: AnyObject, Sendable {
+883:    func framebufferHandle()  -> UInt64
+885:    func input(event: InputEvent) 
+900:    func requestSize(width: UInt32, height: UInt32) 
+902:    func sendClipboard(text: String) 
+908:open class GraphicalSession: GraphicalSessionProtocol, @unchecked Sendable {
+999:open func framebufferHandle() -> UInt64  {
+1008:open func input(event: InputEvent)  {try! rustCall() {
+1051:open func requestSize(width: UInt32, height: UInt32)  {try! rustCall() {
+1061:open func sendClipboard(text: String)  {try! rustCall() {
+1140:    func openGraphical(endpointId: String) throws  -> GraphicalSession
+1407:open func openGraphical(endpointId: String)throws  -> GraphicalSession  {
+3601:    case passwordOnly(maxLen: UInt8?
+3651:        case let .passwordOnly(maxLen):
+4255:public enum InputEvent: Equatable, Hashable {
+4272:    case button(button: MouseButton, down: Bool
+4287:extension InputEvent: Sendable {}
+4373:public enum InsecureKind: Equatable, Hashable {
+4385:extension InsecureKind: Sendable {}
+4439:public enum MouseButton: Equatable, Hashable {
+4454:extension MouseButton: Sendable {}
+5098:    case insecurePrompt(promptId: UInt64, host: String, port: UInt16, kind: InsecureKind
+5103:    case desktopResized(width: UInt32, height: UInt32
+5108:    case cursor(width: UInt32, height: UInt32, hotspotX: UInt32, hotspotY: UInt32, rgba: Data
+5113:    case clipboard(text: String
+5115:    case bell
+5173:        case 13: return .bell
+5235:        case let .insecurePrompt(promptId,host,port,kind):
+5243:        case let .desktopResized(width,height):
+5249:        case let .cursor(width,height,hotspotX,hotspotY,rgba):
+5258:        case let .clipboard(text):
+5263:        case .bell:

@@ -42,10 +42,10 @@ jobs:
           key: apple-${{ hashFiles('Cargo.lock') }}
       - name: Build XCFramework
         run: scripts/build-xcframework.sh
-      - name: Build test-sshd
+      - name: Build test-sshd and test-vncd
         run: |
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-          cargo build --locked -p halo-ssh-testserver --bin test-sshd
+          cargo build --locked -p halo-ssh-testserver --bin test-sshd -p halo-vnc-testserver --bin test-vncd
       - name: Start test-sshd
         # UI and session tests sign in to it on 127.0.0.1:2222 (the simulator shares this network).
         run: |

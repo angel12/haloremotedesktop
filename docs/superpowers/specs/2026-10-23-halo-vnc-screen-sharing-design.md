@@ -331,3 +331,21 @@ The `CloseReason` cases are reused:
   - UI tests, CI starting `test-vncd`, and the manual checklist.
 
 Each plan is written from code that has already been drafted and verified, then replayed task by task, as C1 and C2 were.
+
+## 13. Changes made while planning D1
+
+- **No `GraphicalDriver`.** `VncDriver::new(env, fb)` takes the session's `Arc<Framebuffer>`, and the FFI keeps the same `Arc` for `framebuffer_handle`. The `Driver` trait is unchanged: `Writer` gains default no-op `input`, `send_clipboard` and `request_size`, and `ReadEvent::Event` passes graphical events through to the UI.
+- **No initial size.** `open_graphical(endpoint_id)` takes no width or height. The framebuffer starts at 1×1 and takes the server's size at sign-in, and `DesktopResized` is the first event after `Connected`. The app then calls `request_size`. The session asks again after each reconnect, and the client holds a size asked for before the server has shown ExtendedDesktopSize support, sending it once support appears.
+- **TCP keepalive instead of a 30 s silence timeout.** An idle desktop legitimately sends nothing while a request is outstanding, so a dead connection is found by TCP keepalive (30 s idle, then 3 probes 10 s apart).
+- **Pointer coalescing moves to the app (D2).** Rust sends every `PointerMove` it gets; the app limits moves to 120 per second.
+- **Framebuffer API.** `write(|pixels| …)` with `put_bgrx`, `fill` and `copy_rect` replaces `write(batch)` and `copy_rect(src, dst)`. `lock(max)` returns the damage, replacing `take_damage`. There's no "UI waiting" flag, because each write holds the lock for one rectangle only.
+- **The C interface lives in `ffi`** (`crates/ffi/src/fb.rs`, header `crates/ffi/include/halo_fb.h`, added to the XCFramework's module map), so the `framebuffer` crate stays free of FFI concerns.
+- **`proto-vnc` layout.** The decoders are in one `decode.rs`, the handshake is in `client.rs`, and errors are in `error.rs`.
+- **Sign-in retries reconnect.** A VNC server closes the connection after a failed sign-in, so every retry opens a new connection, and no socket is held open while a prompt waits for the user.
+- **Declining an insecure prompt** closes with `TrustRejected`, as declining a host key does.
+- **View-only is enforced in Rust:** input and clipboard are dropped before they reach the writer. Screen Sharing has no view-only setting in the model, so it's VNC only.
+- **A saved VNC password** becomes a password credential named "Password for <address>" with an empty user name.
+- **`AuthFailed` doesn't carry the server's reason yet.** It moves to D2, with the UI that shows it.
+- **A clean server EOF counts as `Lost`.** RFB can't tell it apart from a dropped connection, so the session reconnects.
+- **Shift for software-keyboard text** (§8) isn't added yet; it comes in D3.
+- **Hardening limits.** The ARD key is at most 1024 bytes, and its Diffie-Hellman values are checked. The desktop is at most 16384 pixels per side. Cursors over 256 pixels per side are read and ignored. ZRLE inflation is bounded by the rectangle's worst case. Clipboard text from the server over 8 MiB is read and dropped. A type-2 (VNC) password comes only from the endpoint's own credential, never an inherited one. Passwords saved from a graphical session stay on the endpoint. Malformed data mid-session closes the session (`Internal`) instead of reconnecting.

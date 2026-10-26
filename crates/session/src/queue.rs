@@ -37,12 +37,29 @@ impl EventQueue {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Queues an event. A `Cursor` or `Clipboard` event replaces one of the
+    /// same kind that the UI hasn't taken yet (in place), so a server that
+    /// sends them faster than the UI pulls can't grow the queue.
     pub fn push(&self, event: SessionEvent) {
         let mut inner = self.lock();
         if inner.closed.is_some() {
             return;
         }
-        inner.events.push_back(event);
+        let pending = match &event {
+            SessionEvent::Cursor { .. } => inner
+                .events
+                .iter_mut()
+                .find(|e| matches!(e, SessionEvent::Cursor { .. })),
+            SessionEvent::Clipboard { .. } => inner
+                .events
+                .iter_mut()
+                .find(|e| matches!(e, SessionEvent::Clipboard { .. })),
+            _ => None,
+        };
+        match pending {
+            Some(slot) => *slot = event,
+            None => inner.events.push_back(event),
+        }
         drop(inner);
         self.ready.notify_one();
     }
@@ -202,6 +219,46 @@ mod tests {
             .expect("room after one pull")
             .unwrap();
         assert!(q.has_room());
+    }
+
+    fn cursor(width: u32) -> SessionEvent {
+        SessionEvent::Cursor {
+            width,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![0; 4],
+        }
+    }
+
+    fn clip(text: &str) -> SessionEvent {
+        SessionEvent::Clipboard { text: text.into() }
+    }
+
+    #[tokio::test]
+    async fn pending_cursor_and_clipboard_events_coalesce() {
+        let q = EventQueue::new();
+        q.push(cursor(1));
+        q.push(clip("a"));
+        q.push(SessionEvent::Bell);
+        for w in 2..=1000 {
+            q.push(cursor(w));
+            q.push(clip(&w.to_string()));
+        }
+        assert_eq!(q.next().await, cursor(1000));
+        assert_eq!(q.next().await, clip("1000"));
+        assert_eq!(q.next().await, SessionEvent::Bell);
+        // Once taken, a new one queues again.
+        q.push(cursor(7));
+        q.push(cursor(8));
+        q.push(SessionEvent::Bell);
+        assert_eq!(q.next().await, cursor(8));
+        assert_eq!(q.next().await, SessionEvent::Bell);
+        q.close(CloseReason::UserClosed);
+        assert_eq!(
+            q.next().await,
+            SessionEvent::Closed(CloseReason::UserClosed)
+        );
     }
 
     #[tokio::test]

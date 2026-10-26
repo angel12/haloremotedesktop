@@ -92,7 +92,7 @@ fn from_ssh(e: SshError) -> ConnectError {
 }
 
 /// "Halo couldn't <what>: <error>." with exactly one closing full stop.
-fn notice_text(what: &str, e: &EnvError) -> String {
+pub(crate) fn notice_text(what: &str, e: &EnvError) -> String {
     let reason = e.to_string();
     format!("Halo couldn't {what}: {}.", reason.trim_end_matches('.'))
 }

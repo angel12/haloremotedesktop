@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::protocol::Protocol;
+
 /// A server host key the user has trusted, keyed by `(host, port)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownHost {
@@ -48,6 +50,52 @@ impl KnownHost {
     }
 }
 
+/// What an [`InsecureAck`] acknowledges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsecureKind {
+    /// The session isn't encrypted (RFB after sign-in).
+    Unencrypted,
+    /// The VNC server asks for no password at all.
+    NoPassword,
+}
+
+/// The user accepted connecting to `(host, port)` despite `kind`. Asked once per
+/// server, like a trusted host key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsecureAck {
+    pub id: Uuid,
+    /// Normalized with [`KnownHost::normalize_host`].
+    pub host: String,
+    pub port: u16,
+    pub protocol: Protocol,
+    pub kind: InsecureKind,
+    pub added_at_ms: i64,
+}
+
+impl InsecureAck {
+    pub fn new(
+        host: &str,
+        port: u16,
+        protocol: Protocol,
+        kind: InsecureKind,
+        added_at_ms: i64,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            host: KnownHost::normalize_host(host),
+            port,
+            protocol,
+            kind,
+            added_at_ms,
+        }
+    }
+
+    pub fn matches(&self, host: &str, port: u16, kind: InsecureKind) -> bool {
+        self.port == port && self.kind == kind && self.host == KnownHost::normalize_host(host)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +125,23 @@ mod tests {
         let k = KnownHost::new("h", 22, "ssh-ed25519", "SHA256:abc", 7);
         let json = serde_json::to_string(&k).unwrap();
         assert_eq!(serde_json::from_str::<KnownHost>(&json).unwrap(), k);
+    }
+
+    #[test]
+    fn insecure_acks_match_on_host_port_and_kind() {
+        let a = InsecureAck::new(
+            " Mac-Mini ",
+            5900,
+            Protocol::ScreenSharing,
+            InsecureKind::Unencrypted,
+            1,
+        );
+        assert_eq!(a.host, "mac-mini");
+        assert!(a.matches("mac-mini", 5900, InsecureKind::Unencrypted));
+        assert!(!a.matches("mac-mini", 5900, InsecureKind::NoPassword));
+        assert!(!a.matches("mac-mini", 5901, InsecureKind::Unencrypted));
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(json.contains("\"kind\":\"unencrypted\""), "{json}");
+        assert_eq!(serde_json::from_str::<InsecureAck>(&json).unwrap(), a);
     }
 }

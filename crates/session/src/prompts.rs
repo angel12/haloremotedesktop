@@ -6,7 +6,8 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::events::{
-    CredentialAnswer, CredentialPromptKind, KbdQuestion, PromptReason, SessionEvent, TrustKind,
+    CredentialAnswer, CredentialPromptKind, InsecureKind, KbdQuestion, PromptReason, SessionEvent,
+    TrustKind,
 };
 use crate::queue::EventQueue;
 
@@ -89,6 +90,20 @@ impl Prompts {
             key_type: req.key_type,
             fingerprint: req.fingerprint,
             kind: req.kind,
+        });
+        rx.await.unwrap_or(false)
+    }
+
+    /// Asks to go ahead with an insecure connection. Answered like a trust
+    /// prompt; `false` if declined or the prompt went away.
+    pub async fn insecure(&self, host: String, port: u16, kind: InsecureKind) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let reg = self.register(Pending::Trust(tx));
+        self.queue.push(SessionEvent::InsecurePrompt {
+            prompt_id: reg.id,
+            host,
+            port,
+            kind,
         });
         rx.await.unwrap_or(false)
     }
@@ -246,6 +261,31 @@ mod tests {
         prompts.answer_kbd(prompt_id, Some(vec!["123".into()]));
         let answers = waiter.await.unwrap().unwrap();
         assert_eq!(answers[0].as_str(), "123");
+    }
+
+    #[tokio::test]
+    async fn an_insecure_prompt_is_answered_like_trust() {
+        let (queue, prompts) = setup();
+        let waiter = tokio::spawn({
+            let prompts = prompts.clone();
+            async move {
+                prompts
+                    .insecure("mac".into(), 5900, InsecureKind::Unencrypted)
+                    .await
+            }
+        });
+        let SessionEvent::InsecurePrompt {
+            prompt_id,
+            port,
+            kind,
+            ..
+        } = queue.next().await
+        else {
+            panic!("expected an insecure prompt");
+        };
+        assert_eq!((port, kind), (5900, InsecureKind::Unencrypted));
+        prompts.answer_trust(prompt_id, true);
+        assert!(waiter.await.unwrap());
     }
 
     #[tokio::test]

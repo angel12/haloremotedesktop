@@ -1,0 +1,398 @@
+//! The client against the in-process test server.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use halo_framebuffer::Framebuffer;
+use halo_proto_vnc::client::{MAX_BODY, MAX_CUT_TEXT};
+use halo_proto_vnc::messages::{self as m, PixelFormat};
+use halo_proto_vnc::{connect, ConnectParams, VncError, VncEvent, VncReader, VncWriter};
+use halo_vnc_testserver::{TestVncConfig, TestVncServer};
+
+fn params(server: &TestVncServer) -> ConnectParams {
+    ConnectParams::new("127.0.0.1", server.port())
+}
+
+async fn open(server: &TestVncServer, fb: &Arc<Framebuffer>) -> (VncReader, VncWriter) {
+    let hs = connect(&params(server)).await.unwrap();
+    let authed = hs.auth_vnc("halotest").await.unwrap();
+    authed.start(fb.clone())
+}
+
+/// True when the framebuffer shows the server's current frame.
+fn shows(fb: &Framebuffer, server: &TestVncServer) -> bool {
+    let (w, h, want) = server.frame();
+    if fb.size() != (u32::from(w), u32::from(h)) {
+        return false;
+    }
+    fb.write(|p| {
+        (0..u32::from(h)).all(|y| {
+            (0..u32::from(w)).all(|x| {
+                let i = (y as usize * usize::from(w) + x as usize) * 4;
+                p.pixel(x, y)[..3] == want[i..i + 3]
+            })
+        })
+    })
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+async fn next_matching(reader: &mut VncReader, f: impl Fn(&VncEvent) -> bool) -> VncEvent {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let e = reader.next().await;
+            if f(&e) {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("event in time")
+}
+
+#[tokio::test]
+async fn vnc_sign_in_draws_the_first_frame_and_sets_the_cursor() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&params(&server)).await.unwrap();
+    assert_eq!(hs.offered(), &[m::SEC_ARD, m::SEC_VNC]);
+    let authed = hs.auth_vnc("halotest").await.unwrap();
+    assert_eq!((authed.width, authed.height), (320, 200));
+    assert_eq!(authed.name, "Halo test");
+    let (mut reader, _writer) = authed.start(fb.clone());
+    assert_eq!(fb.size(), (320, 200), "resized to the server's desktop");
+    let cursor = next_matching(&mut reader, |e| matches!(e, VncEvent::Cursor { .. })).await;
+    let VncEvent::Cursor {
+        width,
+        hotspot_x,
+        rgba,
+        ..
+    } = cursor
+    else {
+        unreachable!()
+    };
+    assert_eq!((width, hotspot_x), (2, 1));
+    assert_eq!(&rgba[..4], &[255, 255, 255, 0], "top-left pixel is hidden");
+    assert_eq!(&rgba[4..8], &[255, 255, 255, 255]);
+    until("the first frame", || shows(&fb, &server)).await;
+    let log = server.log();
+    assert_eq!(log.pixel_format, Some(PixelFormat::BGRX));
+    assert_eq!(log.encodings, m::CLIENT_ENCODINGS.to_vec());
+}
+
+#[tokio::test]
+async fn screen_sharing_signs_in_with_type_30_after_apples_version() {
+    let server = TestVncServer::start(TestVncConfig {
+        apple_version: true,
+        ard_key_len: 512,
+        ..TestVncConfig::default()
+    })
+    .await;
+    let hs = connect(&params(&server)).await.unwrap();
+    let authed = hs.auth_ard("halo", "halo-test").await.unwrap();
+    assert_eq!(authed.width, 320);
+    assert_eq!(server.log().chosen_security, vec![m::SEC_ARD]);
+}
+
+#[tokio::test]
+async fn wrong_credentials_and_missing_types_are_reported() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let hs = connect(&params(&server)).await.unwrap();
+    assert_eq!(
+        hs.auth_ard("halo", "nope").await.err(),
+        Some(VncError::AuthFailed("Authentication failed".into()))
+    );
+    let hs = connect(&params(&server)).await.unwrap();
+    assert_eq!(
+        hs.auth_vnc("nope").await.err(),
+        Some(VncError::AuthFailed("Authentication failed".into()))
+    );
+    let hs = connect(&params(&server)).await.unwrap();
+    assert_eq!(
+        hs.auth_none().await.err(),
+        Some(VncError::Unsupported("security type".into()))
+    );
+
+    let open = TestVncServer::start(TestVncConfig {
+        security: vec![m::SEC_NONE],
+        ..TestVncConfig::default()
+    })
+    .await;
+    let hs = connect(&params(&open)).await.unwrap();
+    assert_eq!(hs.offered(), &[m::SEC_NONE]);
+    assert!(hs.auth_none().await.is_ok());
+}
+
+#[tokio::test]
+async fn a_closed_port_is_refused() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let port = server.port();
+    drop(server);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        connect(&ConnectParams::new("127.0.0.1", port)).await.err(),
+        Some(VncError::Refused)
+    );
+}
+
+#[tokio::test]
+async fn changes_and_copies_reach_the_framebuffer() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, _writer) = open(&server, &fb).await;
+    until("the first frame", || shows(&fb, &server)).await;
+
+    server.fill(10, 10, 50, 30, [1, 2, 3]);
+    until("the filled rectangle", || shows(&fb, &server)).await;
+
+    let before = server.log().updates_sent;
+    server.copy(0, 0, 100, 100, 40, 40);
+    until("the copied rectangle", || shows(&fb, &server)).await;
+    assert_eq!(server.log().updates_sent, before + 1);
+}
+
+#[tokio::test]
+async fn set_desktop_size_resizes_with_a_new_epoch() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (mut reader, writer) = open(&server, &fb).await;
+    until("the first frame", || shows(&fb, &server)).await;
+    let epoch = fb.epoch();
+    assert!(writer.set_desktop_size(640, 360));
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Resized { .. })).await;
+    assert_eq!(
+        e,
+        VncEvent::Resized {
+            width: 640,
+            height: 360
+        }
+    );
+    assert!(fb.epoch() > epoch);
+    until("the resized frame", || shows(&fb, &server)).await;
+    assert_eq!(server.log().size_requests, vec![(640, 360)]);
+}
+
+#[tokio::test]
+async fn a_size_asked_for_before_the_first_update_is_sent_once_supported() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (mut reader, writer) = open(&server, &fb).await;
+    // Nothing has arrived yet, so support isn't known.
+    assert!(!writer.set_desktop_size(400, 300));
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Resized { .. })).await;
+    assert_eq!(
+        e,
+        VncEvent::Resized {
+            width: 400,
+            height: 300
+        }
+    );
+    assert_eq!(server.log().size_requests, vec![(400, 300)]);
+}
+
+#[tokio::test]
+async fn without_extended_desktop_size_no_resize_is_sent() {
+    let server = TestVncServer::start(TestVncConfig {
+        extended_desktop_size: false,
+        ..TestVncConfig::default()
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, writer) = open(&server, &fb).await;
+    until("the first frame", || shows(&fb, &server)).await;
+    assert!(!writer.set_desktop_size(640, 360));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(server.log().size_requests.is_empty());
+}
+
+#[tokio::test]
+async fn input_and_clipboard_go_both_ways() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (mut reader, writer) = open(&server, &fb).await;
+    writer.key(true, 0xffeb);
+    writer.key(false, 0xffeb);
+    writer.pointer(0b1, 5, 6);
+    writer.cut_text("hello");
+    until("the input", || server.log().cut_text.len() == 1).await;
+    let log = server.log();
+    assert_eq!(log.keys, vec![(true, 0xffeb), (false, 0xffeb)]);
+    assert_eq!(log.pointer, vec![(1, 5, 6)]);
+    assert_eq!(log.cut_text, vec!["hello".to_owned()]);
+
+    server.send_clipboard("from the Mac");
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::ClipboardText(_))).await;
+    assert_eq!(e, VncEvent::ClipboardText("from the Mac".into()));
+}
+
+#[tokio::test]
+async fn a_dropped_connection_is_lost_and_close_ends_it() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (mut reader, _writer) = open(&server, &fb).await;
+    until("the first frame", || shows(&fb, &server)).await;
+    server.drop_connections();
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert_eq!(e, VncEvent::Lost(VncError::Lost));
+
+    let (mut reader, writer) = open(&server, &fb).await;
+    until("the reconnect's frame", || shows(&fb, &server)).await;
+    writer.close();
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert_eq!(e, VncEvent::Lost(VncError::Lost));
+}
+
+/// A fake server that does the 3.8 handshake with security type 1, sends a
+/// ServerInit of `w` x `h`, and then runs `after` on the socket.
+async fn fake_server<F, Fut>(w: u16, h: u16, after: F) -> u16
+where
+    F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).await.unwrap();
+        s.write_all(&[1, m::SEC_NONE]).await.unwrap();
+        let mut ty = [0u8; 1];
+        s.read_exact(&mut ty).await.unwrap();
+        s.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let mut shared = [0u8; 1];
+        s.read_exact(&mut shared).await.unwrap();
+        let mut init = Vec::new();
+        init.extend_from_slice(&w.to_be_bytes());
+        init.extend_from_slice(&h.to_be_bytes());
+        init.extend_from_slice(&[0u8; 16]);
+        init.extend_from_slice(&1u32.to_be_bytes());
+        init.push(b'x');
+        s.write_all(&init).await.unwrap();
+        after(s).await;
+    });
+    port
+}
+
+#[tokio::test]
+async fn an_oversized_desktop_in_server_init_is_rejected() {
+    let port = fake_server(16385, 1, |_s| async {}).await;
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    assert_eq!(
+        hs.auth_none().await.err(),
+        Some(VncError::Protocol("desktop too large".into()))
+    );
+}
+
+/// Waits for the first Bell or Lost; a Bell means the session stayed up.
+async fn stays_up(reader: &mut VncReader) -> Vec<VncEvent> {
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let e = reader.next().await;
+            match e {
+                VncEvent::Bell => return,
+                VncEvent::Lost(e) => panic!("session lost: {e:?}"),
+                other => seen.push(other),
+            }
+        }
+    })
+    .await
+    .expect("bell in time");
+    seen
+}
+
+#[tokio::test]
+async fn an_oversized_cursor_is_ignored() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        // One FramebufferUpdate with a 300x257 cursor rectangle and its data,
+        // then a Bell.
+        let (w, h) = (300u16, 257u16);
+        let mut u = vec![0u8, 0, 0, 1, 0, 0, 0, 0];
+        u.extend_from_slice(&w.to_be_bytes());
+        u.extend_from_slice(&h.to_be_bytes());
+        u.extend_from_slice(&m::ENC_CURSOR.to_be_bytes());
+        let (w, h) = (usize::from(w), usize::from(h));
+        u.resize(u.len() + w * h * 4 + w.div_ceil(8) * h, 0xab);
+        u.push(m::S_BELL);
+        s.write_all(&u).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let seen = stays_up(&mut reader).await;
+    assert!(
+        !seen.iter().any(|e| matches!(e, VncEvent::Cursor { .. })),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn oversized_clipboard_text_is_dropped_without_closing() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        let long = MAX_CUT_TEXT + 1;
+        let mut u = vec![m::S_CUT_TEXT, 0, 0, 0];
+        u.extend_from_slice(&(long as u32).to_be_bytes());
+        u.resize(u.len() + long, b'a');
+        u.extend_from_slice(&m::server_cut_text("short"));
+        u.push(m::S_BELL);
+        s.write_all(&u).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let clips: Vec<_> = stays_up(&mut reader)
+        .await
+        .into_iter()
+        .filter(|e| matches!(e, VncEvent::ClipboardText(_)))
+        .collect();
+    assert_eq!(clips, vec![VncEvent::ClipboardText("short".into())]);
+}
+
+#[tokio::test]
+async fn clipboard_text_over_the_body_limit_is_a_protocol_error() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        let mut u = vec![m::S_CUT_TEXT, 0, 0, 0];
+        u.extend_from_slice(&(MAX_BODY as u32 + 1).to_be_bytes());
+        s.write_all(&u).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert_eq!(
+        e,
+        VncEvent::Lost(VncError::Protocol("message too large".into()))
+    );
+}

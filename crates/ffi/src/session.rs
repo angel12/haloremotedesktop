@@ -2,7 +2,8 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 
 use halo_core_model::{
-    CredRef, Credential, CredentialSecret, EffectiveSettings, Node, Origin, SecretText, Tree,
+    CredRef, Credential, CredentialSecret, EffectiveConnection, EffectiveSettings, Node, Origin,
+    SecretText, Tree,
 };
 use halo_session as hs;
 use halo_session::{EnvError, HostKeyInfo, SaveOffer, SshEnvironment, SshTarget, Typed};
@@ -50,8 +51,22 @@ pub enum TrustKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum CredentialPromptKind {
-    UsernamePassword { username_hint: Option<String> },
-    KeyPassphrase { key_name: String },
+    UsernamePassword {
+        username_hint: Option<String>,
+    },
+    KeyPassphrase {
+        key_name: String,
+    },
+    /// A password with no user name (VNC). Only `max_len` bytes count, if set.
+    PasswordOnly {
+        max_len: Option<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InsecureKind {
+    Unencrypted,
+    NoPassword,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -106,6 +121,31 @@ pub enum SessionEvent {
     Notice {
         message: String,
     },
+    /// Go ahead with an unencrypted or passwordless connection? Answer with `answer_trust`.
+    InsecurePrompt {
+        prompt_id: u64,
+        host: String,
+        port: u16,
+        kind: InsecureKind,
+    },
+    /// The remote desktop has a new size; the framebuffer has a new epoch.
+    DesktopResized {
+        width: u32,
+        height: u32,
+    },
+    /// The remote cursor as straight RGBA; empty `rgba` hides it.
+    Cursor {
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        rgba: Vec<u8>,
+    },
+    /// The remote clipboard changed.
+    Clipboard {
+        text: String,
+    },
+    Bell,
 }
 
 /// The user's answer to a credential prompt. For a key passphrase, `username` is ignored.
@@ -213,6 +253,9 @@ impl From<hs::SessionEvent> for SessionEvent {
                     hs::CredentialPromptKind::KeyPassphrase { key_name } => {
                         CredentialPromptKind::KeyPassphrase { key_name }
                     }
+                    hs::CredentialPromptKind::PasswordOnly { max_len } => {
+                        CredentialPromptKind::PasswordOnly { max_len }
+                    }
                 },
                 reason: match reason {
                     hs::PromptReason::Missing => PromptReason::Missing,
@@ -242,6 +285,38 @@ impl From<hs::SessionEvent> for SessionEvent {
                 reason: reason.into(),
             },
             hs::SessionEvent::Notice { message } => Self::Notice { message },
+            hs::SessionEvent::InsecurePrompt {
+                prompt_id,
+                host,
+                port,
+                kind,
+            } => Self::InsecurePrompt {
+                prompt_id,
+                host,
+                port,
+                kind: match kind {
+                    hs::InsecureKind::Unencrypted => InsecureKind::Unencrypted,
+                    hs::InsecureKind::NoPassword => InsecureKind::NoPassword,
+                },
+            },
+            hs::SessionEvent::DesktopResized { width, height } => {
+                Self::DesktopResized { width, height }
+            }
+            hs::SessionEvent::Cursor {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            } => Self::Cursor {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            },
+            hs::SessionEvent::Clipboard { text } => Self::Clipboard { text },
+            hs::SessionEvent::Bell => Self::Bell,
         }
     }
 }
@@ -301,7 +376,7 @@ impl SshSession {
 }
 
 /// The host that owns `endpoint`, if any.
-fn host_of(tree: &Tree, endpoint: Uuid) -> Option<Uuid> {
+pub(crate) fn host_of(tree: &Tree, endpoint: Uuid) -> Option<Uuid> {
     tree.iter()
         .find(|n| {
             n.as_host()
@@ -333,14 +408,14 @@ fn saved_credential(c: &Credential) -> hs::SavedCredential {
 
 /// A credential a prompt may update in place: one set on this host or
 /// connection, never one inherited from a folder.
-fn own_credential(origin: Origin, cred: CredRef) -> Option<Uuid> {
+pub(crate) fn own_credential(origin: Origin, cred: CredRef) -> Option<Uuid> {
     match (cred, origin) {
         (CredRef::Saved(id), Origin::Own | Origin::Host) => Some(id),
         _ => None,
     }
 }
 
-fn is_password(c: Option<&Credential>) -> bool {
+pub(crate) fn is_password(c: Option<&Credential>) -> bool {
     matches!(
         c.map(|c| &c.secret),
         Some(CredentialSecret::Password { .. })
@@ -351,24 +426,18 @@ fn is_key(c: Option<&Credential>) -> bool {
     matches!(c.map(|c| &c.secret), Some(CredentialSecret::SshKey { .. }))
 }
 
-/// Resolves one SSH connection into a session target. Runs under the core lock.
-fn resolve_target(
+/// A live connection's effective settings and its trimmed address.
+pub(crate) fn openable(
     tree: &Tree,
-    credentials: &std::collections::BTreeMap<Uuid, Credential>,
     host: Uuid,
     endpoint: Uuid,
-) -> Result<SshTarget, HaloError> {
+) -> Result<(EffectiveConnection, String), HaloError> {
     if !tree.is_live(host) {
         return Err(HaloError::invalid("This connection is in the Trash."));
     }
     let eff = tree
         .resolve(host, endpoint)
         .map_err(|_| HaloError::not_found())?;
-    let EffectiveSettings::Ssh(ssh) = &eff.settings else {
-        return Err(HaloError::invalid(
-            "Only SSH connections can be opened so far.",
-        ));
-    };
     let address = eff.address.value.trim().to_owned();
     if address.is_empty() {
         return Err(HaloError::new(
@@ -377,6 +446,20 @@ fn resolve_target(
             false,
         ));
     }
+    Ok((eff, address))
+}
+
+/// Resolves one SSH connection into a session target. Runs under the core lock.
+fn resolve_target(
+    tree: &Tree,
+    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    host: Uuid,
+    endpoint: Uuid,
+) -> Result<SshTarget, HaloError> {
+    let (eff, address) = openable(tree, host, endpoint)?;
+    let EffectiveSettings::Ssh(ssh) = &eff.settings else {
+        return Err(HaloError::invalid("This isn't an SSH connection."));
+    };
     let cred = match eff.credential.value {
         CredRef::Saved(id) => credentials.get(&id),
         _ => None,
@@ -416,7 +499,7 @@ impl CoreEnv {
     }
 }
 
-fn env_error(e: HaloError) -> EnvError {
+pub(crate) fn env_error(e: HaloError) -> EnvError {
     match e.kind() {
         ErrorKind::Locked => EnvError::Locked,
         _ => EnvError::Other(e.to_string()),
@@ -455,7 +538,7 @@ impl SshEnvironment for CoreEnv {
         let typed = typed.clone();
         self.core()?
             .write(move |repo, tree, credentials, now| {
-                save_typed(repo, tree, credentials, host, endpoint, typed, now)?;
+                save_typed(repo, tree, credentials, host, endpoint, false, typed, now)?;
                 Ok((
                     (),
                     ChangeSet {
@@ -475,20 +558,26 @@ impl SshEnvironment for CoreEnv {
 ///   when the connection names its own credential setting;
 /// - a key passphrase updates the host's or connection's own key credential.
 ///
-/// A folder's credential is never changed.
-fn save_typed(
+/// A folder's credential is never changed. With `endpoint_only` (graphical
+/// sessions) a host's credential is never changed either: the password updates
+/// the connection's own password credential or becomes a new one on the
+/// connection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_typed(
     repo: &mut halo_core_store::Repository,
     tree: &mut Tree,
     credentials: &mut std::collections::BTreeMap<Uuid, Credential>,
     host: Uuid,
     endpoint: Uuid,
+    endpoint_only: bool,
     typed: Typed,
     now: i64,
 ) -> Result<(), HaloError> {
     let eff = tree
         .resolve(host, endpoint)
         .map_err(|_| HaloError::not_found())?;
-    let own = own_credential(eff.credential.origin, eff.credential.value);
+    let own = own_credential(eff.credential.origin, eff.credential.value)
+        .filter(|_| !endpoint_only || eff.credential.origin == Origin::Own);
     let mut existing = own.and_then(|id| credentials.get(&id).cloned());
     match typed {
         Typed::Password { username, password } => {
@@ -503,7 +592,11 @@ fn save_typed(
             }
             let credential = Credential {
                 id: Uuid::new_v4(),
-                name: format!("{username}@{}", eff.address.value.trim()),
+                name: if username.is_empty() {
+                    format!("Password for {}", eff.address.value.trim())
+                } else {
+                    format!("{username}@{}", eff.address.value.trim())
+                },
                 username,
                 domain: None,
                 secret: CredentialSecret::Password {
@@ -514,7 +607,7 @@ fn save_typed(
                 .map_err(HaloError::from_repo)?;
             let id = credential.id;
             credentials.insert(id, credential);
-            let on_endpoint = eff.credential.origin == Origin::Own;
+            let on_endpoint = endpoint_only || eff.credential.origin == Origin::Own;
             update_node(repo, tree, host, now, |n: &mut Node| {
                 let h = n
                     .as_host_mut()

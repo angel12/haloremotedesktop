@@ -1,0 +1,17 @@
+[package]
+name = "halo-vnc-testserver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "In-process RFB (VNC/Screen Sharing) server for Halo's tests, and the test-vncd binary for UI tests. Never shipped."
+
+[dependencies]
+halo-proto-vnc.workspace = true
+tokio.workspace = true
+num-bigint.workspace = true
+rand.workspace = true
+
+[[bin]]
+name = "test-vncd"
+path = "src/bin/test-vncd.rs"

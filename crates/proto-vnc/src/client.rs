@@ -1,0 +1,617 @@
+//! The RFB client: connect, sign in, then a reader task that decodes updates
+//! into a [`Framebuffer`] and a writer task that owns the socket's write half,
+//! so reading never waits on writing.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use halo_framebuffer::{Framebuffer, Rect};
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+use tokio::time::{timeout, timeout_at, Instant};
+use zeroize::Zeroizing;
+
+use crate::auth::{ard_response, vnc_response, ArdChallenge, AuthError, MAX_ARD_KEY_LEN};
+use crate::decode::{cursor_len, cursor_rgba, raw_len, ZrleDecoder};
+use crate::messages as m;
+use crate::VncError;
+
+/// Largest message body the client accepts (cut text, a ZRLE rectangle).
+pub const MAX_BODY: usize = 64 * 1024 * 1024;
+/// Largest desktop width or height the client accepts from a server.
+pub const MAX_DIMENSION: u32 = 16384;
+/// Largest cursor width or height the client shows. Bigger cursors are read
+/// and ignored.
+pub const MAX_CURSOR: u32 = 256;
+/// Largest server clipboard text the client passes on. Longer text (up to
+/// [`MAX_BODY`]) is read and ignored.
+pub const MAX_CUT_TEXT: usize = 8 * 1024 * 1024;
+/// Chunk size for reading and discarding ignored data.
+const SKIP_CHUNK: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ConnectParams {
+    pub host: String,
+    pub port: u16,
+    /// Covers name lookup, TCP connect, and each sign-in step.
+    pub timeout: Duration,
+}
+
+impl ConnectParams {
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            timeout: Self::DEFAULT_TIMEOUT,
+        }
+    }
+}
+
+/// A connection that has agreed on the version and heard the server's
+/// security types; the caller picks one.
+pub struct Handshake {
+    stream: TcpStream,
+    offered: Vec<u8>,
+    step: Duration,
+}
+
+/// Signed in and initialised: the server's desktop size and name.
+pub struct Authed {
+    stream: TcpStream,
+    pub width: u16,
+    pub height: u16,
+    pub name: String,
+}
+
+/// Something the reader task saw, besides pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VncEvent {
+    /// The desktop has a new size; the framebuffer has a new epoch.
+    Resized {
+        width: u32,
+        height: u32,
+    },
+    /// A new cursor shape as straight RGBA; empty to hide it.
+    Cursor {
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        rgba: Vec<u8>,
+    },
+    Bell,
+    ClipboardText(String),
+    /// The connection ended; no more events follow.
+    Lost(VncError),
+}
+
+/// Opens TCP, agrees on RFB 3.8 and reads the offered security types.
+pub async fn connect(params: &ConnectParams) -> Result<Handshake, VncError> {
+    let deadline = Instant::now() + params.timeout;
+    let addrs: Vec<SocketAddr> = match timeout_at(
+        deadline,
+        tokio::net::lookup_host((params.host.as_str(), params.port)),
+    )
+    .await
+    {
+        Err(_) => return Err(VncError::Timeout),
+        Ok(Err(_)) => return Err(VncError::Dns),
+        Ok(Ok(addrs)) => addrs.collect(),
+    };
+    if addrs.is_empty() {
+        return Err(VncError::Dns);
+    }
+    let mut last = VncError::Unreachable;
+    let mut stream = None;
+    for addr in addrs {
+        match timeout_at(deadline, TcpStream::connect(addr)).await {
+            Err(_) => return Err(VncError::Timeout),
+            Ok(Err(e)) => last = e.into(),
+            Ok(Ok(s)) => {
+                stream = Some(s);
+                break;
+            }
+        }
+    }
+    let mut stream = stream.ok_or(last)?;
+    let _ = stream.set_nodelay(true);
+    // A dead peer shows up within about a minute even while nothing is sent.
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    let _ = SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+    let offered = match timeout_at(deadline, greet(&mut stream)).await {
+        Err(_) => return Err(VncError::Timeout),
+        Ok(r) => r?,
+    };
+    Ok(Handshake {
+        stream,
+        offered,
+        step: params.timeout,
+    })
+}
+
+async fn greet(s: &mut TcpStream) -> Result<Vec<u8>, VncError> {
+    let mut version = [0u8; 12];
+    s.read_exact(&mut version).await?;
+    let major_minor = std::str::from_utf8(&version[4..11])
+        .ok()
+        .and_then(|v| v.split_once('.'))
+        .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
+    match (&version[..4], major_minor) {
+        // 3.8 and Apple's 3.889 both get a 3.8 reply.
+        (b"RFB ", Some((3, minor))) if minor >= 8 => {}
+        _ => return Err(VncError::Unsupported("RFB version".into())),
+    }
+    s.write_all(b"RFB 003.008\n").await?;
+    let n = s.read_u8().await?;
+    if n == 0 {
+        return Err(VncError::Protocol(read_reason(s).await?));
+    }
+    let mut offered = vec![0u8; usize::from(n)];
+    s.read_exact(&mut offered).await?;
+    Ok(offered)
+}
+
+/// A u32-length string (a failure reason, or the desktop name).
+async fn read_reason(s: &mut TcpStream) -> Result<String, VncError> {
+    let len = s.read_u32().await? as usize;
+    if len > 4096 {
+        return Err(VncError::Protocol("reason too long".into()));
+    }
+    let mut reason = vec![0u8; len];
+    s.read_exact(&mut reason).await?;
+    Ok(String::from_utf8_lossy(&reason).into_owned())
+}
+
+impl Handshake {
+    /// The security types the server offered, in its order.
+    pub fn offered(&self) -> &[u8] {
+        &self.offered
+    }
+
+    fn pick(&self, ty: u8) -> Result<(), VncError> {
+        if self.offered.contains(&ty) {
+            Ok(())
+        } else {
+            Err(VncError::Unsupported("security type".into()))
+        }
+    }
+
+    /// Type 1: no password.
+    pub async fn auth_none(mut self) -> Result<Authed, VncError> {
+        self.pick(m::SEC_NONE)?;
+        let s = &mut self.stream;
+        within(self.step, s.write_all(&[m::SEC_NONE])).await??;
+        self.finish().await
+    }
+
+    /// Type 2: VNC password (only its first 8 bytes count).
+    pub async fn auth_vnc(mut self, password: &str) -> Result<Authed, VncError> {
+        self.pick(m::SEC_VNC)?;
+        let s = &mut self.stream;
+        within(self.step, async {
+            s.write_all(&[m::SEC_VNC]).await?;
+            let mut challenge = [0u8; 16];
+            s.read_exact(&mut challenge).await?;
+            s.write_all(&vnc_response(&challenge, password)).await?;
+            Ok::<_, VncError>(())
+        })
+        .await??;
+        self.finish().await
+    }
+
+    /// Type 30: Apple Remote Desktop (a Mac user name and password).
+    pub async fn auth_ard(mut self, user: &str, password: &str) -> Result<Authed, VncError> {
+        self.pick(m::SEC_ARD)?;
+        let s = &mut self.stream;
+        within(self.step, async {
+            s.write_all(&[m::SEC_ARD]).await?;
+            let generator = s.read_u16().await?;
+            let key_len = usize::from(s.read_u16().await?);
+            if key_len == 0 || key_len > MAX_ARD_KEY_LEN {
+                return Err(VncError::Protocol("bad key length".into()));
+            }
+            let mut prime = vec![0u8; key_len];
+            let mut server_pub = vec![0u8; key_len];
+            s.read_exact(&mut prime).await?;
+            s.read_exact(&mut server_pub).await?;
+            let ch = ArdChallenge {
+                generator,
+                key_len,
+                prime,
+                server_pub,
+            };
+            let user = user.to_owned();
+            let password = Zeroizing::new(password.to_owned());
+            let reply = tokio::task::spawn_blocking(move || ard_response(&ch, &user, &password))
+                .await
+                .map_err(|_| VncError::Lost)?
+                .map_err(|e| match e {
+                    AuthError::TooLong => VncError::AuthFailed(e.to_string()),
+                    AuthError::BadChallenge => VncError::Protocol(e.to_string()),
+                })?;
+            s.write_all(&reply).await?;
+            Ok(())
+        })
+        .await??;
+        self.finish().await
+    }
+
+    /// Reads SecurityResult, then ClientInit / ServerInit.
+    async fn finish(mut self) -> Result<Authed, VncError> {
+        let s = &mut self.stream;
+        let (w, h, name) = within(self.step, async {
+            if s.read_u32().await? != 0 {
+                let reason = read_reason(s).await.unwrap_or_default();
+                return Err(VncError::AuthFailed(reason));
+            }
+            s.write_all(&[1]).await?; // shared
+            let (w, h) = (s.read_u16().await?, s.read_u16().await?);
+            if u32::from(w) > MAX_DIMENSION || u32::from(h) > MAX_DIMENSION {
+                return Err(VncError::Protocol("desktop too large".into()));
+            }
+            let mut pf = [0u8; 16];
+            s.read_exact(&mut pf).await?;
+            Ok((w, h, read_reason(s).await?))
+        })
+        .await??;
+        Ok(Authed {
+            stream: self.stream,
+            width: w,
+            height: h,
+            name,
+        })
+    }
+}
+
+async fn within<F: std::future::Future>(limit: Duration, f: F) -> Result<F::Output, VncError> {
+    timeout(limit, f).await.map_err(|_| VncError::Timeout)
+}
+
+/// What the reader learned about SetDesktopSize support.
+#[derive(Debug, Default)]
+struct Layout {
+    supported: bool,
+    screen: Option<(u32, u32)>,
+    /// A size asked for before support was known, sent once it is.
+    wanted: Option<(u16, u16)>,
+}
+
+impl Authed {
+    /// Sets the pixel format and encodings, asks for the first full update,
+    /// and starts the reader and writer tasks. `fb` is resized to the
+    /// server's size if it differs (a reconnect keeps the same framebuffer).
+    pub fn start(self, fb: Arc<Framebuffer>) -> (VncReader, VncWriter) {
+        let (w, h) = (self.width, self.height);
+        if fb.size() != (u32::from(w), u32::from(h)) {
+            fb.resize(u32::from(w), u32::from(h));
+        }
+        let (rd, wr) = self.stream.into_split();
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let mut setup = m::set_pixel_format(&m::PixelFormat::BGRX);
+        setup.extend_from_slice(&m::set_encodings(&m::CLIENT_ENCODINGS));
+        setup.extend_from_slice(&m::update_request(false, 0, 0, w, h));
+        let _ = out_tx.send(setup);
+        let writer = tokio::spawn(write_loop(wr, out_rx)).abort_handle();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let layout = Arc::new(Mutex::new(Layout::default()));
+        let reader =
+            tokio::spawn(read_loop(rd, fb, out_tx.clone(), ev_tx, layout.clone())).abort_handle();
+        (
+            VncReader { events: ev_rx },
+            VncWriter {
+                out: out_tx,
+                layout,
+                tasks: [reader, writer],
+            },
+        )
+    }
+}
+
+async fn write_loop(mut wr: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
+    while let Some(bytes) = rx.recv().await {
+        if wr.write_all(&bytes).await.is_err() {
+            return;
+        }
+    }
+    let _ = wr.shutdown().await;
+}
+
+/// Receives what the reader task saw. Cancel-safe.
+pub struct VncReader {
+    events: mpsc::UnboundedReceiver<VncEvent>,
+}
+
+impl VncReader {
+    pub async fn next(&mut self) -> VncEvent {
+        self.events
+            .recv()
+            .await
+            .unwrap_or(VncEvent::Lost(VncError::Lost))
+    }
+}
+
+/// Sends input and requests. Owns the connection: dropping it disconnects.
+pub struct VncWriter {
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    layout: Arc<Mutex<Layout>>,
+    tasks: [AbortHandle; 2],
+}
+
+impl Drop for VncWriter {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl VncWriter {
+    fn send(&self, bytes: Vec<u8>) {
+        let _ = self.out.send(bytes);
+    }
+
+    pub fn key(&self, down: bool, keysym: u32) {
+        self.send(m::key_event(down, keysym));
+    }
+
+    pub fn pointer(&self, mask: u8, x: u16, y: u16) {
+        self.send(m::pointer_event(mask, x, y));
+    }
+
+    pub fn cut_text(&self, text: &str) {
+        self.send(m::client_cut_text(text));
+    }
+
+    /// Asks the server for a new desktop size. Until the server has shown
+    /// ExtendedDesktopSize support, the latest size is kept and sent if it
+    /// does, and this returns false.
+    pub fn set_desktop_size(&self, width: u16, height: u16) -> bool {
+        let mut layout = self.layout.lock().unwrap_or_else(|e| e.into_inner());
+        if !layout.supported {
+            layout.wanted = Some((width, height));
+            return false;
+        }
+        let (id, flags) = layout.screen.unwrap_or((0, 0));
+        drop(layout);
+        self.send(m::set_desktop_size(width, height, id, flags));
+        true
+    }
+
+    /// Closes the connection now; later calls do nothing.
+    pub fn close(&self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+struct ReadCtx {
+    rd: OwnedReadHalf,
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    fb: Arc<Framebuffer>,
+    zrle: ZrleDecoder,
+    events: mpsc::UnboundedSender<VncEvent>,
+    layout: Arc<Mutex<Layout>>,
+}
+
+async fn read_loop(
+    rd: OwnedReadHalf,
+    fb: Arc<Framebuffer>,
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    events: mpsc::UnboundedSender<VncEvent>,
+    layout: Arc<Mutex<Layout>>,
+) {
+    let mut cx = ReadCtx {
+        rd,
+        out,
+        fb,
+        zrle: ZrleDecoder::default(),
+        events,
+        layout,
+    };
+    let err = loop {
+        match read_message(&mut cx).await {
+            Ok(Some(resized)) => {
+                // One request outstanding at a time: ask again after each update.
+                let (w, h) = cx.fb.size();
+                let _ = cx
+                    .out
+                    .send(m::update_request(!resized, 0, 0, w as u16, h as u16));
+            }
+            Ok(None) => {}
+            Err(e) => break e,
+        }
+    };
+    let _ = cx.events.send(VncEvent::Lost(err));
+}
+
+/// Reads one server message. `Some(resized)` after a FramebufferUpdate.
+async fn read_message(cx: &mut ReadCtx) -> Result<Option<bool>, VncError> {
+    let rd = &mut cx.rd;
+    match rd.read_u8().await? {
+        m::S_UPDATE => {
+            rd.read_u8().await?;
+            let n = rd.read_u16().await?;
+            let mut resized = false;
+            for _ in 0..n {
+                resized |= read_rect(cx).await?;
+            }
+            Ok(Some(resized))
+        }
+        m::S_COLOUR_MAP => {
+            // Ignored: the client always asks for true colour.
+            let mut head = [0u8; 5];
+            rd.read_exact(&mut head).await?;
+            let n = usize::from(u16::from_be_bytes([head[3], head[4]]));
+            let mut skip = vec![0u8; n * 6];
+            rd.read_exact(&mut skip).await?;
+            Ok(None)
+        }
+        m::S_BELL => {
+            let _ = cx.events.send(VncEvent::Bell);
+            Ok(None)
+        }
+        m::S_CUT_TEXT => {
+            let mut pad = [0u8; 3];
+            rd.read_exact(&mut pad).await?;
+            let len = read_body_len(rd).await?;
+            if len > MAX_CUT_TEXT {
+                skip(rd, len as u64).await?;
+                return Ok(None);
+            }
+            let mut text = vec![0u8; len];
+            rd.read_exact(&mut text).await?;
+            let _ = cx
+                .events
+                .send(VncEvent::ClipboardText(m::from_latin1(&text)));
+            Ok(None)
+        }
+        other => Err(VncError::Protocol(format!("message type {other}"))),
+    }
+}
+
+/// Reads a body's u32 length, refusing anything over [`MAX_BODY`].
+async fn read_body_len(rd: &mut OwnedReadHalf) -> Result<usize, VncError> {
+    let len = rd.read_u32().await? as usize;
+    if len > MAX_BODY {
+        return Err(VncError::Protocol("message too large".into()));
+    }
+    Ok(len)
+}
+
+async fn read_body(rd: &mut OwnedReadHalf) -> Result<Vec<u8>, VncError> {
+    let len = read_body_len(rd).await?;
+    let mut body = vec![0u8; len];
+    rd.read_exact(&mut body).await?;
+    Ok(body)
+}
+
+/// Reads and drops `n` bytes in bounded chunks, never allocating `n`.
+async fn skip(rd: &mut OwnedReadHalf, mut n: u64) -> Result<(), VncError> {
+    let mut buf = vec![0u8; SKIP_CHUNK];
+    while n > 0 {
+        let take = n.min(SKIP_CHUNK as u64) as usize;
+        rd.read_exact(&mut buf[..take]).await?;
+        n -= take as u64;
+    }
+    Ok(())
+}
+
+/// Reads and applies one rectangle. True if it changed the desktop size.
+async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
+    let rd = &mut cx.rd;
+    let (x, y) = (
+        u32::from(rd.read_u16().await?),
+        u32::from(rd.read_u16().await?),
+    );
+    let (w, h) = (
+        u32::from(rd.read_u16().await?),
+        u32::from(rd.read_u16().await?),
+    );
+    let encoding = rd.read_i32().await?;
+    let rect = Rect::new(x, y, w, h);
+    let inside = || {
+        let (fw, fh) = cx.fb.size();
+        if x + w <= fw && y + h <= fh {
+            Ok(())
+        } else {
+            Err(VncError::Protocol("rectangle outside the desktop".into()))
+        }
+    };
+    match encoding {
+        m::ENC_RAW => {
+            inside()?;
+            let mut px = vec![0u8; raw_len(w as usize, h as usize)];
+            rd.read_exact(&mut px).await?;
+            cx.fb.write(|p| p.put_bgrx(rect, &px));
+        }
+        m::ENC_COPYRECT => {
+            inside()?;
+            let (sx, sy) = (
+                u32::from(rd.read_u16().await?),
+                u32::from(rd.read_u16().await?),
+            );
+            let (fw, fh) = cx.fb.size();
+            if sx + w > fw || sy + h > fh {
+                return Err(VncError::Protocol("copy source outside the desktop".into()));
+            }
+            cx.fb.write(|p| p.copy_rect(sx, sy, rect));
+        }
+        m::ENC_ZRLE => {
+            inside()?;
+            let body = read_body(rd).await?;
+            let px = cx.zrle.decode(w as usize, h as usize, &body)?;
+            cx.fb.write(|p| p.put_bgrx(rect, &px));
+        }
+        m::ENC_CURSOR => {
+            if w > MAX_CURSOR || h > MAX_CURSOR {
+                // Too big to show: drop its pixels and mask, keep the session.
+                // w, h <= 65535, so this can't overflow a u64.
+                let (w, h) = (u64::from(w), u64::from(h));
+                skip(rd, w * h * 4 + w.div_ceil(8) * h).await?;
+                return Ok(false);
+            }
+            let mut data = vec![0u8; cursor_len(w as usize, h as usize)];
+            rd.read_exact(&mut data).await?;
+            let (pixels, mask) = data.split_at(w as usize * h as usize * 4);
+            let rgba = cursor_rgba(w as usize, h as usize, pixels, mask)?;
+            let _ = cx.events.send(VncEvent::Cursor {
+                width: w,
+                height: h,
+                hotspot_x: x,
+                hotspot_y: y,
+                rgba,
+            });
+        }
+        m::ENC_DESKTOP_SIZE => return resize(cx, w, h),
+        m::ENC_EXTENDED_DESKTOP_SIZE => {
+            // x is the reason, y the status; then the screen layout.
+            let screens = rd.read_u8().await?;
+            let mut pad = [0u8; 3];
+            rd.read_exact(&mut pad).await?;
+            let mut layout = vec![0u8; usize::from(screens) * 16];
+            rd.read_exact(&mut layout).await?;
+            {
+                let mut l = cx.layout.lock().unwrap_or_else(|e| e.into_inner());
+                l.supported = true;
+                if let Some(s) = layout.first_chunk::<16>() {
+                    let id = u32::from_be_bytes([s[0], s[1], s[2], s[3]]);
+                    let flags = u32::from_be_bytes([s[12], s[13], s[14], s[15]]);
+                    l.screen = Some((id, flags));
+                }
+                if let Some((w, h)) = l.wanted.take() {
+                    let (id, flags) = l.screen.unwrap_or((0, 0));
+                    let _ = cx.out.send(m::set_desktop_size(w, h, id, flags));
+                }
+            }
+            if y == 0 {
+                return resize(cx, w, h);
+            }
+        }
+        other => return Err(VncError::Protocol(format!("encoding {other}"))),
+    }
+    Ok(false)
+}
+
+fn resize(cx: &mut ReadCtx, w: u32, h: u32) -> Result<bool, VncError> {
+    if w > MAX_DIMENSION || h > MAX_DIMENSION {
+        return Err(VncError::Protocol("desktop too large".into()));
+    }
+    if cx.fb.size() == (w, h) || w == 0 || h == 0 {
+        return Ok(false);
+    }
+    cx.fb.resize(w, h);
+    let _ = cx.events.send(VncEvent::Resized {
+        width: w,
+        height: h,
+    });
+    Ok(true)
+}

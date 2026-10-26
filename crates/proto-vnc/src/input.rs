@@ -1,0 +1,240 @@
+//! Keyboard and pointer input for RFB: USB HID usages → X11 keysyms, text →
+//! keysyms, mouse buttons → button masks, scroll deltas → wheel clicks.
+
+pub const XK_RETURN: u32 = 0xff0d;
+pub const XK_TAB: u32 = 0xff09;
+pub const XK_BACKSPACE: u32 = 0xff08;
+
+/// The X11 keysym for a USB HID keyboard usage (page 7). Accepts a bare usage
+/// (`0x04` for A) or one with the page in the high half (`0x0007_0004`).
+pub fn usage_to_keysym(usage: u32) -> Option<u32> {
+    let page = usage >> 16;
+    if page != 0 && page != 7 {
+        return None;
+    }
+    let u = usage & 0xffff;
+    let sym = match u {
+        0x04..=0x1d => u32::from(b'a') + (u - 0x04),
+        0x1e..=0x26 => u32::from(b'1') + (u - 0x1e),
+        0x27 => u32::from(b'0'),
+        0x28 => XK_RETURN,
+        0x29 => 0xff1b, // Escape
+        0x2a => XK_BACKSPACE,
+        0x2b => XK_TAB,
+        0x2c => 0x20, // space
+        0x2d => u32::from(b'-'),
+        0x2e => u32::from(b'='),
+        0x2f => u32::from(b'['),
+        0x30 => u32::from(b']'),
+        0x31 => u32::from(b'\\'),
+        0x32 => u32::from(b'#'), // non-US #
+        0x33 => u32::from(b';'),
+        0x34 => u32::from(b'\''),
+        0x35 => u32::from(b'`'),
+        0x36 => u32::from(b','),
+        0x37 => u32::from(b'.'),
+        0x38 => u32::from(b'/'),
+        0x39 => 0xffe5,                     // Caps_Lock
+        0x3a..=0x45 => 0xffbe + (u - 0x3a), // F1–F12
+        0x46 => 0xff61,                     // Print
+        0x47 => 0xff14,                     // Scroll_Lock
+        0x48 => 0xff13,                     // Pause
+        0x49 => 0xff63,                     // Insert
+        0x4a => 0xff50,                     // Home
+        0x4b => 0xff55,                     // Page_Up
+        0x4c => 0xffff,                     // Delete
+        0x4d => 0xff57,                     // End
+        0x4e => 0xff56,                     // Page_Down
+        0x4f => 0xff53,                     // Right
+        0x50 => 0xff51,                     // Left
+        0x51 => 0xff54,                     // Down
+        0x52 => 0xff52,                     // Up
+        0x53 => 0xff7f,                     // Num_Lock
+        0x54 => 0xffaf,                     // KP_Divide
+        0x55 => 0xffaa,                     // KP_Multiply
+        0x56 => 0xffad,                     // KP_Subtract
+        0x57 => 0xffab,                     // KP_Add
+        0x58 => 0xff8d,                     // KP_Enter
+        0x59..=0x61 => 0xffb1 + (u - 0x59), // KP_1–KP_9
+        0x62 => 0xffb0,                     // KP_0
+        0x63 => 0xffae,                     // KP_Decimal
+        0x64 => u32::from(b'<'),            // non-US backslash
+        0x65 => 0xff67,                     // Menu
+        0x67 => 0xffbd,                     // KP_Equal
+        0x68..=0x73 => 0xffca + (u - 0x68), // F13–F24
+        0xe0 => 0xffe3,                     // Control_L
+        0xe1 => 0xffe1,                     // Shift_L
+        0xe2 => 0xffe9,                     // Alt_L (⌥)
+        0xe3 => 0xffeb,                     // Super_L (⌘ / Windows)
+        0xe4 => 0xffe4,                     // Control_R
+        0xe5 => 0xffe2,                     // Shift_R
+        0xe6 => 0xffea,                     // Alt_R
+        0xe7 => 0xffec,                     // Super_R
+        _ => return None,
+    };
+    Some(sym)
+}
+
+/// The keysym that types `c`: Latin-1 directly, other Unicode as `0x0100_0000 | code point`.
+pub fn char_to_keysym(c: char) -> u32 {
+    match c {
+        '\n' | '\r' => XK_RETURN,
+        '\t' => XK_TAB,
+        '\u{8}' => XK_BACKSPACE,
+        _ => {
+            let cp = u32::from(c);
+            if (0x20..=0x7e).contains(&cp) || (0xa0..=0xff).contains(&cp) {
+                cp
+            } else {
+                0x0100_0000 | cp
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    Back,
+    Forward,
+}
+
+impl MouseButton {
+    /// The RFB button-mask bit. Buttons 4–7 are the scroll wheel; Back is
+    /// button 8. Forward has no bit in RFB's eight-button mask.
+    pub fn mask(self) -> u8 {
+        match self {
+            MouseButton::Left => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Right => 4,
+            MouseButton::Back => 128,
+            MouseButton::Forward => 0,
+        }
+    }
+}
+
+/// Wheel button masks.
+pub const WHEEL_UP: u8 = 8;
+pub const WHEEL_DOWN: u8 = 16;
+pub const WHEEL_LEFT: u8 = 32;
+pub const WHEEL_RIGHT: u8 = 64;
+
+/// Points of trackpad travel per wheel click.
+pub const SCROLL_STEP: f32 = 10.0;
+
+/// The most scroll travel, in points per axis, one `add` call accepts.
+/// Bigger deltas are clamped, so one call yields at most
+/// `MAX_SCROLL_DELTA / SCROLL_STEP` clicks per axis.
+pub const MAX_SCROLL_DELTA: f32 = 1000.0;
+
+/// Turns scroll deltas into wheel clicks, carrying the remainder forward.
+/// Positive `dy` scrolls down, positive `dx` scrolls right.
+#[derive(Debug, Default, Clone)]
+pub struct ScrollAccumulator {
+    x: f32,
+    y: f32,
+}
+
+impl ScrollAccumulator {
+    /// Non-finite deltas (inf, NaN) are ignored: no clicks, no state
+    /// change. Each delta is clamped to ±`MAX_SCROLL_DELTA`.
+    pub fn add(&mut self, dx: f32, dy: f32) -> Vec<u8> {
+        let mut clicks = Vec::new();
+        if !dx.is_finite() || !dy.is_finite() {
+            return clicks;
+        }
+        self.y += dy.clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA);
+        self.x += dx.clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA);
+        while self.y >= SCROLL_STEP {
+            clicks.push(WHEEL_DOWN);
+            self.y -= SCROLL_STEP;
+        }
+        while self.y <= -SCROLL_STEP {
+            clicks.push(WHEEL_UP);
+            self.y += SCROLL_STEP;
+        }
+        while self.x >= SCROLL_STEP {
+            clicks.push(WHEEL_RIGHT);
+            self.x -= SCROLL_STEP;
+        }
+        while self.x <= -SCROLL_STEP {
+            clicks.push(WHEEL_LEFT);
+            self.x += SCROLL_STEP;
+        }
+        clicks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hid_usages_map_to_keysyms() {
+        let cases = [
+            (0x04, 'a' as u32),
+            (0x1d, 'z' as u32),
+            (0x1e, '1' as u32),
+            (0x27, '0' as u32),
+            (0x28, XK_RETURN),
+            (0x3a, 0xffbe),
+            (0x45, 0xffc9),
+            (0x68, 0xffca),
+            (0x73, 0xffd5),
+            (0x4c, 0xffff),
+            (0x52, 0xff52),
+            (0xe3, 0xffeb),
+            (0x0007_00e2, 0xffe9),
+        ];
+        for (usage, sym) in cases {
+            assert_eq!(usage_to_keysym(usage), Some(sym), "{usage:#x}");
+        }
+        assert_eq!(usage_to_keysym(0x01), None);
+        assert_eq!(
+            usage_to_keysym(0x000c_00e9),
+            None,
+            "other usage pages are refused"
+        );
+    }
+
+    #[test]
+    fn characters_map_to_keysyms() {
+        assert_eq!(char_to_keysym('A'), 0x41);
+        assert_eq!(char_to_keysym('é'), 0xe9);
+        assert_eq!(char_to_keysym('€'), 0x0100_20ac);
+        assert_eq!(char_to_keysym('\n'), XK_RETURN);
+    }
+
+    #[test]
+    fn scrolling_carries_the_remainder() {
+        let mut s = ScrollAccumulator::default();
+        assert!(s.add(0.0, 6.0).is_empty());
+        assert_eq!(s.add(0.0, 6.0), vec![WHEEL_DOWN]);
+        assert_eq!(s.add(0.0, 18.0), vec![WHEEL_DOWN, WHEEL_DOWN]);
+        assert_eq!(s.add(-25.0, -10.0), vec![WHEEL_UP, WHEEL_LEFT, WHEEL_LEFT]);
+    }
+
+    #[test]
+    fn wild_scroll_deltas_are_bounded() {
+        let mut s = ScrollAccumulator::default();
+        assert!(s.add(0.0, f32::INFINITY).is_empty());
+        assert!(s.add(f32::NEG_INFINITY, 0.0).is_empty());
+        assert!(s.add(f32::NAN, f32::NAN).is_empty());
+        let max = (MAX_SCROLL_DELTA / SCROLL_STEP) as usize;
+        let huge = s.add(1e30, -1e30);
+        assert_eq!(huge.len(), 2 * max);
+        assert_eq!(huge.iter().filter(|&&c| c == WHEEL_RIGHT).count(), max);
+        assert_eq!(huge.iter().filter(|&&c| c == WHEEL_UP).count(), max);
+        // The accumulator is still sane afterwards.
+        assert!(s.add(0.0, 6.0).is_empty());
+        assert_eq!(s.add(0.0, 6.0), vec![WHEEL_DOWN]);
+    }
+
+    #[test]
+    fn mouse_buttons_have_rfb_bits() {
+        assert_eq!(MouseButton::Left.mask() | MouseButton::Right.mask(), 0b101);
+        assert_eq!(MouseButton::Back.mask(), 128);
+    }
+}

@@ -56,6 +56,7 @@ pub struct EffectiveVnc {
     pub view_only: Resolved<bool>,
     pub clipboard: Resolved<bool>,
     pub scaling: Resolved<Scaling>,
+    pub resize_to_window: Resolved<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +65,7 @@ pub struct EffectiveScreenSharing {
     pub quality: Resolved<VncQuality>,
     pub clipboard: Resolved<bool>,
     pub scaling: Resolved<Scaling>,
+    pub resize_to_window: Resolved<bool>,
 }
 
 /// First layer with a `Value` wins; otherwise the built-in default.
@@ -240,6 +242,7 @@ fn resolve_vnc(own: &VncSettings, folders: &[(Origin, &Defaults)]) -> EffectiveV
             layers.iter().map(|(o, s)| (*o, &s.scaling)),
             Scaling::SmartSizing,
         ),
+        resize_to_window: first_set(layers.iter().map(|(o, s)| (*o, &s.resize_to_window)), true),
     }
 }
 
@@ -268,6 +271,7 @@ fn resolve_screen_sharing(
             layers.iter().map(|(o, s)| (*o, &s.scaling)),
             Scaling::SmartSizing,
         ),
+        resize_to_window: first_set(layers.iter().map(|(o, s)| (*o, &s.resize_to_window)), true),
     }
 }
 
@@ -796,6 +800,31 @@ mod tests {
             Resolved {
                 value: 2200,
                 origin: Origin::Own
+            }
+        );
+    }
+
+    #[test]
+    fn resize_to_window_defaults_on_and_inherits() {
+        let mut fx = fixture();
+        let vnc = |fx: &Fx| match fx.tree.resolve(fx.db01, fx.db01_vnc).unwrap().settings {
+            EffectiveSettings::Vnc(v) => v.resize_to_window,
+            _ => panic!("not vnc"),
+        };
+        assert_eq!(
+            vnc(&fx),
+            Resolved {
+                value: true,
+                origin: Origin::BuiltIn
+            }
+        );
+        let linux = fx.tree.get_mut(fx.linux).unwrap().as_folder_mut().unwrap();
+        linux.defaults.vnc.settings.resize_to_window = Inheritable::Value(false);
+        assert_eq!(
+            vnc(&fx),
+            Resolved {
+                value: false,
+                origin: Origin::Folder(fx.linux)
             }
         );
     }

@@ -1,0 +1,658 @@
+use std::sync::{Arc, Weak};
+
+use halo_core_model::{
+    ArdAuthMode, CredRef, Credential, CredentialSecret, EffectiveSettings, InsecureKind, Origin,
+    Protocol, Tree,
+};
+use halo_framebuffer::Framebuffer;
+use halo_proto_ssh::Typed;
+use halo_session as hs;
+use halo_session::{EnvError, SaveOffer, VncCredential, VncEnvironment, VncTarget};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::error::HaloError;
+use crate::halo_core::{ChangeSet, HaloCore};
+use crate::session::{
+    env_error, host_of, is_password, openable, own_credential, save_typed, CredentialAnswer,
+    SessionEvent,
+};
+use crate::tree::parse_id;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    Back,
+    Forward,
+}
+
+/// Keyboard and pointer input for a graphical session.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum InputEvent {
+    /// A USB HID usage (keyboard page).
+    Key {
+        usage: u32,
+        down: bool,
+    },
+    /// Typed text, sent as key presses.
+    Text {
+        text: String,
+    },
+    /// In framebuffer pixels.
+    PointerMove {
+        x: u32,
+        y: u32,
+    },
+    Button {
+        button: MouseButton,
+        down: bool,
+    },
+    /// In points; positive `dy` scrolls down.
+    Scroll {
+        dx: f32,
+        dy: f32,
+    },
+}
+
+impl From<InputEvent> for hs::InputEvent {
+    fn from(e: InputEvent) -> Self {
+        match e {
+            InputEvent::Key { usage, down } => Self::Key { usage, down },
+            InputEvent::Text { text } => Self::Text { text },
+            InputEvent::PointerMove { x, y } => Self::PointerMove { x, y },
+            InputEvent::Button { button, down } => Self::Button {
+                button: match button {
+                    MouseButton::Left => hs::MouseButton::Left,
+                    MouseButton::Middle => hs::MouseButton::Middle,
+                    MouseButton::Right => hs::MouseButton::Right,
+                    MouseButton::Back => hs::MouseButton::Back,
+                    MouseButton::Forward => hs::MouseButton::Forward,
+                },
+                down,
+            },
+            InputEvent::Scroll { dx, dy } => Self::Scroll { dx, dy },
+        }
+    }
+}
+
+/// One open VNC or Screen Sharing session. Dropping it closes the connection.
+#[derive(uniffi::Object)]
+pub struct GraphicalSession {
+    handle: hs::SessionHandle,
+    fb: Arc<Framebuffer>,
+}
+
+#[uniffi::export]
+impl GraphicalSession {
+    /// The next event. After `Closed`, returns `Closed` again forever.
+    pub async fn next_event(&self) -> SessionEvent {
+        self.handle.next_event().await.into()
+    }
+
+    /// Answers a trust or insecure-connection prompt.
+    pub fn answer_trust(&self, prompt_id: u64, trust: bool) {
+        self.handle.answer_trust(prompt_id, trust);
+    }
+
+    /// `None` cancels the prompt.
+    pub fn answer_credential(&self, prompt_id: u64, answer: Option<CredentialAnswer>) {
+        self.handle.answer_credential(
+            prompt_id,
+            answer.map(|a| hs::CredentialAnswer {
+                username: a.username,
+                secret: Zeroizing::new(a.secret),
+                save: a.save,
+            }),
+        );
+    }
+
+    /// Skips the wait before the next reconnect attempt.
+    pub fn reconnect(&self) {
+        self.handle.reconnect();
+    }
+
+    pub fn close(&self) {
+        self.handle.close();
+    }
+
+    pub fn input(&self, event: InputEvent) {
+        self.handle.input(event.into());
+    }
+
+    pub fn send_clipboard(&self, text: String) {
+        self.handle.send_clipboard(text);
+    }
+
+    /// Asks the remote desktop for this size in pixels (if it supports it).
+    pub fn request_size(&self, width: u32, height: u32) {
+        self.handle.request_size(width, height);
+    }
+
+    /// An owned `HaloFbHandle *` for `halo_fb_lock` and friends. Each call
+    /// returns a new handle; pass each to `halo_fb_release` exactly once.
+    pub fn framebuffer_handle(&self) -> u64 {
+        crate::fb::new_handle(self.fb.clone())
+    }
+}
+
+fn vnc_credential(c: &Credential) -> Option<VncCredential> {
+    match &c.secret {
+        CredentialSecret::Password { password } => Some(VncCredential {
+            username: c.username.clone(),
+            password: Zeroizing::new(password.expose().to_owned()),
+        }),
+        CredentialSecret::SshKey { .. } => None,
+    }
+}
+
+/// Resolves one VNC or Screen Sharing connection. Runs under the core lock.
+fn resolve_target(
+    tree: &Tree,
+    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    host: Uuid,
+    endpoint: Uuid,
+) -> Result<(VncTarget, Protocol), HaloError> {
+    let (eff, address) = openable(tree, host, endpoint)?;
+    let (kind, sign_in, view_only, protocol) = match &eff.settings {
+        EffectiveSettings::Vnc(v) => (
+            hs::VncKind::Vnc,
+            hs::VncSignIn::VncPassword,
+            v.view_only.value,
+            Protocol::Vnc,
+        ),
+        EffectiveSettings::ScreenSharing(s) => (
+            hs::VncKind::ScreenSharing,
+            match s.auth_mode.value {
+                ArdAuthMode::ArdUser => hs::VncSignIn::MacUser,
+                ArdAuthMode::VncPassword => hs::VncSignIn::VncPassword,
+            },
+            false,
+            Protocol::ScreenSharing,
+        ),
+        _ => {
+            return Err(HaloError::invalid(
+                "This isn't a VNC or Screen Sharing connection.",
+            ))
+        }
+    };
+    // Security type 2 exposes the password to offline guessing, so it only
+    // ever uses the connection's own credential, never an inherited one
+    // (such as the Mac's login password). ARD (Mac user) inherits as usual.
+    let inherited_ok = sign_in == hs::VncSignIn::MacUser;
+    let cred = match eff.credential.value {
+        CredRef::Saved(id) if inherited_ok || eff.credential.origin == Origin::Own => {
+            credentials.get(&id)
+        }
+        _ => None,
+    };
+    // Only the connection's own password is ever overwritten by a save.
+    let own = own_credential(eff.credential.origin, eff.credential.value)
+        .filter(|_| eff.credential.origin == Origin::Own)
+        .and_then(|id| credentials.get(&id));
+    Ok((
+        VncTarget {
+            host: address,
+            port: eff.port.value,
+            kind,
+            sign_in,
+            view_only,
+            credential: cred.and_then(vnc_credential),
+            save: SaveOffer {
+                can_save: true,
+                replaces: is_password(own),
+            },
+        },
+        protocol,
+    ))
+}
+
+/// The vault as one graphical session sees it.
+struct GraphicalEnv {
+    core: Weak<HaloCore>,
+    host: Uuid,
+    endpoint: Uuid,
+    protocol: Protocol,
+}
+
+impl GraphicalEnv {
+    fn core(&self) -> Result<Arc<HaloCore>, EnvError> {
+        self.core
+            .upgrade()
+            .ok_or_else(|| EnvError::Other("Halo has closed.".into()))
+    }
+}
+
+fn store_kind(kind: hs::InsecureKind) -> InsecureKind {
+    match kind {
+        hs::InsecureKind::Unencrypted => InsecureKind::Unencrypted,
+        hs::InsecureKind::NoPassword => InsecureKind::NoPassword,
+    }
+}
+
+impl VncEnvironment for GraphicalEnv {
+    fn resolve(&self) -> Result<VncTarget, EnvError> {
+        self.core()?
+            .read(|tree, creds| resolve_target(tree, creds, self.host, self.endpoint))
+            .map(|(target, _)| target)
+            .map_err(env_error)
+    }
+
+    fn insecure_acked(
+        &self,
+        host: &str,
+        port: u16,
+        kind: hs::InsecureKind,
+    ) -> Result<bool, EnvError> {
+        self.core()?
+            .with_repo(|repo, now| {
+                repo.find_insecure_ack(host, port, store_kind(kind), now)
+                    .map_err(HaloError::from_repo)
+            })
+            .map(|a| a.is_some())
+            .map_err(env_error)
+    }
+
+    fn ack_insecure(&self, host: &str, port: u16, kind: hs::InsecureKind) -> Result<(), EnvError> {
+        let protocol = self.protocol;
+        self.core()?
+            .with_repo(|repo, now| {
+                repo.ack_insecure(host, port, protocol, store_kind(kind), now)
+                    .map(|_| ())
+                    .map_err(HaloError::from_repo)
+            })
+            .map_err(env_error)
+    }
+
+    fn save_typed(&self, typed: &VncCredential) -> Result<(), EnvError> {
+        let (host, endpoint) = (self.host, self.endpoint);
+        let typed = Typed::Password {
+            username: typed.username.clone(),
+            password: typed.password.clone(),
+        };
+        self.core()?
+            .write(move |repo, tree, credentials, now| {
+                save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
+                Ok((
+                    (),
+                    ChangeSet {
+                        nodes: vec![host.to_string()],
+                        credentials: true,
+                        ..ChangeSet::default()
+                    },
+                ))
+            })
+            .map_err(env_error)
+    }
+}
+
+#[uniffi::export]
+impl HaloCore {
+    /// Opens a VNC or Screen Sharing connection by its endpoint id. The first
+    /// event is `State { Connecting }`; `DesktopResized` follows sign-in.
+    pub fn open_graphical(
+        self: Arc<Self>,
+        endpoint_id: String,
+    ) -> Result<Arc<GraphicalSession>, HaloError> {
+        let endpoint = parse_id(&endpoint_id)?;
+        let (host, protocol) = self.read(|tree, creds| {
+            let host = host_of(tree, endpoint).ok_or_else(HaloError::not_found)?;
+            let (_, protocol) = resolve_target(tree, creds, host, endpoint)?;
+            Ok((host, protocol))
+        })?;
+        let env = Arc::new(GraphicalEnv {
+            core: Arc::downgrade(&self),
+            host,
+            endpoint,
+            protocol,
+        });
+        let fb = Arc::new(Framebuffer::new(1, 1));
+        let handle = self
+            .session_manager()?
+            // The size is unused by the graphical driver.
+            .open(hs::VncDriver::new(env, fb.clone()), hs::TermSize::DEFAULT);
+        Ok(Arc::new(GraphicalSession { handle, fb }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use halo_core_model::{Endpoint, Inheritable, Node, ProtocolSettings, SecretText};
+    use halo_vnc_testserver::{TestVncConfig, TestVncServer};
+
+    use super::*;
+    use crate::error::ErrorKind;
+    use crate::fb::{halo_fb_lock, halo_fb_release, halo_fb_unlock, HaloFb, HaloRect};
+    use crate::halo_core::unlocked_test_core;
+    use crate::session::SessionState;
+
+    /// A host at 127.0.0.1:`port` with one connection of `protocol`, using
+    /// `credential` if given.
+    fn add_host(
+        core: &HaloCore,
+        port: u16,
+        protocol: Protocol,
+        credential: Option<Credential>,
+    ) -> (Uuid, Uuid) {
+        core.write(move |repo, tree, creds, now| {
+            let mut node = Node::new_host("mac", None, "a", "127.0.0.1");
+            let host = node.as_host_mut().unwrap();
+            if let Some(c) = credential {
+                repo.save_credential(&c, now).unwrap();
+                host.credential = CredRef::Saved(c.id);
+                creds.insert(c.id, c);
+            }
+            let mut ep = Endpoint::new(ProtocolSettings::new_default(protocol));
+            ep.port = Inheritable::Value(port);
+            let endpoint = host.add_endpoint(ep);
+            repo.save_node(&node, now).unwrap();
+            let ids = (node.id, endpoint);
+            tree.upsert(node);
+            Ok((ids, ChangeSet::default()))
+        })
+        .unwrap()
+    }
+
+    async fn next(s: &GraphicalSession) -> SessionEvent {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), s.next_event())
+                .await
+                .expect("an event in time")
+            {
+                SessionEvent::Cursor { .. }
+                | SessionEvent::State {
+                    state: SessionState::Connecting | SessionState::Authenticating,
+                } => continue,
+                e => return e,
+            }
+        }
+    }
+
+    #[test]
+    fn open_graphical_refuses_other_protocols() {
+        let (_d, core) = unlocked_test_core();
+        let (_, ssh) = add_host(&core, 22, Protocol::Ssh, None);
+        let err = core.clone().open_graphical(ssh.to_string()).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+        let (_, vnc) = add_host(&core, 5900, Protocol::Vnc, None);
+        let err = core
+            .clone()
+            .open_ssh(vnc.to_string(), 80, 24)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn screen_sharing_end_to_end_with_a_saved_password_and_the_framebuffer() {
+        let server = TestVncServer::start(TestVncConfig::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let saved = Credential {
+            id: Uuid::new_v4(),
+            name: "mac".into(),
+            username: "halo".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new("halo-test"),
+            },
+        };
+        let (_, endpoint) = add_host(&core, server.port(), Protocol::ScreenSharing, Some(saved));
+        let s = core.clone().open_graphical(endpoint.to_string()).unwrap();
+
+        let SessionEvent::InsecurePrompt {
+            prompt_id, kind, ..
+        } = next(&s).await
+        else {
+            panic!("expected the unencrypted prompt");
+        };
+        assert_eq!(kind, crate::session::InsecureKind::Unencrypted);
+        s.answer_trust(prompt_id, true);
+        assert_eq!(
+            next(&s).await,
+            SessionEvent::State {
+                state: SessionState::Connected
+            }
+        );
+        assert_eq!(
+            next(&s).await,
+            SessionEvent::DesktopResized {
+                width: 320,
+                height: 200
+            }
+        );
+        let acked = core
+            .with_repo(|repo, now| {
+                repo.find_insecure_ack("127.0.0.1", server.port(), InsecureKind::Unencrypted, now)
+                    .map_err(HaloError::from_repo)
+            })
+            .unwrap();
+        assert_eq!(acked.unwrap().protocol, Protocol::ScreenSharing);
+
+        // The first frame arrives through the C interface.
+        let h = s.framebuffer_handle() as usize as *mut crate::fb::HaloFbHandle;
+        let (_, _, want) = server.frame();
+        let mut matched = false;
+        for _ in 0..200 {
+            let mut fb = HaloFb::default();
+            let mut rects = [HaloRect::default(); 8];
+            let mut n = 0;
+            unsafe {
+                assert!(halo_fb_lock(h, &mut fb, rects.as_mut_ptr(), 8, &mut n));
+                let px = std::slice::from_raw_parts(fb.ptr, fb.len);
+                let row = 7usize;
+                let at = |x: usize| &px[row * fb.stride as usize + x * 4..][..3];
+                matched =
+                    fb.width == 320 && (0..320).all(|x| at(x) == &want[(row * 320 + x) * 4..][..3]);
+                halo_fb_unlock(h);
+            }
+            if matched {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        unsafe { halo_fb_release(h) };
+        assert!(matched, "row 7 of the test pattern");
+
+        s.input(InputEvent::Key {
+            usage: 0x04,
+            down: true,
+        });
+        for _ in 0..200 {
+            if !server.log().keys.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.log().keys, vec![(true, 0x61)]);
+        s.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_typed_vnc_password_is_saved_as_a_credential() {
+        let server = TestVncServer::start(TestVncConfig::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let (host, endpoint) = add_host(&core, server.port(), Protocol::Vnc, None);
+        core.with_repo(|repo, now| {
+            repo.ack_insecure(
+                "127.0.0.1",
+                server.port(),
+                Protocol::Vnc,
+                InsecureKind::Unencrypted,
+                now,
+            )
+            .map_err(HaloError::from_repo)
+        })
+        .unwrap();
+        let s = core.clone().open_graphical(endpoint.to_string()).unwrap();
+        let SessionEvent::CredentialPrompt {
+            prompt_id, kind, ..
+        } = next(&s).await
+        else {
+            panic!("expected a password prompt");
+        };
+        assert_eq!(
+            kind,
+            crate::session::CredentialPromptKind::PasswordOnly { max_len: Some(8) }
+        );
+        s.answer_credential(
+            prompt_id,
+            Some(CredentialAnswer {
+                username: String::new(),
+                secret: "halotest".into(),
+                save: true,
+            }),
+        );
+        assert_eq!(
+            next(&s).await,
+            SessionEvent::State {
+                state: SessionState::Connected
+            }
+        );
+        let (name, pw) = core
+            .read(|tree, creds| {
+                let h = tree.get(host).unwrap().as_host().unwrap();
+                assert_eq!(h.credential, CredRef::Inherit);
+                let CredRef::Saved(id) = h.endpoints[&endpoint].credential else {
+                    panic!("no credential set on the connection");
+                };
+                let c = &creds[&id];
+                let CredentialSecret::Password { password } = &c.secret else {
+                    panic!("not a password");
+                };
+                Ok((c.name.clone(), password.expose().to_owned()))
+            })
+            .unwrap();
+        assert_eq!(name, "Password for 127.0.0.1");
+        assert_eq!(pw, "halotest");
+        s.close();
+    }
+
+    fn password(name: &str) -> Credential {
+        Credential {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            username: "halo".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new(name),
+            },
+        }
+    }
+
+    /// The saved password `resolve_target` hands the session, if any.
+    fn resolved_password(core: &HaloCore, host: Uuid, endpoint: Uuid) -> Option<String> {
+        core.read(|tree, creds| {
+            let (target, _) = resolve_target(tree, creds, host, endpoint)?;
+            Ok(target.credential.map(|c| c.password.to_string()))
+        })
+        .unwrap()
+    }
+
+    /// Changes one endpoint of `host` and saves it.
+    fn edit_endpoint(
+        core: &HaloCore,
+        host: Uuid,
+        endpoint: Uuid,
+        own: Option<Credential>,
+        edit: impl FnOnce(&mut Endpoint) + Send + 'static,
+    ) {
+        core.write(move |repo, tree, creds, now| {
+            let mut node = tree.get(host).unwrap().clone();
+            let ep = node
+                .as_host_mut()
+                .unwrap()
+                .endpoints
+                .get_mut(&endpoint)
+                .unwrap();
+            if let Some(c) = own {
+                repo.save_credential(&c, now).unwrap();
+                ep.credential = CredRef::Saved(c.id);
+                creds.insert(c.id, c);
+            }
+            edit(ep);
+            repo.save_node(&node, now).unwrap();
+            tree.upsert(node);
+            Ok(((), ChangeSet::default()))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn type_2_passwords_come_only_from_the_connections_own_credential() {
+        let (_d, core) = unlocked_test_core();
+        // VNC: the host's (login) password is not used; the endpoint's is.
+        let (host, vnc) = add_host(&core, 5900, Protocol::Vnc, Some(password("login")));
+        assert_eq!(resolved_password(&core, host, vnc), None);
+        edit_endpoint(&core, host, vnc, Some(password("own")), |_| {});
+        assert_eq!(resolved_password(&core, host, vnc).as_deref(), Some("own"));
+
+        // Screen Sharing as a Mac user still inherits the host's password...
+        let (host, ss) = add_host(
+            &core,
+            5900,
+            Protocol::ScreenSharing,
+            Some(password("login")),
+        );
+        edit_endpoint(&core, host, ss, None, |ep| {
+            let ProtocolSettings::ScreenSharing(s) = &mut ep.settings else {
+                panic!("not screen sharing");
+            };
+            s.auth_mode = Inheritable::Value(ArdAuthMode::ArdUser);
+        });
+        assert_eq!(resolved_password(&core, host, ss).as_deref(), Some("login"));
+        // ...but not in VNC-password mode.
+        edit_endpoint(&core, host, ss, None, |ep| {
+            let ProtocolSettings::ScreenSharing(s) = &mut ep.settings else {
+                panic!("not screen sharing");
+            };
+            s.auth_mode = Inheritable::Value(ArdAuthMode::VncPassword);
+        });
+        assert_eq!(resolved_password(&core, host, ss), None);
+        edit_endpoint(&core, host, ss, Some(password("own")), |_| {});
+        assert_eq!(resolved_password(&core, host, ss).as_deref(), Some("own"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_typed_vnc_password_leaves_the_hosts_ssh_key_alone() {
+        let server = TestVncServer::start(TestVncConfig::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let key = Credential {
+            id: Uuid::new_v4(),
+            name: "key".into(),
+            username: "me".into(),
+            domain: None,
+            secret: CredentialSecret::SshKey {
+                private_key: SecretText::new("k"),
+                passphrase: None,
+            },
+        };
+        let key_id = key.id;
+        let (host, endpoint) = add_host(&core, server.port(), Protocol::Vnc, Some(key));
+        let env = GraphicalEnv {
+            core: Arc::downgrade(&core),
+            host,
+            endpoint,
+            protocol: Protocol::Vnc,
+        };
+        env.save_typed(&VncCredential {
+            username: String::new(),
+            password: Zeroizing::new("halotest".into()),
+        })
+        .unwrap();
+        core.read(|tree, creds| {
+            let h = tree.get(host).unwrap().as_host().unwrap();
+            assert_eq!(h.credential, CredRef::Saved(key_id));
+            let CredRef::Saved(id) = h.endpoints[&endpoint].credential else {
+                panic!("endpoint has no credential");
+            };
+            assert_eq!(creds[&id].name, "Password for 127.0.0.1");
+            assert!(is_password(creds.get(&id)));
+            assert!(creds.contains_key(&key_id));
+            Ok(())
+        })
+        .unwrap();
+    }
+}

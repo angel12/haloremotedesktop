@@ -8,7 +8,7 @@ These were found by the per-task and whole-branch reviews of `feat/core-foundati
 - **Restore vs sync state.** `restore_snapshot` brings back old `remote_version` values and an old outbox. Decide how restore interacts with the next pull. Also take a "pre-restore" snapshot before replacing the database.
 - **Breaking cycles.** Nodes whose parents form a loop show neither as root children nor as orphans. The merge must break cycles as the spec (§3) describes, and the UI should show any that remain under "Unfiled".
 - **Remote apply path.** `put_local` always adds the record to the outbox. Applying remote records needs a path that doesn't.
-- **Purge Trash after 30 days**. Sync `KnownHost` records (stored since Plan C1) and add `PinnedCert`.
+- **Purge Trash after 30 days**. Sync `KnownHost` and `InsecureAck` records (stored since Plans C1 and D1) and add `PinnedCert`.
 
 ## Before the App Shell plan exposes vault creation
 - **Header MAC.** Authenticate the whole header, not just the wraps. Today tampering can't downgrade or bypass anything, but a MAC would detect it directly.

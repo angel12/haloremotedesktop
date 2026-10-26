@@ -1,0 +1,22 @@
+[package]
+name = "halo-proto-vnc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+halo-framebuffer.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+num-bigint.workspace = true
+md-5.workspace = true
+aes.workspace = true
+des.workspace = true
+flate2.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+socket2.workspace = true
+
+[dev-dependencies]
+halo-vnc-testserver.workspace = true
