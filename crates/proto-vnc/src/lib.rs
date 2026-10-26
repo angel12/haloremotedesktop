@@ -2,6 +2,11 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod client;
 pub mod decode;
+mod error;
 pub mod input;
 pub mod messages;
+
+pub use client::{connect, Authed, ConnectParams, Handshake, VncEvent, VncReader, VncWriter};
+pub use error::VncError;

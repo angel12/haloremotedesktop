@@ -87,6 +87,8 @@ enum Push {
     Clipboard(String),
     /// ExtendedDesktopSize reply to a SetDesktopSize: reason 1, `status`.
     Resized(u32),
+    /// A CopyRect: source x, y and the destination rectangle.
+    Copied([u16; 6]),
 }
 
 struct State {
@@ -196,6 +198,23 @@ impl TestVncServer {
             }
         }
         self.state.notify_all(|| Push::Changed);
+    }
+
+    /// Copies a rectangle within the frame and sends it as CopyRect.
+    pub fn copy(&self, src_x: u16, src_y: u16, x: u16, y: u16, w: u16, h: u16) {
+        {
+            let mut f = lock(&self.state.frame);
+            let fw = usize::from(f.w);
+            let src = f.pixels.clone();
+            for row in 0..usize::from(h) {
+                let s = ((usize::from(src_y) + row) * fw + usize::from(src_x)) * 4;
+                let d = ((usize::from(y) + row) * fw + usize::from(x)) * 4;
+                let n = usize::from(w) * 4;
+                f.pixels[d..d + n].copy_from_slice(&src[s..s + n]);
+            }
+        }
+        self.state
+            .notify_all(|| Push::Copied([src_x, src_y, x, y, w, h]));
     }
 
     pub fn send_clipboard(&self, text: &str) {
@@ -394,18 +413,21 @@ async fn writer(
     let mut dirty = false;
     let mut first = true;
     let mut ext_status: Option<u32> = None;
+    let mut copies: Vec<[u16; 6]> = Vec::new();
     while let Some(push) = rx.recv().await {
         match push {
             Push::Request(incremental) => pending = Some(incremental),
             Push::Changed => dirty = true,
             Push::Resized(status) => ext_status = Some(status),
+            Push::Copied(c) => copies.push(c),
             Push::Clipboard(text) => {
                 wr.write_all(&m::server_cut_text(&text)).await?;
                 continue;
             }
         }
         let Some(incremental) = pending else { continue };
-        if incremental && !dirty && !first && ext_status.is_none() {
+        let only_copies = incremental && !dirty && !first && ext_status.is_none();
+        if only_copies && copies.is_empty() {
             continue;
         }
         let encs = lock(&encodings).clone();
@@ -433,7 +455,14 @@ async fn writer(
             r.extend_from_slice(&m::screen(1, 0, 0, w, h, 0));
             rects.push(r);
         }
-        if encs.contains(&m::ENC_ZRLE) {
+        if only_copies {
+            for [sx, sy, x, y, w, h] in copies.drain(..) {
+                let mut r = m::rect_header(x, y, w, h, m::ENC_COPYRECT);
+                r.extend_from_slice(&sx.to_be_bytes());
+                r.extend_from_slice(&sy.to_be_bytes());
+                rects.push(r);
+            }
+        } else if encs.contains(&m::ENC_ZRLE) {
             let mut r = m::rect_header(0, 0, w, h, m::ENC_ZRLE);
             r.extend_from_slice(&zrle.encode(usize::from(w), usize::from(h), &pixels));
             rects.push(r);
@@ -450,6 +479,7 @@ async fn writer(
         lock(&state.log).updates_sent += 1;
         pending = None;
         dirty = false;
+        copies.clear();
         first = false;
         ext_status = None;
     }
