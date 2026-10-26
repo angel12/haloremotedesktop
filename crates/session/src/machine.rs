@@ -55,6 +55,7 @@ enum Step<D: Driver> {
 enum End {
     Exited(Option<u32>),
     Lost,
+    Failed(ConnectError),
     UserClosed,
 }
 
@@ -178,6 +179,10 @@ pub(crate) async fn run<D: Driver>(
             }
             // Drop the old connection's pending input now.
             End::Lost => drop(writer),
+            End::Failed(e) => {
+                events.close(e.close_reason());
+                return;
+            }
         }
         match reconnect(&mut driver, &mut ctl).await {
             Step::Ready(r, w) => {
@@ -242,6 +247,7 @@ async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>)
                 ReadEvent::Data(bytes) => ctl.shared.events.push_output(&bytes),
                 ReadEvent::Exited(status) => return End::Exited(status),
                 ReadEvent::Lost => return End::Lost,
+                ReadEvent::Failed(e) => return End::Failed(e),
                 ReadEvent::Event(e) => ctl.shared.events.push(e),
             },
             _ = ctl.shared.events.wait_for_room(), if !room => {}

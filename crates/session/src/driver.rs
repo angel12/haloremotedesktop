@@ -43,6 +43,9 @@ pub enum ReadEvent {
     Exited(Option<u32>),
     /// The connection dropped.
     Lost,
+    /// The connection ended for a reason a reconnect won't fix (malformed
+    /// data, missing support): the session closes.
+    Failed(ConnectError),
     /// Anything else for the UI (graphical sessions: size, cursor, clipboard, bell).
     Event(SessionEvent),
 }

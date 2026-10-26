@@ -273,6 +273,24 @@ async fn a_clean_remote_exit_does_not_reconnect() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failed_read_closes_without_reconnecting() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::Failed(ConnectError::Internal(
+        "encoding 99".into(),
+    )));
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::Internal("encoding 99".into()))
+    );
+    settle().await;
+    assert_eq!(world.connects(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn backs_off_then_gives_up_after_five_minutes() {
     let m = manager();
     let world = World::new(&[Attempt::Ok]);

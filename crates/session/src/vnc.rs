@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use halo_framebuffer::Framebuffer;
+use halo_proto_vnc::client::MAX_DIMENSION;
 use halo_proto_vnc::input::{char_to_keysym, usage_to_keysym, ScrollAccumulator};
 use halo_proto_vnc::messages::{SEC_ARD, SEC_NONE, SEC_VNC};
 use halo_proto_vnc::{connect, Authed, ConnectParams, Handshake, VncError, VncEvent};
@@ -164,6 +165,20 @@ fn choose(target: &VncTarget, offered: &[u8]) -> Result<u8, ConnectError> {
     }
 }
 
+/// A new connection, which must still offer the chosen security type.
+async fn fresh(
+    params: &ConnectParams,
+    target: &VncTarget,
+    ty: u8,
+) -> Result<Handshake, ConnectError> {
+    let hs = connect(params).await.map_err(from_vnc)?;
+    if choose(target, hs.offered())? == ty {
+        Ok(hs)
+    } else {
+        Err(ConnectError::Unsupported("security type".into()))
+    }
+}
+
 async fn sign_in(hs: Handshake, ty: u8, cred: &VncCredential) -> Result<Authed, VncError> {
     match ty {
         SEC_ARD => hs.auth_ard(&cred.username, &cred.password).await,
@@ -204,11 +219,17 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
 
         // No socket is held open across a prompt: ask, then connect afresh.
         let authed = if ty == SEC_NONE {
-            if !self.acked.contains(&InsecureKind::NoPassword) {
+            if !self.acked.contains(&InsecureKind::NoPassword)
+                && !matches!(
+                    self.env
+                        .insecure_acked(&target.host, target.port, InsecureKind::NoPassword),
+                    Ok(true)
+                )
+            {
                 drop(hs);
                 self.approve(&ctx, &target, InsecureKind::NoPassword)
                     .await?;
-                hs = connect(&params).await.map_err(from_vnc)?;
+                hs = fresh(&params, &target, ty).await?;
             }
             hs.auth_none().await.map_err(from_vnc)?
         } else {
@@ -257,7 +278,7 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
                 };
                 let conn = match hs.take() {
                     Some(conn) => conn,
-                    None => connect(&params).await.map_err(from_vnc)?,
+                    None => fresh(&params, &target, ty).await?,
                 };
                 match sign_in(conn, ty, &cred).await {
                     Ok(authed) => {
@@ -329,8 +350,15 @@ impl Reader for VncSessionReader {
             }),
             VncEvent::Bell => ReadEvent::Event(SessionEvent::Bell),
             VncEvent::ClipboardText(text) => ReadEvent::Event(SessionEvent::Clipboard { text }),
-            // Any end, even a protocol error, is retried like a drop.
-            VncEvent::Lost(_) => ReadEvent::Lost,
+            // Drops are retried; malformed data or missing support is not.
+            VncEvent::Lost(e) => {
+                let e = from_vnc(e);
+                if e.is_retryable() {
+                    ReadEvent::Lost
+                } else {
+                    ReadEvent::Failed(e)
+                }
+            }
         }
     }
 }
@@ -411,7 +439,7 @@ impl Writer for VncSessionWriter {
     }
 
     async fn request_size(&mut self, width: u32, height: u32) {
-        let clamp = |v: u32| v.clamp(1, 8192) as u16;
+        let clamp = |v: u32| v.clamp(1, MAX_DIMENSION) as u16;
         self.inner.set_desktop_size(clamp(width), clamp(height));
     }
 }
