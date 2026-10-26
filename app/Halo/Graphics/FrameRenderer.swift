@@ -1,4 +1,5 @@
 import CoreGraphics
+import Dispatch
 import Metal
 import Synchronization
 
@@ -40,9 +41,14 @@ final class FrameRenderer {
     /// copying (or, in the Simulator, a copy of it).
     private var buffer: MTLBuffer?
     private var bufferEpoch: UInt64?
+    /// The source `buffer` wraps: every framebuffer starts at epoch 1, so the epoch alone can't tell them apart.
+    private weak var bufferSource: AnyObject?
+    /// An epoch whose first upload hasn't committed yet, so isn't acknowledged yet.
+    private var pendingAck: UInt64?
     private var needsFullUpload = true
     private let busy = UploadFlag()
-    private var lastUpload: MTLCommandBuffer?
+    /// Entered per committed upload, left at the very end of its completion handler.
+    private let uploads = DispatchGroup()
     private var cursorTexture: (shape: RemoteCursor, texture: MTLTexture)?
 
     /// `nil` without a Metal device (the view then shows nothing).
@@ -85,6 +91,8 @@ final class FrameRenderer {
         waitForUploads()
         buffer = nil
         bufferEpoch = nil
+        bufferSource = nil
+        pendingAck = nil
         needsFullUpload = true
     }
 
@@ -96,10 +104,10 @@ final class FrameRenderer {
         needsFullUpload = true
     }
 
-    /// Blocks until uploads already committed have finished (and unlocked).
+    /// Blocks until uploads already committed have finished: their completion
+    /// handlers have run (unlocked, acknowledged, cleared the busy flag).
     func waitForUploads() {
-        lastUpload?.waitUntilCompleted()
-        lastUpload = nil
+        uploads.wait()
     }
 
     /// Copies what changed in `source` into the texture. Skips (returns false)
@@ -108,7 +116,7 @@ final class FrameRenderer {
     func upload(from source: FramebufferSource) -> Bool {
         guard !busy.isSet else { return false }
         guard let frame = source.lock(maxDamage: Self.maxDamage) else { return false }
-        let newEpoch = frame.epoch != bufferEpoch
+        let newEpoch = frame.epoch != bufferEpoch || bufferSource !== source
         if newEpoch {
             // The memory stays put until a later epoch is acknowledged.
             buffer = Self.wrapsFramebuffer
@@ -116,6 +124,8 @@ final class FrameRenderer {
                                     options: .storageModeShared, deallocator: nil)
                 : device.makeBuffer(length: frame.length, options: .storageModeShared)
             bufferEpoch = buffer == nil ? nil : frame.epoch
+            bufferSource = buffer == nil ? nil : source
+            pendingAck = buffer == nil ? nil : frame.epoch
             needsFullUpload = true
         }
         if texture?.width != frame.width || texture?.height != frame.height {
@@ -148,15 +158,17 @@ final class FrameRenderer {
         }
         blit.endEncoding()
         busy.set(true)
-        let busy = busy, epoch = frame.epoch
+        let busy = busy, uploads = uploads, ack = pendingAck
+        pendingAck = nil
         commands.addCompletedHandler { _ in
             source.unlock()
             // The first upload of a new epoch is done: the old memory can go.
-            if newEpoch { source.ackEpoch(epoch) }
+            if let ack { source.ackEpoch(ack) }
             busy.set(false)
+            uploads.leave()
         }
+        uploads.enter()
         commands.commit()
-        lastUpload = commands
         needsFullUpload = false
         return true
     }

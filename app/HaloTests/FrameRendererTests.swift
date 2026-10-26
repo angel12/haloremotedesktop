@@ -159,6 +159,7 @@ final class FrameRendererTests: XCTestCase {
         let r = try renderer()
         let fb = TestFramebuffer(width: 300, height: 200)
         XCTAssertTrue(uploaded(r, fb))
+        XCTAssertFalse(fb.snapshot.held, "the completion handler has run")
         XCTAssertEqual(r.render(oneToOne(fb)), expected(fb))
         XCTAssertEqual(fb.snapshot.acked, [1], "acknowledged after its first upload")
         XCTAssertEqual(fb.snapshot.unlocks, 1, "unlocked by the completion handler")
@@ -188,6 +189,16 @@ final class FrameRendererTests: XCTestCase {
         XCTAssertEqual(r.texture?.width, 100)
         XCTAssertEqual(r.render(oneToOne(fb)), expected(fb))
         XCTAssertEqual(fb.snapshot.acked, [1, 2])
+    }
+
+    func testANewSourceIsWrappedEvenWithoutReset() throws {
+        let r = try renderer()
+        let a = TestFramebuffer(width: 64, height: 48)
+        XCTAssertTrue(uploaded(r, a))
+        let b = TestFramebuffer(width: 32, height: 32)
+        XCTAssertTrue(uploaded(r, b))
+        XCTAssertEqual(r.render(oneToOne(b)), expected(b))
+        XCTAssertEqual(b.snapshot.acked, [1])
     }
 
     func testATickWhileAnUploadHoldsTheLockIsSkipped() throws {
