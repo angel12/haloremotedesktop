@@ -12,6 +12,11 @@ use zeroize::Zeroizing;
 /// Each of the user name and password fields, including the NUL.
 pub const ARD_FIELD: usize = 64;
 
+/// Largest prime / public key we accept from a server, in bytes (8192 bits).
+/// The length is a u16 on the wire; unbounded, a hostile server could make us
+/// do modpows on a 524k-bit modulus.
+pub const MAX_ARD_KEY_LEN: usize = 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
     #[error("the user name or password is longer than 63 bytes")]
@@ -73,20 +78,25 @@ pub fn ard_response_with(
     private_key: &[u8],
     filler: &[u8; 128],
 ) -> Result<Vec<u8>, AuthError> {
-    if ch.key_len == 0 || ch.prime.len() != ch.key_len || ch.server_pub.len() != ch.key_len {
+    if ch.key_len == 0
+        || ch.key_len > MAX_ARD_KEY_LEN
+        || ch.prime.len() != ch.key_len
+        || ch.server_pub.len() != ch.key_len
+    {
         return Err(AuthError::BadChallenge);
     }
+    let mut block = ard_credentials(user, pass, filler)?;
     let p = BigUint::from_bytes_be(&ch.prime);
     let g = BigUint::from(ch.generator);
     let server_pub = BigUint::from_bytes_be(&ch.server_pub);
-    if p <= BigUint::from(2u8) {
+    let two = BigUint::from(2u8);
+    if p <= two || g < two || server_pub < two || server_pub > &p - &two {
         return Err(AuthError::BadChallenge);
     }
     let a = BigUint::from_bytes_be(private_key);
     let client_pub = g.modpow(&a, &p);
     let secret = server_pub.modpow(&a, &p);
     let key = ard_aes_key(&secret, ch.key_len)?;
-    let mut block = ard_credentials(user, pass, filler)?;
     let cipher = Aes128::new(GenericArray::from_slice(&key));
     for chunk in block.chunks_mut(16) {
         cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
@@ -113,10 +123,13 @@ pub fn ard_server_open(
     server_private: &BigUint,
     reply: &[u8],
 ) -> Result<(String, String), AuthError> {
-    if reply.len() != 128 + ch.key_len {
+    if reply.len() != 128 + ch.key_len || ch.key_len > MAX_ARD_KEY_LEN {
         return Err(AuthError::BadChallenge);
     }
     let p = BigUint::from_bytes_be(&ch.prime);
+    if p <= BigUint::from(2u8) {
+        return Err(AuthError::BadChallenge);
+    }
     let client_pub = BigUint::from_bytes_be(&reply[128..]);
     let secret = client_pub.modpow(server_private, &p);
     let key = ard_aes_key(&secret, ch.key_len)?;
@@ -264,6 +277,52 @@ mod tests {
         bad.server_pub.pop();
         assert_eq!(
             ard_response(&bad, "u", "p").err(),
+            Some(AuthError::BadChallenge)
+        );
+        // field boundary: 63 bytes fit, 64 do not
+        assert!(ard_response(&ch, &"x".repeat(63), &"y".repeat(63)).is_ok());
+        // structural and DH-value checks
+        let bad_challenge = |c: &ArdChallenge| {
+            assert_eq!(
+                ard_response(c, "u", "p").err(),
+                Some(AuthError::BadChallenge)
+            )
+        };
+        let mut c = ch.clone();
+        c.key_len = 0;
+        bad_challenge(&c);
+        let mut c = ch.clone();
+        c.key_len = 63;
+        bad_challenge(&c);
+        let mut c = ch.clone();
+        c.generator = 1;
+        bad_challenge(&c);
+        let mut c = ch.clone();
+        c.prime = vec![0; 64];
+        c.prime[63] = 2;
+        bad_challenge(&c);
+        let mut c = ch.clone();
+        c.server_pub = vec![0; 64];
+        c.server_pub[63] = 1;
+        bad_challenge(&c);
+        let mut c = ch.clone();
+        c.server_pub = c.prime.clone();
+        c.server_pub[63] -= 1; // p - 1
+        bad_challenge(&c);
+        // oversized key_len is rejected before any bignum work
+        let big = MAX_ARD_KEY_LEN + 1;
+        let c = ArdChallenge {
+            generator: 2,
+            key_len: big,
+            prime: vec![0xff; big],
+            server_pub: vec![0x42; big],
+        };
+        bad_challenge(&c);
+        // server side does not panic on a degenerate prime
+        let mut c = ch.clone();
+        c.prime = vec![0; 64];
+        assert_eq!(
+            ard_server_open(&c, &BigUint::from(3u8), &[0u8; 192]).err(),
             Some(AuthError::BadChallenge)
         );
     }

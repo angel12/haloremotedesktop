@@ -49,6 +49,6 @@ libc = "0.2"
 flate2 = "1"
 num-bigint = { version = "0.4", features = ["rand"] }
 md-5 = "0.10"
-aes = "0.8"
-des = "0.8"
+aes = { version = "0.8", features = ["zeroize"] }
+des = { version = "0.8", features = ["zeroize"] }
 socket2 = { version = "0.6", features = ["all"] }
