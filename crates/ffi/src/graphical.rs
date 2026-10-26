@@ -177,8 +177,14 @@ fn resolve_target(
             ))
         }
     };
+    // Security type 2 exposes the password to offline guessing, so it only
+    // ever uses the connection's own credential, never an inherited one
+    // (such as the Mac's login password). ARD (Mac user) inherits as usual.
+    let inherited_ok = sign_in == hs::VncSignIn::MacUser;
     let cred = match eff.credential.value {
-        CredRef::Saved(id) => credentials.get(&id),
+        CredRef::Saved(id) if inherited_ok || eff.credential.origin == Origin::Own => {
+            credentials.get(&id)
+        }
         _ => None,
     };
     // Only the connection's own password is ever overwritten by a save.
@@ -522,6 +528,91 @@ mod tests {
         assert_eq!(name, "Password for 127.0.0.1");
         assert_eq!(pw, "halotest");
         s.close();
+    }
+
+    fn password(name: &str) -> Credential {
+        Credential {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            username: "halo".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new(name),
+            },
+        }
+    }
+
+    /// The saved password `resolve_target` hands the session, if any.
+    fn resolved_password(core: &HaloCore, host: Uuid, endpoint: Uuid) -> Option<String> {
+        core.read(|tree, creds| {
+            let (target, _) = resolve_target(tree, creds, host, endpoint)?;
+            Ok(target.credential.map(|c| c.password.to_string()))
+        })
+        .unwrap()
+    }
+
+    /// Changes one endpoint of `host` and saves it.
+    fn edit_endpoint(
+        core: &HaloCore,
+        host: Uuid,
+        endpoint: Uuid,
+        own: Option<Credential>,
+        edit: impl FnOnce(&mut Endpoint) + Send + 'static,
+    ) {
+        core.write(move |repo, tree, creds, now| {
+            let mut node = tree.get(host).unwrap().clone();
+            let ep = node
+                .as_host_mut()
+                .unwrap()
+                .endpoints
+                .get_mut(&endpoint)
+                .unwrap();
+            if let Some(c) = own {
+                repo.save_credential(&c, now).unwrap();
+                ep.credential = CredRef::Saved(c.id);
+                creds.insert(c.id, c);
+            }
+            edit(ep);
+            repo.save_node(&node, now).unwrap();
+            tree.upsert(node);
+            Ok(((), ChangeSet::default()))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn type_2_passwords_come_only_from_the_connections_own_credential() {
+        let (_d, core) = unlocked_test_core();
+        // VNC: the host's (login) password is not used; the endpoint's is.
+        let (host, vnc) = add_host(&core, 5900, Protocol::Vnc, Some(password("login")));
+        assert_eq!(resolved_password(&core, host, vnc), None);
+        edit_endpoint(&core, host, vnc, Some(password("own")), |_| {});
+        assert_eq!(resolved_password(&core, host, vnc).as_deref(), Some("own"));
+
+        // Screen Sharing as a Mac user still inherits the host's password...
+        let (host, ss) = add_host(
+            &core,
+            5900,
+            Protocol::ScreenSharing,
+            Some(password("login")),
+        );
+        edit_endpoint(&core, host, ss, None, |ep| {
+            let ProtocolSettings::ScreenSharing(s) = &mut ep.settings else {
+                panic!("not screen sharing");
+            };
+            s.auth_mode = Inheritable::Value(ArdAuthMode::ArdUser);
+        });
+        assert_eq!(resolved_password(&core, host, ss).as_deref(), Some("login"));
+        // ...but not in VNC-password mode.
+        edit_endpoint(&core, host, ss, None, |ep| {
+            let ProtocolSettings::ScreenSharing(s) = &mut ep.settings else {
+                panic!("not screen sharing");
+            };
+            s.auth_mode = Inheritable::Value(ArdAuthMode::VncPassword);
+        });
+        assert_eq!(resolved_password(&core, host, ss), None);
+        edit_endpoint(&core, host, ss, Some(password("own")), |_| {});
+        assert_eq!(resolved_password(&core, host, ss).as_deref(), Some("own"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
