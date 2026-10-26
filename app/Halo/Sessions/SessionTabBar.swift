@@ -110,8 +110,10 @@ struct SessionArea: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            SessionTabBar()
-            Divider()
+            if !sessions.fullScreen {
+                SessionTabBar()
+                Divider()
+            }
             if let tab = sessions.selected {
                 SessionContentView(tab: tab).id(tab.id)
             } else {
@@ -119,6 +121,16 @@ struct SessionArea: View {
             }
         }
         .background { SessionShortcuts() }
+        .toolbar {
+            if let tab = sessions.selected, tab.graphics != nil {
+                ToolbarItemGroup {
+                    SessionToolbarItems(tab: tab)
+                }
+            }
+        }
+        #if os(iOS)
+        .statusBarHidden(sessions.fullScreen)
+        #endif
     }
 }
 

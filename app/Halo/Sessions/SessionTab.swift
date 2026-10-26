@@ -26,6 +26,8 @@ final class SessionTab: Identifiable {
     var displayMode: DisplayMode = .smartSizing {
         didSet { graphics?.mode = displayMode }
     }
+    /// Graphical tabs: the VNC connection is view-only (the toolbar shows a lock).
+    var viewOnly = false
 
     /// SSH tabs.
     @ObservationIgnored let terminal: TerminalController?
@@ -75,6 +77,7 @@ final class SessionTab: Identifiable {
         self.hostName = hostName
         protocolTitle = tag.title
         displayMode = settings.scaling
+        viewOnly = settings.viewOnly
         terminal = nil
         let graphics = GraphicalController(settings: settings)
         self.graphics = graphics

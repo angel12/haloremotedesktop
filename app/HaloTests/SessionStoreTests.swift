@@ -129,6 +129,33 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(tab.prompt?.id, 7)
     }
 
+    func testTheDisplayModeCanBecomeTheConnectionsDefault() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("vnc", port: 9, protocol: .vnc, in: f)
+        let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
+        f.library.setField(target, key: "vnc.view_only", input: .set(value: .bool(value: true)))
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertTrue(tab.viewOnly, "the toolbar shows the lock")
+        XCTAssertEqual(tab.displayMode, .smartSizing)
+        tab.displayMode = .actualSize
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .smartSizing,
+                       "changing the mode alone doesn't save it")
+        f.sessions.saveDisplayModeAsDefault(tab, library: f.library)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .actualSize)
+    }
+
+    func testFullScreenEndsWhenATerminalTabIsShown() async throws {
+        let f = try await fixture()
+        let (mac, sharing) = try computer("mac", port: 9, protocol: .screenSharing, in: f)
+        let (db, ssh) = try computer("db", port: 9, in: f)
+        f.sessions.open(host: db, endpoint: ssh, library: f.library)
+        f.sessions.open(host: mac, endpoint: sharing, library: f.library)
+        f.sessions.fullScreen = true
+        f.sessions.selectNumber(1)
+        XCTAssertFalse(f.sessions.fullScreen)
+    }
+
     func testInsecurePromptsSayWhatIsntProtected() {
         XCTAssertTrue(InsecureKind.unencrypted.explanation(screenSharing: true)
             .contains("Your password is protected, but the screen and keyboard aren't."))

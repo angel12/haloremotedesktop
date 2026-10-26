@@ -21,9 +21,14 @@ final class SessionStore {
     var selectedId: SessionTab.ID? {
         didSet {
             selected?.bell = false
+            // Full screen is for remote screens.
+            if selected?.graphics == nil { fullScreen = false }
             save()
         }
     }
+    /// iPhone and iPad: the selected remote screen fills the window (tabs, the
+    /// sidebar and the status bar hide). The Mac uses window full screen.
+    var fullScreen = false
     /// iPhone: the sessions screen is in front of the tree.
     var showingSessions = false
     /// Set by Edit Connection; the main view shows that connection's settings.
@@ -101,7 +106,9 @@ final class SessionStore {
         let model = library.inspector(.endpoint(host: tab.hostId, endpoint: tab.endpointId))
         do {
             if let graphics = tab.graphics {
-                graphics.update(settings: GraphicalSettings(model: model))
+                let settings = GraphicalSettings(model: model)
+                graphics.update(settings: settings)
+                tab.viewOnly = settings.viewOnly
                 tab.attach(.graphical(try core.openGraphical(endpointId: tab.endpointId)))
             } else if let terminal = tab.terminal {
                 terminal.update(appearance: TerminalAppearance(model: model))
@@ -133,6 +140,14 @@ final class SessionStore {
             tab.bell = true
         }
         return tab
+    }
+
+    /// The toolbar's Save as Connection Default: the tab's display mode
+    /// becomes the connection's own scaling setting.
+    func saveDisplayModeAsDefault(_ tab: SessionTab, library: LibraryStore) {
+        guard let key = GraphicalSettings.scalingKey(for: tab.endpointProtocol) else { return }
+        library.setField(.endpoint(host: tab.hostId, endpoint: tab.endpointId), key: key,
+                         input: .set(value: .choice(id: tab.displayMode.rawValue)))
     }
 
     // MARK: Closing
