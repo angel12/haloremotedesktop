@@ -6,6 +6,7 @@ members = [
     "crates/core-store",
     "crates/framebuffer",
     "crates/proto-ssh",
+    "crates/proto-vnc",
     "crates/ssh-testserver",
     "crates/session",
     "crates/ffi",
@@ -23,6 +24,7 @@ halo-core-vault = { path = "crates/core-vault" }
 halo-core-store = { path = "crates/core-store" }
 halo-framebuffer = { path = "crates/framebuffer" }
 halo-proto-ssh = { path = "crates/proto-ssh" }
+halo-proto-vnc = { path = "crates/proto-vnc" }
 halo-ssh-testserver = { path = "crates/ssh-testserver" }
 halo-session = { path = "crates/session" }
 uniffi = { version = "0.32", features = ["cli"] }
@@ -44,3 +46,9 @@ tempfile = "3"
 russh = { version = "0.64.1", default-features = false, features = ["ring", "rsa", "flate2"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 libc = "0.2"
+flate2 = "1"
+num-bigint = { version = "0.4", features = ["rand"] }
+md-5 = "0.10"
+aes = "0.8"
+des = "0.8"
+socket2 = { version = "0.6", features = ["all"] }

@@ -1127,6 +1127,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-proto-vnc"
+version = "0.1.0"
+dependencies = [
+ "halo-framebuffer",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "halo-session"
 version = "0.1.0"
 dependencies = [

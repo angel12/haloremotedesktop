@@ -1,0 +1,11 @@
+[package]
+name = "halo-proto-vnc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+halo-framebuffer.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
