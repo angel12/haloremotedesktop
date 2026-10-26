@@ -17,6 +17,8 @@ struct SessionPromptSheet: View {
                                          savingReplaces: savingReplaces, message: message)
                 case .kbd(_, let name, let instructions, let prompts):
                     KbdPromptView(tab: tab, name: name, instructions: instructions, prompts: prompts)
+                case .insecure(_, let host, let port, let kind):
+                    InsecurePromptView(tab: tab, host: host, port: port, kind: kind)
                 }
             }
             .formStyle(.grouped)
@@ -87,6 +89,37 @@ struct TrustPromptView: View {
                             titleVisibility: .visible) {
             Button("Replace Key and Connect", role: .destructive) { tab.answerTrust(true) }
                 .accessibilityIdentifier("replaceKeyConfirm")
+        }
+    }
+}
+
+/// "This connection isn't encrypted" (asked once per server) and "doesn't ask
+/// for a password" (asked once per VNC server). Continue is remembered.
+struct InsecurePromptView: View {
+    let tab: SessionTab
+    let host: String
+    let port: UInt16
+    let kind: InsecureKind
+
+    var body: some View {
+        Form {
+            Section {
+                Label(kind.explanation(screenSharing: tab.isScreenSharing),
+                      systemImage: kind == .unencrypted ? "lock.open" : "key.slash")
+                    .accessibilityIdentifier("insecureExplanation")
+                LabeledContent("Server", value: "\(host):\(port)")
+            }
+        }
+        .navigationTitle(kind == .unencrypted ? "Not Encrypted" : "No Password")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { tab.answerTrust(false) }
+                    .accessibilityIdentifier("insecureCancel")
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(kind.confirmTitle) { tab.answerTrust(true) }
+                    .accessibilityIdentifier("insecureContinue")
+            }
         }
     }
 }

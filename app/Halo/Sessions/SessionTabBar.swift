@@ -88,7 +88,7 @@ private struct TabBarItem: View {
         .contentShape(Rectangle())
         .onTapGesture { sessions.select(tab) }
         .onHover { hovering = $0 }
-        .help(tab.remoteTitle ?? tab.title)
+        .help(tab.tooltip)
         .contextMenu { TabActions(tab: tab) }
         .draggable(tab.id.uuidString)
         .dropDestination(for: String.self) { items, _ in
@@ -140,11 +140,11 @@ struct SessionShortcuts: View {
                 Button("Tab \(n)") { sessions.selectNumber(n) }
                     .keyboardShortcut(KeyEquivalent(Character("\(n)")), modifiers: .command)
             }
-            Button("Bigger") { sessions.selected?.terminal.adjustFont(by: 1) }
+            Button("Bigger") { sessions.selected?.terminal?.adjustFont(by: 1) }
                 .keyboardShortcut("+", modifiers: .command)
-            Button("Smaller") { sessions.selected?.terminal.adjustFont(by: -1) }
+            Button("Smaller") { sessions.selected?.terminal?.adjustFont(by: -1) }
                 .keyboardShortcut("-", modifiers: .command)
-            Button("Actual Size") { sessions.selected?.terminal.resetFont() }
+            Button("Actual Size") { sessions.selected?.terminal?.resetFont() }
                 .keyboardShortcut("0", modifiers: .command)
         }
         .opacity(0)

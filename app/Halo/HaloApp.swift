@@ -91,13 +91,13 @@ struct SessionCommands: Commands {
                     .disabled(!hasTabs)
             }
             Divider()
-            Button("Bigger") { sessions?.selected?.terminal.adjustFont(by: 1) }
+            Button("Bigger") { sessions?.selected?.terminal?.adjustFont(by: 1) }
                 .keyboardShortcut("+", modifiers: .command)
                 .disabled(!canSize)
-            Button("Smaller") { sessions?.selected?.terminal.adjustFont(by: -1) }
+            Button("Smaller") { sessions?.selected?.terminal?.adjustFont(by: -1) }
                 .keyboardShortcut("-", modifiers: .command)
                 .disabled(!canSize)
-            Button("Actual Size") { sessions?.selected?.terminal.resetFont() }
+            Button("Actual Size") { sessions?.selected?.terminal?.resetFont() }
                 .keyboardShortcut("0", modifiers: .command)
                 .disabled(!canSize)
         }
@@ -107,7 +107,8 @@ struct SessionCommands: Commands {
         unlocked && sessions?.selected != nil && store.library?.sheet == nil
     }
 
-    private var canSize: Bool { unlocked && sessions?.selected != nil }
+    /// Font sizes are for terminal tabs.
+    private var canSize: Bool { unlocked && sessions?.selected?.terminal != nil }
 
     private var hasTabs: Bool { unlocked && !(sessions?.tabs.isEmpty ?? true) }
 

@@ -37,11 +37,14 @@ final class SessionStore {
     @ObservationIgnored private var restored = false
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private var networkAvailable: Bool?
+    @ObservationIgnored private var memoryWarnings: NSObjectProtocol?
     #if os(iOS)
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     #endif
 
     static let confirmCloseKey = "confirmCloseConnectedTab"
+    /// iOS: more graphical tabs than this get a memory warning (spec §7).
+    static let graphicalTabWarning = 6
 
     /// `dataDir` nil keeps tabs in memory only (tests).
     init(core: HaloCore, dataDir: URL?, defaults: UserDefaults = .standard) {
@@ -67,8 +70,10 @@ final class SessionStore {
         row.endpoints.first(where: \.isDefault) ?? row.endpoints.first
     }
 
-    /// Only SSH can connect in this version.
-    static func canConnect(_ endpoint: EndpointRow) -> Bool { endpoint.protocol == .ssh }
+    /// SSH, VNC and Screen Sharing connect; Remote Desktop comes later.
+    static func canConnect(_ endpoint: EndpointRow) -> Bool { endpoint.protocol != .rdp }
+
+    static func isGraphical(_ tag: ProtocolTag) -> Bool { tag == .vnc || tag == .screenSharing }
 
     /// Opens a connection: focuses its existing tab unless `newTab`, else adds one and connects.
     func open(host: NodeRow, endpoint: EndpointRow, library: LibraryStore, newTab: Bool = false) {
@@ -82,18 +87,28 @@ final class SessionStore {
         tabs.append(tab)
         select(tab)
         connect(tab, library: library)
+        #if os(iOS)
+        if tab.graphics != nil, tabs.filter({ $0.graphics != nil }).count > Self.graphicalTabWarning {
+            tab.notice = "More than \(Self.graphicalTabWarning) screens are open. "
+                + "If memory runs short, background screens are redrawn when you return to them."
+        }
+        #endif
     }
 
-    /// Starts a new session for the tab (Connect, Reconnect). Its scrollback stays.
+    /// Starts a new session for the tab (Connect, Reconnect). Its scrollback or last frame stays.
     func connect(_ tab: SessionTab, library: LibraryStore) {
         if let row = library.row(tab.hostId) { tab.hostName = row.name }
-        tab.terminal.update(appearance: TerminalAppearance(
-            model: library.inspector(.endpoint(host: tab.hostId, endpoint: tab.endpointId))))
+        let model = library.inspector(.endpoint(host: tab.hostId, endpoint: tab.endpointId))
         do {
-            let session = try core.openSsh(endpointId: tab.endpointId,
-                                           cols: UInt16(clamping: tab.terminal.cols),
-                                           rows: UInt16(clamping: tab.terminal.rows))
-            tab.attach(session)
+            if let graphics = tab.graphics {
+                graphics.update(settings: GraphicalSettings(model: model))
+                tab.attach(.graphical(try core.openGraphical(endpointId: tab.endpointId)))
+            } else if let terminal = tab.terminal {
+                terminal.update(appearance: TerminalAppearance(model: model))
+                tab.attach(.ssh(try core.openSsh(endpointId: tab.endpointId,
+                                                 cols: UInt16(clamping: terminal.cols),
+                                                 rows: UInt16(clamping: terminal.rows))))
+            }
         } catch {
             tab.detach()
             tab.phase = .unavailable(presentableMessage(error))
@@ -108,8 +123,11 @@ final class SessionStore {
 
     private func makeTab(hostId: String, endpoint: EndpointRow, hostName: String, library: LibraryStore?) -> SessionTab {
         let model = library?.inspector(.endpoint(host: hostId, endpoint: endpoint.id))
-        let tab = SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
-                             protocolTitle: endpoint.protocol.title, appearance: TerminalAppearance(model: model))
+        let tab = Self.isGraphical(endpoint.protocol)
+            ? SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName, graphical: endpoint.protocol,
+                         settings: GraphicalSettings(model: model))
+            : SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
+                         protocolTitle: endpoint.protocol.title, appearance: TerminalAppearance(model: model))
         tab.onBell = { [weak self, weak tab] in
             guard let self, let tab, tab.id != self.selectedId else { return }
             tab.bell = true
@@ -130,7 +148,7 @@ final class SessionStore {
 
     func close(_ tab: SessionTab) {
         if pendingClose?.id == tab.id { pendingClose = nil }
-        tab.detach()
+        tab.shutDown()
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         tabs.remove(at: index)
         if selectedId == tab.id {
@@ -220,6 +238,25 @@ final class SessionStore {
         }
         monitor.start(queue: DispatchQueue(label: "halo.network"))
         self.monitor = monitor
+    }
+
+    /// iOS: on a low-memory warning, graphical tabs in the background free
+    /// their textures; Rust keeps the pixels, so they're redrawn when shown.
+    func startMemoryWarnings() {
+        #if os(iOS)
+        guard memoryWarnings == nil else { return }
+        memoryWarnings = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.didReceiveMemoryWarning() }
+        }
+        #endif
+    }
+
+    func didReceiveMemoryWarning() {
+        for tab in tabs where tab.id != selectedId {
+            tab.graphics?.dropTexture()
+        }
     }
 
     func networkChanged(_ available: Bool) {

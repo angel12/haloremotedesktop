@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// One tab's terminal, its status overlay and its prompt sheets.
+/// One tab's terminal or remote desktop, its status overlay and its prompt sheets.
 struct SessionContentView: View {
     @Environment(SessionStore.self) private var sessions
     @Environment(LibraryStore.self) private var library
@@ -10,7 +10,15 @@ struct SessionContentView: View {
     var body: some View {
         @Bindable var tab = tab
         ZStack {
-            TerminalHostView(terminal: tab.terminal, focused: tab.phase == .connected && tab.prompt == nil)
+            if let terminal = tab.terminal {
+                TerminalHostView(terminal: terminal, focused: tab.phase == .connected && tab.prompt == nil)
+            } else if let graphics = tab.graphics {
+                GraphicalHostView(controller: graphics, focused: tab.phase == .connected && tab.prompt == nil)
+                if !graphics.canDraw {
+                    Text("This device can't draw remote screens (no Metal).")
+                        .foregroundStyle(.secondary)
+                }
+            }
             if tab.phase != .connected {
                 SessionStatusOverlay(tab: tab)
             }
@@ -26,15 +34,15 @@ struct SessionContentView: View {
             }
         }
         .background(Color(white: colorScheme == .dark ? 0.12 : 1))
-        .onAppear { tab.terminal.setDarkMode(colorScheme == .dark) }
-        .onChange(of: colorScheme) { _, scheme in tab.terminal.setDarkMode(scheme == .dark) }
+        .onAppear { tab.terminal?.setDarkMode(colorScheme == .dark) }
+        .onChange(of: colorScheme) { _, scheme in tab.terminal?.setDarkMode(scheme == .dark) }
         .sheet(item: Binding(get: { tab.prompt }, set: { _ in })) { prompt in
             SessionPromptSheet(tab: tab, prompt: prompt)
         }
     }
 }
 
-/// Connecting, reconnecting, closed and not-connected states, over the scrollback.
+/// Connecting, reconnecting, closed and not-connected states, over the scrollback or last frame.
 struct SessionStatusOverlay: View {
     @Environment(SessionStore.self) private var sessions
     @Environment(LibraryStore.self) private var library

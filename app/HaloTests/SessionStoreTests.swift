@@ -51,7 +51,7 @@ final class SessionStoreTests: XCTestCase {
     }
 
     private static func screen(of tab: SessionTab) -> String {
-        String(decoding: tab.terminal.view.getTerminal().getBufferAsData(), as: UTF8.self)
+        String(decoding: tab.terminal!.view.getTerminal().getBufferAsData(), as: UTF8.self)
     }
 
     // Port 9 (discard) is closed on test machines: connections are refused at once.
@@ -69,11 +69,75 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(f.sessions.selectedId, f.sessions.tabs[1].id)
     }
 
-    func testOnlySSHConnects() async throws {
+    func testRemoteDesktopDoesntConnectYet() async throws {
         let f = try await fixture()
         let (host, endpoint) = try computer("rdp", port: 3389, protocol: .rdp, in: f)
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
         XCTAssertTrue(f.sessions.tabs.isEmpty)
+    }
+
+    func testAVNCTabAsksAboutEncryptionFirst() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("vnc", port: 9, protocol: .vnc, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertEqual(tab.title, "vnc · VNC")
+        XCTAssertNotNil(tab.graphics)
+        XCTAssertNil(tab.terminal)
+        await waitUntil { tab.prompt != nil }
+        XCTAssertEqual(tab.prompt, .insecure(promptId: tab.prompt?.id ?? 0, host: "127.0.0.1", port: 9,
+                                             kind: .unencrypted))
+        tab.answerTrust(false)
+        await waitUntil { tab.phase == .closed(.trustRejected) }
+        XCTAssertEqual(tab.phase, .closed(.trustRejected), "declining closes, as for a host key")
+    }
+
+    func testGraphicalTabsComeBackAndKeepTheirKind() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        do {
+            let f = try await fixture(dataDir: dir)
+            let (mac, sharing) = try computer("mac", port: 9, protocol: .screenSharing, in: f)
+            f.sessions.open(host: mac, endpoint: sharing, library: f.library)
+            let (db, ssh) = try computer("db", port: 9, in: f)
+            f.sessions.open(host: db, endpoint: ssh, library: f.library)
+        }
+        let f = try await fixture(dataDir: dir)
+        f.sessions.restoreIfNeeded(library: f.library)
+        XCTAssertEqual(f.sessions.tabs.map(\.title), ["mac · Screen Sharing", "db · SSH"])
+        let mac = f.sessions.tabs[0]
+        XCTAssertNotNil(mac.graphics)
+        XCTAssertTrue(mac.isScreenSharing)
+        XCTAssertTrue(mac.tooltip.hasSuffix("Not encrypted"))
+        XCTAssertNotNil(f.sessions.tabs[1].terminal)
+        f.sessions.close(mac)
+        XCTAssertEqual(f.sessions.tabs.map(\.hostName), ["db"])
+    }
+
+    func testGraphicalEventsReachTheView() throws {
+        let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "mac", graphical: .screenSharing,
+                             settings: .standard)
+        let graphics = try XCTUnwrap(tab.graphics)
+        tab.apply(.desktopResized(width: 1440, height: 900))
+        XCTAssertEqual(graphics.geometry.desktop, CGSize(width: 1440, height: 900))
+        tab.apply(.cursor(width: 1, height: 1, hotspotX: 5, hotspotY: 5, rgba: Data(count: 4)))
+        XCTAssertEqual(graphics.cursor?.hotspotX, 0, "clamped")
+        tab.apply(.cursor(width: 0, height: 0, hotspotX: 0, hotspotY: 0, rgba: Data()))
+        XCTAssertTrue(graphics.cursorHidden)
+        tab.displayMode = .actualSize
+        XCTAssertEqual(graphics.mode, .actualSize)
+        tab.apply(.insecurePrompt(promptId: 7, host: "mac", port: 5900, kind: .noPassword))
+        XCTAssertEqual(tab.prompt?.id, 7)
+    }
+
+    func testInsecurePromptsSayWhatIsntProtected() {
+        XCTAssertTrue(InsecureKind.unencrypted.explanation(screenSharing: true)
+            .contains("Your password is protected, but the screen and keyboard aren't."))
+        XCTAssertTrue(InsecureKind.unencrypted.explanation(screenSharing: false)
+            .contains("The screen, keyboard and password aren't protected."))
+        XCTAssertEqual(InsecureKind.noPassword.explanation(screenSharing: false),
+                       "This VNC server doesn't ask for a password.")
+        XCTAssertEqual(InsecureKind.unencrypted.confirmTitle, "Continue")
+        XCTAssertEqual(InsecureKind.noPassword.confirmTitle, "Connect")
     }
 
     func testARefusedConnectionShowsWhy() async throws {
@@ -201,11 +265,68 @@ final class SessionStoreTests: XCTestCase {
         await waitUntil { tab.phase == .connected }
         XCTAssertEqual(tab.phase, .connected)
         // test-sshd echoes its input, so typed text must come back onto the screen.
-        tab.terminal.type(Array("echo hello\r".utf8))
+        tab.terminal?.type(Array("echo hello\r".utf8))
         await waitUntil { Self.screen(of: tab).contains("hello") }
         XCTAssertTrue(Self.screen(of: tab).contains("hello"))
         await waitUntil { f.library.credentials.contains { $0.name == "halo@127.0.0.1" } }
         XCTAssertTrue(f.library.credentials.contains { $0.name == "halo@127.0.0.1" })
+        f.sessions.close(tab)
+    }
+
+    /// Ticks the tab's controller until the renderer draws the test pattern at
+    /// the current desktop size, 1:1.
+    private func drawsThePattern(_ graphics: GraphicalController) async -> Bool {
+        for _ in 0..<200 {
+            graphics.tick(now: ProcessInfo.processInfo.systemUptime)
+            graphics.renderer?.waitForUploads()
+            let desktop = graphics.geometry.desktop
+            let (w, h) = (Int(desktop.width), Int(desktop.height))
+            if w > 1, let renderer = graphics.renderer, renderer.texture?.width == w,
+               renderer.texture?.height == h {
+                let out = renderer.render(DisplayGeometry(desktop: desktop, view: desktop, mode: .actualSize))
+                var want = [UInt8]()
+                want.reserveCapacity(w * h * 4)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        var px = TestFramebuffer.pattern(x: x, y: y)
+                        px[3] = 255
+                        want.append(contentsOf: px)
+                    }
+                }
+                if out == want { return true }
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return false
+    }
+
+    /// End to end against `test-vncd` (locally run
+    /// `cargo run -p halo-vnc-testserver --bin test-vncd`; CI starts it from Plan D3).
+    /// Skipped when it isn't running.
+    func testScreenSharingSignInDrawsTheTestPatternThroughAResize() async throws {
+        try XCTSkipUnless(TestServer.vncIsRunning, "test-vncd isn't listening on 127.0.0.1:5900")
+        let f = try await fixture()
+        let (host, endpoint) = try computer("vncd", port: 5900, protocol: .screenSharing, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        let graphics = try XCTUnwrap(tab.graphics)
+        try XCTSkipUnless(graphics.canDraw, "no Metal device")
+
+        await waitUntil { if case .insecure? = tab.prompt { true } else { false } }
+        tab.answerTrust(true)
+        await waitUntil { if case .credential? = tab.prompt { true } else { false } }
+        tab.answerCredential(CredentialAnswer(username: "halo", secret: "halo-test", save: false))
+        await waitUntil { tab.phase == .connected }
+        XCTAssertEqual(tab.phase, .connected)
+        let first = await drawsThePattern(graphics)
+        XCTAssertTrue(first, "the first frame matches the test pattern")
+
+        // The view changes size: after the delay the remote follows, with a new epoch.
+        graphics.viewResized(pixels: CGSize(width: 640, height: 480))
+        await waitUntil { graphics.geometry.desktop == CGSize(width: 640, height: 480) }
+        XCTAssertEqual(graphics.geometry.desktop, CGSize(width: 640, height: 480))
+        let resized = await drawsThePattern(graphics)
+        XCTAssertTrue(resized, "the resized frame matches too")
         f.sessions.close(tab)
     }
 }

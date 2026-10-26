@@ -75,6 +75,7 @@ final class CoreStore {
             let core = try HaloCore.open(dataDir: config.dataDir.path(percentEncoded: false))
             let store = CoreStore(core: core, keyStore: config.keyStore, dataDir: config.dataDir)
             store.sessions?.startNetworkMonitor()
+            store.sessions?.startMemoryWarnings()
             return store
         } catch {
             return CoreStore(failure: presentableMessage(error))

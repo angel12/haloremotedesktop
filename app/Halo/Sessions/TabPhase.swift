@@ -62,10 +62,37 @@ enum TabPrompt: Equatable, Identifiable {
     case credential(promptId: UInt64, kind: CredentialPromptKind, reason: PromptReason, canSave: Bool,
                     savingReplaces: Bool, message: String?)
     case kbd(promptId: UInt64, name: String, instructions: String, prompts: [KbdQuestion])
+    /// VNC and Screen Sharing: go ahead unencrypted, or without a password?
+    case insecure(promptId: UInt64, host: String, port: UInt16, kind: InsecureKind)
 
     var id: UInt64 {
         switch self {
-        case .trust(let id, _, _, _, _, _), .credential(let id, _, _, _, _, _), .kbd(let id, _, _, _): id
+        case .trust(let id, _, _, _, _, _), .credential(let id, _, _, _, _, _), .kbd(let id, _, _, _),
+             .insecure(let id, _, _, _): id
+        }
+    }
+}
+
+extension InsecureKind {
+    /// What the insecure-connection prompt says (spec §6). Screen Sharing
+    /// protects the password; plain VNC doesn't.
+    func explanation(screenSharing: Bool) -> String {
+        switch self {
+        case .unencrypted:
+            screenSharing
+                ? "This connection isn't encrypted. Your password is protected, but the screen and keyboard "
+                    + "aren't. Use it on trusted networks or through a VPN."
+                : "This connection isn't encrypted. The screen, keyboard and password aren't protected. "
+                    + "Use it on trusted networks or through a VPN."
+        case .noPassword:
+            "This VNC server doesn't ask for a password."
+        }
+    }
+
+    var confirmTitle: String {
+        switch self {
+        case .unencrypted: "Continue"
+        case .noPassword: "Connect"
         }
     }
 }

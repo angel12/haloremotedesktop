@@ -9,7 +9,8 @@ import MetalKit
 @MainActor
 final class GraphicalController {
     let view: MetalSessionView
-    private let renderer: FrameRenderer?
+    /// `nil` without Metal. Internal for the pixel tests.
+    let renderer: FrameRenderer?
     private var source: FramebufferSource?
 
     private(set) var geometry = DisplayGeometry(desktop: CGSize(width: 1, height: 1), view: .zero)

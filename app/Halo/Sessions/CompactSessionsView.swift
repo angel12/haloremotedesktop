@@ -105,7 +105,13 @@ private struct TabChip: View {
         .padding(.vertical, 6)
         .background(selected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12), in: Capsule())
         .onTapGesture { sessions.select(tab) }
-        .contextMenu { TabActions(tab: tab) }
+        .contextMenu {
+            if tab.isScreenSharing {
+                Section("Not encrypted") { TabActions(tab: tab) }
+            } else {
+                TabActions(tab: tab)
+            }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("tab-\(tab.hostName)")
