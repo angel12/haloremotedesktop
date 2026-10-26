@@ -1,0 +1,444 @@
+//! The VNC driver end to end against the in-process test server.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use halo_framebuffer::Framebuffer;
+use halo_proto_vnc::messages::{SEC_ARD, SEC_NONE, SEC_VNC};
+use halo_session::{
+    CloseReason, CredentialAnswer, CredentialPromptKind, EnvError, InputEvent, InsecureKind,
+    MouseButton, PromptReason, SaveOffer, SessionEvent, SessionHandle, SessionManager,
+    SessionState, TermSize, VncCredential, VncDriver, VncEnvironment, VncKind, VncSignIn,
+    VncTarget,
+};
+use halo_vnc_testserver::{TestVncConfig, TestVncServer};
+use zeroize::Zeroizing;
+
+struct Env {
+    target: Mutex<VncTarget>,
+    acks: Mutex<HashSet<(u16, InsecureKind)>>,
+    saved: Mutex<Vec<VncCredential>>,
+}
+
+impl Env {
+    fn new(target: VncTarget) -> Arc<Self> {
+        Arc::new(Self {
+            target: Mutex::new(target),
+            acks: Mutex::new(HashSet::new()),
+            saved: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn ack(&self, port: u16, kind: InsecureKind) {
+        self.acks.lock().unwrap().insert((port, kind));
+    }
+
+    fn acks(&self) -> HashSet<(u16, InsecureKind)> {
+        self.acks.lock().unwrap().clone()
+    }
+}
+
+impl VncEnvironment for Env {
+    fn resolve(&self) -> Result<VncTarget, EnvError> {
+        Ok(self.target.lock().unwrap().clone())
+    }
+
+    fn insecure_acked(&self, _host: &str, port: u16, kind: InsecureKind) -> Result<bool, EnvError> {
+        Ok(self.acks.lock().unwrap().contains(&(port, kind)))
+    }
+
+    fn ack_insecure(&self, _host: &str, port: u16, kind: InsecureKind) -> Result<(), EnvError> {
+        self.ack(port, kind);
+        Ok(())
+    }
+
+    fn save_typed(&self, typed: &VncCredential) -> Result<(), EnvError> {
+        self.saved.lock().unwrap().push(typed.clone());
+        Ok(())
+    }
+}
+
+fn target(port: u16, kind: VncKind, sign_in: VncSignIn) -> VncTarget {
+    VncTarget {
+        host: "127.0.0.1".into(),
+        port,
+        kind,
+        sign_in,
+        view_only: false,
+        credential: None,
+        save: SaveOffer {
+            can_save: true,
+            replaces: false,
+        },
+    }
+}
+
+fn cred(user: &str, pw: &str) -> VncCredential {
+    VncCredential {
+        username: user.into(),
+        password: Zeroizing::new(pw.into()),
+    }
+}
+
+fn answer(user: &str, pw: &str, save: bool) -> Option<CredentialAnswer> {
+    Some(CredentialAnswer {
+        username: user.into(),
+        secret: Zeroizing::new(pw.into()),
+        save,
+    })
+}
+
+fn manager() -> SessionManager {
+    SessionManager::with_handle(tokio::runtime::Handle::current())
+}
+
+fn open(m: &SessionManager, env: &Arc<Env>, fb: &Arc<Framebuffer>) -> SessionHandle {
+    m.open(VncDriver::new(env.clone(), fb.clone()), TermSize::DEFAULT)
+}
+
+async fn next(h: &SessionHandle) -> SessionEvent {
+    tokio::time::timeout(Duration::from_secs(10), h.next_event())
+        .await
+        .expect("an event in time")
+}
+
+/// Skips states and cursor shapes until something else arrives.
+async fn next_interesting(h: &SessionHandle) -> SessionEvent {
+    loop {
+        match next(h).await {
+            SessionEvent::State(SessionState::Connecting | SessionState::Authenticating)
+            | SessionEvent::Cursor { .. } => continue,
+            e => return e,
+        }
+    }
+}
+
+fn shows(fb: &Framebuffer, server: &TestVncServer) -> bool {
+    let (w, h, want) = server.frame();
+    fb.size() == (u32::from(w), u32::from(h))
+        && fb.write(|p| {
+            (0..u32::from(h)).all(|y| {
+                (0..u32::from(w)).all(|x| {
+                    let i = (y as usize * usize::from(w) + x as usize) * 4;
+                    p.pixel(x, y)[..3] == want[i..i + 3]
+                })
+            })
+        })
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn screen_sharing_asks_once_signs_in_and_saves() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let env = Env::new(target(
+        server.port(),
+        VncKind::ScreenSharing,
+        VncSignIn::MacUser,
+    ));
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let m = manager();
+    let h = open(&m, &env, &fb);
+
+    let SessionEvent::InsecurePrompt {
+        prompt_id, kind, ..
+    } = next_interesting(&h).await
+    else {
+        panic!("expected the unencrypted prompt");
+    };
+    assert_eq!(kind, InsecureKind::Unencrypted);
+    h.answer_trust(prompt_id, true);
+    let SessionEvent::CredentialPrompt {
+        prompt_id,
+        kind,
+        reason,
+        can_save,
+        ..
+    } = next_interesting(&h).await
+    else {
+        panic!("expected a credential prompt");
+    };
+    assert_eq!(
+        kind,
+        CredentialPromptKind::UsernamePassword {
+            username_hint: None
+        }
+    );
+    assert_eq!(reason, PromptReason::Missing);
+    assert!(can_save);
+    h.answer_credential(prompt_id, answer("halo", "halo-test", true));
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::DesktopResized {
+            width: 320,
+            height: 200
+        }
+    );
+    until("the first frame", || shows(&fb, &server)).await;
+    assert_eq!(*env.saved.lock().unwrap(), vec![cred("halo", "halo-test")]);
+    assert_eq!(
+        env.acks(),
+        HashSet::from([(server.port(), InsecureKind::Unencrypted)])
+    );
+    assert_eq!(server.log().chosen_security, vec![SEC_ARD]);
+
+    // A second session neither asks about encryption nor (with the saved
+    // credential) for a password.
+    h.close();
+    env.target.lock().unwrap().credential = Some(cred("halo", "halo-test"));
+    let h = open(&m, &env, &Arc::new(Framebuffer::new(1, 1)));
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_vnc_password_asks_again() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let mut t = target(server.port(), VncKind::Vnc, VncSignIn::VncPassword);
+    t.credential = Some(cred("", "wrong"));
+    let env = Env::new(t);
+    env.ack(server.port(), InsecureKind::Unencrypted);
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let m = manager();
+    let h = open(&m, &env, &fb);
+    let SessionEvent::CredentialPrompt {
+        prompt_id,
+        kind,
+        reason,
+        ..
+    } = next_interesting(&h).await
+    else {
+        panic!("expected a credential prompt");
+    };
+    assert_eq!(
+        kind,
+        CredentialPromptKind::PasswordOnly { max_len: Some(8) }
+    );
+    assert_eq!(reason, PromptReason::Rejected);
+    h.answer_credential(prompt_id, answer("ignored", "halotest", false));
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+    assert!(env.saved.lock().unwrap().is_empty(), "not asked to save");
+    assert_eq!(server.log().chosen_security, vec![SEC_VNC, SEC_VNC]);
+}
+
+#[tokio::test]
+async fn a_passwordless_server_is_approved_once() {
+    let server = TestVncServer::start(TestVncConfig {
+        security: vec![SEC_NONE],
+        ..TestVncConfig::default()
+    })
+    .await;
+    let env = Env::new(target(server.port(), VncKind::Vnc, VncSignIn::VncPassword));
+    env.ack(server.port(), InsecureKind::Unencrypted);
+    let m = manager();
+    let h = open(&m, &env, &Arc::new(Framebuffer::new(1, 1)));
+    let SessionEvent::InsecurePrompt {
+        prompt_id, kind, ..
+    } = next_interesting(&h).await
+    else {
+        panic!("expected the no-password prompt");
+    };
+    assert_eq!(kind, InsecureKind::NoPassword);
+    h.answer_trust(prompt_id, true);
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+    assert!(env
+        .acks()
+        .contains(&(server.port(), InsecureKind::NoPassword)));
+}
+
+#[tokio::test]
+async fn declining_or_a_missing_type_closes() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let env = Env::new(target(server.port(), VncKind::Vnc, VncSignIn::VncPassword));
+    let m = manager();
+    let h = open(&m, &env, &Arc::new(Framebuffer::new(1, 1)));
+    let SessionEvent::InsecurePrompt { prompt_id, .. } = next_interesting(&h).await else {
+        panic!("expected the unencrypted prompt");
+    };
+    h.answer_trust(prompt_id, false);
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::Closed(CloseReason::TrustRejected)
+    );
+    assert_eq!(server.log().connections, 0, "nothing was sent");
+
+    let vnc_only = TestVncServer::start(TestVncConfig {
+        security: vec![SEC_VNC],
+        ..TestVncConfig::default()
+    })
+    .await;
+    let env = Env::new(target(
+        vnc_only.port(),
+        VncKind::ScreenSharing,
+        VncSignIn::MacUser,
+    ));
+    env.ack(vnc_only.port(), InsecureKind::Unencrypted);
+    let h = open(&m, &env, &Arc::new(Framebuffer::new(1, 1)));
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::Closed(CloseReason::Unsupported("security type".into()))
+    );
+}
+
+async fn connected_vnc(
+    server: &TestVncServer,
+    view_only: bool,
+) -> (SessionManager, Arc<Env>, Arc<Framebuffer>, SessionHandle) {
+    let mut t = target(server.port(), VncKind::Vnc, VncSignIn::VncPassword);
+    t.credential = Some(cred("", "halotest"));
+    t.view_only = view_only;
+    let env = Env::new(t);
+    env.ack(server.port(), InsecureKind::Unencrypted);
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let m = manager();
+    let h = open(&m, &env, &fb);
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+    (m, env, fb, h)
+}
+
+#[tokio::test]
+async fn input_becomes_keysyms_and_pointer_events() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let (_m, _env, _fb, h) = connected_vnc(&server, false).await;
+    h.input(InputEvent::Key {
+        usage: 0x04,
+        down: true,
+    }); // a
+    h.input(InputEvent::Key {
+        usage: 0xE3,
+        down: true,
+    }); // ⌘ → Super_L
+    h.input(InputEvent::Text { text: "é".into() });
+    h.input(InputEvent::PointerMove { x: 30, y: 40 });
+    h.input(InputEvent::Button {
+        button: MouseButton::Left,
+        down: true,
+    });
+    h.input(InputEvent::Button {
+        button: MouseButton::Left,
+        down: false,
+    });
+    h.input(InputEvent::Scroll { dx: 0.0, dy: 25.0 });
+    h.send_clipboard("from Halo".into());
+    until("the clipboard", || server.log().cut_text.len() == 1).await;
+    let log = server.log();
+    assert_eq!(
+        log.keys,
+        vec![(true, 0x61), (true, 0xffeb), (true, 0xe9), (false, 0xe9)]
+    );
+    assert_eq!(
+        log.pointer,
+        vec![
+            (0, 30, 40),
+            (1, 30, 40),
+            (0, 30, 40),
+            (16, 30, 40),
+            (0, 30, 40),
+            (16, 30, 40),
+            (0, 30, 40),
+        ]
+    );
+    assert_eq!(log.cut_text, vec!["from Halo".to_owned()]);
+
+    server.send_clipboard("from the server");
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::DesktopResized {
+            width: 320,
+            height: 200
+        }
+    );
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::Clipboard {
+            text: "from the server".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn view_only_sends_nothing() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let (_m, _env, fb, h) = connected_vnc(&server, true).await;
+    until("the first frame", || shows(&fb, &server)).await;
+    h.input(InputEvent::Key {
+        usage: 0x04,
+        down: true,
+    });
+    h.input(InputEvent::PointerMove { x: 1, y: 1 });
+    h.send_clipboard("secret".into());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let log = server.log();
+    assert!(log.keys.is_empty() && log.pointer.is_empty() && log.cut_text.is_empty());
+}
+
+#[tokio::test]
+async fn resize_and_reconnect_keep_the_framebuffer() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let (_m, _env, fb, h) = connected_vnc(&server, false).await;
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::DesktopResized {
+            width: 320,
+            height: 200
+        }
+    );
+    let epoch = fb.epoch();
+    h.request_size(640, 480);
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::DesktopResized {
+            width: 640,
+            height: 480
+        }
+    );
+    assert!(fb.epoch() > epoch);
+    until("the resized frame", || shows(&fb, &server)).await;
+
+    server.fill(0, 0, 20, 20, [9, 9, 9]);
+    server.drop_connections();
+    loop {
+        match next_interesting(&h).await {
+            SessionEvent::State(SessionState::Reconnecting { .. }) => continue,
+            SessionEvent::Reconnected { .. } => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+    until("the frame after reconnecting", || shows(&fb, &server)).await;
+    // The size asked for is asked again (once the server shows support);
+    // the server already has it.
+    until("the size asked again", || {
+        server.log().size_requests.len() == 2
+    })
+    .await;
+    assert_eq!(server.log().size_requests, vec![(640, 480), (640, 480)]);
+    assert_eq!(server.log().signed_in, 2);
+}

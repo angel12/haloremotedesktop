@@ -1169,8 +1169,11 @@ dependencies = [
 name = "halo-session"
 version = "0.1.0"
 dependencies = [
+ "halo-framebuffer",
  "halo-proto-ssh",
+ "halo-proto-vnc",
  "halo-ssh-testserver",
+ "halo-vnc-testserver",
  "thiserror",
  "tokio",
  "zeroize",
