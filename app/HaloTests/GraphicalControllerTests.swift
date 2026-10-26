@@ -119,4 +119,51 @@ final class GraphicalControllerTests: XCTestCase {
         c.tick(now: 2)
         XCTAssertEqual(fb.snapshot.locks, 1, "nothing after detach")
     }
+
+    func testTheSystemCursorComesBackAfterAReconnect() throws {
+        let c = controller()
+        let shape = try XCTUnwrap(RemoteCursor(width: 1, height: 1, hotspotX: 0, hotspotY: 0, rgba: Data(count: 4)))
+        c.setCursor(shape)
+        #if os(macOS)
+        XCTAssertTrue(c.view.hidesSystemCursor)
+        #endif
+        c.attach(TestFramebuffer(width: 4, height: 4))
+        #if os(macOS)
+        XCTAssertFalse(c.view.hidesSystemCursor)
+        #endif
+        XCTAssertNil(c.cursor)
+    }
+
+    func testAPendingPointerMoveDoesNotOutliveTheSession() {
+        let c = controller()
+        c.attach(TestFramebuffer(width: 4, height: 4))
+        c.viewResized(pixels: CGSize(width: 500, height: 500))
+        c.desktopResized(width: 500, height: 500)
+        inputs = []
+        c.pointerMoved(to: CGPoint(x: 100, y: 150), at: 10)
+        c.pointerMoved(to: CGPoint(x: 101, y: 150), at: 10.001) // pending
+        c.detach()
+        inputs = []
+        c.tick(now: 20)
+        XCTAssertTrue(inputs.isEmpty)
+        XCTAssertNil(c.pointer)
+    }
+
+    func testOptionScrollPansOnlyWhenThereIsSomethingToPan() {
+        let c = controller()
+        c.attach(TestFramebuffer(width: 4, height: 4))
+        c.viewResized(pixels: CGSize(width: 500, height: 500))
+        c.desktopResized(width: 500, height: 500)
+        inputs = []
+        c.optionScroll(panX: 5, panY: 6, scrollX: -5, scrollY: -6, at: 1)
+        XCTAssertEqual(inputs, [.scroll(dx: -5, dy: -6)])
+
+        c.mode = .actualSize
+        c.desktopResized(width: 1000, height: 1000)
+        inputs = []
+        let before = c.geometry.frame
+        c.optionScroll(panX: 50, panY: 0, scrollX: -50, scrollY: 0, at: 2)
+        XCTAssertTrue(inputs.isEmpty)
+        XCTAssertNotEqual(c.geometry.frame, before)
+    }
 }

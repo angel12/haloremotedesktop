@@ -56,7 +56,9 @@ final class GraphicalController {
         view.onPointerExit = { [weak self] in self?.pointerExited() }
         view.onButton = { [weak self] b, down in self?.button(b, down: down, at: ProcessInfo.processInfo.systemUptime) }
         view.onScroll = { [weak self] dx, dy in self?.scroll(dx: dx, dy: dy, at: ProcessInfo.processInfo.systemUptime) }
-        view.onPan = { [weak self] dx, dy in self?.pan(dx: dx, dy: dy) }
+        view.onOptionScroll = { [weak self] px, py, sx, sy in
+            self?.optionScroll(panX: px, panY: py, scrollX: sx, scrollY: sy, at: ProcessInfo.processInfo.systemUptime)
+        }
         #else
         view.onPan = { [weak self] dx, dy in self?.pan(dx: dx, dy: dy) }
         view.onPinch = { [weak self] factor, anchor in self?.zoom(by: factor, anchor: anchor) }
@@ -94,7 +96,9 @@ final class GraphicalController {
         lastRequestedSize = nil
         cursor = nil
         cursorHidden = false
-        needsDraw = true
+        throttle = PointerThrottle()
+        pointer = nil
+        cursorChanged()
     }
 
     /// Stops drawing: no more ticks, uploads finished (and unlocked), the
@@ -102,6 +106,8 @@ final class GraphicalController {
     func detach() {
         resizeTask?.cancel()
         renderer?.waitForUploads()
+        throttle = PointerThrottle()
+        pointer = nil
         source = nil
     }
 
@@ -147,7 +153,10 @@ final class GraphicalController {
 
     private func draw(in view: MetalSessionView) {
         guard let renderer, let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
-              let commands = renderer.commandQueue.makeCommandBuffer() else { return }
+              let commands = renderer.commandQueue.makeCommandBuffer() else {
+            needsDraw = true // try again on the next tick
+            return
+        }
         renderer.draw(into: commands, pass: pass, geometry: geometry, cursor: cursorPlacement)
         commands.present(drawable)
         commands.commit()
@@ -222,6 +231,16 @@ final class GraphicalController {
     func pan(dx: CGFloat, dy: CGFloat) {
         geometry.panBy(dx: dx, dy: dy)
         needsDraw = true
+    }
+
+    /// ⌥-scroll: pans when the desktop is larger than the view, otherwise
+    /// scrolls the remote.
+    func optionScroll(panX: CGFloat, panY: CGFloat, scrollX: CGFloat, scrollY: CGFloat, at now: TimeInterval) {
+        if geometry.canPan {
+            pan(dx: panX, dy: panY)
+        } else {
+            scroll(dx: scrollX, dy: scrollY, at: now)
+        }
     }
 
     func zoom(by factor: CGFloat, anchor: CGPoint) {

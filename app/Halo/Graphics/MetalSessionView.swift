@@ -19,8 +19,9 @@ final class MetalSessionView: MTKView {
     var onPointerExit: (() -> Void)?
     var onButton: ((MouseButton, Bool) -> Void)?
     var onScroll: ((CGFloat, CGFloat) -> Void)?
-    /// ⌥-scroll: moves a desktop larger than the view instead of scrolling the remote.
-    var onPan: ((CGFloat, CGFloat) -> Void)?
+    /// ⌥-scroll: pan amounts in pixels, then the scroll amounts. The controller
+    /// pans a desktop larger than the view and otherwise scrolls the remote.
+    var onOptionScroll: ((CGFloat, CGFloat, CGFloat, CGFloat) -> Void)?
     /// True while the overlay draws the cursor, so the system one hides.
     var hidesSystemCursor = false {
         didSet {
@@ -152,7 +153,7 @@ final class MetalSessionView: MTKView {
         let dx = -event.scrollingDeltaX * factor, dy = -event.scrollingDeltaY * factor
         if event.modifierFlags.contains(.option) {
             let scale = window?.backingScaleFactor ?? 1
-            onPan?(-dx * scale, -dy * scale)
+            onOptionScroll?(-dx * scale, -dy * scale, dx, dy)
         } else {
             onScroll?(dx, dy)
         }
