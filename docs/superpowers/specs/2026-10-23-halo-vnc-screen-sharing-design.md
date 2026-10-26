@@ -345,3 +345,7 @@ Each plan is written from code that has already been drafted and verified, then 
 - **Declining an insecure prompt** closes with `TrustRejected`, as declining a host key does.
 - **View-only is enforced in Rust:** input and clipboard are dropped before they reach the writer. Screen Sharing has no view-only setting in the model, so it's VNC only.
 - **A saved VNC password** becomes a password credential named "Password for <address>" with an empty user name.
+- **`AuthFailed` doesn't carry the server's reason yet.** It moves to D2, with the UI that shows it.
+- **A clean server EOF counts as `Lost`.** RFB can't tell it apart from a dropped connection, so the session reconnects.
+- **Shift for software-keyboard text** (§8) isn't added yet; it comes in D3.
+- **Hardening limits.** The ARD key is at most 1024 bytes, and its Diffie-Hellman values are checked. The desktop is at most 16384 pixels per side. Cursors over 256 pixels per side are read and ignored. ZRLE inflation is bounded by the rectangle's worst case. Clipboard text from the server over 8 MiB is read and dropped. A type-2 (VNC) password comes only from the endpoint's own credential, never an inherited one. Passwords saved from a graphical session stay on the endpoint. Malformed data mid-session closes the session (`Internal`) instead of reconnecting.

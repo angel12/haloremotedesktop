@@ -138,7 +138,7 @@ struct CredentialPromptView: View {
                     SecureField("Password", text: $secret)
                         .accessibilityIdentifier("promptSecret")
                     if let maxLen {
-                        Text("Only the first \(maxLen) characters are used.")
+                        Text("Only the first \(maxLen) bytes are used.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
