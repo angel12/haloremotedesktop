@@ -32,8 +32,13 @@ struct State {
     holder: Holder,
     damage: Vec<Rect>,
     current: Buffer,
-    /// Buffers replaced by a resize, kept until the UI acknowledges a newer epoch.
+    /// Buffers replaced by a resize while the UI may still hold their
+    /// pointer, kept until the UI acknowledges a newer epoch.
     retired: Vec<Buffer>,
+    /// The newest epoch `lock` has handed out (0: none yet).
+    handed_out: u64,
+    /// The newest epoch the UI has acknowledged (0: none yet).
+    acked: u64,
 }
 
 /// A BGRA8 framebuffer written by a protocol decoder and read zero-copy by the GPU.
@@ -191,6 +196,8 @@ impl Framebuffer {
                 damage,
                 current,
                 retired: Vec::new(),
+                handed_out: 0,
+                acked: 0,
             }),
             cond: Condvar::new(),
         }
@@ -253,15 +260,27 @@ impl Framebuffer {
         result
     }
 
-    /// A new size: new memory, a new epoch, everything damaged. The old memory
-    /// stays valid until the UI acknowledges the new epoch.
+    /// A new size: new memory, a new epoch, everything damaged. If `lock` handed
+    /// the old memory to the UI and the UI hasn't acknowledged a newer epoch,
+    /// it stays valid until it does; otherwise it is freed now.
     pub fn resize(&self, width: u32, height: u32) {
         let _hold = self.writer_hold();
+        // As the Writer holder no one else can resize, so the epoch can't
+        // change while the new buffer is allocated outside the mutex.
+        let epoch = self.state().current.epoch + 1;
+        let new = Buffer::new(width, height, epoch);
         let mut state = self.state();
-        let epoch = state.current.epoch + 1;
-        let old = std::mem::replace(&mut state.current, Buffer::new(width, height, epoch));
-        state.retired.push(old);
+        let old = std::mem::replace(&mut state.current, new);
         state.damage = vec![Rect::new(0, 0, state.current.width, state.current.height)];
+        let in_use = old.epoch <= state.handed_out && old.epoch >= state.acked;
+        let freed = if in_use {
+            state.retired.push(old);
+            None
+        } else {
+            Some(old)
+        };
+        drop(state);
+        drop(freed);
     }
 
     /// The UI's lock: waits for any writer, then returns the pixels and the
@@ -274,6 +293,7 @@ impl Framebuffer {
             let bounds = damage.iter().skip(1).fold(damage[0], |a, r| a.union(r));
             damage = vec![bounds];
         }
+        state.handed_out = state.current.epoch;
         let b = &state.current;
         let snapshot = Snapshot {
             ptr: b.ptr(),
@@ -299,7 +319,9 @@ impl Framebuffer {
 
     /// The UI now uses `epoch`: memory from older epochs can go.
     pub fn ack_epoch(&self, epoch: u64) {
-        self.state().retired.retain(|b| b.epoch >= epoch);
+        let mut state = self.state();
+        state.acked = state.acked.max(epoch);
+        state.retired.retain(|b| b.epoch >= epoch);
     }
 
     /// Buffers kept for an unacknowledged epoch (for tests).
@@ -424,6 +446,32 @@ mod tests {
         assert_eq!(fb.retired_count(), 1, "an old ack frees nothing");
         fb.ack_epoch(2);
         assert_eq!(fb.retired_count(), 0);
+    }
+
+    #[test]
+    fn only_buffers_the_ui_was_given_are_kept_after_a_resize() {
+        let fb = Framebuffer::new(10, 10);
+        for i in 0..5 {
+            fb.resize(20 + i, 20);
+        }
+        assert_eq!(fb.retired_count(), 0, "nothing was handed out");
+
+        let (given, _) = fb.lock(32);
+        fb.unlock();
+        assert_eq!(given.epoch, 6);
+        fb.resize(40, 40);
+        fb.resize(50, 50);
+        assert_eq!(fb.retired_count(), 1, "only the handed-out buffer");
+        fb.ack_epoch(8);
+        assert_eq!(fb.retired_count(), 0);
+
+        // The acknowledged, current buffer is still in use: kept.
+        let (given, _) = fb.lock(32);
+        fb.unlock();
+        fb.ack_epoch(given.epoch);
+        fb.resize(60, 60);
+        fb.resize(70, 70);
+        assert_eq!(fb.retired_count(), 1);
     }
 
     #[test]
