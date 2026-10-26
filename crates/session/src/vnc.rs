@@ -104,13 +104,9 @@ impl<E: VncEnvironment> VncDriver<E> {
         }
     }
 
-    /// Asks once per server (and once per session if the vault can't say).
-    async fn approve(
-        &mut self,
-        ctx: &ConnectCtx<'_>,
-        target: &VncTarget,
-        kind: InsecureKind,
-    ) -> Result<(), ConnectError> {
+    /// Whether `kind` is already accepted, in this session or in the vault
+    /// (remembered for the session, so a locked vault can't undo it).
+    fn known(&mut self, target: &VncTarget, kind: InsecureKind) -> bool {
         if self.acked.contains(&kind)
             || matches!(
                 self.env.insecure_acked(&target.host, target.port, kind),
@@ -118,6 +114,19 @@ impl<E: VncEnvironment> VncDriver<E> {
             )
         {
             self.acked.insert(kind);
+            return true;
+        }
+        false
+    }
+
+    /// Asks once per server (and once per session if the vault can't say).
+    async fn approve(
+        &mut self,
+        ctx: &ConnectCtx<'_>,
+        target: &VncTarget,
+        kind: InsecureKind,
+    ) -> Result<(), ConnectError> {
+        if self.known(target, kind) {
             return Ok(());
         }
         if ctx.reconnect {
@@ -219,13 +228,7 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
 
         // No socket is held open across a prompt: ask, then connect afresh.
         let authed = if ty == SEC_NONE {
-            if !self.acked.contains(&InsecureKind::NoPassword)
-                && !matches!(
-                    self.env
-                        .insecure_acked(&target.host, target.port, InsecureKind::NoPassword),
-                    Ok(true)
-                )
-            {
+            if !self.known(&target, InsecureKind::NoPassword) {
                 drop(hs);
                 self.approve(&ctx, &target, InsecureKind::NoPassword)
                     .await?;

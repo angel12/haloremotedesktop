@@ -19,6 +19,7 @@ struct Env {
     target: Mutex<VncTarget>,
     acks: Mutex<HashSet<(u16, InsecureKind)>>,
     saved: Mutex<Vec<VncCredential>>,
+    locked: Mutex<bool>,
 }
 
 impl Env {
@@ -27,6 +28,7 @@ impl Env {
             target: Mutex::new(target),
             acks: Mutex::new(HashSet::new()),
             saved: Mutex::new(Vec::new()),
+            locked: Mutex::new(false),
         })
     }
 
@@ -45,6 +47,9 @@ impl VncEnvironment for Env {
     }
 
     fn insecure_acked(&self, _host: &str, port: u16, kind: InsecureKind) -> Result<bool, EnvError> {
+        if *self.locked.lock().unwrap() {
+            return Err(EnvError::Locked);
+        }
         Ok(self.acks.lock().unwrap().contains(&(port, kind)))
     }
 
@@ -441,4 +446,36 @@ async fn resize_and_reconnect_keep_the_framebuffer() {
     .await;
     assert_eq!(server.log().size_requests, vec![(640, 480), (640, 480)]);
     assert_eq!(server.log().signed_in, 2);
+}
+
+#[tokio::test]
+async fn acks_from_the_vault_survive_a_lock_for_reconnects() {
+    let server = TestVncServer::start(TestVncConfig {
+        security: vec![SEC_NONE],
+        ..TestVncConfig::default()
+    })
+    .await;
+    let env = Env::new(target(server.port(), VncKind::Vnc, VncSignIn::VncPassword));
+    env.ack(server.port(), InsecureKind::Unencrypted);
+    env.ack(server.port(), InsecureKind::NoPassword);
+    let m = manager();
+    let h = open(&m, &env, &Arc::new(Framebuffer::new(1, 1)));
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+    *env.locked.lock().unwrap() = true;
+    server.drop_connections();
+    loop {
+        match next_interesting(&h).await {
+            SessionEvent::DesktopResized { .. } => continue,
+            SessionEvent::State(SessionState::Reconnecting { .. }) => continue,
+            SessionEvent::Reconnected { .. } => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
 }
