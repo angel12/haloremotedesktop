@@ -18,9 +18,18 @@ pub struct Snapshot {
     pub epoch: u64,
 }
 
+/// Who holds the lock flag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    Free,
+    /// A `write` batch or a `resize`; released only by that call itself.
+    Writer,
+    /// The UI, between `lock` and `unlock`.
+    Ui,
+}
+
 struct State {
-    /// Held by a writer batch or by the UI between `lock` and `unlock`.
-    locked: bool,
+    holder: Holder,
     damage: Vec<Rect>,
     current: Buffer,
     /// Buffers replaced by a resize, kept until the UI acknowledges a newer epoch.
@@ -35,6 +44,16 @@ struct State {
 pub struct Framebuffer {
     state: Mutex<State>,
     cond: Condvar,
+}
+
+/// Frees a writer's hold when dropped (including during a panic).
+struct WriterHold<'a>(&'a Framebuffer);
+
+impl Drop for WriterHold<'_> {
+    fn drop(&mut self) {
+        self.0.state().holder = Holder::Free;
+        self.0.cond.notify_all();
+    }
 }
 
 /// Write access to the pixels during [`Framebuffer::write`]. Every change is
@@ -168,7 +187,7 @@ impl Framebuffer {
         let damage = vec![Rect::new(0, 0, current.width, current.height)];
         Self {
             state: Mutex::new(State {
-                locked: false,
+                holder: Holder::Free,
                 damage,
                 current,
                 retired: Vec::new(),
@@ -181,19 +200,20 @@ impl Framebuffer {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Waits for the lock flag and takes it.
-    fn acquire(&self) -> MutexGuard<'_, State> {
+    /// Waits for the lock flag and takes it for `holder`.
+    fn acquire(&self, holder: Holder) -> MutexGuard<'_, State> {
         let mut state = self.state();
-        while state.locked {
+        while state.holder != Holder::Free {
             state = self.cond.wait(state).unwrap_or_else(|e| e.into_inner());
         }
-        state.locked = true;
+        state.holder = holder;
         state
     }
 
-    fn release(&self) {
-        self.state().locked = false;
-        self.cond.notify_all();
+    /// Takes the lock for a writer; the returned guard frees it, even on unwind.
+    fn writer_hold(&self) -> WriterHold<'_> {
+        drop(self.acquire(Holder::Writer));
+        WriterHold(self)
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -208,12 +228,14 @@ impl Framebuffer {
     /// Runs `f` with write access to the pixels, then records its damage.
     /// Decoders call this briefly per batch, never across network reads.
     pub fn write<R>(&self, f: impl FnOnce(&mut PixelsMut<'_>) -> R) -> R {
-        let state = self.acquire();
+        let _hold = self.writer_hold();
+        let state = self.state();
         let b = &state.current;
         let (width, height, stride, ptr, len) = (b.width, b.height, b.stride, b.ptr(), b.len());
         drop(state);
-        // SAFETY: we hold the lock flag, so no one else touches these pixels, and
-        // `current` isn't replaced (resize also takes the flag) until we release it.
+        // SAFETY: `_hold` makes us the Writer holder. `unlock` releases only a Ui
+        // hold, and `lock`, `resize` and other writers wait for Free, so until
+        // `_hold` drops no one touches these pixels or replaces/frees `current`.
         let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
         let mut px = PixelsMut {
             bytes,
@@ -227,29 +249,26 @@ impl Framebuffer {
         for rect in px.damage {
             add_damage(&mut state.damage, rect);
         }
-        state.locked = false;
         drop(state);
-        self.cond.notify_all();
         result
     }
 
     /// A new size: new memory, a new epoch, everything damaged. The old memory
     /// stays valid until the UI acknowledges the new epoch.
     pub fn resize(&self, width: u32, height: u32) {
-        let mut state = self.acquire();
+        let _hold = self.writer_hold();
+        let mut state = self.state();
         let epoch = state.current.epoch + 1;
         let old = std::mem::replace(&mut state.current, Buffer::new(width, height, epoch));
         state.retired.push(old);
         state.damage = vec![Rect::new(0, 0, state.current.width, state.current.height)];
-        drop(state);
-        self.release();
     }
 
     /// The UI's lock: waits for any writer, then returns the pixels and the
     /// damage since the last call (at most `max` rects; more become one
     /// bounding box). Call [`Framebuffer::unlock`] when the GPU has copied them.
     pub fn lock(&self, max: usize) -> (Snapshot, Vec<Rect>) {
-        let mut state = self.acquire();
+        let mut state = self.acquire(Holder::Ui);
         let mut damage = std::mem::take(&mut state.damage);
         if damage.len() > max.max(1) {
             let bounds = damage.iter().skip(1).fold(damage[0], |a, r| a.union(r));
@@ -267,9 +286,15 @@ impl Framebuffer {
         (snapshot, damage)
     }
 
-    /// Ends the UI's lock. Callable from any thread.
+    /// Ends the UI's lock. Callable from any thread. Does nothing unless the UI
+    /// holds the lock, so a stray call cannot release a writer's hold.
     pub fn unlock(&self) {
-        self.release();
+        let mut state = self.state();
+        if state.holder == Holder::Ui {
+            state.holder = Holder::Free;
+            drop(state);
+            self.cond.notify_all();
+        }
     }
 
     /// The UI now uses `epoch`: memory from older epochs can go.
@@ -399,6 +424,50 @@ mod tests {
         assert_eq!(fb.retired_count(), 1, "an old ack frees nothing");
         fb.ack_epoch(2);
         assert_eq!(fb.retired_count(), 0);
+    }
+
+    #[test]
+    fn a_stray_unlock_does_not_release_a_writer() {
+        let fb = Arc::new(Framebuffer::new(10, 10));
+        let (in_tx, in_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn({
+            let fb = fb.clone();
+            move || {
+                fb.write(|px| {
+                    in_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    px.fill(Rect::new(0, 0, 1, 1), [1, 1, 1, 255]);
+                })
+            }
+        });
+        in_rx.recv().unwrap();
+        fb.unlock();
+        let locker = std::thread::spawn({
+            let fb = fb.clone();
+            move || {
+                let _ = fb.lock(32);
+                fb.unlock();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!locker.is_finished(), "lock waits for the writer");
+        go_tx.send(()).unwrap();
+        writer.join().unwrap();
+        locker.join().unwrap();
+    }
+
+    #[test]
+    fn a_panicking_writer_releases_the_lock() {
+        let fb = Framebuffer::new(10, 10);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fb.write(|_| panic!("decoder bug"))
+        }));
+        assert!(r.is_err());
+        let _ = fb.lock(32);
+        fb.unlock();
+        fb.resize(5, 5);
+        assert_eq!(fb.size(), (5, 5));
     }
 
     #[test]

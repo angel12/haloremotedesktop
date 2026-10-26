@@ -1,4 +1,4 @@
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
 
 /// Row strides are multiples of this, which Metal's buffer-to-texture copies accept.
@@ -15,10 +15,6 @@ pub fn page_size() -> usize {
     }
 }
 
-fn round_up(n: usize, to: usize) -> usize {
-    n.div_ceil(to) * to
-}
-
 /// Page-aligned BGRA8 pixels: what `MTLBuffer(bytesNoCopy:)` requires.
 pub(crate) struct Buffer {
     ptr: NonNull<u8>,
@@ -29,8 +25,10 @@ pub(crate) struct Buffer {
     pub epoch: u64,
 }
 
-// SAFETY: the buffer owns its allocation; access is serialized by the framebuffer lock.
+// SAFETY: the buffer exclusively owns its allocation, so moving it to another thread is fine.
 unsafe impl Send for Buffer {}
+// SAFETY: a shared `&Buffer` only exposes a raw pointer and plain fields; all
+// mutation through that pointer is serialized by the Framebuffer lock.
 unsafe impl Sync for Buffer {}
 
 impl Buffer {
@@ -41,11 +39,19 @@ impl Buffer {
 
     pub(crate) fn with_page(width: u32, height: u32, epoch: u64, page: usize) -> Self {
         let (width, height) = (width.max(1), height.max(1));
-        let stride = round_up(width as usize * 4, ROW_ALIGN);
-        let len = round_up(stride * height as usize, page);
+        let row_bytes = (width as usize)
+            .checked_mul(4)
+            .expect("framebuffer row size overflows");
+        let stride = row_bytes
+            .checked_next_multiple_of(ROW_ALIGN)
+            .expect("framebuffer stride overflows");
+        let len = stride
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_next_multiple_of(page))
+            .expect("framebuffer size overflows");
         let layout = Layout::from_size_align(len, page).expect("framebuffer layout");
-        // SAFETY: the layout has a non-zero size.
-        let raw = unsafe { alloc(layout) };
+        // SAFETY: the layout has a non-zero size (at least one page).
+        let raw = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
         let buf = Self {
             ptr,
@@ -55,7 +61,7 @@ impl Buffer {
             stride,
             epoch,
         };
-        // SAFETY: freshly allocated, `len` bytes.
+        // SAFETY: freshly allocated and zero-initialized, `len` bytes, exclusively ours.
         let bytes = unsafe { std::slice::from_raw_parts_mut(buf.ptr.as_ptr(), len) };
         for px in bytes.as_chunks_mut::<4>().0 {
             *px = [0, 0, 0, 255];
@@ -74,7 +80,7 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout.
+        // SAFETY: allocated in `with_page` with this layout.
         unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
     }
 }

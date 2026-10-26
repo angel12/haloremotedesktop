@@ -17,11 +17,11 @@ impl Rect {
     }
 
     pub fn right(&self) -> u32 {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
 
     pub fn bottom(&self) -> u32 {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
 
     /// The part inside a `width` × `height` frame.
