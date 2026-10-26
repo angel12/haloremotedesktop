@@ -1,4 +1,6 @@
-use halo_core_model::{Credential, KnownHost, Node, Tree, SCHEMA_VERSION};
+use halo_core_model::{
+    Credential, InsecureAck, InsecureKind, KnownHost, Node, Protocol, Tree, SCHEMA_VERSION,
+};
 use halo_core_vault::{open, seal, Envelope, RecordAad, VaultError, VaultKey};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -10,6 +12,7 @@ use crate::{RecordRow, Store, StoreError};
 pub const RTYPE_NODE: &str = "node";
 pub const RTYPE_CREDENTIAL: &str = "credential";
 pub const RTYPE_KNOWN_HOST: &str = "known_host";
+pub const RTYPE_INSECURE_ACK: &str = "insecure_ack";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
@@ -198,6 +201,43 @@ impl Repository {
 
     pub fn forget_known_host(&mut self, id: Uuid, now_ms: i64) -> Result<(), RepoError> {
         self.delete_record(id, RTYPE_KNOWN_HOST, now_ms)
+    }
+
+    /// Every live insecure-connection acknowledgement, with the same quarantine rules as [`Self::load_tree`].
+    pub fn load_insecure_acks(&mut self, now_ms: i64) -> Result<Vec<InsecureAck>, RepoError> {
+        let (acks, _) = self.load_rows::<InsecureAck>(RTYPE_INSECURE_ACK, now_ms, |a| a.id)?;
+        Ok(acks)
+    }
+
+    /// The acknowledgement of `kind` for `(host, port)`, if any.
+    pub fn find_insecure_ack(
+        &mut self,
+        host: &str,
+        port: u16,
+        kind: InsecureKind,
+        now_ms: i64,
+    ) -> Result<Option<InsecureAck>, RepoError> {
+        Ok(self
+            .load_insecure_acks(now_ms)?
+            .into_iter()
+            .find(|a| a.matches(host, port, kind)))
+    }
+
+    /// Records the acknowledgement; acknowledging again keeps the existing record.
+    pub fn ack_insecure(
+        &mut self,
+        host: &str,
+        port: u16,
+        protocol: Protocol,
+        kind: InsecureKind,
+        now_ms: i64,
+    ) -> Result<InsecureAck, RepoError> {
+        if let Some(existing) = self.find_insecure_ack(host, port, kind, now_ms)? {
+            return Ok(existing);
+        }
+        let record = InsecureAck::new(host, port, protocol, kind, now_ms);
+        self.put(record.id, RTYPE_INSECURE_ACK, &record, now_ms)?;
+        Ok(record)
     }
 
     /// Replaces a record with a sync tombstone (empty envelope, `deleted = true`) and queues it.
@@ -690,5 +730,44 @@ mod known_host_tests {
         assert_eq!(row.rtype, RTYPE_KNOWN_HOST);
         let needle = b"very-secret-host";
         assert!(!row.envelope.windows(needle.len()).any(|w| w == needle));
+    }
+}
+
+#[cfg(test)]
+mod insecure_ack_tests {
+    use super::*;
+
+    fn repo() -> Repository {
+        Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
+    }
+
+    #[test]
+    fn acks_are_found_by_kind_and_stored_once() {
+        let mut r = repo();
+        let kind = InsecureKind::Unencrypted;
+        assert_eq!(
+            r.find_insecure_ack("mac-mini", 5900, kind, 1).unwrap(),
+            None
+        );
+        let first = r
+            .ack_insecure("Mac-Mini", 5900, Protocol::ScreenSharing, kind, 1)
+            .unwrap();
+        let again = r
+            .ack_insecure("mac-mini", 5900, Protocol::ScreenSharing, kind, 2)
+            .unwrap();
+        assert_eq!(again, first, "acknowledging twice keeps one record");
+        assert_eq!(r.load_insecure_acks(3).unwrap().len(), 1);
+        assert_eq!(
+            r.find_insecure_ack("mac-mini", 5900, kind, 3).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            r.find_insecure_ack("mac-mini", 5900, InsecureKind::NoPassword, 3)
+                .unwrap(),
+            None
+        );
+        let row = r.store().get(first.id).unwrap().unwrap();
+        assert_eq!(row.rtype, RTYPE_INSECURE_ACK);
+        assert!(!row.envelope.windows(8).any(|w| w == b"mac-mini"));
     }
 }

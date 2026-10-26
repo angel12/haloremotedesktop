@@ -525,6 +525,7 @@ fn vnc_fields() -> Fields<VncSettings, EffectiveVnc> {
         field!("vnc.quality", "Quality", choice_kind(quality_options()), any, VncSettings, EffectiveVnc, quality; quality),
         field!("vnc.view_only", "View only", FieldKind::Toggle, any, VncSettings, EffectiveVnc, view_only; view_only),
         field!("vnc.clipboard", "Share clipboard", FieldKind::Toggle, any, VncSettings, EffectiveVnc, clipboard; clipboard),
+        field!("vnc.resize_to_window", "Resize remote to window", FieldKind::Toggle, any, VncSettings, EffectiveVnc, resize_to_window; resize_to_window),
         field!("vnc.scaling", "Scaling", choice_kind(scaling_options()), any, VncSettings, EffectiveVnc, scaling; scaling),
     ]
 }
@@ -534,6 +535,7 @@ fn screen_sharing_fields() -> Fields<ScreenSharingSettings, EffectiveScreenShari
         field!("screen_sharing.auth_mode", "Sign in with", choice_kind(ard_options()), any, ScreenSharingSettings, EffectiveScreenSharing, auth_mode; auth_mode),
         field!("screen_sharing.quality", "Quality", choice_kind(quality_options()), any, ScreenSharingSettings, EffectiveScreenSharing, quality; quality),
         field!("screen_sharing.clipboard", "Share clipboard", FieldKind::Toggle, any, ScreenSharingSettings, EffectiveScreenSharing, clipboard; clipboard),
+        field!("screen_sharing.resize_to_window", "Resize remote to window", FieldKind::Toggle, any, ScreenSharingSettings, EffectiveScreenSharing, resize_to_window; resize_to_window),
         field!("screen_sharing.scaling", "Scaling", choice_kind(scaling_options()), any, ScreenSharingSettings, EffectiveScreenSharing, scaling; scaling),
     ]
 }

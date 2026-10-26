@@ -110,6 +110,10 @@ pub struct VncSettings {
     pub view_only: Inheritable<bool>,
     pub clipboard: Inheritable<bool>,
     pub scaling: Inheritable<Scaling>,
+    /// Ask the server to match the window size (ExtendedDesktopSize). Added after
+    /// v1 records were written, so it defaults when missing.
+    #[serde(default)]
+    pub resize_to_window: Inheritable<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -118,6 +122,9 @@ pub struct ScreenSharingSettings {
     pub quality: Inheritable<VncQuality>,
     pub clipboard: Inheritable<bool>,
     pub scaling: Inheritable<Scaling>,
+    /// As for VNC.
+    #[serde(default)]
+    pub resize_to_window: Inheritable<bool>,
 }
 
 /// An endpoint's own settings. The variant decides the endpoint's protocol.
@@ -195,6 +202,23 @@ impl Defaults {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn records_written_before_resize_to_window_still_load() {
+        let old = r#"{"protocol":"vnc","quality":{"mode":"inherit"},"view_only":{"mode":"inherit"},"clipboard":{"mode":"inherit"},"scaling":{"mode":"inherit"}}"#;
+        let ProtocolSettings::Vnc(v) = serde_json::from_str::<ProtocolSettings>(old).unwrap()
+        else {
+            panic!("not vnc");
+        };
+        assert_eq!(v.resize_to_window, Inheritable::Inherit);
+        let old = r#"{"protocol":"screen_sharing","auth_mode":{"mode":"inherit"},"quality":{"mode":"inherit"},"clipboard":{"mode":"inherit"},"scaling":{"mode":"inherit"}}"#;
+        let ProtocolSettings::ScreenSharing(s) =
+            serde_json::from_str::<ProtocolSettings>(old).unwrap()
+        else {
+            panic!("not screen sharing");
+        };
+        assert_eq!(s.resize_to_window, Inheritable::Inherit);
+    }
 
     #[test]
     fn default_ports() {
