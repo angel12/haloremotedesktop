@@ -270,7 +270,8 @@ final class SessionStore {
 
     func didReceiveMemoryWarning() {
         for tab in tabs where tab.id != selectedId {
-            tab.graphics?.dropTexture()
+            // Without a framebuffer there's nothing to upload again from.
+            if let graphics = tab.graphics, graphics.hasSource { graphics.dropTexture() }
         }
     }
 

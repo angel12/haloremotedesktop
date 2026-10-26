@@ -90,6 +90,7 @@ final class GraphicalControllerTests: XCTestCase {
 
     func testTheCursorOverlayFollowsThePointer() throws {
         let c = controller()
+        c.live = true
         c.viewResized(pixels: CGSize(width: 100, height: 100))
         c.desktopResized(width: 100, height: 100)
         XCTAssertNil(c.cursorPlacement, "no pointer yet")
@@ -103,6 +104,29 @@ final class GraphicalControllerTests: XCTestCase {
         c.setCursor(shape)
         c.pointerExited()
         XCTAssertNil(c.cursorPlacement)
+    }
+
+    func testNoCursorIsHiddenOrDrawnWhileNotConnected() throws {
+        let c = controller()
+        c.viewResized(pixels: CGSize(width: 100, height: 100))
+        c.desktopResized(width: 100, height: 100)
+        let shape = try XCTUnwrap(RemoteCursor(width: 1, height: 1, hotspotX: 0, hotspotY: 0, rgba: Data(count: 4)))
+        c.setCursor(shape)
+        c.pointerMoved(to: CGPoint(x: 10, y: 20), at: 1)
+        XCTAssertNil(c.cursorPlacement)
+        #if os(macOS)
+        XCTAssertFalse(c.view.hidesSystemCursor)
+        #endif
+        c.live = true
+        XCTAssertEqual(c.cursorPlacement, CursorPlacement(shape: shape, x: 10, y: 20))
+        #if os(macOS)
+        XCTAssertTrue(c.view.hidesSystemCursor)
+        #endif
+        c.live = false
+        XCTAssertNil(c.cursorPlacement)
+        #if os(macOS)
+        XCTAssertFalse(c.view.hidesSystemCursor)
+        #endif
     }
 
     func testTicksUploadAndDetachReleasesTheLock() throws {
@@ -123,6 +147,7 @@ final class GraphicalControllerTests: XCTestCase {
     func testTheSystemCursorComesBackAfterAReconnect() throws {
         let c = controller()
         let shape = try XCTUnwrap(RemoteCursor(width: 1, height: 1, hotspotX: 0, hotspotY: 0, rgba: Data(count: 4)))
+        c.live = true
         c.setCursor(shape)
         #if os(macOS)
         XCTAssertTrue(c.view.hidesSystemCursor)

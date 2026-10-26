@@ -138,6 +138,8 @@ final class FrameRenderer {
         guard !rects.isEmpty, let buffer, let texture,
               let commands = queue.makeCommandBuffer(),
               let blit = commands.makeBlitCommandEncoder() else {
+            // The damage was taken by this frame; copy everything next time.
+            if !rects.isEmpty { needsFullUpload = true }
             source.unlock()
             return false
         }

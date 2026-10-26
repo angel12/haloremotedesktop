@@ -92,6 +92,22 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(tab.phase, .closed(.trustRejected), "declining closes, as for a host key")
     }
 
+    func testAMemoryWarningLeavesTabsWithoutASessionAlone() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("vnc", port: 9, protocol: .vnc, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        await waitUntil { tab.prompt != nil }
+        tab.answerTrust(false)
+        await waitUntil { tab.phase == .closed(.trustRejected) }
+        let (other, ssh) = try computer("db", port: 9, in: f)
+        f.sessions.open(host: other, endpoint: ssh, library: f.library)
+        XCTAssertNotEqual(f.sessions.selected?.id, tab.id)
+        XCTAssertFalse(try XCTUnwrap(tab.graphics).hasSource)
+        f.sessions.didReceiveMemoryWarning()
+        XCTAssertEqual(f.sessions.tabs.count, 2)
+    }
+
     func testGraphicalTabsComeBackAndKeepTheirKind() async throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         do {
@@ -125,6 +141,11 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertTrue(graphics.cursorHidden)
         tab.displayMode = .actualSize
         XCTAssertEqual(graphics.mode, .actualSize)
+        XCTAssertFalse(graphics.live)
+        tab.apply(.state(state: .connected))
+        XCTAssertTrue(graphics.live)
+        tab.apply(.closed(reason: .trustRejected))
+        XCTAssertFalse(graphics.live)
         tab.apply(.insecurePrompt(promptId: 7, host: "mac", port: 5900, kind: .noPassword))
         XCTAssertEqual(tab.prompt?.id, 7)
     }

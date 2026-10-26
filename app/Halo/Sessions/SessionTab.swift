@@ -13,7 +13,9 @@ final class SessionTab: Identifiable {
     let endpointProtocol: ProtocolTag
     var hostName: String
     var protocolTitle: String
-    var phase: TabPhase = .notConnected
+    var phase: TabPhase = .notConnected {
+        didSet { graphics?.live = phase == .connected }
+    }
     /// The question the session is waiting on, shown as a sheet over the tab.
     var prompt: TabPrompt?
     /// A bell rang while the tab was in the background.

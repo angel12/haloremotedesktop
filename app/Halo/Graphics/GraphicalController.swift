@@ -12,6 +12,13 @@ final class GraphicalController {
     /// `nil` without Metal. Internal for the pixel tests.
     let renderer: FrameRenderer?
     private var source: FramebufferSource?
+    /// Whether the session is connected. Off, the system cursor shows and the
+    /// Metal cursor doesn't draw (over the status overlay there's no remote pointer).
+    var live = false {
+        didSet { if live != oldValue { cursorChanged() } }
+    }
+    /// A session's framebuffer is attached, so a dropped texture can be uploaded again.
+    var hasSource: Bool { source != nil }
 
     private(set) var geometry = DisplayGeometry(desktop: CGSize(width: 1, height: 1), view: .zero)
     private(set) var settings: GraphicalSettings
@@ -165,14 +172,14 @@ final class GraphicalController {
 
     /// The overlay: the server's shape (or the default arrow) at the pointer.
     var cursorPlacement: CursorPlacement? {
-        guard let pointer, !cursorHidden,
+        guard live, let pointer, !cursorHidden,
               let shape = cursor ?? (Self.drawsDefaultArrow ? .arrow : nil) else { return nil }
         return CursorPlacement(shape: shape, x: CGFloat(pointer.x), y: CGFloat(pointer.y))
     }
 
     private func cursorChanged() {
         #if os(macOS)
-        view.hidesSystemCursor = cursor != nil || cursorHidden
+        view.hidesSystemCursor = live && (cursor != nil || cursorHidden)
         #endif
         needsDraw = true
     }

@@ -29,11 +29,29 @@ pub fn server_message(reason: &str) -> Option<String> {
     let text = reason.trim();
     if text.is_empty()
         || text.chars().count() > MAX_SERVER_MESSAGE
-        || text.chars().any(char::is_control)
+        || text
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
     {
         return None;
     }
     Some(text.to_owned())
+}
+
+/// Unicode format characters that draw nothing but can reorder or hide the
+/// text around them (soft hyphen, bidi marks and overrides, zero-width
+/// characters, invisible operators, BOM), so a server can't spoof its message.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 /// A host and port: approvals and typed passwords belong to one server, so
@@ -544,6 +562,8 @@ mod tests {
             Some("too many viewers".into())
         );
         assert_eq!(server_message(""), None);
+        assert_eq!(server_message("evil\u{202E}txt.exe"), None);
+        assert_eq!(server_message("zero\u{200B}width"), None);
         assert_eq!(server_message("bad\u{1b}[31mred"), None);
         assert_eq!(
             server_message(&"x".repeat(MAX_SERVER_MESSAGE)).map(|m| m.len()),
