@@ -207,6 +207,7 @@ impl Prompter for UiPrompter {
                     reason,
                     can_save: self.password.can_save,
                     saving_replaces: self.password.replaces,
+                    message: None,
                 })
                 .await?;
             self.save = answer.save && self.password.can_save;
@@ -227,6 +228,7 @@ impl Prompter for UiPrompter {
                     reason,
                     can_save: self.passphrase.can_save,
                     saving_replaces: self.passphrase.replaces,
+                    message: None,
                 })
                 .await?;
             self.save = answer.save && self.passphrase.can_save;
@@ -337,9 +339,9 @@ impl<E: SshEnvironment> Driver for SshDriver<E> {
                     self.typed = Some(typed);
                 }
             }
-            AuthOutcome::Failed => return Err(ConnectError::AuthFailed),
+            AuthOutcome::Failed => return Err(ConnectError::AuthFailed(None)),
             // A reconnect never prompts, so "cancelled" there means it needed to.
-            AuthOutcome::Cancelled if ctx.reconnect => return Err(ConnectError::AuthFailed),
+            AuthOutcome::Cancelled if ctx.reconnect => return Err(ConnectError::AuthFailed(None)),
             AuthOutcome::Cancelled => return Err(ConnectError::Cancelled),
         }
 

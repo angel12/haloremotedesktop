@@ -270,6 +270,7 @@ async fn a_prompted_password_is_saved_only_when_asked() {
             reason,
             can_save,
             saving_replaces,
+            message,
         } = h.next_event().await
         else {
             panic!("expected a credential prompt");
@@ -283,6 +284,7 @@ async fn a_prompted_password_is_saved_only_when_asked() {
         assert_eq!(reason, PromptReason::Missing);
         assert!(can_save);
         assert!(!saving_replaces);
+        assert_eq!(message, None, "SSH servers give no reason");
         h.answer_credential(
             prompt_id,
             Some(CredentialAnswer {

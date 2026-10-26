@@ -59,12 +59,13 @@ enum TabPhase: Equatable {
 /// A question a session is waiting on.
 enum TabPrompt: Equatable, Identifiable {
     case trust(promptId: UInt64, host: String, port: UInt16, keyType: String, fingerprint: String, kind: TrustKind)
-    case credential(promptId: UInt64, kind: CredentialPromptKind, reason: PromptReason, canSave: Bool, savingReplaces: Bool)
+    case credential(promptId: UInt64, kind: CredentialPromptKind, reason: PromptReason, canSave: Bool,
+                    savingReplaces: Bool, message: String?)
     case kbd(promptId: UInt64, name: String, instructions: String, prompts: [KbdQuestion])
 
     var id: UInt64 {
         switch self {
-        case .trust(let id, _, _, _, _, _), .credential(let id, _, _, _, _), .kbd(let id, _, _, _): id
+        case .trust(let id, _, _, _, _, _), .credential(let id, _, _, _, _, _), .kbd(let id, _, _, _): id
         }
     }
 }
@@ -80,7 +81,8 @@ extension CloseReason {
             case .timeout, .unreachable: "\(host) didn't respond."
             case .lost: "The connection to \(host) was lost."
             }
-        case .authFailed: "Sign-in to \(host) failed."
+        case .authFailed(let message):
+            if let message { "Sign-in to \(host) failed: \(message)" } else { "Sign-in to \(host) failed." }
         case .trustRejected, .hostKeyChanged: "Not connected: the host key wasn't trusted."
         case .unsupported(let what): "\(host) needs something Halo doesn't support yet: \(what)"
         case .remoteClosed(let status):

@@ -225,6 +225,7 @@ async fn a_rejected_vnc_password_asks_again() {
         prompt_id,
         kind,
         reason,
+        message,
         ..
     } = next_interesting(&h).await
     else {
@@ -235,6 +236,7 @@ async fn a_rejected_vnc_password_asks_again() {
         CredentialPromptKind::PasswordOnly { max_len: Some(8) }
     );
     assert_eq!(reason, PromptReason::Rejected);
+    assert_eq!(message.as_deref(), Some("Authentication failed"));
     h.answer_credential(prompt_id, answer("ignored", "halotest", false));
     assert_eq!(
         next_interesting(&h).await,
@@ -396,9 +398,57 @@ async fn view_only_sends_nothing() {
     });
     h.input(InputEvent::PointerMove { x: 1, y: 1 });
     h.send_clipboard("secret".into());
+    h.request_size(640, 480);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let log = server.log();
     assert!(log.keys.is_empty() && log.pointer.is_empty() && log.cut_text.is_empty());
+    assert!(
+        log.size_requests.is_empty(),
+        "view-only never resizes the remote"
+    );
+}
+
+/// Waits through a dropped connection's reconnect attempts for the close.
+async fn closed_after_reconnecting(h: &SessionHandle) -> CloseReason {
+    loop {
+        match next_interesting(h).await {
+            SessionEvent::DesktopResized { .. }
+            | SessionEvent::State(SessionState::Reconnecting { .. }) => continue,
+            SessionEvent::Closed(reason) => return reason,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reconnect_reads_the_saved_password_again_and_shows_the_refusal() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let (_m, env, _fb, h) = connected_vnc(&server, false).await;
+    // The saved password changes (or is wrong now): the reconnect uses it, not
+    // a copy from the first sign-in, and closes with the server's reason.
+    env.target.lock().unwrap().credential = Some(cred("", "changed"));
+    server.drop_connections();
+    assert_eq!(
+        closed_after_reconnecting(&h).await,
+        CloseReason::AuthFailed(Some("Authentication failed".into()))
+    );
+}
+
+#[tokio::test]
+async fn approvals_stay_with_their_server() {
+    let first = TestVncServer::start(TestVncConfig::default()).await;
+    let second = TestVncServer::start(TestVncConfig::default()).await;
+    let (_m, env, _fb, h) = connected_vnc(&first, false).await;
+    // The vault can't answer, and the connection now points elsewhere: the
+    // first server's approval doesn't carry over, and a reconnect can't ask.
+    *env.locked.lock().unwrap() = true;
+    env.target.lock().unwrap().port = second.port();
+    first.drop_connections();
+    assert_eq!(
+        closed_after_reconnecting(&h).await,
+        CloseReason::TrustRejected
+    );
+    assert_eq!(second.log().connections, 0, "nothing was sent");
 }
 
 #[tokio::test]

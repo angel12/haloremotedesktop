@@ -33,14 +33,25 @@ pub enum NetworkKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum CloseReason {
-    Network { kind: NetworkKind },
-    AuthFailed,
+    Network {
+        kind: NetworkKind,
+    },
+    /// `message` is the server's reason, when it gave one worth showing.
+    AuthFailed {
+        message: Option<String>,
+    },
     TrustRejected,
     HostKeyChanged,
-    Unsupported { what: String },
-    RemoteClosed { exit_status: Option<u32> },
+    Unsupported {
+        what: String,
+    },
+    RemoteClosed {
+        exit_status: Option<u32>,
+    },
     UserClosed,
-    Internal { message: String },
+    Internal {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -107,6 +118,8 @@ pub enum SessionEvent {
         reason: PromptReason,
         can_save: bool,
         saving_replaces: bool,
+        /// What the server said when it refused the last attempt (VNC).
+        message: Option<String>,
     },
     KbdInteractivePrompt {
         prompt_id: u64,
@@ -182,7 +195,7 @@ impl From<hs::CloseReason> for CloseReason {
     fn from(r: hs::CloseReason) -> Self {
         match r {
             hs::CloseReason::Network(kind) => Self::Network { kind: kind.into() },
-            hs::CloseReason::AuthFailed => Self::AuthFailed,
+            hs::CloseReason::AuthFailed(message) => Self::AuthFailed { message },
             hs::CloseReason::TrustRejected => Self::TrustRejected,
             hs::CloseReason::HostKeyChanged => Self::HostKeyChanged,
             hs::CloseReason::Unsupported(what) => Self::Unsupported { what },
@@ -244,6 +257,7 @@ impl From<hs::SessionEvent> for SessionEvent {
                 reason,
                 can_save,
                 saving_replaces,
+                message,
             } => Self::CredentialPrompt {
                 prompt_id,
                 kind: match kind {
@@ -263,6 +277,7 @@ impl From<hs::SessionEvent> for SessionEvent {
                 },
                 can_save,
                 saving_replaces,
+                message,
             },
             hs::SessionEvent::KbdInteractivePrompt {
                 prompt_id,

@@ -8,7 +8,8 @@ use crate::queue::EventQueue;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectError {
     Network(NetworkKind),
-    AuthFailed,
+    /// With the server's reason, when it gave one worth showing.
+    AuthFailed(Option<String>),
     TrustRejected,
     HostKeyChanged,
     Unsupported(String),
@@ -26,7 +27,7 @@ impl ConnectError {
     pub fn close_reason(self) -> CloseReason {
         match self {
             ConnectError::Network(kind) => CloseReason::Network(kind),
-            ConnectError::AuthFailed => CloseReason::AuthFailed,
+            ConnectError::AuthFailed(message) => CloseReason::AuthFailed(message),
             ConnectError::TrustRejected => CloseReason::TrustRejected,
             ConnectError::HostKeyChanged => CloseReason::HostKeyChanged,
             ConnectError::Unsupported(what) => CloseReason::Unsupported(what),
@@ -107,7 +108,7 @@ mod tests {
     fn only_network_errors_are_retryable() {
         assert!(ConnectError::Network(NetworkKind::Refused).is_retryable());
         for e in [
-            ConnectError::AuthFailed,
+            ConnectError::AuthFailed(None),
             ConnectError::TrustRejected,
             ConnectError::HostKeyChanged,
             ConnectError::Cancelled,

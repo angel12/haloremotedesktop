@@ -14,7 +14,7 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(TabPhase.connected.dot, .green)
         XCTAssertEqual(TabPhase.connecting.dot, .amber)
         XCTAssertEqual(TabPhase.reconnecting(attempt: 1, nextRetrySecs: 1).dot, .amber)
-        XCTAssertEqual(TabPhase.closed(.authFailed).dot, .red)
+        XCTAssertEqual(TabPhase.closed(.authFailed(message: nil)).dot, .red)
         XCTAssertEqual(TabPhase.unavailable("x").dot, .red)
         XCTAssertEqual(TabPhase.notConnected.dot, .grey)
         XCTAssertTrue(TabPhase.authenticating.isLive)
@@ -27,12 +27,14 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(CloseReason.network(kind: .refused).message(host: "db01"), "db01 refused the connection.")
         XCTAssertEqual(CloseReason.network(kind: .timeout).message(host: "db01"), "db01 didn't respond.")
         XCTAssertEqual(CloseReason.network(kind: .lost).message(host: "db01"), "The connection to db01 was lost.")
-        XCTAssertEqual(CloseReason.authFailed.message(host: "db01"), "Sign-in to db01 failed.")
+        XCTAssertEqual(CloseReason.authFailed(message: nil).message(host: "db01"), "Sign-in to db01 failed.")
+        XCTAssertEqual(CloseReason.authFailed(message: "too many viewers").message(host: "db01"),
+                       "Sign-in to db01 failed: too many viewers")
         XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 0).message(host: "db01"), "Session ended.")
         XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 3).message(host: "db01"), "Session ended (exit status 3).")
         XCTAssertTrue(CloseReason.network(kind: .refused).offersEdit)
         XCTAssertFalse(CloseReason.network(kind: .lost).offersEdit)
-        XCTAssertTrue(CloseReason.authFailed.offersEdit)
+        XCTAssertTrue(CloseReason.authFailed(message: nil).offersEdit)
         XCTAssertFalse(CloseReason.hostKeyChanged.offersEdit)
     }
 

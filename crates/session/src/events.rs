@@ -42,11 +42,15 @@ pub enum NetworkKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseReason {
     Network(NetworkKind),
-    AuthFailed,
+    /// The server refused the sign-in, with its reason when it gave one worth
+    /// showing (one short, printable line).
+    AuthFailed(Option<String>),
     TrustRejected,
     HostKeyChanged,
     Unsupported(String),
-    RemoteClosed { exit_status: Option<u32> },
+    RemoteClosed {
+        exit_status: Option<u32>,
+    },
     UserClosed,
     Internal(String),
 }
@@ -147,6 +151,8 @@ pub enum SessionEvent {
         reason: PromptReason,
         can_save: bool,
         saving_replaces: bool,
+        /// What the server said when it refused the last attempt (VNC).
+        message: Option<String>,
     },
     KbdInteractivePrompt {
         prompt_id: u64,

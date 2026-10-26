@@ -79,9 +79,9 @@ final class SessionTab: Identifiable {
             terminal.feedMarker("reconnected \(time.formatted(date: .omitted, time: .shortened))")
         case .trustPrompt(let id, let host, let port, let keyType, let fingerprint, let kind):
             prompt = .trust(promptId: id, host: host, port: port, keyType: keyType, fingerprint: fingerprint, kind: kind)
-        case .credentialPrompt(let id, let kind, let reason, let canSave, let savingReplaces):
+        case .credentialPrompt(let id, let kind, let reason, let canSave, let savingReplaces, let message):
             prompt = .credential(promptId: id, kind: kind, reason: reason, canSave: canSave,
-                                 savingReplaces: savingReplaces)
+                                 savingReplaces: savingReplaces, message: message)
         case .kbdInteractivePrompt(let id, let name, let instructions, let prompts):
             prompt = .kbd(promptId: id, name: name, instructions: instructions, prompts: prompts)
         case .notice(let message):
@@ -104,7 +104,7 @@ final class SessionTab: Identifiable {
 
     /// `nil` cancels, which ends the connection attempt.
     func answerCredential(_ answer: CredentialAnswer?) {
-        guard case .credential(let id, _, _, _, _)? = prompt else { return }
+        guard case .credential(let id, _, _, _, _, _)? = prompt else { return }
         prompt = nil
         session?.answerCredential(promptId: id, answer: answer)
     }

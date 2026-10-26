@@ -192,7 +192,7 @@ final class SessionStoreTests: XCTestCase {
         await waitUntil { if case .trust? = tab.prompt { true } else { false } }
         tab.answerTrust(true)
         await waitUntil { if case .credential? = tab.prompt { true } else { false } }
-        guard case .credential(_, _, let reason, let canSave, _)? = tab.prompt else {
+        guard case .credential(_, _, let reason, let canSave, _, _)? = tab.prompt else {
             return XCTFail("expected a credential prompt, got \(String(describing: tab.prompt))")
         }
         XCTAssertEqual(reason, .missing)
