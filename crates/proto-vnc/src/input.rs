@@ -124,6 +124,11 @@ pub const WHEEL_RIGHT: u8 = 64;
 /// Points of trackpad travel per wheel click.
 pub const SCROLL_STEP: f32 = 10.0;
 
+/// The most scroll travel, in points per axis, one `add` call accepts.
+/// Bigger deltas are clamped, so one call yields at most
+/// `MAX_SCROLL_DELTA / SCROLL_STEP` clicks per axis.
+pub const MAX_SCROLL_DELTA: f32 = 1000.0;
+
 /// Turns scroll deltas into wheel clicks, carrying the remainder forward.
 /// Positive `dy` scrolls down, positive `dx` scrolls right.
 #[derive(Debug, Default, Clone)]
@@ -133,10 +138,15 @@ pub struct ScrollAccumulator {
 }
 
 impl ScrollAccumulator {
+    /// Non-finite deltas (inf, NaN) are ignored: no clicks, no state
+    /// change. Each delta is clamped to ±`MAX_SCROLL_DELTA`.
     pub fn add(&mut self, dx: f32, dy: f32) -> Vec<u8> {
         let mut clicks = Vec::new();
-        self.y += dy;
-        self.x += dx;
+        if !dx.is_finite() || !dy.is_finite() {
+            return clicks;
+        }
+        self.y += dy.clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA);
+        self.x += dx.clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA);
         while self.y >= SCROLL_STEP {
             clicks.push(WHEEL_DOWN);
             self.y -= SCROLL_STEP;
@@ -204,6 +214,22 @@ mod tests {
         assert_eq!(s.add(0.0, 6.0), vec![WHEEL_DOWN]);
         assert_eq!(s.add(0.0, 18.0), vec![WHEEL_DOWN, WHEEL_DOWN]);
         assert_eq!(s.add(-25.0, -10.0), vec![WHEEL_UP, WHEEL_LEFT, WHEEL_LEFT]);
+    }
+
+    #[test]
+    fn wild_scroll_deltas_are_bounded() {
+        let mut s = ScrollAccumulator::default();
+        assert!(s.add(0.0, f32::INFINITY).is_empty());
+        assert!(s.add(f32::NEG_INFINITY, 0.0).is_empty());
+        assert!(s.add(f32::NAN, f32::NAN).is_empty());
+        let max = (MAX_SCROLL_DELTA / SCROLL_STEP) as usize;
+        let huge = s.add(1e30, -1e30);
+        assert_eq!(huge.len(), 2 * max);
+        assert_eq!(huge.iter().filter(|&&c| c == WHEEL_RIGHT).count(), max);
+        assert_eq!(huge.iter().filter(|&&c| c == WHEEL_UP).count(), max);
+        // The accumulator is still sane afterwards.
+        assert!(s.add(0.0, 6.0).is_empty());
+        assert_eq!(s.add(0.0, 6.0), vec![WHEEL_DOWN]);
     }
 
     #[test]
