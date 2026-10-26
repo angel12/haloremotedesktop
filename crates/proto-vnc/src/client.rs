@@ -1,6 +1,7 @@
-//! The RFB client: connect, sign in, then a reader task that decodes updates
-//! into a [`Framebuffer`] and a writer task that owns the socket's write half,
-//! so reading never waits on writing.
+//! The RFB client: connect, sign in, then a reader task that reads updates, a
+//! pixel thread that decodes them into a [`Framebuffer`] (off the async
+//! runtime), and a writer task that owns the socket's write half, so reading
+//! never waits on writing.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -11,14 +12,15 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::Zeroizing;
 
 use crate::auth::{ard_response, vnc_response, ArdChallenge, AuthError, MAX_ARD_KEY_LEN};
-use crate::decode::{cursor_len, cursor_rgba, raw_len, ZrleDecoder};
+use crate::decode::{cursor_len, cursor_rgba, raw_len};
 use crate::messages as m;
+use crate::pixels::{self, Work};
 use crate::VncError;
 
 /// Largest message body the client accepts (cut text, a ZRLE rectangle).
@@ -288,12 +290,19 @@ struct Layout {
 
 impl Authed {
     /// Sets the pixel format and encodings, asks for the first full update,
-    /// and starts the reader and writer tasks. `fb` is resized to the
-    /// server's size if it differs (a reconnect keeps the same framebuffer).
+    /// and starts the reader, writer and pixel thread. The pixel thread
+    /// resizes `fb` to the server's size first if it differs (a reconnect
+    /// keeps the same framebuffer).
     pub fn start(self, fb: Arc<Framebuffer>) -> (VncReader, VncWriter) {
         let (w, h) = (self.width, self.height);
-        if fb.size() != (u32::from(w), u32::from(h)) {
-            fb.resize(u32::from(w), u32::from(h));
+        let size = (u32::from(w), u32::from(h));
+        let pixels = pixels::spawn(fb.clone());
+        if fb.size() != size {
+            // The queue is new and empty, so this can't fail for lack of room.
+            let _ = pixels.try_send(Work::Resize {
+                width: size.0,
+                height: size.1,
+            });
         }
         let (rd, wr) = self.stream.into_split();
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -304,8 +313,15 @@ impl Authed {
         let writer = tokio::spawn(write_loop(wr, out_rx)).abort_handle();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let layout = Arc::new(Mutex::new(Layout::default()));
-        let reader =
-            tokio::spawn(read_loop(rd, fb, out_tx.clone(), ev_tx, layout.clone())).abort_handle();
+        let cx = ReadCtx {
+            rd,
+            out: out_tx.clone(),
+            pixels,
+            size,
+            events: ev_tx,
+            layout: layout.clone(),
+        };
+        let reader = tokio::spawn(read_loop(cx)).abort_handle();
         (
             VncReader { events: ev_rx },
             VncWriter {
@@ -396,32 +412,20 @@ impl VncWriter {
 struct ReadCtx {
     rd: OwnedReadHalf,
     out: mpsc::UnboundedSender<Vec<u8>>,
-    fb: Arc<Framebuffer>,
-    zrle: ZrleDecoder,
+    pixels: mpsc::Sender<Work>,
+    /// The desktop size once the queued work is done: rectangles are checked
+    /// against it before their pixels are read.
+    size: (u32, u32),
     events: mpsc::UnboundedSender<VncEvent>,
     layout: Arc<Mutex<Layout>>,
 }
 
-async fn read_loop(
-    rd: OwnedReadHalf,
-    fb: Arc<Framebuffer>,
-    out: mpsc::UnboundedSender<Vec<u8>>,
-    events: mpsc::UnboundedSender<VncEvent>,
-    layout: Arc<Mutex<Layout>>,
-) {
-    let mut cx = ReadCtx {
-        rd,
-        out,
-        fb,
-        zrle: ZrleDecoder::default(),
-        events,
-        layout,
-    };
+async fn read_loop(mut cx: ReadCtx) {
     let err = loop {
         match read_message(&mut cx).await {
             Ok(Some(resized)) => {
                 // One request outstanding at a time: ask again after each update.
-                let (w, h) = cx.fb.size();
+                let (w, h) = cx.size;
                 let _ = cx
                     .out
                     .send(m::update_request(!resized, 0, 0, w as u16, h as u16));
@@ -440,11 +444,21 @@ async fn read_message(cx: &mut ReadCtx) -> Result<Option<bool>, VncError> {
         m::S_UPDATE => {
             rd.read_u8().await?;
             let n = rd.read_u16().await?;
-            let mut resized = false;
+            let mut resized = None;
             for _ in 0..n {
-                resized |= read_rect(cx).await?;
+                if let Some(size) = read_rect(cx).await? {
+                    resized = Some(size);
+                }
             }
-            Ok(Some(resized))
+            // The update is drawn (and any new buffer allocated) before the
+            // next request goes out and before the UI hears of a new size.
+            let (reply, done) = oneshot::channel();
+            queue(&cx.pixels, Work::Flush(reply)).await?;
+            done.await.map_err(|_| pixels::stopped())??;
+            if let Some((width, height)) = resized {
+                let _ = cx.events.send(VncEvent::Resized { width, height });
+            }
+            Ok(Some(resized.is_some()))
         }
         m::S_COLOUR_MAP => {
             // Ignored: the client always asks for true colour.
@@ -505,8 +519,13 @@ async fn skip(rd: &mut OwnedReadHalf, mut n: u64) -> Result<(), VncError> {
     Ok(())
 }
 
-/// Reads and applies one rectangle. True if it changed the desktop size.
-async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
+async fn queue(pixels: &mpsc::Sender<Work>, work: Work) -> Result<(), VncError> {
+    pixels.send(work).await.map_err(|_| pixels::stopped())
+}
+
+/// Reads one rectangle and queues it for the pixel thread. The new desktop
+/// size if it changed the size.
+async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
     let rd = &mut cx.rd;
     let (x, y) = (
         u32::from(rd.read_u16().await?),
@@ -518,8 +537,8 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
     );
     let encoding = rd.read_i32().await?;
     let rect = Rect::new(x, y, w, h);
+    let (fw, fh) = cx.size;
     let inside = || {
-        let (fw, fh) = cx.fb.size();
         if x + w <= fw && y + h <= fh {
             Ok(())
         } else {
@@ -529,9 +548,9 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
     match encoding {
         m::ENC_RAW => {
             inside()?;
-            let mut px = vec![0u8; raw_len(w as usize, h as usize)];
-            rd.read_exact(&mut px).await?;
-            cx.fb.write(|p| p.put_bgrx(rect, &px));
+            let mut pixels = vec![0u8; raw_len(w as usize, h as usize)];
+            rd.read_exact(&mut pixels).await?;
+            queue(&cx.pixels, Work::Raw { rect, pixels }).await?;
         }
         m::ENC_COPYRECT => {
             inside()?;
@@ -539,17 +558,20 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
                 u32::from(rd.read_u16().await?),
                 u32::from(rd.read_u16().await?),
             );
-            let (fw, fh) = cx.fb.size();
             if sx + w > fw || sy + h > fh {
                 return Err(VncError::Protocol("copy source outside the desktop".into()));
             }
-            cx.fb.write(|p| p.copy_rect(sx, sy, rect));
+            let work = Work::Copy {
+                src_x: sx,
+                src_y: sy,
+                rect,
+            };
+            queue(&cx.pixels, work).await?;
         }
         m::ENC_ZRLE => {
             inside()?;
             let body = read_body(rd).await?;
-            let px = cx.zrle.decode(w as usize, h as usize, &body)?;
-            cx.fb.write(|p| p.put_bgrx(rect, &px));
+            queue(&cx.pixels, Work::Zrle { rect, body }).await?;
         }
         m::ENC_CURSOR => {
             if w > MAX_CURSOR || h > MAX_CURSOR {
@@ -557,7 +579,7 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
                 // w, h <= 65535, so this can't overflow a u64.
                 let (w, h) = (u64::from(w), u64::from(h));
                 skip(rd, w * h * 4 + w.div_ceil(8) * h).await?;
-                return Ok(false);
+                return Ok(None);
             }
             let mut data = vec![0u8; cursor_len(w as usize, h as usize)];
             rd.read_exact(&mut data).await?;
@@ -571,7 +593,7 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
                 rgba,
             });
         }
-        m::ENC_DESKTOP_SIZE => return resize(cx, w, h),
+        m::ENC_DESKTOP_SIZE => return resize(cx, w, h).await,
         m::ENC_EXTENDED_DESKTOP_SIZE => {
             // x is the reason, y the status; then the screen layout.
             let screens = rd.read_u8().await?;
@@ -593,25 +615,26 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<bool, VncError> {
                 }
             }
             if y == 0 {
-                return resize(cx, w, h);
+                return resize(cx, w, h).await;
             }
         }
         other => return Err(VncError::Protocol(format!("encoding {other}"))),
     }
-    Ok(false)
+    Ok(None)
 }
 
-fn resize(cx: &mut ReadCtx, w: u32, h: u32) -> Result<bool, VncError> {
+async fn resize(cx: &mut ReadCtx, w: u32, h: u32) -> Result<Option<(u32, u32)>, VncError> {
     if w > MAX_DIMENSION || h > MAX_DIMENSION {
         return Err(VncError::Protocol("desktop too large".into()));
     }
-    if cx.fb.size() == (w, h) || w == 0 || h == 0 {
-        return Ok(false);
+    if cx.size == (w, h) || w == 0 || h == 0 {
+        return Ok(None);
     }
-    cx.fb.resize(w, h);
-    let _ = cx.events.send(VncEvent::Resized {
+    cx.size = (w, h);
+    let work = Work::Resize {
         width: w,
         height: h,
-    });
-    Ok(true)
+    };
+    queue(&cx.pixels, work).await?;
+    Ok(Some((w, h)))
 }

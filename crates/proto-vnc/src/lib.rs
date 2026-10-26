@@ -7,6 +7,7 @@ pub mod decode;
 mod error;
 pub mod input;
 pub mod messages;
+mod pixels;
 
 pub use client::{connect, Authed, ConnectParams, Handshake, VncEvent, VncReader, VncWriter};
 pub use error::VncError;
