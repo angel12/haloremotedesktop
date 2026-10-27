@@ -18,9 +18,11 @@ enum TestVault {
     }
 }
 
-/// `test-sshd` (from `crates/ssh-testserver`) on 127.0.0.1:2222, which CI starts before the tests.
+/// `test-sshd` (from `crates/ssh-testserver`) on 127.0.0.1:2222, which CI starts before the tests,
+/// and `test-vncd` (from `crates/vnc-testserver`) on 127.0.0.1:5959.
 enum TestServer {
     static var isRunning: Bool { portOpen(2222) }
+    static var vncIsRunning: Bool { portOpen(5959) }
 
     static func portOpen(_ port: UInt16) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)

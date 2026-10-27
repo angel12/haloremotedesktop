@@ -1,17 +1,21 @@
 import Foundation
 import Observation
 
-/// One tab: a connection, its terminal, and (while connected) its Rust session.
-/// The terminal outlives sessions, so Reconnect keeps the scrollback.
+/// One tab: a connection, its terminal or remote desktop view, and (while
+/// connected) its Rust session. The view outlives sessions, so Reconnect keeps
+/// the scrollback or the last frame.
 @MainActor
 @Observable
 final class SessionTab: Identifiable {
     let id = UUID()
     let hostId: String
     let endpointId: String
+    let endpointProtocol: ProtocolTag
     var hostName: String
     var protocolTitle: String
-    var phase: TabPhase = .notConnected
+    var phase: TabPhase = .notConnected {
+        didSet { graphics?.live = phase == .connected }
+    }
     /// The question the session is waiting on, shown as a sheet over the tab.
     var prompt: TabPrompt?
     /// A bell rang while the tab was in the background.
@@ -20,34 +24,85 @@ final class SessionTab: Identifiable {
     var remoteTitle: String?
     /// Something went wrong that doesn't end the session (a save failed); shown as a banner.
     var notice: String?
+    /// Graphical tabs: how the desktop fits the view (the toolbar changes it).
+    var displayMode: DisplayMode = .smartSizing {
+        didSet { graphics?.mode = displayMode }
+    }
+    /// Graphical tabs: the VNC connection is view-only (the toolbar shows a lock).
+    var viewOnly = false
 
-    @ObservationIgnored let terminal: TerminalController
-    @ObservationIgnored private(set) var session: SshSession?
+    /// SSH tabs.
+    @ObservationIgnored let terminal: TerminalController?
+    /// VNC and Screen Sharing tabs.
+    @ObservationIgnored let graphics: GraphicalController?
+    @ObservationIgnored private(set) var session: TabSession?
     @ObservationIgnored private var pump: Task<Void, Never>?
     /// The store decides whether a bell marks the tab (only when it isn't selected).
     @ObservationIgnored var onBell: (() -> Void)?
 
     var title: String { "\(hostName) · \(protocolTitle)" }
 
+    /// Screen Sharing tabs say they aren't encrypted (in the tooltip and the iPhone menu).
+    var isScreenSharing: Bool { endpointProtocol == .screenSharing }
+
+    /// Mac and iPad tab tooltip: the remote title, and Screen Sharing's badge.
+    var tooltip: String {
+        let base = remoteTitle ?? title
+        return isScreenSharing ? "\(base) — Not encrypted" : base
+    }
+
+    /// A terminal tab (SSH).
     init(hostId: String, endpointId: String, hostName: String, protocolTitle: String,
          appearance: TerminalAppearance) {
         self.hostId = hostId
         self.endpointId = endpointId
+        endpointProtocol = .ssh
         self.hostName = hostName
         self.protocolTitle = protocolTitle
-        terminal = TerminalController(appearance: appearance)
-        terminal.onInput = { [weak self] bytes in self?.session?.send(bytes: Data(bytes)) }
+        let terminal = TerminalController(appearance: appearance)
+        self.terminal = terminal
+        graphics = nil
+        terminal.onInput = { [weak self] bytes in self?.ssh?.send(bytes: Data(bytes)) }
         terminal.onResize = { [weak self] cols, rows in
-            self?.session?.resize(cols: UInt16(clamping: cols), rows: UInt16(clamping: rows))
+            self?.ssh?.resize(cols: UInt16(clamping: cols), rows: UInt16(clamping: rows))
         }
         terminal.onTitle = { [weak self] title in self?.remoteTitle = title }
         terminal.onBell = { [weak self] in self?.onBell?() }
     }
 
+    /// A remote desktop tab (VNC or Screen Sharing).
+    init(hostId: String, endpointId: String, hostName: String, graphical tag: ProtocolTag,
+         settings: GraphicalSettings) {
+        self.hostId = hostId
+        self.endpointId = endpointId
+        endpointProtocol = tag
+        self.hostName = hostName
+        protocolTitle = tag.title
+        displayMode = settings.scaling
+        viewOnly = settings.viewOnly
+        terminal = nil
+        let graphics = GraphicalController(settings: settings)
+        self.graphics = graphics
+        graphics.onInput = { [weak self] event in self?.graphical?.input(event: event) }
+        graphics.onRequestSize = { [weak self] w, h in self?.graphical?.requestSize(width: w, height: h) }
+    }
+
+    private var ssh: SshSession? {
+        if case .ssh(let s)? = session { s } else { nil }
+    }
+
+    private var graphical: GraphicalSession? {
+        if case .graphical(let s)? = session { s } else { nil }
+    }
+
     /// Starts relaying a new session's events. Any previous session is closed.
-    func attach(_ session: SshSession) {
+    func attach(_ session: TabSession) {
         detach()
         self.session = session
+        if case .graphical(let s) = session, let graphics,
+           let framebuffer = HaloFramebuffer(handle: s.framebufferHandle()) {
+            graphics.attach(framebuffer)
+        }
         phase = .connecting
         prompt = nil
         pump = Task { [weak self] in
@@ -60,12 +115,20 @@ final class SessionTab: Identifiable {
         }
     }
 
-    /// Closes the session (if any) and stops relaying its events.
+    /// Closes the session (if any) and stops relaying its events. A graphical
+    /// tab first finishes its uploads and releases the framebuffer.
     func detach() {
         pump?.cancel()
         pump = nil
+        graphics?.detach()
         session?.close()
         session = nil
+    }
+
+    /// The tab is going away: also stops its display link.
+    func shutDown() {
+        graphics?.stop()
+        detach()
     }
 
     func apply(_ event: SessionEvent) {
@@ -73,38 +136,54 @@ final class SessionTab: Identifiable {
         case .state(let state):
             phase = TabPhase(state)
         case .output(let bytes):
-            terminal.feed(bytes)
+            terminal?.feed(bytes)
         case .reconnected(let atMs):
             let time = Date(timeIntervalSince1970: TimeInterval(atMs) / 1000)
-            terminal.feedMarker("reconnected \(time.formatted(date: .omitted, time: .shortened))")
+            terminal?.feedMarker("reconnected \(time.formatted(date: .omitted, time: .shortened))")
         case .trustPrompt(let id, let host, let port, let keyType, let fingerprint, let kind):
             prompt = .trust(promptId: id, host: host, port: port, keyType: keyType, fingerprint: fingerprint, kind: kind)
-        case .credentialPrompt(let id, let kind, let reason, let canSave, let savingReplaces):
+        case .credentialPrompt(let id, let kind, let reason, let canSave, let savingReplaces, let message):
             prompt = .credential(promptId: id, kind: kind, reason: reason, canSave: canSave,
-                                 savingReplaces: savingReplaces)
+                                 savingReplaces: savingReplaces, message: message)
         case .kbdInteractivePrompt(let id, let name, let instructions, let prompts):
             prompt = .kbd(promptId: id, name: name, instructions: instructions, prompts: prompts)
         case .notice(let message):
             notice = message
-        case .insecurePrompt, .desktopResized, .cursor, .clipboard, .bell:
-            break // Graphical sessions only; terminal tabs never see these.
+        case .insecurePrompt(let id, let host, let port, let kind):
+            prompt = .insecure(promptId: id, host: host, port: port, kind: kind)
+        case .desktopResized(let width, let height):
+            graphics?.desktopResized(width: width, height: height)
+        case .cursor(let width, let height, let hotspotX, let hotspotY, let rgba):
+            // An empty shape hides the cursor.
+            graphics?.setCursor(RemoteCursor(width: width, height: height, hotspotX: hotspotX,
+                                             hotspotY: hotspotY, rgba: rgba))
+        case .clipboard:
+            break // Clipboard sync comes with Plan D3.
+        case .bell:
+            onBell?()
         case .closed(let reason):
             prompt = nil
             session = nil
+            graphics?.detach()
             // Closing from a prompt (Cancel) leaves a tab the user can connect again.
             phase = reason == .userClosed ? .notConnected : .closed(reason)
         }
     }
 
+    /// Answers a host-key or insecure-connection prompt.
     func answerTrust(_ trust: Bool) {
-        guard case .trust(let id, _, _, _, _, _)? = prompt else { return }
+        let id: UInt64
+        switch prompt {
+        case .trust(let promptId, _, _, _, _, _)?, .insecure(let promptId, _, _, _)?: id = promptId
+        default: return
+        }
         prompt = nil
         session?.answerTrust(promptId: id, trust: trust)
     }
 
     /// `nil` cancels, which ends the connection attempt.
     func answerCredential(_ answer: CredentialAnswer?) {
-        guard case .credential(let id, _, _, _, _)? = prompt else { return }
+        guard case .credential(let id, _, _, _, _, _)? = prompt else { return }
         prompt = nil
         session?.answerCredential(promptId: id, answer: answer)
     }
@@ -112,7 +191,7 @@ final class SessionTab: Identifiable {
     func answerKbd(_ answers: [String]?) {
         guard case .kbd(let id, _, _, _)? = prompt else { return }
         prompt = nil
-        session?.answerKbdInteractive(promptId: id, answers: answers)
+        ssh?.answerKbdInteractive(promptId: id, answers: answers)
     }
 
     /// Skips the wait before the next automatic reconnect attempt.

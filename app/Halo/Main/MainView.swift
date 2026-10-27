@@ -40,10 +40,12 @@ struct RegularMainView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(SessionStore.self) private var sessions
     @State private var showInspector = true
+    @State private var inspectorBeforeFullScreen = true
+    @State private var columns = NavigationSplitViewVisibility.automatic
 
     var body: some View {
         @Bindable var library = library
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columns) {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260)
         } detail: {
@@ -73,6 +75,16 @@ struct RegularMainView: View {
             sessions.editRequest = nil
         }
         .onAppear { library.selectsNewItems = true }
+        // iPad full screen: only the remote screen.
+        .onChange(of: sessions.fullScreen) { _, full in
+            columns = full ? .detailOnly : .automatic
+            if full {
+                inspectorBeforeFullScreen = showInspector
+                showInspector = false
+            } else {
+                showInspector = inspectorBeforeFullScreen
+            }
+        }
     }
 }
 

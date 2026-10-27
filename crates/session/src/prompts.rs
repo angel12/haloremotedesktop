@@ -26,6 +26,8 @@ pub struct CredentialRequest {
     pub reason: PromptReason,
     pub can_save: bool,
     pub saving_replaces: bool,
+    /// What the server said when it refused the last attempt, if anything.
+    pub message: Option<String>,
 }
 
 enum Pending {
@@ -118,6 +120,7 @@ impl Prompts {
             reason: req.reason,
             can_save: req.can_save,
             saving_replaces: req.saving_replaces,
+            message: req.message,
         });
         rx.await.ok().flatten()
     }
@@ -226,6 +229,7 @@ mod tests {
                         reason: PromptReason::Missing,
                         can_save: true,
                         saving_replaces: false,
+                        message: None,
                     })
                     .await
             }

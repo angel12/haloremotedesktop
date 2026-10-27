@@ -189,7 +189,7 @@ mod tests {
         let q = EventQueue::new();
         q.push_output(b"bye");
         assert!(q.close(CloseReason::UserClosed));
-        assert!(!q.close(CloseReason::AuthFailed));
+        assert!(!q.close(CloseReason::AuthFailed(None)));
         q.push_output(b"ignored");
         q.push(SessionEvent::State(SessionState::Connected));
         assert_eq!(output(q.next().await), b"bye");

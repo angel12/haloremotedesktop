@@ -30,8 +30,8 @@ extension SessionStore {
     }
 }
 
-/// iPhone tree row for a computer: a tap connects its default connection (only SSH
-/// so far; other computers open their settings), swiping offers Edit.
+/// iPhone tree row for a computer: a tap connects its default connection (Remote
+/// Desktop ones open their settings for now), swiping offers Edit.
 struct CompactHostRow: View {
     @Environment(LibraryStore.self) private var library
     @Environment(SessionStore.self) private var sessions

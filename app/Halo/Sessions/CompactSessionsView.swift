@@ -12,7 +12,7 @@ struct CompactSessionsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !landscape || stripRevealed {
+            if (!landscape || stripRevealed) && !sessions.fullScreen {
                 TabStrip()
                     .transition(.move(edge: .top))
             }
@@ -22,7 +22,7 @@ struct CompactSessionsView: View {
                 } else {
                     Color.clear
                 }
-                if landscape && !stripRevealed {
+                if landscape && !stripRevealed && !sessions.fullScreen {
                     Button {
                         withAnimation { stripRevealed = true }
                     } label: {
@@ -36,6 +36,15 @@ struct CompactSessionsView: View {
                 }
             }
         }
+        .overlay(alignment: .bottom) {
+            if let tab = sessions.selected, tab.graphics != nil {
+                FloatingSessionToolbar(tab: tab)
+            }
+        }
+        #if os(iOS)
+        .statusBarHidden(sessions.fullScreen)
+        .persistentSystemOverlays(sessions.fullScreen ? .hidden : .automatic)
+        #endif
         .background { SessionShortcuts() }
         .closeTabConfirmation()
         .onChange(of: landscape) { _, _ in stripRevealed = false }
@@ -105,7 +114,13 @@ private struct TabChip: View {
         .padding(.vertical, 6)
         .background(selected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12), in: Capsule())
         .onTapGesture { sessions.select(tab) }
-        .contextMenu { TabActions(tab: tab) }
+        .contextMenu {
+            if tab.isScreenSharing {
+                Section("Not encrypted") { TabActions(tab: tab) }
+            } else {
+                TabActions(tab: tab)
+            }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("tab-\(tab.hostName)")

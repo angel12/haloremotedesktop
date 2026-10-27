@@ -71,7 +71,11 @@ async fn vnc_sign_in_draws_the_first_frame_and_sets_the_cursor() {
     assert_eq!((authed.width, authed.height), (320, 200));
     assert_eq!(authed.name, "Halo test");
     let (mut reader, _writer) = authed.start(fb.clone());
-    assert_eq!(fb.size(), (320, 200), "resized to the server's desktop");
+    // The pixel thread resizes the framebuffer, off the async runtime.
+    until("resized to the server's desktop", || {
+        fb.size() == (320, 200)
+    })
+    .await;
     let cursor = next_matching(&mut reader, |e| matches!(e, VncEvent::Cursor { .. })).await;
     let VncEvent::Cursor {
         width,

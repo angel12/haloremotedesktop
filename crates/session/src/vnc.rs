@@ -20,6 +20,44 @@ use crate::ssh::{notice_text, EnvError, SaveOffer};
 /// VNC passwords: only the first 8 bytes count.
 pub const VNC_PASSWORD_LEN: u8 = 8;
 
+/// Longest server sign-in message shown to the user, in characters.
+pub const MAX_SERVER_MESSAGE: usize = 120;
+
+/// The server's reason for refusing a sign-in, if it's worth showing: one
+/// short line of printable text (Apple sends reasons like "too many viewers").
+pub fn server_message(reason: &str) -> Option<String> {
+    let text = reason.trim();
+    if text.is_empty()
+        || text.chars().count() > MAX_SERVER_MESSAGE
+        || text
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+    {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+/// Unicode format characters that draw nothing but can reorder or hide the
+/// text around them (soft hyphen, bidi marks and overrides, zero-width
+/// characters, invisible operators, BOM), so a server can't spoof its message.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// A host and port: approvals and typed passwords belong to one server, so
+/// editing the connection's address never carries them to another.
+type Server = (String, u16);
+
 /// Which protocol the endpoint is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VncKind {
@@ -88,8 +126,10 @@ pub trait VncEnvironment: Send + Sync + 'static {
 pub struct VncDriver<E: VncEnvironment> {
     env: Arc<E>,
     fb: Arc<Framebuffer>,
-    typed: Option<VncCredential>,
-    acked: HashSet<InsecureKind>,
+    /// What the user typed (never a saved credential, which is read afresh
+    /// for every attempt so edits apply).
+    typed: Option<(Server, VncCredential)>,
+    acked: HashSet<(Server, InsecureKind)>,
     cached: Option<VncTarget>,
 }
 
@@ -107,13 +147,14 @@ impl<E: VncEnvironment> VncDriver<E> {
     /// Whether `kind` is already accepted, in this session or in the vault
     /// (remembered for the session, so a locked vault can't undo it).
     fn known(&mut self, target: &VncTarget, kind: InsecureKind) -> bool {
-        if self.acked.contains(&kind)
+        let key = (server_of(target), kind);
+        if self.acked.contains(&key)
             || matches!(
                 self.env.insecure_acked(&target.host, target.port, kind),
                 Ok(true)
             )
         {
-            self.acked.insert(kind);
+            self.acked.insert(key);
             return true;
         }
         false
@@ -144,9 +185,13 @@ impl<E: VncEnvironment> VncDriver<E> {
                 message: notice_text("remember this choice", &e),
             });
         }
-        self.acked.insert(kind);
+        self.acked.insert((server_of(target), kind));
         Ok(())
     }
+}
+
+fn server_of(target: &VncTarget) -> Server {
+    (target.host.clone(), target.port)
 }
 
 fn from_vnc(e: VncError) -> ConnectError {
@@ -156,7 +201,7 @@ fn from_vnc(e: VncError) -> ConnectError {
         VncError::Timeout => ConnectError::Network(NetworkKind::Timeout),
         VncError::Unreachable => ConnectError::Network(NetworkKind::Unreachable),
         VncError::Lost => ConnectError::Network(NetworkKind::Lost),
-        VncError::AuthFailed(_) => ConnectError::AuthFailed,
+        VncError::AuthFailed(why) => ConnectError::AuthFailed(server_message(&why)),
         VncError::Unsupported(what) => ConnectError::Unsupported(what),
         VncError::Protocol(what) => ConnectError::Internal(what),
     }
@@ -236,14 +281,21 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
             }
             hs.auth_none().await.map_err(from_vnc)?
         } else {
-            let mut next = self.typed.clone().or_else(|| target.credential.clone());
+            let server = server_of(&target);
+            let mut next = self
+                .typed
+                .as_ref()
+                .filter(|(s, _)| *s == server)
+                .map(|(_, cred)| cred.clone())
+                .or_else(|| target.credential.clone());
             let mut reason = PromptReason::Missing;
+            let mut message = None;
             let mut hs = Some(hs);
             loop {
                 let (cred, typed, save) = match next.take() {
                     Some(cred) => (cred, false, false),
                     // A reconnect never prompts.
-                    None if ctx.reconnect => return Err(ConnectError::AuthFailed),
+                    None if ctx.reconnect => return Err(ConnectError::AuthFailed(message)),
                     None => {
                         hs = None;
                         let kind = if ty == SEC_ARD {
@@ -265,6 +317,7 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
                                 reason,
                                 can_save: target.save.can_save,
                                 saving_replaces: target.save.replaces,
+                                message: message.take(),
                             })
                             .await
                             .ok_or(ConnectError::Cancelled)?;
@@ -292,13 +345,16 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
                                 });
                             }
                         }
-                        self.typed = Some(cred);
+                        if typed {
+                            self.typed = Some((server.clone(), cred));
+                        }
                         break authed;
                     }
-                    Err(VncError::AuthFailed(_)) => {
+                    Err(VncError::AuthFailed(why)) => {
                         // What failed isn't tried again.
                         self.typed = None;
                         reason = PromptReason::Rejected;
+                        message = server_message(&why);
                     }
                     Err(e) => return Err(from_vnc(e)),
                 }
@@ -442,6 +498,10 @@ impl Writer for VncSessionWriter {
     }
 
     async fn request_size(&mut self, width: u32, height: u32) {
+        // View-only leaves the remote desktop as it is.
+        if self.view_only {
+            return;
+        }
         let clamp = |v: u32| v.clamp(1, MAX_DIMENSION) as u16;
         self.inner.set_desktop_size(clamp(width), clamp(height));
     }
@@ -489,10 +549,27 @@ mod tests {
             ConnectError::Network(NetworkKind::Refused)
         );
         assert_eq!(
-            from_vnc(VncError::AuthFailed("no".into())),
-            ConnectError::AuthFailed
+            from_vnc(VncError::AuthFailed("too many viewers".into())),
+            ConnectError::AuthFailed(Some("too many viewers".into()))
         );
         assert!(!from_vnc(VncError::Protocol("x".into())).is_retryable());
+    }
+
+    #[test]
+    fn only_short_printable_server_messages_are_kept() {
+        assert_eq!(
+            server_message("  too many viewers \n"),
+            Some("too many viewers".into())
+        );
+        assert_eq!(server_message(""), None);
+        assert_eq!(server_message("evil\u{202E}txt.exe"), None);
+        assert_eq!(server_message("zero\u{200B}width"), None);
+        assert_eq!(server_message("bad\u{1b}[31mred"), None);
+        assert_eq!(
+            server_message(&"x".repeat(MAX_SERVER_MESSAGE)).map(|m| m.len()),
+            Some(MAX_SERVER_MESSAGE)
+        );
+        assert_eq!(server_message(&"x".repeat(MAX_SERVER_MESSAGE + 1)), None);
     }
 
     #[test]

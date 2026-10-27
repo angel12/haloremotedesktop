@@ -12,11 +12,13 @@ struct SessionPromptSheet: View {
                 case .trust(_, let host, let port, let keyType, let fingerprint, let kind):
                     TrustPromptView(tab: tab, host: host, port: port, keyType: keyType,
                                     fingerprint: fingerprint, kind: kind)
-                case .credential(_, let kind, let reason, let canSave, let savingReplaces):
+                case .credential(_, let kind, let reason, let canSave, let savingReplaces, let message):
                     CredentialPromptView(tab: tab, kind: kind, reason: reason, canSave: canSave,
-                                         savingReplaces: savingReplaces)
+                                         savingReplaces: savingReplaces, message: message)
                 case .kbd(_, let name, let instructions, let prompts):
                     KbdPromptView(tab: tab, name: name, instructions: instructions, prompts: prompts)
+                case .insecure(_, let host, let port, let kind):
+                    InsecurePromptView(tab: tab, host: host, port: port, kind: kind)
                 }
             }
             .formStyle(.grouped)
@@ -91,12 +93,45 @@ struct TrustPromptView: View {
     }
 }
 
+/// "This connection isn't encrypted" (asked once per server) and "doesn't ask
+/// for a password" (asked once per VNC server). Continue is remembered.
+struct InsecurePromptView: View {
+    let tab: SessionTab
+    let host: String
+    let port: UInt16
+    let kind: InsecureKind
+
+    var body: some View {
+        Form {
+            Section {
+                Label(kind.explanation(screenSharing: tab.isScreenSharing),
+                      systemImage: kind == .unencrypted ? "lock.open" : "key.slash")
+                    .accessibilityIdentifier("insecureExplanation")
+                LabeledContent("Server", value: "\(host):\(port)")
+            }
+        }
+        .navigationTitle(kind == .unencrypted ? "Not Encrypted" : "No Password")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { tab.answerTrust(false) }
+                    .accessibilityIdentifier("insecureCancel")
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(kind.confirmTitle) { tab.answerTrust(true) }
+                    .accessibilityIdentifier("insecureContinue")
+            }
+        }
+    }
+}
+
 struct CredentialPromptView: View {
     let tab: SessionTab
     let kind: CredentialPromptKind
     let reason: PromptReason
     let canSave: Bool
     let savingReplaces: Bool
+    /// What the server said when it refused the last attempt (VNC).
+    let message: String?
     @State private var username = ""
     @State private var secret = ""
     @State private var save = false
@@ -111,6 +146,11 @@ struct CredentialPromptView: View {
         return false
     }
 
+    private var isPasswordOnly: Bool {
+        if case .passwordOnly = kind { return true }
+        return false
+    }
+
     var body: some View {
         Form {
             if reason == .rejected {
@@ -118,6 +158,12 @@ struct CredentialPromptView: View {
                       systemImage: "exclamationmark.circle")
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("promptRejected")
+                if let message {
+                    Text("The server said \u{201C}\(message)\u{201D}")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("promptServerMessage")
+                }
             }
             Section {
                 switch kind {
@@ -168,7 +214,9 @@ struct CredentialPromptView: View {
 
     private var saveLabel: String {
         if isPassphrase { return "Save passphrase" }
-        return savingReplaces ? "Update saved password" : "Save to this computer"
+        if savingReplaces { return "Update saved password" }
+        // A VNC password is saved on the connection, not the computer.
+        return isPasswordOnly ? "Save password" : "Save to this computer"
     }
 
     private func connect() {

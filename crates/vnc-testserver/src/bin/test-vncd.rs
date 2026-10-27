@@ -1,5 +1,5 @@
 //! TEST-ONLY VNC / Screen Sharing server for Halo's UI tests:
-//! `test-vncd [--port N] [--apple]` (default 5900). Listens on 127.0.0.1 only.
+//! `test-vncd [--port N] [--apple]` (default 5959, clear of macOS Screen Sharing on 5900). Listens on 127.0.0.1 only.
 //! Screen Sharing sign-in: user `halo`, password `halo-test`; VNC password `halotest`.
 //! Shows a generated test pattern; logs nothing from any real screen.
 
@@ -7,7 +7,7 @@ use halo_vnc_testserver::{TestVncConfig, TestVncServer};
 
 #[tokio::main]
 async fn main() {
-    let mut port: u16 = 5900;
+    let mut port: u16 = 5959;
     let mut config = TestVncConfig {
         width: 1024,
         height: 768,
