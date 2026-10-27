@@ -344,6 +344,17 @@ final class GraphicalControllerTests: XCTestCase {
         XCTAssertEqual(board.text, "rich")
     }
 
+    func testTheRemoteCopyingWhatWeSentAfterSomethingElseReachesThePasteboard() {
+        let (c, board) = connected()
+        c.focusChanged(true)
+        c.onClipboard = { _ in }
+        c.pasteToRemote("one")
+        c.remoteClipboard("two", isFront: true)
+        XCTAssertEqual(board.text, "two")
+        c.remoteClipboard("one", isFront: true)
+        XCTAssertEqual(board.text, "one", "not an echo: the remote copied it again")
+    }
+
     func testCommandVPastesThenSendsTheShortcut() {
         let (c, board) = connected()
         c.focusChanged(true)
