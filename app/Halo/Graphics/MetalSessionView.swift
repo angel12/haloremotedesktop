@@ -90,6 +90,15 @@ final class MetalSessionView: MTKView {
                 MainActor.assumeIsolated { self?.reloadInputViews() }
             })
         }
+        // Switching apps takes the keyboard away: keys still held are let go.
+        for (name, focused) in [(UIApplication.willResignActiveNotification, false),
+                                (UIApplication.didBecomeActiveNotification, true)] {
+            keyboardObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if let self, self.isFirstResponder { self.onFocus?(focused) }
+                }
+            })
+        }
         #endif
     }
 
@@ -97,6 +106,12 @@ final class MetalSessionView: MTKView {
     required init(coder: NSCoder) {
         fatalError("not used from storyboards")
     }
+
+    #if os(macOS)
+    isolated deinit {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+    }
+    #endif
 
     // MARK: Display link: runs only while the view is on screen
 
@@ -130,7 +145,14 @@ final class MetalSessionView: MTKView {
         updateDisplayLink()
         windowObservers.forEach(NotificationCenter.default.removeObserver)
         windowObservers = []
-        guard let window else { return }
+        guard let window else {
+            if let monitor = keyMonitor {
+                NSEvent.removeMonitor(monitor)
+                keyMonitor = nil
+            }
+            onFocus?(false)
+            return
+        }
         // Switching apps or windows (⌘Tab included) takes the keyboard away:
         // keys still held on the remote are let go.
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {

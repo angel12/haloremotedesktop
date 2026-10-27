@@ -440,7 +440,8 @@ final class GraphicalController {
     /// iOS ⌘V: the pasteboard goes to the remote clipboard, then the remote
     /// gets ⌘V. ⌘ is usually held already (its press came through).
     func pasteFromKeyboard() {
-        if let text = pasteboard.string { pasteToRemote(text) }
+        guard capturing else { return }
+        if clipboard.enabled, let text = pasteboard.string { pasteToRemote(text) }
         let v: [InputEvent] = [.key(usage: HIDUsage.v, down: true), .key(usage: HIDUsage.v, down: false)]
         if keys.isHeld(HIDUsage.leftGUI) || keys.isHeld(HIDUsage.rightGUI) {
             for event in v { onInput?(event) }

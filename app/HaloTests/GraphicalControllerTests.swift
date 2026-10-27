@@ -252,6 +252,9 @@ final class GraphicalControllerTests: XCTestCase {
         XCTAssertFalse(c.capturing)
         c.pasteToRemote("x")
         c.remoteClipboard("from the remote", isFront: true)
+        inputs = []
+        c.pasteFromKeyboard()
+        XCTAssertTrue(inputs.isEmpty)
         XCTAssertTrue(sent.isEmpty)
         XCTAssertEqual(board.text, "secret")
     }
@@ -302,6 +305,7 @@ final class GraphicalControllerTests: XCTestCase {
 
     func testCommandVPastesThenSendsTheShortcut() {
         let (c, board) = connected()
+        c.focusChanged(true)
         board.text = "copied"
         var sent: [String] = []
         c.onClipboard = { sent.append($0) }
