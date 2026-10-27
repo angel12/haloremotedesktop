@@ -432,7 +432,7 @@ final class GraphicalControllerTests: XCTestCase {
         c.viewResized(pixels: CGSize(width: 250, height: 250)) // scale 0.5
         inputs = []
         c.touchScroll(dx: 1, dy: -2, pointScale: 3, at: 1)
-        XCTAssertEqual(inputs, [.scroll(dx: 18, dy: -36)], "3 px a point, at half size, tripled: 18 desktop px a point")
+        XCTAssertEqual(inputs, [.scroll(dx: 24, dy: -48)], "3 px a point, at half size, times 4: 24 desktop px a point")
     }
 
     func testTheTrackpadCursorPansAZoomedDesktopAtTheEdge() {

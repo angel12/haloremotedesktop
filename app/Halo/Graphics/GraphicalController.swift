@@ -321,7 +321,7 @@ final class GraphicalController {
 
     /// How much further than the fingers' travel over the desktop a touch
     /// scroll goes: a wheel click moves the remote less than its step.
-    static let touchScrollGain: CGFloat = 3
+    static let touchScrollGain: CGFloat = 4
 
     /// Fingers scrolling: the remote scrolls `touchScrollGain` times as far as
     /// they moved over the desktop on screen, so a fitted desktop scrolls further per point.
