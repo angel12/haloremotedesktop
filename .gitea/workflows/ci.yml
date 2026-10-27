@@ -70,7 +70,7 @@ jobs:
       - name: Test (iOS Simulator, unit + UI)
         run: >
           xcodebuild test -project app/Halo.xcodeproj -scheme Halo
-          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=latest'
+          -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
           -skipPackagePluginValidation
           -resultBundlePath build/ios.xcresult
           CODE_SIGNING_ALLOWED=NO
