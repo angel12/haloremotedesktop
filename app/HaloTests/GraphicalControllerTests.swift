@@ -179,6 +179,7 @@ final class GraphicalControllerTests: XCTestCase {
         c.attach(TestFramebuffer(width: 4, height: 4))
         c.viewResized(pixels: CGSize(width: 500, height: 500))
         c.desktopResized(width: 500, height: 500)
+        c.tick(now: 0) // iOS: the cursor's first move, to the middle
         inputs = []
         c.optionScroll(panX: 5, panY: 6, scrollX: -5, scrollY: -6, at: 1)
         XCTAssertEqual(inputs, [.scroll(dx: -5, dy: -6)])
@@ -190,5 +191,209 @@ final class GraphicalControllerTests: XCTestCase {
         c.optionScroll(panX: 50, panY: 0, scrollX: -50, scrollY: 0, at: 2)
         XCTAssertTrue(inputs.isEmpty)
         XCTAssertNotEqual(c.geometry.frame, before)
+    }
+
+    // MARK: Keyboard
+
+    private func connected(_ settings: GraphicalSettings = .standard) -> (GraphicalController, FakePasteboard) {
+        let c = controller(settings)
+        let board = FakePasteboard()
+        c.pasteboard = board
+        c.attach(TestFramebuffer(width: 4, height: 4))
+        c.viewResized(pixels: CGSize(width: 500, height: 500))
+        c.desktopResized(width: 500, height: 500)
+        c.live = true
+        c.tick(now: 0) // iOS: the cursor's first move, to the middle
+        inputs = []
+        return (c, board)
+    }
+
+    func testFocusCapturesKeysAndLosingItLetsThemGo() {
+        let (c, _) = connected()
+        var started = 0
+        c.onCaptureStarted = { started += 1 }
+        XCTAssertFalse(c.capturing)
+        c.focusChanged(true)
+        XCTAssertTrue(c.capturing)
+        XCTAssertEqual(started, 1)
+        c.macKey(code: 0x37, kind: .flagsChanged, flags: 1 << 20) // ⌘ down
+        c.macKey(code: 0x00, kind: .down, flags: 1 << 20) // A
+        c.focusChanged(false)
+        XCTAssertFalse(c.capturing)
+        XCTAssertEqual(inputs, [
+            .key(usage: HIDUsage.leftGUI, down: true), .key(usage: HIDUsage.a, down: true),
+            .key(usage: HIDUsage.a, down: false), .key(usage: HIDUsage.leftGUI, down: false),
+        ])
+    }
+
+    func testMacModifierFlagsBecomePressesAndReleases() {
+        let (c, _) = connected()
+        let shift: UInt = 1 << 17
+        c.macKey(code: 0x38, kind: .flagsChanged, flags: shift) // left ⇧ down
+        c.macKey(code: 0x3C, kind: .flagsChanged, flags: shift) // right ⇧ down
+        c.macKey(code: 0x38, kind: .flagsChanged, flags: shift) // left up, right still held
+        c.macKey(code: 0x3C, kind: .flagsChanged, flags: 0) // right up
+        c.macKey(code: 0x39, kind: .flagsChanged, flags: 1 << 16) // Caps Lock
+        XCTAssertEqual(inputs, [
+            .key(usage: HIDUsage.leftShift, down: true), .key(usage: HIDUsage.rightShift, down: true),
+            .key(usage: HIDUsage.leftShift, down: false), .key(usage: HIDUsage.rightShift, down: false),
+            .key(usage: HIDUsage.capsLock, down: true), .key(usage: HIDUsage.capsLock, down: false),
+        ])
+    }
+
+    func testViewOnlyCapturesNothing() {
+        var settings = GraphicalSettings.standard
+        settings.viewOnly = true
+        let (c, board) = connected(settings)
+        board.text = "secret"
+        var sent: [String] = []
+        c.onClipboard = { sent.append($0) }
+        c.focusChanged(true)
+        XCTAssertFalse(c.capturing)
+        c.pasteToRemote("x")
+        c.remoteClipboard("from the remote", isFront: true)
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertEqual(board.text, "secret")
+    }
+
+    func testSoftwareKeyboardTextAndKeysTakeTheStickyModifiers() {
+        let (c, _) = connected()
+        c.type("a")
+        c.sticky.control = .latched
+        c.type("c")
+        c.tapKey(HIDUsage.deleteBackward)
+        c.extraKey(.left)
+        XCTAssertEqual(inputs, [
+            .text(text: "a"),
+            .key(usage: HIDUsage.leftControl, down: true), .text(text: "c"),
+            .key(usage: HIDUsage.leftControl, down: false),
+            .key(usage: HIDUsage.deleteBackward, down: true), .key(usage: HIDUsage.deleteBackward, down: false),
+            .key(usage: HIDUsage.left, down: true), .key(usage: HIDUsage.left, down: false),
+        ])
+    }
+
+    // MARK: Clipboard
+
+    func testTheMacSendsThePasteboardOnFocusAndWhenItChanges() {
+        let (c, board) = connected()
+        var sent: [String] = []
+        c.onClipboard = { sent.append($0) }
+        board.text = "one"
+        c.tick(now: 1)
+        XCTAssertTrue(sent.isEmpty, "not without focus")
+        c.focusChanged(true)
+        if ClipboardSync.platform.automatic {
+            XCTAssertEqual(sent, ["one"])
+            c.tick(now: 2)
+            XCTAssertEqual(sent, ["one"], "unchanged")
+            board.text = "two"
+            c.tick(now: 3)
+            XCTAssertEqual(sent, ["one", "two"])
+            c.remoteClipboard("three", isFront: false)
+            XCTAssertEqual(board.text, "three")
+            c.tick(now: 4)
+            XCTAssertEqual(sent, ["one", "two"], "the remote's text isn't echoed")
+        } else {
+            XCTAssertTrue(sent.isEmpty, "iOS sends only on request")
+        }
+        c.pasteToRemote("asked")
+        XCTAssertEqual(sent.last, "asked")
+    }
+
+    func testCommandVPastesThenSendsTheShortcut() {
+        let (c, board) = connected()
+        board.text = "copied"
+        var sent: [String] = []
+        c.onClipboard = { sent.append($0) }
+        c.key(HIDUsage.leftGUI, down: true)
+        inputs = []
+        c.pasteFromKeyboard()
+        XCTAssertEqual(sent, ["copied"])
+        XCTAssertEqual(inputs, [.key(usage: HIDUsage.v, down: true), .key(usage: HIDUsage.v, down: false)],
+                       "⌘ is already held")
+        c.key(HIDUsage.leftGUI, down: false)
+        inputs = []
+        c.pasteFromKeyboard()
+        XCTAssertEqual(inputs.first, .key(usage: HIDUsage.leftGUI, down: true), "otherwise ⌘ is pressed too")
+        XCTAssertEqual(inputs.count, 4)
+    }
+
+    // MARK: Touch
+
+    func testAQueuedMoveWaitsForTheTickOrANewerMove() {
+        var throttle = PointerThrottle()
+        throttle.queue(PixelPoint(x: 1, y: 2))
+        XCTAssertEqual(throttle.due(at: 0), PixelPoint(x: 1, y: 2))
+        throttle.queue(PixelPoint(x: 3, y: 4))
+        XCTAssertEqual(throttle.move(to: PixelPoint(x: 5, y: 6), at: 1), PixelPoint(x: 5, y: 6),
+                       "a real move replaces it at once")
+        XCTAssertNil(throttle.flush(at: 1))
+    }
+
+    func testTrackpadMovesTheCursorRelativelyAndTapsClickThere() {
+        let (c, _) = connected()
+        c.viewResized(pixels: CGSize(width: 250, height: 250)) // scale 0.5
+        c.trackpadMoved(dx: 5, dy: 10, dt: 0.1, pointScale: 2, at: 10) // slow: 1:1, 10 by 20 view px
+        XCTAssertEqual(c.pointer, PixelPoint(x: 270, y: 290), "from the middle (iOS shows the cursor there)")
+        c.trackpadMoved(dx: -1000, dy: 0, dt: 0.1, pointScale: 2, at: 11)
+        XCTAssertEqual(c.pointer?.x, 0, "clamped to the desktop")
+        inputs = []
+        c.touchTap(at: CGPoint(x: 200, y: 200), button: .right, pointScale: 2, at: 12)
+        XCTAssertEqual(inputs, [.button(button: .right, down: true), .button(button: .right, down: false)],
+                       "where the cursor is, not the finger")
+    }
+
+    func testDirectTouchClicksAndDragsWhereTheFingerIs() {
+        let (c, _) = connected()
+        c.touchMode = .direct
+        c.touchTap(at: CGPoint(x: 100, y: 50), button: .left, pointScale: 2, at: 10)
+        c.touchPress(down: true, at: CGPoint(x: 10, y: 10), now: 11)
+        c.touchDragged(to: CGPoint(x: 30, y: 10), dx: 99, dy: 99, dt: 0.1, pointScale: 2, at: 12)
+        c.touchPress(down: false, at: CGPoint(x: 30, y: 10), now: 13)
+        XCTAssertEqual(inputs, [
+            .pointerMove(x: 100, y: 50), .button(button: .left, down: true), .button(button: .left, down: false),
+            .pointerMove(x: 10, y: 10), .button(button: .left, down: true),
+            .pointerMove(x: 30, y: 10), .button(button: .left, down: false),
+        ])
+    }
+
+    func testOneFingerPansInDirectTouchAndTwoFingersScroll() {
+        let (c, _) = connected()
+        c.mode = .actualSize
+        c.desktopResized(width: 1000, height: 1000)
+        c.touchMode = .direct
+        inputs = []
+        let before = c.geometry.frame
+        c.oneFingerDrag(dx: 10, dy: 0, dt: 0.1, pointScale: 2, at: 1)
+        XCTAssertEqual(c.geometry.frame.minX, before.minX + 20)
+        XCTAssertTrue(inputs.isEmpty)
+        c.scroll(dx: 0, dy: 15, at: 2)
+        XCTAssertEqual(inputs, [.scroll(dx: 0, dy: 15)])
+    }
+
+    func testTheTrackpadCursorPansAZoomedDesktopAtTheEdge() {
+        let (c, _) = connected()
+        c.mode = .actualSize
+        c.desktopResized(width: 1000, height: 1000) // the view shows 250...750
+        c.pointerMoved(to: CGPoint(x: 250, y: 250), at: 1) // desktop (500, 500)
+        let before = c.geometry.frame
+        c.trackpadMoved(dx: 230, dy: 0, dt: 10, pointScale: 1, at: 2) // slowly to view x 480, inside the margin
+        XCTAssertEqual(c.pointer, PixelPoint(x: 730, y: 500))
+        XCTAssertEqual(c.geometry.frame.minX, before.minX - 20, "panned so the cursor is 40 px in")
+    }
+}
+
+/// A pasteboard the tests own.
+@MainActor
+final class FakePasteboard: PasteboardAccess {
+    private(set) var changeCount = 0
+    var text: String? {
+        didSet { changeCount += 1 }
+    }
+
+    var string: String? { text }
+
+    func setString(_ text: String) {
+        self.text = text
     }
 }
