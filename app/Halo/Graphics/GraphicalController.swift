@@ -463,6 +463,8 @@ final class GraphicalController {
         guard clipboard.shouldWrite(isFront: isFront) else { return }
         // A server echoing Halo's own text mustn't replace a richer pasteboard.
         if text == lastSentText { return }
+        // The remote has moved on: the same text later is its own copy, not an echo.
+        lastSentText = nil
         pasteboard.setString(text)
         pasteboard.remoteChangeCount = pasteboard.changeCount
         clipboard.wrote(changeCount: pasteboard.changeCount)
