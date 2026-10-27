@@ -16,19 +16,7 @@ final class GraphicalKeysBar: UIInputView {
     init(controller: GraphicalController) {
         self.controller = controller
         super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 44), inputViewStyle: .keyboard)
-        allowsSelfSizing = true
-        stack.axis = .horizontal
-        stack.distribution = .fillEqually
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
-            heightAnchor.constraint(equalToConstant: 44),
-        ])
+        ExtraKeysBar.installRow(stack, in: self)
         rebuild()
     }
 
@@ -41,7 +29,7 @@ final class GraphicalKeysBar: UIInputView {
         if !secondPage {
             add(key: .esc)
             let sticky = controller?.sticky ?? StickyModifiers()
-            stack.addArrangedSubview(ExtraKeysBar.modifierButton("ctrl", "Control", sticky.control) { [weak self] in
+            stack.addArrangedSubview(ExtraKeysBar.modifierButton("⌃", "Control", sticky.control) { [weak self] in
                 self?.controller?.sticky.control = sticky.control.next
             })
             stack.addArrangedSubview(ExtraKeysBar.modifierButton("⌥", "Option", sticky.option) { [weak self] in

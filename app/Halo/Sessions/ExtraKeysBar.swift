@@ -25,19 +25,7 @@ final class ExtraKeysBar: UIInputView {
     private init(terminal: TerminalController) {
         self.terminal = terminal
         super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 44), inputViewStyle: .keyboard)
-        allowsSelfSizing = true
-        stack.axis = .horizontal
-        stack.distribution = .fillEqually
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
-            heightAnchor.constraint(equalToConstant: 44),
-        ])
+        Self.installRow(stack, in: self)
         rebuild()
         let center = NotificationCenter.default
         observers = [
@@ -87,6 +75,39 @@ final class ExtraKeysBar: UIInputView {
         })
     }
 
+    /// Lays out an extra keys row (this one, or a remote screen's): keys share
+    /// the width equally, and the row scrolls sideways when that's narrower than
+    /// a key's label, so no label wraps.
+    static func installRow(_ stack: UIStackView, in bar: UIInputView) {
+        bar.allowsSelfSizing = true
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.alwaysBounceVertical = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(scroll)
+        stack.axis = .horizontal
+        stack.distribution = .fillEqually
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        let fill = stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor)
+        fill.priority = .defaultLow
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 4),
+            scroll.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -4),
+            scroll.topAnchor.constraint(equalTo: bar.topAnchor, constant: 4),
+            scroll.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -4),
+            bar.heightAnchor.constraint(equalToConstant: 44),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            stack.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+            stack.widthAnchor.constraint(greaterThanOrEqualTo: scroll.frameLayoutGuide.widthAnchor),
+            fill,
+        ])
+    }
+
     /// A key on an extra keys row (this one, or a remote screen's).
     static func button(_ title: String, _ label: String, action: @escaping () -> Void) -> UIButton {
         var config = UIButton.Configuration.gray()
@@ -103,6 +124,8 @@ final class ExtraKeysBar: UIInputView {
         })
         b.accessibilityLabel = label
         b.accessibilityIdentifier = "extraKey-\(title)"
+        // Never narrower than its label on one line: the row scrolls instead.
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
         return b
     }
 
