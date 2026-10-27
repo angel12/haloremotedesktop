@@ -400,3 +400,39 @@ async fn clipboard_text_over_the_body_limit_is_a_protocol_error() {
         VncEvent::Lost(VncError::Protocol("message too large".into()))
     );
 }
+
+#[tokio::test]
+async fn the_next_request_goes_out_while_an_update_is_drawn_and_a_bad_one_still_ends_it() {
+    let (asked, asked_rx) = tokio::sync::oneshot::channel();
+    let port = fake_server(8, 8, |mut s| async move {
+        // SetPixelFormat (20), SetEncodings (4 + 4 each), the first request (10).
+        let mut setup = vec![0u8; 20 + 4 + 4 * m::CLIENT_ENCODINGS.len() + 10];
+        s.read_exact(&mut setup).await.unwrap();
+        // One ZRLE rectangle whose zlib data is garbage.
+        let mut u = vec![m::S_UPDATE, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 8];
+        u.extend_from_slice(&m::ENC_ZRLE.to_be_bytes());
+        u.extend_from_slice(&4u32.to_be_bytes());
+        u.extend_from_slice(&[1, 2, 3, 4]);
+        s.write_all(&u).await.unwrap();
+        // The next request, sent without waiting for the drawing.
+        let mut next = [0u8; 10];
+        let got = s.read_exact(&mut next).await.is_ok() && next[0] == 3;
+        let _ = asked.send(got);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    // Nothing more comes from the server: the failed drawing alone ends the session.
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert_ne!(
+        e,
+        VncEvent::Lost(VncError::Lost),
+        "a decode error, not a closed connection"
+    );
+    let asked = tokio::time::timeout(Duration::from_secs(2), asked_rx).await;
+    assert_eq!(asked, Ok(Ok(true)), "the next request went out");
+}

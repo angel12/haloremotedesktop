@@ -321,6 +321,7 @@ impl Authed {
             size,
             events: ev_tx,
             layout: layout.clone(),
+            drawing: None,
         };
         let reader = tokio::spawn(read_loop(cx)).abort_handle();
         (
@@ -421,11 +422,35 @@ struct ReadCtx {
     size: (u32, u32),
     events: mpsc::UnboundedSender<VncEvent>,
     layout: Arc<Mutex<Layout>>,
+    /// The last update, still being drawn: its result, an error ending the session.
+    drawing: Option<Drawn>,
 }
+
+type Drawn = oneshot::Receiver<Result<(), VncError>>;
 
 async fn read_loop(mut cx: ReadCtx) {
     let err = loop {
-        match read_message(&mut cx).await {
+        // While an update is drawn, its failure ends the session even if the
+        // server sends nothing more. Reading one byte is safe to abandon.
+        let ty = match cx.drawing.take() {
+            Some(mut drawing) => tokio::select! {
+                ty = cx.rd.read_u8() => {
+                    cx.drawing = Some(drawing);
+                    ty
+                }
+                drawn = &mut drawing => match drawn {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => break e,
+                    Err(_) => break pixels::stopped(),
+                },
+            },
+            None => cx.rd.read_u8().await,
+        };
+        let ty = match ty {
+            Ok(ty) => ty,
+            Err(e) => break e.into(),
+        };
+        match read_message(&mut cx, ty).await {
             Ok(Some(resized)) => {
                 // One request outstanding at a time: ask again after each update.
                 let (w, h) = cx.size;
@@ -440,10 +465,10 @@ async fn read_loop(mut cx: ReadCtx) {
     let _ = cx.events.send(VncEvent::Lost(err));
 }
 
-/// Reads one server message. `Some(resized)` after a FramebufferUpdate.
-async fn read_message(cx: &mut ReadCtx) -> Result<Option<bool>, VncError> {
+/// Reads one server message, of type `ty`. `Some(resized)` after a FramebufferUpdate.
+async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError> {
     let rd = &mut cx.rd;
-    match rd.read_u8().await? {
+    match ty {
         m::S_UPDATE => {
             rd.read_u8().await?;
             let n = rd.read_u16().await?;
@@ -453,13 +478,21 @@ async fn read_message(cx: &mut ReadCtx) -> Result<Option<bool>, VncError> {
                     resized = Some(size);
                 }
             }
-            // The update is drawn (and any new buffer allocated) before the
-            // next request goes out and before the UI hears of a new size.
             let (reply, done) = oneshot::channel();
             queue(&cx.pixels, Work::Flush(reply)).await?;
-            done.await.map_err(|_| pixels::stopped())??;
+            // At most one update drawing behind the network.
+            if let Some(earlier) = cx.drawing.take() {
+                drawn(earlier).await?;
+            }
             if let Some((width, height)) = resized {
+                // A new size is drawn (and its buffer allocated) before the
+                // next request goes out and before the UI hears of it.
+                drawn(done).await?;
                 let _ = cx.events.send(VncEvent::Resized { width, height });
+            } else {
+                // Otherwise the next request goes out now: the server prepares
+                // the next update while the pixel thread draws this one.
+                cx.drawing = Some(done);
             }
             Ok(Some(resized.is_some()))
         }
@@ -493,6 +526,10 @@ async fn read_message(cx: &mut ReadCtx) -> Result<Option<bool>, VncError> {
         }
         other => Err(VncError::Protocol(format!("message type {other}"))),
     }
+}
+
+async fn drawn(done: Drawn) -> Result<(), VncError> {
+    done.await.map_err(|_| pixels::stopped())?
 }
 
 /// Reads a body's u32 length, refusing anything over [`MAX_BODY`].
