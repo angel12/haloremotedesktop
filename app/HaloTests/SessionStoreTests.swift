@@ -352,9 +352,9 @@ final class SessionStoreTests: XCTestCase {
     /// `cargo run -p halo-vnc-testserver --bin test-vncd`; CI starts it from Plan D3).
     /// Skipped when it isn't running.
     func testScreenSharingSignInDrawsTheTestPatternThroughAResize() async throws {
-        try XCTSkipUnless(TestServer.vncIsRunning, "test-vncd isn't listening on 127.0.0.1:5900")
+        try XCTSkipUnless(TestServer.vncIsRunning, "test-vncd isn't listening on 127.0.0.1:5959")
         let f = try await fixture()
-        let (host, endpoint) = try computer("vncd", port: 5900, protocol: .screenSharing, in: f)
+        let (host, endpoint) = try computer("vncd", port: 5959, protocol: .screenSharing, in: f)
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
         let tab = try XCTUnwrap(f.sessions.selected)
         let graphics = try XCTUnwrap(tab.graphics)

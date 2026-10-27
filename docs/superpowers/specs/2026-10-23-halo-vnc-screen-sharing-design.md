@@ -55,7 +55,7 @@ The goal is to view and control remote desktops over **VNC** and **Apple Screen 
 | Live resize | ExtendedDesktopSize when the server supports it and the scaling is Smart sizing; controlled by a new connection setting, **Resize remote to window** (on by default). |
 | Clipboard | Text only, Latin-1 per RFB. On iOS, sending to the remote only on an explicit "Paste to remote" or ⌘V. |
 | Mac keyboard | All keys go to the remote while the view is focused; pressing ⌃⌥⌘ together releases the keyboard. |
-| Tests | An in-process `vnc-testserver` for Rust tests, `test-vncd` on 127.0.0.1:5900 for UI tests, and an offscreen Metal pixel-hash test. |
+| Tests | An in-process `vnc-testserver` for Rust tests, `test-vncd` on 127.0.0.1:5959 for UI tests, and an offscreen Metal pixel-hash test. |
 | Delivery | Plans **D1** (Rust), **D2** (Swift display) and **D3** (Swift input, UI tests, CI). See §12. |
 
 ## 2. Repository layout
@@ -267,7 +267,7 @@ The `CloseReason` cases are reused:
   - ExtendedDesktopSize, server cut text, a cursor shape, and a "drop the connection" switch;
   - a log of keysyms, pointer events and client cut text.
 
-  It ships the `test-vncd` binary on 127.0.0.1:5900, with Screen Sharing user `halo` and password `halo-test`, and VNC password `halotest`.
+  It ships the `test-vncd` binary on 127.0.0.1:5959 (not 5900, where a Mac's own Screen Sharing listens), with Screen Sharing user `halo` and password `halo-test`, and VNC password `halotest`.
 - **End to end:**
   - the handshake per type;
   - the first frame matching by pixel hash;
@@ -366,6 +366,7 @@ Each plan is written from code that has already been drafted and verified, then 
 - **Full screen:** the Mac uses window full screen. On iPhone and iPad the selected remote screen fills the window (the tab strip or tab bar, sidebar, inspector and status bar hide), and full screen ends when a terminal tab is selected.
 - **The toolbar shell** has the display mode (with Save as Connection Default), full screen and the view-only lock. Send keys, Paste to remote, the keyboard button and the trackpad/touch toggle arrive with D3.
 - **The Metal pixel test** runs offscreen against a Swift framebuffer laid out like Rust's, so it needs no server. An end-to-end test against `test-vncd` (first frame and after a resize) skips when the server isn't running; CI starts `test-vncd` in D3.
+- **`test-vncd` listens on 5959, not 5900,** so a Mac with Screen Sharing turned on (a CI runner, say) never answers the live test in its place.
 - **Low memory on iOS:** background graphical tabs drop their textures on a memory warning, and opening a seventh graphical tab shows a notice.
 - **"Save password"** labels the save toggle of a password-only (VNC) prompt, which saves on the connection, not the computer.
 - **The Swift API record** no longer has line numbers, and now includes `authFailed` and `credentialPrompt`.
