@@ -46,13 +46,18 @@ jobs:
         run: |
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
           cargo build --locked -p halo-ssh-testserver --bin test-sshd -p halo-vnc-testserver --bin test-vncd
-      - name: Start test-sshd
-        # UI and session tests sign in to it on 127.0.0.1:2222 (the simulator shares this network).
+      - name: Start test-sshd and test-vncd
+        # UI and session tests sign in to them (the simulator shares this network): test-sshd on
+        # 127.0.0.1:2222, test-vncd on 127.0.0.1:5959 with the log the UI tests read on 5960.
         run: |
           mkdir -p build
           nohup target/debug/test-sshd --port 2222 > build/test-sshd.log 2>&1 &
-          for i in $(seq 1 40); do nc -z 127.0.0.1 2222 && exit 0; sleep 0.5; done
-          cat build/test-sshd.log; exit 1
+          nohup target/debug/test-vncd --port 5959 > build/test-vncd.log 2>&1 &
+          for i in $(seq 1 40); do
+            nc -z 127.0.0.1 2222 && nc -z 127.0.0.1 5959 && nc -z 127.0.0.1 5960 && exit 0
+            sleep 0.5
+          done
+          cat build/test-sshd.log build/test-vncd.log; exit 1
       - name: Metal Toolchain
         # SwiftTerm compiles a Metal shader. Since Xcode 26 the Metal toolchain is a separate
         # download; install it once on this runner if it's missing.
@@ -74,9 +79,11 @@ jobs:
           -skipPackagePluginValidation
           -resultBundlePath build/ios.xcresult
           CODE_SIGNING_ALLOWED=NO
-      - name: Stop test-sshd
+      - name: Stop the test servers
         if: always()
-        run: pkill -f "test-sshd --port 2222" || true
+        run: |
+          pkill -f "test-sshd --port 2222" || true
+          pkill -f "test-vncd --port 5959" || true
       - uses: actions/upload-artifact@v3
         if: failure()
         with:

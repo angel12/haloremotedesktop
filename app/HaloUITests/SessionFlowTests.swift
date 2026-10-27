@@ -1,7 +1,8 @@
 import XCTest
 
 /// SSH sessions on iPhone, against `test-sshd` on 127.0.0.1:2222 (user `halo`,
-/// password `halo-test`). CI starts the server; these skip when it isn't running.
+/// password `halo-test`), and one beside a Screen Sharing tab on `test-vncd`.
+/// CI starts the servers; these skip when they aren't running.
 final class SessionFlowTests: XCTestCase {
     #if os(iOS)
     /// Adds a computer at 127.0.0.1 whose SSH connection uses port 2222.
@@ -117,6 +118,41 @@ final class SessionFlowTests: XCTestCase {
         XCTAssertTrue(tab.waitForExistence(timeout: 5))
         XCTAssertEqual(tab.value as? String, "not connected")
         XCTAssertTrue(app.buttons["overlayConnect"].exists)
+    }
+
+    @MainActor
+    func testATerminalAndARemoteScreenSideBySideComeBackAfterRelaunch() throws {
+        try XCTSkipUnless(TestServer.isRunning && TestServer.vncIsRunning, "needs test-sshd and test-vncd")
+        let dataName = "uitest-\(UUID().uuidString)"
+        var app = XCUIApplication.freshUnlocked(dataName: dataName)
+        addLocalComputer("term", in: app)
+        connectFirstTime("term", save: false, in: app)
+        app.buttons["backToTree"].tap()
+        XCTAssertTrue(app.buttons["sessionsPill"].waitForExistence(timeout: 5))
+        addScreenSharingComputer("screen", in: app)
+        connectScreenFirstTime("screen", save: false, in: app)
+
+        // Switching between them leaves both connected; the toolbar is the screen's.
+        let term = app.descendants(matching: .any)["tab-term"]
+        let screen = app.descendants(matching: .any)["tab-screen"]
+        term.tap()
+        XCTAssertEqual(term.value as? String, "connected")
+        XCTAssertFalse(app.descendants(matching: .any)["sessionToolbar"].exists)
+        screen.tap()
+        XCTAssertEqual(screen.value as? String, "connected")
+        XCTAssertTrue(app.descendants(matching: .any)["sessionToolbar"].waitForExistence(timeout: 5))
+        app.terminate()
+
+        app = XCUIApplication.relaunchUnlocked(dataName: dataName)
+        let pill = app.buttons["sessionsPill"]
+        XCTAssertTrue(pill.waitForExistence(timeout: 5))
+        XCTAssertEqual(pill.label, "2 sessions")
+        pill.tap()
+        for name in ["term", "screen"] {
+            let tab = app.descendants(matching: .any)["tab-\(name)"]
+            XCTAssertTrue(tab.waitForExistence(timeout: 5))
+            XCTAssertEqual(tab.value as? String, "not connected")
+        }
     }
 
     @MainActor
