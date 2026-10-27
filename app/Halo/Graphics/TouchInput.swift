@@ -22,10 +22,10 @@ enum TouchMode: String, CaseIterable, Identifiable {
 /// the finger went, faster ones further (up to `maxGain` times).
 enum TrackpadMotion {
     /// Points a second below which the cursor follows the finger 1:1.
-    static let slowSpeed: CGFloat = 150
+    static let slowSpeed: CGFloat = 300
     /// Points a second over `slowSpeed` that add one to the gain.
-    static let speedPerGain: CGFloat = 500
-    static let maxGain: CGFloat = 3
+    static let speedPerGain: CGFloat = 1500
+    static let maxGain: CGFloat = 2
 
     /// How far the cursor moves, in points, for a finger movement of
     /// `dx`, `dy` points over `dt` seconds.

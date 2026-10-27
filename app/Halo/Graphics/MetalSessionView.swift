@@ -50,8 +50,9 @@ final class MetalSessionView: MTKView {
     var onDrag: ((CGPoint, CGFloat, CGFloat, TimeInterval, CGFloat) -> Void)?
     /// One finger moving: how far (points), over how long, pixels per point.
     var onOneFingerDrag: ((CGFloat, CGFloat, TimeInterval, CGFloat) -> Void)?
-    /// Two fingers, a trackpad or a mouse wheel scrolling: points, positive down and right.
-    var onScrollRemote: ((CGFloat, CGFloat) -> Void)?
+    /// Two fingers, a trackpad or a mouse wheel scrolling: points, positive down
+    /// and right, then pixels per point.
+    var onScrollRemote: ((CGFloat, CGFloat, CGFloat) -> Void)?
     /// A hardware key (a HID usage) went down or up.
     var onKey: ((UInt32, Bool) -> Void)?
     /// Text from the software keyboard.
@@ -386,7 +387,7 @@ final class MetalSessionView: MTKView {
         guard g.state == .changed else { return }
         let t = g.translation(in: self)
         // Fingers moving up scroll the content up: the remote scrolls down.
-        onScrollRemote?(-t.x, -t.y)
+        onScrollRemote?(-t.x, -t.y, scale)
         g.setTranslation(.zero, in: self)
     }
 

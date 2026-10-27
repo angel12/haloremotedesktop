@@ -125,8 +125,8 @@ final class GraphicalController {
         view.onOneFingerDrag = { [weak self] dx, dy, dt, scale in
             self?.oneFingerDrag(dx: dx, dy: dy, dt: dt, pointScale: scale, at: ProcessInfo.processInfo.systemUptime)
         }
-        view.onScrollRemote = { [weak self] dx, dy in
-            self?.scroll(dx: dx, dy: dy, at: ProcessInfo.processInfo.systemUptime)
+        view.onScrollRemote = { [weak self] dx, dy, scale in
+            self?.touchScroll(dx: dx, dy: dy, pointScale: scale, at: ProcessInfo.processInfo.systemUptime)
         }
         view.onKey = { [weak self] usage, down in self?.key(usage, down: down) }
         view.onText = { [weak self] text in self?.type(text) }
@@ -317,6 +317,13 @@ final class GraphicalController {
     func scroll(dx: CGFloat, dy: CGFloat, at now: TimeInterval) {
         if let p = throttle.flush(at: now) { onInput?(.pointerMove(x: p.x, y: p.y)) }
         onInput?(.scroll(dx: Float(dx), dy: Float(dy)))
+    }
+
+    /// Fingers scrolling: the remote scrolls as far as they moved over the
+    /// desktop on screen, so a small, fitted desktop scrolls further per point.
+    func touchScroll(dx: CGFloat, dy: CGFloat, pointScale: CGFloat, at now: TimeInterval) {
+        let k = pointScale / (geometry.scale > 0 ? geometry.scale : 1)
+        scroll(dx: dx * k, dy: dy * k, at: now)
     }
 
     // MARK: Local zoom and pan

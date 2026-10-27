@@ -89,8 +89,8 @@ final class InputModelTests: XCTestCase {
         let slow = TrackpadMotion.travel(dx: 1, dy: 0, dt: 0.1) // 10 pt/s
         XCTAssertEqual(slow.dx, 1)
         let fast = TrackpadMotion.travel(dx: 10, dy: 0, dt: 0.01) // 1000 pt/s
-        XCTAssertEqual(fast.dx, 10 * (1 + 850 / 500), accuracy: 0.001)
-        let faster = TrackpadMotion.travel(dx: 100, dy: 0, dt: 0.01)
+        XCTAssertEqual(fast.dx, 10 * (1 + 700 / 1500), accuracy: 0.001)
+        let faster = TrackpadMotion.travel(dx: 100, dy: 0, dt: 0.01) // 10000 pt/s
         XCTAssertEqual(faster.dx, 100 * TrackpadMotion.maxGain)
         let instant = TrackpadMotion.travel(dx: 0, dy: -2, dt: 0)
         XCTAssertTrue(instant.dy.isFinite && instant.dy < -2, "a zero interval counts as a very short one")
