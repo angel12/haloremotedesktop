@@ -4,6 +4,9 @@
 pub const XK_RETURN: u32 = 0xff0d;
 pub const XK_TAB: u32 = 0xff09;
 pub const XK_BACKSPACE: u32 = 0xff08;
+pub const XK_ESCAPE: u32 = 0xff1b;
+pub const XK_DELETE: u32 = 0xffff;
+pub const XK_SHIFT_L: u32 = 0xffe1;
 
 /// The X11 keysym for a USB HID keyboard usage (page 7). Accepts a bare usage
 /// (`0x04` for A) or one with the page in the high half (`0x0007_0004`).
@@ -18,7 +21,7 @@ pub fn usage_to_keysym(usage: u32) -> Option<u32> {
         0x1e..=0x26 => u32::from(b'1') + (u - 0x1e),
         0x27 => u32::from(b'0'),
         0x28 => XK_RETURN,
-        0x29 => 0xff1b, // Escape
+        0x29 => XK_ESCAPE,
         0x2a => XK_BACKSPACE,
         0x2b => XK_TAB,
         0x2c => 0x20, // space
@@ -42,7 +45,7 @@ pub fn usage_to_keysym(usage: u32) -> Option<u32> {
         0x49 => 0xff63,                     // Insert
         0x4a => 0xff50,                     // Home
         0x4b => 0xff55,                     // Page_Up
-        0x4c => 0xffff,                     // Delete
+        0x4c => XK_DELETE,
         0x4d => 0xff57,                     // End
         0x4e => 0xff56,                     // Page_Down
         0x4f => 0xff53,                     // Right
@@ -75,21 +78,52 @@ pub fn usage_to_keysym(usage: u32) -> Option<u32> {
     Some(sym)
 }
 
-/// The keysym that types `c`: Latin-1 directly, other Unicode as `0x0100_0000 | code point`.
-pub fn char_to_keysym(c: char) -> u32 {
-    match c {
+/// The keysym that types `c`: Latin-1 directly, other Unicode as
+/// `0x0100_0000 | code point`. The control characters with a key of their
+/// own (Backspace, Tab, Return, Escape, Delete) map to it, as X11 does;
+/// other control characters have no key and give `None`.
+pub fn char_to_keysym(c: char) -> Option<u32> {
+    let cp = u32::from(c);
+    let sym = match c {
         '\n' | '\r' => XK_RETURN,
         '\t' => XK_TAB,
         '\u{8}' => XK_BACKSPACE,
-        _ => {
-            let cp = u32::from(c);
-            if (0x20..=0x7e).contains(&cp) || (0xa0..=0xff).contains(&cp) {
-                cp
-            } else {
-                0x0100_0000 | cp
-            }
+        '\u{1b}' => XK_ESCAPE,
+        '\u{7f}' => XK_DELETE,
+        _ if cp < 0x20 || (0x80..0xa0).contains(&cp) => return None,
+        _ if cp <= 0xff => cp,
+        _ => 0x0100_0000 | cp,
+    };
+    Some(sym)
+}
+
+/// Whether typing `c` on a US keyboard takes Shift: capitals and the
+/// shifted symbols. Servers that turn keysyms back into key presses (Apple's
+/// among them) type the unshifted key without it.
+pub fn needs_shift(c: char) -> bool {
+    c.is_ascii_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(c)
+}
+
+/// The key events that type `text` from a software keyboard: each character
+/// pressed and released, inside a Shift press when it needs one. Control
+/// characters with no key are skipped.
+pub fn text_keys(text: &str) -> Vec<(bool, u32)> {
+    let mut keys = Vec::with_capacity(text.len() * 2);
+    for c in text.chars() {
+        let Some(sym) = char_to_keysym(c) else {
+            continue;
+        };
+        let shift = needs_shift(c);
+        if shift {
+            keys.push((true, XK_SHIFT_L));
+        }
+        keys.push((true, sym));
+        keys.push((false, sym));
+        if shift {
+            keys.push((false, XK_SHIFT_L));
         }
     }
+    keys
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,10 +235,45 @@ mod tests {
 
     #[test]
     fn characters_map_to_keysyms() {
-        assert_eq!(char_to_keysym('A'), 0x41);
-        assert_eq!(char_to_keysym('é'), 0xe9);
-        assert_eq!(char_to_keysym('€'), 0x0100_20ac);
-        assert_eq!(char_to_keysym('\n'), XK_RETURN);
+        assert_eq!(char_to_keysym('A'), Some(0x41));
+        assert_eq!(char_to_keysym('é'), Some(0xe9));
+        assert_eq!(char_to_keysym('€'), Some(0x0100_20ac));
+        assert_eq!(char_to_keysym('\n'), Some(XK_RETURN));
+    }
+
+    #[test]
+    fn control_characters_use_their_keys_or_none() {
+        assert_eq!(char_to_keysym('\u{1b}'), Some(XK_ESCAPE));
+        assert_eq!(char_to_keysym('\u{7f}'), Some(XK_DELETE));
+        assert_eq!(char_to_keysym('\u{8}'), Some(XK_BACKSPACE));
+        assert_eq!(char_to_keysym('\u{0}'), None);
+        assert_eq!(char_to_keysym('\u{3}'), None);
+        assert_eq!(char_to_keysym('\u{85}'), None, "C1 controls too");
+        assert_eq!(char_to_keysym('\u{a0}'), Some(0xa0));
+    }
+
+    #[test]
+    fn text_holds_shift_only_where_needed() {
+        assert_eq!(
+            text_keys("aB!"),
+            vec![
+                (true, 0x61),
+                (false, 0x61),
+                (true, XK_SHIFT_L),
+                (true, 0x42),
+                (false, 0x42),
+                (false, XK_SHIFT_L),
+                (true, XK_SHIFT_L),
+                (true, 0x21),
+                (false, 0x21),
+                (false, XK_SHIFT_L),
+            ]
+        );
+        assert_eq!(
+            text_keys("é\u{3}1"),
+            vec![(true, 0xe9), (false, 0xe9), (true, 0x31), (false, 0x31)],
+            "no Shift outside US ASCII; no key for ^C"
+        );
     }
 
     #[test]

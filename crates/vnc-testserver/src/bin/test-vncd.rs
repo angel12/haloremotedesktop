@@ -2,8 +2,15 @@
 //! `test-vncd [--port N] [--apple]` (default 5959, clear of macOS Screen Sharing on 5900). Listens on 127.0.0.1 only.
 //! Screen Sharing sign-in: user `halo`, password `halo-test`; VNC password `halotest`.
 //! Shows a generated test pattern; logs nothing from any real screen.
+//!
+//! The next port up (5960 by default) is the log port: each connection to it
+//! gets the keys, pointer events and clipboard text clients have sent so far (see
+//! `VncLog::report`), then the server closes it.
 
 use halo_vnc_testserver::{TestVncConfig, TestVncServer};
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() {
@@ -26,9 +33,24 @@ async fn main() {
             other => panic!("unknown argument {other}"),
         }
     }
-    let server = TestVncServer::start_on(&format!("127.0.0.1:{port}"), config)
+    let server = Arc::new(
+        TestVncServer::start_on(&format!("127.0.0.1:{port}"), config)
+            .await
+            .expect("bind the test port"),
+    );
+    let log_port = server.port() + 1;
+    let logs = TcpListener::bind(("127.0.0.1", log_port))
         .await
-        .expect("bind the test port");
-    println!("test-vncd listening on 127.0.0.1:{}", server.port());
-    std::future::pending::<()>().await;
+        .expect("bind the log port");
+    println!(
+        "test-vncd listening on 127.0.0.1:{}, log on {log_port}",
+        server.port()
+    );
+    while let Ok((mut stream, _)) = logs.accept().await {
+        let report = server.log().report();
+        tokio::spawn(async move {
+            let _ = stream.write_all(report.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+    }
 }

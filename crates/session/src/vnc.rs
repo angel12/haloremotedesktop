@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use halo_framebuffer::Framebuffer;
 use halo_proto_vnc::client::MAX_DIMENSION;
-use halo_proto_vnc::input::{char_to_keysym, usage_to_keysym, ScrollAccumulator};
+use halo_proto_vnc::input::{text_keys, usage_to_keysym, ScrollAccumulator};
 use halo_proto_vnc::messages::{SEC_ARD, SEC_NONE, SEC_VNC};
 use halo_proto_vnc::{connect, Authed, ConnectParams, Handshake, VncError, VncEvent};
 use zeroize::Zeroizing;
@@ -463,10 +463,8 @@ impl Writer for VncSessionWriter {
                 }
             }
             InputEvent::Text { text } => {
-                for c in text.chars() {
-                    let sym = char_to_keysym(c);
-                    w.key(true, sym);
-                    w.key(false, sym);
+                for (down, sym) in text_keys(&text) {
+                    w.key(down, sym);
                 }
             }
             InputEvent::PointerMove { x, y } => {
