@@ -4,13 +4,22 @@ import AppKit
 #endif
 
 /// The graphical session's controls: display mode (with Save as Connection
-/// Default), full screen and the view-only lock. Send keys, Paste to remote,
-/// and the keyboard and trackpad buttons join them in Plan D3.
+/// Default), Send Keys, Paste to Remote, the keyboard and trackpad/touch
+/// buttons (iOS), full screen and the view-only lock. A view-only session
+/// gets no input controls.
 struct SessionToolbarItems: View {
     let tab: SessionTab
 
     var body: some View {
         DisplayModeMenu(tab: tab)
+        if !tab.viewOnly {
+            SendKeysMenu(tab: tab)
+            if tab.sendsClipboard { PasteToRemoteButton(tab: tab) }
+            #if os(iOS)
+            KeyboardButton(tab: tab)
+            TouchModeButton(tab: tab)
+            #endif
+        }
         FullScreenButton()
         if tab.viewOnly {
             Image(systemName: "lock.fill")
@@ -21,6 +30,76 @@ struct SessionToolbarItems: View {
         }
     }
 }
+
+/// Shortcuts the local system keeps for itself, sent to the remote.
+struct SendKeysMenu: View {
+    let tab: SessionTab
+
+    var body: some View {
+        Menu {
+            ForEach(KeyCombo.sendKeys) { combo in
+                Button(combo.title) { tab.graphics?.send(combo) }
+            }
+            Menu("Function Keys") {
+                ForEach(KeyCombo.functionKeys) { combo in
+                    Button(combo.title) { tab.graphics?.send(combo) }
+                }
+            }
+        } label: {
+            Label("Send Keys", systemImage: "command")
+        }
+        .help("Send Keys")
+        .accessibilityIdentifier("sendKeys")
+    }
+}
+
+/// Sends the pasteboard's text to the remote clipboard. A system paste
+/// button, so iOS doesn't ask before Halo reads the pasteboard.
+struct PasteToRemoteButton: View {
+    let tab: SessionTab
+
+    var body: some View {
+        PasteButton(payloadType: String.self) { strings in
+            let text = strings.joined(separator: "\n")
+            Task { @MainActor in tab.graphics?.pasteToRemote(text) }
+        }
+        .help("Paste to Remote")
+        .accessibilityIdentifier("pasteToRemote")
+    }
+}
+
+#if os(iOS)
+/// Shows or hides the software keyboard (and its extra keys).
+struct KeyboardButton: View {
+    let tab: SessionTab
+
+    var body: some View {
+        Button {
+            tab.graphics?.toggleKeyboard()
+        } label: {
+            Label("Keyboard", systemImage: tab.hasKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
+        }
+        .accessibilityValue(tab.hasKeyboard ? "shown" : "hidden")
+        .accessibilityIdentifier("keyboardButton")
+    }
+}
+
+/// Switches between trackpad and direct touch.
+struct TouchModeButton: View {
+    @Bindable var tab: SessionTab
+
+    var body: some View {
+        Button {
+            tab.touchMode = tab.touchMode == .trackpad ? .direct : .trackpad
+        } label: {
+            Label(tab.touchMode.title, systemImage: tab.touchMode == .trackpad
+                  ? "rectangle.and.hand.point.up.left" : "hand.point.up.left")
+        }
+        .accessibilityValue(tab.touchMode.title)
+        .accessibilityIdentifier("touchMode")
+    }
+}
+#endif
 
 struct DisplayModeMenu: View {
     @Environment(SessionStore.self) private var sessions
@@ -42,6 +121,7 @@ struct DisplayModeMenu: View {
             Label("Display", systemImage: tab.displayMode == .smartSizing
                   ? "arrow.down.right.and.arrow.up.left" : "1.magnifyingglass")
         }
+        .accessibilityValue(tab.displayMode.title)
         .accessibilityIdentifier("displayMode")
     }
 }

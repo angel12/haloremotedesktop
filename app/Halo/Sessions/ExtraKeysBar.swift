@@ -71,23 +71,24 @@ final class ExtraKeysBar: UIInputView {
     private func rebuild() {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         if secondPage {
-            for key in ExtraKey.secondPage { stack.addArrangedSubview(button(key.title, key.accessibilityLabel) { [weak self] in self?.send(key) }) }
+            for key in ExtraKey.secondPage { stack.addArrangedSubview(Self.button(key.title, key.accessibilityLabel) { [weak self] in self?.send(key) }) }
         } else {
-            stack.addArrangedSubview(button("esc", "Escape") { [weak self] in self?.send(.esc) })
-            stack.addArrangedSubview(modifierButton("ctrl", "Control", ctrl) { [weak self] in self?.ctrl = (self?.ctrl ?? .off).next })
-            stack.addArrangedSubview(modifierButton("alt", "Alt", alt) { [weak self] in self?.alt = (self?.alt ?? .off).next })
+            stack.addArrangedSubview(Self.button("esc", "Escape") { [weak self] in self?.send(.esc) })
+            stack.addArrangedSubview(Self.modifierButton("ctrl", "Control", ctrl) { [weak self] in self?.ctrl = (self?.ctrl ?? .off).next })
+            stack.addArrangedSubview(Self.modifierButton("alt", "Alt", alt) { [weak self] in self?.alt = (self?.alt ?? .off).next })
             for key in ExtraKey.firstPage where key != .esc {
-                stack.addArrangedSubview(button(key.title, key.accessibilityLabel) { [weak self] in self?.send(key) })
+                stack.addArrangedSubview(Self.button(key.title, key.accessibilityLabel) { [weak self] in self?.send(key) })
             }
         }
-        stack.addArrangedSubview(button(secondPage ? "abc" : "fn", secondPage ? "Main keys" : "More keys") { [weak self] in
+        stack.addArrangedSubview(Self.button(secondPage ? "abc" : "fn", secondPage ? "Main keys" : "More keys") { [weak self] in
             guard let self else { return }
             secondPage.toggle()
             rebuild()
         })
     }
 
-    private func button(_ title: String, _ label: String, action: @escaping () -> Void) -> UIButton {
+    /// A key on an extra keys row (this one, or a remote screen's).
+    static func button(_ title: String, _ label: String, action: @escaping () -> Void) -> UIButton {
         var config = UIButton.Configuration.gray()
         config.title = title
         config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 2)
@@ -105,9 +106,9 @@ final class ExtraKeysBar: UIInputView {
         return b
     }
 
-    private func modifierButton(_ title: String, _ label: String, _ state: StickyState,
-                                action: @escaping () -> Void) -> UIButton {
-        let b = button(title, label, action: action)
+    static func modifierButton(_ title: String, _ label: String, _ state: StickyState,
+                               action: @escaping () -> Void) -> UIButton {
+        let b = Self.button(title, label, action: action)
         b.configuration?.baseBackgroundColor = switch state {
         case .off: nil
         case .latched: .systemBlue.withAlphaComponent(0.4)

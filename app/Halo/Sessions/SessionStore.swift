@@ -109,6 +109,7 @@ final class SessionStore {
                 let settings = GraphicalSettings(model: model)
                 graphics.update(settings: settings)
                 tab.viewOnly = settings.viewOnly
+                tab.sendsClipboard = settings.clipboard
                 tab.attach(.graphical(try core.openGraphical(endpointId: tab.endpointId)))
             } else if let terminal = tab.terminal {
                 terminal.update(appearance: TerminalAppearance(model: model))
@@ -138,6 +139,14 @@ final class SessionStore {
         tab.onBell = { [weak self, weak tab] in
             guard let self, let tab, tab.id != self.selectedId else { return }
             tab.bell = true
+        }
+        tab.isFront = { [weak self, weak tab] in
+            guard let self, let tab, tab.id == self.selectedId else { return false }
+            #if os(iOS)
+            return UIApplication.shared.applicationState == .active
+            #else
+            return true
+            #endif
         }
         return tab
     }

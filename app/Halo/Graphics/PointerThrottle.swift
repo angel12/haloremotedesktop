@@ -21,6 +21,12 @@ struct PointerThrottle {
         return nil
     }
 
+    /// A move with no hurry (the iOS cursor appearing in the middle): it waits
+    /// for the next tick, or for a newer move, button or scroll.
+    mutating func queue(_ point: PixelPoint) {
+        pending = point
+    }
+
     /// From the display tick: the waiting move, once its time has come.
     mutating func due(at now: TimeInterval) -> PixelPoint? {
         guard let p = pending, now - lastSent >= Self.interval else { return nil }

@@ -30,6 +30,16 @@ final class SessionTab: Identifiable {
     }
     /// Graphical tabs: the VNC connection is view-only (the toolbar shows a lock).
     var viewOnly = false
+    /// Graphical tabs: the connection's clipboard setting (Paste to Remote shows when on).
+    var sendsClipboard = true
+    /// Graphical tabs on iPhone and iPad: trackpad or direct touch (the toolbar switches it).
+    var touchMode: TouchMode = .trackpad {
+        didSet { graphics?.touchMode = touchMode }
+    }
+    /// Mac: keys just started going to the remote; the view says how to get them back.
+    var keyboardHint = false
+    /// Graphical tabs: the screen has the keyboard (iOS: the software keyboard is up).
+    var hasKeyboard = false
 
     /// SSH tabs.
     @ObservationIgnored let terminal: TerminalController?
@@ -39,6 +49,8 @@ final class SessionTab: Identifiable {
     @ObservationIgnored private var pump: Task<Void, Never>?
     /// The store decides whether a bell marks the tab (only when it isn't selected).
     @ObservationIgnored var onBell: (() -> Void)?
+    /// Whether the tab is the one on screen (iOS takes the remote's clipboard only then).
+    @ObservationIgnored var isFront: () -> Bool = { true }
 
     var title: String { "\(hostName) · \(protocolTitle)" }
 
@@ -80,11 +92,15 @@ final class SessionTab: Identifiable {
         protocolTitle = tag.title
         displayMode = settings.scaling
         viewOnly = settings.viewOnly
+        sendsClipboard = settings.clipboard
         terminal = nil
         let graphics = GraphicalController(settings: settings)
         self.graphics = graphics
         graphics.onInput = { [weak self] event in self?.graphical?.input(event: event) }
         graphics.onRequestSize = { [weak self] w, h in self?.graphical?.requestSize(width: w, height: h) }
+        graphics.onClipboard = { [weak self] text in self?.graphical?.sendClipboard(text: text) }
+        graphics.onCaptureStarted = { [weak self] in self?.keyboardHint = true }
+        graphics.onKeyboardChanged = { [weak self] focused in self?.hasKeyboard = focused }
     }
 
     private var ssh: SshSession? {
@@ -157,8 +173,8 @@ final class SessionTab: Identifiable {
             // An empty shape hides the cursor.
             graphics?.setCursor(RemoteCursor(width: width, height: height, hotspotX: hotspotX,
                                              hotspotY: hotspotY, rgba: rgba))
-        case .clipboard:
-            break // Clipboard sync comes with Plan D3.
+        case .clipboard(let text):
+            graphics?.remoteClipboard(text, isFront: isFront())
         case .bell:
             onBell?()
         case .closed(let reason):

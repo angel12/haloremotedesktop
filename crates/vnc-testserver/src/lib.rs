@@ -64,6 +64,26 @@ pub struct VncLog {
     pub updates_sent: u32,
 }
 
+impl VncLog {
+    /// What `test-vncd` reports on its log port for UI tests: one line per
+    /// key event (`key <1 down|0 up> <keysym in hex>`), per pointer event
+    /// (`ptr <button mask> <x> <y>`) and per clipboard text (`cut <text>`,
+    /// with line breaks shown as `\n`).
+    pub fn report(&self) -> String {
+        let mut out = String::new();
+        for (down, sym) in &self.keys {
+            out.push_str(&format!("key {} {sym:x}\n", u8::from(*down)));
+        }
+        for (mask, x, y) in &self.pointer {
+            out.push_str(&format!("ptr {mask} {x} {y}\n"));
+        }
+        for text in &self.cut_text {
+            out.push_str(&format!("cut {}\n", text.replace('\n', "\\n")));
+        }
+        out
+    }
+}
+
 /// The test pattern: B = x, G = y, R = x ^ y (low bytes), as BGRX.
 pub fn pattern(w: u16, h: u16) -> Vec<u8> {
     let mut px = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
@@ -484,4 +504,23 @@ async fn writer(
         ext_status = None;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_report_lists_keys_and_clipboard_text() {
+        let log = VncLog {
+            keys: vec![(true, 0xffe1), (false, 0x41)],
+            pointer: vec![(1, 30, 40)],
+            cut_text: vec!["two\nlines".into()],
+            ..VncLog::default()
+        };
+        assert_eq!(
+            log.report(),
+            "key 1 ffe1\nkey 0 41\nptr 1 30 40\ncut two\\nlines\n"
+        );
+    }
 }

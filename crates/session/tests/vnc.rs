@@ -339,7 +339,7 @@ async fn input_becomes_keysyms_and_pointer_events() {
         usage: 0xE3,
         down: true,
     }); // ⌘ → Super_L
-    h.input(InputEvent::Text { text: "é".into() });
+    h.input(InputEvent::Text { text: "éA".into() });
     h.input(InputEvent::PointerMove { x: 30, y: 40 });
     h.input(InputEvent::Button {
         button: MouseButton::Left,
@@ -355,7 +355,16 @@ async fn input_becomes_keysyms_and_pointer_events() {
     let log = server.log();
     assert_eq!(
         log.keys,
-        vec![(true, 0x61), (true, 0xffeb), (true, 0xe9), (false, 0xe9)]
+        vec![
+            (true, 0x61),
+            (true, 0xffeb),
+            (true, 0xe9),
+            (false, 0xe9),
+            (true, 0xffe1),
+            (true, 0x41),
+            (false, 0x41),
+            (false, 0xffe1)
+        ]
     );
     assert_eq!(
         log.pointer,

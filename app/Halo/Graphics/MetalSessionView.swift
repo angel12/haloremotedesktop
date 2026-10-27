@@ -2,20 +2,28 @@ import MetalKit
 #if os(macOS)
 import AppKit
 #else
+import GameController
 import UIKit
 #endif
 
 /// The view a graphical tab draws into. It doesn't draw on its own
 /// (`isPaused`): while it's in a window, its display link calls `onTick`,
 /// and the controller asks for a frame only when something changed. It turns
-/// mouse and gesture input into calls on the controller; positions are in
-/// drawable pixels from the top left.
+/// keyboard, mouse and gesture input into calls on the controller; positions
+/// are in drawable pixels from the top left.
 final class MetalSessionView: MTKView {
     var onTick: ((TimeInterval) -> Void)?
     var onDraw: ((MetalSessionView) -> Void)?
     var onResize: ((CGSize) -> Void)?
-    #if os(macOS)
+    /// The view gained or lost the keyboard.
+    var onFocus: ((Bool) -> Void)?
+    /// Whether keys go to the remote now (the controller decides).
+    var capturesKeys: () -> Bool = { false }
+    /// The pointer's position: the Mac's mouse, an iPad's trackpad or mouse.
     var onPointer: ((CGPoint) -> Void)?
+    #if os(macOS)
+    /// A key event: the Mac key code, its kind and the raw modifier flags.
+    var onKey: ((UInt16, MacKeyKind, UInt) -> Void)?
     var onPointerExit: (() -> Void)?
     var onButton: ((MouseButton, Bool) -> Void)?
     var onScroll: ((CGFloat, CGFloat) -> Void)?
@@ -29,10 +37,34 @@ final class MetalSessionView: MTKView {
         }
     }
     private static let blankCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
+    private var keyMonitor: Any?
+    private var windowObservers: [NSObjectProtocol] = []
     #else
-    var onPan: ((CGFloat, CGFloat) -> Void)?
     var onPinch: ((CGFloat, CGPoint) -> Void)?
     var onResetZoom: (() -> Void)?
+    /// A tap: where (pixels), which button, and pixels per point.
+    var onTap: ((CGPoint, MouseButton, CGFloat) -> Void)?
+    /// A long press starting (true) or ending, and where.
+    var onPress: ((Bool, CGPoint) -> Void)?
+    /// The finger moving during a long press: where (pixels), how far (points), over how long, pixels per point.
+    var onDrag: ((CGPoint, CGFloat, CGFloat, TimeInterval, CGFloat) -> Void)?
+    /// One finger moving: how far (points), over how long, pixels per point.
+    var onOneFingerDrag: ((CGFloat, CGFloat, TimeInterval, CGFloat) -> Void)?
+    /// Two fingers, a trackpad or a mouse wheel scrolling: points, positive down and right.
+    var onScrollRemote: ((CGFloat, CGFloat) -> Void)?
+    /// A hardware key (a HID usage) went down or up.
+    var onKey: ((UInt32, Bool) -> Void)?
+    /// Text from the software keyboard.
+    var onText: ((String) -> Void)?
+    /// A key the software keyboard pressed and released (⌫).
+    var onKeyTap: ((UInt32) -> Void)?
+    /// ⌘V on a hardware keyboard.
+    var onPaste: (() -> Void)?
+    /// The extra keys row, shown above the software keyboard.
+    var keysBar: UIView?
+    private var lastMove: TimeInterval = 0
+    private var lastDrag: (point: CGPoint, time: TimeInterval)?
+    private var keyboardObservers: [NSObjectProtocol] = []
     #endif
 
     private var link: CADisplayLink?
@@ -52,6 +84,21 @@ final class MetalSessionView: MTKView {
         accessibilityIdentifier = "graphicalSession"
         isMultipleTouchEnabled = true
         addGestures()
+        let center = NotificationCenter.default
+        for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
+            keyboardObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reloadInputViews() }
+            })
+        }
+        // Switching apps takes the keyboard away: keys still held are let go.
+        for (name, focused) in [(UIApplication.willResignActiveNotification, false),
+                                (UIApplication.didBecomeActiveNotification, true)] {
+            keyboardObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if let self, self.isFirstResponder { self.onFocus?(focused) }
+                }
+            })
+        }
         #endif
     }
 
@@ -59,6 +106,12 @@ final class MetalSessionView: MTKView {
     required init(coder: NSCoder) {
         fatalError("not used from storyboards")
     }
+
+    #if os(macOS)
+    isolated deinit {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+    }
+    #endif
 
     // MARK: Display link: runs only while the view is on screen
 
@@ -90,7 +143,85 @@ final class MetalSessionView: MTKView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateDisplayLink()
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+        windowObservers = []
+        guard let window else {
+            if let monitor = keyMonitor {
+                NSEvent.removeMonitor(monitor)
+                keyMonitor = nil
+            }
+            onFocus?(false)
+            return
+        }
+        // Switching apps or windows (⌘Tab included) takes the keyboard away:
+        // keys still held on the remote are let go.
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated { self?.focusMayHaveChanged() }
+            })
+        }
     }
+
+    // MARK: Keyboard: while the view has focus, every key goes to the remote
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { focusMayHaveChanged(firstResponder: true) }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { focusMayHaveChanged(firstResponder: false) }
+        return ok
+    }
+
+    private func focusMayHaveChanged(firstResponder: Bool? = nil) {
+        let focused = (firstResponder ?? (window?.firstResponder === self)) && window?.isKeyWindow == true
+        if focused, keyMonitor == nil {
+            // A local monitor sees key events before the menus do, so ⌘Q,
+            // ⌘W and the rest reach the remote too.
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) {
+                [weak self] event in
+                let kind: MacKeyKind = switch event.type {
+                case .keyDown: .down
+                case .keyUp: .up
+                default: .flagsChanged
+                }
+                let (window, code, flags) = (event.windowNumber, event.keyCode, event.modifierFlags.rawValue)
+                let captured = MainActor.assumeIsolated {
+                    self?.capture(window: window, code: code, kind: kind, flags: flags) == true
+                }
+                return captured ? nil : event
+            }
+        } else if !focused, let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        onFocus?(focused)
+    }
+
+    /// Sends a key event to the remote when keys are captured; true if it did.
+    private func capture(window number: Int, code: UInt16, kind: MacKeyKind, flags: UInt) -> Bool {
+        guard let window, window.windowNumber == number, window.firstResponder === self, capturesKeys() else {
+            return false
+        }
+        onKey?(code, kind, flags)
+        return true
+    }
+
+    /// The ⌃⌥⌘ chord: the window takes the keyboard back.
+    func releaseKeyboard() {
+        if window?.firstResponder === self { window?.makeFirstResponder(nil) }
+    }
+
+    // Keys that aren't captured (not connected, view-only) go nowhere, without a beep.
+    override func keyDown(with event: NSEvent) {}
+    override func keyUp(with event: NSEvent) {}
+    override func flagsChanged(with event: NSEvent) {}
+
+    func toggleKeyboard() {}
 
     // MARK: Mouse
 
@@ -164,41 +295,207 @@ final class MetalSessionView: MTKView {
         updateDisplayLink()
     }
 
-    // MARK: Gestures (touch input to the remote comes with Plan D3)
+    // MARK: Gestures
 
     private func addGestures() {
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
-        pan.minimumNumberOfTouches = 2
-        pan.maximumNumberOfTouches = 2
-        addGestureRecognizer(pan)
         let reset = UITapGestureRecognizer(target: self, action: #selector(doubleTapped))
         reset.numberOfTouchesRequired = 2
         reset.numberOfTapsRequired = 2
         addGestureRecognizer(reset)
+        let rightClick = UITapGestureRecognizer(target: self, action: #selector(twoFingerTapped(_:)))
+        rightClick.numberOfTouchesRequired = 2
+        rightClick.require(toFail: reset)
+        addGestureRecognizer(rightClick)
+        let click = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        addGestureRecognizer(click)
+        let press = UILongPressGestureRecognizer(target: self, action: #selector(pressed(_:)))
+        press.minimumPressDuration = 0.35
+        addGestureRecognizer(press)
+        let move = UIPanGestureRecognizer(target: self, action: #selector(oneFingerPanned(_:)))
+        move.maximumNumberOfTouches = 1
+        addGestureRecognizer(move)
+        let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
+        scroll.minimumNumberOfTouches = 2
+        scroll.maximumNumberOfTouches = 2
+        addGestureRecognizer(scroll)
+        // An iPad's trackpad or mouse: its wheel and two-finger scrolls, and the pointer.
+        let wheel = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
+        wheel.allowedScrollTypesMask = .all
+        wheel.allowedTouchTypes = []
+        addGestureRecognizer(wheel)
+        addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:))))
     }
 
     private var scale: CGFloat { window?.screen.scale ?? contentScaleFactor }
 
-    @objc private func pinched(_ g: UIPinchGestureRecognizer) {
-        guard g.state == .changed else { return }
+    private func pixels(_ g: UIGestureRecognizer) -> CGPoint {
         let p = g.location(in: self)
-        onPinch?(g.scale, CGPoint(x: p.x * scale, y: p.y * scale))
-        g.scale = 1
+        return CGPoint(x: p.x * scale, y: p.y * scale)
     }
 
-    @objc private func panned(_ g: UIPanGestureRecognizer) {
+    @objc private func pinched(_ g: UIPinchGestureRecognizer) {
         guard g.state == .changed else { return }
-        let t = g.translation(in: self)
-        onPan?(t.x * scale, t.y * scale)
-        g.setTranslation(.zero, in: self)
+        onPinch?(g.scale, pixels(g))
+        g.scale = 1
     }
 
     @objc private func doubleTapped() {
         onResetZoom?()
     }
+
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        onTap?(pixels(g), .left, scale)
+    }
+
+    @objc private func twoFingerTapped(_ g: UITapGestureRecognizer) {
+        onTap?(pixels(g), .right, scale)
+    }
+
+    @objc private func pressed(_ g: UILongPressGestureRecognizer) {
+        let now = CACurrentMediaTime()
+        switch g.state {
+        case .began:
+            lastDrag = (g.location(in: self), now)
+            onPress?(true, pixels(g))
+        case .changed:
+            let p = g.location(in: self)
+            if let last = lastDrag {
+                onDrag?(pixels(g), p.x - last.point.x, p.y - last.point.y, now - last.time, scale)
+            }
+            lastDrag = (p, now)
+        case .ended, .cancelled, .failed:
+            lastDrag = nil
+            onPress?(false, pixels(g))
+        default:
+            break
+        }
+    }
+
+    @objc private func oneFingerPanned(_ g: UIPanGestureRecognizer) {
+        let now = CACurrentMediaTime()
+        if g.state == .began { lastMove = now }
+        guard g.state == .changed else { return }
+        let t = g.translation(in: self)
+        onOneFingerDrag?(t.x, t.y, now - lastMove, scale)
+        lastMove = now
+        g.setTranslation(.zero, in: self)
+    }
+
+    @objc private func scrolled(_ g: UIPanGestureRecognizer) {
+        guard g.state == .changed else { return }
+        let t = g.translation(in: self)
+        // Fingers moving up scroll the content up: the remote scrolls down.
+        onScrollRemote?(-t.x, -t.y)
+        g.setTranslation(.zero, in: self)
+    }
+
+    @objc private func hovered(_ g: UIHoverGestureRecognizer) {
+        guard g.state == .began || g.state == .changed else { return }
+        onPointer?(pixels(g))
+    }
+
+    // MARK: Keyboard
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var inputAccessoryView: UIView? {
+        GCKeyboard.coalesced == nil ? keysBar : nil
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onFocus?(true) }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { onFocus?(false) }
+        return ok
+    }
+
+    /// The toolbar's keyboard button.
+    func toggleKeyboard() {
+        if isFirstResponder {
+            _ = resignFirstResponder()
+        } else {
+            _ = becomeFirstResponder()
+        }
+    }
+
+    /// The ⌃⌥⌘ chord on a hardware keyboard.
+    func releaseKeyboard() {
+        if isFirstResponder { _ = resignFirstResponder() }
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        var rest = Set<UIPress>()
+        for press in presses {
+            guard let key = press.key, capturesKeys() else {
+                rest.insert(press)
+                continue
+            }
+            // Every key goes to the remote; `paste(_:)` is the clipboard path for ⌘V
+            // (if UIKit calls it, the V press isn't delivered here).
+            onKey?(UInt32(key.keyCode.rawValue), true)
+        }
+        if !rest.isEmpty { super.pressesBegan(rest, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        release(presses, with: event, super.pressesEnded)
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        release(presses, with: event, super.pressesCancelled)
+    }
+
+    private func release(_ presses: Set<UIPress>, with event: UIPressesEvent?,
+                         _ next: (Set<UIPress>, UIPressesEvent?) -> Void) {
+        var rest = Set<UIPress>()
+        for press in presses {
+            guard let key = press.key, capturesKeys() else {
+                rest.insert(press)
+                continue
+            }
+            onKey?(UInt32(key.keyCode.rawValue), false)
+        }
+        if !rest.isEmpty { next(rest, event) }
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)) { return capturesKeys() }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        onPaste?()
+    }
+
+    // The software keyboard types plain text: no corrections or smart punctuation.
+    var autocorrectionType: UITextAutocorrectionType = .no
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    var spellCheckingType: UITextSpellCheckingType = .no
+    var smartQuotesType: UITextSmartQuotesType = .no
+    var smartDashesType: UITextSmartDashesType = .no
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
     #endif
 }
+
+#if os(iOS)
+extension MetalSessionView: UIKeyInput {
+    var hasText: Bool { true }
+
+    func insertText(_ text: String) {
+        onText?(text)
+    }
+
+    func deleteBackward() {
+        onKeyTap?(HIDUsage.deleteBackward)
+    }
+}
+#endif
 
 extension MetalSessionView: MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {

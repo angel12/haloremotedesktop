@@ -4,8 +4,9 @@ import MetalKit
 
 /// Owns one graphical tab's view, renderer and display state for the tab's
 /// whole life (like `TerminalController`), so the last frame survives tab
-/// switches and reconnects. Turns ticks into uploads and draws, pointer input
-/// into `InputEvent`s, and view sizes into size requests.
+/// switches and reconnects. Turns ticks into uploads and draws; keys, pointer
+/// and touch input into `InputEvent`s; the clipboard into text for the remote;
+/// and view sizes into size requests.
 @MainActor
 final class GraphicalController {
     let view: MetalSessionView
@@ -15,7 +16,12 @@ final class GraphicalController {
     /// Whether the session is connected. Off, the system cursor shows and the
     /// Metal cursor doesn't draw (over the status overlay there's no remote pointer).
     var live = false {
-        didSet { if live != oldValue { cursorChanged() } }
+        didSet {
+            if live != oldValue {
+                cursorChanged()
+                updateCapture()
+            }
+        }
     }
     /// A session's framebuffer is attached, so a dropped texture can be uploaded again.
     var hasSource: Bool { source != nil }
@@ -34,10 +40,42 @@ final class GraphicalController {
     private(set) var lastRequestedSize: PixelPoint?
     private var askedFirstSize = false
 
+    /// The view has the keyboard: it's first responder (and, on the Mac, its window is key).
+    private(set) var hasFocus = false
+    /// Keys go to the remote: focused, connected and not view-only.
+    private(set) var capturing = false
+    private var keys = HeldKeys()
+    /// The extra keys row's ⌃, ⌥ and ⌘ (iOS).
+    var sticky = StickyModifiers() {
+        didSet { if sticky != oldValue { onStickyChanged?() } }
+    }
+    /// iPhone and iPad: trackpad or direct touch (the toolbar switches it).
+    var touchMode: TouchMode = .trackpad
+    /// The trackpad cursor in desktop pixels, kept fractional so slow moves add up.
+    private var trackpadAt: CGPoint?
+    private var clipboard = ClipboardSync.platform
+    /// The last text this controller sent to the remote clipboard.
+    private var lastSentText: String?
+    private var lastClipboardCheck: TimeInterval = -.infinity
+    /// Where the clipboard sync reads and writes; tests swap in a fake.
+    var pasteboard: PasteboardAccess = SystemPasteboard.shared
+
     /// Keyboard and pointer input for the session.
     var onInput: ((InputEvent) -> Void)?
     /// Asks the remote desktop for a size in pixels.
     var onRequestSize: ((UInt32, UInt32) -> Void)?
+    /// Text for the remote clipboard.
+    var onClipboard: ((String) -> Void)?
+    /// Keys started going to the remote (the Mac shows how to get them back).
+    var onCaptureStarted: (() -> Void)?
+    /// The view gained or lost the keyboard (iOS: the keyboard button shows it).
+    var onKeyboardChanged: ((Bool) -> Void)?
+    var onStickyChanged: (() -> Void)?
+
+    /// How often the Mac looks at the pasteboard while the screen has focus.
+    static let clipboardInterval: TimeInterval = 0.5
+    /// How close, in points, the trackpad cursor gets to an edge before the view pans.
+    static let edgeMargin: CGFloat = 40
 
     /// How long the view's size must stay put before the remote is asked to match it.
     static let resizeDelay: Duration = .milliseconds(500)
@@ -52,6 +90,7 @@ final class GraphicalController {
 
     init(settings: GraphicalSettings) {
         self.settings = settings
+        clipboard.enabled = settings.clipboard && !settings.viewOnly
         renderer = FrameRenderer()
         view = MetalSessionView(device: renderer?.device)
         geometry.mode = settings.scaling
@@ -59,8 +98,11 @@ final class GraphicalController {
         view.onTick = { [weak self] now in self?.tick(now: now) }
         view.onDraw = { [weak self] view in self?.draw(in: view) }
         view.onResize = { [weak self] size in self?.viewResized(pixels: size) }
-        #if os(macOS)
+        view.onFocus = { [weak self] focused in self?.focusChanged(focused) }
+        view.capturesKeys = { [weak self] in self?.capturing ?? false }
         view.onPointer = { [weak self] p in self?.pointerMoved(to: p, at: ProcessInfo.processInfo.systemUptime) }
+        #if os(macOS)
+        view.onKey = { [weak self] code, kind, flags in self?.macKey(code: code, kind: kind, flags: flags) }
         view.onPointerExit = { [weak self] in self?.pointerExited() }
         view.onButton = { [weak self] b, down in self?.button(b, down: down, at: ProcessInfo.processInfo.systemUptime) }
         view.onScroll = { [weak self] dx, dy in self?.scroll(dx: dx, dy: dy, at: ProcessInfo.processInfo.systemUptime) }
@@ -68,9 +110,31 @@ final class GraphicalController {
             self?.optionScroll(panX: px, panY: py, scrollX: sx, scrollY: sy, at: ProcessInfo.processInfo.systemUptime)
         }
         #else
-        view.onPan = { [weak self] dx, dy in self?.pan(dx: dx, dy: dy) }
         view.onPinch = { [weak self] factor, anchor in self?.zoom(by: factor, anchor: anchor) }
         view.onResetZoom = { [weak self] in self?.resetZoom() }
+        view.onTap = { [weak self] point, button, scale in
+            self?.touchTap(at: point, button: button, pointScale: scale, at: ProcessInfo.processInfo.systemUptime)
+        }
+        view.onPress = { [weak self] down, point in
+            self?.touchPress(down: down, at: point, now: ProcessInfo.processInfo.systemUptime)
+        }
+        view.onDrag = { [weak self] point, dx, dy, dt, scale in
+            self?.touchDragged(to: point, dx: dx, dy: dy, dt: dt, pointScale: scale,
+                               at: ProcessInfo.processInfo.systemUptime)
+        }
+        view.onOneFingerDrag = { [weak self] dx, dy, dt, scale in
+            self?.oneFingerDrag(dx: dx, dy: dy, dt: dt, pointScale: scale, at: ProcessInfo.processInfo.systemUptime)
+        }
+        view.onScrollRemote = { [weak self] dx, dy in
+            self?.scroll(dx: dx, dy: dy, at: ProcessInfo.processInfo.systemUptime)
+        }
+        view.onKey = { [weak self] usage, down in self?.key(usage, down: down) }
+        view.onText = { [weak self] text in self?.type(text) }
+        view.onKeyTap = { [weak self] usage in self?.tapKey(usage) }
+        view.onPaste = { [weak self] in self?.pasteFromKeyboard() }
+        let bar = GraphicalKeysBar(controller: self)
+        view.keysBar = bar
+        onStickyChanged = { [weak bar] in bar?.rebuild() }
         #endif
     }
 
@@ -92,6 +156,8 @@ final class GraphicalController {
     /// the user left it.
     func update(settings: GraphicalSettings) {
         self.settings = settings
+        clipboard.enabled = settings.clipboard && !settings.viewOnly
+        updateCapture()
     }
 
     // MARK: Session
@@ -106,6 +172,8 @@ final class GraphicalController {
         cursorHidden = false
         throttle = PointerThrottle()
         pointer = nil
+        trackpadAt = nil
+        clipboard.reset()
         cursorChanged()
     }
 
@@ -116,6 +184,8 @@ final class GraphicalController {
         renderer?.waitForUploads()
         throttle = PointerThrottle()
         pointer = nil
+        trackpadAt = nil
+        keys = HeldKeys()
         source = nil
     }
 
@@ -129,6 +199,13 @@ final class GraphicalController {
         geometry.desktop = CGSize(width: Int(width), height: Int(height))
         geometry.settle()
         needsDraw = true
+        // iOS shows the trackpad cursor from the start, in the middle; the
+        // remote's pointer goes there on the next tick.
+        if Self.drawsDefaultArrow, touchMode == .trackpad, pointer == nil, source != nil {
+            let middle = PixelPoint(x: width / 2, y: height / 2)
+            pointer = middle
+            throttle.queue(middle)
+        }
         // The first size of a session is the server's: ask for the view's now.
         if !askedFirstSize {
             askedFirstSize = true
@@ -153,6 +230,10 @@ final class GraphicalController {
     func tick(now: TimeInterval) {
         if let renderer, let source, renderer.upload(from: source) { needsDraw = true }
         if let p = throttle.due(at: now) { onInput?(.pointerMove(x: p.x, y: p.y)) }
+        if capturing, now - lastClipboardCheck >= Self.clipboardInterval {
+            lastClipboardCheck = now
+            sendPasteboardIfChanged()
+        }
         if needsDraw {
             needsDraw = false
             view.draw()
@@ -212,7 +293,11 @@ final class GraphicalController {
     // MARK: Pointer (positions in view pixels)
 
     func pointerMoved(to point: CGPoint, at now: TimeInterval) {
-        let p = geometry.desktopPoint(at: point)
+        trackpadAt = nil
+        setPointer(geometry.desktopPoint(at: point), at: now)
+    }
+
+    private func setPointer(_ p: PixelPoint, at now: TimeInterval) {
         guard p != pointer else { return }
         pointer = p
         if cursorPlacement != nil { needsDraw = true }
@@ -259,5 +344,186 @@ final class GraphicalController {
     func resetZoom() {
         geometry.resetZoom()
         needsDraw = true
+    }
+
+    // MARK: Keyboard
+
+    /// The view gained or lost the keyboard.
+    func focusChanged(_ focused: Bool) {
+        hasFocus = focused
+        onKeyboardChanged?(focused)
+        updateCapture()
+    }
+
+    private func updateCapture() {
+        let now = hasFocus && live && !settings.viewOnly
+        guard now != capturing else { return }
+        capturing = now
+        if now {
+            onCaptureStarted?()
+            sendPasteboardIfChanged()
+        } else {
+            releaseKeys()
+        }
+    }
+
+    /// A hardware key (a HID usage) went down or up.
+    func key(_ usage: UInt32, down: Bool) {
+        let (event, release) = keys.key(usage, down: down)
+        if let event { onInput?(event) }
+        if release { view.releaseKeyboard() }
+    }
+
+    /// A Mac key event: a key's down or up, or a modifier's change (whose
+    /// direction comes from the flags).
+    func macKey(code: UInt16, kind: MacKeyKind, flags: UInt) {
+        guard let usage = MacKeyCodes.usage(code) else { return }
+        switch kind {
+        case .down: key(usage, down: true)
+        case .up: key(usage, down: false)
+        case .flagsChanged:
+            if usage == HIDUsage.capsLock {
+                // Caps Lock reports its state, not the key: a press each time it changes.
+                key(usage, down: true)
+                key(usage, down: false)
+            } else if let flag = MacKeyCodes.flag(for: usage) {
+                // Set and not yet held: this key went down. Otherwise it came
+                // up (the flag stays set while the other side is held).
+                key(usage, down: flags & flag != 0 && !keys.isHeld(usage))
+            }
+        }
+    }
+
+    /// Lets go of every key the remote thinks is held.
+    func releaseKeys() {
+        for event in keys.releaseAll() { onInput?(event) }
+    }
+
+    /// Text from the software keyboard, inside any sticky modifiers.
+    func type(_ text: String) {
+        for event in sticky.wrap([.text(text: text)]) { onInput?(event) }
+    }
+
+    /// A key pressed and released (the software keyboard's ⌫), inside any sticky modifiers.
+    func tapKey(_ usage: UInt32) {
+        for event in sticky.wrap([.key(usage: usage, down: true), .key(usage: usage, down: false)]) {
+            onInput?(event)
+        }
+    }
+
+    /// The extra keys row.
+    func extraKey(_ key: ExtraKey) {
+        for event in sticky.wrap(key.remoteEvents) { onInput?(event) }
+    }
+
+    /// Send Keys.
+    func send(_ combo: KeyCombo) {
+        for event in combo.events { onInput?(event) }
+    }
+
+    func toggleKeyboard() {
+        view.toggleKeyboard()
+    }
+
+    // MARK: Clipboard
+
+    /// Mac, with focus: the pasteboard goes to the remote when it changed.
+    private func sendPasteboardIfChanged() {
+        let count = pasteboard.changeCount
+        guard clipboard.shouldSend(changeCount: count) else { return }
+        // Another tab wrote this change from its remote: not ours to send.
+        if count == pasteboard.remoteChangeCount { return }
+        guard let text = pasteboard.string else { return }
+        lastSentText = text
+        onClipboard?(text)
+    }
+
+    /// Paste to Remote: the text goes to the remote clipboard.
+    func pasteToRemote(_ text: String) {
+        guard clipboard.enabled else { return }
+        lastSentText = text
+        onClipboard?(text)
+    }
+
+    /// iOS ⌘V: the pasteboard goes to the remote clipboard, then the remote
+    /// gets ⌘V. ⌘ is usually held already (its press came through).
+    func pasteFromKeyboard() {
+        guard capturing else { return }
+        if clipboard.enabled, let text = pasteboard.string { pasteToRemote(text) }
+        let v: [InputEvent] = [.key(usage: HIDUsage.v, down: true), .key(usage: HIDUsage.v, down: false)]
+        if keys.isHeld(HIDUsage.leftGUI) || keys.isHeld(HIDUsage.rightGUI) {
+            for event in v { onInput?(event) }
+        } else {
+            send(KeyCombo(title: "⌘V", usages: [HIDUsage.leftGUI, HIDUsage.v]))
+        }
+    }
+
+    /// Text the remote copied. `isFront`: the tab is the one on screen.
+    func remoteClipboard(_ text: String, isFront: Bool) {
+        guard clipboard.shouldWrite(isFront: isFront) else { return }
+        // A server echoing Halo's own text mustn't replace a richer pasteboard.
+        if text == lastSentText { return }
+        pasteboard.setString(text)
+        pasteboard.remoteChangeCount = pasteboard.changeCount
+        clipboard.wrote(changeCount: pasteboard.changeCount)
+    }
+
+    // MARK: Touch (positions in view pixels, finger travel in points)
+
+    /// A tap: in trackpad mode a click where the cursor is, in direct touch
+    /// a click where the finger is.
+    func touchTap(at point: CGPoint, button: MouseButton, pointScale: CGFloat, at now: TimeInterval) {
+        if touchMode == .direct {
+            pointerMoved(to: point, at: now)
+        } else if pointer == nil {
+            trackpadMoved(dx: 0, dy: 0, dt: 1, pointScale: pointScale, at: now)
+        }
+        self.button(button, down: true, at: now)
+        self.button(button, down: false, at: now)
+    }
+
+    /// A long press starting (`down`) or ending: the left button. In direct
+    /// touch it starts where the finger is.
+    func touchPress(down: Bool, at point: CGPoint, now: TimeInterval) {
+        if down, touchMode == .direct { pointerMoved(to: point, at: now) }
+        button(.left, down: down, at: now)
+    }
+
+    /// The finger moving during a long press: a drag.
+    func touchDragged(to point: CGPoint, dx: CGFloat, dy: CGFloat, dt: TimeInterval, pointScale: CGFloat,
+                      at now: TimeInterval) {
+        if touchMode == .direct {
+            pointerMoved(to: point, at: now)
+        } else {
+            trackpadMoved(dx: dx, dy: dy, dt: dt, pointScale: pointScale, at: now)
+        }
+    }
+
+    /// One finger moving: the trackpad cursor, or in direct touch the view
+    /// (when there's something to pan).
+    func oneFingerDrag(dx: CGFloat, dy: CGFloat, dt: TimeInterval, pointScale: CGFloat, at now: TimeInterval) {
+        if touchMode == .direct {
+            pan(dx: dx * pointScale, dy: dy * pointScale)
+        } else {
+            trackpadMoved(dx: dx, dy: dy, dt: dt, pointScale: pointScale, at: now)
+        }
+    }
+
+    /// Moves the trackpad cursor by an accelerated finger movement, and pans
+    /// a desktop larger than the view when the cursor nears its edge.
+    func trackpadMoved(dx: CGFloat, dy: CGFloat, dt: TimeInterval, pointScale: CGFloat, at now: TimeInterval) {
+        let travel = TrackpadMotion.travel(dx: dx, dy: dy, dt: dt)
+        let start = trackpadAt ?? pointer.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
+            ?? CGPoint(x: geometry.desktop.width / 2, y: geometry.desktop.height / 2)
+        let scale = geometry.scale > 0 ? geometry.scale : 1
+        let maxX = max(geometry.desktop.width - 1, 0), maxY = max(geometry.desktop.height - 1, 0)
+        let at = CGPoint(x: min(max(start.x + travel.dx * pointScale / scale, 0), maxX),
+                         y: min(max(start.y + travel.dy * pointScale / scale, 0), maxY))
+        trackpadAt = at
+        setPointer(PixelPoint(x: UInt32(at.x), y: UInt32(at.y)), at: now)
+        if geometry.canPan {
+            geometry.reveal(geometry.viewPoint(x: at.x, y: at.y), margin: Self.edgeMargin * pointScale)
+            needsDraw = true
+        }
     }
 }

@@ -76,20 +76,124 @@ extension XCUIElement {
     }
 }
 
-/// `test-sshd` (from `crates/ssh-testserver`) on 127.0.0.1:2222. The simulator shares the Mac's network.
+/// `test-sshd` (from `crates/ssh-testserver`) on 127.0.0.1:2222, and `test-vncd`
+/// (from `crates/vnc-testserver`) on 127.0.0.1:5959 with its log on 5960.
+/// The simulator shares the Mac's network.
 enum TestServer {
-    static var isRunning: Bool {
+    static var isRunning: Bool { portOpen(2222) }
+    static var vncIsRunning: Bool { portOpen(5959) }
+
+    private static func connected(to port: UInt16) -> Int32? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
+        guard fd >= 0 else { return nil }
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(2222).bigEndian
+        addr.sin_port = port.bigEndian
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        return withUnsafePointer(to: &addr) {
+        let ok = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
             }
         }
+        if ok { return fd }
+        close(fd)
+        return nil
+    }
+
+    static func portOpen(_ port: UInt16) -> Bool {
+        guard let fd = connected(to: port) else { return false }
+        close(fd)
+        return true
+    }
+
+    /// What `test-vncd` has received so far: `key <1|0> <keysym hex>`,
+    /// `ptr <mask> <x> <y>` and `cut <text>` lines (its log port sends them and closes).
+    static func vncLog() -> [String] {
+        guard let fd = connected(to: 5960) else { return [] }
+        defer { close(fd) }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n <= 0 { break }
+            data.append(contentsOf: buffer[0..<n])
+        }
+        return String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init)
+    }
+
+    /// Waits until `test-vncd`'s log passes `check`.
+    static func waitForVncLog(timeout: TimeInterval = 10, _ check: ([String]) -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if check(vncLog()) { return true }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while Date() < deadline
+        return false
     }
 }
+
+#if os(iOS)
+extension XCTestCase {
+    /// Adds a computer at 127.0.0.1 with one connection, Screen Sharing on
+    /// port 5959 (`test-vncd`).
+    @MainActor
+    func addScreenSharingComputer(_ name: String, in app: XCUIApplication) {
+        app.buttons["addMenu"].tap()
+        app.buttons["newComputer"].tap()
+        let n = app.textFields["newComputerName"]
+        XCTAssertTrue(n.waitForExistence(timeout: 5))
+        n.tap(); n.typeText(name)
+        let a = app.textFields["newComputerAddress"]
+        a.tap(); a.typeText("127.0.0.1")
+        app.switches["protocol-ssh"].switches.firstMatch.tap()
+        app.switches["protocol-screenSharing"].switches.firstMatch.tap()
+        app.buttons["createComputer"].tap()
+        let row = app.buttons["node-\(name)"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.swipeLeft()
+        app.buttons["edit-\(name)"].tap()
+        let link = app.buttons["link-Screen Sharing (default)"]
+        link.scrollIntoView(in: app)
+        link.tap()
+        let port = app.textFields["input-port"]
+        XCTAssertTrue(port.waitForExistence(timeout: 5))
+        port.tap()
+        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "5959")
+        // Number pad has no Return: commit by moving focus to another field.
+        let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
+        other?.tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+    }
+
+    /// Taps a Screen Sharing computer, accepts "isn't encrypted" and signs in.
+    @MainActor
+    func connectScreenFirstTime(_ name: String, save: Bool, in app: XCUIApplication) {
+        app.buttons["node-\(name)"].tap()
+        let insecure = app.buttons["insecureContinue"]
+        XCTAssertTrue(insecure.waitForExistence(timeout: 10), app.debugDescription)
+        insecure.tap()
+        let user = app.textFields["promptUser"]
+        XCTAssertTrue(user.waitForExistence(timeout: 10))
+        user.tap(); user.typeText("halo")
+        let secret = app.secureTextFields["promptSecret"]
+        secret.tap(); secret.typeText("halo-test")
+        if save {
+            let toggle = app.switches["promptSave"]
+            toggle.switches.firstMatch.tap()
+            XCTAssertEqual(toggle.value as? String, "1", "Save should be on")
+        }
+        app.buttons["promptConnect"].tap()
+        waitUntilConnected(name, in: app)
+    }
+
+    @MainActor
+    func waitUntilConnected(_ name: String, in app: XCUIApplication) {
+        let tab = app.descendants(matching: .any)["tab-\(name)"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        expectation(for: NSPredicate(format: "value == 'connected'"), evaluatedWith: tab)
+        waitForExpectations(timeout: 15)
+    }
+}
+#endif
