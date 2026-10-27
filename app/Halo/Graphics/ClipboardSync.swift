@@ -12,15 +12,26 @@ protocol PasteboardAccess: AnyObject {
     /// Reading it on iOS can show the system's paste prompt: only on request.
     var string: String? { get }
     func setString(_ text: String)
+    /// The changeCount right after Halo wrote a remote's text. Shared by every
+    /// controller using this pasteboard, so no tab sends another's text back.
+    var remoteChangeCount: Int? { get set }
 }
 
 @MainActor
 final class SystemPasteboard: PasteboardAccess {
     static let shared = SystemPasteboard()
+    var remoteChangeCount: Int?
 
     #if os(macOS)
     var changeCount: Int { NSPasteboard.general.changeCount }
-    var string: String? { NSPasteboard.general.string(forType: .string) }
+    var string: String? {
+        // Password managers mark secrets as concealed or transient: never send those.
+        let types = NSPasteboard.general.types?.map(\.rawValue) ?? []
+        if types.contains("org.nspasteboard.ConcealedType") || types.contains("org.nspasteboard.TransientType") {
+            return nil
+        }
+        return NSPasteboard.general.string(forType: .string)
+    }
 
     func setString(_ text: String) {
         NSPasteboard.general.clearContents()

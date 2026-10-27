@@ -54,6 +54,8 @@ final class GraphicalController {
     /// The trackpad cursor in desktop pixels, kept fractional so slow moves add up.
     private var trackpadAt: CGPoint?
     private var clipboard = ClipboardSync.platform
+    /// The last text this controller sent to the remote clipboard.
+    private var lastSentText: String?
     private var lastClipboardCheck: TimeInterval = -.infinity
     /// Where the clipboard sync reads and writes; tests swap in a fake.
     var pasteboard: PasteboardAccess = SystemPasteboard.shared
@@ -427,13 +429,19 @@ final class GraphicalController {
 
     /// Mac, with focus: the pasteboard goes to the remote when it changed.
     private func sendPasteboardIfChanged() {
-        guard clipboard.shouldSend(changeCount: pasteboard.changeCount), let text = pasteboard.string else { return }
+        let count = pasteboard.changeCount
+        guard clipboard.shouldSend(changeCount: count) else { return }
+        // Another tab wrote this change from its remote: not ours to send.
+        if count == pasteboard.remoteChangeCount { return }
+        guard let text = pasteboard.string else { return }
+        lastSentText = text
         onClipboard?(text)
     }
 
     /// Paste to Remote: the text goes to the remote clipboard.
     func pasteToRemote(_ text: String) {
         guard clipboard.enabled else { return }
+        lastSentText = text
         onClipboard?(text)
     }
 
@@ -453,7 +461,10 @@ final class GraphicalController {
     /// Text the remote copied. `isFront`: the tab is the one on screen.
     func remoteClipboard(_ text: String, isFront: Bool) {
         guard clipboard.shouldWrite(isFront: isFront) else { return }
+        // A server echoing Halo's own text mustn't replace a richer pasteboard.
+        if text == lastSentText { return }
         pasteboard.setString(text)
+        pasteboard.remoteChangeCount = pasteboard.changeCount
         clipboard.wrote(changeCount: pasteboard.changeCount)
     }
 

@@ -303,6 +303,47 @@ final class GraphicalControllerTests: XCTestCase {
         XCTAssertEqual(sent.last, "asked")
     }
 
+    func testTabsSharingAPasteboardDontPingPong() {
+        let board = FakePasteboard()
+        let a = controller(), b = controller()
+        for c in [a, b] {
+            c.pasteboard = board
+            c.attach(TestFramebuffer(width: 4, height: 4))
+            c.viewResized(pixels: CGSize(width: 500, height: 500))
+            c.desktopResized(width: 500, height: 500)
+            c.live = true
+            c.tick(now: 0)
+        }
+        var sent: [String] = []
+        a.onClipboard = { sent.append($0) }
+        b.onClipboard = { sent.append("B:" + $0) }
+        board.text = "x"
+        a.focusChanged(true)
+        a.tick(now: 1)
+        if ClipboardSync.platform.automatic {
+            XCTAssertEqual(sent, ["x"])
+            b.remoteClipboard("y", isFront: false)
+            XCTAssertEqual(board.text, "y")
+            a.tick(now: 2)
+            a.tick(now: 3)
+            XCTAssertEqual(sent, ["x"], "another tab's remote text isn't sent back")
+        } else {
+            XCTAssertTrue(sent.isEmpty, "iOS sends only on request")
+        }
+    }
+
+    func testARemoteEchoOfWhatWeSentLeavesThePasteboardAlone() {
+        let (c, board) = connected()
+        c.focusChanged(true)
+        c.onClipboard = { _ in }
+        c.pasteToRemote("one")
+        board.text = "rich"
+        let count = board.changeCount
+        c.remoteClipboard("one", isFront: true)
+        XCTAssertEqual(board.changeCount, count)
+        XCTAssertEqual(board.text, "rich")
+    }
+
     func testCommandVPastesThenSendsTheShortcut() {
         let (c, board) = connected()
         c.focusChanged(true)
@@ -396,6 +437,8 @@ final class FakePasteboard: PasteboardAccess {
     }
 
     var string: String? { text }
+
+    var remoteChangeCount: Int?
 
     func setString(_ text: String) {
         self.text = text

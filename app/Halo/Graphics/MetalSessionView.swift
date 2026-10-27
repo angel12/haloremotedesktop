@@ -436,8 +436,8 @@ final class MetalSessionView: MTKView {
                 rest.insert(press)
                 continue
             }
-            // ⌘V pastes to the remote (through `paste(_:)`); don't send the V twice.
-            if key.keyCode == .keyboardV, key.modifierFlags.contains(.command) { continue }
+            // Every key goes to the remote; `paste(_:)` is the clipboard path for ⌘V
+            // (if UIKit calls it, the V press isn't delivered here).
             onKey?(UInt32(key.keyCode.rawValue), true)
         }
         if !rest.isEmpty { super.pressesBegan(rest, with: event) }
