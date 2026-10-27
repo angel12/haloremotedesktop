@@ -133,7 +133,7 @@ struct SessionsPill: View {
     @Environment(SessionStore.self) private var sessions
 
     var body: some View {
-        if !sessions.tabs.isEmpty {
+        if !sessions.tabs.isEmpty, !sessions.showingSessions {
             Button {
                 sessions.showingSessions = true
             } label: {
@@ -146,5 +146,13 @@ struct SessionsPill: View {
             .padding(.bottom, 8)
             .accessibilityIdentifier("sessionsPill")
         }
+    }
+}
+
+extension View {
+    /// Puts the sessions pill at the bottom of one screen. It's an inset, not an
+    /// overlay, so it sits above the bottom search field instead of on top of it.
+    func sessionsPill() -> some View {
+        safeAreaInset(edge: .bottom) { SessionsPill() }
     }
 }

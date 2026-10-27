@@ -66,6 +66,9 @@ final class SessionFlowTests: XCTestCase {
         let pill = app.buttons["sessionsPill"]
         XCTAssertTrue(pill.waitForExistence(timeout: 5))
         XCTAssertEqual(pill.label, "1 session")
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.exists)
+        XCTAssertFalse(pill.frame.intersects(search.frame), "the pill sits above the search field, not on it")
 
         // Same server and port: the host key is already trusted, so only sign-in is asked
         // (the saved credential belongs to "one").

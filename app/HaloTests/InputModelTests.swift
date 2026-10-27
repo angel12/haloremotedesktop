@@ -86,14 +86,31 @@ final class InputModelTests: XCTestCase {
     }
 
     func testTrackpadAccelerationGrowsWithSpeedUpToALimit() {
+        let base = TrackpadMotion.baseGain
         let slow = TrackpadMotion.travel(dx: 1, dy: 0, dt: 0.1) // 10 pt/s
-        XCTAssertEqual(slow.dx, 1)
+        XCTAssertEqual(slow.dx, base, accuracy: 0.001)
         let fast = TrackpadMotion.travel(dx: 10, dy: 0, dt: 0.01) // 1000 pt/s
-        XCTAssertEqual(fast.dx, 10 * (1 + 850 / 500), accuracy: 0.001)
-        let faster = TrackpadMotion.travel(dx: 100, dy: 0, dt: 0.01)
-        XCTAssertEqual(faster.dx, 100 * TrackpadMotion.maxGain)
+        XCTAssertEqual(fast.dx, 10 * base * (1 + 700 / 1500), accuracy: 0.001)
+        let faster = TrackpadMotion.travel(dx: 100, dy: 0, dt: 0.01) // 10000 pt/s
+        XCTAssertEqual(faster.dx, 100 * base * TrackpadMotion.maxGain, accuracy: 0.001)
         let instant = TrackpadMotion.travel(dx: 0, dy: -2, dt: 0)
-        XCTAssertTrue(instant.dy.isFinite && instant.dy < -2, "a zero interval counts as a very short one")
+        XCTAssertTrue(instant.dy.isFinite && instant.dy < -2 * base, "a zero interval counts as a very short one")
+    }
+
+    func testAScrollGlidesOnAndSlowsToAStop() {
+        var glide = ScrollGlide(velocity: CGVector(dx: 0, dy: 1000))
+        let first = glide.step(dt: 0.1)
+        XCTAssertEqual(first?.dy ?? 0, 100, accuracy: 0.001, "the release speed over the first step")
+        let second = glide.step(dt: 0.1)
+        XCTAssertLessThan(second?.dy ?? 0, first?.dy ?? 0)
+        var steps = 0
+        while glide.step(dt: 1.0 / 60) != nil { steps += 1 }
+        XCTAssertLessThan(steps, 600, "stops within ten seconds")
+    }
+
+    func testASlowReleaseDoesNotGlide() {
+        var glide = ScrollGlide(velocity: CGVector(dx: 30, dy: 0))
+        XCTAssertNil(glide.step(dt: 1.0 / 60))
     }
 
     func testRevealPansAnEdgeIntoView() {

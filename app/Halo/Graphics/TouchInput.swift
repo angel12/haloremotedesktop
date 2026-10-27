@@ -18,21 +18,45 @@ enum TouchMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// Trackpad acceleration: slow finger movements move the cursor as far as
-/// the finger went, faster ones further (up to `maxGain` times).
+/// Trackpad acceleration: slow finger movements move the cursor `baseGain`
+/// times as far as the finger went, faster ones further (up to `maxGain` times that).
 enum TrackpadMotion {
-    /// Points a second below which the cursor follows the finger 1:1.
-    static let slowSpeed: CGFloat = 150
+    /// The cursor's travel for a slow finger, a little short of it for precision.
+    static let baseGain: CGFloat = 0.8
+    /// Points a second below which the gain stays at `baseGain`.
+    static let slowSpeed: CGFloat = 300
     /// Points a second over `slowSpeed` that add one to the gain.
-    static let speedPerGain: CGFloat = 500
-    static let maxGain: CGFloat = 3
+    static let speedPerGain: CGFloat = 1500
+    static let maxGain: CGFloat = 2
 
     /// How far the cursor moves, in points, for a finger movement of
     /// `dx`, `dy` points over `dt` seconds.
     static func travel(dx: CGFloat, dy: CGFloat, dt: TimeInterval) -> CGVector {
         let speed = hypot(dx, dy) / CGFloat(max(dt, 1.0 / 240))
-        let gain = min(1 + max(speed - slowSpeed, 0) / speedPerGain, maxGain)
+        let gain = baseGain * min(1 + max(speed - slowSpeed, 0) / speedPerGain, maxGain)
         return CGVector(dx: dx * gain, dy: dy * gain)
+    }
+}
+
+/// Scrolling that carries on after the fingers lift, slowing like a
+/// scroll view's: each step returns how far to scroll, `nil` once stopped.
+struct ScrollGlide {
+    /// Points a second below which a release doesn't glide, or a glide stops.
+    static let minSpeed: CGFloat = 60
+    /// The share of its speed a glide keeps after one second.
+    static let decayPerSecond: CGFloat = 0.135
+
+    private(set) var velocity: CGVector
+
+    init(velocity: CGVector) { self.velocity = velocity }
+
+    mutating func step(dt: TimeInterval) -> CGVector? {
+        guard hypot(velocity.dx, velocity.dy) >= Self.minSpeed else { return nil }
+        let t = CGFloat(dt)
+        let travel = CGVector(dx: velocity.dx * t, dy: velocity.dy * t)
+        let keep = pow(Self.decayPerSecond, t)
+        velocity = CGVector(dx: velocity.dx * keep, dy: velocity.dy * keep)
+        return travel
     }
 }
 

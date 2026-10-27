@@ -50,8 +50,9 @@ final class MetalSessionView: MTKView {
     var onDrag: ((CGPoint, CGFloat, CGFloat, TimeInterval, CGFloat) -> Void)?
     /// One finger moving: how far (points), over how long, pixels per point.
     var onOneFingerDrag: ((CGFloat, CGFloat, TimeInterval, CGFloat) -> Void)?
-    /// Two fingers, a trackpad or a mouse wheel scrolling: points, positive down and right.
-    var onScrollRemote: ((CGFloat, CGFloat) -> Void)?
+    /// Two fingers, a trackpad or a mouse wheel scrolling: points, positive down
+    /// and right, then pixels per point.
+    var onScrollRemote: ((CGFloat, CGFloat, CGFloat) -> Void)?
     /// A hardware key (a HID usage) went down or up.
     var onKey: ((UInt32, Bool) -> Void)?
     /// Text from the software keyboard.
@@ -64,6 +65,10 @@ final class MetalSessionView: MTKView {
     var keysBar: UIView?
     private var lastMove: TimeInterval = 0
     private var lastDrag: (point: CGPoint, time: TimeInterval)?
+    /// A tap, then a finger down that has moved far enough to hold the button.
+    private var tapDragging = false
+    /// A two-finger scroll still going after the fingers lifted.
+    private var glide: ScrollGlide?
     private var keyboardObservers: [NSObjectProtocol] = []
     #endif
 
@@ -136,6 +141,13 @@ final class MetalSessionView: MTKView {
     }
 
     @objc private func step(_ link: CADisplayLink) {
+        #if os(iOS)
+        if glide != nil, let travel = glide?.step(dt: link.targetTimestamp - link.timestamp) {
+            onScrollRemote?(travel.dx, travel.dy, scale)
+        } else {
+            glide = nil
+        }
+        #endif
         onTick?(link.timestamp)
     }
 
@@ -312,6 +324,12 @@ final class MetalSessionView: MTKView {
         let press = UILongPressGestureRecognizer(target: self, action: #selector(pressed(_:)))
         press.minimumPressDuration = 0.35
         addGestureRecognizer(press)
+        // Tap, then touch again and drag: holds the left button, as on a Mac trackpad.
+        let tapDrag = UILongPressGestureRecognizer(target: self, action: #selector(tapDragged(_:)))
+        tapDrag.numberOfTapsRequired = 1
+        tapDrag.minimumPressDuration = 0
+        tapDrag.allowableMovement = .greatestFiniteMagnitude
+        addGestureRecognizer(tapDrag)
         let move = UIPanGestureRecognizer(target: self, action: #selector(oneFingerPanned(_:)))
         move.maximumNumberOfTouches = 1
         addGestureRecognizer(move)
@@ -372,6 +390,38 @@ final class MetalSessionView: MTKView {
         }
     }
 
+    /// The second touch of a double tap: a drag holding the left button once
+    /// it moves, otherwise the double tap's second click.
+    @objc private func tapDragged(_ g: UILongPressGestureRecognizer) {
+        let now = CACurrentMediaTime()
+        let p = g.location(in: self)
+        switch g.state {
+        case .began:
+            tapDragging = false
+            lastDrag = (p, now)
+        case .changed:
+            guard let last = lastDrag else { return }
+            if !tapDragging {
+                // A finger never stays quite still: a tap isn't a drag.
+                guard hypot(p.x - last.point.x, p.y - last.point.y) > 4 else { return }
+                tapDragging = true
+                onPress?(true, pixels(g))
+            }
+            onDrag?(pixels(g), p.x - last.point.x, p.y - last.point.y, now - last.time, scale)
+            lastDrag = (p, now)
+        case .ended, .cancelled, .failed:
+            if tapDragging {
+                onPress?(false, pixels(g))
+            } else if g.state == .ended {
+                onTap?(pixels(g), .left, scale)
+            }
+            tapDragging = false
+            lastDrag = nil
+        default:
+            break
+        }
+    }
+
     @objc private func oneFingerPanned(_ g: UIPanGestureRecognizer) {
         let now = CACurrentMediaTime()
         if g.state == .began { lastMove = now }
@@ -382,11 +432,17 @@ final class MetalSessionView: MTKView {
         g.setTranslation(.zero, in: self)
     }
 
+    /// A finger down stops a glide, as in a scroll view.
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        glide = nil
+        super.touchesBegan(touches, with: event)
+    }
+
     @objc private func scrolled(_ g: UIPanGestureRecognizer) {
         guard g.state == .changed else { return }
         let t = g.translation(in: self)
         // Fingers moving up scroll the content up: the remote scrolls down.
-        onScrollRemote?(-t.x, -t.y)
+        onScrollRemote?(-t.x, -t.y, scale)
         g.setTranslation(.zero, in: self)
     }
 

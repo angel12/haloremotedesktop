@@ -88,6 +88,13 @@ final class ScreenFlowTests: XCTestCase {
         XCTAssertNotNil(first)
         XCTAssertEqual(click(at: 0.7, 0.6), first)
 
+        // A double tap is still a double click: the second tap doesn't become a drag.
+        let presses = { TestServer.vncLog().filter { $0.hasPrefix("ptr 1 ") }.count }
+        let beforeDouble = presses()
+        screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleTap()
+        XCTAssertTrue(TestServer.waitForVncLog { $0.filter { $0.hasPrefix("ptr 1 ") }.count >= beforeDouble + 2 },
+                      "\(TestServer.vncLog().suffix(8))")
+
         // Direct touch: where the finger is.
         let mode = app.buttons["touchMode"]
         XCTAssertEqual(mode.value as? String, "Trackpad")

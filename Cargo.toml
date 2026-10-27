@@ -48,7 +48,7 @@ tempfile = "3"
 russh = { version = "0.64.1", default-features = false, features = ["ring", "rsa", "flate2"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 libc = "0.2"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 num-bigint = { version = "0.4", features = ["rand"] }
 md-5 = "0.10"
 aes = { version = "0.8", features = ["zeroize"] }

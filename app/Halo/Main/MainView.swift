@@ -106,11 +106,9 @@ struct CompactMainView: View {
         @Bindable var navigation = navigation
         NavigationStack(path: $navigation.path) {
             CompactListView(parent: nil, title: "Halo")
-                .navigationDestination(for: SidebarItem.self) { CompactDestination(item: $0) }
-                .navigationDestination(for: Target.self) { InspectorView(target: $0) }
-        }
-        .overlay(alignment: .bottom) {
-            if !sessions.showingSessions { SessionsPill() }
+                .sessionsPill()
+                .navigationDestination(for: SidebarItem.self) { CompactDestination(item: $0).sessionsPill() }
+                .navigationDestination(for: Target.self) { InspectorView(target: $0).sessionsPill() }
         }
         .environment(navigation)
         .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
