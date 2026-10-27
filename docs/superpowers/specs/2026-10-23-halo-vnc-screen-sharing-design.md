@@ -372,3 +372,16 @@ Each plan is written from code that has already been drafted and verified, then 
 - **The Swift API record** no longer has line numbers, and now includes `authFailed` and `credentialPrompt`.
 - **The pixel queue is bounded by bytes as well as items.** The reader takes a share of a 64 MiB budget before it allocates a rectangle's pixels or a ZRLE body, and the pixel thread gives it back once the rectangle is drawn. A rectangle bigger than the budget waits for an empty queue, so a hostile server can't make Halo hold more than about one large rectangle beyond the budget.
 - **⌥-scroll pans only when there's something to pan** (Actual size, or zoomed in). Otherwise it goes to the remote as an ordinary scroll.
+
+## 15. Changes made while planning D3
+
+- **⌘Tab stays with macOS.** Halo is sandboxed, and a sandboxed app can't install the event tap that would take ⌘Tab, so it switches apps as usual and Send Keys has it. Every other key, ⌘Q, ⌘W and ⌘H included, reaches the remote through a local event monitor, which sees keys before the menus do.
+- **When keys go to the remote:** only while the screen is connected, has the keyboard and isn't view-only, so ⌘W still closes a tab that isn't connected. Losing the keyboard (another window or app, or ⌃⌥⌘) lets go of every key still held on the remote. ⌃⌥⌘ with another key (⌃⌥⌘Q, say) is a shortcut for the remote, not the escape.
+- **iOS hardware keyboards** get the keyboard when a connected screen comes to the front; the software keyboard waits for the toolbar's keyboard button. ⌘V on a hardware keyboard sends the pasteboard, then ⌘V.
+- **Fingers on iOS:** two fingers scroll the remote in both touch modes, replacing D2's two-finger panning. Trackpad mode pans a zoomed or actual-size desktop when the cursor nears an edge; direct touch pans it with one finger. The trackpad cursor starts in the middle of the screen.
+- **iPad trackpads and mice** move the pointer and scroll the remote; their clicks arrive as touches, so they follow the touch mode. Locking the pointer in full screen is left for later: SwiftUI has no way to ask for it.
+- **The extra keys row for screens** has Esc, ⌃, ⌥, ⌘, Tab and the arrows, with the terminal row's second page. It leaves out `| ~ / -`, which the software keyboard types, so it fits an iPhone.
+- **Paste to Remote is the system paste button**, so iOS reads the pasteboard without asking; its label is the system's. It's hidden when the connection's clipboard setting is off, and that setting also keeps the remote's text off the pasteboard.
+- **Control characters in typed text:** Escape and Delete type those keys; other control characters are dropped instead of becoming Unicode keysyms. Shift is held around capitals and the shifted symbols of a US keyboard.
+- **`test-vncd` has a log port** (5960, the next one up), which reports the keys, pointer events and clipboard text it received, so UI tests can check what reached the server.
+- **UI tests run on iPhone only,** as the SSH ones do: the Mac and iPad layout has no UI tests yet, and CI doesn't run Mac UI tests. The Mac's keyboard capture is covered by unit tests and the manual checklist (`docs/superpowers/2026-10-27-vnc-manual-checklist.md`).
