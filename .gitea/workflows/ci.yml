@@ -88,4 +88,6 @@ jobs:
         if: failure()
         with:
           name: xcresults
-          path: build/*.xcresult
+          path: |
+            build/*.xcresult
+            build/test-*.log

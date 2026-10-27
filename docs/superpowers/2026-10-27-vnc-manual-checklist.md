@@ -40,6 +40,7 @@ and, if possible, one without.
       second tap; ⌘ + C copies on the remote.
 - [ ] iPad with a hardware keyboard: keys go to the remote as soon as the screen is in front; the extra
       keys row hides; ⌘V pastes the iPad's clipboard on the remote.
+- [ ] iPad with a hardware keyboard: ⌘V pastes the iPad's clipboard on the remote exactly once; ⌘W and ⌃Tab still act on Halo's tabs (see spec §15).
 - [ ] iPad with a trackpad or mouse: the pointer moves the remote cursor; clicks and scrolling work.
 
 **Clipboard**
