@@ -150,6 +150,25 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(tab.prompt?.id, 7)
     }
 
+    func testTheRemoteClipboardReachesThePasteboard() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("vnc", port: 9, protocol: .vnc, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let back = try XCTUnwrap(f.sessions.selected)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library, newTab: true)
+        XCTAssertFalse(back.isFront())
+        XCTAssertTrue(try XCTUnwrap(f.sessions.selected).isFront())
+
+        let board = FakePasteboard()
+        try XCTUnwrap(back.graphics).pasteboard = board
+        back.apply(.clipboard(text: "copied"))
+        XCTAssertEqual(board.text, ClipboardSync.platform.automatic ? "copied" : nil,
+                       "iOS takes it only for the tab in front")
+        f.sessions.select(back)
+        back.apply(.clipboard(text: "again"))
+        XCTAssertEqual(board.text, "again")
+    }
+
     func testTheDisplayModeCanBecomeTheConnectionsDefault() async throws {
         let f = try await fixture()
         let (host, endpoint) = try computer("vnc", port: 9, protocol: .vnc, in: f)
@@ -158,6 +177,7 @@ final class SessionStoreTests: XCTestCase {
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
         let tab = try XCTUnwrap(f.sessions.selected)
         XCTAssertTrue(tab.viewOnly, "the toolbar shows the lock")
+        XCTAssertTrue(tab.sendsClipboard, "the clipboard setting is on by default")
         XCTAssertEqual(tab.displayMode, .smartSizing)
         tab.displayMode = .actualSize
         XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .smartSizing,

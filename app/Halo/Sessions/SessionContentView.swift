@@ -24,13 +24,24 @@ struct SessionContentView: View {
             }
         }
         .overlay(alignment: .top) {
-            if let notice = tab.notice {
-                NoticeBanner(message: notice) { tab.notice = nil }
-                    // Notices are informational: they fade after a while.
-                    .task(id: notice) {
-                        try? await Task.sleep(for: .seconds(10))
-                        if tab.notice == notice { tab.notice = nil }
-                    }
+            VStack(spacing: 0) {
+                #if os(macOS)
+                if tab.keyboardHint {
+                    KeyboardHint(host: tab.hostName)
+                        .task {
+                            try? await Task.sleep(for: .seconds(3))
+                            tab.keyboardHint = false
+                        }
+                }
+                #endif
+                if let notice = tab.notice {
+                    NoticeBanner(message: notice) { tab.notice = nil }
+                        // Notices are informational: they fade after a while.
+                        .task(id: notice) {
+                            try? await Task.sleep(for: .seconds(10))
+                            if tab.notice == notice { tab.notice = nil }
+                        }
+                }
             }
         }
         .background(Color(white: colorScheme == .dark ? 0.12 : 1))
@@ -102,6 +113,22 @@ struct SessionStatusOverlay: View {
             sessions.editRequest = EditRequest(host: tab.hostId, endpoint: tab.endpointId)
         }
         .accessibilityIdentifier("overlayEdit")
+    }
+}
+
+/// Mac: shown for a few seconds when keys start going to the remote screen.
+struct KeyboardHint: View {
+    let host: String
+
+    var body: some View {
+        Label("Keys go to \(host). Press ⌃⌥⌘ together to use them in Halo.", systemImage: "keyboard")
+            .font(.callout)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.regularMaterial, in: Capsule())
+            .padding(8)
+            .allowsHitTesting(false)
+            .accessibilityIdentifier("keyboardHint")
     }
 }
 
