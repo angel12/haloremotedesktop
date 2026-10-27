@@ -389,7 +389,7 @@ final class GraphicalControllerTests: XCTestCase {
     func testTrackpadMovesTheCursorRelativelyAndTapsClickThere() {
         let (c, _) = connected()
         c.viewResized(pixels: CGSize(width: 250, height: 250)) // scale 0.5
-        c.trackpadMoved(dx: 5, dy: 10, dt: 0.1, pointScale: 2, at: 10) // slow: 1:1, 10 by 20 view px
+        c.trackpadMoved(dx: 6.25, dy: 12.5, dt: 0.1, pointScale: 2, at: 10) // slow: 0.8, 10 by 20 view px
         XCTAssertEqual(c.pointer, PixelPoint(x: 270, y: 290), "from the middle (iOS shows the cursor there)")
         c.trackpadMoved(dx: -1000, dy: 0, dt: 0.1, pointScale: 2, at: 11)
         XCTAssertEqual(c.pointer?.x, 0, "clamped to the desktop")
@@ -432,7 +432,7 @@ final class GraphicalControllerTests: XCTestCase {
         c.viewResized(pixels: CGSize(width: 250, height: 250)) // scale 0.5
         inputs = []
         c.touchScroll(dx: 1, dy: -2, pointScale: 3, at: 1)
-        XCTAssertEqual(inputs, [.scroll(dx: 6, dy: -12)], "3 px a point, at half size: 6 desktop px a point")
+        XCTAssertEqual(inputs, [.scroll(dx: 18, dy: -36)], "3 px a point, at half size, tripled: 18 desktop px a point")
     }
 
     func testTheTrackpadCursorPansAZoomedDesktopAtTheEdge() {
@@ -441,7 +441,7 @@ final class GraphicalControllerTests: XCTestCase {
         c.desktopResized(width: 1000, height: 1000) // the view shows 250...750
         c.pointerMoved(to: CGPoint(x: 250, y: 250), at: 1) // desktop (500, 500)
         let before = c.geometry.frame
-        c.trackpadMoved(dx: 230, dy: 0, dt: 10, pointScale: 1, at: 2) // slowly to view x 480, inside the margin
+        c.trackpadMoved(dx: 287.5, dy: 0, dt: 10, pointScale: 1, at: 2) // slowly (0.8) to view x 480, inside the margin
         XCTAssertEqual(c.pointer, PixelPoint(x: 730, y: 500))
         XCTAssertEqual(c.geometry.frame.minX, before.minX - 20, "panned so the cursor is 40 px in")
     }

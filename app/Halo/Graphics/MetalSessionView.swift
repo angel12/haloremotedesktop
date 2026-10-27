@@ -65,6 +65,8 @@ final class MetalSessionView: MTKView {
     var keysBar: UIView?
     private var lastMove: TimeInterval = 0
     private var lastDrag: (point: CGPoint, time: TimeInterval)?
+    /// A two-finger scroll still going after the fingers lifted.
+    private var glide: ScrollGlide?
     private var keyboardObservers: [NSObjectProtocol] = []
     #endif
 
@@ -137,6 +139,13 @@ final class MetalSessionView: MTKView {
     }
 
     @objc private func step(_ link: CADisplayLink) {
+        #if os(iOS)
+        if glide != nil, let travel = glide?.step(dt: link.targetTimestamp - link.timestamp) {
+            onScrollRemote?(travel.dx, travel.dy, scale)
+        } else {
+            glide = nil
+        }
+        #endif
         onTick?(link.timestamp)
     }
 
@@ -381,6 +390,12 @@ final class MetalSessionView: MTKView {
         onOneFingerDrag?(t.x, t.y, now - lastMove, scale)
         lastMove = now
         g.setTranslation(.zero, in: self)
+    }
+
+    /// A finger down stops a glide, as in a scroll view.
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        glide = nil
+        super.touchesBegan(touches, with: event)
     }
 
     @objc private func scrolled(_ g: UIPanGestureRecognizer) {

@@ -319,10 +319,14 @@ final class GraphicalController {
         onInput?(.scroll(dx: Float(dx), dy: Float(dy)))
     }
 
-    /// Fingers scrolling: the remote scrolls as far as they moved over the
-    /// desktop on screen, so a small, fitted desktop scrolls further per point.
+    /// How much further than the fingers' travel over the desktop a touch
+    /// scroll goes: a wheel click moves the remote less than its step.
+    static let touchScrollGain: CGFloat = 3
+
+    /// Fingers scrolling: the remote scrolls `touchScrollGain` times as far as
+    /// they moved over the desktop on screen, so a fitted desktop scrolls further per point.
     func touchScroll(dx: CGFloat, dy: CGFloat, pointScale: CGFloat, at now: TimeInterval) {
-        let k = pointScale / (geometry.scale > 0 ? geometry.scale : 1)
+        let k = Self.touchScrollGain * pointScale / (geometry.scale > 0 ? geometry.scale : 1)
         scroll(dx: dx * k, dy: dy * k, at: now)
     }
 
