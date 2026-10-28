@@ -110,7 +110,9 @@ final class SessionStore {
                 graphics.update(settings: settings)
                 tab.viewOnly = settings.viewOnly
                 tab.sendsClipboard = settings.clipboard
-                tab.attach(.graphical(try core.openGraphical(endpointId: tab.endpointId)))
+                // VNC and Screen Sharing ignore the view; Plan E2 fills it in for RDP.
+                let view = GraphicalOpen(width: 0, height: 0, scalePercent: 100, keyboardLayout: "")
+                tab.attach(.graphical(try core.openGraphical(endpointId: tab.endpointId, view: view)))
             } else if let terminal = tab.terminal {
                 terminal.update(appearance: TerminalAppearance(model: model))
                 tab.attach(.ssh(try core.openSsh(endpointId: tab.endpointId,

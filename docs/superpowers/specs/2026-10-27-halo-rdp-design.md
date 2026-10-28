@@ -413,3 +413,19 @@ Each plan is written from code that has already been drafted and verified, then 
 - **Bandwidth on cellular** stays high until GFX/AVC lands (parent §10). Low resolution and Audio Off are the user's levers until then.
 - **`ironrdp-server` as a test server** may not encode every path the client must decode. The golden fixtures cover real Windows output.
 - **The Windows certificate renews about every six months.** The expiry hint keeps that from looking like an attack, but the user still confirms each renewal.
+
+## 13. Changes made while planning E1
+
+- **IronRDP versions.** `proto-rdp` uses the crates.io release of 2026-10-23 (`ironrdp-connector` 0.11, `-session` 0.12, `-tokio` 0.11, `-pdu` 0.10, `-graphics` 0.10, `-svc`, `-dvc` and `-displaycontrol` 0.9, `-cliprdr` 0.8, `-rdpsnd` 0.10, `-input` 0.8, `-core` 0.3), each pinned with `=`. The spike's versions can't share a workspace with `russh`: their `picky` pins a release candidate of `curve25519-dalek`.
+- **The test server comes from git.** `ironrdp-server` for that release was never published (crates.io's 0.13.0 is a release behind, and Cargo allows only one `picky` 7.0.0-rc per workspace), so `rdp-testserver` takes it from the release's commit, `e899a8261170063ef995e6d337ea873da2e449e2`. It's a test-only crate; it pulls in aws-lc, which never reaches the app (`cargo tree -p halo-ffi -e normal` has none).
+- **Rustls always gets ring by name**, because test builds link aws-lc too. For the same reason the test server builds its own TLS acceptor rather than IronRDP's `make_acceptor`.
+- **The app links the system `libz`.** IronRDP's connector always enables `sspi`'s smart-card support, whose `winscard` turns on `flate2`'s C zlib backend. Cargo unifies the feature, so VNC's ZRLE inflation also moves from `zlib-rs` to Apple's zlib. The VNC checklist's CPU measurement covers it.
+- **Audio "Remote" behaves as Off for now.** IronRDP 0.11's connector can't set `INFO_REMOTECONSOLEAUDIO`, so Remote opens no sound channel and Windows plays nothing.
+- **No byte budget on the session queue.** A frame is at most 64 KiB, so the reader's 64-message queue to the `halo-rdp-session` thread bounds memory on its own.
+- **A prompt drops the connection.** After a certificate or credential prompt, the driver connects again and checks the certificate is the one just accepted, as VNC does for sign-in.
+- **Windows' reasons for ending a session** reach Halo only as IronRDP's description text, so the known codes are matched by it. Unknown codes, licensing errors included, close as `RemoteClosed` with no message rather than `Unsupported`.
+- **`GraphicalOpen`** carries the first size, scale and keyboard layout to `open_graphical`; VNC ignores it. `Writer::request_size` takes a `RemoteSize`, `ConnectCtx` carries the last size asked for, and an RDP request equal to the current size is skipped. Fixed and MatchDisplay ignore requests in Rust as well as in the app.
+- **A saved RDP credential** keeps its domain in the user name (`CORP\alice`), and `RdpCredential::new` splits it again. It's saved on the connection, as VNC's are.
+- **The pointer.** The default pointer is a built-in arrow from Rust, cursors over 384 pixels per side are ignored, and hotspots are clamped inside the shape.
+- **The test server hangs up instead of refusing a client without NLA**, so "turn on NLA" is unit-tested only; Windows sends the refusal.
+- **Golden frames record fast-path updates with bulk compression off**, so each recorded frame decodes on its own; `tests/golden.rs` replays every recording in `crates/proto-rdp/tests/fixtures`, and a capture round trip against the test server runs in CI.

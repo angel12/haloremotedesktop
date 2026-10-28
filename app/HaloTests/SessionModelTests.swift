@@ -30,8 +30,11 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(CloseReason.authFailed(message: nil).message(host: "db01"), "Sign-in to db01 failed.")
         XCTAssertEqual(CloseReason.authFailed(message: "too many viewers").message(host: "db01"),
                        "Sign-in to db01 failed: too many viewers")
-        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 0).message(host: "db01"), "Session ended.")
-        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 3).message(host: "db01"), "Session ended (exit status 3).")
+        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 0, message: nil).message(host: "db01"), "Session ended.")
+        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 3, message: nil).message(host: "db01"),
+                       "Session ended (exit status 3).")
+        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: nil, message: "You signed out of Windows.")
+            .message(host: "pc01"), "You signed out of Windows.")
         XCTAssertTrue(CloseReason.network(kind: .refused).offersEdit)
         XCTAssertFalse(CloseReason.network(kind: .lost).offersEdit)
         XCTAssertTrue(CloseReason.authFailed(message: nil).offersEdit)

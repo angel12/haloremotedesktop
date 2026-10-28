@@ -32,6 +32,8 @@ targets:
         embed: false
       # Rust's getrandom calls SecRandomCopyBytes; staticlibs don't carry the link directive.
       - sdk: Security.framework
+      # IronRDP's sign-in (sspi's smart-card support) links C zlib through flate2.
+      - sdk: libz.tbd
       - package: SwiftTerm
     settings:
       base:

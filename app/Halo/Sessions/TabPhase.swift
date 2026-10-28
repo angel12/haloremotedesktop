@@ -112,8 +112,14 @@ extension CloseReason {
             if let message { "Sign-in to \(host) failed: \(message)" } else { "Sign-in to \(host) failed." }
         case .trustRejected, .hostKeyChanged: "Not connected: the host key wasn't trusted."
         case .unsupported(let what): "\(host) needs something Halo doesn't support yet: \(what)"
-        case .remoteClosed(let status):
-            if let status, status != 0 { "Session ended (exit status \(status))." } else { "Session ended." }
+        case .remoteClosed(let status, let message):
+            if let message {
+                message
+            } else if let status, status != 0 {
+                "Session ended (exit status \(status))."
+            } else {
+                "Session ended."
+            }
         case .userClosed: "Not connected."
         case .internal: "Something went wrong in Halo."
         }

@@ -97,7 +97,9 @@ final class SessionTab: Identifiable {
         let graphics = GraphicalController(settings: settings)
         self.graphics = graphics
         graphics.onInput = { [weak self] event in self?.graphical?.input(event: event) }
-        graphics.onRequestSize = { [weak self] w, h in self?.graphical?.requestSize(width: w, height: h) }
+        graphics.onRequestSize = { [weak self] w, h in
+            self?.graphical?.requestSize(width: w, height: h, scalePercent: 100)
+        }
         graphics.onClipboard = { [weak self] text in self?.graphical?.sendClipboard(text: text) }
         graphics.onCaptureStarted = { [weak self] in self?.keyboardHint = true }
         graphics.onKeyboardChanged = { [weak self] focused in self?.hasKeyboard = focused }
@@ -167,6 +169,8 @@ final class SessionTab: Identifiable {
             notice = message
         case .insecurePrompt(let id, let host, let port, let kind):
             prompt = .insecure(promptId: id, host: host, port: port, kind: kind)
+        case .certificatePrompt:
+            break // RDP only; Plan E2 adds its sheet, and RDP can't be opened before then.
         case .desktopResized(let width, let height):
             graphics?.desktopResized(width: width, height: height)
         case .cursor(let width, let height, let hotspotX, let hotspotY, let rgba):
