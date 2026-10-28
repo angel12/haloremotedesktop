@@ -21,4 +21,4 @@ pub use resolve::*;
 pub use secret::SecretText;
 pub use sort_key::{key_between, SortKeyError};
 pub use tree::{Tree, TreeError};
-pub use trust::{InsecureAck, InsecureKind, KnownHost};
+pub use trust::{InsecureAck, InsecureKind, KnownHost, PinnedCert};

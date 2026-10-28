@@ -311,6 +311,8 @@ choice!(
         (DpiScale::Percent(150), "150", "150%"),
         (DpiScale::Percent(175), "175", "175%"),
         (DpiScale::Percent(200), "200", "200%"),
+        (DpiScale::Percent(300), "300", "300%"),
+        (DpiScale::LowResolution, "low_resolution", "Low resolution"),
     ]
 );
 choice!(
