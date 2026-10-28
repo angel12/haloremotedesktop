@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 pub mod cert;
+pub mod display;
 pub mod error;
+pub mod input;
+pub mod layout;
 pub mod tls;
 
 pub use cert::CertInfo;
