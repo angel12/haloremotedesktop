@@ -14,12 +14,13 @@ mod vnc;
 
 pub use driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 pub use events::{
-    CloseReason, CredentialAnswer, CredentialPromptKind, InputEvent, InsecureKind, KbdQuestion,
-    MouseButton, NetworkKind, PromptReason, SessionEvent, SessionState, TermSize, TrustKind,
+    CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InputEvent, InsecureKind,
+    KbdQuestion, MouseButton, NetworkKind, PromptReason, RemoteSize, SessionEvent, SessionState,
+    TermSize, TrustKind,
 };
 pub use machine::{BACKOFF_SECS, GIVE_UP_AFTER};
 pub use manager::{SessionHandle, SessionManager};
-pub use prompts::{CredentialRequest, Prompts, TrustRequest};
+pub use prompts::{CertificateRequest, CredentialRequest, Prompts, TrustRequest};
 pub use queue::{EventQueue, MAX_BACKLOG, OUTPUT_CHUNK};
 pub use ssh::{EnvError, SaveOffer, SshDriver, SshEnvironment, SshReader, SshTarget, SshWriter};
 pub use vnc::{

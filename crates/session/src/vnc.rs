@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 use crate::events::{
     CredentialPromptKind, InputEvent, InsecureKind, MouseButton, NetworkKind, PromptReason,
-    SessionEvent, SessionState, TermSize,
+    RemoteSize, SessionEvent, SessionState, TermSize,
 };
 use crate::prompts::CredentialRequest;
 use crate::ssh::{notice_text, EnvError, SaveOffer};
@@ -495,13 +495,14 @@ impl Writer for VncSessionWriter {
         }
     }
 
-    async fn request_size(&mut self, width: u32, height: u32) {
-        // View-only leaves the remote desktop as it is.
+    async fn request_size(&mut self, size: RemoteSize) {
+        // View-only leaves the remote desktop as it is. RFB has no scale.
         if self.view_only {
             return;
         }
         let clamp = |v: u32| v.clamp(1, MAX_DIMENSION) as u16;
-        self.inner.set_desktop_size(clamp(width), clamp(height));
+        self.inner
+            .set_desktop_size(clamp(size.width), clamp(size.height));
     }
 }
 

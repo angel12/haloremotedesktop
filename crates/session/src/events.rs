@@ -48,8 +48,11 @@ pub enum CloseReason {
     TrustRejected,
     HostKeyChanged,
     Unsupported(String),
+    /// The remote side ended the session: a shell exited, or Windows ended
+    /// the session on purpose, with its reason for the user when known.
     RemoteClosed {
         exit_status: Option<u32>,
+        message: Option<String>,
     },
     UserClosed,
     Internal(String),
@@ -59,6 +62,26 @@ pub enum CloseReason {
 pub enum TrustKind {
     New,
     Changed { old_fingerprint: String },
+}
+
+/// A remote desktop size asked for, in pixels, with the remote's scale in
+/// percent (RDP; VNC ignores it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteSize {
+    pub width: u32,
+    pub height: u32,
+    pub scale_percent: u32,
+}
+
+/// Whether a server certificate is new to Halo or replaces a pinned one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertificateKind {
+    New,
+    Changed {
+        old_sha256: String,
+        /// When the pinned certificate expires (or expired), Unix ms.
+        old_not_after_ms: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +182,21 @@ pub enum SessionEvent {
         name: String,
         instructions: String,
         prompts: Vec<KbdQuestion>,
+    },
+    /// Asks whether to trust a server's TLS certificate (RDP); answered with
+    /// `answer_trust`. Times are Unix ms.
+    CertificatePrompt {
+        prompt_id: u64,
+        host: String,
+        port: u16,
+        sha256: String,
+        subject: String,
+        issuer: String,
+        not_before_ms: i64,
+        not_after_ms: i64,
+        trusted_by_system: bool,
+        name_matches: bool,
+        kind: CertificateKind,
     },
     /// Asks to go ahead with an unencrypted or passwordless connection;
     /// answered with `answer_trust`.

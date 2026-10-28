@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::events::{CloseReason, InputEvent, NetworkKind, SessionEvent, TermSize};
+use crate::events::{CloseReason, InputEvent, NetworkKind, RemoteSize, SessionEvent, TermSize};
 use crate::prompts::Prompts;
 use crate::queue::EventQueue;
 
@@ -42,6 +42,9 @@ pub enum ReadEvent {
     Data(Vec<u8>),
     /// The remote end closed the session cleanly.
     Exited(Option<u32>),
+    /// The remote desktop ended the session on purpose (signed out, someone
+    /// else signed in): close without reconnecting, with the reason if known.
+    Ended(Option<String>),
     /// The connection dropped.
     Lost,
     /// The connection ended for a reason a reconnect won't fix (malformed
@@ -56,6 +59,8 @@ pub struct ConnectCtx<'a> {
     pub prompts: &'a Arc<Prompts>,
     pub events: &'a EventQueue,
     pub size: TermSize,
+    /// The last remote desktop size asked for, if any (graphical sessions).
+    pub wanted: Option<RemoteSize>,
     /// True for automatic reconnects: never prompt for credentials, and stay in
     /// the `Reconnecting` state (no `Authenticating`).
     pub reconnect: bool,
@@ -95,7 +100,7 @@ pub trait Writer: Send + 'static {
     }
 
     /// Graphical sessions: ask the remote desktop to take this size in pixels.
-    fn request_size(&mut self, _width: u32, _height: u32) -> impl Future<Output = ()> + Send {
+    fn request_size(&mut self, _size: RemoteSize) -> impl Future<Output = ()> + Send {
         async {}
     }
 }

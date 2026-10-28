@@ -125,9 +125,14 @@ impl GraphicalSession {
         self.handle.send_clipboard(text);
     }
 
-    /// Asks the remote desktop for this size in pixels (if it supports it).
-    pub fn request_size(&self, width: u32, height: u32) {
-        self.handle.request_size(width, height);
+    /// Asks the remote desktop for this size in pixels (if it supports it),
+    /// with Windows' scale in percent (RDP; VNC ignores it).
+    pub fn request_size(&self, width: u32, height: u32, scale_percent: u32) {
+        self.handle.request_size(hs::RemoteSize {
+            width,
+            height,
+            scale_percent,
+        });
     }
 
     /// An owned `HaloFbHandle *` for `halo_fb_lock` and friends. Each call

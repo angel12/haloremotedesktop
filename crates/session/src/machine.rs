@@ -6,7 +6,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
-use crate::events::{CloseReason, InputEvent, NetworkKind, SessionEvent, SessionState, TermSize};
+use crate::events::{
+    CloseReason, InputEvent, NetworkKind, RemoteSize, SessionEvent, SessionState, TermSize,
+};
 use crate::prompts::Prompts;
 use crate::queue::EventQueue;
 
@@ -15,7 +17,7 @@ pub(crate) enum Command {
     Resize(TermSize),
     Input(InputEvent),
     Clipboard(String),
-    RequestSize(u32, u32),
+    RequestSize(RemoteSize),
     /// Skip the current backoff wait.
     Reconnect,
     Close,
@@ -54,6 +56,7 @@ enum Step<D: Driver> {
 
 enum End {
     Exited(Option<u32>),
+    Ended(Option<String>),
     Lost,
     Failed(ConnectError),
     UserClosed,
@@ -64,7 +67,7 @@ enum WriteOp {
     Resize(TermSize),
     Input(InputEvent),
     Clipboard(String),
-    RequestSize(u32, u32),
+    RequestSize(RemoteSize),
     Close,
 }
 
@@ -86,7 +89,7 @@ impl WriterTask {
                     WriteOp::Resize(size) => writer.resize(size).await,
                     WriteOp::Input(event) => writer.input(event).await,
                     WriteOp::Clipboard(text) => writer.send_clipboard(text).await,
-                    WriteOp::RequestSize(w, h) => writer.request_size(w, h).await,
+                    WriteOp::RequestSize(size) => writer.request_size(size).await,
                     WriteOp::Close => return writer.close().await,
                 }
             }
@@ -118,7 +121,7 @@ struct Ctl<'a> {
     network: &'a mut watch::Receiver<u64>,
     size: TermSize,
     /// The last remote desktop size asked for; asked again after a reconnect.
-    wanted: Option<(u32, u32)>,
+    wanted: Option<RemoteSize>,
 }
 
 impl Ctl<'_> {
@@ -127,7 +130,7 @@ impl Ctl<'_> {
     fn remember(&mut self, cmd: Command) {
         match cmd {
             Command::Resize(size) => self.size = size,
-            Command::RequestSize(w, h) => self.wanted = Some((w, h)),
+            Command::RequestSize(size) => self.wanted = Some(size),
             Command::Send(_)
             | Command::Input(_)
             | Command::Clipboard(_)
@@ -174,7 +177,17 @@ pub(crate) async fn run<D: Driver>(
                 return;
             }
             End::Exited(exit_status) => {
-                events.close(CloseReason::RemoteClosed { exit_status });
+                events.close(CloseReason::RemoteClosed {
+                    exit_status,
+                    message: None,
+                });
+                return;
+            }
+            End::Ended(message) => {
+                events.close(CloseReason::RemoteClosed {
+                    exit_status: None,
+                    message,
+                });
                 return;
             }
             // Drop the old connection's pending input now.
@@ -210,6 +223,7 @@ async fn connect_once<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>, reconnect: b
             prompts: &ctl.shared.prompts,
             events: &ctl.shared.events,
             size: used,
+            wanted: ctl.wanted,
             reconnect,
         });
         tokio::pin!(attempt);
@@ -229,8 +243,8 @@ async fn connect_once<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>, reconnect: b
             if ctl.size != used {
                 writer.send(WriteOp::Resize(ctl.size));
             }
-            if let Some((w, h)) = ctl.wanted {
-                writer.send(WriteOp::RequestSize(w, h));
+            if let Some(size) = ctl.wanted {
+                writer.send(WriteOp::RequestSize(size));
             }
             Step::Ready(reader, writer)
         }
@@ -246,6 +260,7 @@ async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>)
             event = reader.next(), if room => match event {
                 ReadEvent::Data(bytes) => ctl.shared.events.push_output(&bytes),
                 ReadEvent::Exited(status) => return End::Exited(status),
+                ReadEvent::Ended(message) => return End::Ended(message),
                 ReadEvent::Lost => return End::Lost,
                 ReadEvent::Failed(e) => return End::Failed(e),
                 ReadEvent::Event(e) => ctl.shared.events.push(e),
@@ -260,9 +275,9 @@ async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>)
                 }
                 Some(Command::Input(event)) => writer.send(WriteOp::Input(event)),
                 Some(Command::Clipboard(text)) => writer.send(WriteOp::Clipboard(text)),
-                Some(Command::RequestSize(w, h)) => {
-                    ctl.wanted = Some((w, h));
-                    writer.send(WriteOp::RequestSize(w, h));
+                Some(Command::RequestSize(size)) => {
+                    ctl.wanted = Some(size);
+                    writer.send(WriteOp::RequestSize(size));
                 }
                 Some(Command::Reconnect) => {}
             },
