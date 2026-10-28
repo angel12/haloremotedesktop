@@ -19,23 +19,49 @@ enum TestVault {
 }
 
 /// `test-sshd` (from `crates/ssh-testserver`) on 127.0.0.1:2222, which CI starts before the tests,
-/// and `test-vncd` (from `crates/vnc-testserver`) on 127.0.0.1:5959.
+/// `test-vncd` (from `crates/vnc-testserver`) on 127.0.0.1:5959, and `test-rdpd` (from
+/// `crates/rdp-testserver`) on 127.0.0.1:3390 with its log on 3391.
 enum TestServer {
     static var isRunning: Bool { portOpen(2222) }
     static var vncIsRunning: Bool { portOpen(5959) }
+    static var rdpIsRunning: Bool { portOpen(3390) }
 
     static func portOpen(_ port: UInt16) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        let fd = connected(port)
+        if fd >= 0 { close(fd) }
+        return fd >= 0
+    }
+
+    /// What `test-rdpd` has received so far: one line per key, pointer event,
+    /// clipboard text or size request (`size <w> <h> <scale>`).
+    static func rdpLog() -> String {
+        let fd = connected(3391)
+        guard fd >= 0 else { return "" }
         defer { close(fd) }
+        var out = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n <= 0 { break }
+            out.append(contentsOf: buffer[..<n])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// A socket connected to 127.0.0.1:`port`, or -1.
+    private static func connected(_ port: UInt16) -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return -1 }
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        return withUnsafePointer(to: &addr) {
+        let ok = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
             }
         }
+        if !ok { close(fd) }
+        return ok ? fd : -1
     }
 }

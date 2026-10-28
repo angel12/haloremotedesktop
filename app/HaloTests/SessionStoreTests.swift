@@ -442,6 +442,54 @@ final class SessionStoreTests: XCTestCase {
         f.sessions.close(tab)
     }
 
+    /// End to end against `test-rdpd` (locally run
+    /// `cargo run -p halo-rdp-testserver --bin test-rdpd`; CI starts it from Plan E3):
+    /// the certificate prompt, NLA sign-in, the first frame through the real
+    /// renderer, then a resize with a new scale. Skipped when it isn't running.
+    func testRemoteDesktopTrustsSignsInAndDrawsTheTestPatternThroughAResize() async throws {
+        try XCTSkipUnless(TestServer.rdpIsRunning, "test-rdpd isn't listening on 127.0.0.1:3390")
+        let f = try await fixture()
+        let (host, endpoint) = try computer("rdpd", port: 3390, protocol: .rdp, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        let graphics = try XCTUnwrap(tab.graphics)
+        try XCTSkipUnless(graphics.canDraw, "no Metal device")
+        // The tab waits for its view; laid out at 800 × 600 pixels at 100%,
+        // the session starts at that size.
+        graphics.space = { DisplaySpace(view: CGSize(width: 800, height: 600), screen: .zero, pointScale: 1) }
+        graphics.viewResized(pixels: CGSize(width: 800, height: 600))
+
+        await waitUntil { if case .certificate? = tab.prompt { true } else { false } }
+        guard case .certificate(_, let details)? = tab.prompt else {
+            return XCTFail("expected a certificate prompt, got \(String(describing: tab.prompt))")
+        }
+        XCTAssertEqual(details.kind, .new)
+        XCTAssertFalse(details.trustedBySystem, "test-rdpd's certificate is its own")
+        XCTAssertEqual(details.sha256.count, 32 * 3 - 1, "SHA-256 as hex pairs with colons")
+        tab.answerTrust(true)
+        await waitUntil { if case .credential? = tab.prompt { true } else { false } }
+        tab.answerCredential(CredentialAnswer(username: "halo", secret: "halo-test", save: false))
+        await waitUntil { tab.phase == .connected }
+        XCTAssertEqual(tab.phase, .connected)
+        await waitUntil { graphics.geometry.desktop == CGSize(width: 800, height: 600) }
+        XCTAssertEqual(graphics.geometry.desktop, CGSize(width: 800, height: 600))
+        let first = await drawsThePattern(graphics)
+        XCTAssertTrue(first, "the first frame matches the test pattern")
+
+        // A smaller view at 150%: the remote follows at once, with a new epoch.
+        graphics.viewResized(pixels: CGSize(width: 640, height: 480))
+        tab.displayScaling = .percent(150)
+        await waitUntil { graphics.geometry.desktop == CGSize(width: 640, height: 480) }
+        XCTAssertEqual(graphics.geometry.desktop, CGSize(width: 640, height: 480))
+        let resized = await drawsThePattern(graphics)
+        XCTAssertTrue(resized, "the resized frame matches too")
+        // The log has Display Control requests: the resize, not the first size.
+        let log = TestServer.rdpLog()
+        XCTAssertTrue(log.contains("size 640 480 150"), log)
+        XCTAssertFalse(log.contains("size 800 600"), "the session started at the view's size: \(log)")
+        f.sessions.close(tab)
+    }
+
     /// Ticks the tab's controller until the renderer draws the test pattern at
     /// the current desktop size, 1:1.
     private func drawsThePattern(_ graphics: GraphicalController) async -> Bool {
