@@ -1513,6 +1513,7 @@ dependencies = [
  "halo-core-vault",
  "halo-framebuffer",
  "halo-proto-ssh",
+ "halo-rdp-testserver",
  "halo-session",
  "halo-ssh-testserver",
  "halo-vnc-testserver",

@@ -1,0 +1,180 @@
+//! The vault as an RDP session sees it: the connection's settings and
+//! credential, pinned certificates, and saving what the user typed.
+
+use std::sync::{Arc, Weak};
+
+use halo_core_model::{
+    AudioMode, ColorDepth, CredRef, Credential, CredentialSecret, EffectiveSettings, PinnedCert,
+    Protocol, Resolution, Tree,
+};
+use halo_proto_ssh::Typed;
+use halo_session as hs;
+use halo_session::{EnvError, SaveOffer};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::error::HaloError;
+use crate::halo_core::{ChangeSet, HaloCore};
+use crate::session::{env_error, is_password, openable, own_credential, save_typed};
+
+fn rdp_credential(c: &Credential) -> Option<hs::RdpCredential> {
+    match &c.secret {
+        CredentialSecret::Password { password } => Some(hs::RdpCredential::new(
+            &c.username,
+            c.domain.as_deref().unwrap_or_default(),
+            Zeroizing::new(password.expose().to_owned()),
+        )),
+        CredentialSecret::SshKey { .. } => None,
+    }
+}
+
+/// Resolves one RDP connection. Runs under the core lock.
+pub(crate) fn resolve_rdp(
+    tree: &Tree,
+    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    host: Uuid,
+    endpoint: Uuid,
+) -> Result<hs::RdpTarget, HaloError> {
+    let (eff, address) = openable(tree, host, endpoint)?;
+    let EffectiveSettings::Rdp(r) = &eff.settings else {
+        return Err(HaloError::invalid(
+            "This isn't a Remote Desktop connection.",
+        ));
+    };
+    let credential = match eff.credential.value {
+        CredRef::Saved(id) => credentials.get(&id).and_then(rdp_credential),
+        _ => None,
+    };
+    let own = own_credential(eff.credential.origin, eff.credential.value)
+        .and_then(|id| credentials.get(&id));
+    let (fixed_size, follow_window) = match r.resolution.value {
+        Resolution::FitWindow => (None, true),
+        Resolution::MatchDisplay => (None, false),
+        Resolution::Fixed { width, height } => (Some((width, height)), false),
+    };
+    Ok(hs::RdpTarget {
+        host: address,
+        port: eff.port.value,
+        nla: r.nla.value,
+        credential,
+        save: SaveOffer {
+            can_save: true,
+            replaces: is_password(own),
+        },
+        color_depth: match r.color_depth.value {
+            ColorDepth::Bpp16 => 16,
+            ColorDepth::Bpp24 => 24,
+            ColorDepth::Bpp32 => 32,
+        },
+        fixed_size,
+        follow_window,
+        audio: match r.audio.value {
+            AudioMode::Local => hs::Audio::Local,
+            AudioMode::Remote => hs::Audio::Remote,
+            AudioMode::Off => hs::Audio::Off,
+        },
+        clipboard: r.clipboard.value,
+        keyboard_layout: r.keyboard_layout.value.clone(),
+    })
+}
+
+/// `DOMAIN\user`, as one user name the vault keeps and the driver splits.
+fn vault_username(c: &hs::RdpCredential) -> String {
+    match &c.domain {
+        Some(d) if !d.is_empty() => format!("{d}\\{}", c.username),
+        _ => c.username.clone(),
+    }
+}
+
+pub(crate) struct RdpEnv {
+    pub(crate) core: Weak<HaloCore>,
+    pub(crate) host: Uuid,
+    pub(crate) endpoint: Uuid,
+}
+
+impl RdpEnv {
+    fn core(&self) -> Result<Arc<HaloCore>, EnvError> {
+        self.core
+            .upgrade()
+            .ok_or_else(|| EnvError::Other("Halo has closed.".into()))
+    }
+}
+
+impl hs::RdpEnvironment for RdpEnv {
+    fn resolve(&self) -> Result<hs::RdpTarget, EnvError> {
+        self.core()?
+            .read(|tree, creds| resolve_rdp(tree, creds, self.host, self.endpoint))
+            .map_err(env_error)
+    }
+
+    fn pinned_cert(&self, host: &str, port: u16) -> Result<Option<hs::PinnedCertInfo>, EnvError> {
+        self.core()?
+            .with_repo(|repo, now| {
+                repo.find_pinned_cert(host, port, now)
+                    .map_err(HaloError::from_repo)
+            })
+            .map(|pin| {
+                pin.map(|p| hs::PinnedCertInfo {
+                    sha256: p.sha256,
+                    not_after_ms: p.not_after_ms,
+                })
+            })
+            .map_err(env_error)
+    }
+
+    fn pin_cert(&self, host: &str, port: u16, cert: &hs::CertInfo) -> Result<(), EnvError> {
+        let (sha256, subject, not_after_ms) =
+            (cert.sha256.clone(), cert.subject.clone(), cert.not_after_ms);
+        self.core()?
+            .with_repo(|repo, now| {
+                let pin = PinnedCert::new(
+                    host,
+                    port,
+                    Protocol::Rdp,
+                    sha256,
+                    subject,
+                    not_after_ms,
+                    now,
+                );
+                repo.pin_cert(pin, now)
+                    .map(|_| ())
+                    .map_err(HaloError::from_repo)
+            })
+            .map_err(env_error)
+    }
+
+    fn save_typed(&self, typed: &hs::RdpCredential) -> Result<(), EnvError> {
+        let (host, endpoint) = (self.host, self.endpoint);
+        let typed = Typed::Password {
+            username: vault_username(typed),
+            password: typed.password.clone(),
+        };
+        self.core()?
+            .write(move |repo, tree, credentials, now| {
+                save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
+                Ok((
+                    (),
+                    ChangeSet {
+                        nodes: vec![host.to_string()],
+                        credentials: true,
+                        ..ChangeSet::default()
+                    },
+                ))
+            })
+            .map_err(env_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domains_go_back_into_the_user_name() {
+        let pw = || Zeroizing::new(String::new());
+        let c = hs::RdpCredential::new("CORP\\alice", "", pw());
+        assert_eq!(vault_username(&c), "CORP\\alice");
+        let c = hs::RdpCredential::new("alice", "", pw());
+        assert_eq!(vault_username(&c), "alice");
+    }
+}

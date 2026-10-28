@@ -12,13 +12,14 @@ mod graphical;
 mod halo_core;
 mod inspector;
 mod keys;
+mod rdp;
 mod session;
 mod tree;
 
 pub use credentials::{CredKindTag, CredentialInput, CredentialRow, CredentialUpdate, SecretInput};
 pub use error::{ErrorKind, HaloError};
 pub use fb::{halo_fb_ack_epoch, halo_fb_lock, halo_fb_release, halo_fb_unlock, HaloFb, HaloRect};
-pub use graphical::{GraphicalSession, InputEvent, MouseButton};
+pub use graphical::{AudioChunk, GraphicalOpen, GraphicalSession, InputEvent, MouseButton};
 pub use halo_core::{
     ChangeSet, CoreListener, CoreStatus, HaloCore, KeyHandoff, NewVaultInfo, VaultState,
 };
@@ -28,7 +29,7 @@ pub use inspector::{
 };
 pub use keys::SshPublicKeyInfo;
 pub use session::{
-    CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind, KbdQuestion, NetworkKind,
-    PromptReason, SessionEvent, SessionState, SshSession, TrustKind,
+    CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
+    KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,
 };
 pub use tree::{EndpointRow, NodeKindTag, NodeRow, Position, ProtocolTag, SearchHit};
