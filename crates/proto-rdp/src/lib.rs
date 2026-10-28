@@ -2,6 +2,7 @@
 //! NLA sign-in, and a session that decodes into a shared framebuffer.
 #![forbid(unsafe_code)]
 
+pub mod capture;
 pub mod cert;
 pub mod clipboard;
 pub mod connect;

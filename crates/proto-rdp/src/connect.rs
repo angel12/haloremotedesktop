@@ -166,6 +166,16 @@ impl Connected {
     }
 }
 
+/// K64 bulk compression, except while recording a capture: each recorded
+/// frame must decode on its own.
+fn compression() -> Option<CompressionType> {
+    #[cfg(feature = "capture")]
+    if crate::capture::Recorder::path().is_some() {
+        return None;
+    }
+    Some(CompressionType::K64)
+}
+
 fn config(params: &ConnectParams) -> Result<ironrdp_connector::Config, RdpError> {
     let codecs: &[&str] = if params.color_depth == 32 {
         &["remotefx:on"]
@@ -221,7 +231,7 @@ fn config(params: &ConnectParams) -> Result<ironrdp_connector::Config, RdpError>
         performance_flags: PerformanceFlags::default(),
         license_cache: None,
         timezone_info: Default::default(),
-        compression_type: Some(CompressionType::K64),
+        compression_type: compression(),
         enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: None,

@@ -315,7 +315,17 @@ impl Connected {
             pointer_software_rendering: result.pointer_software_rendering,
         }
         .build();
+        #[cfg(feature = "capture")]
+        let recorder = crate::capture::Recorder::start(crate::capture::Header {
+            width,
+            height,
+            io_channel_id: result.io_channel_id,
+            user_channel_id: result.user_channel_id,
+            share_id: result.share_id,
+        });
         let mut worker = Worker {
+            #[cfg(feature = "capture")]
+            recorder,
             stage,
             image: DecodedImage::new(PixelFormat::BgrA32, width, height),
             fb,
@@ -359,6 +369,8 @@ impl Connected {
 }
 
 struct Worker {
+    #[cfg(feature = "capture")]
+    recorder: Option<crate::capture::Recorder>,
     stage: ActiveStage,
     image: DecodedImage,
     fb: Arc<Framebuffer>,
@@ -442,6 +454,10 @@ impl Worker {
         if self.reactivating.is_some() {
             self.reactivate_step(frame)?;
             return Ok(true);
+        }
+        #[cfg(feature = "capture")]
+        if let (Some(r), Action::FastPath) = (&mut self.recorder, action) {
+            r.frame(frame);
         }
         let outputs = self
             .stage

@@ -26,7 +26,16 @@ ironrdp-dvc = "=0.9.0"
 ironrdp-displaycontrol = "=0.9.0"
 ironrdp-cliprdr = "=0.8.0"
 ironrdp-rdpsnd = "=0.10.0"
+ironrdp-svc = "=0.9.0"
+
+[features]
+# Records sessions for golden-frame tests (see `capture`). Never in the app.
+capture = []
 
 [dev-dependencies]
 halo-rdp-testserver.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[[example]]
+name = "record"
+required-features = ["capture"]
