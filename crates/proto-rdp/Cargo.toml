@@ -14,7 +14,11 @@ sha2.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-platform-verifier = "0.6"
 x509-cert = "0.2"
+zeroize.workspace = true
+ironrdp-connector = "=0.11.0"
+ironrdp-tokio = "=0.11.0"
 ironrdp-pdu = "=0.10.0"
 
 [dev-dependencies]
+halo-rdp-testserver.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
