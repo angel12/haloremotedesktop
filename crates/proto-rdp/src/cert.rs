@@ -1,0 +1,286 @@
+//! What the user is shown about a server's TLS certificate, and the public key
+//! CredSSP binds to.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{CertificateError, Error as TlsError};
+use x509_cert::der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
+use x509_cert::der::Decode;
+use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::SubjectAltName;
+use x509_cert::Certificate;
+
+use crate::error::RdpError;
+
+/// The common-name attribute (2.5.4.3).
+const OID_COMMON_NAME: &str = "2.5.4.3";
+/// The subject-alternative-name extension (2.5.29.17).
+const OID_SUBJECT_ALT_NAME: &str = "2.5.29.17";
+
+/// A server certificate, as the trust prompt shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertInfo {
+    /// SHA-256 of the DER, as uppercase hex pairs joined by colons.
+    pub sha256: String,
+    pub subject: String,
+    pub issuer: String,
+    /// Unix milliseconds.
+    pub not_before_ms: i64,
+    pub not_after_ms: i64,
+    /// The chain ends at a root this device trusts (whatever the name).
+    pub trusted_by_system: bool,
+    /// The certificate names the host Halo connected to.
+    pub name_matches: bool,
+    /// The subject public key's bits, which CredSSP binds to.
+    pub public_key: Vec<u8>,
+}
+
+impl CertInfo {
+    /// Reads `der` for a connection to `host`. `trusted_by_system` starts false;
+    /// see [`system_trust`].
+    pub fn parse(der: &[u8], host: &str) -> Result<Self, RdpError> {
+        let cert = Certificate::from_der(der)
+            .map_err(|e| RdpError::Protocol(format!("server certificate: {e}")))?;
+        let tbs = &cert.tbs_certificate;
+        let (dns, ips) = alt_names(&cert);
+        let name_matches = if dns.is_empty() && ips.is_empty() {
+            common_name(&cert).is_some_and(|cn| name_matches(&cn, host))
+        } else {
+            match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+                Ok(ip) => ips.contains(&ip),
+                Err(_) => dns.iter().any(|d| name_matches(d, host)),
+            }
+        };
+        Ok(Self {
+            sha256: fingerprint(der),
+            subject: tbs.subject.to_string(),
+            issuer: tbs.issuer.to_string(),
+            not_before_ms: unix_ms(tbs.validity.not_before.to_unix_duration()),
+            not_after_ms: unix_ms(tbs.validity.not_after.to_unix_duration()),
+            trusted_by_system: false,
+            name_matches,
+            public_key: tbs
+                .subject_public_key_info
+                .subject_public_key
+                .raw_bytes()
+                .to_vec(),
+        })
+    }
+}
+
+fn unix_ms(d: std::time::Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// SHA-256 of `der` as `AB:CD:…`.
+pub fn fingerprint(der: &[u8]) -> String {
+    Sha256::digest(der)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn alt_names(cert: &Certificate) -> (Vec<String>, Vec<IpAddr>) {
+    let mut dns = Vec::new();
+    let mut ips = Vec::new();
+    let exts = cert
+        .tbs_certificate
+        .extensions
+        .as_deref()
+        .unwrap_or_default();
+    for ext in exts.iter() {
+        if ext.extn_id.to_string() != OID_SUBJECT_ALT_NAME {
+            continue;
+        }
+        let Ok(san) = SubjectAltName::from_der(ext.extn_value.as_bytes()) else {
+            continue;
+        };
+        for name in san.0 {
+            match name {
+                GeneralName::DnsName(d) => dns.push(d.to_string()),
+                GeneralName::IpAddress(o) => match o.as_bytes().len() {
+                    4 => {
+                        let b: [u8; 4] = o.as_bytes().try_into().unwrap_or_default();
+                        ips.push(IpAddr::from(b));
+                    }
+                    16 => {
+                        let b: [u8; 16] = o.as_bytes().try_into().unwrap_or_default();
+                        ips.push(IpAddr::from(b));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    (dns, ips)
+}
+
+fn common_name(cert: &Certificate) -> Option<String> {
+    for rdn in cert.tbs_certificate.subject.0.iter() {
+        for atv in rdn.0.iter() {
+            if atv.oid.to_string() != OID_COMMON_NAME {
+                continue;
+            }
+            let v = &atv.value;
+            if let Ok(s) = v.decode_as::<Utf8StringRef<'_>>() {
+                return Some(s.as_str().to_owned());
+            }
+            if let Ok(s) = v.decode_as::<PrintableStringRef<'_>>() {
+                return Some(s.as_str().to_owned());
+            }
+            if let Ok(s) = v.decode_as::<Ia5StringRef<'_>>() {
+                return Some(s.as_str().to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Case-insensitive, with a leading `*.` matching exactly one label.
+fn name_matches(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    match pattern.strip_prefix("*.") {
+        Some(rest) => host
+            .split_once('.')
+            .is_some_and(|(first, tail)| !first.is_empty() && tail == rest),
+        None => pattern == host,
+    }
+}
+
+/// Whether the system's certificate authorities vouch for the chain. A name
+/// mismatch still counts as trusted: the prompt shows the name separately.
+/// Blocking (it may ask the OS): run it off the async runtime.
+pub fn system_trust(
+    leaf: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    host: &str,
+    extra_roots: Vec<CertificateDer<'static>>,
+) -> bool {
+    use tokio_rustls::rustls::client::danger::ServerCertVerifier;
+    let provider = Arc::new(ring::default_provider());
+    let verifier = if extra_roots.is_empty() {
+        rustls_platform_verifier::Verifier::new(provider)
+    } else {
+        rustls_platform_verifier::Verifier::new_with_extra_roots(extra_roots, provider)
+    };
+    let Ok(verifier) = verifier else {
+        return false;
+    };
+    let name = server_name(host);
+    match verifier.verify_server_cert(leaf, intermediates, &name, &[], UnixTime::now()) {
+        Ok(_) => true,
+        Err(TlsError::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+        )) => true,
+        Err(_) => false,
+    }
+}
+
+/// The name rustls checks and sends: the host itself, or a placeholder when
+/// it isn't a valid DNS name or IP address.
+pub(crate) fn server_name(host: &str) -> ServerName<'static> {
+    let host = host.trim_matches(['[', ']']);
+    ServerName::try_from(host.to_owned())
+        .unwrap_or_else(|_| ServerName::try_from("rdp.invalid").expect("valid name"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
+
+    fn self_signed(sans: Vec<SanType>, cn: &str) -> Vec<u8> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.subject_alt_names = sans;
+        let key = KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    #[test]
+    fn reads_names_validity_and_fingerprint() {
+        let der = self_signed(
+            vec![SanType::DnsName("pc01.home.arpa".try_into().unwrap())],
+            "PC01",
+        );
+        let info = CertInfo::parse(&der, "PC01.home.arpa").unwrap();
+        assert_eq!(info.sha256, fingerprint(&der));
+        assert_eq!(info.sha256.len(), 32 * 3 - 1);
+        assert!(info
+            .sha256
+            .chars()
+            .all(|c| c == ':' || c.is_ascii_hexdigit()));
+        assert_eq!(info.subject, "CN=PC01");
+        assert_eq!(info.issuer, "CN=PC01");
+        assert!(info.not_before_ms < info.not_after_ms);
+        assert!(info.name_matches);
+        assert!(!info.trusted_by_system);
+        assert!(!info.public_key.is_empty());
+        assert!(!CertInfo::parse(&der, "10.0.0.5").unwrap().name_matches);
+    }
+
+    #[test]
+    fn matches_ip_addresses_and_falls_back_to_the_common_name() {
+        let ip = self_signed(
+            vec![SanType::IpAddress("10.0.0.5".parse().unwrap())],
+            "PC01",
+        );
+        assert!(CertInfo::parse(&ip, "10.0.0.5").unwrap().name_matches);
+        assert!(!CertInfo::parse(&ip, "pc01").unwrap().name_matches);
+        // Windows' own certificate: no alternative names, CN = computer name.
+        let windows = self_signed(Vec::new(), "PC01");
+        assert!(CertInfo::parse(&windows, "pc01").unwrap().name_matches);
+        assert!(
+            !CertInfo::parse(&windows, "192.168.1.20")
+                .unwrap()
+                .name_matches
+        );
+    }
+
+    #[test]
+    fn wildcards_match_one_label() {
+        assert!(name_matches("*.example.com", "pc01.example.com"));
+        assert!(!name_matches("*.example.com", "a.b.example.com"));
+        assert!(!name_matches("*.example.com", "example.com"));
+        assert!(name_matches("PC01.", "pc01"));
+    }
+
+    #[test]
+    fn garbage_is_a_protocol_error() {
+        assert!(matches!(
+            CertInfo::parse(b"not a certificate", "pc01"),
+            Err(RdpError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn system_trust_follows_the_roots_not_the_name() {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Halo Test CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_params = CertificateParams::new(vec!["pc01.test".to_owned()]).unwrap();
+        let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+        let leaf = CertificateDer::from(leaf.der().to_vec());
+        let root = CertificateDer::from(ca.der().to_vec());
+
+        assert!(system_trust(&leaf, &[], "pc01.test", vec![root.clone()]));
+        assert!(
+            system_trust(&leaf, &[], "other.test", vec![root]),
+            "a name mismatch is shown separately"
+        );
+        let own = CertificateDer::from(self_signed(Vec::new(), "PC01"));
+        assert!(!system_trust(&own, &[], "pc01", Vec::new()));
+    }
+}

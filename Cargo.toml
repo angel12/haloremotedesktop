@@ -7,6 +7,7 @@ members = [
     "crates/framebuffer",
     "crates/proto-ssh",
     "crates/proto-vnc",
+    "crates/proto-rdp",
     "crates/ssh-testserver",
     "crates/vnc-testserver",
     "crates/session",
@@ -26,6 +27,7 @@ halo-core-store = { path = "crates/core-store" }
 halo-framebuffer = { path = "crates/framebuffer" }
 halo-proto-ssh = { path = "crates/proto-ssh" }
 halo-proto-vnc = { path = "crates/proto-vnc" }
+halo-proto-rdp = { path = "crates/proto-rdp" }
 halo-ssh-testserver = { path = "crates/ssh-testserver" }
 halo-vnc-testserver = { path = "crates/vnc-testserver" }
 halo-session = { path = "crates/session" }

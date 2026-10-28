@@ -1,0 +1,10 @@
+//! RDP for Halo, on IronRDP's library crates: TLS with certificate pinning,
+//! NLA sign-in, and a session that decodes into a shared framebuffer.
+#![forbid(unsafe_code)]
+
+pub mod cert;
+pub mod error;
+pub mod tls;
+
+pub use cert::CertInfo;
+pub use error::RdpError;
