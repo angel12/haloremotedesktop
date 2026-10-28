@@ -41,7 +41,7 @@ use crate::sound::{AudioQueue, Speaker};
 use crate::tls::{upgrade, TlsStream};
 
 /// A user name, domain and password for NLA or automatic sign-in.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RdpCredential {
     pub username: String,
     pub domain: Option<String>,

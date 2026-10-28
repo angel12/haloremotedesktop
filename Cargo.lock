@@ -1610,8 +1610,10 @@ name = "halo-session"
 version = "0.1.0"
 dependencies = [
  "halo-framebuffer",
+ "halo-proto-rdp",
  "halo-proto-ssh",
  "halo-proto-vnc",
+ "halo-rdp-testserver",
  "halo-ssh-testserver",
  "halo-vnc-testserver",
  "thiserror 2.0.21",

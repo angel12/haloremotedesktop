@@ -9,6 +9,7 @@ mod machine;
 mod manager;
 mod prompts;
 mod queue;
+mod rdp;
 mod ssh;
 mod vnc;
 
@@ -22,10 +23,15 @@ pub use machine::{BACKOFF_SECS, GIVE_UP_AFTER};
 pub use manager::{SessionHandle, SessionManager};
 pub use prompts::{CertificateRequest, CredentialRequest, Prompts, TrustRequest};
 pub use queue::{EventQueue, MAX_BACKLOG, OUTPUT_CHUNK};
+pub use rdp::{
+    Audio, PinnedCertInfo, RdpDriver, RdpEnvironment, RdpOpen, RdpSessionReader, RdpSessionWriter,
+    RdpTarget,
+};
 pub use ssh::{EnvError, SaveOffer, SshDriver, SshEnvironment, SshReader, SshTarget, SshWriter};
 pub use vnc::{
     VncCredential, VncDriver, VncEnvironment, VncKind, VncSessionReader, VncSessionWriter,
     VncSignIn, VncTarget, VNC_PASSWORD_LEN,
 };
 // Credential types the environment builds and receives.
+pub use halo_proto_rdp::{AudioChunk, AudioQueue, CertInfo, RdpCredential};
 pub use halo_proto_ssh::{HostKeyInfo, SavedCredential, SavedSecret, Typed};

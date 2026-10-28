@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 halo-proto-ssh.workspace = true
 halo-proto-vnc.workspace = true
+halo-proto-rdp.workspace = true
 halo-framebuffer.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
@@ -16,4 +17,5 @@ zeroize.workspace = true
 [dev-dependencies]
 halo-ssh-testserver.workspace = true
 halo-vnc-testserver.workspace = true
+halo-rdp-testserver.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
