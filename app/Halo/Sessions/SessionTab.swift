@@ -97,8 +97,8 @@ final class SessionTab: Identifiable {
         let graphics = GraphicalController(settings: settings)
         self.graphics = graphics
         graphics.onInput = { [weak self] event in self?.graphical?.input(event: event) }
-        graphics.onRequestSize = { [weak self] w, h in
-            self?.graphical?.requestSize(width: w, height: h, scalePercent: 100)
+        graphics.onRequestSize = { [weak self] size in
+            self?.graphical?.requestSize(width: size.width, height: size.height, scalePercent: size.scalePercent)
         }
         graphics.onClipboard = { [weak self] text in self?.graphical?.sendClipboard(text: text) }
         graphics.onCaptureStarted = { [weak self] in self?.keyboardHint = true }

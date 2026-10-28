@@ -37,7 +37,7 @@ final class GraphicalController {
     private var throttle = PointerThrottle()
     private var needsDraw = true
     private var resizeTask: Task<Void, Never>?
-    private(set) var lastRequestedSize: PixelPoint?
+    private(set) var lastRequestedSize: SizeRequest?
     private var askedFirstSize = false
 
     /// The view has the keyboard: it's first responder (and, on the Mac, its window is key).
@@ -62,8 +62,10 @@ final class GraphicalController {
 
     /// Keyboard and pointer input for the session.
     var onInput: ((InputEvent) -> Void)?
-    /// Asks the remote desktop for a size in pixels.
-    var onRequestSize: ((UInt32, UInt32) -> Void)?
+    /// Asks the remote desktop for a size in pixels, and Windows for a scale (RDP).
+    var onRequestSize: ((SizeRequest) -> Void)?
+    /// Where the view is: its size, its screen's and pixels per point. Tests swap in their own.
+    var space: @MainActor () -> DisplaySpace = { DisplaySpace(view: .zero, screen: .zero, pointScale: 1) }
     /// Text for the remote clipboard.
     var onClipboard: ((String) -> Void)?
     /// Keys started going to the remote (the Mac shows how to get them back).
@@ -95,6 +97,7 @@ final class GraphicalController {
         view = MetalSessionView(device: renderer?.device)
         geometry.mode = settings.scaling
         geometry.view = view.drawableSize
+        space = { [weak view] in view?.space ?? DisplaySpace(view: .zero, screen: .zero, pointScale: 1) }
         view.onTick = { [weak self] now in self?.tick(now: now) }
         view.onDraw = { [weak self] view in self?.draw(in: view) }
         view.onResize = { [weak self] size in self?.viewResized(pixels: size) }
@@ -148,6 +151,17 @@ final class GraphicalController {
             geometry.mode = newValue
             geometry.resetZoom()
             needsDraw = true
+            requestFittingSize()
+        }
+    }
+
+    /// RDP: the tab's display scaling. With FitWindow a change asks for the
+    /// new scale at once; otherwise it waits for the next connection.
+    var displayScaling: DisplayScaling {
+        get { settings.rdp?.scaling ?? .auto }
+        set {
+            guard settings.rdp != nil, newValue != settings.rdp?.scaling else { return }
+            settings.rdp?.scaling = newValue
             requestFittingSize()
         }
     }
@@ -279,15 +293,25 @@ final class GraphicalController {
         }
     }
 
-    /// Asks the remote to match the view, when the settings and mode say to
-    /// (`resize_to_window`, Smart sizing, not view-only) and the size is new.
+    /// Asks the remote to match the view, with Smart sizing, when the settings
+    /// say to and the size or scale is new. RDP: FitWindow, at the tab's
+    /// display scaling. VNC: `resize_to_window` and not view-only, at 100%.
+    /// Actual size never resizes the remote.
     private func requestFittingSize() {
-        guard source != nil, settings.resizeToWindow, !settings.viewOnly, geometry.mode == .smartSizing,
-              geometry.view.width >= 1, geometry.view.height >= 1 else { return }
-        let size = PixelPoint(x: UInt32(geometry.view.width.rounded()), y: UInt32(geometry.view.height.rounded()))
-        guard size != lastRequestedSize else { return }
-        lastRequestedSize = size
-        onRequestSize?(size.x, size.y)
+        guard source != nil, geometry.mode == .smartSizing, geometry.view.width >= 1, geometry.view.height >= 1
+        else { return }
+        let request: SizeRequest
+        if let rdp = settings.rdp {
+            guard let asked = rdp.request(view: geometry.view, pointScale: space().pointScale) else { return }
+            request = asked
+        } else {
+            guard settings.resizeToWindow, !settings.viewOnly else { return }
+            request = SizeRequest(width: UInt32(geometry.view.width.rounded()),
+                                  height: UInt32(geometry.view.height.rounded()), scalePercent: 100)
+        }
+        guard request != lastRequestedSize else { return }
+        lastRequestedSize = request
+        onRequestSize?(request)
     }
 
     // MARK: Pointer (positions in view pixels)

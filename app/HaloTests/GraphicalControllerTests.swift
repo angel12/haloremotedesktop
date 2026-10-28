@@ -4,12 +4,13 @@ import XCTest
 @MainActor
 final class GraphicalControllerTests: XCTestCase {
     private var inputs: [InputEvent] = []
-    private var sizes: [PixelPoint] = []
+    private var requests: [SizeRequest] = []
+    private var sizes: [PixelPoint] { requests.map { PixelPoint(x: $0.width, y: $0.height) } }
 
     private func controller(_ settings: GraphicalSettings = .standard) -> GraphicalController {
         let c = GraphicalController(settings: settings)
         c.onInput = { [weak self] in self?.inputs.append($0) }
-        c.onRequestSize = { [weak self] w, h in self?.sizes.append(PixelPoint(x: w, y: h)) }
+        c.onRequestSize = { [weak self] in self?.requests.append($0) }
         return c
     }
 
@@ -62,6 +63,71 @@ final class GraphicalControllerTests: XCTestCase {
         c.viewResized(pixels: CGSize(width: 900, height: 700))
         c.mode = .smartSizing
         XCTAssertEqual(sizes, [PixelPoint(x: 900, y: 700)])
+    }
+
+    func testRdpFitWindowAsksWithTheScaleWhenEitherChanges() async {
+        var settings = GraphicalSettings.standard
+        settings.rdp = RdpDisplay()
+        let c = controller(settings)
+        c.space = { DisplaySpace(view: .zero, screen: .zero, pointScale: 2) }
+        c.viewResized(pixels: CGSize(width: 1600, height: 1000))
+        c.attach(TestFramebuffer(width: 4, height: 4))
+        c.desktopResized(width: 1024, height: 768)
+        XCTAssertEqual(requests, [SizeRequest(width: 1600, height: 1000, scalePercent: 200)], "Auto: the screen's scale")
+        c.displayScaling = .percent(150)
+        XCTAssertEqual(requests.last, SizeRequest(width: 1600, height: 1000, scalePercent: 150), "a new scale goes at once")
+        c.displayScaling = .percent(150)
+        XCTAssertEqual(requests.count, 2, "the same size and scale aren't asked twice")
+        c.displayScaling = .lowResolution
+        XCTAssertEqual(requests.last, SizeRequest(width: 800, height: 500, scalePercent: 100), "points at 100%")
+        c.viewResized(pixels: CGSize(width: 1200, height: 1000))
+        await settle()
+        XCTAssertEqual(requests.last, SizeRequest(width: 600, height: 500, scalePercent: 100), "the view's points")
+        XCTAssertEqual(requests.count, 4)
+    }
+
+    /// As for VNC, only Smart sizing resizes the remote: Actual size keeps the
+    /// last size, so Low resolution never shrinks the desktop to a quarter.
+    func testRdpActualSizeNeverResizesTheRemote() async {
+        var settings = GraphicalSettings.standard
+        settings.scaling = .actualSize
+        settings.rdp = RdpDisplay(scaling: .lowResolution)
+        let c = controller(settings)
+        c.space = { DisplaySpace(view: .zero, screen: .zero, pointScale: 2) }
+        c.attach(TestFramebuffer(width: 4, height: 4))
+        c.viewResized(pixels: CGSize(width: 1600, height: 1000))
+        c.desktopResized(width: 1600, height: 1000)
+        c.displayScaling = .percent(200)
+        c.displayScaling = .lowResolution
+        await settle()
+        XCTAssertTrue(requests.isEmpty, "Actual size: no size or scale is asked for")
+        XCTAssertEqual(c.geometry.desktop, CGSize(width: 1600, height: 1000))
+        // Smart sizing asks at once, at the tab's scaling; Actual size again stops it.
+        c.mode = .smartSizing
+        XCTAssertEqual(requests, [SizeRequest(width: 800, height: 500, scalePercent: 100)])
+        c.mode = .actualSize
+        c.viewResized(pixels: CGSize(width: 1200, height: 900))
+        c.displayScaling = .auto
+        await settle()
+        XCTAssertEqual(requests.count, 1)
+    }
+
+    func testRdpFixedAndMatchDisplayNeverAsk() async {
+        for resolution in [RdpResolution.matchDisplay, .fixed(width: 1280, height: 720)] {
+            var settings = GraphicalSettings.standard
+            settings.rdp = RdpDisplay(resolution: resolution)
+            let c = controller(settings)
+            c.attach(TestFramebuffer(width: 4, height: 4))
+            c.viewResized(pixels: CGSize(width: 900, height: 700))
+            c.desktopResized(width: 1024, height: 768)
+            c.displayScaling = .percent(200)
+            XCTAssertEqual(c.displayScaling, .percent(200), "kept for the next connection")
+            await settle()
+            XCTAssertTrue(requests.isEmpty, "\(resolution)")
+        }
+        let vnc = controller()
+        vnc.displayScaling = .percent(200)
+        XCTAssertEqual(vnc.displayScaling, .auto, "VNC has no display scaling")
     }
 
     func testPointerInputIsMappedLimitedAndOrdered() {
