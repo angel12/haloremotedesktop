@@ -244,7 +244,7 @@ struct CredentialPromptView: View {
             Section {
                 switch kind {
                 case .usernamePassword:
-                    TextField("User name", text: $username)
+                    TextField("User name", text: $username, prompt: userHint)
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -286,6 +286,11 @@ struct CredentialPromptView: View {
                     .accessibilityIdentifier("promptConnect")
             }
         }
+    }
+
+    /// RDP takes Windows' forms of a user name (spec §4).
+    private var userHint: Text? {
+        tab.endpointProtocol == .rdp ? Text(verbatim: "DOMAIN\\user or user@domain") : nil
     }
 
     private var saveLabel: String {

@@ -130,6 +130,23 @@ final class GraphicalControllerTests: XCTestCase {
         XCTAssertEqual(vnc.displayScaling, .auto, "VNC has no display scaling")
     }
 
+    func testWaitingForLayoutEndsWithTheFirstSizeOrTheLimit() async {
+        let c = controller()
+        XCTAssertFalse(c.hasLayout)
+        let start = ContinuousClock.now
+        let waiting = Task { await c.waitForLayout(limit: .seconds(10)) }
+        try? await Task.sleep(for: .milliseconds(50))
+        c.viewResized(pixels: .zero)
+        XCTAssertFalse(c.hasLayout, "an empty size isn't a layout")
+        c.viewResized(pixels: CGSize(width: 800, height: 600))
+        let laidOut = await waiting.value
+        XCTAssertTrue(laidOut)
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2), "it ends with the layout, not the limit")
+        let alone = controller()
+        let timedOut = await alone.waitForLayout(limit: .milliseconds(100))
+        XCTAssertFalse(timedOut, "no layout: it gives up at the limit")
+    }
+
     func testPointerInputIsMappedLimitedAndOrdered() {
         let c = controller()
         c.attach(TestFramebuffer(width: 4, height: 4))

@@ -32,6 +32,11 @@ final class SessionTab: Identifiable {
     var viewOnly = false
     /// Graphical tabs: the connection's clipboard setting (Paste to Remote shows when on).
     var sendsClipboard = true
+    /// RDP tabs: Windows' display scaling (the toolbar changes it; with
+    /// FitWindow it applies at once, otherwise on the next connection).
+    var displayScaling: DisplayScaling = .auto {
+        didSet { graphics?.displayScaling = displayScaling }
+    }
     /// Graphical tabs on iPhone and iPad: trackpad or direct touch (the toolbar switches it).
     var touchMode: TouchMode = .trackpad {
         didSet { graphics?.touchMode = touchMode }
@@ -43,10 +48,12 @@ final class SessionTab: Identifiable {
 
     /// SSH tabs.
     @ObservationIgnored let terminal: TerminalController?
-    /// VNC and Screen Sharing tabs.
+    /// Remote Desktop, VNC and Screen Sharing tabs.
     @ObservationIgnored let graphics: GraphicalController?
     @ObservationIgnored private(set) var session: TabSession?
     @ObservationIgnored private var pump: Task<Void, Never>?
+    /// RDP: a connect waiting for the view's first layout (the store starts it).
+    @ObservationIgnored var pendingConnect: Task<Void, Never>?
     /// The store decides whether a bell marks the tab (only when it isn't selected).
     @ObservationIgnored var onBell: (() -> Void)?
     /// Whether the tab is the one on screen (iOS takes the remote's clipboard only then).
@@ -82,7 +89,7 @@ final class SessionTab: Identifiable {
         terminal.onBell = { [weak self] in self?.onBell?() }
     }
 
-    /// A remote desktop tab (VNC or Screen Sharing).
+    /// A remote screen tab (Remote Desktop, VNC or Screen Sharing).
     init(hostId: String, endpointId: String, hostName: String, graphical tag: ProtocolTag,
          settings: GraphicalSettings) {
         self.hostId = hostId
@@ -91,6 +98,7 @@ final class SessionTab: Identifiable {
         self.hostName = hostName
         protocolTitle = tag.title
         displayMode = settings.scaling
+        displayScaling = settings.rdp?.scaling ?? .auto
         viewOnly = settings.viewOnly
         sendsClipboard = settings.clipboard
         terminal = nil
@@ -136,6 +144,8 @@ final class SessionTab: Identifiable {
     /// Closes the session (if any) and stops relaying its events. A graphical
     /// tab first finishes its uploads and releases the framebuffer.
     func detach() {
+        pendingConnect?.cancel()
+        pendingConnect = nil
         pump?.cancel()
         pump = nil
         graphics?.detach()

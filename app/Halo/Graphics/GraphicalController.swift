@@ -38,6 +38,8 @@ final class GraphicalController {
     private var needsDraw = true
     private var resizeTask: Task<Void, Never>?
     private(set) var lastRequestedSize: SizeRequest?
+    /// Layout has given the view a size (RDP's first size waits for it).
+    private(set) var hasLayout = false
     private var askedFirstSize = false
 
     /// The view has the keyboard: it's first responder (and, on the Mac, its window is key).
@@ -282,6 +284,7 @@ final class GraphicalController {
     // MARK: Size
 
     func viewResized(pixels: CGSize) {
+        if pixels.width >= 1 && pixels.height >= 1 { hasLayout = true }
         geometry.view = pixels
         geometry.settle()
         needsDraw = true
@@ -291,6 +294,15 @@ final class GraphicalController {
             guard !Task.isCancelled else { return }
             self?.requestFittingSize()
         }
+    }
+
+    /// Waits until layout gives the view a size, at most `limit`. True if it did.
+    func waitForLayout(limit: Duration) async -> Bool {
+        let deadline = ContinuousClock.now + limit
+        while !hasLayout, ContinuousClock.now < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return hasLayout
     }
 
     /// Asks the remote to match the view, with Smart sizing, when the settings

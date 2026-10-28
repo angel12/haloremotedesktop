@@ -69,11 +69,90 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(f.sessions.selectedId, f.sessions.tabs[1].id)
     }
 
-    func testRemoteDesktopDoesntConnectYet() async throws {
+    func testARemoteDesktopTabConnectsWithItsSettings() async throws {
         let f = try await fixture()
-        let (host, endpoint) = try computer("rdp", port: 3389, protocol: .rdp, in: f)
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
+        f.library.setField(target, key: "rdp.dpi_scale", input: .set(value: .choice(id: "150")))
+        f.library.setField(target, key: "rdp.clipboard", input: .set(value: .bool(value: false)))
+        XCTAssertTrue(SessionStore.canConnect(endpoint))
+        XCTAssertTrue(SessionStore.isGraphical(.rdp))
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
-        XCTAssertTrue(f.sessions.tabs.isEmpty)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertEqual(tab.title, "pc01 · Remote Desktop")
+        XCTAssertNotNil(tab.graphics)
+        XCTAssertNil(tab.terminal)
+        XCTAssertEqual(tab.displayScaling, .percent(150))
+        XCTAssertEqual(tab.graphics?.displayScaling, .percent(150))
+        XCTAssertFalse(tab.sendsClipboard)
+        XCTAssertFalse(tab.viewOnly)
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
+
+        // The tab's own choice outlives the setting when it connects again.
+        tab.displayScaling = .lowResolution
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertEqual(tab.graphics?.displayScaling, .lowResolution)
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+    }
+
+    func testARemoteDesktopTabWaitsForItsViewBeforeConnecting() async throws {
+        let f = try await fixture()
+        f.sessions.layoutWait = .seconds(30)
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertEqual(tab.phase, .connecting)
+        XCTAssertNil(tab.session, "no session before the view has a size")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(tab.session)
+        tab.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
+        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)), "it connected once the view had a size")
+        // Now laid out, Reconnect connects at once.
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertNotNil(tab.session)
+        // Closing a tab that's still waiting drops its connect.
+        let (other, rdp) = try computer("pc02", port: 9, protocol: .rdp, in: f)
+        f.sessions.open(host: other, endpoint: rdp, library: f.library)
+        let waiting = try XCTUnwrap(f.sessions.selected)
+        f.sessions.close(waiting)
+        waiting.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(waiting.session)
+        // VNC doesn't wait.
+        let (mac, vnc) = try computer("mac", port: 9, protocol: .vnc, in: f)
+        f.sessions.open(host: mac, endpoint: vnc, library: f.library)
+        XCTAssertNotNil(f.sessions.selected?.session)
+    }
+
+    /// The `GraphicalOpen` a connecting tab sends, for each resolution and scaling.
+    func testTheGraphicalOpenFollowsTheSettings() {
+        let space = DisplaySpace(view: CGSize(width: 2000, height: 1200), screen: CGSize(width: 3024, height: 1964),
+                                 pointScale: 2)
+        func open(_ resolution: RdpResolution, _ scaling: DisplayScaling, layout: String = "auto") -> GraphicalOpen {
+            var settings = GraphicalSettings.standard
+            settings.rdp = RdpDisplay(resolution: resolution, scaling: scaling)
+            settings.keyboardLayout = layout
+            return SessionStore.graphicalOpen(settings: settings, space: space) { "de-CH" }
+        }
+        let fixed = RdpResolution.fixed(width: 1280, height: 720)
+        let cases: [(RdpResolution, DisplayScaling, UInt32, UInt32, UInt32)] = [
+            (.fitWindow, .auto, 2000, 1200, 200), (.fitWindow, .percent(150), 2000, 1200, 150),
+            (.fitWindow, .lowResolution, 1000, 600, 100),
+            (.matchDisplay, .auto, 3024, 1964, 200), (.matchDisplay, .percent(125), 3024, 1964, 125),
+            (.matchDisplay, .lowResolution, 1512, 982, 100),
+            (fixed, .auto, 1280, 720, 100), (fixed, .percent(200), 1280, 720, 200),
+            (fixed, .lowResolution, 1280, 720, 100),
+        ]
+        for (resolution, scaling, width, height, scale) in cases {
+            XCTAssertEqual(open(resolution, scaling),
+                           GraphicalOpen(width: width, height: height, scalePercent: scale, keyboardLayout: "de-CH"),
+                           "\(resolution) \(scaling)")
+        }
+        XCTAssertEqual(open(.fitWindow, .auto, layout: "fr-FR").keyboardLayout, "fr-FR", "the setting, unless auto")
+        XCTAssertEqual(SessionStore.graphicalOpen(settings: .standard, space: space) { "de-CH" }, .ignored,
+                       "VNC and Screen Sharing")
     }
 
     func testAVNCTabAsksAboutEncryptionFirst() async throws {

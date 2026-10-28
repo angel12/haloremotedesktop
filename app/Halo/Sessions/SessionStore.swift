@@ -75,10 +75,10 @@ final class SessionStore {
         row.endpoints.first(where: \.isDefault) ?? row.endpoints.first
     }
 
-    /// SSH, VNC and Screen Sharing connect; Remote Desktop comes later.
-    static func canConnect(_ endpoint: EndpointRow) -> Bool { endpoint.protocol != .rdp }
+    /// Every protocol connects: SSH, Remote Desktop, VNC and Screen Sharing.
+    static func canConnect(_ endpoint: EndpointRow) -> Bool { true }
 
-    static func isGraphical(_ tag: ProtocolTag) -> Bool { tag == .vnc || tag == .screenSharing }
+    static func isGraphical(_ tag: ProtocolTag) -> Bool { tag == .rdp || tag == .vnc || tag == .screenSharing }
 
     /// Opens a connection: focuses its existing tab unless `newTab`, else adds one and connects.
     func open(host: NodeRow, endpoint: EndpointRow, library: LibraryStore, newTab: Bool = false) {
@@ -101,17 +101,48 @@ final class SessionStore {
     }
 
     /// Starts a new session for the tab (Connect, Reconnect). Its scrollback or last frame stays.
+    /// An RDP tab whose view hasn't been laid out yet (it has just opened)
+    /// waits for its size, at most `layoutWait`, so the desktop starts at it.
     func connect(_ tab: SessionTab, library: LibraryStore) {
         if let row = library.row(tab.hostId) { tab.hostName = row.name }
+        guard tab.endpointProtocol == .rdp, let graphics = tab.graphics, !graphics.hasLayout else {
+            return openSession(tab, library: library)
+        }
+        tab.detach()
+        tab.prompt = nil
+        tab.phase = .connecting
+        let wait = layoutWait
+        tab.pendingConnect = Task { [weak self, weak tab, weak library] in
+            _ = await graphics.waitForLayout(limit: wait)
+            guard let self, let tab, let library, !Task.isCancelled else { return }
+            self.openSession(tab, library: library)
+        }
+    }
+
+    /// RDP: how long a connecting tab waits for its view's first layout before
+    /// it falls back to its window's or the screen's size.
+    var layoutWait: Duration = .seconds(1)
+
+    /// What `openGraphical` is given: RDP's first size, scale and keyboard
+    /// layout from its settings and where the view is. VNC and Screen Sharing ignore it.
+    static func graphicalOpen(settings: GraphicalSettings, space: DisplaySpace,
+                              hardwareKeyboard: () -> String) -> GraphicalOpen {
+        guard let rdp = settings.rdp else { return .ignored }
+        let keyboard = KeyboardLayout.tag(setting: settings.keyboardLayout, hardware: hardwareKeyboard)
+        return GraphicalOpen(rdp: rdp, space: space, keyboardLayout: keyboard)
+    }
+
+    private func openSession(_ tab: SessionTab, library: LibraryStore) {
         let model = library.inspector(.endpoint(host: tab.hostId, endpoint: tab.endpointId))
         do {
             if let graphics = tab.graphics {
-                let settings = GraphicalSettings(model: model)
+                var settings = GraphicalSettings(model: model)
+                // The display scaling stays as the user left it, as the display mode does.
+                settings.rdp?.scaling = tab.displayScaling
                 graphics.update(settings: settings)
                 tab.viewOnly = settings.viewOnly
                 tab.sendsClipboard = settings.clipboard
-                // VNC and Screen Sharing ignore the view; Plan E2 fills it in for RDP.
-                let view = GraphicalOpen(width: 0, height: 0, scalePercent: 100, keyboardLayout: "")
+                let view = Self.graphicalOpen(settings: settings, space: graphics.space()) { KeyboardLayout.hardware }
                 tab.attach(.graphical(try core.openGraphical(endpointId: tab.endpointId, view: view)))
             } else if let terminal = tab.terminal {
                 terminal.update(appearance: TerminalAppearance(model: model))
