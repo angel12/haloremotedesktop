@@ -1,6 +1,6 @@
 # Halo RDP — Design
 
-**Status:** Design approved in brainstorming, 2026-10-27; written spec awaiting review
+**Status:** Design approved, 2026-10-27
 **Parent spec:** `docs/superpowers/specs/2026-10-20-halo-remote-desktop-design.md`. This is the second half of build step 5 ("VNC and Screen Sharing, then RDP, using the Metal pipeline"), and it refines parent §2, §3, §6 and §7.
 **Builds on:**
 - the VNC and Screen Sharing milestone (`2026-10-23-halo-vnc-screen-sharing-design.md`, plans D1–D3, merged as PRs #5–#7 with iPhone fixes in #8–#10): the framebuffer and its C interface, `MetalSessionView`, display modes, the input model, clipboard sync and graphical tabs;
