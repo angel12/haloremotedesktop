@@ -4,8 +4,11 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
+use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::credssp::KerberosConfig;
 use ironrdp_connector::sspi::credssp::NStatusCode;
 use ironrdp_connector::sspi::generator::NetworkRequest;
@@ -13,12 +16,15 @@ use ironrdp_connector::{
     BitmapConfig, ClientConnector, ConnectionOutcome, ConnectionResult, ConnectorError,
     ConnectorErrorKind, Credentials, DesktopSize, ServerName,
 };
+use ironrdp_displaycontrol::client::DisplayControlClient;
+use ironrdp_dvc::DrdynvcClient;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::nego::FailureCode;
 use ironrdp_pdu::rdp::capability_sets::{
     client_codecs_capabilities, MajorPlatformType, RailSupportLevel,
 };
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags};
+use ironrdp_rdpsnd::client::Rdpsnd;
 use ironrdp_tokio::{NetworkClient, TokioFramed};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
@@ -27,8 +33,11 @@ use tokio_rustls::rustls::pki_types::CertificateDer;
 use zeroize::Zeroizing;
 
 use crate::cert::CertInfo;
+use crate::clipboard::{ClipBackend, ClipEvent};
 use crate::display::DisplayRequest;
 use crate::error::RdpError;
+use crate::session::ReconnectCookie;
+use crate::sound::{AudioQueue, Speaker};
 use crate::tls::{upgrade, TlsStream};
 
 /// A user name, domain and password for NLA or automatic sign-in.
@@ -101,6 +110,8 @@ pub struct ConnectParams {
     pub timeout: Duration,
     /// Test-only roots for the "trusted by this device" check.
     pub extra_roots: Vec<CertificateDer<'static>>,
+    /// From the last connection to this server, so Windows resumes the session.
+    pub reconnect_cookie: Option<ReconnectCookie>,
 }
 
 impl ConnectParams {
@@ -117,6 +128,7 @@ impl ConnectParams {
             client_name: "Halo".into(),
             timeout: Duration::from_secs(15),
             extra_roots: Vec::new(),
+            reconnect_cookie: None,
         }
     }
 }
@@ -132,14 +144,16 @@ pub struct Handshake {
     upgraded: ironrdp_tokio::Upgraded,
     certificate: CertInfo,
     params: ConnectParams,
+    clip_events: Option<std_mpsc::Receiver<ClipEvent>>,
+    audio: Option<Arc<AudioQueue>>,
 }
 
 /// Signed in: the session can start.
-#[allow(dead_code)] // `framed` and `params` are read by the session (next task).
 pub struct Connected {
     pub(crate) framed: Framed,
     pub(crate) result: ConnectionResult,
-    pub(crate) params: ConnectParams,
+    pub(crate) clip_events: Option<std_mpsc::Receiver<ClipEvent>>,
+    pub(crate) audio: Option<Arc<AudioQueue>>,
 }
 
 impl Connected {
@@ -254,7 +268,28 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
     let _ = SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
     let client_addr = tcp.local_addr()?;
 
-    let mut connector = ClientConnector::new(config(params)?, client_addr);
+    let display =
+        DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    let mut connector =
+        ClientConnector::new(config(params)?, client_addr).with_static_channel(display);
+    let mut clip_events = None;
+    if params.clipboard {
+        let (tx, rx) = std_mpsc::channel();
+        connector =
+            connector.with_static_channel(CliprdrClient::new(Box::new(ClipBackend { events: tx })));
+        clip_events = Some(rx);
+    }
+    let mut audio = None;
+    if params.audio == Audio::Local {
+        let queue = Arc::new(AudioQueue::default());
+        connector = connector.with_static_channel(Rdpsnd::new(Box::new(Speaker {
+            queue: queue.clone(),
+        })));
+        audio = Some(queue);
+    }
+    if let Some(cookie) = &params.reconnect_cookie {
+        connector = connector.with_auto_reconnect_cookie(cookie.0.clone());
+    }
     let mut framed = TokioFramed::new(tcp);
     let should_upgrade = timeout_at(
         deadline,
@@ -277,6 +312,8 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
         upgraded,
         certificate,
         params: params.clone(),
+        clip_events,
+        audio,
     })
 }
 
@@ -338,10 +375,19 @@ impl Handshake {
         .map_err(|_| RdpError::Timeout)?
         .map_err(from_connector)?;
         match outcome {
+            ConnectionOutcome::Connected(result)
+                if crate::display::too_big(
+                    result.desktop_size.width,
+                    result.desktop_size.height,
+                ) =>
+            {
+                Err(RdpError::Protocol("the desktop is too big".into()))
+            }
             ConnectionOutcome::Connected(result) => Ok(Connected {
                 framed: self.framed,
                 result,
-                params: self.params,
+                clip_events: self.clip_events,
+                audio: self.audio,
             }),
             ConnectionOutcome::Redirected(_) => Err(RdpError::Unsupported(
                 "This computer redirects to another server, which Halo doesn't support yet.".into(),

@@ -1,0 +1,698 @@
+//! The live session (spec §6): IronRDP's `ActiveStage` on a dedicated
+//! `halo-rdp-session` thread, fed by a reader task, writing through a writer
+//! task, and copying changed rectangles into the shared framebuffer.
+
+use std::fmt;
+use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
+
+use halo_framebuffer::{Framebuffer, Rect};
+use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, OwnedFormatDataResponse};
+use ironrdp_cliprdr::CliprdrClient;
+use ironrdp_connector::connection_activation::{
+    ConnectionActivationSequence, ConnectionActivationState,
+};
+use ironrdp_connector::Sequence as _;
+use ironrdp_core::WriteBuf;
+use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_graphics::pointer::DecodedPointer;
+use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
+use ironrdp_pdu::Action;
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{
+    ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
+};
+use ironrdp_tokio::{split_tokio_framed, FramedWrite as _};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+
+use crate::clipboard::ClipEvent;
+use crate::connect::Connected;
+use crate::display::DisplayRequest;
+use crate::error::RdpError;
+use crate::input::{FastPathInputEvent, MAX_BATCH};
+use crate::sound::AudioQueue;
+
+/// The biggest pointer shape shown; Windows sends up to 384×384 at high scales.
+pub const MAX_CURSOR: u16 = 384;
+
+/// The server's auto-reconnect cookie, kept for the next connection. Opaque
+/// and secret: it stands in for a sign-in.
+#[derive(Clone)]
+pub struct ReconnectCookie(pub(crate) ServerAutoReconnect);
+
+impl fmt::Debug for ReconnectCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReconnectCookie(***)")
+    }
+}
+
+/// Something the session saw, besides pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RdpEvent {
+    /// The desktop has a new size; the framebuffer has a new epoch.
+    Resized {
+        width: u32,
+        height: u32,
+    },
+    /// A pointer shape as straight RGBA; empty to hide it.
+    Cursor {
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        rgba: Vec<u8>,
+    },
+    Clipboard(String),
+    /// A new auto-reconnect cookie (compared by presence only).
+    ReconnectCookie,
+    /// Windows ended the session on purpose; don't reconnect. With a message
+    /// for the user when the reason is known.
+    Ended(Option<String>),
+    /// The connection ended; no more events follow.
+    Lost(RdpError),
+}
+
+/// What Windows' reason for ending a session means to the user (spec §7).
+pub fn end_message(code: ProtocolIndependentCode) -> Option<&'static str> {
+    use ProtocolIndependentCode as C;
+    Some(match code {
+        C::LogoffByUser => "You signed out of Windows.",
+        C::DisconnectedByOtherconnection => "Someone else signed in to this computer.",
+        C::IdleTimeout => "The session ended after being idle.",
+        C::LogonTimeout => "The session ended because signing in took too long.",
+        C::RpcInitiatedDisconnect | C::RpcInitiatedDisconnectByuser => {
+            "An administrator disconnected the session."
+        }
+        C::RpcInitiatedLogoff => "An administrator signed you out.",
+        C::ServerShutdown => "The computer is shutting down.",
+        _ => return None,
+    })
+}
+
+/// IronRDP hands over only `ErrorInfo::description()`, so the known codes
+/// are matched by their description.
+fn ending(reason: &GracefulDisconnectReason) -> Option<String> {
+    use ProtocolIndependentCode as C;
+    let GracefulDisconnectReason::Other(text) = reason else {
+        return None;
+    };
+    [
+        C::LogoffByUser,
+        C::DisconnectedByOtherconnection,
+        C::IdleTimeout,
+        C::LogonTimeout,
+        C::RpcInitiatedDisconnect,
+        C::RpcInitiatedDisconnectByuser,
+        C::RpcInitiatedLogoff,
+        C::ServerShutdown,
+    ]
+    .into_iter()
+    .find(|c| ErrorInfo::ProtocolIndependentCode(*c).description() == *text)
+    .and_then(end_message)
+    .map(Into::into)
+}
+
+/// A 12×19 arrow (outline black, fill white), for "the default pointer".
+pub fn default_arrow() -> (u32, u32, Vec<u8>) {
+    const ROWS: [&str; 19] = [
+        "X           ",
+        "XX          ",
+        "X.X         ",
+        "X..X        ",
+        "X...X       ",
+        "X....X      ",
+        "X.....X     ",
+        "X......X    ",
+        "X.......X   ",
+        "X........X  ",
+        "X.........X ",
+        "X......XXXXX",
+        "X...X..X    ",
+        "X..XX..X    ",
+        "X.X  X..X   ",
+        "XX   X..X   ",
+        "X     X..X  ",
+        "      X..X  ",
+        "       XX   ",
+    ];
+    let mut rgba = Vec::with_capacity(12 * 19 * 4);
+    for row in ROWS {
+        for c in row.bytes() {
+            rgba.extend_from_slice(match c {
+                b'X' => &[0, 0, 0, 255],
+                b'.' => &[255, 255, 255, 255],
+                _ => &[0, 0, 0, 0],
+            });
+        }
+    }
+    (12, 19, rgba)
+}
+
+fn cursor_event(p: &DecodedPointer) -> Option<RdpEvent> {
+    if p.width > MAX_CURSOR || p.height > MAX_CURSOR {
+        return None;
+    }
+    let (w, h) = (u32::from(p.width), u32::from(p.height));
+    if p.bitmap_data.len() != (w * h * 4) as usize {
+        return None;
+    }
+    Some(RdpEvent::Cursor {
+        width: w,
+        height: h,
+        hotspot_x: u32::from(p.hotspot_x).min(w.saturating_sub(1)),
+        hotspot_y: u32::from(p.hotspot_y).min(h.saturating_sub(1)),
+        rgba: p.bitmap_data.clone(),
+    })
+}
+
+fn rect_of(r: &InclusiveRectangle) -> Rect {
+    Rect::new(
+        u32::from(r.left),
+        u32::from(r.top),
+        u32::from(r.right.saturating_sub(r.left)) + 1,
+        u32::from(r.bottom.saturating_sub(r.top)) + 1,
+    )
+}
+
+enum Msg {
+    Frame(Action, Vec<u8>),
+    ReadFailed(RdpError),
+    Input(Vec<FastPathInputEvent>),
+    Clipboard(String),
+    Resize(DisplayRequest),
+    Close,
+}
+
+/// Events from the session. Dropping it stops reading the connection.
+pub struct RdpReader {
+    events: mpsc::UnboundedReceiver<RdpEvent>,
+    cookie: Arc<std::sync::Mutex<Option<ReconnectCookie>>>,
+    reader: AbortHandle,
+}
+
+impl Drop for RdpReader {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+impl RdpReader {
+    /// The next event; `Lost` forever once the session has ended.
+    pub async fn next(&mut self) -> RdpEvent {
+        self.events
+            .recv()
+            .await
+            .unwrap_or(RdpEvent::Lost(RdpError::Lost))
+    }
+
+    /// The latest auto-reconnect cookie, if the server sent one.
+    pub fn reconnect_cookie(&self) -> Option<ReconnectCookie> {
+        self.cookie
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// Commands to the session. Cheap to clone.
+#[derive(Clone)]
+pub struct RdpWriter {
+    inbox: mpsc::Sender<Msg>,
+}
+
+impl RdpWriter {
+    /// Sends input, in fast-path batches of at most [`MAX_BATCH`] events.
+    pub async fn input(&self, events: Vec<FastPathInputEvent>) {
+        if !events.is_empty() {
+            let _ = self.inbox.send(Msg::Input(events)).await;
+        }
+    }
+
+    /// Offers `text` as the local clipboard.
+    pub async fn clipboard(&self, text: String) {
+        let _ = self.inbox.send(Msg::Clipboard(text)).await;
+    }
+
+    /// Asks for a new desktop size and scale, once Display Control is ready.
+    pub async fn resize(&self, request: DisplayRequest) {
+        let _ = self.inbox.send(Msg::Resize(request)).await;
+    }
+
+    /// Ends the session politely.
+    pub async fn close(&self) {
+        let _ = self.inbox.send(Msg::Close).await;
+    }
+}
+
+impl Connected {
+    /// The sound queue, when sound plays on this device.
+    pub fn audio(&self) -> Option<Arc<AudioQueue>> {
+        self.audio.clone()
+    }
+
+    /// Starts the session: decoding into `fb` (resized to the desktop first),
+    /// with a reader task and a writer task on the current Tokio runtime.
+    pub fn start(self, fb: Arc<Framebuffer>) -> (RdpReader, RdpWriter) {
+        let Connected {
+            framed,
+            result,
+            clip_events,
+            audio,
+            ..
+        } = self;
+        let (mut read, mut write) = split_tokio_framed(framed);
+        let (inbox, mut messages) = mpsc::channel::<Msg>(64);
+        let (out, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (events, event_rx) = mpsc::unbounded_channel();
+        let cookie = Arc::new(std::sync::Mutex::new(None));
+
+        let frames = inbox.clone();
+        let reader = tokio::spawn(async move {
+            loop {
+                match read.read_pdu().await {
+                    Ok((action, frame)) => {
+                        if frames
+                            .send(Msg::Frame(action, frame.to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = frames.send(Msg::ReadFailed(RdpError::from(e))).await;
+                        return;
+                    }
+                }
+            }
+        })
+        .abort_handle();
+        tokio::spawn(async move {
+            while let Some(bytes) = outgoing.recv().await {
+                if write.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let (width, height) = (result.desktop_size.width, result.desktop_size.height);
+        fb.resize(u32::from(width), u32::from(height));
+        let _ = events.send(RdpEvent::Resized {
+            width: u32::from(width),
+            height: u32::from(height),
+        });
+        let stage = ActiveStageBuilder {
+            static_channels: result.static_channels,
+            user_channel_id: result.user_channel_id,
+            io_channel_id: result.io_channel_id,
+            message_channel_id: result.message_channel_id,
+            share_id: result.share_id,
+            compression_type: result.compression_type,
+            enable_server_pointer: result.enable_server_pointer,
+            pointer_software_rendering: result.pointer_software_rendering,
+        }
+        .build();
+        let mut worker = Worker {
+            stage,
+            image: DecodedImage::new(PixelFormat::BgrA32, width, height),
+            fb,
+            activation: result.activation_factory,
+            reactivating: None,
+            pending_resize: None,
+            local_text: None,
+            clip_events,
+            out,
+            events: events.clone(),
+            cookie: cookie.clone(),
+            audio: audio.clone(),
+        };
+        worker.send(vec![crate::input::locks_off()]);
+        let thread = std::thread::Builder::new()
+            .name("halo-rdp-session".into())
+            .spawn(move || {
+                while let Some(msg) = messages.blocking_recv() {
+                    if !worker.handle(msg) {
+                        break;
+                    }
+                }
+                if let Some(audio) = &worker.audio {
+                    audio.close();
+                }
+            });
+        if thread.is_err() {
+            let _ = events.send(RdpEvent::Lost(RdpError::Protocol(
+                "couldn't start the session thread".into(),
+            )));
+        }
+        (
+            RdpReader {
+                events: event_rx,
+                cookie,
+                reader,
+            },
+            RdpWriter { inbox },
+        )
+    }
+}
+
+struct Worker {
+    stage: ActiveStage,
+    image: DecodedImage,
+    fb: Arc<Framebuffer>,
+    activation: ironrdp_connector::connection_activation::ConnectionActivationFactory,
+    reactivating: Option<ConnectionActivationSequence>,
+    pending_resize: Option<DisplayRequest>,
+    /// The text last offered as the local clipboard.
+    local_text: Option<String>,
+    clip_events: Option<std_mpsc::Receiver<ClipEvent>>,
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    events: mpsc::UnboundedSender<RdpEvent>,
+    cookie: Arc<std::sync::Mutex<Option<ReconnectCookie>>>,
+    audio: Option<Arc<AudioQueue>>,
+}
+
+impl Worker {
+    /// Handles one message; `false` ends the session.
+    fn handle(&mut self, msg: Msg) -> bool {
+        let result = match msg {
+            Msg::Frame(action, frame) => self.frame(action, &frame),
+            Msg::ReadFailed(e) => Err(e),
+            Msg::Input(events) => {
+                self.send(events);
+                Ok(true)
+            }
+            Msg::Clipboard(text) => {
+                self.offer_text(text);
+                Ok(true)
+            }
+            Msg::Resize(request) => {
+                self.pending_resize = Some(request);
+                self.try_resize();
+                Ok(true)
+            }
+            Msg::Close => {
+                if let Ok(outputs) = self.stage.graceful_shutdown() {
+                    for o in outputs {
+                        if let ActiveStageOutput::ResponseFrame(f) = o {
+                            let _ = self.out.send(f);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+        };
+        match result {
+            Ok(go_on) => go_on,
+            Err(e) => {
+                let _ = self.events.send(RdpEvent::Lost(e));
+                false
+            }
+        }
+    }
+
+    fn emit(&self, event: RdpEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn write(&self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            let _ = self.out.send(bytes);
+        }
+    }
+
+    fn send(&mut self, events: Vec<FastPathInputEvent>) {
+        if self.reactivating.is_some() {
+            return;
+        }
+        for batch in events.chunks(MAX_BATCH) {
+            if let Ok(outputs) = self.stage.process_fastpath_input(&mut self.image, batch) {
+                for o in outputs {
+                    if let ActiveStageOutput::ResponseFrame(f) = o {
+                        self.write(f);
+                    }
+                }
+            }
+        }
+    }
+
+    fn frame(&mut self, action: Action, frame: &[u8]) -> Result<bool, RdpError> {
+        if self.reactivating.is_some() {
+            self.reactivate_step(frame)?;
+            return Ok(true);
+        }
+        let outputs = self
+            .stage
+            .process(&mut self.image, action, frame, None)
+            .map_err(|e| RdpError::Protocol(e.to_string()))?;
+        for output in outputs {
+            match output {
+                ActiveStageOutput::ResponseFrame(f) => self.write(f),
+                ActiveStageOutput::GraphicsUpdate(r) => {
+                    let rect = rect_of(&r);
+                    let stride = self.image.stride();
+                    let data = self.image.data();
+                    self.fb.write(|px| px.put_bgrx_from(rect, data, stride));
+                }
+                ActiveStageOutput::PointerDefault => {
+                    let (width, height, rgba) = default_arrow();
+                    self.emit(RdpEvent::Cursor {
+                        width,
+                        height,
+                        hotspot_x: 0,
+                        hotspot_y: 0,
+                        rgba,
+                    });
+                }
+                ActiveStageOutput::PointerHidden => self.emit(RdpEvent::Cursor {
+                    width: 0,
+                    height: 0,
+                    hotspot_x: 0,
+                    hotspot_y: 0,
+                    rgba: Vec::new(),
+                }),
+                ActiveStageOutput::PointerBitmap(p) => {
+                    if let Some(e) = cursor_event(&p) {
+                        self.emit(e);
+                    }
+                }
+                ActiveStageOutput::AutoReconnectCookie(c) => {
+                    *self.cookie.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(ReconnectCookie(c));
+                    self.emit(RdpEvent::ReconnectCookie);
+                }
+                ActiveStageOutput::Terminate(reason) => {
+                    self.emit(RdpEvent::Ended(ending(&reason)));
+                    return Ok(false);
+                }
+                ActiveStageOutput::DeactivateAll => {
+                    self.reactivating = Some(self.activation.create());
+                    self.drive_reactivation()?;
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        self.clipboard_events();
+        self.try_resize();
+        Ok(true)
+    }
+
+    /// Feeds one frame to the reactivation sequence.
+    fn reactivate_step(&mut self, frame: &[u8]) -> Result<(), RdpError> {
+        let Some(seq) = self.reactivating.as_mut() else {
+            return Ok(());
+        };
+        let mut buf = WriteBuf::new();
+        let written = seq
+            .step(frame, None, &mut buf)
+            .map_err(|e| RdpError::Protocol(e.to_string()))?;
+        if written.size().is_some() {
+            self.write(buf.filled().to_vec());
+        }
+        self.drive_reactivation()
+    }
+
+    /// Runs the steps that need no input, and finishes once finalized.
+    fn drive_reactivation(&mut self) -> Result<(), RdpError> {
+        loop {
+            let Some(seq) = self.reactivating.as_mut() else {
+                return Ok(());
+            };
+            if let ConnectionActivationState::Finalized {
+                desktop_size,
+                share_id,
+                enable_server_pointer,
+                pointer_software_rendering,
+                static_channel_chunk_size,
+                ..
+            } = seq.connection_activation_state()
+            {
+                let (io, user) = (seq.io_channel_id(), seq.user_channel_id());
+                self.reactivating = None;
+                if !self.stage.reactivate(
+                    io,
+                    user,
+                    share_id,
+                    enable_server_pointer,
+                    pointer_software_rendering,
+                    static_channel_chunk_size,
+                ) {
+                    return Err(RdpError::Protocol("bad channel chunk size".into()));
+                }
+                let (w, h) = (desktop_size.width, desktop_size.height);
+                if crate::display::too_big(w, h) {
+                    return Err(RdpError::Protocol("the desktop is too big".into()));
+                }
+                self.image = DecodedImage::new(PixelFormat::BgrA32, w, h);
+                self.fb.resize(u32::from(w), u32::from(h));
+                self.emit(RdpEvent::Resized {
+                    width: u32::from(w),
+                    height: u32::from(h),
+                });
+                return Ok(());
+            }
+            if seq.next_pdu_hint().is_some() {
+                return Ok(());
+            }
+            let mut buf = WriteBuf::new();
+            let written = seq
+                .step_no_input(&mut buf)
+                .map_err(|e| RdpError::Protocol(e.to_string()))?;
+            if written.size().is_some() {
+                self.write(buf.filled().to_vec());
+            }
+        }
+    }
+
+    fn try_resize(&mut self) {
+        if self.reactivating.is_some() {
+            return;
+        }
+        let Some(r) = self.pending_resize else {
+            return;
+        };
+        if self.stage.display_control_ready() != Some(true) {
+            return;
+        }
+        if let Some(Ok(bytes)) =
+            self.stage
+                .encode_resize(r.width, r.height, Some(r.scale_percent), None)
+        {
+            self.write(bytes);
+            self.pending_resize = None;
+        }
+    }
+
+    fn offer_text(&mut self, text: String) {
+        self.local_text = Some(text);
+        let Some(cliprdr) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
+            return;
+        };
+        let formats = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+        if let Ok(messages) = cliprdr.initiate_copy(&formats) {
+            if let Ok(bytes) = self.stage.process_svc_processor_messages(messages) {
+                self.write(bytes);
+            }
+        }
+    }
+
+    fn clipboard_events(&mut self) {
+        let Some(rx) = &self.clip_events else {
+            return;
+        };
+        let pending: Vec<ClipEvent> = rx.try_iter().collect();
+        for event in pending {
+            match event {
+                ClipEvent::RemoteHasText => {
+                    let Some(cliprdr) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
+                        continue;
+                    };
+                    if let Ok(messages) = cliprdr.initiate_paste(ClipboardFormatId::CF_UNICODETEXT)
+                    {
+                        if let Ok(bytes) = self.stage.process_svc_processor_messages(messages) {
+                            self.write(bytes);
+                        }
+                    }
+                }
+                ClipEvent::TextRequested => {
+                    let response = match &self.local_text {
+                        Some(text) => OwnedFormatDataResponse::new_unicode_string(text),
+                        None => OwnedFormatDataResponse::new_error(),
+                    };
+                    let Some(cliprdr) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
+                        continue;
+                    };
+                    if let Ok(messages) = cliprdr.submit_format_data(response) {
+                        if let Ok(bytes) = self.stage.process_svc_processor_messages(messages) {
+                            self.write(bytes);
+                        }
+                    }
+                }
+                ClipEvent::Text(text) => self.emit(RdpEvent::Clipboard(text)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_endings_have_messages() {
+        let reason = |c| {
+            GracefulDisconnectReason::Other(ErrorInfo::ProtocolIndependentCode(c).description())
+        };
+        assert_eq!(
+            ending(&reason(ProtocolIndependentCode::LogoffByUser)).as_deref(),
+            Some("You signed out of Windows.")
+        );
+        assert_eq!(
+            ending(&reason(
+                ProtocolIndependentCode::DisconnectedByOtherconnection
+            ))
+            .as_deref(),
+            Some("Someone else signed in to this computer.")
+        );
+        assert_eq!(ending(&reason(ProtocolIndependentCode::OutOfMemory)), None);
+        assert_eq!(ending(&GracefulDisconnectReason::ServerInitiated), None);
+    }
+
+    #[test]
+    fn the_default_arrow_is_well_formed() {
+        let (w, h, rgba) = default_arrow();
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert_eq!(&rgba[..4], &[0, 0, 0, 255], "the tip is at the hotspot");
+    }
+
+    #[test]
+    fn big_or_malformed_cursors_are_ignored() {
+        let p = |w: u16, h: u16, len: usize| DecodedPointer {
+            width: w,
+            height: h,
+            hotspot_x: 50,
+            hotspot_y: 1,
+            bitmap_data: vec![0; len],
+        };
+        assert!(cursor_event(&p(MAX_CURSOR + 1, 1, (MAX_CURSOR as usize + 1) * 4)).is_none());
+        assert!(cursor_event(&p(2, 2, 3)).is_none());
+        let Some(RdpEvent::Cursor { hotspot_x, .. }) = cursor_event(&p(4, 4, 64)) else {
+            panic!("expected a cursor");
+        };
+        assert_eq!(hotspot_x, 3, "hotspots are clamped inside the shape");
+    }
+
+    #[test]
+    fn inclusive_rectangles_become_rects() {
+        let r = InclusiveRectangle {
+            left: 10,
+            top: 20,
+            right: 19,
+            bottom: 20,
+        };
+        assert_eq!(rect_of(&r), Rect::new(10, 20, 10, 1));
+    }
+}
