@@ -1,9 +1,11 @@
 //! The TLS upgrade. Unlike `ironrdp-tls`, the handshake signature is still
 //! checked against the certificate's key; only the chain is left to the
 //! user's trust decision, which runs after the handshake and before anything
-//! is sent.
+//! is sent. Asking the OS whether it trusts the chain is separate, optional
+//! and time-limited (see [`within`]): only the certificate prompt wants it.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::client::danger::{
@@ -18,10 +20,30 @@ use tokio_rustls::rustls::{
 };
 use tokio_rustls::TlsConnector;
 
-use crate::cert::{server_name, system_trust, CertInfo};
+use crate::cert::{server_name, CertInfo};
 use crate::error::RdpError;
 
 pub type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+/// How long the OS gets to judge a certificate chain before the prompt goes
+/// ahead without an answer.
+pub(crate) const SYSTEM_TRUST_LIMIT: Duration = Duration::from_secs(3);
+
+/// The certificates the server sent, kept for a later system-trust check.
+pub(crate) struct Presented {
+    pub leaf: CertificateDer<'static>,
+    pub chain: Vec<CertificateDer<'static>>,
+}
+
+/// Runs a blocking `check` off the runtime; false if it takes longer than
+/// `limit` or fails. (A check that outlives the limit is left to finish on
+/// its own blocking thread.)
+pub(crate) async fn within(limit: Duration, check: impl FnOnce() -> bool + Send + 'static) -> bool {
+    tokio::time::timeout(limit, tokio::task::spawn_blocking(check))
+        .await
+        .map(|joined| joined.unwrap_or(false))
+        .unwrap_or(false)
+}
 
 /// Accepts any chain, keeping what the server sent for the trust decision.
 #[derive(Debug)]
@@ -84,12 +106,12 @@ impl ServerCertVerifier for Recorder {
 }
 
 /// Runs the TLS handshake over `tcp` and describes the server's certificate.
-/// `extra_roots` is for tests only (a test CA the system doesn't know).
-pub async fn upgrade(
+/// `trusted_by_system` is left false: the OS is only asked on demand, from
+/// what comes back in [`Presented`].
+pub(crate) async fn upgrade(
     tcp: TcpStream,
     host: &str,
-    extra_roots: Vec<CertificateDer<'static>>,
-) -> Result<(TlsStream, CertInfo), RdpError> {
+) -> Result<(TlsStream, CertInfo, Presented), RdpError> {
     // Always name the provider: test builds link aws-lc too, through the test server.
     let provider = Arc::new(ring::default_provider());
     let recorder = Arc::new(Recorder {
@@ -117,13 +139,8 @@ pub async fn upgrade(
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or_else(|| RdpError::Protocol("TLS: no server certificate".into()))?;
-    let mut info = CertInfo::parse(leaf.as_ref(), host)?;
-    let host = host.to_owned();
-    info.trusted_by_system =
-        tokio::task::spawn_blocking(move || system_trust(&leaf, &chain, &host, extra_roots))
-            .await
-            .unwrap_or(false);
-    Ok((tls, info))
+    let info = CertInfo::parse(leaf.as_ref(), host)?;
+    Ok((tls, info, Presented { leaf, chain }))
 }
 
 #[cfg(test)]
@@ -166,9 +183,10 @@ mod tests {
         });
 
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let (mut tls, info) = upgrade(tcp, "pc01", Vec::new()).await.unwrap();
+        let (mut tls, info, _) = upgrade(tcp, "pc01").await.unwrap();
         assert_eq!(info.sha256, fingerprint(&der));
         assert!(info.name_matches);
+        // The handshake itself never asks the OS.
         assert!(!info.trusted_by_system);
         tls.write_all(b"ping").await.unwrap();
         let mut b = [0u8; 4];
@@ -185,9 +203,29 @@ mod tests {
             let _ = listener.accept().await.unwrap();
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
-        assert_eq!(
-            upgrade(tcp, "pc01", Vec::new()).await.err(),
-            Some(RdpError::Lost)
-        );
+        assert_eq!(upgrade(tcp, "pc01").await.err(), Some(RdpError::Lost));
+    }
+
+    #[tokio::test]
+    async fn a_quick_check_gives_its_answer() {
+        assert!(within(Duration::from_secs(5), || true).await);
+        assert!(!within(Duration::from_secs(5), || false).await);
+    }
+
+    #[tokio::test]
+    async fn a_slow_check_is_given_up_on() {
+        let started = std::time::Instant::now();
+        let answer = within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_millis(500));
+            true
+        })
+        .await;
+        assert!(!answer);
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_check_is_false() {
+        assert!(!within(Duration::from_secs(5), || panic!("boom")).await);
     }
 }

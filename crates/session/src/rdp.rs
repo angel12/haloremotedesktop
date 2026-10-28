@@ -185,6 +185,7 @@ impl<E: RdpEnvironment> RdpDriver<E> {
             return Err(ConnectError::HostKeyChanged);
         }
         let cert = hs.certificate().clone();
+        let trusted_by_system = hs.system_trust().await;
         drop(hs);
         let trusted = ctx
             .prompts
@@ -196,7 +197,7 @@ impl<E: RdpEnvironment> RdpDriver<E> {
                 issuer: cert.issuer.clone(),
                 not_before_ms: cert.not_before_ms,
                 not_after_ms: cert.not_after_ms,
-                trusted_by_system: cert.trusted_by_system,
+                trusted_by_system,
                 name_matches: cert.name_matches,
                 kind,
             })

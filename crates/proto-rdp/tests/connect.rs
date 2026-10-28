@@ -26,6 +26,14 @@ async fn nla_sign_in_reaches_the_desktop() {
 }
 
 #[tokio::test]
+async fn a_self_signed_certificate_is_not_trusted_by_the_system() {
+    let server = TestRdpServer::start(TestRdpConfig::default()).await;
+    let hs = connect(&params(&server)).await.unwrap();
+    assert!(!hs.certificate().trusted_by_system);
+    assert!(!hs.system_trust().await);
+}
+
+#[tokio::test]
 async fn a_wrong_password_is_an_auth_failure() {
     let server = TestRdpServer::start(TestRdpConfig::default()).await;
     let hs = connect(&params(&server)).await.unwrap();

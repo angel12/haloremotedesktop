@@ -3,6 +3,7 @@
 //! connection sequence.
 
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
@@ -32,13 +33,13 @@ use tokio::time::{timeout_at, Instant};
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use zeroize::Zeroizing;
 
-use crate::cert::CertInfo;
+use crate::cert::{system_trust, CertInfo};
 use crate::clipboard::{ClipBackend, ClipEvent};
 use crate::display::DisplayRequest;
 use crate::error::RdpError;
 use crate::session::ReconnectCookie;
 use crate::sound::{AudioQueue, Speaker};
-use crate::tls::{upgrade, TlsStream};
+use crate::tls::{upgrade, within, Presented, TlsStream, SYSTEM_TRUST_LIMIT};
 
 /// A user name, domain and password for NLA or automatic sign-in.
 #[derive(Clone, PartialEq, Eq)]
@@ -143,6 +144,7 @@ pub struct Handshake {
     connector: ClientConnector,
     upgraded: ironrdp_tokio::Upgraded,
     certificate: CertInfo,
+    presented: Presented,
     params: ConnectParams,
     clip_events: Option<std_mpsc::Receiver<ClipEvent>>,
     audio: Option<Arc<AudioQueue>>,
@@ -309,18 +311,16 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
     .map_err(|_| RdpError::Timeout)?
     .map_err(from_connector)?;
     let (tcp, leftover) = framed.into_inner();
-    let (tls, certificate) = timeout_at(
-        deadline,
-        upgrade(tcp, &params.host, params.extra_roots.clone()),
-    )
-    .await
-    .map_err(|_| RdpError::Timeout)??;
+    let (tls, certificate, presented) = timeout_at(deadline, upgrade(tcp, &params.host))
+        .await
+        .map_err(|_| RdpError::Timeout)??;
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     Ok(Handshake {
         framed: TokioFramed::new_with_leftover(tls, leftover),
         connector,
         upgraded,
         certificate,
+        presented,
         params: params.clone(),
         clip_events,
         audio,
@@ -344,6 +344,21 @@ impl NetworkClient for NoNetwork {
 impl Handshake {
     pub fn certificate(&self) -> &CertInfo {
         &self.certificate
+    }
+
+    /// Whether the system's certificate authorities vouch for the server's
+    /// certificate. Information for the prompt only: it asks the OS off the
+    /// runtime, and gives up after `SYSTEM_TRUST_LIMIT` and answers false.
+    /// The future owns what it needs (a `Handshake` is not `Sync`, so it must
+    /// not hold `&self` across the wait).
+    pub fn system_trust(&self) -> impl Future<Output = bool> + Send + 'static {
+        let leaf = self.presented.leaf.clone();
+        let chain = self.presented.chain.clone();
+        let host = self.params.host.clone();
+        let roots = self.params.extra_roots.clone();
+        within(SYSTEM_TRUST_LIMIT, move || {
+            system_trust(&leaf, &chain, &host, roots)
+        })
     }
 
     /// Whether the server chose NLA, so signing in needs a credential first.

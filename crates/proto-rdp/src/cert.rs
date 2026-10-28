@@ -41,7 +41,7 @@ pub struct CertInfo {
 
 impl CertInfo {
     /// Reads `der` for a connection to `host`. `trusted_by_system` starts false;
-    /// see [`system_trust`].
+    /// `Handshake::system_trust` answers it on demand (see [`system_trust`]).
     pub fn parse(der: &[u8], host: &str) -> Result<Self, RdpError> {
         let cert = Certificate::from_der(der)
             .map_err(|e| RdpError::Protocol(format!("server certificate: {e}")))?;

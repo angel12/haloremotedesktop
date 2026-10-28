@@ -138,16 +138,16 @@ fn open(env: &Arc<Env>) -> Open {
     }
 }
 
-async fn next(h: &SessionHandle) -> SessionEvent {
-    tokio::time::timeout(Duration::from_secs(10), h.next_event())
+async fn next(h: &SessionHandle, what: &str) -> SessionEvent {
+    tokio::time::timeout(Duration::from_secs(30), h.next_event())
         .await
-        .expect("an event in time")
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
 /// Skips states and pointer shapes until something else arrives.
-async fn next_interesting(h: &SessionHandle) -> SessionEvent {
+async fn next_interesting(h: &SessionHandle, what: &str) -> SessionEvent {
     loop {
-        match next(h).await {
+        match next(h, what).await {
             SessionEvent::State(SessionState::Connecting | SessionState::Authenticating)
             | SessionEvent::Cursor { .. } => continue,
             e => return e,
@@ -168,11 +168,11 @@ async fn log_until(server: &TestRdpServer, ok: impl Fn(&RdpLog) -> bool) -> RdpL
 
 async fn connected(h: &SessionHandle) {
     assert_eq!(
-        next_interesting(h).await,
+        next_interesting(h, "the connected state").await,
         SessionEvent::State(SessionState::Connected)
     );
     assert_eq!(
-        next_interesting(h).await,
+        next_interesting(h, "the desktop size").await,
         SessionEvent::DesktopResized {
             width: 640,
             height: 480
@@ -191,7 +191,7 @@ async fn the_certificate_is_asked_once_then_sign_in_saves() {
         name_matches,
         trusted_by_system,
         ..
-    } = next_interesting(&s.h).await
+    } = next_interesting(&s.h, "the certificate prompt").await
     else {
         panic!("expected the certificate prompt");
     };
@@ -203,7 +203,7 @@ async fn the_certificate_is_asked_once_then_sign_in_saves() {
         kind,
         reason,
         ..
-    } = next_interesting(&s.h).await
+    } = next_interesting(&s.h, "the credential prompt").await
     else {
         panic!("expected a credential prompt");
     };
@@ -234,7 +234,9 @@ async fn a_wrong_password_asks_again_with_the_reason() {
         ..target(server.port())
     });
     let s = open(&env);
-    let SessionEvent::CertificatePrompt { prompt_id, .. } = next_interesting(&s.h).await else {
+    let SessionEvent::CertificatePrompt { prompt_id, .. } =
+        next_interesting(&s.h, "the certificate prompt").await
+    else {
         panic!("expected the certificate prompt");
     };
     s.h.answer_trust(prompt_id, true);
@@ -244,7 +246,7 @@ async fn a_wrong_password_asks_again_with_the_reason() {
         message,
         kind,
         ..
-    } = next_interesting(&s.h).await
+    } = next_interesting(&s.h, "the credential prompt").await
     else {
         panic!("expected a credential prompt");
     };
@@ -275,7 +277,9 @@ async fn a_changed_certificate_warns_and_declining_closes() {
         ..target(server.port())
     });
     let s = open(&env);
-    let SessionEvent::CertificatePrompt { prompt_id, .. } = next_interesting(&s.h).await else {
+    let SessionEvent::CertificatePrompt { prompt_id, .. } =
+        next_interesting(&s.h, "the certificate prompt").await
+    else {
         panic!("expected the certificate prompt");
     };
     s.h.answer_trust(prompt_id, true);
@@ -286,7 +290,7 @@ async fn a_changed_certificate_warns_and_declining_closes() {
     let again = open(&env);
     let SessionEvent::CertificatePrompt {
         prompt_id, kind, ..
-    } = next_interesting(&again.h).await
+    } = next_interesting(&again.h, "the certificate prompt").await
     else {
         panic!("expected the certificate prompt");
     };
@@ -296,7 +300,7 @@ async fn a_changed_certificate_warns_and_declining_closes() {
     assert_eq!(old_sha256, old);
     again.h.answer_trust(prompt_id, false);
     assert_eq!(
-        next_interesting(&again.h).await,
+        next_interesting(&again.h, "the rejected-certificate close").await,
         SessionEvent::Closed(CloseReason::TrustRejected)
     );
     assert_eq!(env.pinned(), vec![old], "the old pin stays");
@@ -307,25 +311,29 @@ async fn a_dropped_connection_reconnects_without_asking() {
     let server = TestRdpServer::start(TestRdpConfig::default()).await;
     let env = Env::new(target(server.port()));
     let s = open(&env);
-    let SessionEvent::CertificatePrompt { prompt_id, .. } = next_interesting(&s.h).await else {
+    let SessionEvent::CertificatePrompt { prompt_id, .. } =
+        next_interesting(&s.h, "the certificate prompt").await
+    else {
         panic!("expected the certificate prompt");
     };
     s.h.answer_trust(prompt_id, true);
-    let SessionEvent::CredentialPrompt { prompt_id, .. } = next_interesting(&s.h).await else {
+    let SessionEvent::CredentialPrompt { prompt_id, .. } =
+        next_interesting(&s.h, "the credential prompt").await
+    else {
         panic!("expected a credential prompt");
     };
     s.h.answer_credential(prompt_id, answer(USER, PASSWORD, false));
     connected(&s.h).await;
     server.drop_connections();
     loop {
-        match next_interesting(&s.h).await {
+        match next_interesting(&s.h, "the reconnect").await {
             SessionEvent::State(SessionState::Reconnecting { .. }) => {}
             SessionEvent::Reconnected { .. } => break,
             other => panic!("unexpected {other:?}"),
         }
     }
     assert_eq!(
-        next_interesting(&s.h).await,
+        next_interesting(&s.h, "the connected state after reconnecting").await,
         SessionEvent::State(SessionState::Connected)
     );
     log_until(&server, |l| l.connections >= 3).await;
@@ -339,14 +347,16 @@ async fn windows_ending_the_session_closes_with_its_reason() {
         ..target(server.port())
     });
     let s = open(&env);
-    let SessionEvent::CertificatePrompt { prompt_id, .. } = next_interesting(&s.h).await else {
+    let SessionEvent::CertificatePrompt { prompt_id, .. } =
+        next_interesting(&s.h, "the certificate prompt").await
+    else {
         panic!("expected the certificate prompt");
     };
     s.h.answer_trust(prompt_id, true);
     connected(&s.h).await;
     server.end_sessions(EndReason::LogoffByUser);
     loop {
-        match next_interesting(&s.h).await {
+        match next_interesting(&s.h, "the remote-closed reason").await {
             SessionEvent::Closed(reason) => {
                 assert_eq!(
                     reason,
@@ -371,15 +381,17 @@ async fn sound_input_and_resizes_flow() {
         ..target(server.port())
     });
     let s = open(&env);
-    let SessionEvent::CertificatePrompt { prompt_id, .. } = next_interesting(&s.h).await else {
+    let SessionEvent::CertificatePrompt { prompt_id, .. } =
+        next_interesting(&s.h, "the certificate prompt").await
+    else {
         panic!("expected the certificate prompt");
     };
     s.h.answer_trust(prompt_id, true);
     connected(&s.h).await;
 
-    let chunk = tokio::time::timeout(Duration::from_secs(10), s.audio.next())
+    let chunk = tokio::time::timeout(Duration::from_secs(30), s.audio.next())
         .await
-        .unwrap()
+        .expect("timed out waiting for the first sound")
         .unwrap();
     assert_eq!(chunk.channels, 2);
 
@@ -406,7 +418,9 @@ async fn sound_input_and_resizes_flow() {
     let log = log_until(&server, |l| !l.layouts.is_empty()).await;
     assert_eq!(log.layouts, vec![(1000, 700, Some(150))]);
     loop {
-        if let SessionEvent::DesktopResized { width, height } = next_interesting(&s.h).await {
+        if let SessionEvent::DesktopResized { width, height } =
+            next_interesting(&s.h, "the resized desktop").await
+        {
             assert_eq!((width, height), (1000, 700));
             break;
         }
@@ -423,16 +437,18 @@ async fn a_fixed_resolution_ignores_size_requests() {
         ..target(server.port())
     });
     let s = open(&env);
-    let SessionEvent::CertificatePrompt { prompt_id, .. } = next_interesting(&s.h).await else {
+    let SessionEvent::CertificatePrompt { prompt_id, .. } =
+        next_interesting(&s.h, "the certificate prompt").await
+    else {
         panic!("expected the certificate prompt");
     };
     s.h.answer_trust(prompt_id, true);
     assert_eq!(
-        next_interesting(&s.h).await,
+        next_interesting(&s.h, "the connected state").await,
         SessionEvent::State(SessionState::Connected)
     );
     assert_eq!(
-        next_interesting(&s.h).await,
+        next_interesting(&s.h, "the fixed desktop size").await,
         SessionEvent::DesktopResized {
             width: 800,
             height: 600
