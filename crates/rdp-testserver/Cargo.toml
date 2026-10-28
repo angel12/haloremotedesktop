@@ -1,0 +1,27 @@
+[package]
+name = "halo-rdp-testserver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "In-process RDP server for Halo's tests, and the test-rdpd binary for UI tests. Never shipped."
+
+[dependencies]
+tokio.workspace = true
+async-trait = "0.1"
+bytes = "1"
+# ironrdp-server isn't on crates.io for the 2026-10-23 IronRDP release that
+# proto-rdp uses (crates.io's 0.13.0 is a release behind, and Cargo allows only
+# one `picky` 7.0.0-rc per workspace), so these come from that release's commit.
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "e899a8261170063ef995e6d337ea873da2e449e2", default-features = false }
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "e899a8261170063ef995e6d337ea873da2e449e2" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "e899a8261170063ef995e6d337ea873da2e449e2" }
+ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP", rev = "e899a8261170063ef995e6d337ea873da2e449e2" }
+ironrdp-rdpsnd = { git = "https://github.com/Devolutions/IronRDP", rev = "e899a8261170063ef995e6d337ea873da2e449e2" }
+ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", rev = "e899a8261170063ef995e6d337ea873da2e449e2" }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[[bin]]
+name = "test-rdpd"
+path = "src/bin/test-rdpd.rs"
