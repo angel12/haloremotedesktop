@@ -169,8 +169,11 @@ final class SessionTab: Identifiable {
             notice = message
         case .insecurePrompt(let id, let host, let port, let kind):
             prompt = .insecure(promptId: id, host: host, port: port, kind: kind)
-        case .certificatePrompt:
-            break // RDP only; Plan E2 adds its sheet, and RDP can't be opened before then.
+        case .certificatePrompt(let id, let host, let port, let sha256, let subject, let issuer, let notBeforeMs,
+                                let notAfterMs, let trustedBySystem, let nameMatches, let kind):
+            prompt = .certificate(promptId: id, details: CertificateDetails(
+                host: host, port: port, sha256: sha256, subject: subject, issuer: issuer, notBeforeMs: notBeforeMs,
+                notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind))
         case .desktopResized(let width, let height):
             graphics?.desktopResized(width: width, height: height)
         case .cursor(let width, let height, let hotspotX, let hotspotY, let rgba):
@@ -190,11 +193,12 @@ final class SessionTab: Identifiable {
         }
     }
 
-    /// Answers a host-key or insecure-connection prompt.
+    /// Answers a host-key, insecure-connection or certificate prompt.
     func answerTrust(_ trust: Bool) {
         let id: UInt64
         switch prompt {
-        case .trust(let promptId, _, _, _, _, _)?, .insecure(let promptId, _, _, _)?: id = promptId
+        case .trust(let promptId, _, _, _, _, _)?, .insecure(let promptId, _, _, _)?,
+             .certificate(let promptId, _)?: id = promptId
         default: return
         }
         prompt = nil

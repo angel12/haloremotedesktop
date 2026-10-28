@@ -76,7 +76,8 @@ struct SessionStatusOverlay: View {
                     Button("Cancel") { sessions.close(tab) }
                 }
             case .closed(let reason):
-                Text(reason.message(host: tab.hostName)).multilineTextAlignment(.center)
+                Text(reason.message(host: tab.hostName, certificates: tab.endpointProtocol == .rdp))
+                    .multilineTextAlignment(.center)
                     .accessibilityIdentifier("overlayMessage")
                 HStack {
                     Button("Reconnect") { sessions.connect(tab, library: library) }

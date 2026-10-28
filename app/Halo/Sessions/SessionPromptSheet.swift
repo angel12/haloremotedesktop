@@ -19,6 +19,8 @@ struct SessionPromptSheet: View {
                     KbdPromptView(tab: tab, name: name, instructions: instructions, prompts: prompts)
                 case .insecure(_, let host, let port, let kind):
                     InsecurePromptView(tab: tab, host: host, port: port, kind: kind)
+                case .certificate(_, let details):
+                    CertificatePromptView(tab: tab, details: details)
                 }
             }
             .formStyle(.grouped)
@@ -89,6 +91,80 @@ struct TrustPromptView: View {
                             titleVisibility: .visible) {
             Button("Replace Key and Connect", role: .destructive) { tab.answerTrust(true) }
                 .accessibilityIdentifier("replaceKeyConfirm")
+        }
+    }
+}
+
+/// RDP's certificate (spec §5). New asks once, and Connect pins the
+/// certificate. Changed is a hard warning with Cancel as the default, and
+/// Connect replaces the pin.
+struct CertificatePromptView: View {
+    let tab: SessionTab
+    let details: CertificateDetails
+
+    var body: some View {
+        let wording = details.wording(now: .now)
+        Form {
+            Section {
+                if details.isChanged {
+                    Label(wording.headline, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .font(.headline)
+                } else {
+                    Text(wording.headline)
+                }
+                if let warning = wording.warning {
+                    Text(warning).accessibilityIdentifier("certificateWarning")
+                }
+            }
+            Section("Certificate") {
+                LabeledContent("Server", value: wording.server)
+                LabeledContent("Issued to", value: details.subject)
+                LabeledContent("Issued by", value: details.issuer)
+                LabeledContent("Valid", value: wording.validity)
+                LabeledContent("Fingerprint") {
+                    Text(details.sha256).font(.caption.monospaced()).textSelection(.enabled)
+                        .accessibilityIdentifier("certificateFingerprint")
+                }
+                Label(wording.authority, systemImage: details.trustedBySystem ? "checkmark.seal" : "seal")
+                    .accessibilityIdentifier("certificateAuthority")
+                if let name = wording.name {
+                    Text(name).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if let previous = wording.previous {
+                Section("Previous certificate") {
+                    LabeledContent("Fingerprint") {
+                        Text(previous).font(.caption.monospaced()).textSelection(.enabled)
+                            .accessibilityIdentifier("certificatePrevious")
+                    }
+                    if let expiry = wording.previousExpiry {
+                        LabeledContent("Valid until", value: expiry)
+                    }
+                }
+            }
+        }
+        .navigationTitle(wording.title)
+        .background {
+            // Changed: Return cancels (below), and Escape still does.
+            if details.isChanged {
+                Button("Cancel") { tab.answerTrust(false) }
+                    .keyboardShortcut(.cancelAction)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { tab.answerTrust(false) }
+                    // Changed: Return cancels.
+                    .keyboardShortcut(details.isChanged ? .defaultAction : .cancelAction)
+                    .accessibilityIdentifier("certificateCancel")
+            }
+            ToolbarItem(placement: details.isChanged ? .destructiveAction : .confirmationAction) {
+                Button("Connect", role: details.isChanged ? .destructive : nil) { tab.answerTrust(true) }
+                    .accessibilityIdentifier("certificateConnect")
+            }
         }
     }
 }
