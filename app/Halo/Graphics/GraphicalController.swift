@@ -299,6 +299,15 @@ final class GraphicalController {
         }
     }
 
+    /// Where a session opens: `space`, but once laid out, the view's last
+    /// drawable size, since a tab that isn't selected has no window and
+    /// `space` would fall back to the screen.
+    var openSpace: DisplaySpace {
+        var open = space()
+        if hasLayout, geometry.view.width >= 1, geometry.view.height >= 1 { open.view = geometry.view }
+        return open
+    }
+
     /// Waits until layout gives the view a size, at most `limit`. True if it did.
     func waitForLayout(limit: Duration) async -> Bool {
         let deadline = ContinuousClock.now + limit

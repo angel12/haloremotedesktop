@@ -127,8 +127,9 @@ struct DisplayModeMenu: View {
     }
 }
 
-/// RDP: the scale Windows draws at, or Low resolution. With FitWindow it
-/// applies at once; with Fixed or MatchDisplay on the next connection.
+/// RDP: the scale Windows draws at, or Low resolution. With FitWindow in
+/// Smart sizing it applies at once; in Actual size when Smart sizing is
+/// chosen or on the next connection; with Fixed or MatchDisplay on the next connection.
 struct DisplayScalingMenu: View {
     @Environment(SessionStore.self) private var sessions
     @Environment(LibraryStore.self) private var library
@@ -140,6 +141,14 @@ struct DisplayScalingMenu: View {
         return menu.contains(tab.displayScaling) ? menu : menu + [tab.displayScaling]
     }
 
+    /// When a change doesn't apply at once. `followsView` isn't observable:
+    /// it reflects the settings read at the last connect.
+    private var waitNote: String? {
+        guard let graphics = tab.graphics else { return nil }
+        if !graphics.followsView { return "Applies the next time you connect" }
+        return tab.displayMode == .smartSizing ? nil : "Applies in Smart Sizing or the next time you connect"
+    }
+
     var body: some View {
         Menu {
             Picker("Display Scaling", selection: $tab.displayScaling) {
@@ -148,9 +157,8 @@ struct DisplayScalingMenu: View {
                 }
             }
             .pickerStyle(.inline)
-            // `followsView` isn't observable: it reflects the settings read at the last connect.
-            if tab.graphics?.followsView == false {
-                Text("Applies the next time you connect")
+            if let waitNote {
+                Text(waitNote)
             }
             Divider()
             Button("Save as Connection Default") { sessions.saveDisplayScalingAsDefault(tab, library: library) }

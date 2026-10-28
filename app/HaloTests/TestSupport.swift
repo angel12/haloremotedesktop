@@ -33,11 +33,15 @@ enum TestServer {
     }
 
     /// What `test-rdpd` has received so far: one line per key, pointer event,
-    /// clipboard text or size request (`size <w> <h> <scale>`).
+    /// clipboard text or size request (`size <w> <h> <scale>`). The log covers
+    /// the server's whole life, so tests compare counts from before and after.
     static func rdpLog() -> String {
         let fd = connected(3391)
         guard fd >= 0 else { return "" }
         defer { close(fd) }
+        // A server that keeps the connection open can't hang the test.
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var out = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
@@ -46,6 +50,11 @@ enum TestServer {
             out.append(contentsOf: buffer[..<n])
         }
         return String(decoding: out, as: UTF8.self)
+    }
+
+    /// How many of the log's lines start with `prefix`.
+    static func lines(in log: String, startingWith prefix: String) -> Int {
+        log.split(separator: "\n").filter { $0.hasPrefix(prefix) }.count
     }
 
     /// A socket connected to 127.0.0.1:`port`, or -1.

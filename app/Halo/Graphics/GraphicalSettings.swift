@@ -18,15 +18,14 @@ struct GraphicalSettings: Equatable {
 
     init() {}
 
-    init(model: InspectorModel?) {
+    /// RDP gets its display defaults even without a model (the inspector
+    /// failed, or the connection is in the Trash).
+    init(model: InspectorModel?, protocol tag: ProtocolTag) {
+        if tag == .rdp { rdp = RdpDisplay() }
         guard let model else { return }
         for field in model.sections.flatMap(\.fields) {
             let key = field.key.split(separator: ".", maxSplits: 1).last.map(String.init) ?? ""
-            if field.key.hasPrefix("rdp.") {
-                if rdp == nil { rdp = RdpDisplay() }
-            } else if !field.key.hasPrefix("vnc.") && !field.key.hasPrefix("screen_sharing.") {
-                continue
-            }
+            guard ["rdp.", "vnc.", "screen_sharing."].contains(where: field.key.hasPrefix) else { continue }
             switch (key, field.value) {
             case ("scaling", .choice(let id)):
                 scaling = DisplayMode(rawValue: id) ?? .smartSizing

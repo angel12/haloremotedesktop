@@ -126,6 +126,30 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertNotNil(f.sessions.selected?.session)
     }
 
+    /// Only the selected tab's view is in a window, so a laid-out tab that
+    /// connects again from elsewhere starts at its last size, not the screen's.
+    func testALaidOutRemoteDesktopTabReconnectsAtItsLastSize() async throws {
+        let f = try await fixture()
+        f.sessions.layoutWait = .seconds(30)
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        let graphics = try XCTUnwrap(tab.graphics)
+        graphics.viewResized(pixels: CGSize(width: 1000, height: 700))
+        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
+        // Off screen, the view has no window: its space falls back.
+        graphics.space = { DisplaySpace(view: .zero, screen: CGSize(width: 3024, height: 1964), pointScale: 2) }
+        let (other, ssh) = try computer("other", port: 9, in: f)
+        f.sessions.open(host: other, endpoint: ssh, library: f.library)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        XCTAssertNotNil(tab.session, "a laid-out tab doesn't wait")
+        let open = try XCTUnwrap(f.sessions.lastGraphicalOpen)
+        XCTAssertEqual([open.width, open.height, open.scalePercent], [1000, 700, 200],
+                       "the laid-out view's size, at the space's scale")
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+    }
+
     /// The `GraphicalOpen` a connecting tab sends, for each resolution and scaling.
     func testTheGraphicalOpenFollowsTheSettings() {
         let space = DisplaySpace(view: CGSize(width: 2000, height: 1200), screen: CGSize(width: 3024, height: 1964),
@@ -259,10 +283,10 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertTrue(tab.sendsClipboard, "the clipboard setting is on by default")
         XCTAssertEqual(tab.displayMode, .smartSizing)
         tab.displayMode = .actualSize
-        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .smartSizing,
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .vnc).scaling, .smartSizing,
                        "changing the mode alone doesn't save it")
         f.sessions.saveDisplayModeAsDefault(tab, library: f.library)
-        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .actualSize)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .vnc).scaling, .actualSize)
     }
 
     func testRemoteDesktopScalingAndDisplayModeCanBecomeTheConnectionsDefaults() async throws {
@@ -275,16 +299,16 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(tab.graphics?.followsView, true, "Fit window is the built-in default")
         tab.displayScaling = .percent(200)
         XCTAssertEqual(tab.graphics?.displayScaling, .percent(200))
-        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).rdp?.scaling, .auto,
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).rdp?.scaling, .auto,
                        "changing the scaling alone doesn't save it")
         f.sessions.saveDisplayScalingAsDefault(tab, library: f.library)
-        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).rdp?.scaling, .percent(200))
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).rdp?.scaling, .percent(200))
         tab.displayScaling = .lowResolution
         f.sessions.saveDisplayScalingAsDefault(tab, library: f.library)
-        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).rdp?.scaling, .lowResolution)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).rdp?.scaling, .lowResolution)
         tab.displayMode = .actualSize
         f.sessions.saveDisplayModeAsDefault(tab, library: f.library)
-        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .actualSize)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).scaling, .actualSize)
     }
 
     func testFullScreenEndsWhenATerminalTabIsShown() async throws {
@@ -450,6 +474,8 @@ final class SessionStoreTests: XCTestCase {
         try XCTSkipUnless(TestServer.rdpIsRunning, "test-rdpd isn't listening on 127.0.0.1:3390")
         let f = try await fixture()
         let (host, endpoint) = try computer("rdpd", port: 3390, protocol: .rdp, in: f)
+        // The log covers the server's life: earlier runs are in it too.
+        let before = TestServer.rdpLog()
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
         let tab = try XCTUnwrap(f.sessions.selected)
         let graphics = try XCTUnwrap(tab.graphics)
@@ -483,10 +509,13 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(graphics.geometry.desktop, CGSize(width: 640, height: 480))
         let resized = await drawsThePattern(graphics)
         XCTAssertTrue(resized, "the resized frame matches too")
-        // The log has Display Control requests: the resize, not the first size.
+        // This session's Display Control requests: the resize once, not the first size.
         let log = TestServer.rdpLog()
-        XCTAssertTrue(log.contains("size 640 480 150"), log)
-        XCTAssertFalse(log.contains("size 800 600"), "the session started at the view's size: \(log)")
+        func added(_ prefix: String) -> Int {
+            TestServer.lines(in: log, startingWith: prefix) - TestServer.lines(in: before, startingWith: prefix)
+        }
+        XCTAssertEqual(added("size 640 480 150"), 1, log)
+        XCTAssertEqual(added("size 800 600"), 0, "the session started at the view's size: \(log)")
         f.sessions.close(tab)
     }
 

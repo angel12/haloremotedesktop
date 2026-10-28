@@ -97,12 +97,19 @@ struct RdpDisplay: Equatable {
         }
     }
 
+    /// The sides Display Control accepts, as Rust's `DisplayRequest::fit`
+    /// makes them: each 200–8192, then the width rounded down to even. Asking
+    /// for exactly that spares a redundant request when the session starts.
+    static func fit(width: UInt32, height: UInt32) -> (UInt32, UInt32) {
+        (min(max(width, 200), 8192) & ~1, min(max(height, 200), 8192))
+    }
+
     /// The desktop for an area of `pixels`: the pixels themselves, or the
     /// points they cover at Low resolution.
     private func desktop(_ pixels: CGSize, pointScale: CGFloat) -> (UInt32, UInt32) {
         let k = scaling == .lowResolution && pointScale > 0 ? pointScale : 1
-        return (UInt32(clamping: Int((pixels.width / k).rounded())),
-                UInt32(clamping: Int((pixels.height / k).rounded())))
+        return Self.fit(width: UInt32(clamping: Int((pixels.width / k).rounded())),
+                        height: UInt32(clamping: Int((pixels.height / k).rounded())))
     }
 
     /// What a connecting tab asks for: the view, the screen or the fixed size.
@@ -111,7 +118,7 @@ struct RdpDisplay: Equatable {
         switch resolution {
         case .fitWindow: (width, height) = desktop(space.view, pointScale: space.pointScale)
         case .matchDisplay: (width, height) = desktop(space.screen, pointScale: space.pointScale)
-        case .fixed(let w, let h): (width, height) = (w, h)
+        case .fixed(let w, let h): (width, height) = Self.fit(width: w, height: h)
         }
         return SizeRequest(width: width, height: height, scalePercent: scalePercent(pointScale: space.pointScale))
     }

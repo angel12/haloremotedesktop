@@ -103,6 +103,7 @@ final class SessionStore {
     /// Starts a new session for the tab (Connect, Reconnect). Its scrollback or last frame stays.
     /// An RDP tab whose view hasn't been laid out yet (it has just opened)
     /// waits for its size, at most `layoutWait`, so the desktop starts at it.
+    /// One laid out before starts at once, at its last size, even off screen.
     func connect(_ tab: SessionTab, library: LibraryStore) {
         if let row = library.row(tab.hostId) { tab.hostName = row.name }
         guard tab.endpointProtocol == .rdp, let graphics = tab.graphics, !graphics.hasLayout else {
@@ -118,6 +119,9 @@ final class SessionStore {
             self.openSession(tab, library: library)
         }
     }
+
+    /// The last `GraphicalOpen` a tab connected with (tests read it).
+    @ObservationIgnored private(set) var lastGraphicalOpen: GraphicalOpen?
 
     /// RDP: how long a connecting tab waits for its view's first layout before
     /// it falls back to its window's or the screen's size.
@@ -136,13 +140,14 @@ final class SessionStore {
         let model = library.inspector(.endpoint(host: tab.hostId, endpoint: tab.endpointId))
         do {
             if let graphics = tab.graphics {
-                var settings = GraphicalSettings(model: model)
+                var settings = GraphicalSettings(model: model, protocol: tab.endpointProtocol)
                 // The display scaling stays as the user left it, as the display mode does.
                 settings.rdp?.scaling = tab.displayScaling
                 graphics.update(settings: settings)
                 tab.viewOnly = settings.viewOnly
                 tab.sendsClipboard = settings.clipboard
-                let view = Self.graphicalOpen(settings: settings, space: graphics.space()) { KeyboardLayout.hardware }
+                let view = Self.graphicalOpen(settings: settings, space: graphics.openSpace) { KeyboardLayout.hardware }
+                lastGraphicalOpen = view
                 tab.attach(.graphical(try core.openGraphical(endpointId: tab.endpointId, view: view)))
             } else if let terminal = tab.terminal {
                 terminal.update(appearance: TerminalAppearance(model: model))
@@ -166,7 +171,7 @@ final class SessionStore {
         let model = library?.inspector(.endpoint(host: hostId, endpoint: endpoint.id))
         let tab = Self.isGraphical(endpoint.protocol)
             ? SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName, graphical: endpoint.protocol,
-                         settings: GraphicalSettings(model: model))
+                         settings: GraphicalSettings(model: model, protocol: endpoint.protocol))
             : SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
                          protocolTitle: endpoint.protocol.title, appearance: TerminalAppearance(model: model))
         tab.onBell = { [weak self, weak tab] in

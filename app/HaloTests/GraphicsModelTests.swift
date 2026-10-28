@@ -112,20 +112,21 @@ final class GraphicsModelTests: XCTestCase {
                                inheritable: true, overridden: true)
                 })], links: [])
         }
-        XCTAssertEqual(GraphicalSettings(model: nil), .standard)
+        XCTAssertEqual(GraphicalSettings(model: nil, protocol: .vnc), .standard)
         let s = GraphicalSettings(model: model([
             ("screen_sharing.scaling", .choice(id: "actual_size")),
             ("screen_sharing.resize_to_window", .bool(value: false)),
             ("screen_sharing.clipboard", .bool(value: false)),
             ("ssh.font_size", .integer(value: 3)),
-        ]))
+        ]), protocol: .screenSharing)
         XCTAssertEqual(s.scaling, .actualSize)
         XCTAssertFalse(s.resizeToWindow)
         XCTAssertFalse(s.clipboard)
         XCTAssertFalse(s.viewOnly)
-        XCTAssertTrue(GraphicalSettings(model: model([("vnc.view_only", .bool(value: true))])).viewOnly)
-        XCTAssertEqual(GraphicalSettings(model: model([("vnc.scaling", .choice(id: "stretch"))])).scaling,
-                       .smartSizing, "unknown ids fall back")
+        XCTAssertTrue(GraphicalSettings(model: model([("vnc.view_only", .bool(value: true))]), protocol: .vnc)
+            .viewOnly)
+        XCTAssertEqual(GraphicalSettings(model: model([("vnc.scaling", .choice(id: "stretch"))]), protocol: .vnc)
+            .scaling, .smartSizing, "unknown ids fall back")
         XCTAssertEqual(GraphicalSettings.scalingKey(for: .vnc), "vnc.scaling")
         XCTAssertEqual(GraphicalSettings.scalingKey(for: .rdp), "rdp.scaling")
         XCTAssertNil(GraphicalSettings.scalingKey(for: .ssh))
@@ -145,13 +146,17 @@ final class GraphicsModelTests: XCTestCase {
                 FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
                            inheritable: true, overridden: true)
             })], links: [])
-        let s = GraphicalSettings(model: model)
+        let s = GraphicalSettings(model: model, protocol: .rdp)
         XCTAssertEqual(s.rdp, RdpDisplay(resolution: .fixed(width: 1280, height: 720), scaling: .lowResolution))
         XCTAssertEqual(s.scaling, .actualSize)
         XCTAssertFalse(s.clipboard)
         XCTAssertFalse(s.viewOnly, "RDP has no view-only")
         XCTAssertEqual(s.keyboardLayout, "de-CH")
         XCTAssertNil(GraphicalSettings.standard.rdp, "VNC and Screen Sharing have no RDP display")
+        // Without a model (the inspector failed, or the connection is in the Trash).
+        XCTAssertEqual(GraphicalSettings(model: nil, protocol: .rdp).rdp, RdpDisplay(), "RDP keeps its defaults")
+        XCTAssertNil(GraphicalSettings(model: nil, protocol: .vnc).rdp)
+        XCTAssertNil(GraphicalSettings(model: nil, protocol: .screenSharing).rdp)
         XCTAssertEqual(RdpResolution(mode: "match_display", width: 0, height: 0), .matchDisplay)
         XCTAssertEqual(RdpResolution(mode: "fixed", width: 0, height: 0), .fitWindow, "no size: fit the window")
     }
@@ -201,6 +206,26 @@ final class GraphicsModelTests: XCTestCase {
 
         let open = GraphicalOpen(rdp: RdpDisplay(), space: mac, keyboardLayout: "en-GB")
         XCTAssertEqual(open, GraphicalOpen(width: 2000, height: 1200, scalePercent: 200, keyboardLayout: "en-GB"))
+    }
+
+    /// Sizes are fitted as Rust's `DisplayRequest::fit` fits them, so
+    /// starting a session doesn't send a redundant Display Control request.
+    func testSizesAreEvenAndClampedAsDisplayControlAccepts() {
+        let plain = DisplaySpace(view: CGSize(width: 1179, height: 2556), screen: CGSize(width: 1, height: 9000),
+                                 pointScale: 1)
+        XCTAssertEqual(RdpDisplay().first(in: plain), SizeRequest(width: 1178, height: 2556, scalePercent: 100),
+                       "an odd width rounds down to even")
+        XCTAssertEqual(RdpDisplay(resolution: .matchDisplay).first(in: plain),
+                       SizeRequest(width: 200, height: 8192, scalePercent: 100), "each side 200–8192")
+        XCTAssertEqual(RdpDisplay(resolution: .fixed(width: 9001, height: 10)).first(in: plain),
+                       SizeRequest(width: 8192, height: 200, scalePercent: 100))
+        XCTAssertEqual(RdpDisplay(resolution: .fixed(width: 1281, height: 721)).first(in: plain),
+                       SizeRequest(width: 1280, height: 721, scalePercent: 100), "only the width is made even")
+        XCTAssertEqual(RdpDisplay().request(view: CGSize(width: 1601, height: 100), pointScale: 1),
+                       SizeRequest(width: 1600, height: 200, scalePercent: 100), "live resizes too")
+        let low = RdpDisplay(scaling: .lowResolution)
+        XCTAssertEqual(low.request(view: CGSize(width: 1179, height: 2556), pointScale: 3),
+                       SizeRequest(width: 392, height: 852, scalePercent: 100), "393 points round down to 392")
     }
 
     func testOnlyFitWindowFollowsTheView() {
