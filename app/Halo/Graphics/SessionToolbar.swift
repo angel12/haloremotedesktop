@@ -4,14 +4,15 @@ import AppKit
 #endif
 
 /// The graphical session's controls: display mode (with Save as Connection
-/// Default), Send Keys, Paste to Remote, the keyboard and trackpad/touch
-/// buttons (iOS), full screen and the view-only lock. A view-only session
-/// gets no input controls.
+/// Default), RDP's display scaling, Send Keys, Paste to Remote, the keyboard
+/// and trackpad/touch buttons (iOS), full screen and the view-only lock. A
+/// view-only session gets no input controls.
 struct SessionToolbarItems: View {
     let tab: SessionTab
 
     var body: some View {
         DisplayModeMenu(tab: tab)
+        if tab.endpointProtocol == .rdp { DisplayScalingMenu(tab: tab) }
         if !tab.viewOnly {
             SendKeysMenu(tab: tab)
             if tab.sendsClipboard { PasteToRemoteButton(tab: tab) }
@@ -123,6 +124,43 @@ struct DisplayModeMenu: View {
         }
         .accessibilityValue(tab.displayMode.title)
         .accessibilityIdentifier("displayMode")
+    }
+}
+
+/// RDP: the scale Windows draws at, or Low resolution. With FitWindow it
+/// applies at once; with Fixed or MatchDisplay on the next connection.
+struct DisplayScalingMenu: View {
+    @Environment(SessionStore.self) private var sessions
+    @Environment(LibraryStore.self) private var library
+    @Bindable var tab: SessionTab
+
+    /// The menu's choices, plus another percentage the connection's setting chose.
+    private var choices: [DisplayScaling] {
+        let menu = DisplayScaling.menu
+        return menu.contains(tab.displayScaling) ? menu : menu + [tab.displayScaling]
+    }
+
+    var body: some View {
+        Menu {
+            Picker("Display Scaling", selection: $tab.displayScaling) {
+                ForEach(choices) { scaling in
+                    Text(scaling.title).tag(scaling)
+                }
+            }
+            .pickerStyle(.inline)
+            // `followsView` isn't observable: it reflects the settings read at the last connect.
+            if tab.graphics?.followsView == false {
+                Text("Applies the next time you connect")
+            }
+            Divider()
+            Button("Save as Connection Default") { sessions.saveDisplayScalingAsDefault(tab, library: library) }
+                .accessibilityIdentifier("saveScalingDefault")
+        } label: {
+            Label("Display Scaling", systemImage: "textformat.size")
+        }
+        .help("Display Scaling")
+        .accessibilityValue(tab.displayScaling.title)
+        .accessibilityIdentifier("displayScaling")
     }
 }
 

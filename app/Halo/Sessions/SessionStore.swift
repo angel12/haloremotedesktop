@@ -192,6 +192,14 @@ final class SessionStore {
                          input: .set(value: .choice(id: tab.displayMode.rawValue)))
     }
 
+    /// The Display Scaling menu's Save as Connection Default (RDP): the tab's
+    /// scaling becomes the connection's own `rdp.dpi_scale`.
+    func saveDisplayScalingAsDefault(_ tab: SessionTab, library: LibraryStore) {
+        guard tab.endpointProtocol == .rdp else { return }
+        library.setField(.endpoint(host: tab.hostId, endpoint: tab.endpointId), key: "rdp.dpi_scale",
+                         input: .set(value: .choice(id: tab.displayScaling.id)))
+    }
+
     // MARK: Closing
 
     /// Closes a tab, first asking if it's connected and the setting says to.

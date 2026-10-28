@@ -127,6 +127,7 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(GraphicalSettings(model: model([("vnc.scaling", .choice(id: "stretch"))])).scaling,
                        .smartSizing, "unknown ids fall back")
         XCTAssertEqual(GraphicalSettings.scalingKey(for: .vnc), "vnc.scaling")
+        XCTAssertEqual(GraphicalSettings.scalingKey(for: .rdp), "rdp.scaling")
         XCTAssertNil(GraphicalSettings.scalingKey(for: .ssh))
     }
 

@@ -168,6 +168,9 @@ final class GraphicalController {
         }
     }
 
+    /// RDP with FitWindow: the desktop follows the view, so scaling applies at once.
+    var followsView: Bool { settings.rdp?.followsView ?? false }
+
     /// New settings, read again on every connect. The display mode stays as
     /// the user left it.
     func update(settings: GraphicalSettings) {

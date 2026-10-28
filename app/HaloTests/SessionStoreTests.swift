@@ -265,6 +265,28 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .actualSize)
     }
 
+    func testRemoteDesktopScalingAndDisplayModeCanBecomeTheConnectionsDefaults() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertEqual(tab.displayScaling, .auto)
+        XCTAssertEqual(tab.graphics?.followsView, true, "Fit window is the built-in default")
+        tab.displayScaling = .percent(200)
+        XCTAssertEqual(tab.graphics?.displayScaling, .percent(200))
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).rdp?.scaling, .auto,
+                       "changing the scaling alone doesn't save it")
+        f.sessions.saveDisplayScalingAsDefault(tab, library: f.library)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).rdp?.scaling, .percent(200))
+        tab.displayScaling = .lowResolution
+        f.sessions.saveDisplayScalingAsDefault(tab, library: f.library)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).rdp?.scaling, .lowResolution)
+        tab.displayMode = .actualSize
+        f.sessions.saveDisplayModeAsDefault(tab, library: f.library)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .actualSize)
+    }
+
     func testFullScreenEndsWhenATerminalTabIsShown() async throws {
         let f = try await fixture()
         let (mac, sharing) = try computer("mac", port: 9, protocol: .screenSharing, in: f)

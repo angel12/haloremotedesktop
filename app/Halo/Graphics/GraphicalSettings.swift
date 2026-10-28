@@ -53,7 +53,8 @@ struct GraphicalSettings: Equatable {
         switch tag {
         case .vnc: "vnc.scaling"
         case .screenSharing: "screen_sharing.scaling"
-        case .ssh, .rdp: nil
+        case .rdp: "rdp.scaling"
+        case .ssh: nil
         }
     }
 }
