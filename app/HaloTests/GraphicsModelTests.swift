@@ -129,4 +129,100 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(GraphicalSettings.scalingKey(for: .vnc), "vnc.scaling")
         XCTAssertNil(GraphicalSettings.scalingKey(for: .ssh))
     }
+
+    func testRdpSettingsComeFromTheInspectorModel() {
+        let fields: [(String, FieldValue)] = [
+            ("rdp.resolution", .resolution(mode: "fixed", width: 1280, height: 720)),
+            ("rdp.scaling", .choice(id: "actual_size")),
+            ("rdp.dpi_scale", .choice(id: "low_resolution")),
+            ("rdp.clipboard", .bool(value: false)),
+            ("rdp.keyboard_layout", .text(value: "de-CH")),
+        ]
+        let model = InspectorModel(title: "t", sections: [InspectorSection(
+            id: "s", title: "Remote Desktop",
+            fields: fields.map { key, value in
+                FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
+                           inheritable: true, overridden: true)
+            })], links: [])
+        let s = GraphicalSettings(model: model)
+        XCTAssertEqual(s.rdp, RdpDisplay(resolution: .fixed(width: 1280, height: 720), scaling: .lowResolution))
+        XCTAssertEqual(s.scaling, .actualSize)
+        XCTAssertFalse(s.clipboard)
+        XCTAssertFalse(s.viewOnly, "RDP has no view-only")
+        XCTAssertEqual(s.keyboardLayout, "de-CH")
+        XCTAssertNil(GraphicalSettings.standard.rdp, "VNC and Screen Sharing have no RDP display")
+        XCTAssertEqual(RdpResolution(mode: "match_display", width: 0, height: 0), .matchDisplay)
+        XCTAssertEqual(RdpResolution(mode: "fixed", width: 0, height: 0), .fitWindow, "no size: fit the window")
+    }
+
+    func testDisplayScalingIdsAndTitles() {
+        XCTAssertEqual(DisplayScaling.menu.map(\.title),
+                       ["Auto", "100%", "125%", "150%", "200%", "300%", "Low resolution"])
+        for scaling in DisplayScaling.menu + [.percent(175)] {
+            XCTAssertEqual(DisplayScaling(id: scaling.id), scaling)
+        }
+        XCTAssertNil(DisplayScaling(id: "big"))
+        XCTAssertNil(DisplayScaling(id: "0"))
+    }
+
+    /// Spec §8's table: FitWindow is the view and MatchDisplay the screen, in
+    /// pixels (points for Low resolution); Fixed is its own size.
+    func testTheFirstSizeFollowsTheResolutionAndScaling() {
+        let mac = DisplaySpace(view: CGSize(width: 2000, height: 1200), screen: CGSize(width: 3024, height: 1964),
+                               pointScale: 2)
+        let phone = DisplaySpace(view: CGSize(width: 1206, height: 2622), screen: CGSize(width: 1206, height: 2622),
+                                 pointScale: 3)
+        let plain = DisplaySpace(view: CGSize(width: 1000, height: 700), screen: CGSize(width: 1920, height: 1080),
+                                 pointScale: 1)
+        func first(_ resolution: RdpResolution, _ scaling: DisplayScaling, _ space: DisplaySpace) -> SizeRequest {
+            RdpDisplay(resolution: resolution, scaling: scaling).first(in: space)
+        }
+        XCTAssertEqual(first(.fitWindow, .auto, mac), SizeRequest(width: 2000, height: 1200, scalePercent: 200))
+        XCTAssertEqual(first(.fitWindow, .auto, phone), SizeRequest(width: 1206, height: 2622, scalePercent: 300))
+        XCTAssertEqual(first(.fitWindow, .auto, plain), SizeRequest(width: 1000, height: 700, scalePercent: 100))
+        XCTAssertEqual(first(.fitWindow, .percent(150), mac), SizeRequest(width: 2000, height: 1200, scalePercent: 150))
+        XCTAssertEqual(first(.fitWindow, .lowResolution, mac), SizeRequest(width: 1000, height: 600, scalePercent: 100))
+        XCTAssertEqual(first(.fitWindow, .lowResolution, phone), SizeRequest(width: 402, height: 874, scalePercent: 100))
+        XCTAssertEqual(first(.matchDisplay, .auto, mac), SizeRequest(width: 3024, height: 1964, scalePercent: 200))
+        XCTAssertEqual(first(.matchDisplay, .lowResolution, mac),
+                       SizeRequest(width: 1512, height: 982, scalePercent: 100))
+        XCTAssertEqual(first(.matchDisplay, .percent(125), plain),
+                       SizeRequest(width: 1920, height: 1080, scalePercent: 125))
+        let fixed = RdpResolution.fixed(width: 1280, height: 720)
+        XCTAssertEqual(first(fixed, .auto, mac), SizeRequest(width: 1280, height: 720, scalePercent: 100))
+        XCTAssertEqual(first(fixed, .percent(200), phone), SizeRequest(width: 1280, height: 720, scalePercent: 200))
+        XCTAssertEqual(first(fixed, .lowResolution, mac), SizeRequest(width: 1280, height: 720, scalePercent: 100))
+        // Auto is clamped to 100–500%.
+        let huge = DisplaySpace(view: CGSize(width: 800, height: 600), screen: .zero, pointScale: 6)
+        XCTAssertEqual(first(.fitWindow, .auto, huge).scalePercent, 500)
+        let tiny = DisplaySpace(view: CGSize(width: 800, height: 600), screen: .zero, pointScale: 0.5)
+        XCTAssertEqual(first(.fitWindow, .auto, tiny).scalePercent, 100)
+
+        let open = GraphicalOpen(rdp: RdpDisplay(), space: mac, keyboardLayout: "en-GB")
+        XCTAssertEqual(open, GraphicalOpen(width: 2000, height: 1200, scalePercent: 200, keyboardLayout: "en-GB"))
+    }
+
+    func testOnlyFitWindowFollowsTheView() {
+        let view = CGSize(width: 1600, height: 1000)
+        XCTAssertEqual(RdpDisplay().request(view: view, pointScale: 2),
+                       SizeRequest(width: 1600, height: 1000, scalePercent: 200))
+        XCTAssertEqual(RdpDisplay(scaling: .lowResolution).request(view: view, pointScale: 2),
+                       SizeRequest(width: 800, height: 500, scalePercent: 100))
+        XCTAssertNil(RdpDisplay(resolution: .matchDisplay).request(view: view, pointScale: 2))
+        XCTAssertNil(RdpDisplay(resolution: .fixed(width: 800, height: 600)).request(view: view, pointScale: 2))
+    }
+
+    @MainActor
+    func testKeyboardLayoutTags() {
+        XCTAssertEqual(KeyboardLayout.tag(setting: "auto") { "de-DE" }, "de-DE")
+        XCTAssertEqual(KeyboardLayout.tag(setting: " ") { "de-DE" }, "de-DE")
+        XCTAssertEqual(KeyboardLayout.tag(setting: "fr-CA") { "de-DE" }, "fr-CA")
+        XCTAssertEqual(KeyboardLayout.tag(macSource: "com.apple.keylayout.British", languages: ["en", "af"]), "en-GB")
+        XCTAssertEqual(KeyboardLayout.tag(macSource: "com.apple.keylayout.SwissGerman", languages: ["de"]), "de-CH")
+        XCTAssertEqual(KeyboardLayout.tag(macSource: "com.apple.keylayout.German", languages: ["de", "af"]), "de")
+        XCTAssertEqual(KeyboardLayout.tag(macSource: "com.apple.keylayout.Canadian", languages: ["en", "af"]), "en",
+                       "Canadian English is US-like")
+        XCTAssertEqual(KeyboardLayout.tag(macSource: "com.apple.keylayout.US", languages: []), "en-US")
+        XCTAssertFalse(KeyboardLayout.hardware.isEmpty)
+    }
 }

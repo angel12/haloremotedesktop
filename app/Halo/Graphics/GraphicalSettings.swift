@@ -1,14 +1,18 @@
 import Foundation
 
-/// A VNC or Screen Sharing connection's display settings, from its effective
-/// values in the inspector model (keys `vnc.*` or `screen_sharing.*`).
+/// A graphical connection's display settings, from its effective values in
+/// the inspector model (keys `vnc.*`, `screen_sharing.*` or `rdp.*`).
 struct GraphicalSettings: Equatable {
     var scaling: DisplayMode = .smartSizing
-    /// Ask the server to match the view's size (ExtendedDesktopSize).
+    /// VNC: ask the server to match the view's size (ExtendedDesktopSize).
     var resizeToWindow = true
     /// VNC only: Rust drops input and clipboard, and the toolbar shows a lock.
     var viewOnly = false
     var clipboard = true
+    /// RDP: the desktop's resolution and display scaling; `nil` for VNC and Screen Sharing.
+    var rdp: RdpDisplay?
+    /// RDP: the keyboard layout setting ("auto": the hardware keyboard's).
+    var keyboardLayout = "auto"
 
     static let standard = GraphicalSettings()
 
@@ -18,7 +22,11 @@ struct GraphicalSettings: Equatable {
         guard let model else { return }
         for field in model.sections.flatMap(\.fields) {
             let key = field.key.split(separator: ".", maxSplits: 1).last.map(String.init) ?? ""
-            guard field.key.hasPrefix("vnc.") || field.key.hasPrefix("screen_sharing.") else { continue }
+            if field.key.hasPrefix("rdp.") {
+                if rdp == nil { rdp = RdpDisplay() }
+            } else if !field.key.hasPrefix("vnc.") && !field.key.hasPrefix("screen_sharing.") {
+                continue
+            }
             switch (key, field.value) {
             case ("scaling", .choice(let id)):
                 scaling = DisplayMode(rawValue: id) ?? .smartSizing
@@ -28,6 +36,12 @@ struct GraphicalSettings: Equatable {
                 viewOnly = on
             case ("clipboard", .bool(let on)):
                 clipboard = on
+            case ("resolution", .resolution(let mode, let width, let height)):
+                rdp?.resolution = RdpResolution(mode: mode, width: width, height: height)
+            case ("dpi_scale", .choice(let id)):
+                rdp?.scaling = DisplayScaling(id: id) ?? .auto
+            case ("keyboard_layout", .text(let value)):
+                keyboardLayout = value
             default:
                 break
             }
