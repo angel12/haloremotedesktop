@@ -560,6 +560,70 @@ final class SessionStoreTests: XCTestCase {
         f.sessions.close(tab)
     }
 
+    /// End to end against `test-rdpd` (CI starts it from Plan E3): Send Keys,
+    /// typed text, a click and Paste to Remote reach the server, as its log
+    /// shows, and its tone reaches the tab in front, which plays it (here into
+    /// a fake output, so nothing sounds). Skipped when it isn't running.
+    func testRemoteDesktopInputReachesTheServerAndItsSoundPlaysInFront() async throws {
+        try XCTSkipUnless(TestServer.rdpIsRunning, "test-rdpd isn't listening on 127.0.0.1:3390")
+        let f = try await fixture()
+        let (host, endpoint) = try computer("rdpd", port: 3390, protocol: .rdp, in: f)
+        let before = TestServer.rdpLog()
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        let graphics = try XCTUnwrap(tab.graphics)
+        let audio = try XCTUnwrap(tab.audio)
+        let output = FakeAudioOutput()
+        audio.output = output
+        graphics.space = { DisplaySpace(view: CGSize(width: 800, height: 600), screen: .zero, pointScale: 1) }
+        graphics.viewResized(pixels: CGSize(width: 800, height: 600))
+        await waitUntil { if case .certificate? = tab.prompt { true } else { false } }
+        tab.answerTrust(true)
+        await waitUntil { if case .credential? = tab.prompt { true } else { false } }
+        tab.answerCredential(CredentialAnswer(username: "halo", secret: "halo-test", save: false))
+        await waitUntil { tab.phase == .connected }
+        XCTAssertEqual(tab.phase, .connected)
+        await waitUntil { graphics.geometry.desktop == CGSize(width: 800, height: 600) }
+
+        // The server's 44.1 kHz stereo tone plays while the tab is in front...
+        await waitUntil { output.scheduled.count >= 5 }
+        XCTAssertGreaterThanOrEqual(output.scheduled.count, 5)
+        XCTAssertEqual(output.starts.first?.0, 44_100)
+        XCTAssertEqual(output.starts.first?.1, 2)
+        XCTAssertTrue(tab.readsAudio)
+        // ...and a tab in the back reads its sound and discards it.
+        tab.isFront = { false }
+        let received = audio.received
+        await waitUntil { audio.received >= received + 5 }
+        XCTAssertGreaterThanOrEqual(audio.received, received + 5)
+        XCTAssertFalse(audio.isPlaying)
+        XCTAssertEqual(output.stops, 1)
+
+        // Ctrl+Alt+Del from Send Keys, typed text, a click and Paste to Remote.
+        let now = ProcessInfo.processInfo.systemUptime
+        graphics.send(KeyCombo.windowsKeys[0])
+        graphics.type("é")
+        graphics.pointerMoved(to: CGPoint(x: 100, y: 50), at: now)
+        graphics.button(.left, down: true, at: now)
+        graphics.button(.left, down: false, at: now)
+        let text = "Grüße 你好 \(UUID().uuidString.prefix(8))"
+        graphics.pasteToRemote(text)
+        let expected = [
+            "key 1 1d 0", "key 1 38 0", "key 1 53 1", "key 0 53 1", "key 0 38 0", "key 0 1d 0",
+            "uni 1 e9", "uni 0 e9", "ptr left 1 100 50", "ptr left 0 100 50", "cut \(text)",
+        ]
+        func added(_ line: String) -> Int {
+            let count = { (log: String) in log.split(separator: "\n").filter { $0 == line }.count }
+            return count(TestServer.rdpLog()) - count(before)
+        }
+        await waitUntil { expected.allSatisfy { added($0) >= 1 } }
+        for line in expected {
+            XCTAssertEqual(added(line), 1, "\(line) in \(TestServer.rdpLog().suffix(400))")
+        }
+        f.sessions.close(tab)
+        XCTAssertFalse(tab.readsAudio)
+    }
+
     /// Ticks the tab's controller until the renderer draws the test pattern at
     /// the current desktop size, 1:1.
     private func drawsThePattern(_ graphics: GraphicalController) async -> Bool {
