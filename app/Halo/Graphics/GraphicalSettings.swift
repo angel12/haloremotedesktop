@@ -13,6 +13,9 @@ struct GraphicalSettings: Equatable {
     var rdp: RdpDisplay?
     /// RDP: the keyboard layout setting ("auto": the hardware keyboard's).
     var keyboardLayout = "auto"
+    /// RDP: sound plays on this device (`rdp.audio` "local", the built-in
+    /// default). With "remote" or "off" Windows sends none here.
+    var playsSound = false
 
     static let standard = GraphicalSettings()
 
@@ -21,7 +24,10 @@ struct GraphicalSettings: Equatable {
     /// RDP gets its display defaults even without a model (the inspector
     /// failed, or the connection is in the Trash).
     init(model: InspectorModel?, protocol tag: ProtocolTag) {
-        if tag == .rdp { rdp = RdpDisplay() }
+        if tag == .rdp {
+            rdp = RdpDisplay()
+            playsSound = true
+        }
         guard let model else { return }
         for field in model.sections.flatMap(\.fields) {
             let key = field.key.split(separator: ".", maxSplits: 1).last.map(String.init) ?? ""
@@ -41,6 +47,8 @@ struct GraphicalSettings: Equatable {
                 rdp?.scaling = DisplayScaling(id: id) ?? .auto
             case ("keyboard_layout", .text(let value)):
                 keyboardLayout = value
+            case ("audio", .choice(let id)) where rdp != nil:
+                playsSound = id == "local"
             default:
                 break
             }

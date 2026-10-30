@@ -59,4 +59,104 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(PCM16.channels(Data([0x00, 0x40]), count: 1), [[0.5]])
         XCTAssertEqual(PCM16.channels(pcm, count: 0), [])
     }
+
+    /// 20 ms of 48 kHz stereo silence.
+    private let block = AudioChunk(sampleRate: 48_000, channels: 2, pcm: Data(count: 960 * 4))
+
+    func testOnlyTheTabInFrontPlays() {
+        let output = FakeAudioOutput()
+        let player = AudioPlayer(output: output)
+        player.play(block, front: false, at: 0)
+        XCTAssertTrue(output.starts.isEmpty, "a tab in the back discards its sound")
+        XCTAssertEqual(player.received, 1)
+        player.play(block, front: true, at: 0)
+        output.now = 960
+        player.play(block, front: true, at: 0.02)
+        XCTAssertEqual(output.starts.count, 1)
+        XCTAssertEqual(output.starts.first?.0, 48_000)
+        XCTAssertEqual(output.starts.first?.1, 2)
+        XCTAssertEqual(output.scheduled, [4800, 5760], "100 ms ahead, then straight after")
+        XCTAssertTrue(player.isPlaying)
+        player.play(block, front: false, at: 0.04)
+        XCTAssertEqual(output.stops, 1, "going to the back stops the sound")
+        XCTAssertFalse(player.isPlaying)
+        player.stop()
+        XCTAssertEqual(output.stops, 1)
+    }
+
+    func testTheOutputStopsAfterTwoSecondsOfSilence() {
+        let output = FakeAudioOutput()
+        let player = AudioPlayer(output: output)
+        player.play(block, front: true, at: 0) // plays from 4800 to 5760
+        output.now = 5760 + 95_999
+        player.stopIfIdle()
+        XCTAssertTrue(player.isPlaying)
+        output.now = 5760 + 96_000
+        player.stopIfIdle()
+        XCTAssertFalse(player.isPlaying, "2 s of silence")
+        XCTAssertEqual(output.stops, 1)
+        player.play(block, front: true, at: 3)
+        XCTAssertEqual(output.starts.count, 2, "the next block starts it again")
+    }
+
+    func testANewFormatOrAStoppedOutputStartsAgain() {
+        let output = FakeAudioOutput()
+        let player = AudioPlayer(output: output)
+        player.play(block, front: true, at: 0)
+        player.play(AudioChunk(sampleRate: 44_100, channels: 2, pcm: Data(count: 882 * 4)), front: true, at: 0)
+        XCTAssertEqual(output.starts.count, 2, "a new rate")
+        XCTAssertEqual(output.scheduled.last, 4410, "100 ms at 44.1 kHz")
+        output.isRunning = false // the device changed
+        player.play(AudioChunk(sampleRate: 44_100, channels: 2, pcm: Data(count: 882 * 4)), front: true, at: 0)
+        XCTAssertEqual(output.starts.count, 3)
+        player.play(AudioChunk(sampleRate: 44_100, channels: 2, pcm: Data(count: 3)), front: true, at: 0)
+        XCTAssertEqual(output.scheduled.count, 3, "less than a frame plays nothing")
+    }
+
+    func testAnOutputThatWontStartIsTriedAgainLater() {
+        let output = FakeAudioOutput()
+        output.canStart = false
+        let player = AudioPlayer(output: output)
+        player.play(block, front: true, at: 10)
+        player.play(block, front: true, at: 10.5)
+        XCTAssertEqual(output.starts.count, 1, "not again for a second")
+        XCTAssertTrue(output.scheduled.isEmpty)
+        output.canStart = true
+        player.play(block, front: true, at: 11)
+        XCTAssertEqual(output.starts.count, 2)
+        XCTAssertEqual(output.scheduled.count, 1)
+        XCTAssertEqual(player.received, 3)
+    }
+
+    func testABurstPlaysWhatKeepsUpAndDropsTheRest() {
+        let output = FakeAudioOutput()
+        let player = AudioPlayer(output: output)
+        for _ in 0..<15 { player.play(block, front: true, at: 0) }
+        XCTAssertEqual(output.scheduled.count, 6)
+        XCTAssertEqual(player.dropped, 9)
+    }
+}
+
+/// An `AudioOutput` that records what it's asked to play.
+@MainActor
+final class FakeAudioOutput: AudioOutput {
+    var starts: [(Double, Int)] = []
+    var scheduled: [Int64] = []
+    var stops = 0
+    var canStart = true
+    var isRunning = false
+    var now: Int64 = 0
+
+    func start(sampleRate: Double, channels: Int) -> Bool {
+        starts.append((sampleRate, channels))
+        isRunning = canStart
+        return canStart
+    }
+
+    func schedule(_ samples: [[Float]], at frame: Int64) { scheduled.append(frame) }
+
+    func stop() {
+        stops += 1
+        isRunning = false
+    }
 }

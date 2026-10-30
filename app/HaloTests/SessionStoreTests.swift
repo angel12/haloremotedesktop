@@ -127,6 +127,44 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertNotNil(f.sessions.selected?.session)
     }
 
+    /// Sound starts with the session that connects, once, however often
+    /// Connect was asked while the tab waited for its layout; only with
+    /// "Play on this device".
+    func testAWaitingRemoteDesktopTabStartsItsSoundOnce() async throws {
+        let f = try await fixture()
+        f.sessions.layoutWait = .seconds(30)
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertNotNil(tab.audio)
+        XCTAssertFalse(tab.readsAudio, "no sound before the session")
+        f.sessions.connect(tab, library: f.library)
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertEqual(tab.audioStarts, 0)
+        tab.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
+        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
+        XCTAssertEqual(tab.audioStarts, 1, "one session, one reader")
+        XCTAssertFalse(tab.readsAudio, "a closed session's sound stops")
+
+        // Reconnecting reads the new session's sound; "Off" reads none.
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertTrue(tab.readsAudio)
+        XCTAssertEqual(tab.audioStarts, 2)
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).playsSound, true)
+        f.library.setField(target, key: "rdp.audio", input: .set(value: .choice(id: "off")))
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).playsSound, false)
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertFalse(tab.readsAudio)
+        XCTAssertEqual(tab.audioStarts, 2)
+        XCTAssertFalse(GraphicalSettings.standard.playsSound, "VNC has no sound")
+        let (mac, vnc) = try computer("mac", port: 9, protocol: .vnc, in: f)
+        f.sessions.open(host: mac, endpoint: vnc, library: f.library)
+        XCTAssertNil(f.sessions.selected?.audio)
+    }
+
     /// Only the selected tab's view is in a window, so a laid-out tab that
     /// connects again from elsewhere starts at its last size, not the screen's.
     func testALaidOutRemoteDesktopTabReconnectsAtItsLastSize() async throws {
@@ -479,6 +517,8 @@ final class SessionStoreTests: XCTestCase {
         let before = TestServer.rdpLog()
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
         let tab = try XCTUnwrap(f.sessions.selected)
+        // test-rdpd sends a tone: into a fake output, so nothing sounds.
+        try XCTUnwrap(tab.audio).output = FakeAudioOutput()
         let graphics = try XCTUnwrap(tab.graphics)
         try XCTSkipUnless(graphics.canDraw, "no Metal device")
         // The tab waits for its view; laid out at 800 × 600 pixels at 100%,

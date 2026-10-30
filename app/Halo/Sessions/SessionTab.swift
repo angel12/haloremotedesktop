@@ -50,8 +50,14 @@ final class SessionTab: Identifiable {
     @ObservationIgnored let terminal: TerminalController?
     /// Remote Desktop, VNC and Screen Sharing tabs.
     @ObservationIgnored let graphics: GraphicalController?
+    /// Remote Desktop tabs: the remote's sound, played while the tab is in front.
+    @ObservationIgnored let audio: AudioPlayer?
     @ObservationIgnored private(set) var session: TabSession?
     @ObservationIgnored private var pump: Task<Void, Never>?
+    /// RDP: reads the session's sound (`next_audio`).
+    @ObservationIgnored private var audioPump: Task<Void, Never>?
+    /// RDP: how many sessions' sound the tab has started reading (tests read it).
+    @ObservationIgnored private(set) var audioStarts = 0
     /// RDP: a connect waiting for the view's first layout (the store starts it).
     @ObservationIgnored var pendingConnect: Task<Void, Never>?
     /// The store decides whether a bell marks the tab (only when it isn't selected).
@@ -60,6 +66,9 @@ final class SessionTab: Identifiable {
     @ObservationIgnored var isFront: () -> Bool = { true }
 
     var title: String { "\(hostName) · \(protocolTitle)" }
+
+    /// RDP: the session's sound is being read.
+    var readsAudio: Bool { audioPump != nil }
 
     /// Screen Sharing tabs say they aren't encrypted (in the tooltip and the iPhone menu).
     var isScreenSharing: Bool { endpointProtocol == .screenSharing }
@@ -81,6 +90,7 @@ final class SessionTab: Identifiable {
         let terminal = TerminalController(appearance: appearance)
         self.terminal = terminal
         graphics = nil
+        audio = nil
         terminal.onInput = { [weak self] bytes in self?.ssh?.send(bytes: Data(bytes)) }
         terminal.onResize = { [weak self] cols, rows in
             self?.ssh?.resize(cols: UInt16(clamping: cols), rows: UInt16(clamping: rows))
@@ -104,6 +114,7 @@ final class SessionTab: Identifiable {
         terminal = nil
         let graphics = GraphicalController(settings: settings, protocol: tag)
         self.graphics = graphics
+        audio = tag == .rdp ? AudioPlayer() : nil
         graphics.onInput = { [weak self] event in self?.graphical?.input(event: event) }
         graphics.onRequestSize = { [weak self] size in
             self?.graphical?.requestSize(width: size.width, height: size.height, scalePercent: size.scalePercent)
@@ -129,6 +140,7 @@ final class SessionTab: Identifiable {
            let framebuffer = HaloFramebuffer(handle: s.framebufferHandle()) {
             graphics.attach(framebuffer)
         }
+        if case .graphical(let s) = session { startAudio(s) }
         phase = .connecting
         prompt = nil
         pump = Task { [weak self] in
@@ -148,9 +160,31 @@ final class SessionTab: Identifiable {
         pendingConnect = nil
         pump?.cancel()
         pump = nil
+        stopAudio()
         graphics?.detach()
         session?.close()
         session = nil
+    }
+
+    /// RDP with sound played here: reads the session's sound until it closes.
+    /// Each block asks whether the tab is in front, so only that tab plays;
+    /// the others read and discard theirs. `attach` stops any earlier reading
+    /// first, so a tab that waited for its layout starts once.
+    private func startAudio(_ session: GraphicalSession) {
+        guard let audio, graphics?.settings.playsSound == true else { return }
+        audioStarts += 1
+        audioPump = Task { [weak self] in
+            while let chunk = await session.nextAudio() {
+                guard let self, !Task.isCancelled else { return }
+                audio.play(chunk, front: self.isFront(), at: ProcessInfo.processInfo.systemUptime)
+            }
+        }
+    }
+
+    private func stopAudio() {
+        audioPump?.cancel()
+        audioPump = nil
+        audio?.stop()
     }
 
     /// The tab is going away: also stops its display link.
@@ -197,6 +231,7 @@ final class SessionTab: Identifiable {
         case .closed(let reason):
             prompt = nil
             session = nil
+            stopAudio()
             graphics?.detach()
             // Closing from a prompt (Cancel) leaves a tab the user can connect again.
             phase = reason == .userClosed ? .notConnected : .closed(reason)
