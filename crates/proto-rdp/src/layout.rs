@@ -1,20 +1,27 @@
 //! Keyboard layouts: a BCP-47 language tag (what the app reports for the
-//! hardware keyboard, or the connection's setting) → a Windows layout id.
+//! hardware keyboard, or the connection's setting) → a Windows layout id
+//! (KLID). Two private-use tags name layouts a language can't: `en-US-x-intl`
+//! (United States-International) and `fr-CA-x-csa` (Canadian Multilingual
+//! Standard).
 
 /// US English, used when a tag isn't known.
 pub const US: u32 = 0x0409;
 
 const EXACT: &[(&str, u32)] = &[
     ("en-us", 0x0409),
+    ("en-us-x-intl", 0x0002_0409),
     ("en-gb", 0x0809),
-    ("en-ca", 0x1009),
+    // Canadian English keyboards are US ones; 0x1009 is Canadian French.
+    ("en-ca", 0x0409),
     ("en-au", 0x0409),
     ("en-ie", 0x1809),
     ("de-de", 0x0407),
     ("de-ch", 0x0807),
     ("de-at", 0x0c07),
     ("fr-fr", 0x040c),
-    ("fr-ca", 0x0c0c),
+    // Canadian French, Windows' default for fr-CA (0x0c0c is its legacy layout).
+    ("fr-ca", 0x1009),
+    ("fr-ca-x-csa", 0x0001_1009),
     ("fr-ch", 0x100c),
     ("fr-be", 0x080c),
     ("es-es", 0x040a),
@@ -60,8 +67,13 @@ const LANGUAGE: &[(&str, u32)] = &[
 /// [`US`] when it isn't known.
 pub fn layout_id(tag: &str) -> u32 {
     let tag = tag.trim().replace('_', "-").to_ascii_lowercase();
-    if let Some((_, id)) = EXACT.iter().find(|(t, _)| *t == tag) {
-        return *id;
+    let exact = |tag: &str| EXACT.iter().find(|(t, _)| *t == tag).map(|(_, id)| *id);
+    if let Some(id) = exact(&tag) {
+        return id;
+    }
+    // An unknown private-use part (`fr-CA-x-other`) still has its region.
+    if let Some(id) = tag.split_once("-x-").and_then(|(base, _)| exact(base)) {
+        return id;
     }
     let language = tag.split('-').next().unwrap_or_default();
     LANGUAGE
@@ -82,6 +94,16 @@ mod tests {
         assert_eq!(layout_id("de"), 0x0407);
         assert_eq!(layout_id("sv-SE"), 0x041d);
         assert_eq!(layout_id("pt-BR"), 0x0416);
+        assert_eq!(layout_id("en-CA"), 0x0409, "Canadian English is US-like");
+        assert_eq!(layout_id("fr-CA"), 0x1009);
+        assert_eq!(layout_id("fr-CA-x-csa"), 0x0001_1009);
+        assert_eq!(layout_id("en-US-x-intl"), 0x0002_0409);
+        assert_eq!(
+            layout_id("fr-CA-x-other"),
+            0x1009,
+            "the region, not just the language"
+        );
+        assert_eq!(layout_id("de-x-other"), 0x0407);
         assert_eq!(layout_id("ja-JP"), 0x0411);
         assert_eq!(layout_id("xx-YY"), US);
         assert_eq!(layout_id(""), US);

@@ -120,6 +120,7 @@ final class SessionStoreTests: XCTestCase {
         waiting.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertNil(waiting.session)
+        XCTAssertEqual(waiting.phase, .connecting, "nothing connected, so nothing changed")
         // VNC doesn't wait.
         let (mac, vnc) = try computer("mac", port: 9, protocol: .vnc, in: f)
         f.sessions.open(host: mac, endpoint: vnc, library: f.library)

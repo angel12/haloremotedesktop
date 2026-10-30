@@ -164,5 +164,15 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(tab.prompt?.id, 7)
         tab.answerTrust(true)
         XCTAssertNil(tab.prompt)
+
+        // A changed certificate carries the pin it replaces; Cancel answers it too.
+        let changed = CertificateKind.changed(oldSha256: "EF", oldNotAfterMs: 1_792_454_400_000)
+        tab.apply(.certificatePrompt(promptId: 8, host: "pc01.local", port: 3389, sha256: "AB:CD", subject: "CN=PC01",
+                                     issuer: "CN=PC01", notBeforeMs: 1_790_812_800_000,
+                                     notAfterMs: 1_806_537_600_000, trustedBySystem: false, nameMatches: true,
+                                     kind: changed))
+        XCTAssertEqual(tab.prompt, .certificate(promptId: 8, details: Self.certificate(kind: changed)))
+        tab.answerTrust(false)
+        XCTAssertNil(tab.prompt)
     }
 }

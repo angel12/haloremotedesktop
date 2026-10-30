@@ -249,6 +249,15 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(KeyboardLayout.tag(macSource: "com.apple.keylayout.Canadian", languages: ["en", "af"]), "en",
                        "Canadian English is US-like")
         XCTAssertEqual(KeyboardLayout.tag(macSource: "com.apple.keylayout.US", languages: []), "en-US")
+        // Layouts whose first language ("pt", "fr") would pick another country's keys.
+        let regions = [
+            "Brazilian-Pro": "en-US-x-intl", "Brazilian": "en-US", "Brazilian-ABNT2": "pt-BR",
+            "CanadianFrench-PC": "fr-CA", "Canadian-CSA": "fr-CA-x-csa", "USInternational-PC": "en-US-x-intl",
+        ]
+        for (layout, tag) in regions {
+            XCTAssertEqual(KeyboardLayout.tag(macSource: "com.apple.keylayout.\(layout)", languages: ["pt", "fr"]), tag,
+                           layout)
+        }
         XCTAssertFalse(KeyboardLayout.hardware.isEmpty)
     }
 }

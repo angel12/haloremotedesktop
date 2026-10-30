@@ -37,11 +37,6 @@ struct SessionPlaceholderView: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(!SessionStore.canConnect(ep))
                             .accessibilityIdentifier("connect-\(ep.protocol.title)")
-                            if !SessionStore.canConnect(ep) {
-                                Text("\(ep.protocol.title) arrives in a later update.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
                             if let credential = library.effectiveCredential(host: row.id, endpoint: ep.id) {
                                 Label(credential, systemImage: "key")
                                     .font(.caption)
