@@ -54,3 +54,11 @@ These were found by the per-task and whole-branch reviews of `feat/core-foundati
 - **Audio "Remote".** Needs IronRDP to let a client set `INFO_REMOTECONSOLEAUDIO`; until then it behaves as Off.
 - **`ironrdp-server` from git.** Move `rdp-testserver` to crates.io once IronRDP publishes a server for the release `proto-rdp` uses.
 - **zlib.** If VNC's CPU use rises with Apple's zlib, give `flate2`'s C backend `libz-rs-sys` symbols instead of the system library.
+
+## RDP (from Plan E3)
+- **Golden fixtures.** E1 Task 10 Step 5, recording them from the Windows 11 Pro PC, still needs the user (`docs/superpowers/2026-10-30-rdp-manual-checklist.md` has the steps).
+- **The iPhone toolbar** has seven controls on an RDP tab. If the checklist finds it cut off, move the less used ones into a menu.
+- **A prompt on a tab in the background** has no sign on the tab, for any protocol.
+- **Return and Escape in sheets on iOS** have no UI test (the simulator's synthesized keys don't reach the sheet's shortcuts); the checklist tries them on an iPad with a hardware keyboard.
+- **A first responder for prompt sheets on iOS.** When a prompt appears, `GraphicalHostView` resigns `MetalSessionView`'s first responder and nothing in the sheet takes it, so `.keyboardShortcut`'s key commands may never be reached. If the iPad checklist item fails, give the sheet a first responder.
+- **The remote's clipboard reaching the app** is tested in Rust only, because `test-rdpd` can't be told to copy text from outside.
