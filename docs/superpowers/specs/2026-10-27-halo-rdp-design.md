@@ -239,7 +239,7 @@ The credential prompt's user-name field hints "DOMAIN\user or user@domain".
 - **Scroll:** 12 wheel units per point, so 10 points make one notch of 120 (matching VNC's 10 points per click), sent in finer steps. Horizontal scrolling uses the horizontal wheel.
 - **Batching:** fast-path input PDUs carry at most 15 events, because longer batches end the session.
 - **At connect** a Synchronize event turns the lock keys off.
-- **Ctrl+Alt+Del** can't be sent over RDP. The app's Send Keys sends Ctrl+Alt+End, which Windows treats the same way (§8).
+- **Ctrl+Alt+Del** can't be sent over RDP. The app's Send Keys sends Ctrl+Alt+End, which Windows treats the same way (§8). (Sent as Ctrl+Alt+Delete; see §15.)
 
 **Reconnect**
 - A lost TCP connection or a TLS error reconnects with the existing backoff.
@@ -304,7 +304,7 @@ The credential prompt's user-name field hints "DOMAIN\user or user@domain".
   - On iOS the audio session is `.ambient`: it mixes with other apps and respects the silent switch.
 - **Keys:**
   - The extra keys row labels ⌘ as "Win" on RDP tabs (it's the same key).
-  - **Send Keys** for RDP lists Ctrl+Alt+Del (sent as Ctrl+Alt+End), Win, Win+R, Win+L, Alt+Tab, Alt+F4 and F1–F12.
+  - **Send Keys** for RDP lists Ctrl+Alt+Del (sent as Ctrl+Alt+End; see §15: it is sent as Ctrl+Alt+Delete), Win, Win+R, Win+L, Alt+Tab, Alt+F4 and F1–F12.
   - Mac keyboard capture, the ⌃⌥⌘ escape, iOS touch modes, `PointerThrottle` and `ClipboardSync` are reused unchanged.
 
 ## 9. Errors
@@ -369,7 +369,7 @@ The `CloseReason` cases are reused:
   - the certificate prompt asked once;
   - sign-in with Save;
   - the Display Scaling menu reaching the server log;
-  - Ctrl+Alt+Del arriving as Ctrl+Alt+End;
+  - Ctrl+Alt+Del arriving as Ctrl+Alt+End (sent as Ctrl+Alt+Delete; see §15);
   - Paste to Remote;
   - an RDP tab next to a VNC tab.
 - **CI:** the `apple` job starts `test-rdpd` next to `test-vncd` and `test-sshd`.

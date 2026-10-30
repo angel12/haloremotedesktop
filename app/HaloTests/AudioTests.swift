@@ -99,6 +99,17 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(output.starts.count, 2, "the next block starts it again")
     }
 
+    func testAnOutputThatStoppedItselfStopsThePlayer() {
+        let output = FakeAudioOutput()
+        let player = AudioPlayer(output: output)
+        player.play(block, front: true, at: 0)
+        XCTAssertTrue(player.isPlaying)
+        output.isRunning = false // the engine stopped during silence
+        player.stopIfIdle()
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(output.stops, 1)
+    }
+
     func testANewFormatOrAStoppedOutputStartsAgain() {
         let output = FakeAudioOutput()
         let player = AudioPlayer(output: output)

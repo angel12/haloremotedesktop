@@ -62,3 +62,7 @@ These were found by the per-task and whole-branch reviews of `feat/core-foundati
 - **Return and Escape in sheets on iOS** have no UI test (the simulator's synthesized keys don't reach the sheet's shortcuts); the checklist tries them on an iPad with a hardware keyboard.
 - **A first responder for prompt sheets on iOS.** When a prompt appears, `GraphicalHostView` resigns `MetalSessionView`'s first responder and nothing in the sheet takes it, so `.keyboardShortcut`'s key commands may never be reached. If the iPad checklist item fails, give the sheet a first responder.
 - **The remote's clipboard reaching the app** is tested in Rust only, because `test-rdpd` can't be told to copy text from outside.
+- **`AVAudioEngine.start()` on the main actor.** It runs when a tab with sound comes to the front; the checklist covers checking for a hitch when switching to a playing tab.
+- **A hidden or inactive Halo on the Mac** keeps playing its front tab's sound. That matches §15 and the usual Mac clients; revisit if users ask.
+- **`test-rdpd`'s log lines are counted exactly** by the tests, so run one suite at a time per server.
+- **The end-to-end sound check has one block of margin,** because `FakeAudioOutput.now` stays 0. Tightening the jitter limit below 120 ms would turn it into a timeout.

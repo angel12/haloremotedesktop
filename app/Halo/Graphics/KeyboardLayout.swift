@@ -26,7 +26,7 @@ enum KeyboardLayout {
         "SwissGerman": "de-CH", // 0x0807 Swiss German
         "Belgian": "fr-BE", // 0x080c Belgian French
         "Brazilian-ABNT2": "pt-BR", // 0x0416 Portuguese (Brazil ABNT)
-        // "Brazilian" is US keys with dead accents, as US International – PC is.
+        // "Brazilian" (id Brazilian-Pro) is US keys with dead accents, as US International – PC is.
         "Brazilian-Pro": "en-US-x-intl", "USInternational-PC": "en-US-x-intl", // 0x20409 US-International
         "Brazilian": "en-US", // "Brazilian – Legacy": US keys, 0x0409
         "CanadianFrench-PC": "fr-CA", // 0x1009 Canadian French

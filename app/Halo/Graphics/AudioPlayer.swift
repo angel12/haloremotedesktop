@@ -69,6 +69,8 @@ final class AudioPlayer {
     /// (`AudioJitterBuffer.isIdle`), so the engine and, on iOS, the audio
     /// session don't stay on. The next block starts it again.
     func stopIfIdle() {
+        // An engine that stopped itself (an interruption) reports a clock of 0, which is never idle.
+        if !output.isRunning { stop(); return }
         guard let buffer, buffer.isIdle(now: output.now) else { return }
         stop()
     }
@@ -114,7 +116,10 @@ final class EngineOutput: AudioOutput {
         try? session.setActive(true)
         #endif
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate,
-                                         channels: AVAudioChannelCount(channels)) else { return false }
+                                         channels: AVAudioChannelCount(channels)) else {
+            releaseSession()
+            return false
+        }
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
         engine.attach(node)
@@ -122,6 +127,7 @@ final class EngineOutput: AudioOutput {
         do {
             try engine.start()
         } catch {
+            releaseSession()
             return false
         }
         node.play()
@@ -152,10 +158,19 @@ final class EngineOutput: AudioOutput {
     }
 
     func stop() {
+        guard engine != nil else { return }
         node?.stop()
         engine?.stop()
+        releaseSession()
         engine = nil
         node = nil
         format = nil
+    }
+
+    /// Lets go of the iOS audio session so other apps' sound comes back.
+    private func releaseSession() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 }
