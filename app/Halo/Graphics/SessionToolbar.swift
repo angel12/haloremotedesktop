@@ -32,13 +32,14 @@ struct SessionToolbarItems: View {
     }
 }
 
-/// Shortcuts the local system keeps for itself, sent to the remote.
+/// Shortcuts the local system keeps for itself, sent to the remote: Windows
+/// shortcuts on RDP tabs.
 struct SendKeysMenu: View {
     let tab: SessionTab
 
     var body: some View {
         Menu {
-            ForEach(KeyCombo.sendKeys) { combo in
+            ForEach(KeyCombo.sendKeys(for: tab.endpointProtocol)) { combo in
                 Button(combo.title) { tab.graphics?.send(combo) }
             }
             Menu("Function Keys") {

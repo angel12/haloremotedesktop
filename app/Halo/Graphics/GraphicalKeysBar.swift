@@ -2,7 +2,7 @@
 import UIKit
 
 /// A remote screen's extra keys row above the software keyboard: Esc, the
-/// sticky ⌃, ⌥ and ⌘, Tab and the arrows, with a second page of F1–F12,
+/// sticky ⌃, ⌥ and ⌘ ("Win" on RDP tabs), Tab and the arrows, with a second page of F1–F12,
 /// Home, End, PgUp and PgDn. Keys go to the remote as key presses. The view
 /// hides it while a hardware keyboard is attached.
 @MainActor
@@ -35,7 +35,9 @@ final class GraphicalKeysBar: UIInputView {
             stack.addArrangedSubview(ExtraKeysBar.modifierButton("⌥", "Option", sticky.option) { [weak self] in
                 self?.controller?.sticky.option = sticky.option.next
             })
-            stack.addArrangedSubview(ExtraKeysBar.modifierButton("⌘", "Command", sticky.command) { [weak self] in
+            let command = controller?.commandKey ?? CommandKeyLabel(for: .vnc)
+            stack.addArrangedSubview(ExtraKeysBar.modifierButton(command.title, command.accessibilityLabel,
+                                                                 sticky.command) { [weak self] in
                 self?.controller?.sticky.command = sticky.command.next
             })
         }

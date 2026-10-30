@@ -102,7 +102,7 @@ final class SessionTab: Identifiable {
         viewOnly = settings.viewOnly
         sendsClipboard = settings.clipboard
         terminal = nil
-        let graphics = GraphicalController(settings: settings)
+        let graphics = GraphicalController(settings: settings, protocol: tag)
         self.graphics = graphics
         graphics.onInput = { [weak self] event in self?.graphical?.input(event: event) }
         graphics.onRequestSize = { [weak self] size in

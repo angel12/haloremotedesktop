@@ -5,7 +5,9 @@ import Foundation
 /// through `MacKeyCodes`.
 enum HIDUsage {
     static let a: UInt32 = 0x04
+    static let l: UInt32 = 0x0f
     static let q: UInt32 = 0x14
+    static let r: UInt32 = 0x15
     static let v: UInt32 = 0x19
     static let returnKey: UInt32 = 0x28
     static let escape: UInt32 = 0x29
@@ -123,7 +125,35 @@ struct KeyCombo: Identifiable, Equatable {
         KeyCombo(title: "⌘Space", usages: [HIDUsage.leftGUI, HIDUsage.space]),
     ]
 
+    /// RDP's Send Keys menu: Windows shortcuts. Ctrl+Alt+Del is sent as
+    /// those keys, which Windows takes as the secure attention sequence over
+    /// RDP; its own client sends them when you press Ctrl+Alt+End.
+    static let windowsKeys: [KeyCombo] = [
+        KeyCombo(title: "Ctrl+Alt+Del", usages: [HIDUsage.leftControl, HIDUsage.leftAlt, HIDUsage.deleteForward]),
+        KeyCombo(title: "Win", usages: [HIDUsage.leftGUI]),
+        KeyCombo(title: "Win+R", usages: [HIDUsage.leftGUI, HIDUsage.r]),
+        KeyCombo(title: "Win+L", usages: [HIDUsage.leftGUI, HIDUsage.l]),
+        KeyCombo(title: "Alt+Tab", usages: [HIDUsage.leftAlt, HIDUsage.tab]),
+        KeyCombo(title: "Alt+F4", usages: [HIDUsage.leftAlt, HIDUsage.function(4)]),
+    ]
+
+    /// The Send Keys menu for a connection's protocol. Every one also has F1–F12.
+    static func sendKeys(for tag: ProtocolTag) -> [KeyCombo] {
+        tag == .rdp ? windowsKeys : sendKeys
+    }
+
     static let functionKeys: [KeyCombo] = (1...12).map { KeyCombo(title: "F\($0)", usages: [HIDUsage.function($0)]) }
+}
+
+/// What the extra keys row calls its ⌘ key, which sends the Windows key on
+/// RDP (Super on VNC): RDP tabs call it "Win".
+struct CommandKeyLabel: Equatable {
+    let title: String
+    let accessibilityLabel: String
+
+    init(for tag: ProtocolTag) {
+        (title, accessibilityLabel) = tag == .rdp ? ("Win", "Windows key") : ("⌘", "Command")
+    }
 }
 
 /// The extra keys row's modifiers for a remote screen (⌃, ⌥ and ⌘): a tap

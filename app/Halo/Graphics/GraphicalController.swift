@@ -92,8 +92,12 @@ final class GraphicalController {
     static let drawsDefaultArrow = true
     #endif
 
-    init(settings: GraphicalSettings) {
+    /// What the extra keys row calls ⌘: "Win" on RDP tabs.
+    let commandKey: CommandKeyLabel
+
+    init(settings: GraphicalSettings, protocol tag: ProtocolTag = .vnc) {
         self.settings = settings
+        commandKey = CommandKeyLabel(for: tag)
         clipboard.enabled = settings.clipboard && !settings.viewOnly
         renderer = FrameRenderer()
         view = MetalSessionView(device: renderer?.device)
