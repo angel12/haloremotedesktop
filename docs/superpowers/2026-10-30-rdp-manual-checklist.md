@@ -95,7 +95,7 @@ and an iPhone unless it says otherwise.
       with the picture within about a tenth of a second, with no growing delay after ten minutes.
 - [ ] Only the tab in front plays: switch to another tab and the sound stops; switch back and it starts
       within a moment.
-- [ ] iPhone: the silent switch silences Halo's sound, and music from another app keeps playing with it.
+- [ ] iPhone: Halo's sound plays in Silent mode, like a video app, and music from another app keeps playing with it.
 - [ ] Audio "Play on the remote computer" and "Off": nothing plays on the device. (Remote also plays
       nothing on the PC until IronRDP can ask for it; note what happens.)
 - [ ] Unplugging headphones on the Mac or iPhone: sound continues on the speaker.

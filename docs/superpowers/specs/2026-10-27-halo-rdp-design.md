@@ -302,7 +302,7 @@ The credential prompt's user-name field hints "DOMAIN\user or user@domain".
   - It runs AVAudioEngine with an AVAudioPlayerNode, converting 16-bit interleaved PCM into the node's float format.
   - It keeps a jitter buffer of about 100 ms, and drops audio that arrives late rather than letting it drift.
   - Only the tab in front plays; other tabs read and discard their audio.
-  - On iOS the audio session is `.ambient`: it mixes with other apps and respects the silent switch.
+  - On iOS the audio session is `.playback` with `.mixWithOthers`: like a video app, it plays in Silent mode, and it mixes with other apps (§15).
 - **Keys:**
   - The extra keys row labels ⌘ as "Win" on RDP tabs (it's the same key).
   - **Send Keys** for RDP lists Ctrl+Alt+Del (sent as Ctrl+Alt+End; see §15: it is sent as Ctrl+Alt+Delete), Win, Win+R, Win+L, Alt+Tab, Alt+F4 and F1–F12.
@@ -383,7 +383,7 @@ The `CloseReason` cases are reused:
 - **Display:** each Display Scaling choice applied live; rotation and window resize; Fixed and MatchDisplay.
 - **Keys:** Win shortcuts (⌘ as Win), Ctrl+Alt+Del through Send Keys, the extra keys row, a non-US hardware keyboard layout.
 - **Clipboard:** non-Latin text both ways.
-- **Sound:** each audio mode; the silent switch; only the front tab playing.
+- **Sound:** each audio mode; Silent mode; only the front tab playing.
 - **Sessions:** Wi-Fi to cellular reconnect; signing in locally on the PC ending the session with "Someone else signed in".
 
 ## 11. Delivery
@@ -458,6 +458,7 @@ Each plan is written from code that has already been drafted and verified, then 
 - **Sound is read only with "Play on this device".** With "Play on the remote computer" (which behaves as Off, §13) or Off, the tab doesn't read `next_audio` at all.
 - **Device redirection goes with sound.** Windows 11 makes the "Remote Audio" device for RDPSND alone, but starts the channel (its Server Audio Formats PDU) only once the client also has RDPDR open. IronRDP's own client attaches RDPDR with sound, and FreeRDP is reported to turn it on whenever sound is on. So "Play on this device" adds an RDPDR channel with IronRDP's no-op backend, announcing no drives or printers. Found on the real PC after E3: `test-rdpd` starts sound without it. Windows offered no `AUDIO_PLAYBACK_DVC`, so the dynamic sound channels stay out.
 - **The clipboard answers Monitor Ready.** When Windows sends Monitor Ready, the client replies with its capabilities and a format list (MS-RDPECLIP 3.2.5.1): text if the app has offered some, otherwise empty. Text offered earlier waits for that reply. Without it the channel never finished starting on the real PC, so copying on Windows reached nothing; `test-rdpd` didn't need it because its tests copy from the app first.
+- **iOS sound plays in Silent mode.** The audio session is `.playback` with `.mixWithOthers` instead of `.ambient`, so remote sound behaves like a video app's: Silent mode doesn't mute it, and other apps' music keeps playing with it. It still plays only while Halo is active and the tab is in front. The user chose this after testing on an iPhone.
 - **Keyboard layouts.** Rust's table now maps en-CA to US (0x0409; 0x1009 is Canadian French) and fr-CA to Canadian French (0x1009, Windows' default; 0x0c0c is its legacy layout), and has two private-use tags for layouts no language names: `en-US-x-intl` (United States-International, 0x20409) and `fr-CA-x-csa` (Canadian Multilingual Standard, 0x11009). The Mac sends Canadian – PC as fr-CA, Canadian – CSA as `fr-CA-x-csa`, Brazilian and U.S. International – PC (US keys with dead accents) as `en-US-x-intl`, and Brazilian – Legacy (US keys) as en-US. Brazilian – ABNT2 stays pt-BR. A private-use part Rust doesn't know (`fr-CA-x-other`) is ignored, so the region still counts.
 - **One name for display scaling.** The inspector's field is "Display scaling" and its first choice "Auto", as in the toolbar's Display Scaling menu.
 - **`test-rdpd` rotates its certificate on request:** each connection to the port after its log port (3392) gives later connections a new certificate, so UI tests can see the Changed prompt. CI doesn't probe that port.

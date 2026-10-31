@@ -100,8 +100,8 @@ final class AudioPlayer {
 }
 
 /// An `AudioOutput` on AVAudioEngine: a player node feeding the main mixer,
-/// which converts to the device's rate. On iOS the audio session is ambient:
-/// it mixes with other apps and respects the silent switch.
+/// which converts to the device's rate. On iOS the audio session plays like
+/// a video app's: it ignores the silent switch but mixes with other apps.
 @MainActor
 final class EngineOutput: AudioOutput {
     private var engine: AVAudioEngine?
@@ -112,7 +112,7 @@ final class EngineOutput: AudioOutput {
         stop()
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.ambient)
+        try? session.setCategory(.playback, options: .mixWithOthers)
         try? session.setActive(true)
         #endif
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate,
