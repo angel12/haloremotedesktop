@@ -14,6 +14,9 @@ pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClipEvent {
+    /// The server is ready (Monitor Ready): the client must answer with its
+    /// capabilities and format list before either side can copy.
+    FormatListRequested,
     /// The server copied something that includes Unicode text.
     RemoteHasText,
     /// The server wants the text the client announced.
@@ -50,7 +53,9 @@ impl CliprdrBackend for ClipBackend {
 
     fn on_ready(&mut self) {}
 
-    fn on_request_format_list(&mut self) {}
+    fn on_request_format_list(&mut self) {
+        let _ = self.events.send(ClipEvent::FormatListRequested);
+    }
 
     fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
 
@@ -88,6 +93,14 @@ impl CliprdrBackend for ClipBackend {
 mod tests {
     use super::*;
     use ironrdp_cliprdr::pdu::OwnedFormatDataResponse;
+
+    #[test]
+    fn monitor_ready_asks_the_session_for_a_format_list() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut backend = ClipBackend { events: tx };
+        backend.on_request_format_list();
+        assert_eq!(rx.try_recv(), Ok(ClipEvent::FormatListRequested));
+    }
 
     #[test]
     fn unicode_text_decodes_and_errors_do_not() {

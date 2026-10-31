@@ -333,6 +333,7 @@ impl Connected {
             reactivating: None,
             pending_resize: None,
             local_text: None,
+            clip_ready: false,
             clip_events,
             out,
             events: events.clone(),
@@ -379,6 +380,8 @@ struct Worker {
     pending_resize: Option<DisplayRequest>,
     /// The text last offered as the local clipboard.
     local_text: Option<String>,
+    /// The server sent Monitor Ready, so the client's format lists may go out.
+    clip_ready: bool,
     clip_events: Option<std_mpsc::Receiver<ClipEvent>>,
     out: mpsc::UnboundedSender<Vec<u8>>,
     events: mpsc::UnboundedSender<RdpEvent>,
@@ -602,13 +605,26 @@ impl Worker {
         }
     }
 
+    /// Before Monitor Ready the text waits, and goes out with the first format list.
     fn offer_text(&mut self, text: String) {
         self.local_text = Some(text);
+        if self.clip_ready {
+            self.announce_formats();
+        }
+    }
+
+    /// Sends the client's format list: text once the app has offered some,
+    /// otherwise empty. The first one also carries the channel's capabilities.
+    fn announce_formats(&mut self) {
+        let formats: &[ClipboardFormat] = if self.local_text.is_some() {
+            &[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+        } else {
+            &[]
+        };
         let Some(cliprdr) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
             return;
         };
-        let formats = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
-        if let Ok(messages) = cliprdr.initiate_copy(&formats) {
+        if let Ok(messages) = cliprdr.initiate_copy(formats) {
             if let Ok(bytes) = self.stage.process_svc_processor_messages(messages) {
                 self.write(bytes);
             }
@@ -622,6 +638,10 @@ impl Worker {
         let pending: Vec<ClipEvent> = rx.try_iter().collect();
         for event in pending {
             match event {
+                ClipEvent::FormatListRequested => {
+                    self.clip_ready = true;
+                    self.announce_formats();
+                }
                 ClipEvent::RemoteHasText => {
                     let Some(cliprdr) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
                         continue;

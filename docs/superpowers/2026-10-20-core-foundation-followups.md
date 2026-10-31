@@ -58,6 +58,7 @@ These were found by the per-task and whole-branch reviews of `feat/core-foundati
 ## RDP (from Plan E3)
 - **Windows' sound blocks are longer than the jitter buffer's targets.** On the Windows 11 PC, each wave was 8192 frames at 44.1 kHz (about 186 ms), against the buffer's 100 ms delay and 200 ms limit; one of the first 50 blocks was dropped as late. If the checklist hears gaps, size the delay and limit from the block length.
 - **`test-rdpd` starts sound without device redirection**, unlike Windows, so only the unit test in `connect.rs` guards the RDPDR channel that goes with sound.
+- **No test copies on the server first.** The clipboard reply to Monitor Ready (spec §15) is covered by a backend unit test and by end-to-end tests that copy from the app first, which never needed it. A `test-rdpd` case where the server copies first would cover what broke on the real PC.
 - **Golden fixtures.** E1 Task 10 Step 5, recording them from the Windows 11 Pro PC, still needs the user (`docs/superpowers/2026-10-30-rdp-manual-checklist.md` has the steps).
 - **The iPhone toolbar** has seven controls on an RDP tab. If the checklist finds it cut off, move the less used ones into a menu.
 - **A prompt on a tab in the background** has no sign on the tab, for any protocol.
