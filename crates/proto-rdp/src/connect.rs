@@ -25,6 +25,7 @@ use ironrdp_pdu::rdp::capability_sets::{
     client_codecs_capabilities, MajorPlatformType, RailSupportLevel,
 };
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags};
+use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr};
 use ironrdp_rdpsnd::client::Rdpsnd;
 use ironrdp_tokio::{NetworkClient, TokioFramed};
 use socket2::{SockRef, TcpKeepalive};
@@ -241,6 +242,44 @@ fn config(params: &ConnectParams) -> Result<ironrdp_connector::Config, RdpError>
     })
 }
 
+/// A connector, with what its clipboard and sound channels hand back.
+type Channels = (
+    ClientConnector,
+    Option<std_mpsc::Receiver<ClipEvent>>,
+    Option<Arc<AudioQueue>>,
+);
+
+/// The connector with this connection's channels: Display Control always,
+/// the clipboard and sound when they're on.
+fn connector(params: &ConnectParams, client_addr: SocketAddr) -> Result<Channels, RdpError> {
+    let display =
+        DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    let mut connector =
+        ClientConnector::new(config(params)?, client_addr).with_static_channel(display);
+    let mut clip_events = None;
+    if params.clipboard {
+        let (tx, rx) = std_mpsc::channel();
+        connector =
+            connector.with_static_channel(CliprdrClient::new(Box::new(ClipBackend { events: tx })));
+        clip_events = Some(rx);
+    }
+    let mut audio = None;
+    if params.audio == Audio::Local {
+        let queue = Arc::new(AudioQueue::default());
+        connector = connector.with_static_channel(Rdpsnd::new(Box::new(Speaker {
+            queue: queue.clone(),
+        })));
+        // Windows starts the sound channel only once device redirection is
+        // also open, so an empty one (no drives or printers) goes with it.
+        connector = connector.with_static_channel(Rdpdr::new(
+            Box::new(NoopRdpdrBackend),
+            params.client_name.clone(),
+        ));
+        audio = Some(queue);
+    }
+    Ok((connector, clip_events, audio))
+}
+
 /// Opens TCP, negotiates security and upgrades to TLS. Nothing but the
 /// negotiation request is sent before the caller has seen the certificate.
 pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
@@ -280,25 +319,7 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
     let _ = SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
     let client_addr = tcp.local_addr()?;
 
-    let display =
-        DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
-    let mut connector =
-        ClientConnector::new(config(params)?, client_addr).with_static_channel(display);
-    let mut clip_events = None;
-    if params.clipboard {
-        let (tx, rx) = std_mpsc::channel();
-        connector =
-            connector.with_static_channel(CliprdrClient::new(Box::new(ClipBackend { events: tx })));
-        clip_events = Some(rx);
-    }
-    let mut audio = None;
-    if params.audio == Audio::Local {
-        let queue = Arc::new(AudioQueue::default());
-        connector = connector.with_static_channel(Rdpsnd::new(Box::new(Speaker {
-            queue: queue.clone(),
-        })));
-        audio = Some(queue);
-    }
+    let (mut connector, clip_events, audio) = connector(params, client_addr)?;
     if let Some(cookie) = &params.reconnect_cookie {
         connector = connector.with_auto_reconnect_cookie(cookie.0.clone());
     }
@@ -483,6 +504,22 @@ pub(crate) fn from_connector(e: ConnectorError) -> RdpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_brings_an_empty_device_redirection_channel() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut params = ConnectParams::new("pc01", 3389);
+        let (c, _, audio) = connector(&params, addr).unwrap();
+        assert!(audio.is_some());
+        assert!(c.static_channels.get_by_type::<Rdpsnd>().is_some());
+        assert!(c.static_channels.get_by_type::<Rdpdr>().is_some());
+
+        params.audio = Audio::Off;
+        let (c, _, audio) = connector(&params, addr).unwrap();
+        assert!(audio.is_none());
+        assert!(c.static_channels.get_by_type::<Rdpsnd>().is_none());
+        assert!(c.static_channels.get_by_type::<Rdpdr>().is_none());
+    }
 
     #[test]
     fn user_names_split_into_user_and_domain() {

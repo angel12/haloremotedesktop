@@ -1545,6 +1545,7 @@ dependencies = [
  "ironrdp-dvc 0.9.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "ironrdp-graphics 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "ironrdp-pdu 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ironrdp-rdpdr 0.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "ironrdp-rdpsnd 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "ironrdp-session",
  "ironrdp-svc 0.9.0 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -2328,6 +2329,21 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpdr"
 version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c8b482444a20f13e9b3eb1d1fec6b0ba37946bc130c05db63966ed4e6d7e689"
+dependencies = [
+ "bitflags 2.13.2",
+ "getrandom 0.3.4",
+ "ironrdp-core 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ironrdp-error 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ironrdp-pdu 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ironrdp-svc 0.9.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpdr"
+version = "0.8.0"
 source = "git+https://github.com/Devolutions/IronRDP?rev=e899a8261170063ef995e6d337ea873da2e449e2#e899a8261170063ef995e6d337ea873da2e449e2"
 dependencies = [
  "bitflags 2.13.2",
@@ -2468,7 +2484,7 @@ dependencies = [
  "ironrdp-error 0.2.1 (git+https://github.com/Devolutions/IronRDP?rev=e899a8261170063ef995e6d337ea873da2e449e2)",
  "ironrdp-graphics 0.10.0 (git+https://github.com/Devolutions/IronRDP?rev=e899a8261170063ef995e6d337ea873da2e449e2)",
  "ironrdp-pdu 0.10.0 (git+https://github.com/Devolutions/IronRDP?rev=e899a8261170063ef995e6d337ea873da2e449e2)",
- "ironrdp-rdpdr",
+ "ironrdp-rdpdr 0.8.0 (git+https://github.com/Devolutions/IronRDP?rev=e899a8261170063ef995e6d337ea873da2e449e2)",
  "ironrdp-rdpeai",
  "ironrdp-rdpei 0.2.0 (git+https://github.com/Devolutions/IronRDP?rev=e899a8261170063ef995e6d337ea873da2e449e2)",
  "ironrdp-rdpemt",

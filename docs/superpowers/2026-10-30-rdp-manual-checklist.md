@@ -90,6 +90,7 @@ and an iPhone unless it says otherwise.
 - [ ] The connection's "Share clipboard" off: nothing moves either way, and Paste to Remote is gone.
 
 **Sound**
+- [ ] Windows' Sound settings show "Remote Audio" as the output, and a short Windows sound plays on the device.
 - [ ] Audio "Play on this device": a YouTube video on the PC plays on the Mac, iPad and iPhone, in sync
       with the picture within about a tenth of a second, with no growing delay after ten minutes.
 - [ ] Only the tab in front plays: switch to another tab and the sound stops; switch back and it starts

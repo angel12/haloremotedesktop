@@ -56,6 +56,8 @@ These were found by the per-task and whole-branch reviews of `feat/core-foundati
 - **zlib.** If VNC's CPU use rises with Apple's zlib, give `flate2`'s C backend `libz-rs-sys` symbols instead of the system library.
 
 ## RDP (from Plan E3)
+- **Windows' sound blocks are longer than the jitter buffer's targets.** On the Windows 11 PC, each wave was 8192 frames at 44.1 kHz (about 186 ms), against the buffer's 100 ms delay and 200 ms limit; one of the first 50 blocks was dropped as late. If the checklist hears gaps, size the delay and limit from the block length.
+- **`test-rdpd` starts sound without device redirection**, unlike Windows, so only the unit test in `connect.rs` guards the RDPDR channel that goes with sound.
 - **Golden fixtures.** E1 Task 10 Step 5, recording them from the Windows 11 Pro PC, still needs the user (`docs/superpowers/2026-10-30-rdp-manual-checklist.md` has the steps).
 - **The iPhone toolbar** has seven controls on an RDP tab. If the checklist finds it cut off, move the less used ones into a menu.
 - **A prompt on a tab in the background** has no sign on the tab, for any protocol.

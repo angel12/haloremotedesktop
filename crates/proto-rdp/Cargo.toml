@@ -27,6 +27,7 @@ ironrdp-displaycontrol = "=0.9.0"
 ironrdp-cliprdr = "=0.8.0"
 ironrdp-rdpsnd = "=0.10.0"
 ironrdp-svc = "=0.9.0"
+ironrdp-rdpdr = "=0.8.0"
 
 [features]
 # Records sessions for golden-frame tests (see `capture`). Never in the app.
