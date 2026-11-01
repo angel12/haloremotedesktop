@@ -48,7 +48,7 @@ fn user_version(conn: &Connection) -> Result<u32, StoreError> {
     Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 
-fn migrate(
+pub(crate) fn migrate(
     conn: &mut Connection,
     migrations: &[&str],
     backup: Option<PathBuf>,
