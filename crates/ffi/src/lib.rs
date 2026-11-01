@@ -14,6 +14,7 @@ mod inspector;
 mod keys;
 mod rdp;
 mod session;
+mod sync;
 mod tree;
 
 pub use credentials::{CredKindTag, CredentialInput, CredentialRow, CredentialUpdate, SecretInput};
@@ -31,5 +32,10 @@ pub use keys::SshPublicKeyInfo;
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,
+};
+pub use sync::{
+    AccountCheck, ApplyReport, FetchOutcome, OutgoingRecord, PauseReason, PendingChange,
+    RemoteRecord, SyncEngine, SyncListener, SyncPhase, SyncStatus, HEADER_RECORD_ID,
+    RTYPE_VAULT_HEADER,
 };
 pub use tree::{EndpointRow, NodeKindTag, NodeRow, Position, ProtocolTag, SearchHit};
