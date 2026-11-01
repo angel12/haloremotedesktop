@@ -1,30 +1,42 @@
 import SwiftUI
 
 /// Sidebar banners for a paused sync, each with the action that resolves it.
+/// The action sits under the text, so it stays visible on an iPhone.
 struct SyncBanners: View {
     let sync: SyncController
     let choose: () -> Void
 
     var body: some View {
         if case .paused(let reason) = sync.status?.phase {
-            HStack {
+            VStack(alignment: .leading, spacing: 6) {
                 let summary = SyncSummary(status: sync.status, available: true, working: false, lastError: nil)
                 Label(summary.title, systemImage: summary.symbol)
                     .foregroundStyle(summary.tone.color)
-                Spacer()
-                switch reason {
-                case .accountChanged:
-                    Button("Sync with This Account") { Task { await sync.useThisAccount() } }
-                case .differentVault:
-                    Button("Choose…", action: choose)
-                case .zoneDeleted:
-                    Button("Upload Again") { Task { await sync.uploadAgain() } }
-                case .noAccount, .headerUnverified:
-                    EmptyView()
-                }
+                SyncPausedAction(sync: sync, reason: reason, choose: choose)
             }
             .disabled(sync.working)
             .accessibilityIdentifier("syncBanner")
+        }
+    }
+}
+
+/// The button that resolves a pause, shared by the banner and Settings.
+struct SyncPausedAction: View {
+    let sync: SyncController
+    let reason: PauseReason
+    let choose: () -> Void
+
+    var body: some View {
+        switch reason {
+        case .accountChanged:
+            Button("Sync with This Account") { Task { await sync.useThisAccount() } }
+        case .differentVault:
+            Button("Choose What to Do…", action: choose)
+                .accessibilityIdentifier("chooseVault")
+        case .zoneDeleted:
+            Button("Upload Again") { Task { await sync.uploadAgain() } }
+        case .noAccount, .headerUnverified:
+            EmptyView()
         }
     }
 }

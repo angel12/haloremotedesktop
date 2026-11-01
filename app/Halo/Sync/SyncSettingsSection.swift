@@ -4,6 +4,7 @@ import SwiftUI
 struct SyncSettingsSection: View {
     let sync: SyncController
     @State private var confirmingOn = false
+    @State private var choosingVault = false
 
     var body: some View {
         let summary = SyncSummary(
@@ -29,6 +30,11 @@ struct SyncSettingsSection: View {
                 Label(summary.title, systemImage: summary.symbol)
                     .foregroundStyle(summary.tone.color)
                     .accessibilityIdentifier("syncStatus")
+            }
+            if case .paused(let reason) = sync.status?.phase {
+                SyncPausedAction(sync: sync, reason: reason) { choosingVault = true }
+                    .disabled(sync.working)
+                    .sheet(isPresented: $choosingVault) { TwoVaultsSheet(sync: sync) }
             }
             // In every phase; while Active the status line already is the error.
             if let lastError = sync.lastError, lastError != summary.title {
