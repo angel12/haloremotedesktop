@@ -223,10 +223,11 @@ fn header_generation(store: &Store) -> Result<u64, StoreError> {
         .unwrap_or(0))
 }
 
-/// Marks the header as needing upload, bumping its generation so an edit
-/// made while a push is in flight isn't lost.
+/// Marks the header as needing upload with a fresh generation from the
+/// never-repeating counter, so an edit made while a push is in flight
+/// isn't lost.
 fn mark_header_dirty(store: &mut Store) -> Result<(), StoreError> {
-    let next = header_generation(store)?.wrapping_add(1);
+    let next = store.next_generation()?;
     store.meta_set(META_HEADER_DIRTY, &next.to_le_bytes())
 }
 
@@ -349,9 +350,27 @@ fn drain_into(inner: &mut Inner, fx: &mut Effects) -> Result<(), HaloError> {
     Ok(())
 }
 
-/// Sync is off: late traffic from the server is ignored.
-fn is_off(inner: &mut Inner) -> Result<bool, HaloError> {
-    Ok(phase_of(store_of(&mut inner.phase)?).map_err(st)? == SyncPhase::Off)
+/// Sync is off, or the iCloud account isn't the approved one: nothing from
+/// the server is accepted (spec §1: never take in another account's zone).
+fn ignores_server(store: &Store) -> Result<bool, HaloError> {
+    Ok(matches!(
+        phase_of(store).map_err(st)?,
+        SyncPhase::Off
+            | SyncPhase::Paused {
+                reason: PauseReason::AccountChanged | PauseReason::NoAccount
+            }
+    ))
+}
+
+/// A failure while tidying up on unlock never blocks unlocking: it becomes
+/// a notice, and waiting records stay in the inbox for the next attempt.
+fn best_effort(store: &mut Store, result: Result<(), HaloError>) {
+    if let Err(e) = result {
+        let _ = set_notice(
+            store,
+            &format!("Some iCloud changes couldn't be merged yet: {e}"),
+        );
+    }
 }
 
 /// Runs inside `HaloCore::install`, before the tree loads: purges old Trash,
@@ -373,7 +392,11 @@ pub(crate) fn on_unlock(
         repo.reseal_all(None, now, &[(META_RESTAMP_PENDING, None)])
             .map_err(HaloError::from_repo)?;
     }
-    repo.purge_trash(now).map_err(HaloError::from_repo)?;
+    let purged = repo
+        .purge_trash(now)
+        .map(|_| ())
+        .map_err(HaloError::from_repo);
+    best_effort(repo.store_mut(), purged);
     if !enabled(repo.store()).map_err(st)? {
         return Ok(());
     }
@@ -401,7 +424,11 @@ pub(crate) fn on_unlock(
         }
     }
     if may_merge(repo.store())? {
-        repo.drain_inbox(now).map_err(HaloError::from_repo)?;
+        let drained = repo
+            .drain_inbox(now)
+            .map(|_| ())
+            .map_err(HaloError::from_repo);
+        best_effort(repo.store_mut(), drained);
     }
     Ok(())
 }
@@ -413,9 +440,7 @@ fn may_merge(store: &Store) -> Result<bool, HaloError> {
         phase_of(store).map_err(st)?,
         SyncPhase::Active
             | SyncPhase::Paused {
-                reason: PauseReason::NoAccount
-                    | PauseReason::AccountChanged
-                    | PauseReason::ZoneDeleted
+                reason: PauseReason::NoAccount | PauseReason::ZoneDeleted
             }
     ))
 }
@@ -591,7 +616,6 @@ fn take_remote_header(
         // The zone already holds this vault (set up before): sync normally.
         let store = store_of(&mut inner.phase)?;
         set_phase(store, SyncPhase::Active).map_err(st)?;
-        store.mark_all_dirty(now_ms()).map_err(st)?;
         fx.outbox = true;
         drain_into(inner, fx)?;
     }
@@ -752,7 +776,6 @@ impl SyncEngine {
                         // The zone already holds this vault's header (adopted
                         // during this fetch): sync normally, no header upload.
                         set_phase(store, SyncPhase::Active).map_err(st)?;
-                        store.mark_all_dirty(now_ms()).map_err(st)?;
                         fx.outbox = true;
                         FetchOutcome::Active
                     }
@@ -776,7 +799,6 @@ impl SyncEngine {
                         // The same vault, its header changed elsewhere and
                         // waits for verification on unlock.
                         set_phase(store, SyncPhase::Active).map_err(st)?;
-                        store.mark_all_dirty(now_ms()).map_err(st)?;
                         fx.outbox = true;
                         FetchOutcome::Active
                     }
@@ -883,7 +905,7 @@ impl SyncEngine {
     /// otherwise on unlock.
     pub fn apply_remote(&self, records: Vec<RemoteRecord>) -> Result<ApplyReport, HaloError> {
         self.with(|inner, _| {
-            if is_off(inner)? {
+            if ignores_server(store_of(&mut inner.phase)?)? {
                 return Ok((ApplyReport::default(), Effects::default()));
             }
             let mut fx = Effects::default();
@@ -920,7 +942,11 @@ impl SyncEngine {
     /// Records deleted on the server: removed here too (spec §4 "Purge").
     pub fn remote_deleted(&self, ids: Vec<String>) -> Result<ApplyReport, HaloError> {
         self.with(|inner, _| {
-            if is_off(inner)? {
+            let store = store_of(&mut inner.phase)?;
+            // Before the zone is confirmed as this vault's, a deletion is
+            // ignored: the record comes back in a later full fetch if it
+            // still exists.
+            if ignores_server(store)? || !may_merge(store)? {
                 return Ok((ApplyReport::default(), Effects::default()));
             }
             let now = now_ms();
@@ -928,8 +954,14 @@ impl SyncEngine {
             for id in ids.iter().filter(|id| id.as_str() != HEADER_RECORD_ID) {
                 let uuid = parse_id(id)?;
                 let store = store_of(&mut inner.phase)?;
-                if store.get(uuid).map_err(st)?.is_some() {
+                if let Some(row) = store.get(uuid).map_err(st)? {
                     removed.push(id.clone());
+                    if !row.deleted && store.outbox_entry(uuid).map_err(st)?.is_some() {
+                        // An unpushed edit is set aside, never lost.
+                        store
+                            .quarantine(uuid, "deleted on another device while edited here", now)
+                            .map_err(st)?;
+                    }
                 }
                 store.remove_record(uuid).map_err(st)?;
             }
@@ -983,7 +1015,6 @@ impl SyncEngine {
                 }
                 if phase_of(store).map_err(st)? == SyncPhase::UploadingHeader {
                     // This vault is now the zone's: everything may follow.
-                    store.mark_all_dirty(now_ms()).map_err(st)?;
                     set_phase(store, SyncPhase::Active).map_err(st)?;
                     fx.outbox = true;
                     drain_into(inner, &mut fx)?;
@@ -1012,7 +1043,7 @@ impl SyncEngine {
     /// with it (now, or on unlock); the driver then queues `id` again.
     pub fn resolve_conflict(&self, id: String, server: RemoteRecord) -> Result<(), HaloError> {
         self.with(|inner, _| {
-            if is_off(inner)? {
+            if ignores_server(store_of(&mut inner.phase)?)? {
                 return Ok(((), Effects::default()));
             }
             let mut fx = Effects::status();
@@ -1326,6 +1357,9 @@ impl SyncEngine {
                 .drain_inbox(now)
                 .map_err(HaloError::from_repo)
                 .and_then(|_| reload(&mut repo, &mut tree, &mut credentials, &mut status, now));
+            // The copy is committed: the new key must reach the Keychain
+            // whatever happens next, so a later failure is only a notice.
+            best_effort(repo.store_mut(), loaded);
             inner.phase = Phase::Unlocked {
                 repo,
                 header: remote,
@@ -1333,11 +1367,6 @@ impl SyncEngine {
                 credentials,
                 status,
             };
-            if let Err(e) = loaded {
-                let mut handoff = handoff;
-                handoff.bytes.zeroize();
-                return Err(e);
-            }
             let fx = Effects {
                 status: true,
                 outbox: true,
@@ -1484,5 +1513,126 @@ mod tests {
             .unwrap());
         let pending = sync.pending_changes(10).unwrap();
         assert!(pending.iter().any(|p| p.id == HEADER_RECORD_ID));
+    }
+
+    /// Sends everything pending as if the server accepted it.
+    fn flush(sync: &SyncEngine) {
+        for _ in 0..5 {
+            for p in sync.pending_changes(1000).unwrap() {
+                if let Some(out) = sync.outgoing(p.id.clone()).unwrap() {
+                    sync.push_succeeded(p.id, b"v".to_vec(), out.generation)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    /// Turns sync on into an empty zone and uploads everything: `Active`.
+    fn activate(core: &Arc<HaloCore>) -> Arc<SyncEngine> {
+        let sync = core.clone().sync();
+        sync.enable("acct".into()).unwrap();
+        assert_eq!(sync.initial_fetch_done().unwrap(), FetchOutcome::Uploading);
+        flush(&sync);
+        assert_eq!(phase(core), SyncPhase::Active);
+        sync
+    }
+
+    fn folder(core: &Arc<HaloCore>) -> String {
+        core.create_folder(None, "F".into(), crate::Position::End)
+            .unwrap()
+    }
+
+    fn has_row(core: &Arc<HaloCore>, id: &str) -> bool {
+        store_of(&mut core.lock_inner().phase)
+            .unwrap()
+            .get(Uuid::parse_str(id).unwrap())
+            .unwrap()
+            .is_some()
+    }
+
+    #[test]
+    fn another_account_accepts_nothing_from_the_server() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = activate(&core);
+        let id = folder(&core);
+        flush(&sync);
+        assert_eq!(
+            sync.account_changed(Some("other".into())).unwrap(),
+            AccountCheck::Different
+        );
+        let report = sync
+            .apply_remote(vec![RemoteRecord {
+                id: Uuid::new_v4().to_string(),
+                record_type: "node".into(),
+                schema: 2,
+                version: b"v".to_vec(),
+                envelope: vec![1, 2, 3],
+            }])
+            .unwrap();
+        assert!(!report.changed);
+        sync.remote_deleted(vec![id.clone()]).unwrap();
+        assert_eq!(inbox_len(&core), 0);
+        assert!(has_row(&core, &id));
+        assert_eq!(
+            phase(&core),
+            SyncPhase::Paused {
+                reason: PauseReason::AccountChanged
+            }
+        );
+    }
+
+    #[test]
+    fn a_deletion_elsewhere_keeps_an_unpushed_edit_in_quarantine() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = activate(&core);
+        let id = folder(&core);
+        sync.remote_deleted(vec![id.clone()]).unwrap();
+        assert!(!has_row(&core, &id));
+        let quarantined = store_of(&mut core.lock_inner().phase)
+            .unwrap()
+            .quarantined()
+            .unwrap();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(quarantined[0].id.to_string(), id);
+    }
+
+    #[test]
+    fn a_deletion_before_the_zone_is_confirmed_is_ignored() {
+        let (_dir, core) = unlocked_test_core();
+        let id = folder(&core);
+        let sync = core.clone().sync();
+        sync.enable("acct".into()).unwrap();
+        sync.remote_deleted(vec![id.clone()]).unwrap();
+        assert!(has_row(&core, &id));
+    }
+
+    #[test]
+    fn resuming_after_a_sign_out_uploads_nothing_again() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = activate(&core);
+        folder(&core);
+        flush(&sync);
+        assert!(sync.pending_changes(1000).unwrap().is_empty());
+        sync.account_changed(None).unwrap();
+        assert_eq!(
+            sync.account_changed(Some("acct".into())).unwrap(),
+            AccountCheck::Same
+        );
+        assert_eq!(sync.initial_fetch_done().unwrap(), FetchOutcome::Active);
+        assert!(sync.pending_changes(1000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_cleanup_on_unlock_becomes_a_notice() {
+        let (_dir, core) = unlocked_test_core();
+        let mut inner = core.lock_inner();
+        let store = store_of(&mut inner.phase).unwrap();
+        best_effort(store, Ok(()));
+        assert_eq!(store.meta_get(META_NOTICE).unwrap(), None);
+        best_effort(store, Err(HaloError::invalid("The disk is full.")));
+        assert_eq!(
+            store.meta_get(META_NOTICE).unwrap().as_deref(),
+            Some(&b"Some iCloud changes couldn't be merged yet: The disk is full."[..])
+        );
     }
 }

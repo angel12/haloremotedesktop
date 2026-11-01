@@ -157,6 +157,16 @@ impl Repository {
         let mut report = DrainReport::default();
         for entry in self.store().inbox()? {
             if !is_vault_record(&entry.rtype) {
+                if entry.rtype == RTYPE_VAULT_HEADER {
+                    continue;
+                }
+                if entry.schema > SCHEMA_VERSION {
+                    // A type from a newer app: kept untouched, the same way
+                    // as a newer-schema record (merge_remote never decrypts it).
+                    self.merge_remote(&entry, now_ms)?;
+                }
+                // Otherwise a type this app should know but doesn't: dropped.
+                self.store_mut().inbox_remove(entry.id)?;
                 continue;
             }
             match self.merge_remote(&entry, now_ms)? {
@@ -364,6 +374,9 @@ impl Repository {
     }
 }
 
+/// The vault header's record type; the sync engine handles those rows.
+const RTYPE_VAULT_HEADER: &str = "vault_header";
+
 /// Records that belong to the vault (not the header).
 fn is_vault_record(rtype: &str) -> bool {
     [
@@ -400,6 +413,32 @@ mod tests {
 
     fn node(r: &mut Repository, id: Uuid) -> Node {
         r.load_tree(0).unwrap().tree.get(id).unwrap().clone()
+    }
+
+    #[test]
+    fn unknown_inbox_types_are_kept_if_newer_or_dropped() {
+        let key = VaultKey::generate();
+        let mut r = device(&key);
+        let row = |rtype: &str, schema: u32| InboxRow {
+            id: Uuid::new_v4(),
+            rtype: rtype.to_owned(),
+            schema,
+            envelope: vec![1, 2, 3],
+            version: b"v".to_vec(),
+        };
+        let newer = row("gadget", SCHEMA_VERSION + 1);
+        let stale = row("gadget", SCHEMA_VERSION);
+        let header = row(RTYPE_VAULT_HEADER, 1);
+        for r_ in [&newer, &stale, &header] {
+            r.store_mut().inbox_put(r_).unwrap();
+        }
+        r.drain_inbox(1_000).unwrap();
+        let kept = r.store().get(newer.id).unwrap().unwrap();
+        assert_eq!(kept.envelope, newer.envelope);
+        assert_eq!(kept.version.as_deref(), Some(&b"v"[..]));
+        assert_eq!(r.store().get(stale.id).unwrap(), None);
+        let waiting: Vec<Uuid> = r.store().inbox().unwrap().iter().map(|i| i.id).collect();
+        assert_eq!(waiting, vec![header.id], "only the header row waits");
     }
 
     #[test]

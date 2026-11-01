@@ -1,7 +1,7 @@
 //! Sync bookkeeping: outbox generations, pushes, conflicts and the inbox of
 //! remote records waiting for the vault key (spec 2026-11-01 §3).
 
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
 use crate::records::{to_record, RECORD_COLUMNS};
@@ -57,15 +57,20 @@ pub(crate) fn new_device_id(store: &mut Store) -> Result<u32, StoreError> {
     Ok(device)
 }
 
-/// Queues `id` with the next generation (a counter that never repeats).
-pub(crate) fn enqueue(tx: &Transaction<'_>, id: Uuid, now_ms: i64) -> Result<u64, StoreError> {
-    let generation: u64 = tx.query_row(
+/// The next value of the counter that never repeats (`outbox_seq`).
+fn next_seq(conn: &Connection) -> Result<u64, StoreError> {
+    Ok(conn.query_row(
         "INSERT INTO meta (key, value) VALUES ('outbox_seq', 1)
          ON CONFLICT(key) DO UPDATE SET value = value + 1
          RETURNING value",
         [],
         |r| r.get(0),
-    )?;
+    )?)
+}
+
+/// Queues `id` with the next generation (a counter that never repeats).
+pub(crate) fn enqueue(tx: &Transaction<'_>, id: Uuid, now_ms: i64) -> Result<u64, StoreError> {
+    let generation = next_seq(tx)?;
     tx.execute(
         "INSERT INTO outbox (id, queued_at, generation) VALUES (?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET generation = excluded.generation",
@@ -75,6 +80,12 @@ pub(crate) fn enqueue(tx: &Transaction<'_>, id: Uuid, now_ms: i64) -> Result<u64
 }
 
 impl Store {
+    /// A new generation from the same never-repeating counter the outbox
+    /// uses (the vault header's dirty generation takes one too).
+    pub fn next_generation(&mut self) -> Result<u64, StoreError> {
+        next_seq(&self.conn)
+    }
+
     /// Writes a record that came from (or now matches) the server. Never queues it.
     pub fn put_remote(&mut self, row: &RecordRow) -> Result<(), StoreError> {
         self.conn.execute(
@@ -120,7 +131,7 @@ impl Store {
 
     /// The server accepted `sent_generation`. Stores the new version and
     /// clears the outbox entry unless the record was edited again meanwhile.
-    /// A pushed tombstone is removed. Returns true if it is still dirty.
+    /// Returns true if it is still dirty.
     pub fn push_succeeded(
         &mut self,
         id: Uuid,
@@ -380,7 +391,8 @@ impl Store {
     }
 
     /// Replaces every record with `rows` and queues them all, in one
-    /// transaction (re-encrypting the vault). Clears the outbox and versions.
+    /// transaction (re-encrypting the vault). Clears the outbox; versions
+    /// aren't cleared here, the caller passes rows without one.
     /// `meta` pairs are applied in the same transaction: `Some` sets the key,
     /// `None` deletes it.
     pub fn replace_all_records(
@@ -476,6 +488,18 @@ mod tests {
         assert!(g2 > g1);
         assert!(g2 > generation(&s, b.id));
         assert_eq!(s.outbox(10).unwrap(), vec![a.id, b.id], "queue order kept");
+    }
+
+    #[test]
+    fn next_generation_shares_the_outbox_counter() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = row(b"a");
+        s.put_local(&a, 1).unwrap();
+        let g1 = generation(&s, a.id);
+        let header = s.next_generation().unwrap();
+        assert!(header > g1);
+        s.put_local(&a, 2).unwrap();
+        assert!(generation(&s, a.id) > header);
     }
 
     #[test]

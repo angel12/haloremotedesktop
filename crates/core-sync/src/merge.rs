@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
+use zeroize::Zeroizing;
 
 use crate::clocks::{as_object, child_path, drop_inside, Clocks, Payload, Rules};
 use crate::hlc::Hlc;
@@ -104,10 +105,12 @@ impl Merger<'_> {
     }
 }
 
-/// Deterministic pick between two values with the same clock.
+/// Deterministic pick between two values with the same clock. The
+/// serialized keys may hold a secret, so they are wiped when dropped.
 fn tie<'v>(x: Option<&'v Value>, y: Option<&'v Value>) -> Option<&'v Value> {
-    let key = |v: Option<&Value>| v.map(Value::to_string);
-    if key(x) >= key(y) {
+    let key = |v: Option<&Value>| v.map(|v| Zeroizing::new(v.to_string()));
+    let (kx, ky) = (key(x), key(y));
+    if kx.as_deref() >= ky.as_deref() {
         x
     } else {
         y

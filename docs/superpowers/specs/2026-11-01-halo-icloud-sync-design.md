@@ -116,14 +116,14 @@ fn status() -> SyncStatus;
 fn enable(account: String) -> EnableOutcome; fn disable();
 fn account_changed(account: Option<String>) -> AccountCheck;
 fn initial_fetch_done() -> FetchOutcome;
-fn set_listener(listener: Option<Arc<dyn SyncListener>>);  // outbox_changed(ids), status_changed()
+fn set_listener(listener: Option<Arc<dyn SyncListener>>);  // outbox_changed(), status_changed()
 
 RemoteRecord   { id, record_type, schema: u32, version: Vec<u8>, envelope: Vec<u8> }
 OutgoingRecord { id, record_type, schema: u32, version: Option<Vec<u8>>, envelope: Vec<u8>, deleted: bool, generation: u64 }
 ApplyReport    { requeued: Vec<String>, changed: bool }
 ```
 
-**Listener rule:** no lock is held while calling `SyncListener` or `CoreListener`. A test re-enters `SyncEngine` from inside the callback. Local edits made through `HaloCore` call `outbox_changed` with the ids they queued.
+**Listener rule:** no lock is held while calling `SyncListener` or `CoreListener`. A test re-enters `SyncEngine` from inside the callback. Local edits made through `HaloCore` call `outbox_changed()`; the driver then reads `pending_changes`.
 
 ### Applying remote records
 
