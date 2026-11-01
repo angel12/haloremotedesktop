@@ -22,6 +22,9 @@ struct SettingsView: View {
                     NavigationLink("Regenerate Recovery Key") { RegenerateRecoveryView() }
                         .accessibilityIdentifier("regenerateRecovery")
                 }
+                if let sync = store.sync {
+                    SyncSettingsSection(sync: sync)
+                }
                 Section("Sessions") {
                     Toggle("Confirm before closing a connected tab", isOn: $confirmClose)
                         .accessibilityIdentifier("confirmCloseToggle")

@@ -1,11 +1,22 @@
 import SwiftUI
 
 struct WelcomeView: View {
+    @Environment(CoreStore.self) private var store
     @State private var creating = false
+    @State private var joining = false
 
     var body: some View {
         if creating {
             CreateVaultFlow(onCancel: { creating = false })
+        } else if joining, let sync = store.sync {
+            JoinVaultView(
+                sync: sync,
+                onCancel: { joining = false },
+                onCreate: {
+                    joining = false
+                    creating = true
+                }
+            )
         } else {
             VStack(spacing: 20) {
                 Image(systemName: "display")
@@ -20,12 +31,14 @@ struct WelcomeView: View {
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("createVault")
                 VStack(spacing: 4) {
-                    Button("Join existing vault") {}
-                        .disabled(true)
+                    Button("Join vault from iCloud") { joining = true }
+                        .disabled(!(store.sync?.available ?? false))
                         .accessibilityIdentifier("joinVault")
-                    Text("Available when sync arrives")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    if !(store.sync?.available ?? false) {
+                        Text("iCloud sync isn't available in this build")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .padding(32)

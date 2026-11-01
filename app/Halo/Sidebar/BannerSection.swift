@@ -7,8 +7,15 @@ struct BannerSection: View {
     var body: some View {
         let status = store.status
         let needsNewer = status.unreadable + status.newerSchema
-        if status.quarantined > 0 || needsNewer > 0 || library.message != nil {
+        let syncPaused: Bool = {
+            if case .paused = store.sync?.status?.phase { return true }
+            return false
+        }()
+        if status.quarantined > 0 || needsNewer > 0 || library.message != nil || syncPaused {
             Section {
+                if let sync = store.sync, syncPaused {
+                    SyncBanners(sync: sync)
+                }
                 if status.quarantined > 0 {
                     HStack {
                         Label("\(status.quarantined) items couldn't be read", systemImage: "exclamationmark.triangle")
