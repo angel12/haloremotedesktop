@@ -9,7 +9,7 @@ enum DriverEvent: Sendable {
     case accountChanged
     case zoneDeleted
     case fetched
-    case sent
+    case sent(hadFailures: Bool)
     case failed(String)
 }
 
@@ -38,6 +38,9 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     private let events: @Sendable (DriverEvent) -> Void
     private let generations = SentGenerations()
     private var engine: CKSyncEngine?
+    /// Saves that failed for good: not re-registered after a send, only after a new local edit.
+    private var failedPermanently: Set<String> = []
+    private var sendHadFailures = false
 
     init(container: CKContainer, sync: SyncEngine, events: @escaping @Sendable (DriverEvent) -> Void) {
         self.container = container
@@ -74,9 +77,14 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
 
     /// Tells the engine about every change Rust has queued. Adding a change
     /// the engine already has is harmless.
-    func registerPending() {
-        guard let engine, let changes = try? sync.pendingChanges(limit: 5000), !changes.isEmpty else { return }
-        engine.state.add(pendingRecordZoneChanges: changes.map { change in
+    /// `includingFailed` is true for new local edits and at start (another chance
+    /// for records that failed for good), false after a send (no retry loop).
+    func registerPending(includingFailed: Bool = true) {
+        if includingFailed { failedPermanently.removeAll() }
+        guard let engine, let changes = try? sync.pendingChanges(limit: 5000) else { return }
+        let wanted = changes.filter { includingFailed || !failedPermanently.contains($0.id) }
+        guard !wanted.isEmpty else { return }
+        engine.state.add(pendingRecordZoneChanges: wanted.map { change in
             let id = CloudRecords.recordID(change.id)
             return change.delete ? .deleteRecord(id) : .saveRecord(id)
         })
@@ -124,13 +132,15 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
             handleSent(sent, engine: syncEngine)
         case .sentDatabaseChanges(let sent):
             for failed in sent.failedZoneSaves where !Self.isTransient(failed.error.code) {
+                sendHadFailures = true
                 events(.failed(failed.error.localizedDescription))
             }
         case .didFetchChanges:
             events(.fetched)
         case .didSendChanges:
-            registerPending()
-            events(.sent)
+            registerPending(includingFailed: false)
+            events(.sent(hadFailures: sendHadFailures))
+            sendHadFailures = false
         default:
             break
         }
@@ -221,6 +231,8 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
                 again.append(.saveRecord(recordID))
             default:
                 syncLog.error("saving a record failed: \(failed.error.code.rawValue, privacy: .public)")
+                failedPermanently.insert(id)
+                sendHadFailures = true
                 events(.failed(failed.error.localizedDescription))
             }
         }
@@ -228,10 +240,11 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
             if error.code == .unknownItem {
                 _ = try? sync.deleteSucceeded(id: recordID.recordName)
             } else if !Self.isTransient(error.code) {
+                sendHadFailures = true
                 events(.failed(error.localizedDescription))
             }
         }
         if !again.isEmpty { engine.state.add(pendingRecordZoneChanges: again) }
-        registerPending()
+        registerPending(includingFailed: false)
     }
 }

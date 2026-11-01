@@ -122,16 +122,16 @@ final class SyncController {
             try engine.enable(account: account)
             await startDriver()
             try await driver?.fetch()
-            switch try engine.initialFetchDone() {
-            case .noVaultInICloud:
+            let done = try engine.initialFetchDone()
+            refresh()
+            // The fetch handler may have finished the first fetch already; sync is off then.
+            if done == .noVaultInICloud || (done == .notWaiting && status?.phase == .off) {
                 await driver?.stop()
                 driver = nil
                 refresh()
                 return .noVaultInICloud
-            default:
-                refresh()
-                return .joined
             }
+            return .joined
         } catch {
             try? engine.disable()
             await driver?.stop()
@@ -174,10 +174,7 @@ final class SyncController {
     /// After the iCloud data was deleted: upload this vault again.
     func uploadAgain() async {
         await run {
-            guard try await self.accountMatchesBinding() else {
-                self.lastError = AccountMismatch().errorDescription
-                return
-            }
+            guard try await self.accountMatchesBinding() else { throw AccountMismatch() }
             await self.driver?.stop()
             self.driver = nil
             try self.engine.uploadAgain()
@@ -324,7 +321,8 @@ final class SyncController {
         case .fetched:
             lastSynced = .now
             lastError = nil
-            if status?.phase == .awaitingFirstFetch {
+            // Actions that are working own their first fetch.
+            if !working, status?.phase == .awaitingFirstFetch {
                 Task {
                     if (try? engine.initialFetchDone()) == .uploading {
                         await driver?.registerPending()
@@ -334,9 +332,9 @@ final class SyncController {
                 }
             }
             refresh()
-        case .sent:
+        case .sent(let hadFailures):
             lastSynced = .now
-            lastError = nil
+            if !hadFailures { lastError = nil }
             refresh()
         case .failed(let message):
             lastError = message
