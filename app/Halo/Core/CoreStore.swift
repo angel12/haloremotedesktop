@@ -321,6 +321,8 @@ final class CoreStore {
 
     private func apply(_ change: ChangeSet) {
         library?.apply(change)
+        // Unlocking, locking and vault changes can change sync's phase.
+        if change.vault { sync?.refresh() }
         guard change.vault, !creating, let core else { return }
         if case .recoveryKey = phase { return }
         let joined = phase == .welcome

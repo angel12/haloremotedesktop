@@ -30,6 +30,16 @@ struct SyncSettingsSection: View {
                     .foregroundStyle(summary.tone.color)
                     .accessibilityIdentifier("syncStatus")
             }
+            // In every phase; while Active the status line already is the error.
+            if let lastError = sync.lastError, lastError != summary.title {
+                Text(lastError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+            if sync.status?.account != nil {
+                // The account's record name is opaque: never shown.
+                LabeledContent("Account", value: "iCloud account linked")
+            }
             if sync.isOn {
                 if let lastSynced = sync.lastSynced {
                     LabeledContent("Last synced") {

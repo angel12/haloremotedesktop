@@ -25,10 +25,12 @@ struct JoinVaultView: View {
             case .failed(let message):
                 Text(message).foregroundStyle(.red).multilineTextAlignment(.center)
                 Button("Try Again") { Task { await join() } }.buttonStyle(.borderedProminent)
-                Button("Cancel", action: onCancel)
+                Button("Cancel", action: cancel)
             case .joined, nil:
                 if sync.working || result == .joined {
                     ProgressView("Looking for your vault in iCloud…")
+                    Button("Cancel", action: cancel)
+                        .accessibilityIdentifier("joinCancel")
                 } else {
                     Text("Halo downloads your vault, still encrypted, from your iCloud account. You'll unlock it with its passphrase or Recovery Key.")
                         .multilineTextAlignment(.center)
@@ -42,6 +44,12 @@ struct JoinVaultView: View {
         }
         .padding(32)
         .frame(maxWidth: 520)
+    }
+
+    /// Leaves; sync goes off again unless iCloud's vault already arrived.
+    private func cancel() {
+        onCancel()
+        Task { await sync.abandonJoin() }
     }
 
     private func join() async {

@@ -97,4 +97,110 @@ final class SyncTests: XCTestCase {
         let joined = await sync.join()
         XCTAssertEqual(joined, .failed("iCloud sync isn't available in this build."))
     }
+
+    // MARK: Failed saves
+
+    func testAFailedSaveIsPlannedByCodeAndPhase() {
+        func plan(_ code: CKError.Code, server: Bool = false, _ phase: SyncPhase?) -> SaveFailurePlan {
+            CloudSyncDriver.plan(for: code, hasServerRecord: server, phase: phase)
+        }
+        // A zone deleted while syncing is never recreated silently.
+        XCTAssertEqual(plan(.zoneNotFound, .active), .zoneGone)
+        XCTAssertEqual(plan(.zoneNotFound, .paused(reason: .differentVault)), .zoneGone)
+        XCTAssertEqual(plan(.zoneNotFound, nil), .zoneGone)
+        // The first upload creates it.
+        XCTAssertEqual(plan(.zoneNotFound, .awaitingFirstFetch), .recreateZoneAndRequeue)
+        XCTAssertEqual(plan(.zoneNotFound, .uploadingHeader), .recreateZoneAndRequeue)
+        // A conflict without the server's record would loop.
+        XCTAssertEqual(plan(.serverRecordChanged, server: false, .active), .permanent)
+        XCTAssertEqual(plan(.serverRecordChanged, server: true, .active), .resolveConflictAndRequeue)
+        XCTAssertEqual(plan(.unknownItem, .active), .recordGoneAndRequeue)
+        XCTAssertEqual(plan(.networkFailure, .active), .requeue)
+        // Account flaps and cancellations aren't permanent.
+        XCTAssertEqual(plan(.notAuthenticated, .active), .requeue)
+        XCTAssertEqual(plan(.accountTemporarilyUnavailable, .active), .requeue)
+        XCTAssertEqual(plan(.operationCancelled, .active), .requeue)
+        XCTAssertEqual(plan(.quotaExceeded, .active), .permanent)
+    }
+
+    func testTransientCodesIncludeAccountFlaps() {
+        for code: CKError.Code in [
+            .networkFailure, .networkUnavailable, .serviceUnavailable, .requestRateLimited, .zoneBusy,
+            .notAuthenticated, .operationCancelled, .accountTemporarilyUnavailable,
+        ] {
+            XCTAssertTrue(CloudSyncDriver.isTransient(code), "\(code.rawValue)")
+        }
+        XCTAssertFalse(CloudSyncDriver.isTransient(.permissionFailure))
+        XCTAssertFalse(CloudSyncDriver.isTransient(.zoneNotFound))
+    }
+
+    // MARK: Header echoes
+
+    /// Archived system fields for `id` carrying a server change tag, as a fetched record would.
+    private func archivedFields(id: String, tag: String) throws -> Data {
+        let fresh = CKRecord(recordType: CloudRecords.recordType, recordID: CloudRecords.recordID(id))
+        let coder = try TagInjectingUnarchiver(forReadingFrom: CloudRecords.archive(fresh))
+        coder.requiresSecureCoding = true
+        coder.tag = tag
+        let tagged = try XCTUnwrap(CKRecord(coder: coder))
+        coder.finishDecoding()
+        XCTAssertEqual(tagged.recordChangeTag, tag)
+        return CloudRecords.archive(tagged)
+    }
+
+    func testOnlyTheSameServerVersionIsAnEcho() throws {
+        let saved = try archivedFields(id: CloudRecords.headerID, tag: "t1")
+        let echo = try XCTUnwrap(CloudRecords.unarchive(saved))
+        XCTAssertTrue(CloudRecords.isEcho(fetched: echo, pendingVersion: saved))
+
+        let newer = try XCTUnwrap(CloudRecords.unarchive(archivedFields(id: CloudRecords.headerID, tag: "t2")))
+        XCTAssertFalse(CloudRecords.isEcho(fetched: newer, pendingVersion: saved))
+
+        let otherRecord = try XCTUnwrap(
+            CloudRecords.unarchive(archivedFields(id: "0b7f0c3e-34b1-4a39-9a3e-1b1f6f0b2c11", tag: "t1")))
+        XCTAssertFalse(CloudRecords.isEcho(fetched: otherRecord, pendingVersion: saved))
+
+        // Never saved (no change tag), or garbled: not an echo, so it's applied.
+        let untagged = CloudRecords.archive(
+            CKRecord(recordType: CloudRecords.recordType, recordID: CloudRecords.recordID(CloudRecords.headerID)))
+        XCTAssertFalse(CloudRecords.isEcho(fetched: echo, pendingVersion: untagged))
+        XCTAssertFalse(CloudRecords.isEcho(fetched: echo, pendingVersion: Data([9, 9])))
+    }
+
+    // MARK: Controller
+
+    func testHandledFetchAndSendErrorsAreNotShown() {
+        XCTAssertTrue(SyncController.handledByEngine(CKError(.partialFailure)))
+        XCTAssertTrue(SyncController.handledByEngine(CKError(.operationCancelled)))
+        XCTAssertFalse(SyncController.handledByEngine(CKError(.networkFailure)))
+        XCTAssertFalse(SyncController.handledByEngine(NoICloudAccount()))
+    }
+
+    func testAnUnreachableICloudIsNotANoAccountError() {
+        XCTAssertEqual(
+            WaitingForICloud().localizedDescription, "iCloud isn't reachable right now. Try again in a moment.")
+        XCTAssertNotEqual(WaitingForICloud().localizedDescription, NoICloudAccount().localizedDescription)
+    }
+
+    func testAnUnavailableBuildHasNoVaultToJoinIntoAndAbandoningIsHarmless() async throws {
+        let store = try await TestVault.unlockedStore()
+        let sync = try XCTUnwrap(store.sync)
+        XCTAssertTrue(sync.hasVault)
+        // A vault is here: leaving Join never turns sync off on its behalf.
+        await sync.abandonJoin()
+        XCTAssertEqual(sync.status?.phase, .off)
+    }
+}
+
+/// Supplies a server change tag (`ETag`) while decoding a record's system fields.
+private final class TagInjectingUnarchiver: NSKeyedUnarchiver {
+    var tag = ""
+
+    override func __decodeObject(ofClasses classes: Set<AnyHashable>?, forKey key: String) -> Any? {
+        key == "ETag" ? tag as NSString : super.__decodeObject(ofClasses: classes, forKey: key)
+    }
+
+    override func decodeObject(forKey key: String) -> Any? {
+        key == "ETag" ? tag as NSString : super.decodeObject(forKey: key)
+    }
 }

@@ -13,6 +13,22 @@ enum DriverEvent: Sendable {
     case failed(String)
 }
 
+/// What to do with one failed record save (see `CloudSyncDriver.plan`).
+enum SaveFailurePlan: Equatable {
+    /// The server has a newer version: let Rust merge it, then send again.
+    case resolveConflictAndRequeue
+    /// The zone isn't there yet while this vault is first uploading: create it, then send again.
+    case recreateZoneAndRequeue
+    /// The zone was deleted while syncing: pause; never recreate it silently.
+    case zoneGone
+    /// The server no longer has the record: Rust forgets its version, then send again.
+    case recordGoneAndRequeue
+    /// Try again later.
+    case requeue
+    /// Not retried until a new local edit.
+    case permanent
+}
+
 /// The generation of each record handed to CloudKit, until its save is
 /// acknowledged. Written from the batch's record provider, which may run off
 /// the driver actor.
@@ -101,6 +117,8 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     // MARK: CKSyncEngineDelegate
 
     func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        // A stopped engine's late events must not touch Rust.
+        guard syncEngine === engine else { return }
         switch event {
         case .stateUpdate(let update):
             do {
@@ -149,7 +167,16 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     func nextRecordZoneChangeBatch(
         _ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
-        let changes = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
+        guard syncEngine === engine else { return nil }
+        var changes = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
+        // Deletes only leave while Active; `registerPending` adds them again once it is.
+        if (try? sync.status().phase) != .active {
+            let deletes = changes.filter { if case .deleteRecord = $0 { true } else { false } }
+            if !deletes.isEmpty {
+                syncEngine.state.remove(pendingRecordZoneChanges: deletes)
+                changes.removeAll { if case .deleteRecord = $0 { true } else { false } }
+            }
+        }
         let sync = self.sync
         let generations = self.generations
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: changes) { recordID in
@@ -168,19 +195,50 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         }
     }
 
-    // MARK: Private
+    // MARK: Decisions
 
-    private static func isTransient(_ code: CKError.Code) -> Bool {
+    /// Failures worth retrying for saves, deletes and zone saves. Account flaps
+    /// and cancellations are transient: the account check pauses sync if needed.
+    static func isTransient(_ code: CKError.Code) -> Bool {
         switch code {
-        case .networkFailure, .networkUnavailable, .serviceUnavailable, .requestRateLimited, .zoneBusy: true
-        default: false
+        case .networkFailure, .networkUnavailable, .serviceUnavailable, .requestRateLimited, .zoneBusy,
+             .notAuthenticated, .operationCancelled, .accountTemporarilyUnavailable:
+            true
+        default:
+            false
         }
     }
 
+    /// What to do with one failed record save. `phase` is Rust's current phase.
+    static func plan(for code: CKError.Code, hasServerRecord: Bool, phase: SyncPhase?) -> SaveFailurePlan {
+        switch code {
+        case .serverRecordChanged:
+            // Without the server's record there's nothing to merge: retrying would loop.
+            hasServerRecord ? .resolveConflictAndRequeue : .permanent
+        case .zoneNotFound:
+            switch phase {
+            case .awaitingFirstFetch, .uploadingHeader: .recreateZoneAndRequeue
+            default: .zoneGone
+            }
+        case .unknownItem:
+            .recordGoneAndRequeue
+        default:
+            isTransient(code) ? .requeue : .permanent
+        }
+    }
+
+    // MARK: Private
+
     private func applyFetched(_ changes: CKSyncEngine.Event.FetchedRecordZoneChanges) {
+        // A header with a pending local change: our own last save coming back must not undo it.
+        let pendingHeader = ((try? sync.outgoing(id: CloudRecords.headerID)) ?? nil)?.version
         let records = changes.modifications
             .map(\.record)
             .filter { $0.recordType == CloudRecords.recordType }
+            .filter { record in
+                guard record.recordID.recordName == CloudRecords.headerID, let pendingHeader else { return true }
+                return !CloudRecords.isEcho(fetched: record, pendingVersion: pendingHeader)
+            }
             .map(CloudRecords.remote(from:))
         // Only Halo's own records: UUID names, or the header's (a UUID too).
         let deleted = changes.deletions
@@ -211,25 +269,35 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         for recordID in sent.deletedRecordIDs where (try? sync.deleteSucceeded(id: recordID.recordName)) == true {
             again.append(.saveRecord(recordID))
         }
+        var zoneGone = false
         for failed in sent.failedRecordSaves {
             let recordID = failed.record.recordID
             let id = recordID.recordName
             _ = generations.take(id)
-            switch failed.error.code {
-            case .serverRecordChanged:
-                if let server = failed.error.serverRecord {
+            let server = failed.error.serverRecord
+            let phase = try? sync.status().phase
+            switch Self.plan(for: failed.error.code, hasServerRecord: server != nil, phase: phase) {
+            case .resolveConflictAndRequeue:
+                if let server {
                     try? sync.resolveConflict(id: id, server: CloudRecords.remote(from: server))
                 }
                 again.append(.saveRecord(recordID))
-            case .zoneNotFound:
+            case .recreateZoneAndRequeue:
                 engine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: CloudRecords.zoneID))])
                 again.append(.saveRecord(recordID))
-            case .unknownItem:
+            case .zoneGone:
+                // Deleted while syncing (spec §1): pause and let the user choose; never recreate it.
+                if !zoneGone {
+                    zoneGone = true
+                    try? sync.zoneDeleted()
+                    events(.zoneDeleted)
+                }
+            case .recordGoneAndRequeue:
                 try? sync.recordGone(id: id)
                 again.append(.saveRecord(recordID))
-            case .networkFailure, .networkUnavailable, .serviceUnavailable, .requestRateLimited, .zoneBusy:
+            case .requeue:
                 again.append(.saveRecord(recordID))
-            default:
+            case .permanent:
                 syncLog.error("saving a record failed: \(failed.error.code.rawValue, privacy: .public)")
                 failedPermanently.insert(id)
                 sendHadFailures = true

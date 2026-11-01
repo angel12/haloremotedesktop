@@ -38,6 +38,7 @@ struct TwoVaultsSheet: View {
     @State private var secret = ""
     @State private var useRecoveryKey = false
     @State private var error: String?
+    @State private var confirmingReplace = false
 
     private func finish() {
         if sync.lastError == nil { dismiss() }
@@ -68,6 +69,7 @@ struct TwoVaultsSheet: View {
                             error = nil
                             copying = false
                         }
+                        .disabled(sync.working)
                         AsyncActionButton(
                             title: "Copy Items", identifier: "copyIntoICloud",
                             disabled: secret.isEmpty, error: $error
@@ -83,13 +85,22 @@ struct TwoVaultsSheet: View {
                     Section {
                         Button("Copy This Device's Items into the iCloud Vault…") { copying = true }
                             .disabled(sync.working)
-                        Button("Use the iCloud Vault Instead") {
-                            Task {
-                                await sync.useICloudVault()
-                                finish()
+                        Button("Use the iCloud Vault Instead") { confirmingReplace = true }
+                            .disabled(sync.working)
+                            .confirmationDialog(
+                                "Replace this device's vault?", isPresented: $confirmingReplace,
+                                titleVisibility: .visible
+                            ) {
+                                Button("Replace", role: .destructive) {
+                                    Task {
+                                        await sync.useICloudVault()
+                                        finish()
+                                    }
+                                }
+                                Button("Cancel", role: .cancel) {}
+                            } message: {
+                                Text("This device's computers, folders and credentials are removed and kept only in a snapshot file in Halo's data folder. Halo then locks until you enter the iCloud vault's passphrase.")
                             }
-                        }
-                        .disabled(sync.working)
                         Button("Keep This Vault on This Device Only") {
                             Task {
                                 await sync.keepLocalOnly()
@@ -107,9 +118,13 @@ struct TwoVaultsSheet: View {
             .formStyle(.grouped)
             .navigationTitle("Two Vaults")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                // A copy can't stop halfway.
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(sync.working)
+                }
             }
         }
+        .interactiveDismissDisabled(sync.working)
     }
 }
 

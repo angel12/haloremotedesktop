@@ -39,14 +39,17 @@ final class SyncController {
     /// False when this build has no iCloud container (ad-hoc and test builds).
     let available: Bool
 
+    @ObservationIgnored private let core: HaloCore
     @ObservationIgnored private let engine: SyncEngine
     @ObservationIgnored private let container: CKContainer?
     @ObservationIgnored private let keyStore: VaultKeyStore
     @ObservationIgnored private var driver: CloudSyncDriver?
     @ObservationIgnored private var bridge: SyncBridge?
+    @ObservationIgnored private var lastForegroundFetch: Date?
 
     /// `containerID` comes from the `HaloCloudContainer` Info.plist key; empty means unavailable.
     init(core: HaloCore, containerID: String?, keyStore: VaultKeyStore) {
+        self.core = core
         engine = core.sync()
         self.keyStore = keyStore
         if let containerID, !containerID.isEmpty {
@@ -76,12 +79,17 @@ final class SyncController {
 
     // MARK: Lifecycle
 
-    /// At launch: resumes sync if it was on.
+    /// At launch: resumes sync if it was on. The account is compared before
+    /// the engine starts, so nothing is sent for an account that changed.
     func start() async {
         refresh()
         guard available, isOn else { return }
+        await compareAccount()
         await startDriver()
-        await checkAccount()
+        if !working, status?.phase == .awaitingFirstFetch {
+            try? await firstFetch()
+            refresh()
+        }
     }
 
     /// Turns sync on with the signed-in account; iCloud empty means this
@@ -122,6 +130,8 @@ final class SyncController {
             try engine.enable(account: account)
             await startDriver()
             try await driver?.fetch()
+            lastSynced = .now
+            lastError = nil
             let done = try engine.initialFetchDone()
             refresh()
             // The fetch handler may have finished the first fetch already; sync is off then.
@@ -131,8 +141,15 @@ final class SyncController {
                 refresh()
                 return .noVaultInICloud
             }
-            return .joined
+            if hasVault { return .joined }
+            // No header yet: say why rather than spin (sync stays on and keeps fetching).
+            return .failed(SyncSummary(status: status, available: true, working: false, lastError: lastError).title)
         } catch {
+            // The header already arrived: the vault is here and the engine keeps fetching on its own.
+            if hasVault {
+                refresh()
+                return .joined
+            }
             try? engine.disable()
             await driver?.stop()
             driver = nil
@@ -141,11 +158,27 @@ final class SyncController {
         }
     }
 
-    /// Coming back to the foreground: fetch what other devices changed.
-    /// Quiet: failures show up through the engine's events.
+    /// Leaving the Join screen: turns sync off again, unless a vault arrived meanwhile.
+    func abandonJoin() async {
+        guard !hasVault else { return }
+        await turnOff()
+    }
+
+    /// Whether this device has a vault (locked or not).
+    var hasVault: Bool { core.state() != .noVault }
+
+    /// Coming back to the foreground: fetch what other devices changed, at
+    /// most every 30 seconds. Quiet: failures show up through the engine's events.
     func foregrounded() {
         guard isOn, let driver else { return }
-        Task { try? await driver.fetch() }
+        if let last = lastForegroundFetch, Date.now.timeIntervalSince(last) < 30 { return }
+        lastForegroundFetch = .now
+        Task {
+            if (try? await driver.fetch()) != nil {
+                lastSynced = .now
+                lastError = nil
+            }
+        }
     }
 
     func syncNow() async {
@@ -249,8 +282,19 @@ final class SyncController {
         do {
             try await body()
             lastError = nil
+        } catch where Self.handledByEngine(error) {
+            // The engine's events already handled it (conflicts, cancellation).
         } catch {
             lastError = presentableMessage(error)
+        }
+    }
+
+    /// Errors from a manual fetch or send that aren't the person's problem:
+    /// per-record failures the engine's events handle, and cancelled operations.
+    nonisolated static func handledByEngine(_ error: Error) -> Bool {
+        switch (error as? CKError)?.code {
+        case .partialFailure, .operationCancelled: true
+        default: false
         }
     }
 
@@ -277,7 +321,11 @@ final class SyncController {
     /// The signed-in iCloud account's record name, or an error a person can act on.
     private func currentAccount() async throws -> String {
         guard let container else { throw SyncUnavailable() }
-        guard try await container.accountStatus() == .available else { throw NoICloudAccount() }
+        switch try await container.accountStatus() {
+        case .available: break
+        case .couldNotDetermine, .temporarilyUnavailable: throw WaitingForICloud()
+        default: throw NoICloudAccount()
+        }
         return try await container.userRecordID().recordName
     }
 
@@ -292,21 +340,29 @@ final class SyncController {
 
     /// Compares the signed-in account with the one sync is bound to (Rust pauses on a change).
     /// Only a definite "no account" counts as signed out; an unknown state changes nothing.
-    private func checkAccount() async {
-        guard let container else { return }
+    @discardableResult
+    private func compareAccount() async -> AccountCheck? {
+        guard let container else { return nil }
         var account: String?
         switch try? await container.accountStatus() {
         case .available:
-            guard let name = try? await container.userRecordID().recordName else { return }
+            guard let name = try? await container.userRecordID().recordName else { return nil }
             account = name
         case .noAccount, .restricted:
             account = nil
         default:
-            return
+            return nil
         }
         let check = try? engine.accountChanged(account: account)
         refresh()
-        if check == .same, status?.phase == .awaitingFirstFetch {
+        return check
+    }
+
+    /// `compareAccount`, then the first fetch if one is due. An action that is
+    /// working owns its own first fetch.
+    private func checkAccount() async {
+        let check = await compareAccount()
+        if check == .same, !working, status?.phase == .awaitingFirstFetch {
             try? await firstFetch()
             refresh()
         }
@@ -319,8 +375,7 @@ final class SyncController {
         case .zoneDeleted:
             refresh()
         case .fetched:
-            lastSynced = .now
-            lastError = nil
+            // Not a sync by itself: a fetch counts once `fetch()` returns without throwing.
             // Actions that are working own their first fetch.
             if !working, status?.phase == .awaitingFirstFetch {
                 Task {
@@ -333,8 +388,10 @@ final class SyncController {
             }
             refresh()
         case .sent(let hadFailures):
-            lastSynced = .now
-            if !hadFailures { lastError = nil }
+            if !hadFailures {
+                lastSynced = .now
+                lastError = nil
+            }
             refresh()
         case .failed(let message):
             lastError = message
@@ -353,4 +410,8 @@ struct AccountMismatch: LocalizedError {
 
 struct NoICloudAccount: LocalizedError {
     var errorDescription: String? { "Sign in to iCloud in Settings to sync." }
+}
+
+struct WaitingForICloud: LocalizedError {
+    var errorDescription: String? { "iCloud isn't reachable right now. Try again in a moment." }
 }
