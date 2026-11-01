@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -103,6 +103,7 @@ struct Inner {
 #[derive(uniffi::Object)]
 pub struct HaloCore {
     inner: Mutex<Inner>,
+    data_dir: PathBuf,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
     /// Created on the first `open_ssh`; owns the session runtime.
     sessions: OnceLock<halo_session::SessionManager>,
@@ -127,7 +128,7 @@ fn from_header_unlock(e: VaultError) -> HaloError {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -147,6 +148,7 @@ impl HaloCore {
         };
         Ok(Arc::new(Self {
             inner: Mutex::new(Inner { phase, kdf }),
+            data_dir: data_dir.to_path_buf(),
             listener: Mutex::new(None),
             sessions: OnceLock::new(),
         }))
@@ -309,6 +311,84 @@ impl HaloCore {
             Phase::Unlocked { repo, .. } => f(repo, now_ms()),
             _ => Err(HaloError::locked()),
         }
+    }
+
+    pub(crate) fn snapshots_dir(&self) -> PathBuf {
+        self.data_dir.join("snapshots")
+    }
+
+    /// Runs `f` with the store when a vault exists (Locked or Unlocked).
+    pub(crate) fn with_vault_store<R>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<R, HaloError>,
+    ) -> Result<Option<R>, HaloError> {
+        match &self.lock_inner().phase {
+            Phase::Locked { store, .. } => f(store).map(Some),
+            Phase::Unlocked { repo, .. } => f(repo.store()).map(Some),
+            Phase::NoVault { .. } => Ok(None),
+            Phase::Swapping => Err(HaloError::unexpected("The vault is changing state.")),
+        }
+    }
+
+    /// Replaces the vault database with the backup at `source` and leaves the
+    /// core Locked. `header` is the backup's already-parsed header. A snapshot
+    /// named `pre_stamp` is taken first when a vault exists; if that fails,
+    /// nothing changes. Notifies after releasing the lock.
+    pub(crate) fn restore_store_from(
+        &self,
+        source: &Path,
+        pre_stamp: &str,
+    ) -> Result<(), HaloError> {
+        let snapshots = self.snapshots_dir();
+        {
+            let mut inner = self.lock_inner();
+            let do_restore = |store: &mut Store, has_vault: bool| -> Result<(), HaloError> {
+                if has_vault {
+                    store
+                        .snapshot_to(&snapshots, pre_stamp)
+                        .map_err(HaloError::from_store)?;
+                }
+                store.restore_from(source).map_err(HaloError::from_store)
+            };
+            let stored_header = |store: &Store| match store.meta_get(META_HEADER) {
+                Ok(Some(bytes)) => VaultHeader::from_json(&bytes).ok(),
+                _ => None,
+            };
+            if let Phase::Unlocked { repo, header, .. } = &mut inner.phase {
+                // Keep the unlocked vault if the database ends up unchanged.
+                let result = do_restore(repo.store_mut(), true);
+                if result.is_err() && stored_header(repo.store()).as_ref() == Some(&*header) {
+                    return result;
+                }
+                let outcome = result;
+                let Phase::Unlocked { repo, .. } =
+                    std::mem::replace(&mut inner.phase, Phase::Swapping)
+                else {
+                    return Err(HaloError::unexpected("The vault is changing state."));
+                };
+                let store = repo.into_store();
+                inner.phase = match stored_header(&store) {
+                    Some(header) => Phase::Locked { store, header },
+                    None => Phase::NoVault { store },
+                };
+                outcome?;
+            } else {
+                let (mut store, old_header) =
+                    match std::mem::replace(&mut inner.phase, Phase::Swapping) {
+                        Phase::NoVault { store } => (store, None),
+                        Phase::Locked { store, header } => (store, Some(header)),
+                        _ => return Err(HaloError::unexpected("The vault is changing state.")),
+                    };
+                let outcome = do_restore(&mut store, old_header.is_some());
+                inner.phase = match (stored_header(&store), old_header) {
+                    (Some(header), _) => Phase::Locked { store, header },
+                    (None, _) => Phase::NoVault { store },
+                };
+                outcome?;
+            }
+        }
+        self.vault_changed();
+        Ok(())
     }
 
     /// The session manager, if any session was ever opened.
