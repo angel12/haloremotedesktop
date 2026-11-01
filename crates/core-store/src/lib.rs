@@ -5,6 +5,7 @@ mod records;
 mod repository;
 mod snapshot;
 mod store;
+mod sync;
 
 pub use error::StoreError;
 pub use records::{QuarantinedRow, RecordRow};
@@ -14,3 +15,4 @@ pub use repository::{
 };
 pub use snapshot::{list_snapshots, prune_snapshots, restore_snapshot, SNAPSHOT_PREFIX};
 pub use store::Store;
+pub use sync::{keys as sync_keys, InboxRow, OutboxEntry, MAX_CONFLICTS};

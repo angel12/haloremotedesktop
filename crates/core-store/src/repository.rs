@@ -281,7 +281,7 @@ impl Repository {
             schema: SCHEMA_VERSION,
             envelope: Vec::new(),
             deleted: true,
-            remote_version: None,
+            version: None,
         };
         self.store.put_local(&row, now_ms)?;
         Ok(())
@@ -361,7 +361,7 @@ impl Repository {
             schema: SCHEMA_VERSION,
             envelope: envelope.to_bytes(),
             deleted: false,
-            remote_version: None,
+            version: None,
         };
         self.store.put_local(&row, now_ms)?;
         Ok(())
@@ -530,7 +530,7 @@ mod tests {
             schema: SCHEMA_VERSION,
             envelope: seal(key, key_id, &aad, payload).unwrap().to_bytes(),
             deleted: false,
-            remote_version: None,
+            version: None,
         }
     }
 
@@ -619,7 +619,7 @@ mod key_verification_tests {
             schema: SCHEMA_VERSION,
             envelope: seal(key, 1, &aad, plaintext).unwrap().to_bytes(),
             deleted: false,
-            remote_version: None,
+            version: None,
         }
     }
 
@@ -683,12 +683,12 @@ mod delete_and_credential_tests {
             Repository::new_verified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
         let node = Node::new_folder("Prod", None, "V");
         r.save_node(&node, 1).unwrap();
-        r.store_mut().mark_pushed(node.id, "v1").unwrap();
+        r.store_mut().push_succeeded(node.id, b"v1", 1).unwrap();
         r.delete_record(node.id, RTYPE_NODE, 2).unwrap();
         let row = r.store().get(node.id).unwrap().unwrap();
         assert!(row.deleted);
         assert!(row.envelope.is_empty());
-        assert_eq!(row.remote_version.as_deref(), Some("v1"));
+        assert_eq!(row.version.as_deref(), Some(&b"v1"[..]));
         assert_eq!(r.store().outbox(10).unwrap(), vec![node.id]);
         assert!(r.load_tree(3).unwrap().tree.is_empty());
     }

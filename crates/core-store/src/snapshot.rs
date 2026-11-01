@@ -66,7 +66,7 @@ mod tests {
             schema: 1,
             envelope: b"sealed".to_vec(),
             deleted: false,
-            remote_version: None,
+            version: None,
         }
     }
 
