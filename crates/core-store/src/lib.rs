@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod apply;
 mod error;
 mod records;
 mod repository;
@@ -7,6 +8,7 @@ mod snapshot;
 mod store;
 mod sync;
 
+pub use apply::{DrainReport, Merged, TRASH_DAYS};
 pub use error::StoreError;
 pub use records::{QuarantinedRow, RecordRow};
 pub use repository::{
