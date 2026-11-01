@@ -95,11 +95,20 @@ final class SyncController {
         }
     }
 
+    /// Works without a container too: a database with sync on can be opened by an ad-hoc build.
     func turnOff() async {
-        await run {
-            await self.driver?.stop()
-            self.driver = nil
-            try self.engine.disable()
+        working = true
+        defer {
+            working = false
+            refresh()
+        }
+        await driver?.stop()
+        driver = nil
+        do {
+            try engine.disable()
+            lastError = nil
+        } catch {
+            lastError = presentableMessage(error)
         }
     }
 
@@ -124,6 +133,9 @@ final class SyncController {
                 return .joined
             }
         } catch {
+            try? engine.disable()
+            await driver?.stop()
+            driver = nil
             refresh()
             return .failed(presentableMessage(error))
         }
@@ -151,9 +163,9 @@ final class SyncController {
     func useThisAccount() async {
         await run {
             let account = try await self.currentAccount()
-            try self.engine.useAccount(account: account)
             await self.driver?.stop()
             self.driver = nil
+            try self.engine.useAccount(account: account)
             await self.startDriver()
             try await self.firstFetch()
         }
@@ -162,9 +174,13 @@ final class SyncController {
     /// After the iCloud data was deleted: upload this vault again.
     func uploadAgain() async {
         await run {
-            try self.engine.uploadAgain()
+            guard try await self.accountMatchesBinding() else {
+                self.lastError = AccountMismatch().errorDescription
+                return
+            }
             await self.driver?.stop()
             self.driver = nil
+            try self.engine.uploadAgain()
             await self.startDriver()
             try await self.firstFetch()
         }
@@ -188,13 +204,22 @@ final class SyncController {
     /// Copies this device's items into iCloud's vault. Slow (key derivation).
     func copyIntoICloudVault(secret: String, isRecoveryKey: Bool) async throws {
         working = true
-        defer { working = false }
+        defer {
+            working = false
+            refresh()
+        }
+        guard try await accountMatchesBinding() else { throw AccountMismatch() }
         let engine = self.engine
         let handoff = try await Task.detached {
             try engine.copyIntoRemoteVault(secret: secret, isRecoveryKey: isRecoveryKey)
         }.value
-        try? keyStore.save(key: handoff.bytes)
-        refresh()
+        do {
+            try keyStore.save(key: handoff.bytes)
+        } catch {
+            keyStore.delete()
+            lastError = "Face ID / Touch ID unlock isn't available for this vault yet; use its passphrase."
+        }
+        await driver?.registerPending()
         try? await driver?.send()
     }
 
@@ -246,6 +271,7 @@ final class SyncController {
     private func firstFetch() async throws {
         try await driver?.fetch()
         if try engine.initialFetchDone() == .uploading {
+            await driver?.registerPending()
             try await driver?.send()
         }
         lastSynced = .now
@@ -258,12 +284,28 @@ final class SyncController {
         return try await container.userRecordID().recordName
     }
 
+    /// Whether the signed-in account is the one sync is bound to. On a mismatch
+    /// Rust pauses (or keeps its safety pause).
+    private func accountMatchesBinding() async throws -> Bool {
+        let current = try await currentAccount()
+        if current == status?.account { return true }
+        _ = try? engine.accountChanged(account: current)
+        return false
+    }
+
     /// Compares the signed-in account with the one sync is bound to (Rust pauses on a change).
+    /// Only a definite "no account" counts as signed out; an unknown state changes nothing.
     private func checkAccount() async {
         guard let container else { return }
         var account: String?
-        if (try? await container.accountStatus()) == .available {
-            account = try? await container.userRecordID().recordName
+        switch try? await container.accountStatus() {
+        case .available:
+            guard let name = try? await container.userRecordID().recordName else { return }
+            account = name
+        case .noAccount, .restricted:
+            account = nil
+        default:
+            return
         }
         let check = try? engine.accountChanged(account: account)
         refresh()
@@ -279,8 +321,22 @@ final class SyncController {
             Task { await checkAccount() }
         case .zoneDeleted:
             refresh()
-        case .fetched, .sent:
+        case .fetched:
             lastSynced = .now
+            lastError = nil
+            if status?.phase == .awaitingFirstFetch {
+                Task {
+                    if (try? engine.initialFetchDone()) == .uploading {
+                        await driver?.registerPending()
+                        try? await driver?.send()
+                    }
+                    refresh()
+                }
+            }
+            refresh()
+        case .sent:
+            lastSynced = .now
+            lastError = nil
             refresh()
         case .failed(let message):
             lastError = message
@@ -291,6 +347,10 @@ final class SyncController {
 
 struct SyncUnavailable: LocalizedError {
     var errorDescription: String? { "iCloud sync isn't available in this build." }
+}
+
+struct AccountMismatch: LocalizedError {
+    var errorDescription: String? { "A different iCloud account is signed in. Confirm it first." }
 }
 
 struct NoICloudAccount: LocalizedError {

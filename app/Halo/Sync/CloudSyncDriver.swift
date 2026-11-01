@@ -75,7 +75,7 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     /// Tells the engine about every change Rust has queued. Adding a change
     /// the engine already has is harmless.
     func registerPending() {
-        guard let engine, let changes = try? sync.pendingChanges(limit: 1000), !changes.isEmpty else { return }
+        guard let engine, let changes = try? sync.pendingChanges(limit: 5000), !changes.isEmpty else { return }
         engine.state.add(pendingRecordZoneChanges: changes.map { change in
             let id = CloudRecords.recordID(change.id)
             return change.delete ? .deleteRecord(id) : .saveRecord(id)
@@ -100,7 +100,18 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
             } catch {
                 syncLog.error("saving engine state failed: \(String(describing: error), privacy: .public)")
             }
-        case .accountChange:
+        case .accountChange(let change):
+            // Rust pauses or resumes right away; the controller re-checks afterwards.
+            switch change.changeType {
+            case .signIn(let currentUser):
+                _ = try? sync.accountChanged(account: currentUser.recordName)
+            case .switchAccounts(_, let currentUser):
+                _ = try? sync.accountChanged(account: currentUser.recordName)
+            case .signOut:
+                _ = try? sync.accountChanged(account: nil)
+            @unknown default:
+                break
+            }
             events(.accountChanged)
         case .fetchedDatabaseChanges(let changes):
             if changes.deletions.contains(where: { $0.zoneID == CloudRecords.zoneID }) {
@@ -112,12 +123,13 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         case .sentRecordZoneChanges(let sent):
             handleSent(sent, engine: syncEngine)
         case .sentDatabaseChanges(let sent):
-            for failed in sent.failedZoneSaves {
+            for failed in sent.failedZoneSaves where !Self.isTransient(failed.error.code) {
                 events(.failed(failed.error.localizedDescription))
             }
         case .didFetchChanges:
             events(.fetched)
         case .didSendChanges:
+            registerPending()
             events(.sent)
         default:
             break
@@ -148,17 +160,32 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
 
     // MARK: Private
 
+    private static func isTransient(_ code: CKError.Code) -> Bool {
+        switch code {
+        case .networkFailure, .networkUnavailable, .serviceUnavailable, .requestRateLimited, .zoneBusy: true
+        default: false
+        }
+    }
+
     private func applyFetched(_ changes: CKSyncEngine.Event.FetchedRecordZoneChanges) {
         let records = changes.modifications
             .map(\.record)
             .filter { $0.recordType == CloudRecords.recordType }
             .map(CloudRecords.remote(from:))
-        let deleted = changes.deletions.map(\.recordID.recordName)
-        do {
-            if !records.isEmpty { _ = try sync.applyRemote(records: records) }
-            if !deleted.isEmpty { _ = try sync.remoteDeleted(ids: deleted) }
-        } catch {
-            events(.failed(presentableMessage(error)))
+        // Only Halo's own records: UUID names, or the header's (a UUID too).
+        let deleted = changes.deletions
+            .filter { $0.recordType == CloudRecords.recordType }
+            .map(\.recordID.recordName)
+            .filter { UUID(uuidString: $0) != nil }
+        if !records.isEmpty {
+            do { _ = try sync.applyRemote(records: records) } catch {
+                events(.failed(presentableMessage(error)))
+            }
+        }
+        if !deleted.isEmpty {
+            do { _ = try sync.remoteDeleted(ids: deleted) } catch {
+                events(.failed(presentableMessage(error)))
+            }
         }
     }
 
@@ -166,8 +193,8 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         var again: [CKSyncEngine.PendingRecordZoneChange] = []
         for saved in sent.savedRecords {
             let id = saved.recordID.recordName
-            // A missing generation can't match Rust's, so the record stays dirty: safe.
-            let generation = generations.take(id) ?? 0
+            // A missing generation can't match Rust's (max is never handed out), so the record stays dirty: safe.
+            let generation = generations.take(id) ?? UInt64.max
             let dirty = (try? sync.pushSucceeded(id: id, version: CloudRecords.archive(saved), generation: generation)) ?? true
             if dirty { again.append(.saveRecord(saved.recordID)) }
         }
@@ -200,10 +227,11 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         for (recordID, error) in sent.failedRecordDeletes {
             if error.code == .unknownItem {
                 _ = try? sync.deleteSucceeded(id: recordID.recordName)
-            } else {
+            } else if !Self.isTransient(error.code) {
                 events(.failed(error.localizedDescription))
             }
         }
         if !again.isEmpty { engine.state.add(pendingRecordZoneChanges: again) }
+        registerPending()
     }
 }

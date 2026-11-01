@@ -13,7 +13,7 @@ struct SyncSummary: Equatable {
             self.init("iCloud sync isn't available in this build", "icloud.slash", .normal)
             return
         }
-        guard let status, status.phase != .off else {
+        guard let status else {
             self.init("Off", "icloud.slash", .normal)
             return
         }

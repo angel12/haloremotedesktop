@@ -21,6 +21,9 @@ enum CloudRecords {
             restored = CKRecord(coder: coder)
             coder.finishDecoding()
         }
+        if let candidate = restored, candidate.recordID.recordName != out.id || candidate.recordID.zoneID != zoneID {
+            restored = nil
+        }
         let record = restored ?? CKRecord(recordType: recordType, recordID: recordID(out.id))
         record["payload"] = out.envelope as NSData
         record["rtype"] = out.recordType as NSString

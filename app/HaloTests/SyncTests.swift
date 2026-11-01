@@ -65,6 +65,25 @@ final class SyncTests: XCTestCase {
             status: status(.paused(reason: .differentVault)), available: true, working: false, lastError: nil)
         XCTAssertEqual(different.title, "Paused: iCloud holds a different vault")
         XCTAssertEqual(different.tone, .attention)
+        func title(_ phase: SyncPhase) -> String {
+            SyncSummary(status: status(phase), available: true, working: false, lastError: nil).title
+        }
+        XCTAssertEqual(title(.awaitingFirstFetch), "Waiting for iCloud")
+        XCTAssertEqual(title(.uploadingHeader), "Uploading your vault")
+        XCTAssertEqual(title(.paused(reason: .noAccount)), "Paused: sign in to iCloud to sync")
+        XCTAssertEqual(title(.paused(reason: .accountChanged)), "Paused: a different iCloud account is signed in")
+        XCTAssertEqual(title(.paused(reason: .zoneDeleted)), "Paused: Halo's iCloud data was deleted")
+        XCTAssertEqual(title(.paused(reason: .headerUnverified)), "Paused: the vault in iCloud couldn't be verified")
+    }
+
+    func testAnArchivedRecordOfAnotherIDIsNotReused() {
+        let other = OutgoingRecord(
+            id: "11111111-1111-4111-8111-111111111111", recordType: "node", schema: 2,
+            version: nil, envelope: Data([4]), deleted: false, generation: 1)
+        let foreign = CloudRecords.remote(from: CloudRecords.record(for: other)).version
+        let record = CloudRecords.record(for: outgoing(version: foreign))
+        XCTAssertEqual(record.recordID.recordName, "0b7f0c3e-34b1-4a39-9a3e-1b1f6f0b2c11")
+        XCTAssertEqual(record["payload"] as? Data, Data([1, 2, 3]))
     }
 
     func testWithoutAContainerSyncIsUnavailableAndNeverTurnsOn() async throws {
