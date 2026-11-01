@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use halo_core_model::{Credential, Tree};
-use halo_core_store::{Repository, Store};
+use halo_core_store::{Repository, Store, SNAPSHOT_PREFIX};
 use halo_core_vault::{create_vault, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::backup::{format_stamp, PRE_RESTORE, SNAPSHOT_SUFFIX};
 use crate::error::HaloError;
 
 const DB_FILE: &str = "halo.sqlite";
@@ -313,6 +314,10 @@ impl HaloCore {
         }
     }
 
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub(crate) fn snapshots_dir(&self) -> PathBuf {
         self.data_dir.join("snapshots")
     }
@@ -331,21 +336,30 @@ impl HaloCore {
     }
 
     /// Replaces the vault database with the backup at `source` and leaves the
-    /// core Locked. `header` is the backup's already-parsed header. A snapshot
-    /// named `pre_stamp` is taken first when a vault exists; if that fails,
+    /// core Locked. `header` is the backup's already-parsed header. A `-pre-restore`
+    /// snapshot (stamp from `now_ms`) is taken first when a vault exists; if that fails,
     /// nothing changes. Notifies after releasing the lock.
-    pub(crate) fn restore_store_from(
-        &self,
-        source: &Path,
-        pre_stamp: &str,
-    ) -> Result<(), HaloError> {
+    pub(crate) fn restore_store_from(&self, source: &Path, now_ms: i64) -> Result<(), HaloError> {
         let snapshots = self.snapshots_dir();
         {
             let mut inner = self.lock_inner();
             let do_restore = |store: &mut Store, has_vault: bool| -> Result<(), HaloError> {
                 if has_vault {
+                    // Chosen under the lock, and never a name already in use: the
+                    // file being restored may be an earlier pre-restore snapshot.
+                    let mut at = now_ms;
+                    let stamp = loop {
+                        let stamp = format!("{}{PRE_RESTORE}", format_stamp(at));
+                        let taken = snapshots
+                            .join(format!("{SNAPSHOT_PREFIX}{stamp}{SNAPSHOT_SUFFIX}"))
+                            .exists();
+                        if !taken {
+                            break stamp;
+                        }
+                        at += 1000;
+                    };
                     store
-                        .snapshot_to(&snapshots, pre_stamp)
+                        .snapshot_to(&snapshots, &stamp)
                         .map_err(HaloError::from_store)?;
                 }
                 store.restore_from(source).map_err(HaloError::from_store)

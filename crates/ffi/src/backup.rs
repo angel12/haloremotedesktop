@@ -4,17 +4,17 @@
 //! of it is an encrypted backup: opening it still needs the passphrase or the
 //! Recovery Key.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use halo_core_store::{check_backup, list_snapshots, prune_snapshots, SNAPSHOT_PREFIX};
+use halo_core_store::{check_backup, list_snapshots, prune_daily_snapshots, snapshot_stamp};
 use halo_core_vault::VaultHeader;
 
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{now_ms, HaloCore};
 
 const KEEP_SNAPSHOTS: usize = 7;
-const SNAPSHOT_SUFFIX: &str = ".sqlite";
-const PRE_RESTORE: &str = "-pre-restore";
+pub(crate) const SNAPSHOT_SUFFIX: &str = ".sqlite";
+pub(crate) const PRE_RESTORE: &str = "-pre-restore";
 const MS_PER_DAY: i64 = 86_400_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -49,7 +49,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 /// `YYYYMMDDTHHMMSSZ` in UTC.
-fn format_stamp(ms: i64) -> String {
+pub(crate) fn format_stamp(ms: i64) -> String {
     let days = ms.div_euclid(MS_PER_DAY);
     let secs = ms.rem_euclid(MS_PER_DAY) / 1000;
     let (y, mo, d) = civil_from_days(days);
@@ -65,6 +65,16 @@ fn format_stamp(ms: i64) -> String {
 fn parse_stamp(stamp: &str) -> Option<i64> {
     let b = stamp.as_bytes();
     if b.len() < 16 || b[8] != b'T' || b[15] != b'Z' {
+        return None;
+    }
+    let suffix = &stamp[16..];
+    if !suffix.is_empty()
+        && !(suffix.len() > 1
+            && suffix.starts_with('-')
+            && suffix[1..]
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c == b'-'))
+    {
         return None;
     }
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
@@ -87,12 +97,17 @@ fn parse_stamp(stamp: &str) -> Option<i64> {
     Some(days * MS_PER_DAY + (h * 3600 + mi * 60 + s) * 1000)
 }
 
-/// The stamp part of a snapshot file name, without prefix and suffix.
-fn stamp_of(path: &Path) -> Option<&str> {
-    path.file_name()?
-        .to_str()?
-        .strip_prefix(SNAPSHOT_PREFIX)?
-        .strip_suffix(SNAPSHOT_SUFFIX)
+/// A plain daily snapshot has exactly a 16-character stamp, no suffix.
+fn is_daily(path: &Path) -> bool {
+    snapshot_stamp(path).is_some_and(|s| s.len() == 16)
+}
+
+/// Canonical form of `path`, which may not exist yet: its folder is resolved.
+fn canonical(path: &Path) -> Option<PathBuf> {
+    if let Ok(p) = path.canonicalize() {
+        return Some(p);
+    }
+    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
 }
 
 fn not_a_backup() -> HaloError {
@@ -100,6 +115,23 @@ fn not_a_backup() -> HaloError {
 }
 
 impl HaloCore {
+    /// Rejects a path that is the live database or one of its sidecars.
+    fn reject_live_path(&self, path: &Path) -> Result<(), HaloError> {
+        let Some(target) = canonical(path) else {
+            return Ok(());
+        };
+        let Some(dir) = self.data_dir().canonicalize().ok() else {
+            return Ok(());
+        };
+        let live = ["halo.sqlite", "halo.sqlite-wal", "halo.sqlite-shm"];
+        if live.iter().any(|n| dir.join(n) == target) {
+            return Err(HaloError::invalid(
+                "Choose a different file; that one is Halo's own vault.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn snapshot_if_due_at(&self, now_ms: i64) -> Result<bool, HaloError> {
         let dir = self.snapshots_dir();
         let today = &format_stamp(now_ms)[..8];
@@ -107,14 +139,15 @@ impl HaloCore {
             let existing = list_snapshots(&dir).map_err(HaloError::from_store)?;
             if existing
                 .iter()
-                .any(|p| stamp_of(p).is_some_and(|s| s.starts_with(today)))
+                .filter(|p| is_daily(p))
+                .any(|p| snapshot_stamp(p).is_some_and(|s| s.starts_with(today)))
             {
                 return Ok(false);
             }
             store
                 .snapshot_to(&dir, &format_stamp(now_ms))
                 .map_err(HaloError::from_store)?;
-            prune_snapshots(&dir, KEEP_SNAPSHOTS).map_err(HaloError::from_store)?;
+            prune_daily_snapshots(&dir, KEEP_SNAPSHOTS).map_err(HaloError::from_store)?;
             Ok(true)
         })?;
         Ok(written.unwrap_or(false))
@@ -126,6 +159,7 @@ impl HaloCore {
     /// Writes a full, still-encrypted copy of the vault to `path`, replacing
     /// any file there.
     pub fn export_backup(&self, path: String) -> Result<(), HaloError> {
+        self.reject_live_path(Path::new(&path))?;
         self.with_vault_store(|store| {
             store
                 .copy_to(Path::new(&path))
@@ -138,6 +172,7 @@ impl HaloCore {
     /// An existing vault is snapshotted first (`*-pre-restore`).
     pub fn restore_backup(&self, path: String) -> Result<(), HaloError> {
         let source = Path::new(&path);
+        self.reject_live_path(source)?;
         let header = check_backup(source).map_err(|e| match e {
             halo_core_store::StoreError::TooNew { .. } => HaloError::new(
                 ErrorKind::Invalid,
@@ -147,21 +182,7 @@ impl HaloCore {
             other => HaloError::from_store(other),
         })?;
         VaultHeader::from_json(&header).map_err(|_| not_a_backup())?;
-        // Never reuse a name: the file being restored may be an earlier
-        // pre-restore snapshot taken in this same second.
-        let dir = self.snapshots_dir();
-        let mut at = now_ms();
-        let stamp = loop {
-            let stamp = format!("{}{PRE_RESTORE}", format_stamp(at));
-            if !dir
-                .join(format!("{SNAPSHOT_PREFIX}{stamp}{SNAPSHOT_SUFFIX}"))
-                .exists()
-            {
-                break stamp;
-            }
-            at += 1000;
-        };
-        self.restore_store_from(source, &stamp)
+        self.restore_store_from(source, now_ms())
     }
 
     /// Writes today's snapshot if there isn't one yet and keeps the newest 7.
@@ -176,7 +197,7 @@ impl HaloCore {
         let mut out: Vec<SnapshotInfo> = paths
             .iter()
             .filter_map(|p| {
-                let stamp = stamp_of(p)?;
+                let stamp = snapshot_stamp(p)?;
                 Some(SnapshotInfo {
                     path: p.to_str()?.to_string(),
                     taken_at_ms: parse_stamp(stamp)?,
@@ -194,6 +215,7 @@ mod tests {
     use super::*;
     use crate::halo_core::unlocked_test_core;
     use crate::{Position, VaultState};
+    use halo_core_store::SNAPSHOT_PREFIX;
     use halo_core_vault::KdfParams;
 
     const DAY: i64 = MS_PER_DAY;
@@ -366,5 +388,105 @@ mod tests {
             got,
             vec![(T0 + 2 * DAY, true), (T0 + DAY, false), (T0, false)]
         );
+    }
+
+    #[test]
+    fn pre_restore_snapshots_survive_daily_pruning_and_dont_count_as_daily() {
+        let (d, c) = unlocked_test_core();
+        let dir = d.path().join("snapshots");
+        c.snapshot_if_due_at(T0 - DAY).unwrap();
+        let pre = format!(
+            "{SNAPSHOT_PREFIX}{}{PRE_RESTORE}{SNAPSHOT_SUFFIX}",
+            format_stamp(T0 - 20 * DAY)
+        );
+        std::fs::copy(
+            dir.join(format!(
+                "{SNAPSHOT_PREFIX}{}{SNAPSHOT_SUFFIX}",
+                format_stamp(T0 - DAY)
+            )),
+            dir.join(&pre),
+        )
+        .unwrap();
+        let sync = format!(
+            "{SNAPSHOT_PREFIX}{}-presync{SNAPSHOT_SUFFIX}",
+            format_stamp(T0 - 21 * DAY)
+        );
+        std::fs::copy(dir.join(&pre), dir.join(&sync)).unwrap();
+        // A pre-restore taken today does not stand in for today's daily.
+        let today_pre = format!(
+            "{SNAPSHOT_PREFIX}{}{PRE_RESTORE}{SNAPSHOT_SUFFIX}",
+            format_stamp(T0 - 1000)
+        );
+        std::fs::copy(dir.join(&pre), dir.join(&today_pre)).unwrap();
+        assert!(c.snapshot_if_due_at(T0).unwrap());
+        for i in 1..9 {
+            assert!(c.snapshot_if_due_at(T0 + i * DAY).unwrap());
+        }
+        let snaps = c.list_snapshots().unwrap();
+        let daily = snaps
+            .iter()
+            .filter(|s| !s.path.contains('-') || s.path.matches('-').count() == 2)
+            .count();
+        assert_eq!(daily, 7);
+        assert!(snaps
+            .iter()
+            .any(|s| s.path.ends_with(&pre) && s.pre_restore));
+        assert!(snaps.iter().any(|s| s.path.ends_with(&today_pre)));
+        let ps = snaps.iter().find(|s| s.path.ends_with(&sync)).unwrap();
+        assert!(!ps.pre_restore);
+        assert_eq!(snaps.len(), 7 + 3);
+    }
+
+    #[test]
+    fn stamps_are_parsed_strictly() {
+        assert_eq!(parse_stamp("20261101T123456Z-presync"), Some(T0));
+        for bad in [
+            "20261101T123456Zjunk",
+            "20261101T123456Z-",
+            "20261101T123456Z-Pre",
+            "20261101T123456Z-a1",
+            "20261101T123456Z ",
+            "+0261101T123456Z",
+            "20261101T123456",
+        ] {
+            assert_eq!(parse_stamp(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_live_database_is_not_a_backup_path() {
+        let (d, c) = unlocked_test_core();
+        c.create_folder(None, "Keep".into(), Position::End).unwrap();
+        for name in ["halo.sqlite", "halo.sqlite-wal", "halo.sqlite-shm"] {
+            let p = d.path().join(name);
+            assert_eq!(
+                kind(c.export_backup(p.to_str().unwrap().into())),
+                ErrorKind::Invalid
+            );
+            assert_eq!(
+                kind(c.restore_backup(p.to_str().unwrap().into())),
+                ErrorKind::Invalid
+            );
+            let dotted = d.path().join(".").join(name);
+            assert_eq!(
+                kind(c.export_backup(dotted.to_str().unwrap().into())),
+                ErrorKind::Invalid
+            );
+        }
+        assert_eq!(c.state(), VaultState::Unlocked);
+        assert_eq!(names(&c), vec!["Keep"]);
+    }
+
+    #[test]
+    fn a_failing_pre_restore_snapshot_aborts_the_restore() {
+        let (d, c) = unlocked_test_core();
+        c.create_folder(None, "Old".into(), Position::End).unwrap();
+        let out = d.path().join("out.halobackup");
+        c.export_backup(out.to_str().unwrap().into()).unwrap();
+        c.create_folder(None, "New".into(), Position::End).unwrap();
+        std::fs::write(d.path().join("snapshots"), b"a file, not a folder").unwrap();
+        assert!(c.restore_backup(out.to_str().unwrap().into()).is_err());
+        assert_eq!(c.state(), VaultState::Unlocked);
+        assert_eq!(names(&c), vec!["New", "Old"]);
     }
 }

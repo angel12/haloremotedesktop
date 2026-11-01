@@ -9,12 +9,31 @@ use crate::{Store, StoreError};
 pub const SNAPSHOT_PREFIX: &str = "halo-snapshot-";
 const SNAPSHOT_SUFFIX: &str = ".sqlite";
 
+/// Tables each migration creates, indexed by schema version - 1.
+const SCHEMA_TABLES: &[&[&str]] = &[&["records", "outbox", "quarantine", "meta"]];
+
 impl Store {
     /// Copies the whole database (already-encrypted records, including what is
-    /// still in the WAL) to `path`, replacing any file there.
+    /// still in the WAL) to `path`, replacing any file there. The copy goes to
+    /// `<path>.partial` first and is renamed into place, so a failure never
+    /// damages an existing file at `path`.
     pub fn copy_to(&self, path: &Path) -> Result<(), StoreError> {
-        self.conn.backup(DatabaseName::Main, path, None)?;
-        Ok(())
+        let mut name = path
+            .file_name()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?
+            .to_os_string();
+        name.push(".partial");
+        let tmp = path.with_file_name(name);
+        let result = (|| -> Result<(), StoreError> {
+            self.conn.backup(DatabaseName::Main, &tmp, None)?;
+            fs::File::open(&tmp)?.sync_all()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() && tmp.is_file() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Copies the whole database (already-encrypted records) to `dir`.
@@ -31,26 +50,64 @@ impl Store {
     /// Replaces the contents of this open store with the backup at `source`.
     /// The source is validated first; on any rejection nothing changes.
     pub fn restore_from(&mut self, source: &Path) -> Result<(), StoreError> {
-        check_backup(source)?;
+        self.restore_from_with(source, MIGRATIONS)
+    }
+
+    pub(crate) fn restore_from_with(
+        &mut self,
+        source: &Path,
+        migrations: &[&str],
+    ) -> Result<(), StoreError> {
+        check_backup_with(source, migrations)?;
         self.conn.restore(
             DatabaseName::Main,
             source,
             None::<fn(rusqlite::backup::Progress)>,
         )?;
-        migrate(&mut self.conn, MIGRATIONS, None)
+        migrate(&mut self.conn, migrations, None)?;
+        self.after_restore()
     }
+
+    /// Runs after a restore, once the schema is current. Sync extends this:
+    /// re-stamp clocks, clear remote versions and engine state, and mark
+    /// records dirty, since the restored data no longer matches the server.
+    pub fn after_restore(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// The stamp of a snapshot file name (`YYYYMMDDTHHMMSSZ` plus any suffix),
+/// without the prefix and `.sqlite`.
+pub fn snapshot_stamp(path: &Path) -> Option<&str> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix(SNAPSHOT_PREFIX)?
+        .strip_suffix(SNAPSHOT_SUFFIX)
 }
 
 /// Validates `source` as a Halo backup without changing anything, and returns
 /// its stored vault header bytes.
 pub fn check_backup(source: &Path) -> Result<Vec<u8>, StoreError> {
+    check_backup_with(source, MIGRATIONS)
+}
+
+fn check_backup_with(source: &Path, migrations: &[&str]) -> Result<Vec<u8>, StoreError> {
     let not_a_backup = |_| StoreError::NotABackup;
-    let conn = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(not_a_backup)?;
+    // Read-only and immutable: no -wal or -shm appears next to the user's file.
+    let text = source.to_str().ok_or(StoreError::NotABackup)?;
+    let encoded = text
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23");
+    let conn = Connection::open_with_flags(
+        format!("file:{encoded}?immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(not_a_backup)?;
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(not_a_backup)?;
-    let supported = MIGRATIONS.len() as u32;
+    let supported = migrations.len() as u32;
     if version > supported {
         return Err(StoreError::TooNew {
             found: version,
@@ -59,6 +116,28 @@ pub fn check_backup(source: &Path) -> Result<Vec<u8>, StoreError> {
     }
     if version == 0 {
         return Err(StoreError::NotABackup);
+    }
+    let quick: String = conn
+        .pragma_query_value(None, "quick_check", |r| r.get(0))
+        .map_err(not_a_backup)?;
+    if quick != "ok" {
+        return Err(StoreError::NotABackup);
+    }
+    for table in SCHEMA_TABLES
+        .iter()
+        .take(version as usize)
+        .flat_map(|t| t.iter())
+    {
+        let found: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .map_err(not_a_backup)?;
+        if !found {
+            return Err(StoreError::NotABackup);
+        }
     }
     let header: Option<Vec<u8>> = conn
         .query_row(
@@ -92,6 +171,21 @@ pub fn list_snapshots(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
     }
     out.sort();
     Ok(out)
+}
+
+/// Deletes all but the newest `keep` plain daily snapshots (a 16-character
+/// stamp, no suffix); snapshots with a suffix such as `-pre-restore` are kept.
+pub fn prune_daily_snapshots(dir: &Path, keep: usize) -> Result<Vec<PathBuf>, StoreError> {
+    let daily: Vec<PathBuf> = list_snapshots(dir)?
+        .into_iter()
+        .filter(|p| snapshot_stamp(p).is_some_and(|s| s.len() == 16))
+        .collect();
+    let excess = daily.len().saturating_sub(keep);
+    let removed: Vec<PathBuf> = daily.into_iter().take(excess).collect();
+    for path in &removed {
+        fs::remove_file(path)?;
+    }
+    Ok(removed)
 }
 
 /// Deletes all but the newest `keep` snapshots; returns what was removed.
@@ -239,6 +333,152 @@ mod tests {
                 Err(StoreError::InvalidStamp(_))
             ));
         }
+    }
+
+    #[test]
+    fn daily_pruning_ignores_suffixed_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open_in_memory().unwrap();
+        s.snapshot_to(dir.path(), "20260101T000000Z-pre-restore")
+            .unwrap();
+        s.snapshot_to(dir.path(), "20260101T000000Z-presync")
+            .unwrap();
+        for day in 1..=9 {
+            s.snapshot_to(dir.path(), &format!("202610{day:02}T000000Z"))
+                .unwrap();
+        }
+        let removed = prune_daily_snapshots(dir.path(), 7).unwrap();
+        assert_eq!(removed.len(), 2);
+        let left = list_snapshots(dir.path()).unwrap();
+        assert_eq!(left.len(), 9);
+        assert!(left
+            .iter()
+            .any(|p| p.ends_with("halo-snapshot-20260101T000000Z-presync.sqlite")));
+        assert!(left
+            .iter()
+            .any(|p| p.ends_with("halo-snapshot-20260101T000000Z-pre-restore.sqlite")));
+        assert_eq!(
+            snapshot_stamp(&left[0]),
+            Some("20260101T000000Z-pre-restore")
+        );
+    }
+
+    #[test]
+    fn copy_to_failure_keeps_existing_target_and_leaves_no_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = header_store();
+        let target = dir.path().join("good.sqlite");
+        s.copy_to(&target).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        assert!(!dir.path().join("good.sqlite.partial").exists());
+        // The temp path is a directory, so the copy cannot be written there.
+        std::fs::create_dir(dir.path().join("good.sqlite.partial")).unwrap();
+        assert!(s.copy_to(&target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        // A target in a missing directory fails and leaves nothing behind.
+        let missing = dir.path().join("nope").join("x.sqlite");
+        assert!(s.copy_to(&missing).is_err());
+        assert!(!dir.path().join("nope").exists());
+    }
+
+    #[test]
+    fn partial_files_are_not_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path()
+                .join("halo-snapshot-20261001T000000Z.sqlite.partial"),
+            b"x",
+        )
+        .unwrap();
+        assert!(list_snapshots(dir.path()).unwrap().is_empty());
+        let s = Store::open_in_memory().unwrap();
+        s.snapshot_to(dir.path(), "20261002T000000Z").unwrap();
+        assert_eq!(list_snapshots(dir.path()).unwrap().len(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn check_backup_rejects_missing_tables_and_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_records = dir.path().join("norec.sqlite");
+        {
+            let c = Connection::open(&no_records).unwrap();
+            c.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB);
+                 INSERT INTO meta VALUES ('vault_header', x'01');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            check_backup(&no_records),
+            Err(StoreError::NotABackup)
+        ));
+
+        let good = dir.path().join("good.sqlite");
+        {
+            let mut s = Store::open(&good).unwrap();
+            s.meta_set("vault_header", b"h").unwrap();
+            for i in 0..200 {
+                let mut r = row();
+                r.envelope = vec![i as u8; 2000];
+                s.put_local(&r, 1).unwrap();
+            }
+            s.copy_to(&dir.path().join("full.sqlite")).unwrap();
+        }
+        let full = dir.path().join("full.sqlite");
+        assert!(check_backup(&full).is_ok());
+        let bytes = std::fs::read(&full).unwrap();
+
+        let truncated = dir.path().join("trunc.sqlite");
+        std::fs::write(&truncated, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(matches!(
+            check_backup(&truncated),
+            Err(StoreError::NotABackup)
+        ));
+
+        let corrupt = dir.path().join("corrupt.sqlite");
+        let mut damaged = bytes.clone();
+        for b in &mut damaged[8192..8192 + 4096] {
+            *b = 0xFF;
+        }
+        std::fs::write(&corrupt, damaged).unwrap();
+        assert!(matches!(
+            check_backup(&corrupt),
+            Err(StoreError::NotABackup)
+        ));
+    }
+
+    #[test]
+    fn check_backup_leaves_no_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("a.sqlite")).unwrap();
+        s.meta_set("vault_header", b"h").unwrap();
+        let out = dir.path().join("out.sqlite");
+        s.copy_to(&out).unwrap();
+        let before = std::fs::read_dir(dir.path()).unwrap().count();
+        check_backup(&out).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before);
+        assert!(!dir.path().join("out.sqlite-wal").exists());
+        assert!(!dir.path().join("out.sqlite-shm").exists());
+    }
+
+    #[test]
+    fn older_backup_is_migrated_after_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("v1.sqlite");
+        {
+            let mut s = Store::open(&src).unwrap();
+            s.meta_set("vault_header", b"h").unwrap();
+        }
+        let two = [MIGRATIONS[0], "CREATE TABLE extra (x INTEGER);"];
+        let mut live = Store::open_with(&dir.path().join("live.sqlite"), &two).unwrap();
+        live.restore_from_with(&src, &two).unwrap();
+        assert_eq!(live.schema_version().unwrap(), 2);
+        live.conn
+            .execute("INSERT INTO extra VALUES (1)", [])
+            .unwrap();
+        assert_eq!(live.meta_get("vault_header").unwrap(), Some(b"h".to_vec()));
     }
 
     #[test]
