@@ -562,3 +562,29 @@ extension MetalSessionView: MTKViewDelegate {
         onDraw?(self)
     }
 }
+
+extension MetalSessionView {
+    /// The drawable's size once the view is in a window and laid out. Before
+    /// that it's the view's window's content area, or failing that the
+    /// screen's; FitWindow corrects it once the view has a size.
+    var space: DisplaySpace {
+        #if os(macOS)
+        let screen = window?.screen ?? NSScreen.main
+        let scale = window?.backingScaleFactor ?? screen?.backingScaleFactor ?? 1
+        let points = window?.contentLayoutRect.size ?? screen?.visibleFrame.size ?? bounds.size
+        let screenPoints = screen?.frame.size ?? points
+        #else
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = window?.windowScene ?? scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let screen = scene?.screen
+        let scale = screen?.scale ?? max(traitCollection.displayScale, 1)
+        let points = scene?.keyWindow?.bounds.size ?? screen?.bounds.size ?? bounds.size
+        let screenPoints = screen?.bounds.size ?? points
+        #endif
+        let laidOut = window != nil && drawableSize.width >= 1 && drawableSize.height >= 1
+        return DisplaySpace(
+            view: laidOut ? drawableSize : CGSize(width: points.width * scale, height: points.height * scale),
+            screen: CGSize(width: screenPoints.width * scale, height: screenPoints.height * scale),
+            pointScale: scale)
+    }
+}

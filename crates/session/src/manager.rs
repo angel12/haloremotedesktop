@@ -4,7 +4,9 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, watch};
 
 use crate::driver::Driver;
-use crate::events::{CloseReason, CredentialAnswer, InputEvent, SessionEvent, TermSize};
+use crate::events::{
+    CloseReason, CredentialAnswer, InputEvent, RemoteSize, SessionEvent, TermSize,
+};
 use crate::machine::{run, Command, Shared};
 use crate::prompts::Prompts;
 use crate::queue::EventQueue;
@@ -114,9 +116,10 @@ impl SessionHandle {
         let _ = self.cmds.send(Command::Clipboard(text));
     }
 
-    /// Asks the remote desktop for this size in pixels; asked again after a reconnect.
-    pub fn request_size(&self, width: u32, height: u32) {
-        let _ = self.cmds.send(Command::RequestSize(width, height));
+    /// Asks the remote desktop for this size in pixels (and scale, for RDP);
+    /// asked again after a reconnect.
+    pub fn request_size(&self, size: RemoteSize) {
+        let _ = self.cmds.send(Command::RequestSize(size));
     }
 
     /// Skips the current wait between reconnect attempts.

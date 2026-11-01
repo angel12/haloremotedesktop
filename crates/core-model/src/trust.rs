@@ -96,6 +96,50 @@ impl InsecureAck {
     }
 }
 
+/// A server's TLS certificate the user has trusted (RDP), keyed by `(host, port)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedCert {
+    pub id: Uuid,
+    /// Normalized with [`KnownHost::normalize_host`].
+    pub host: String,
+    pub port: u16,
+    pub protocol: Protocol,
+    /// SHA-256 of the leaf certificate's DER, as uppercase hex pairs joined by colons.
+    pub sha256: String,
+    /// The certificate's subject, for the "changed" prompt.
+    pub subject: String,
+    /// When the certificate expires, in Unix milliseconds.
+    pub not_after_ms: i64,
+    pub added_at_ms: i64,
+}
+
+impl PinnedCert {
+    pub fn new(
+        host: &str,
+        port: u16,
+        protocol: Protocol,
+        sha256: impl Into<String>,
+        subject: impl Into<String>,
+        not_after_ms: i64,
+        added_at_ms: i64,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            host: KnownHost::normalize_host(host),
+            port,
+            protocol,
+            sha256: sha256.into(),
+            subject: subject.into(),
+            not_after_ms,
+            added_at_ms,
+        }
+    }
+
+    pub fn matches(&self, host: &str, port: u16) -> bool {
+        self.port == port && self.host == KnownHost::normalize_host(host)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +187,15 @@ mod tests {
         let json = serde_json::to_string(&a).unwrap();
         assert!(json.contains("\"kind\":\"unencrypted\""), "{json}");
         assert_eq!(serde_json::from_str::<InsecureAck>(&json).unwrap(), a);
+    }
+
+    #[test]
+    fn pinned_certs_match_on_normalized_host_and_port() {
+        let c = PinnedCert::new(" PC01 ", 3389, Protocol::Rdp, "AB:CD", "CN=pc01", 9, 1);
+        assert_eq!(c.host, "pc01");
+        assert!(c.matches("pc01", 3389));
+        assert!(!c.matches("pc01", 3390));
+        let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<PinnedCert>(&json).unwrap(), c);
     }
 }

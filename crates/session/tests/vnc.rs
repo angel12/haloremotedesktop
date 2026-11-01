@@ -8,7 +8,7 @@ use halo_framebuffer::Framebuffer;
 use halo_proto_vnc::messages::{SEC_ARD, SEC_NONE, SEC_VNC};
 use halo_session::{
     CloseReason, CredentialAnswer, CredentialPromptKind, EnvError, InputEvent, InsecureKind,
-    MouseButton, PromptReason, SaveOffer, SessionEvent, SessionHandle, SessionManager,
+    MouseButton, PromptReason, RemoteSize, SaveOffer, SessionEvent, SessionHandle, SessionManager,
     SessionState, TermSize, VncCredential, VncDriver, VncEnvironment, VncKind, VncSignIn,
     VncTarget,
 };
@@ -407,7 +407,11 @@ async fn view_only_sends_nothing() {
     });
     h.input(InputEvent::PointerMove { x: 1, y: 1 });
     h.send_clipboard("secret".into());
-    h.request_size(640, 480);
+    h.request_size(RemoteSize {
+        width: 640,
+        height: 480,
+        scale_percent: 100,
+    });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let log = server.log();
     assert!(log.keys.is_empty() && log.pointer.is_empty() && log.cut_text.is_empty());
@@ -472,7 +476,11 @@ async fn resize_and_reconnect_keep_the_framebuffer() {
         }
     );
     let epoch = fb.epoch();
-    h.request_size(640, 480);
+    h.request_size(RemoteSize {
+        width: 640,
+        height: 480,
+        scale_percent: 100,
+    });
     assert_eq!(
         next_interesting(&h).await,
         SessionEvent::DesktopResized {

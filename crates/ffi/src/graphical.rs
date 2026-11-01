@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::error::HaloError;
 use crate::halo_core::{ChangeSet, HaloCore};
+use crate::rdp::{resolve_rdp, RdpEnv};
 use crate::session::{
     env_error, host_of, is_password, openable, own_credential, save_typed, CredentialAnswer,
     SessionEvent,
@@ -77,18 +78,64 @@ impl From<InputEvent> for hs::InputEvent {
     }
 }
 
-/// One open VNC or Screen Sharing session. Dropping it closes the connection.
+/// How the app opens a graphical session: the view's size in pixels and the
+/// remote scale it wants (RDP), and the hardware keyboard's layout as a
+/// BCP-47 tag. VNC and Screen Sharing ignore all of it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GraphicalOpen {
+    pub width: u32,
+    pub height: u32,
+    pub scale_percent: u32,
+    pub keyboard_layout: String,
+}
+
+/// One block of 16-bit interleaved PCM from the remote computer (RDP).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AudioChunk {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub pcm: Vec<u8>,
+}
+
+/// One open RDP, VNC or Screen Sharing session. Dropping it closes the connection.
 #[derive(uniffi::Object)]
 pub struct GraphicalSession {
     handle: hs::SessionHandle,
     fb: Arc<Framebuffer>,
+    /// RDP only: sound waiting for the app.
+    audio: Option<Arc<hs::AudioQueue>>,
+}
+
+impl Drop for GraphicalSession {
+    fn drop(&mut self) {
+        if let Some(audio) = &self.audio {
+            audio.close();
+        }
+    }
 }
 
 #[uniffi::export]
 impl GraphicalSession {
     /// The next event. After `Closed`, returns `Closed` again forever.
     pub async fn next_event(&self) -> SessionEvent {
-        self.handle.next_event().await.into()
+        let event = self.handle.next_event().await;
+        if matches!(event, hs::SessionEvent::Closed(_)) {
+            if let Some(audio) = &self.audio {
+                audio.close();
+            }
+        }
+        event.into()
+    }
+
+    /// The next block of sound (RDP with audio playing here). `None` once
+    /// the session has closed, and always for VNC and Screen Sharing.
+    pub async fn next_audio(&self) -> Option<AudioChunk> {
+        let audio = self.audio.as_ref()?;
+        audio.next().await.map(|c| AudioChunk {
+            sample_rate: c.sample_rate,
+            channels: c.channels,
+            pcm: c.pcm,
+        })
     }
 
     /// Answers a trust or insecure-connection prompt.
@@ -115,6 +162,9 @@ impl GraphicalSession {
 
     pub fn close(&self) {
         self.handle.close();
+        if let Some(audio) = &self.audio {
+            audio.close();
+        }
     }
 
     pub fn input(&self, event: InputEvent) {
@@ -125,9 +175,14 @@ impl GraphicalSession {
         self.handle.send_clipboard(text);
     }
 
-    /// Asks the remote desktop for this size in pixels (if it supports it).
-    pub fn request_size(&self, width: u32, height: u32) {
-        self.handle.request_size(width, height);
+    /// Asks the remote desktop for this size in pixels (if it supports it),
+    /// with Windows' scale in percent (RDP; VNC ignores it).
+    pub fn request_size(&self, width: u32, height: u32, scale_percent: u32) {
+        self.handle.request_size(hs::RemoteSize {
+            width,
+            height,
+            scale_percent,
+        });
     }
 
     /// An owned `HaloFbHandle *` for `halo_fb_lock` and friends. Each call
@@ -289,30 +344,62 @@ impl VncEnvironment for GraphicalEnv {
 
 #[uniffi::export]
 impl HaloCore {
-    /// Opens a VNC or Screen Sharing connection by its endpoint id. The first
-    /// event is `State { Connecting }`; `DesktopResized` follows sign-in.
+    /// Opens an RDP, VNC or Screen Sharing connection by its endpoint id.
+    /// The first event is `State { Connecting }`; `DesktopResized` follows
+    /// sign-in. `view` sets RDP's first desktop size, scale and keyboard.
     pub fn open_graphical(
         self: Arc<Self>,
         endpoint_id: String,
+        view: GraphicalOpen,
     ) -> Result<Arc<GraphicalSession>, HaloError> {
         let endpoint = parse_id(&endpoint_id)?;
         let (host, protocol) = self.read(|tree, creds| {
             let host = host_of(tree, endpoint).ok_or_else(HaloError::not_found)?;
+            if let EffectiveSettings::Rdp(_) = openable(tree, host, endpoint)?.0.settings {
+                resolve_rdp(tree, creds, host, endpoint)?;
+                return Ok((host, Protocol::Rdp));
+            }
             let (_, protocol) = resolve_target(tree, creds, host, endpoint)?;
             Ok((host, protocol))
         })?;
+        let fb = Arc::new(Framebuffer::new(1, 1));
+        let manager = self.session_manager()?;
+        if protocol == Protocol::Rdp {
+            let env = Arc::new(RdpEnv {
+                core: Arc::downgrade(&self),
+                host,
+                endpoint,
+            });
+            let audio = Arc::new(hs::AudioQueue::default());
+            let open = hs::RdpOpen {
+                size: hs::RemoteSize {
+                    width: view.width,
+                    height: view.height,
+                    scale_percent: view.scale_percent,
+                },
+                keyboard: view.keyboard_layout,
+            };
+            let driver = hs::RdpDriver::new(env, fb.clone(), audio.clone(), open);
+            // The terminal size is unused by graphical drivers.
+            let handle = manager.open(driver, hs::TermSize::DEFAULT);
+            return Ok(Arc::new(GraphicalSession {
+                handle,
+                fb,
+                audio: Some(audio),
+            }));
+        }
         let env = Arc::new(GraphicalEnv {
             core: Arc::downgrade(&self),
             host,
             endpoint,
             protocol,
         });
-        let fb = Arc::new(Framebuffer::new(1, 1));
-        let handle = self
-            .session_manager()?
-            // The size is unused by the graphical driver.
-            .open(hs::VncDriver::new(env, fb.clone()), hs::TermSize::DEFAULT);
-        Ok(Arc::new(GraphicalSession { handle, fb }))
+        let handle = manager.open(hs::VncDriver::new(env, fb.clone()), hs::TermSize::DEFAULT);
+        Ok(Arc::new(GraphicalSession {
+            handle,
+            fb,
+            audio: None,
+        }))
     }
 }
 
@@ -356,6 +443,15 @@ mod tests {
         .unwrap()
     }
 
+    fn view() -> GraphicalOpen {
+        GraphicalOpen {
+            width: 640,
+            height: 480,
+            scale_percent: 100,
+            keyboard_layout: "en-US".into(),
+        }
+    }
+
     async fn next(s: &GraphicalSession) -> SessionEvent {
         loop {
             match tokio::time::timeout(Duration::from_secs(10), s.next_event())
@@ -375,7 +471,11 @@ mod tests {
     fn open_graphical_refuses_other_protocols() {
         let (_d, core) = unlocked_test_core();
         let (_, ssh) = add_host(&core, 22, Protocol::Ssh, None);
-        let err = core.clone().open_graphical(ssh.to_string()).err().unwrap();
+        let err = core
+            .clone()
+            .open_graphical(ssh.to_string(), view())
+            .err()
+            .unwrap();
         assert_eq!(err.kind(), ErrorKind::Invalid);
         let (_, vnc) = add_host(&core, 5900, Protocol::Vnc, None);
         let err = core
@@ -400,7 +500,10 @@ mod tests {
             },
         };
         let (_, endpoint) = add_host(&core, server.port(), Protocol::ScreenSharing, Some(saved));
-        let s = core.clone().open_graphical(endpoint.to_string()).unwrap();
+        let s = core
+            .clone()
+            .open_graphical(endpoint.to_string(), view())
+            .unwrap();
 
         let SessionEvent::InsecurePrompt {
             prompt_id, kind, ..
@@ -486,7 +589,10 @@ mod tests {
             .map_err(HaloError::from_repo)
         })
         .unwrap();
-        let s = core.clone().open_graphical(endpoint.to_string()).unwrap();
+        let s = core
+            .clone()
+            .open_graphical(endpoint.to_string(), view())
+            .unwrap();
         let SessionEvent::CredentialPrompt {
             prompt_id, kind, ..
         } = next(&s).await
@@ -527,6 +633,96 @@ mod tests {
             .unwrap();
         assert_eq!(name, "Password for 127.0.0.1");
         assert_eq!(pw, "halotest");
+        s.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rdp_end_to_end_pins_the_certificate_and_plays_sound() {
+        use halo_rdp_testserver::{TestRdpConfig, TestRdpServer, PASSWORD, USER};
+        let server = TestRdpServer::start(TestRdpConfig::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let saved = Credential {
+            id: Uuid::new_v4(),
+            name: "pc".into(),
+            username: USER.into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new(PASSWORD),
+            },
+        };
+        let (_, endpoint) = add_host(&core, server.port(), Protocol::Rdp, Some(saved));
+        let s = core
+            .clone()
+            .open_graphical(endpoint.to_string(), view())
+            .unwrap();
+
+        let SessionEvent::CertificatePrompt {
+            prompt_id,
+            kind,
+            subject,
+            ..
+        } = next(&s).await
+        else {
+            panic!("expected the certificate prompt");
+        };
+        assert_eq!(kind, crate::session::CertificateKind::New);
+        assert_eq!(subject, "CN=test-rdpd");
+        s.answer_trust(prompt_id, true);
+        assert_eq!(
+            next(&s).await,
+            SessionEvent::State {
+                state: SessionState::Connected
+            }
+        );
+        assert_eq!(
+            next(&s).await,
+            SessionEvent::DesktopResized {
+                width: 640,
+                height: 480
+            }
+        );
+        let pin = core
+            .with_repo(|repo, now| {
+                repo.find_pinned_cert("127.0.0.1", server.port(), now)
+                    .map_err(HaloError::from_repo)
+            })
+            .unwrap()
+            .expect("the certificate is pinned");
+        assert_eq!(pin.protocol, Protocol::Rdp);
+        assert_eq!(pin.subject, "CN=test-rdpd");
+
+        let chunk = tokio::time::timeout(Duration::from_secs(10), s.next_audio())
+            .await
+            .unwrap()
+            .expect("sound plays here by default");
+        assert_eq!((chunk.channels, chunk.sample_rate), (2, 44_100));
+
+        s.request_size(800, 600, 150);
+        loop {
+            if let SessionEvent::DesktopResized { width, height } = next(&s).await {
+                assert_eq!((width, height), (800, 600));
+                break;
+            }
+        }
+        assert_eq!(server.log().layouts, vec![(800, 600, Some(150))]);
+
+        s.close();
+        while tokio::time::timeout(Duration::from_secs(10), s.next_audio())
+            .await
+            .unwrap()
+            .is_some()
+        {}
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn vnc_has_no_sound() {
+        let (_d, core) = unlocked_test_core();
+        let (_, endpoint) = add_host(&core, 1, Protocol::Vnc, None);
+        let s = core
+            .clone()
+            .open_graphical(endpoint.to_string(), view())
+            .unwrap();
+        assert_eq!(s.next_audio().await, None);
         s.close();
     }
 

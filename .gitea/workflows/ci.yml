@@ -15,6 +15,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Golden-frame recordings: record a test-server session and replay it.
+      - run: cargo clippy -p halo-proto-rdp --all-targets --features capture -- -D warnings
+      - run: cargo test -p halo-proto-rdp --features capture --test capture
 
   apple:
     needs: rust
@@ -42,22 +45,26 @@ jobs:
           key: apple-${{ hashFiles('Cargo.lock') }}
       - name: Build XCFramework
         run: scripts/build-xcframework.sh
-      - name: Build test-sshd and test-vncd
+      - name: Build test-sshd, test-vncd and test-rdpd
         run: |
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-          cargo build --locked -p halo-ssh-testserver --bin test-sshd -p halo-vnc-testserver --bin test-vncd
-      - name: Start test-sshd and test-vncd
+          cargo build --locked -p halo-ssh-testserver --bin test-sshd -p halo-vnc-testserver --bin test-vncd \
+            -p halo-rdp-testserver --bin test-rdpd
+      - name: Start test-sshd, test-vncd and test-rdpd
         # UI and session tests sign in to them (the simulator shares this network): test-sshd on
-        # 127.0.0.1:2222, test-vncd on 127.0.0.1:5959 with the log the UI tests read on 5960.
+        # 127.0.0.1:2222, test-vncd on 127.0.0.1:5959 with the log the UI tests read on 5960, and
+        # test-rdpd on 127.0.0.1:3390 with its log on 3391 (3392 rotates its certificate, so don't probe it).
         run: |
           mkdir -p build
           nohup target/debug/test-sshd --port 2222 > build/test-sshd.log 2>&1 &
           nohup target/debug/test-vncd --port 5959 > build/test-vncd.log 2>&1 &
+          nohup target/debug/test-rdpd --port 3390 > build/test-rdpd.log 2>&1 &
           for i in $(seq 1 40); do
-            nc -z 127.0.0.1 2222 && nc -z 127.0.0.1 5959 && nc -z 127.0.0.1 5960 && exit 0
+            nc -z 127.0.0.1 2222 && nc -z 127.0.0.1 5959 && nc -z 127.0.0.1 5960 \
+              && nc -z 127.0.0.1 3390 && nc -z 127.0.0.1 3391 && exit 0
             sleep 0.5
           done
-          cat build/test-sshd.log build/test-vncd.log; exit 1
+          cat build/test-sshd.log build/test-vncd.log build/test-rdpd.log; exit 1
       - name: Metal Toolchain
         # SwiftTerm compiles a Metal shader. Since Xcode 26 the Metal toolchain is a separate
         # download; install it once on this runner if it's missing.
@@ -84,6 +91,7 @@ jobs:
         run: |
           pkill -f "test-sshd --port 2222" || true
           pkill -f "test-vncd --port 5959" || true
+          pkill -f "test-rdpd --port 3390" || true
       - uses: actions/upload-artifact@v3
         if: failure()
         with:

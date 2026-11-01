@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use halo_session::{
     CloseReason, ConnectCtx, ConnectError, Driver, InputEvent, MouseButton, NetworkKind, ReadEvent,
-    Reader, SessionEvent, SessionHandle, SessionManager, SessionState, TermSize, TrustKind,
-    TrustRequest, Writer,
+    Reader, RemoteSize, SessionEvent, SessionHandle, SessionManager, SessionState, TermSize,
+    TrustKind, TrustRequest, Writer,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{timeout, Instant};
@@ -79,8 +79,11 @@ impl Driver for Fake {
         ctx: ConnectCtx<'_>,
     ) -> Result<(FakeReader, FakeWriter), ConnectError> {
         let w = self.0.clone();
+        let wanted = ctx.wanted.map_or(String::new(), |s| {
+            format!(" wanted={}x{}@{}", s.width, s.height, s.scale_percent)
+        });
         w.log.lock().unwrap().push(format!(
-            "connect {}x{} reconnect={}",
+            "connect {}x{} reconnect={}{wanted}",
             ctx.size.cols, ctx.size.rows, ctx.reconnect
         ));
         // An empty script keeps failing, like an unreachable server.
@@ -160,12 +163,11 @@ impl Writer for FakeWriter {
         self.0.log.lock().unwrap().push(format!("clipboard {text}"));
     }
 
-    async fn request_size(&mut self, width: u32, height: u32) {
-        self.0
-            .log
-            .lock()
-            .unwrap()
-            .push(format!("size {width}x{height}"));
+    async fn request_size(&mut self, size: RemoteSize) {
+        self.0.log.lock().unwrap().push(format!(
+            "size {}x{}@{}",
+            size.width, size.height, size.scale_percent
+        ));
     }
 }
 
@@ -255,6 +257,25 @@ async fn a_first_failure_closes_without_retrying() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_remote_desktop_ending_the_session_closes_with_its_reason() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok, Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::Ended(Some("You signed out of Windows.".into())));
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::RemoteClosed {
+            exit_status: None,
+            message: Some("You signed out of Windows.".into()),
+        })
+    );
+    settle().await;
+    assert_eq!(world.connects(), 1, "no reconnect");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_clean_remote_exit_does_not_reconnect() {
     let m = manager();
     let world = World::new(&[Attempt::Ok]);
@@ -265,7 +286,8 @@ async fn a_clean_remote_exit_does_not_reconnect() {
     assert_eq!(
         next_state(&h).await,
         SessionEvent::Closed(CloseReason::RemoteClosed {
-            exit_status: Some(3)
+            exit_status: Some(3),
+            message: None,
         })
     );
     settle().await;
@@ -660,14 +682,18 @@ async fn graphical_input_and_events_are_relayed() {
         down: true,
     });
     h.send_clipboard("copied".into());
-    h.request_size(1280, 800);
+    h.request_size(RemoteSize {
+        width: 1280,
+        height: 800,
+        scale_percent: 100,
+    });
     settle().await;
     assert_eq!(
         world.log()[1..],
         [
             "input Button { button: Left, down: true }",
             "clipboard copied",
-            "size 1280x800",
+            "size 1280x800@100",
         ]
     );
 }
@@ -678,7 +704,11 @@ async fn the_requested_size_is_asked_again_after_a_reconnect() {
     let world = World::new(&[Attempt::Ok, Attempt::Ok]);
     let h = open(&m, &world);
     // Asked before the first connection is up: sent once it is.
-    h.request_size(800, 600);
+    h.request_size(RemoteSize {
+        width: 800,
+        height: 600,
+        scale_percent: 100,
+    });
     assert_eq!(next_state(&h).await, connecting());
     assert_eq!(next_state(&h).await, connected());
     world.feed(ReadEvent::Lost);
@@ -686,7 +716,11 @@ async fn the_requested_size_is_asked_again_after_a_reconnect() {
         next_state(&h).await,
         SessionEvent::State(SessionState::Reconnecting { .. })
     ));
-    h.request_size(1024, 768);
+    h.request_size(RemoteSize {
+        width: 1024,
+        height: 768,
+        scale_percent: 100,
+    });
     assert!(matches!(
         next_state(&h).await,
         SessionEvent::Reconnected { .. }
@@ -695,10 +729,11 @@ async fn the_requested_size_is_asked_again_after_a_reconnect() {
     assert_eq!(
         world.log(),
         vec![
+            // The first attempt started before the request was read.
             "connect 80x24 reconnect=false",
-            "size 800x600",
-            "connect 80x24 reconnect=true",
-            "size 1024x768",
+            "size 800x600@100",
+            "connect 80x24 reconnect=true wanted=1024x768@100",
+            "size 1024x768@100",
         ]
     );
 }

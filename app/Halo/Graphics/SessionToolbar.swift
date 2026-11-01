@@ -4,14 +4,15 @@ import AppKit
 #endif
 
 /// The graphical session's controls: display mode (with Save as Connection
-/// Default), Send Keys, Paste to Remote, the keyboard and trackpad/touch
-/// buttons (iOS), full screen and the view-only lock. A view-only session
-/// gets no input controls.
+/// Default), RDP's display scaling, Send Keys, Paste to Remote, the keyboard
+/// and trackpad/touch buttons (iOS), full screen and the view-only lock. A
+/// view-only session gets no input controls.
 struct SessionToolbarItems: View {
     let tab: SessionTab
 
     var body: some View {
         DisplayModeMenu(tab: tab)
+        if tab.endpointProtocol == .rdp { DisplayScalingMenu(tab: tab) }
         if !tab.viewOnly {
             SendKeysMenu(tab: tab)
             if tab.sendsClipboard { PasteToRemoteButton(tab: tab) }
@@ -31,13 +32,14 @@ struct SessionToolbarItems: View {
     }
 }
 
-/// Shortcuts the local system keeps for itself, sent to the remote.
+/// Shortcuts the local system keeps for itself, sent to the remote: Windows
+/// shortcuts on RDP tabs.
 struct SendKeysMenu: View {
     let tab: SessionTab
 
     var body: some View {
         Menu {
-            ForEach(KeyCombo.sendKeys) { combo in
+            ForEach(KeyCombo.sendKeys(for: tab.endpointProtocol)) { combo in
                 Button(combo.title) { tab.graphics?.send(combo) }
             }
             Menu("Function Keys") {
@@ -123,6 +125,51 @@ struct DisplayModeMenu: View {
         }
         .accessibilityValue(tab.displayMode.title)
         .accessibilityIdentifier("displayMode")
+    }
+}
+
+/// RDP: the scale Windows draws at, or Low resolution. With FitWindow in
+/// Smart sizing it applies at once; in Actual size when Smart sizing is
+/// chosen or on the next connection; with Fixed or MatchDisplay on the next connection.
+struct DisplayScalingMenu: View {
+    @Environment(SessionStore.self) private var sessions
+    @Environment(LibraryStore.self) private var library
+    @Bindable var tab: SessionTab
+
+    /// The menu's choices, plus another percentage the connection's setting chose.
+    private var choices: [DisplayScaling] {
+        let menu = DisplayScaling.menu
+        return menu.contains(tab.displayScaling) ? menu : menu + [tab.displayScaling]
+    }
+
+    /// When a change doesn't apply at once. `followsView` isn't observable:
+    /// it reflects the settings read at the last connect.
+    private var waitNote: String? {
+        guard let graphics = tab.graphics else { return nil }
+        if !graphics.followsView { return "Applies the next time you connect" }
+        return tab.displayMode == .smartSizing ? nil : "Applies in Smart Sizing or the next time you connect"
+    }
+
+    var body: some View {
+        Menu {
+            Picker("Display Scaling", selection: $tab.displayScaling) {
+                ForEach(choices) { scaling in
+                    Text(scaling.title).tag(scaling)
+                }
+            }
+            .pickerStyle(.inline)
+            if let waitNote {
+                Text(waitNote)
+            }
+            Divider()
+            Button("Save as Connection Default") { sessions.saveDisplayScalingAsDefault(tab, library: library) }
+                .accessibilityIdentifier("saveScalingDefault")
+        } label: {
+            Label("Display Scaling", systemImage: "textformat.size")
+        }
+        .help("Display Scaling")
+        .accessibilityValue(tab.displayScaling.title)
+        .accessibilityIdentifier("displayScaling")
     }
 }
 

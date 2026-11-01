@@ -69,11 +69,153 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(f.sessions.selectedId, f.sessions.tabs[1].id)
     }
 
-    func testRemoteDesktopDoesntConnectYet() async throws {
+    func testARemoteDesktopTabConnectsWithItsSettings() async throws {
         let f = try await fixture()
-        let (host, endpoint) = try computer("rdp", port: 3389, protocol: .rdp, in: f)
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
+        f.library.setField(target, key: "rdp.dpi_scale", input: .set(value: .choice(id: "150")))
+        f.library.setField(target, key: "rdp.clipboard", input: .set(value: .bool(value: false)))
+        XCTAssertTrue(SessionStore.canConnect(endpoint))
+        XCTAssertTrue(SessionStore.isGraphical(.rdp))
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
-        XCTAssertTrue(f.sessions.tabs.isEmpty)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertEqual(tab.title, "pc01 · Remote Desktop")
+        XCTAssertNotNil(tab.graphics)
+        XCTAssertNil(tab.terminal)
+        XCTAssertEqual(tab.displayScaling, .percent(150))
+        XCTAssertEqual(tab.graphics?.displayScaling, .percent(150))
+        XCTAssertFalse(tab.sendsClipboard)
+        XCTAssertFalse(tab.viewOnly)
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
+
+        // The tab's own choice outlives the setting when it connects again.
+        tab.displayScaling = .lowResolution
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertEqual(tab.graphics?.displayScaling, .lowResolution)
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+    }
+
+    func testARemoteDesktopTabWaitsForItsViewBeforeConnecting() async throws {
+        let f = try await fixture()
+        f.sessions.layoutWait = .seconds(30)
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertEqual(tab.phase, .connecting)
+        XCTAssertNil(tab.session, "no session before the view has a size")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(tab.session)
+        tab.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
+        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)), "it connected once the view had a size")
+        // Now laid out, Reconnect connects at once.
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertNotNil(tab.session)
+        // Closing a tab that's still waiting drops its connect.
+        let (other, rdp) = try computer("pc02", port: 9, protocol: .rdp, in: f)
+        f.sessions.open(host: other, endpoint: rdp, library: f.library)
+        let waiting = try XCTUnwrap(f.sessions.selected)
+        f.sessions.close(waiting)
+        waiting.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(waiting.session)
+        XCTAssertEqual(waiting.phase, .connecting, "nothing connected, so nothing changed")
+        // VNC doesn't wait.
+        let (mac, vnc) = try computer("mac", port: 9, protocol: .vnc, in: f)
+        f.sessions.open(host: mac, endpoint: vnc, library: f.library)
+        XCTAssertNotNil(f.sessions.selected?.session)
+    }
+
+    /// Sound starts with the session that connects, once, however often
+    /// Connect was asked while the tab waited for its layout; only with
+    /// "Play on this device".
+    func testAWaitingRemoteDesktopTabStartsItsSoundOnce() async throws {
+        let f = try await fixture()
+        f.sessions.layoutWait = .seconds(30)
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertNotNil(tab.audio)
+        XCTAssertFalse(tab.readsAudio, "no sound before the session")
+        f.sessions.connect(tab, library: f.library)
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertEqual(tab.audioStarts, 0)
+        tab.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
+        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
+        XCTAssertEqual(tab.audioStarts, 1, "one session, one reader")
+        XCTAssertFalse(tab.readsAudio, "a closed session's sound stops")
+
+        // Reconnecting reads the new session's sound; "Off" reads none.
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertTrue(tab.readsAudio)
+        XCTAssertEqual(tab.audioStarts, 2)
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).playsSound, true)
+        f.library.setField(target, key: "rdp.audio", input: .set(value: .choice(id: "off")))
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).playsSound, false)
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertFalse(tab.readsAudio)
+        XCTAssertEqual(tab.audioStarts, 2)
+        XCTAssertFalse(GraphicalSettings.standard.playsSound, "VNC has no sound")
+        let (mac, vnc) = try computer("mac", port: 9, protocol: .vnc, in: f)
+        f.sessions.open(host: mac, endpoint: vnc, library: f.library)
+        XCTAssertNil(f.sessions.selected?.audio)
+    }
+
+    /// Only the selected tab's view is in a window, so a laid-out tab that
+    /// connects again from elsewhere starts at its last size, not the screen's.
+    func testALaidOutRemoteDesktopTabReconnectsAtItsLastSize() async throws {
+        let f = try await fixture()
+        f.sessions.layoutWait = .seconds(30)
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        let graphics = try XCTUnwrap(tab.graphics)
+        graphics.viewResized(pixels: CGSize(width: 1000, height: 700))
+        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
+        // Off screen, the view has no window: its space falls back.
+        graphics.space = { DisplaySpace(view: .zero, screen: CGSize(width: 3024, height: 1964), pointScale: 2) }
+        let (other, ssh) = try computer("other", port: 9, in: f)
+        f.sessions.open(host: other, endpoint: ssh, library: f.library)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        XCTAssertNotNil(tab.session, "a laid-out tab doesn't wait")
+        let open = try XCTUnwrap(f.sessions.lastGraphicalOpen)
+        XCTAssertEqual([open.width, open.height, open.scalePercent], [1000, 700, 200],
+                       "the laid-out view's size, at the space's scale")
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+    }
+
+    /// The `GraphicalOpen` a connecting tab sends, for each resolution and scaling.
+    func testTheGraphicalOpenFollowsTheSettings() {
+        let space = DisplaySpace(view: CGSize(width: 2000, height: 1200), screen: CGSize(width: 3024, height: 1964),
+                                 pointScale: 2)
+        func open(_ resolution: RdpResolution, _ scaling: DisplayScaling, layout: String = "auto") -> GraphicalOpen {
+            var settings = GraphicalSettings.standard
+            settings.rdp = RdpDisplay(resolution: resolution, scaling: scaling)
+            settings.keyboardLayout = layout
+            return SessionStore.graphicalOpen(settings: settings, space: space) { "de-CH" }
+        }
+        let fixed = RdpResolution.fixed(width: 1280, height: 720)
+        let cases: [(RdpResolution, DisplayScaling, UInt32, UInt32, UInt32)] = [
+            (.fitWindow, .auto, 2000, 1200, 200), (.fitWindow, .percent(150), 2000, 1200, 150),
+            (.fitWindow, .lowResolution, 1000, 600, 100),
+            (.matchDisplay, .auto, 3024, 1964, 200), (.matchDisplay, .percent(125), 3024, 1964, 125),
+            (.matchDisplay, .lowResolution, 1512, 982, 100),
+            (fixed, .auto, 1280, 720, 100), (fixed, .percent(200), 1280, 720, 200),
+            (fixed, .lowResolution, 1280, 720, 100),
+        ]
+        for (resolution, scaling, width, height, scale) in cases {
+            XCTAssertEqual(open(resolution, scaling),
+                           GraphicalOpen(width: width, height: height, scalePercent: scale, keyboardLayout: "de-CH"),
+                           "\(resolution) \(scaling)")
+        }
+        XCTAssertEqual(open(.fitWindow, .auto, layout: "fr-FR").keyboardLayout, "fr-FR", "the setting, unless auto")
+        XCTAssertEqual(SessionStore.graphicalOpen(settings: .standard, space: space) { "de-CH" }, .ignored,
+                       "VNC and Screen Sharing")
     }
 
     func testAVNCTabAsksAboutEncryptionFirst() async throws {
@@ -180,10 +322,32 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertTrue(tab.sendsClipboard, "the clipboard setting is on by default")
         XCTAssertEqual(tab.displayMode, .smartSizing)
         tab.displayMode = .actualSize
-        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .smartSizing,
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .vnc).scaling, .smartSizing,
                        "changing the mode alone doesn't save it")
         f.sessions.saveDisplayModeAsDefault(tab, library: f.library)
-        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target)).scaling, .actualSize)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .vnc).scaling, .actualSize)
+    }
+
+    func testRemoteDesktopScalingAndDisplayModeCanBecomeTheConnectionsDefaults() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)
+        let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertEqual(tab.displayScaling, .auto)
+        XCTAssertEqual(tab.graphics?.followsView, true, "Fit window is the built-in default")
+        tab.displayScaling = .percent(200)
+        XCTAssertEqual(tab.graphics?.displayScaling, .percent(200))
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).rdp?.scaling, .auto,
+                       "changing the scaling alone doesn't save it")
+        f.sessions.saveDisplayScalingAsDefault(tab, library: f.library)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).rdp?.scaling, .percent(200))
+        tab.displayScaling = .lowResolution
+        f.sessions.saveDisplayScalingAsDefault(tab, library: f.library)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).rdp?.scaling, .lowResolution)
+        tab.displayMode = .actualSize
+        f.sessions.saveDisplayModeAsDefault(tab, library: f.library)
+        XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).scaling, .actualSize)
     }
 
     func testFullScreenEndsWhenATerminalTabIsShown() async throws {
@@ -339,6 +503,125 @@ final class SessionStoreTests: XCTestCase {
         await waitUntil { f.library.credentials.contains { $0.name == "halo@127.0.0.1" } }
         XCTAssertTrue(f.library.credentials.contains { $0.name == "halo@127.0.0.1" })
         f.sessions.close(tab)
+    }
+
+    /// End to end against `test-rdpd` (locally run
+    /// `cargo run -p halo-rdp-testserver --bin test-rdpd`; CI starts it from Plan E3):
+    /// the certificate prompt, NLA sign-in, the first frame through the real
+    /// renderer, then a resize with a new scale. Skipped when it isn't running.
+    func testRemoteDesktopTrustsSignsInAndDrawsTheTestPatternThroughAResize() async throws {
+        try XCTSkipUnless(TestServer.rdpIsRunning, "test-rdpd isn't listening on 127.0.0.1:3390")
+        let f = try await fixture()
+        let (host, endpoint) = try computer("rdpd", port: 3390, protocol: .rdp, in: f)
+        // The log covers the server's life: earlier runs are in it too.
+        let before = TestServer.rdpLog()
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        // test-rdpd sends a tone: into a fake output, so nothing sounds.
+        try XCTUnwrap(tab.audio).output = FakeAudioOutput()
+        let graphics = try XCTUnwrap(tab.graphics)
+        try XCTSkipUnless(graphics.canDraw, "no Metal device")
+        // The tab waits for its view; laid out at 800 × 600 pixels at 100%,
+        // the session starts at that size.
+        graphics.space = { DisplaySpace(view: CGSize(width: 800, height: 600), screen: .zero, pointScale: 1) }
+        graphics.viewResized(pixels: CGSize(width: 800, height: 600))
+
+        await waitUntil { if case .certificate? = tab.prompt { true } else { false } }
+        guard case .certificate(_, let details)? = tab.prompt else {
+            return XCTFail("expected a certificate prompt, got \(String(describing: tab.prompt))")
+        }
+        XCTAssertEqual(details.kind, .new)
+        XCTAssertFalse(details.trustedBySystem, "test-rdpd's certificate is its own")
+        XCTAssertEqual(details.sha256.count, 32 * 3 - 1, "SHA-256 as hex pairs with colons")
+        tab.answerTrust(true)
+        await waitUntil { if case .credential? = tab.prompt { true } else { false } }
+        tab.answerCredential(CredentialAnswer(username: "halo", secret: "halo-test", save: false))
+        await waitUntil { tab.phase == .connected }
+        XCTAssertEqual(tab.phase, .connected)
+        await waitUntil { graphics.geometry.desktop == CGSize(width: 800, height: 600) }
+        XCTAssertEqual(graphics.geometry.desktop, CGSize(width: 800, height: 600))
+        let first = await drawsThePattern(graphics)
+        XCTAssertTrue(first, "the first frame matches the test pattern")
+
+        // A smaller view at 150%: the remote follows at once, with a new epoch.
+        graphics.viewResized(pixels: CGSize(width: 640, height: 480))
+        tab.displayScaling = .percent(150)
+        await waitUntil { graphics.geometry.desktop == CGSize(width: 640, height: 480) }
+        XCTAssertEqual(graphics.geometry.desktop, CGSize(width: 640, height: 480))
+        let resized = await drawsThePattern(graphics)
+        XCTAssertTrue(resized, "the resized frame matches too")
+        // This session's Display Control requests: the resize once, not the first size.
+        let log = TestServer.rdpLog()
+        func added(_ prefix: String) -> Int {
+            TestServer.lines(in: log, startingWith: prefix) - TestServer.lines(in: before, startingWith: prefix)
+        }
+        XCTAssertEqual(added("size 640 480 150"), 1, log)
+        XCTAssertEqual(added("size 800 600"), 0, "the session started at the view's size: \(log)")
+        f.sessions.close(tab)
+    }
+
+    /// End to end against `test-rdpd` (CI starts it from Plan E3): Send Keys,
+    /// typed text, a click and Paste to Remote reach the server, as its log
+    /// shows, and its tone reaches the tab in front, which plays it (here into
+    /// a fake output, so nothing sounds). Skipped when it isn't running.
+    func testRemoteDesktopInputReachesTheServerAndItsSoundPlaysInFront() async throws {
+        try XCTSkipUnless(TestServer.rdpIsRunning, "test-rdpd isn't listening on 127.0.0.1:3390")
+        let f = try await fixture()
+        let (host, endpoint) = try computer("rdpd", port: 3390, protocol: .rdp, in: f)
+        let before = TestServer.rdpLog()
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        let graphics = try XCTUnwrap(tab.graphics)
+        let audio = try XCTUnwrap(tab.audio)
+        let output = FakeAudioOutput()
+        audio.output = output
+        graphics.space = { DisplaySpace(view: CGSize(width: 800, height: 600), screen: .zero, pointScale: 1) }
+        graphics.viewResized(pixels: CGSize(width: 800, height: 600))
+        await waitUntil { if case .certificate? = tab.prompt { true } else { false } }
+        tab.answerTrust(true)
+        await waitUntil { if case .credential? = tab.prompt { true } else { false } }
+        tab.answerCredential(CredentialAnswer(username: "halo", secret: "halo-test", save: false))
+        await waitUntil { tab.phase == .connected }
+        XCTAssertEqual(tab.phase, .connected)
+        await waitUntil { graphics.geometry.desktop == CGSize(width: 800, height: 600) }
+
+        // The server's 44.1 kHz stereo tone plays while the tab is in front...
+        await waitUntil { output.scheduled.count >= 5 }
+        XCTAssertGreaterThanOrEqual(output.scheduled.count, 5)
+        XCTAssertEqual(output.starts.first?.0, 44_100)
+        XCTAssertEqual(output.starts.first?.1, 2)
+        XCTAssertTrue(tab.readsAudio)
+        // ...and a tab in the back reads its sound and discards it.
+        tab.isFront = { false }
+        let received = audio.received
+        await waitUntil { audio.received >= received + 5 }
+        XCTAssertGreaterThanOrEqual(audio.received, received + 5)
+        XCTAssertFalse(audio.isPlaying)
+        XCTAssertEqual(output.stops, 1)
+
+        // Ctrl+Alt+Del from Send Keys, typed text, a click and Paste to Remote.
+        let now = ProcessInfo.processInfo.systemUptime
+        graphics.send(KeyCombo.windowsKeys[0])
+        graphics.type("é")
+        graphics.pointerMoved(to: CGPoint(x: 100, y: 50), at: now)
+        graphics.button(.left, down: true, at: now)
+        graphics.button(.left, down: false, at: now)
+        let text = "Grüße 你好 \(UUID().uuidString.prefix(8))"
+        graphics.pasteToRemote(text)
+        let expected = [
+            "key 1 1d 0", "key 1 38 0", "key 1 53 1", "key 0 53 1", "key 0 38 0", "key 0 1d 0",
+            "uni 1 e9", "uni 0 e9", "ptr left 1 100 50", "ptr left 0 100 50", "cut \(text)",
+        ]
+        func added(_ line: String) -> Int {
+            let count = { (log: String) in log.split(separator: "\n").filter { $0 == line }.count }
+            return count(TestServer.rdpLog()) - count(before)
+        }
+        await waitUntil { expected.allSatisfy { added($0) >= 1 } }
+        for line in expected {
+            XCTAssertEqual(added(line), 1, "\(line) in \(TestServer.rdpLog().suffix(400))")
+        }
+        f.sessions.close(tab)
+        XCTAssertFalse(tab.readsAudio)
     }
 
     /// Ticks the tab's controller until the renderer draws the test pattern at

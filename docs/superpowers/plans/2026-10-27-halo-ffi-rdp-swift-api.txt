@@ -1,0 +1,23 @@
+891:    func nextAudio() async  -> AudioChunk?
+907:    func requestSize(width: UInt32, height: UInt32, scalePercent: UInt32) 
+1028:open func nextAudio()async  -> AudioChunk?  {
+1080:open func requestSize(width: UInt32, height: UInt32, scalePercent: UInt32)  {try! rustCall() {
+1171:    func openGraphical(endpointId: String, view: GraphicalOpen) throws  -> GraphicalSession
+1439:open func openGraphical(endpointId: String, view: GraphicalOpen)throws  -> GraphicalSession  {
+2183:public struct AudioChunk: Equatable, Hashable {
+2184:    public var sampleRate: UInt32
+2190:    public init(sampleRate: UInt32, channels: UInt16, pcm: Data) {
+2202:extension AudioChunk: Sendable {}
+2851:public struct GraphicalOpen: Equatable, Hashable {
+2854:    public var scalePercent: UInt32
+2855:    public var keyboardLayout: String
+2859:    public init(width: UInt32, height: UInt32, scalePercent: UInt32, keyboardLayout: String) {
+2872:extension GraphicalOpen: Sendable {}
+3484:public enum CertificateKind: Equatable, Hashable {
+3490:    case changed(oldSha256: String, oldNotAfterMs: Int64
+3500:extension CertificateKind: Sendable {}
+3530:        case let .changed(oldSha256,oldNotAfterMs):
+3574:    case remoteClosed(exitStatus: UInt32?, message: String?
+3652:        case let .remoteClosed(exitStatus,message):
+5347:    case certificatePrompt(promptId: UInt64, host: String, port: UInt16, sha256: String, subject: String, issuer: String, notBeforeMs: Int64, notAfterMs: Int64, trustedBySystem: Bool, nameMatches: Bool, kind: CertificateKind
+5493:        case let .certificatePrompt(promptId,host,port,sha256,subject,issuer,notBeforeMs,notAfterMs,trustedBySystem,nameMatches,kind):

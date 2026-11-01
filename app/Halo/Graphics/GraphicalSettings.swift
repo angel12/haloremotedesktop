@@ -1,24 +1,37 @@
 import Foundation
 
-/// A VNC or Screen Sharing connection's display settings, from its effective
-/// values in the inspector model (keys `vnc.*` or `screen_sharing.*`).
+/// A graphical connection's display settings, from its effective values in
+/// the inspector model (keys `vnc.*`, `screen_sharing.*` or `rdp.*`).
 struct GraphicalSettings: Equatable {
     var scaling: DisplayMode = .smartSizing
-    /// Ask the server to match the view's size (ExtendedDesktopSize).
+    /// VNC: ask the server to match the view's size (ExtendedDesktopSize).
     var resizeToWindow = true
     /// VNC only: Rust drops input and clipboard, and the toolbar shows a lock.
     var viewOnly = false
     var clipboard = true
+    /// RDP: the desktop's resolution and display scaling; `nil` for VNC and Screen Sharing.
+    var rdp: RdpDisplay?
+    /// RDP: the keyboard layout setting ("auto": the hardware keyboard's).
+    var keyboardLayout = "auto"
+    /// RDP: sound plays on this device (`rdp.audio` "local", the built-in
+    /// default). With "remote" or "off" Windows sends none here.
+    var playsSound = false
 
     static let standard = GraphicalSettings()
 
     init() {}
 
-    init(model: InspectorModel?) {
+    /// RDP gets its display defaults even without a model (the inspector
+    /// failed, or the connection is in the Trash).
+    init(model: InspectorModel?, protocol tag: ProtocolTag) {
+        if tag == .rdp {
+            rdp = RdpDisplay()
+            playsSound = true
+        }
         guard let model else { return }
         for field in model.sections.flatMap(\.fields) {
             let key = field.key.split(separator: ".", maxSplits: 1).last.map(String.init) ?? ""
-            guard field.key.hasPrefix("vnc.") || field.key.hasPrefix("screen_sharing.") else { continue }
+            guard ["rdp.", "vnc.", "screen_sharing."].contains(where: field.key.hasPrefix) else { continue }
             switch (key, field.value) {
             case ("scaling", .choice(let id)):
                 scaling = DisplayMode(rawValue: id) ?? .smartSizing
@@ -28,6 +41,14 @@ struct GraphicalSettings: Equatable {
                 viewOnly = on
             case ("clipboard", .bool(let on)):
                 clipboard = on
+            case ("resolution", .resolution(let mode, let width, let height)):
+                rdp?.resolution = RdpResolution(mode: mode, width: width, height: height)
+            case ("dpi_scale", .choice(let id)):
+                rdp?.scaling = DisplayScaling(id: id) ?? .auto
+            case ("keyboard_layout", .text(let value)):
+                keyboardLayout = value
+            case ("audio", .choice(let id)) where rdp != nil:
+                playsSound = id == "local"
             default:
                 break
             }
@@ -39,7 +60,8 @@ struct GraphicalSettings: Equatable {
         switch tag {
         case .vnc: "vnc.scaling"
         case .screenSharing: "screen_sharing.scaling"
-        case .ssh, .rdp: nil
+        case .rdp: "rdp.scaling"
+        case .ssh: nil
         }
     }
 }

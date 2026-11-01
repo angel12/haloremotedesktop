@@ -305,12 +305,14 @@ choice!(
     DpiScale,
     dpi_options,
     [
-        (DpiScale::Auto, "auto", "Automatic"),
+        (DpiScale::Auto, "auto", "Auto"),
         (DpiScale::Percent(100), "100", "100%"),
         (DpiScale::Percent(125), "125", "125%"),
         (DpiScale::Percent(150), "150", "150%"),
         (DpiScale::Percent(175), "175", "175%"),
         (DpiScale::Percent(200), "200", "200%"),
+        (DpiScale::Percent(300), "300", "300%"),
+        (DpiScale::LowResolution, "low_resolution", "Low resolution"),
     ]
 );
 choice!(
@@ -497,7 +499,7 @@ fn rdp_fields() -> Fields<RdpSettings, EffectiveRdp> {
     vec![
         field!("rdp.resolution", "Resolution", FieldKind::Resolution, any, RdpSettings, EffectiveRdp, display.resolution; resolution),
         field!("rdp.scaling", "Scaling", choice_kind(scaling_options()), any, RdpSettings, EffectiveRdp, display.scaling; scaling),
-        field!("rdp.dpi_scale", "Display scale", choice_kind(dpi_options()), any, RdpSettings, EffectiveRdp, display.dpi_scale; dpi_scale),
+        field!("rdp.dpi_scale", "Display scaling", choice_kind(dpi_options()), any, RdpSettings, EffectiveRdp, display.dpi_scale; dpi_scale),
         field!("rdp.color_depth", "Color depth", choice_kind(color_depth_options()), any, RdpSettings, EffectiveRdp, color_depth; color_depth),
         field!("rdp.nla", "Network Level Authentication", FieldKind::Toggle, any, RdpSettings, EffectiveRdp, nla; nla),
         field!("rdp.audio", "Audio", choice_kind(audio_options()), any, RdpSettings, EffectiveRdp, audio; audio),
@@ -1347,6 +1349,13 @@ mod tests {
             panic!("not a choice")
         };
         assert_eq!(options.len(), 2);
+        // The toolbar's Display Scaling menu uses the same words.
+        let dpi = field(&m, "rdp.dpi_scale");
+        assert_eq!(dpi.label, "Display scaling");
+        let FieldKind::Choice { options } = &dpi.kind else {
+            panic!("not a choice")
+        };
+        assert_eq!(options[0].label, "Auto");
         let tiny = FieldValue::Resolution {
             mode: "fixed".into(),
             width: 10,

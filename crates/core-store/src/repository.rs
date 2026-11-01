@@ -1,5 +1,6 @@
 use halo_core_model::{
-    Credential, InsecureAck, InsecureKind, KnownHost, Node, Protocol, Tree, SCHEMA_VERSION,
+    Credential, InsecureAck, InsecureKind, KnownHost, Node, PinnedCert, Protocol, Tree,
+    SCHEMA_VERSION,
 };
 use halo_core_vault::{open, seal, Envelope, RecordAad, VaultError, VaultKey};
 use serde::de::DeserializeOwned;
@@ -13,6 +14,7 @@ pub const RTYPE_NODE: &str = "node";
 pub const RTYPE_CREDENTIAL: &str = "credential";
 pub const RTYPE_KNOWN_HOST: &str = "known_host";
 pub const RTYPE_INSECURE_ACK: &str = "insecure_ack";
+pub const RTYPE_PINNED_CERT: &str = "pinned_cert";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
@@ -237,6 +239,37 @@ impl Repository {
         }
         let record = InsecureAck::new(host, port, protocol, kind, now_ms);
         self.put(record.id, RTYPE_INSECURE_ACK, &record, now_ms)?;
+        Ok(record)
+    }
+
+    /// Every live pinned certificate, with the same quarantine rules as [`Self::load_tree`].
+    pub fn load_pinned_certs(&mut self, now_ms: i64) -> Result<Vec<PinnedCert>, RepoError> {
+        let (certs, _) = self.load_rows::<PinnedCert>(RTYPE_PINNED_CERT, now_ms, |c| c.id)?;
+        Ok(certs)
+    }
+
+    /// The certificate pinned for `(host, port)`, if any. `host` is normalized first.
+    pub fn find_pinned_cert(
+        &mut self,
+        host: &str,
+        port: u16,
+        now_ms: i64,
+    ) -> Result<Option<PinnedCert>, RepoError> {
+        Ok(self
+            .load_pinned_certs(now_ms)?
+            .into_iter()
+            .find(|c| c.matches(host, port)))
+    }
+
+    /// Pins a certificate for `(host, port)`, replacing any pinned there (the
+    /// record keeps its id, so sync sees an update, not a new record).
+    pub fn pin_cert(&mut self, cert: PinnedCert, now_ms: i64) -> Result<PinnedCert, RepoError> {
+        let mut record = cert;
+        record.host = KnownHost::normalize_host(&record.host);
+        if let Some(existing) = self.find_pinned_cert(&record.host, record.port, now_ms)? {
+            record.id = existing.id;
+        }
+        self.put(record.id, RTYPE_PINNED_CERT, &record, now_ms)?;
         Ok(record)
     }
 
@@ -769,5 +802,42 @@ mod insecure_ack_tests {
         let row = r.store().get(first.id).unwrap().unwrap();
         assert_eq!(row.rtype, RTYPE_INSECURE_ACK);
         assert!(!row.envelope.windows(8).any(|w| w == b"mac-mini"));
+    }
+}
+
+#[cfg(test)]
+mod pinned_cert_tests {
+    use super::*;
+
+    fn repo() -> Repository {
+        Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
+    }
+
+    #[test]
+    fn pins_are_found_and_replaced_in_place() {
+        let mut r = repo();
+        assert_eq!(r.find_pinned_cert("pc01", 3389, 1).unwrap(), None);
+        let first = r
+            .pin_cert(
+                PinnedCert::new("PC01", 3389, Protocol::Rdp, "AA:01", "CN=pc01", 100, 1),
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            r.find_pinned_cert("pc01", 3389, 2).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(r.find_pinned_cert("pc01", 3390, 2).unwrap(), None);
+        let renewed = r
+            .pin_cert(
+                PinnedCert::new("pc01", 3389, Protocol::Rdp, "BB:02", "CN=pc01", 200, 3),
+                3,
+            )
+            .unwrap();
+        assert_eq!(renewed.id, first.id, "a new pin replaces the old record");
+        assert_eq!(r.load_pinned_certs(4).unwrap(), vec![renewed.clone()]);
+        let row = r.store().get(first.id).unwrap().unwrap();
+        assert_eq!(row.rtype, RTYPE_PINNED_CERT);
+        assert!(!row.envelope.windows(4).any(|w| w == b"pc01"));
     }
 }

@@ -32,6 +32,11 @@ final class SessionTab: Identifiable {
     var viewOnly = false
     /// Graphical tabs: the connection's clipboard setting (Paste to Remote shows when on).
     var sendsClipboard = true
+    /// RDP tabs: Windows' display scaling (the toolbar changes it; with
+    /// FitWindow it applies at once, otherwise on the next connection).
+    var displayScaling: DisplayScaling = .auto {
+        didSet { graphics?.displayScaling = displayScaling }
+    }
     /// Graphical tabs on iPhone and iPad: trackpad or direct touch (the toolbar switches it).
     var touchMode: TouchMode = .trackpad {
         didSet { graphics?.touchMode = touchMode }
@@ -43,16 +48,27 @@ final class SessionTab: Identifiable {
 
     /// SSH tabs.
     @ObservationIgnored let terminal: TerminalController?
-    /// VNC and Screen Sharing tabs.
+    /// Remote Desktop, VNC and Screen Sharing tabs.
     @ObservationIgnored let graphics: GraphicalController?
+    /// Remote Desktop tabs: the remote's sound, played while the tab is in front.
+    @ObservationIgnored let audio: AudioPlayer?
     @ObservationIgnored private(set) var session: TabSession?
     @ObservationIgnored private var pump: Task<Void, Never>?
+    /// RDP: reads the session's sound (`next_audio`).
+    @ObservationIgnored private var audioPump: Task<Void, Never>?
+    /// RDP: how many sessions' sound the tab has started reading (tests read it).
+    @ObservationIgnored private(set) var audioStarts = 0
+    /// RDP: a connect waiting for the view's first layout (the store starts it).
+    @ObservationIgnored var pendingConnect: Task<Void, Never>?
     /// The store decides whether a bell marks the tab (only when it isn't selected).
     @ObservationIgnored var onBell: (() -> Void)?
     /// Whether the tab is the one on screen (iOS takes the remote's clipboard only then).
     @ObservationIgnored var isFront: () -> Bool = { true }
 
     var title: String { "\(hostName) · \(protocolTitle)" }
+
+    /// RDP: the session's sound is being read.
+    var readsAudio: Bool { audioPump != nil }
 
     /// Screen Sharing tabs say they aren't encrypted (in the tooltip and the iPhone menu).
     var isScreenSharing: Bool { endpointProtocol == .screenSharing }
@@ -74,6 +90,7 @@ final class SessionTab: Identifiable {
         let terminal = TerminalController(appearance: appearance)
         self.terminal = terminal
         graphics = nil
+        audio = nil
         terminal.onInput = { [weak self] bytes in self?.ssh?.send(bytes: Data(bytes)) }
         terminal.onResize = { [weak self] cols, rows in
             self?.ssh?.resize(cols: UInt16(clamping: cols), rows: UInt16(clamping: rows))
@@ -82,7 +99,7 @@ final class SessionTab: Identifiable {
         terminal.onBell = { [weak self] in self?.onBell?() }
     }
 
-    /// A remote desktop tab (VNC or Screen Sharing).
+    /// A remote screen tab (Remote Desktop, VNC or Screen Sharing).
     init(hostId: String, endpointId: String, hostName: String, graphical tag: ProtocolTag,
          settings: GraphicalSettings) {
         self.hostId = hostId
@@ -91,13 +108,17 @@ final class SessionTab: Identifiable {
         self.hostName = hostName
         protocolTitle = tag.title
         displayMode = settings.scaling
+        displayScaling = settings.rdp?.scaling ?? .auto
         viewOnly = settings.viewOnly
         sendsClipboard = settings.clipboard
         terminal = nil
-        let graphics = GraphicalController(settings: settings)
+        let graphics = GraphicalController(settings: settings, protocol: tag)
         self.graphics = graphics
+        audio = tag == .rdp ? AudioPlayer() : nil
         graphics.onInput = { [weak self] event in self?.graphical?.input(event: event) }
-        graphics.onRequestSize = { [weak self] w, h in self?.graphical?.requestSize(width: w, height: h) }
+        graphics.onRequestSize = { [weak self] size in
+            self?.graphical?.requestSize(width: size.width, height: size.height, scalePercent: size.scalePercent)
+        }
         graphics.onClipboard = { [weak self] text in self?.graphical?.sendClipboard(text: text) }
         graphics.onCaptureStarted = { [weak self] in self?.keyboardHint = true }
         graphics.onKeyboardChanged = { [weak self] focused in self?.hasKeyboard = focused }
@@ -119,6 +140,7 @@ final class SessionTab: Identifiable {
            let framebuffer = HaloFramebuffer(handle: s.framebufferHandle()) {
             graphics.attach(framebuffer)
         }
+        if case .graphical(let s) = session { startAudio(s) }
         phase = .connecting
         prompt = nil
         pump = Task { [weak self] in
@@ -134,11 +156,35 @@ final class SessionTab: Identifiable {
     /// Closes the session (if any) and stops relaying its events. A graphical
     /// tab first finishes its uploads and releases the framebuffer.
     func detach() {
+        pendingConnect?.cancel()
+        pendingConnect = nil
         pump?.cancel()
         pump = nil
+        stopAudio()
         graphics?.detach()
         session?.close()
         session = nil
+    }
+
+    /// RDP with sound played here: reads the session's sound until it closes.
+    /// Each block asks whether the tab is in front, so only that tab plays;
+    /// the others read and discard theirs. `attach` stops any earlier reading
+    /// first, so a tab that waited for its layout starts once.
+    private func startAudio(_ session: GraphicalSession) {
+        guard let audio, graphics?.settings.playsSound == true else { return }
+        audioStarts += 1
+        audioPump = Task { [weak self] in
+            while let chunk = await session.nextAudio() {
+                guard let self, !Task.isCancelled else { return }
+                audio.play(chunk, front: self.isFront(), at: ProcessInfo.processInfo.systemUptime)
+            }
+        }
+    }
+
+    private func stopAudio() {
+        audioPump?.cancel()
+        audioPump = nil
+        audio?.stop()
     }
 
     /// The tab is going away: also stops its display link.
@@ -167,6 +213,11 @@ final class SessionTab: Identifiable {
             notice = message
         case .insecurePrompt(let id, let host, let port, let kind):
             prompt = .insecure(promptId: id, host: host, port: port, kind: kind)
+        case .certificatePrompt(let id, let host, let port, let sha256, let subject, let issuer, let notBeforeMs,
+                                let notAfterMs, let trustedBySystem, let nameMatches, let kind):
+            prompt = .certificate(promptId: id, details: CertificateDetails(
+                host: host, port: port, sha256: sha256, subject: subject, issuer: issuer, notBeforeMs: notBeforeMs,
+                notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind))
         case .desktopResized(let width, let height):
             graphics?.desktopResized(width: width, height: height)
         case .cursor(let width, let height, let hotspotX, let hotspotY, let rgba):
@@ -180,17 +231,19 @@ final class SessionTab: Identifiable {
         case .closed(let reason):
             prompt = nil
             session = nil
+            stopAudio()
             graphics?.detach()
             // Closing from a prompt (Cancel) leaves a tab the user can connect again.
             phase = reason == .userClosed ? .notConnected : .closed(reason)
         }
     }
 
-    /// Answers a host-key or insecure-connection prompt.
+    /// Answers a host-key, insecure-connection or certificate prompt.
     func answerTrust(_ trust: Bool) {
         let id: UInt64
         switch prompt {
-        case .trust(let promptId, _, _, _, _, _)?, .insecure(let promptId, _, _, _)?: id = promptId
+        case .trust(let promptId, _, _, _, _, _)?, .insecure(let promptId, _, _, _)?,
+             .certificate(let promptId, _)?: id = promptId
         default: return
         }
         prompt = nil

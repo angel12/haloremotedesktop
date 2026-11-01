@@ -6,8 +6,8 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::events::{
-    CredentialAnswer, CredentialPromptKind, InsecureKind, KbdQuestion, PromptReason, SessionEvent,
-    TrustKind,
+    CertificateKind, CredentialAnswer, CredentialPromptKind, InsecureKind, KbdQuestion,
+    PromptReason, SessionEvent, TrustKind,
 };
 use crate::queue::EventQueue;
 
@@ -18,6 +18,21 @@ pub struct TrustRequest {
     pub key_type: String,
     pub fingerprint: String,
     pub kind: TrustKind,
+}
+
+/// A server certificate to show the user (RDP). Times are Unix ms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateRequest {
+    pub host: String,
+    pub port: u16,
+    pub sha256: String,
+    pub subject: String,
+    pub issuer: String,
+    pub not_before_ms: i64,
+    pub not_after_ms: i64,
+    pub trusted_by_system: bool,
+    pub name_matches: bool,
+    pub kind: CertificateKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +106,27 @@ impl Prompts {
             port: req.port,
             key_type: req.key_type,
             fingerprint: req.fingerprint,
+            kind: req.kind,
+        });
+        rx.await.unwrap_or(false)
+    }
+
+    /// Asks whether to trust a server certificate. Answered like a trust
+    /// prompt; `false` if declined or the prompt went away.
+    pub async fn certificate(&self, req: CertificateRequest) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let reg = self.register(Pending::Trust(tx));
+        self.queue.push(SessionEvent::CertificatePrompt {
+            prompt_id: reg.id,
+            host: req.host,
+            port: req.port,
+            sha256: req.sha256,
+            subject: req.subject,
+            issuer: req.issuer,
+            not_before_ms: req.not_before_ms,
+            not_after_ms: req.not_after_ms,
+            trusted_by_system: req.trusted_by_system,
+            name_matches: req.name_matches,
             kind: req.kind,
         });
         rx.await.unwrap_or(false)
@@ -288,6 +324,39 @@ mod tests {
             panic!("expected an insecure prompt");
         };
         assert_eq!((port, kind), (5900, InsecureKind::Unencrypted));
+        prompts.answer_trust(prompt_id, true);
+        assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_certificate_prompt_is_answered_like_trust() {
+        let (queue, prompts) = setup();
+        let waiter = tokio::spawn({
+            let prompts = prompts.clone();
+            async move {
+                prompts
+                    .certificate(CertificateRequest {
+                        host: "pc01".into(),
+                        port: 3389,
+                        sha256: "AB:CD".into(),
+                        subject: "CN=PC01".into(),
+                        issuer: "CN=PC01".into(),
+                        not_before_ms: 1,
+                        not_after_ms: 2,
+                        trusted_by_system: false,
+                        name_matches: true,
+                        kind: CertificateKind::New,
+                    })
+                    .await
+            }
+        });
+        let SessionEvent::CertificatePrompt {
+            prompt_id, sha256, ..
+        } = queue.next().await
+        else {
+            panic!("expected a certificate prompt");
+        };
+        assert_eq!(sha256, "AB:CD");
         prompts.answer_trust(prompt_id, true);
         assert!(waiter.await.unwrap());
     }

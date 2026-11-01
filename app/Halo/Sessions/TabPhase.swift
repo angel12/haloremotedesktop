@@ -64,11 +64,13 @@ enum TabPrompt: Equatable, Identifiable {
     case kbd(promptId: UInt64, name: String, instructions: String, prompts: [KbdQuestion])
     /// VNC and Screen Sharing: go ahead unencrypted, or without a password?
     case insecure(promptId: UInt64, host: String, port: UInt16, kind: InsecureKind)
+    /// RDP: trust this certificate (new, or changed since it was pinned)?
+    case certificate(promptId: UInt64, details: CertificateDetails)
 
     var id: UInt64 {
         switch self {
         case .trust(let id, _, _, _, _, _), .credential(let id, _, _, _, _, _), .kbd(let id, _, _, _),
-             .insecure(let id, _, _, _): id
+             .insecure(let id, _, _, _), .certificate(let id, _): id
         }
     }
 }
@@ -99,7 +101,8 @@ extension InsecureKind {
 
 extension CloseReason {
     /// A plain-language sentence for the closed overlay (spec §8).
-    func message(host: String) -> String {
+    /// `certificates`: the server proves itself with a certificate (RDP), not a host key.
+    func message(host: String, certificates: Bool = false) -> String {
         switch self {
         case .network(let kind):
             switch kind {
@@ -110,10 +113,24 @@ extension CloseReason {
             }
         case .authFailed(let message):
             if let message { "Sign-in to \(host) failed: \(message)" } else { "Sign-in to \(host) failed." }
-        case .trustRejected, .hostKeyChanged: "Not connected: the host key wasn't trusted."
+        case .trustRejected:
+            if certificates { "Not connected: the certificate wasn't trusted." } else {
+                "Not connected: the host key wasn't trusted."
+            }
+        case .hostKeyChanged:
+            // Only an automatic reconnect ends this way; Reconnect asks about the new certificate.
+            if certificates { "The certificate changed. Reconnect to check the new one." } else {
+                "Not connected: the host key wasn't trusted."
+            }
         case .unsupported(let what): "\(host) needs something Halo doesn't support yet: \(what)"
-        case .remoteClosed(let status):
-            if let status, status != 0 { "Session ended (exit status \(status))." } else { "Session ended." }
+        case .remoteClosed(let status, let message):
+            if let message {
+                message
+            } else if let status, status != 0 {
+                "Session ended (exit status \(status))."
+            } else {
+                "Session ended."
+            }
         case .userClosed: "Not connected."
         case .internal: "Something went wrong in Halo."
         }

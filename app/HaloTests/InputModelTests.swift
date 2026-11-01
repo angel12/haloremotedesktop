@@ -64,6 +64,37 @@ final class InputModelTests: XCTestCase {
         XCTAssertEqual(KeyCombo.functionKeys.last?.usages, [0x45])
     }
 
+    func testRemoteDesktopSendsWindowsShortcuts() {
+        XCTAssertEqual(KeyCombo.sendKeys(for: .rdp).map(\.title),
+                       ["Ctrl+Alt+Del", "Win", "Win+R", "Win+L", "Alt+Tab", "Alt+F4"])
+        XCTAssertEqual(KeyCombo.sendKeys(for: .rdp)[0].events, [
+            .key(usage: HIDUsage.leftControl, down: true), .key(usage: HIDUsage.leftAlt, down: true),
+            .key(usage: HIDUsage.deleteForward, down: true), .key(usage: HIDUsage.deleteForward, down: false),
+            .key(usage: HIDUsage.leftAlt, down: false), .key(usage: HIDUsage.leftControl, down: false),
+        ], "Ctrl+Alt+Del itself, as Windows' own client sends it")
+        let usages = Dictionary(uniqueKeysWithValues: KeyCombo.windowsKeys.map { ($0.title, $0.usages) })
+        XCTAssertEqual(usages["Win"], [0xe3])
+        XCTAssertEqual(usages["Win+R"], [0xe3, 0x15])
+        XCTAssertEqual(usages["Win+L"], [0xe3, 0x0f])
+        XCTAssertEqual(usages["Alt+Tab"], [0xe2, 0x2b])
+        XCTAssertEqual(usages["Alt+F4"], [0xe2, 0x3d])
+        XCTAssertEqual(KeyCombo.sendKeys(for: .vnc), KeyCombo.sendKeys)
+        XCTAssertEqual(KeyCombo.sendKeys(for: .screenSharing), KeyCombo.sendKeys)
+    }
+
+    /// The tab's protocol decides, not its settings: an RDP tab without them is still RDP.
+    @MainActor
+    func testRemoteDesktopTabsCallCommandWin() {
+        let rdp = SessionTab(hostId: "h", endpointId: "e", hostName: "pc01", graphical: .rdp, settings: .standard)
+        XCTAssertEqual(rdp.graphics?.commandKey, CommandKeyLabel(for: .rdp))
+        XCTAssertEqual(rdp.graphics?.commandKey.title, "Win")
+        XCTAssertEqual(rdp.graphics?.commandKey.accessibilityLabel, "Windows key")
+        for tag in [ProtocolTag.vnc, .screenSharing] {
+            let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "mac", graphical: tag, settings: .standard)
+            XCTAssertEqual(tab.graphics?.commandKey.title, "⌘")
+        }
+    }
+
     func testStickyModifiersBecomeKeyPresses() {
         var sticky = StickyModifiers()
         XCTAssertEqual(sticky.wrap([.text(text: "c")]), [.text(text: "c")])

@@ -76,12 +76,14 @@ extension XCUIElement {
     }
 }
 
-/// `test-sshd` (from `crates/ssh-testserver`) on 127.0.0.1:2222, and `test-vncd`
-/// (from `crates/vnc-testserver`) on 127.0.0.1:5959 with its log on 5960.
-/// The simulator shares the Mac's network.
+/// `test-sshd` (from `crates/ssh-testserver`) on 127.0.0.1:2222, `test-vncd`
+/// (from `crates/vnc-testserver`) on 127.0.0.1:5959 with its log on 5960, and
+/// `test-rdpd` (from `crates/rdp-testserver`) on 127.0.0.1:3390 with its log on
+/// 3391 and certificate rotation on 3392. The simulator shares the Mac's network.
 enum TestServer {
     static var isRunning: Bool { portOpen(2222) }
     static var vncIsRunning: Bool { portOpen(5959) }
+    static var rdpIsRunning: Bool { portOpen(3390) }
 
     private static func connected(to port: UInt16) -> Int32? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -108,8 +110,21 @@ enum TestServer {
 
     /// What `test-vncd` has received so far: `key <1|0> <keysym hex>`,
     /// `ptr <mask> <x> <y>` and `cut <text>` lines (its log port sends them and closes).
-    static func vncLog() -> [String] {
-        guard let fd = connected(to: 5960) else { return [] }
+    static func vncLog() -> [String] { log(port: 5960) }
+
+    /// What `test-rdpd` has received so far: `key <1|0> <scancode hex> <1 extended|0>`,
+    /// `uni <1|0> <unit hex>`, `ptr …`, `cut <text>` and `size <w> <h> <scale>`
+    /// lines. The log covers the server's whole life, so tests compare counts.
+    static func rdpLog() -> [String] { log(port: 3391) }
+
+    /// Gives `test-rdpd` a new certificate for later connections.
+    static func rotateRdpCertificate() {
+        _ = log(port: 3392)
+    }
+
+    /// Reads a log port until the server closes it.
+    private static func log(port: UInt16) -> [String] {
+        guard let fd = connected(to: port) else { return [] }
         defer { close(fd) }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
@@ -123,9 +138,18 @@ enum TestServer {
 
     /// Waits until `test-vncd`'s log passes `check`.
     static func waitForVncLog(timeout: TimeInterval = 10, _ check: ([String]) -> Bool) -> Bool {
+        wait(timeout, for: vncLog, check)
+    }
+
+    /// Waits until `test-rdpd`'s log passes `check`.
+    static func waitForRdpLog(timeout: TimeInterval = 10, _ check: ([String]) -> Bool) -> Bool {
+        wait(timeout, for: rdpLog, check)
+    }
+
+    private static func wait(_ timeout: TimeInterval, for log: () -> [String], _ check: ([String]) -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         repeat {
-            if check(vncLog()) { return true }
+            if check(log()) { return true }
             Thread.sleep(forTimeInterval: 0.25)
         } while Date() < deadline
         return false
@@ -186,6 +210,70 @@ extension XCTestCase {
         }
         app.buttons["promptConnect"].tap()
         waitUntilConnected(name, in: app)
+    }
+
+    /// Adds a computer at 127.0.0.1 with one connection, Remote Desktop on
+    /// port 3390 (`test-rdpd`), with its sound off so the tests stay quiet.
+    @MainActor
+    func addRemoteDesktopComputer(_ name: String, in app: XCUIApplication) {
+        app.buttons["addMenu"].tap()
+        app.buttons["newComputer"].tap()
+        let n = app.textFields["newComputerName"]
+        XCTAssertTrue(n.waitForExistence(timeout: 5))
+        n.tap(); n.typeText(name)
+        let a = app.textFields["newComputerAddress"]
+        a.tap(); a.typeText("127.0.0.1")
+        app.switches["protocol-ssh"].switches.firstMatch.tap()
+        app.switches["protocol-rdp"].switches.firstMatch.tap()
+        app.buttons["createComputer"].tap()
+        let row = app.buttons["node-\(name)"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.swipeLeft()
+        app.buttons["edit-\(name)"].tap()
+        let link = app.buttons["link-Remote Desktop (RDP) (default)"]
+        link.scrollIntoView(in: app)
+        link.tap()
+        let port = app.textFields["input-port"]
+        XCTAssertTrue(port.waitForExistence(timeout: 5))
+        port.tap()
+        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "3390")
+        // Number pad has no Return: commit by moving focus to another field.
+        let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
+        other?.tap()
+        let audio = app.descendants(matching: .any)["field-rdp.audio"]
+        audio.scrollIntoView(in: app)
+        audio.buttons.firstMatch.tap()
+        app.buttons["Off"].tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+    }
+
+    /// Taps a Remote Desktop computer, trusts its certificate and signs in.
+    @MainActor
+    func connectRemoteDesktopFirstTime(_ name: String, save: Bool, in app: XCUIApplication) {
+        app.buttons["node-\(name)"].tap()
+        let trust = app.buttons["certificateConnect"]
+        XCTAssertTrue(trust.waitForExistence(timeout: 10), app.debugDescription)
+        trust.tap()
+        signInToRemoteDesktop(save: save, in: app)
+        waitUntilConnected(name, in: app)
+    }
+
+    /// Answers `test-rdpd`'s sign-in prompt.
+    @MainActor
+    func signInToRemoteDesktop(save: Bool, in app: XCUIApplication) {
+        let user = app.textFields["promptUser"]
+        XCTAssertTrue(user.waitForExistence(timeout: 10))
+        user.tap(); user.typeText("halo")
+        let secret = app.secureTextFields["promptSecret"]
+        secret.tap(); secret.typeText("halo-test")
+        if save {
+            let toggle = app.switches["promptSave"]
+            toggle.switches.firstMatch.tap()
+            XCTAssertEqual(toggle.value as? String, "1", "Save should be on")
+        }
+        app.buttons["promptConnect"].tap()
     }
 
     @MainActor

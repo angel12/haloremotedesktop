@@ -30,8 +30,11 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(CloseReason.authFailed(message: nil).message(host: "db01"), "Sign-in to db01 failed.")
         XCTAssertEqual(CloseReason.authFailed(message: "too many viewers").message(host: "db01"),
                        "Sign-in to db01 failed: too many viewers")
-        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 0).message(host: "db01"), "Session ended.")
-        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 3).message(host: "db01"), "Session ended (exit status 3).")
+        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 0, message: nil).message(host: "db01"), "Session ended.")
+        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: 3, message: nil).message(host: "db01"),
+                       "Session ended (exit status 3).")
+        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: nil, message: "You signed out of Windows.")
+            .message(host: "pc01"), "You signed out of Windows.")
         XCTAssertTrue(CloseReason.network(kind: .refused).offersEdit)
         XCTAssertFalse(CloseReason.network(kind: .lost).offersEdit)
         XCTAssertTrue(CloseReason.authFailed(message: nil).offersEdit)
@@ -84,5 +87,92 @@ final class SessionModelTests: XCTestCase {
         XCTAssertFalse(text.contains("name"), "only ids are stored: \(text)")
         try Data("garbage".utf8).write(to: url)
         XCTAssertNil(TabsFile.load(from: url))
+    }
+
+    private static func certificate(trusted: Bool = false, nameMatches: Bool = true,
+                                    kind: CertificateKind = .new) -> CertificateDetails {
+        CertificateDetails(host: "pc01.local", port: 3389, sha256: "AB:CD", subject: "CN=PC01", issuer: "CN=PC01",
+                           notBeforeMs: 1_790_812_800_000, notAfterMs: 1_806_537_600_000, trustedBySystem: trusted,
+                           nameMatches: nameMatches, kind: kind)
+    }
+
+    /// Spec §5's wording, with dates in a fixed locale and time zone.
+    func testCertificatePromptWording() {
+        let now = Date(timeIntervalSince1970: 1_793_188_800) // 2026-10-28 12:00 UTC
+        func wording(_ details: CertificateDetails) -> CertificateWording {
+            details.wording(now: now, locale: Locale(identifier: "en_US"), timeZone: TimeZone(identifier: "UTC")!)
+        }
+        let new = wording(Self.certificate())
+        XCTAssertEqual(new.title, "Trust This Computer?")
+        XCTAssertEqual(new.headline, "Halo hasn't seen this computer's certificate before.")
+        XCTAssertNil(new.warning)
+        XCTAssertEqual(new.server, "pc01.local")
+        XCTAssertEqual(new.validity, "October 1, 2026 to April 1, 2027")
+        XCTAssertEqual(new.authority, "Self-signed, or not trusted by this device")
+        XCTAssertNil(new.name)
+        XCTAssertEqual(wording(Self.certificate(trusted: true)).authority, "Issued by an authority this device trusts")
+        XCTAssertEqual(wording(Self.certificate(nameMatches: false)).name,
+                       "It's issued to PC01, not pc01.local. Windows names its certificate after the computer, "
+                           + "so this is usual.")
+
+        let expired = wording(Self.certificate(kind: .changed(oldSha256: "EF", oldNotAfterMs: 1_792_454_400_000)))
+        XCTAssertEqual(expired.title, "Certificate Changed")
+        XCTAssertEqual(expired.headline, "The certificate for pc01.local has changed.")
+        XCTAssertEqual(expired.warning, "The previous certificate expired on October 20, 2026. Windows renews its "
+                           + "own certificate, so this is expected if nothing else changed.")
+        XCTAssertEqual(expired.previous, "EF")
+        XCTAssertEqual(expired.previousExpiry, "October 20, 2026")
+        XCTAssertNil(new.previous)
+        XCTAssertNil(new.previousExpiry)
+        let expiring = wording(Self.certificate(kind: .changed(oldSha256: "EF", oldNotAfterMs: 1_794_700_800_000)))
+        XCTAssertEqual(expiring.warning, "The previous certificate expires on November 15, 2026. Windows renews its "
+                           + "own certificate, so this is expected if nothing else changed.", "within 30 days")
+        let early = wording(Self.certificate(kind: .changed(oldSha256: "EF", oldNotAfterMs: 1_803_859_200_000)))
+        XCTAssertEqual(early.warning, "This could mean someone is intercepting the connection.")
+        let unknown = wording(Self.certificate(kind: .changed(oldSha256: "EF", oldNotAfterMs: 0)))
+        XCTAssertEqual(unknown.warning, "This could mean someone is intercepting the connection.",
+                       "no expiry known: no hint")
+        XCTAssertEqual(unknown.previous, "EF")
+        XCTAssertNil(unknown.previousExpiry)
+
+        var other = Self.certificate()
+        other.port = 3390
+        XCTAssertEqual(wording(other).server, "pc01.local:3390")
+        other.subject = "O=Example, CN=pc01.example.com"
+        XCTAssertEqual(other.commonName, "pc01.example.com")
+        other.subject = "O=Example"
+        XCTAssertEqual(other.commonName, "O=Example", "no common name: the whole subject")
+    }
+
+    func testCertificateClosesSayCertificate() {
+        XCTAssertEqual(CloseReason.trustRejected.message(host: "pc01", certificates: true),
+                       "Not connected: the certificate wasn't trusted.")
+        XCTAssertEqual(CloseReason.hostKeyChanged.message(host: "pc01", certificates: true),
+                       "The certificate changed. Reconnect to check the new one.")
+        XCTAssertEqual(CloseReason.hostKeyChanged.message(host: "db01"), "Not connected: the host key wasn't trusted.")
+    }
+
+    @MainActor
+    func testACertificatePromptIsAnsweredAsTrust() {
+        let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "pc01", graphical: .rdp, settings: .standard)
+        XCTAssertEqual(tab.title, "pc01 · Remote Desktop")
+        tab.apply(.certificatePrompt(promptId: 7, host: "pc01.local", port: 3389, sha256: "AB:CD", subject: "CN=PC01",
+                                     issuer: "CN=PC01", notBeforeMs: 1_790_812_800_000,
+                                     notAfterMs: 1_806_537_600_000, trustedBySystem: false, nameMatches: true,
+                                     kind: .new))
+        XCTAssertEqual(tab.prompt, .certificate(promptId: 7, details: Self.certificate()))
+        XCTAssertEqual(tab.prompt?.id, 7)
+        tab.answerTrust(true)
+        XCTAssertNil(tab.prompt)
+
+        // A changed certificate carries the pin it replaces; Cancel answers it too.
+        let changed = CertificateKind.changed(oldSha256: "EF", oldNotAfterMs: 1_792_454_400_000)
+        tab.apply(.certificatePrompt(promptId: 8, host: "pc01.local", port: 3389, sha256: "AB:CD", subject: "CN=PC01",
+                                     issuer: "CN=PC01", notBeforeMs: 1_790_812_800_000,
+                                     notAfterMs: 1_806_537_600_000, trustedBySystem: false, nameMatches: true,
+                                     kind: changed))
+        XCTAssertEqual(tab.prompt, .certificate(promptId: 8, details: Self.certificate(kind: changed)))
+        tab.answerTrust(false)
+        XCTAssertNil(tab.prompt)
     }
 }

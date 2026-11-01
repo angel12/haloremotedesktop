@@ -43,6 +43,11 @@ struct RegularMainView: View {
     @State private var inspectorBeforeFullScreen = true
     @State private var columns = NavigationSplitViewVisibility.automatic
 
+    private var inspectorToggle: some View {
+        Button("Inspector", systemImage: "sidebar.right") { showInspector.toggle() }
+            .keyboardShortcut("i", modifiers: [.command, .option])
+    }
+
     var body: some View {
         @Bindable var library = library
         NavigationSplitView(columnVisibility: $columns) {
@@ -58,13 +63,20 @@ struct RegularMainView: View {
         .inspector(isPresented: $showInspector) {
             InspectorPane(item: library.selection)
                 .inspectorColumnWidth(min: 300, ideal: 340, max: 480)
+                #if os(macOS)
+                // In the inspector's own toolbar section, so the other items end
+                // at its edge instead of spilling over it. It stays when closed.
+                .toolbar {
+                    Spacer()
+                    inspectorToggle
+                }
+                #endif
         }
         .toolbar {
             MainToolbar(library: library)
-            ToolbarItem {
-                Button("Inspector", systemImage: "sidebar.right") { showInspector.toggle() }
-                    .keyboardShortcut("i", modifiers: [.command, .option])
-            }
+            #if os(iOS)
+            ToolbarItem { inspectorToggle }
+            #endif
         }
         .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
         .closeTabConfirmation()

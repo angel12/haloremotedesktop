@@ -1,0 +1,107 @@
+import Foundation
+
+/// An RDP server's TLS certificate, as its prompt shows it (spec §5).
+struct CertificateDetails: Equatable {
+    var host: String
+    var port: UInt16
+    /// SHA-256 of the certificate, as uppercase hex pairs separated by colons.
+    var sha256: String
+    var subject: String
+    var issuer: String
+    var notBefore: Date
+    var notAfter: Date
+    /// The system's certificate authorities trust it (information only).
+    var trustedBySystem: Bool
+    /// It names the address typed into Halo.
+    var nameMatches: Bool
+    var kind: CertificateKind
+
+    init(host: String, port: UInt16, sha256: String, subject: String, issuer: String, notBeforeMs: Int64,
+         notAfterMs: Int64, trustedBySystem: Bool, nameMatches: Bool, kind: CertificateKind) {
+        self.host = host
+        self.port = port
+        self.sha256 = sha256
+        self.subject = subject
+        self.issuer = issuer
+        notBefore = Date(timeIntervalSince1970: TimeInterval(notBeforeMs) / 1000)
+        notAfter = Date(timeIntervalSince1970: TimeInterval(notAfterMs) / 1000)
+        self.trustedBySystem = trustedBySystem
+        self.nameMatches = nameMatches
+        self.kind = kind
+    }
+
+    var isChanged: Bool {
+        if case .changed = kind { return true }
+        return false
+    }
+
+    /// A changed certificate this close to its predecessor's expiry is most
+    /// likely Windows renewing its own.
+    static let renewalWindow: TimeInterval = 30 * 24 * 60 * 60
+
+    /// The subject's common name ("PC01" in "CN=PC01"), else the whole subject.
+    var commonName: String {
+        subject.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.hasPrefix("CN=") }
+            .map { String($0.dropFirst(3)) } ?? subject
+    }
+
+    /// What the prompt says. `now` decides the expiry hint; dates are shown
+    /// in `locale` and `timeZone`.
+    func wording(now: Date, locale: Locale = .current, timeZone: TimeZone = .current) -> CertificateWording {
+        let style = Date.FormatStyle(date: .long, time: .omitted, locale: locale, timeZone: timeZone)
+        var warning: String?
+        var previous: String?
+        var previousExpiry: String?
+        switch kind {
+        case .new:
+            break
+        case .changed(let oldSha256, let oldNotAfterMs):
+            previous = oldSha256
+            // A pin without an expiry (0) gets no hint.
+            let oldExpiry = oldNotAfterMs > 0 ? Date(timeIntervalSince1970: TimeInterval(oldNotAfterMs) / 1000) : nil
+            previousExpiry = oldExpiry?.formatted(style)
+            if let oldExpiry, oldExpiry.timeIntervalSince(now) <= Self.renewalWindow {
+                let verb = oldExpiry <= now ? "expired" : "expires"
+                warning = "The previous certificate \(verb) on \(oldExpiry.formatted(style)). Windows renews its "
+                    + "own certificate, so this is expected if nothing else changed."
+            } else {
+                warning = "This could mean someone is intercepting the connection."
+            }
+        }
+        return CertificateWording(
+            title: isChanged ? "Certificate Changed" : "Trust This Computer?",
+            headline: isChanged
+                ? "The certificate for \(host) has changed."
+                : "Halo hasn't seen this computer's certificate before.",
+            warning: warning,
+            previous: previous,
+            previousExpiry: previousExpiry,
+            server: port == 3389 ? host : "\(host):\(port)",
+            validity: "\(notBefore.formatted(style)) to \(notAfter.formatted(style))",
+            authority: trustedBySystem
+                ? "Issued by an authority this device trusts"
+                : "Self-signed, or not trusted by this device",
+            name: nameMatches
+                ? nil
+                : "It's issued to \(commonName), not \(host). Windows names its certificate after the computer, "
+                    + "so this is usual.")
+    }
+}
+
+/// The certificate prompt's text.
+struct CertificateWording: Equatable {
+    var title: String
+    var headline: String
+    /// Changed only: the expiry hint, or the warning about interception.
+    var warning: String?
+    /// Changed only: the pinned certificate's fingerprint, and its expiry when known.
+    var previous: String?
+    var previousExpiry: String?
+    var server: String
+    var validity: String
+    var authority: String
+    /// Set when the certificate names something other than the host typed into Halo.
+    var name: String?
+}

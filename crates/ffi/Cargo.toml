@@ -29,5 +29,6 @@ uuid.workspace = true
 halo-core-vault = { workspace = true, features = ["test-support"] }
 halo-ssh-testserver.workspace = true
 halo-vnc-testserver.workspace = true
+halo-rdp-testserver.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

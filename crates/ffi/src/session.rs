@@ -45,8 +45,11 @@ pub enum CloseReason {
     Unsupported {
         what: String,
     },
+    /// A shell exited, or Windows ended the session on purpose; `message`
+    /// says why, when known (RDP).
     RemoteClosed {
         exit_status: Option<u32>,
+        message: Option<String>,
     },
     UserClosed,
     Internal {
@@ -58,6 +61,16 @@ pub enum CloseReason {
 pub enum TrustKind {
     New,
     Changed { old_fingerprint: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum CertificateKind {
+    New,
+    /// `old_not_after_ms`: when the pinned certificate expires or expired (Unix ms).
+    Changed {
+        old_sha256: String,
+        old_not_after_ms: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -134,6 +147,21 @@ pub enum SessionEvent {
     Notice {
         message: String,
     },
+    /// Trust this server's TLS certificate (RDP)? Answer with `answer_trust`.
+    /// Times are Unix ms.
+    CertificatePrompt {
+        prompt_id: u64,
+        host: String,
+        port: u16,
+        sha256: String,
+        subject: String,
+        issuer: String,
+        not_before_ms: i64,
+        not_after_ms: i64,
+        trusted_by_system: bool,
+        name_matches: bool,
+        kind: CertificateKind,
+    },
     /// Go ahead with an unencrypted or passwordless connection? Answer with `answer_trust`.
     InsecurePrompt {
         prompt_id: u64,
@@ -199,7 +227,13 @@ impl From<hs::CloseReason> for CloseReason {
             hs::CloseReason::TrustRejected => Self::TrustRejected,
             hs::CloseReason::HostKeyChanged => Self::HostKeyChanged,
             hs::CloseReason::Unsupported(what) => Self::Unsupported { what },
-            hs::CloseReason::RemoteClosed { exit_status } => Self::RemoteClosed { exit_status },
+            hs::CloseReason::RemoteClosed {
+                exit_status,
+                message,
+            } => Self::RemoteClosed {
+                exit_status,
+                message,
+            },
             hs::CloseReason::UserClosed => Self::UserClosed,
             hs::CloseReason::Internal(message) => Self::Internal { message },
         }
@@ -300,6 +334,40 @@ impl From<hs::SessionEvent> for SessionEvent {
                 reason: reason.into(),
             },
             hs::SessionEvent::Notice { message } => Self::Notice { message },
+            hs::SessionEvent::CertificatePrompt {
+                prompt_id,
+                host,
+                port,
+                sha256,
+                subject,
+                issuer,
+                not_before_ms,
+                not_after_ms,
+                trusted_by_system,
+                name_matches,
+                kind,
+            } => Self::CertificatePrompt {
+                prompt_id,
+                host,
+                port,
+                sha256,
+                subject,
+                issuer,
+                not_before_ms,
+                not_after_ms,
+                trusted_by_system,
+                name_matches,
+                kind: match kind {
+                    hs::CertificateKind::New => CertificateKind::New,
+                    hs::CertificateKind::Changed {
+                        old_sha256,
+                        old_not_after_ms,
+                    } => CertificateKind::Changed {
+                        old_sha256,
+                        old_not_after_ms,
+                    },
+                },
+            },
             hs::SessionEvent::InsecurePrompt {
                 prompt_id,
                 host,

@@ -1,0 +1,42 @@
+[package]
+name = "halo-proto-rdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+halo-framebuffer.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+socket2.workspace = true
+sha2.workspace = true
+# ring only, and our own certificate checks (spec §4, §5): not ironrdp-tls.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-platform-verifier = "0.6"
+x509-cert = "0.2"
+zeroize.workspace = true
+ironrdp-connector = "=0.11.0"
+ironrdp-tokio = "=0.11.0"
+ironrdp-pdu = "=0.10.0"
+ironrdp-core = "=0.3.0"
+ironrdp-session = "=0.12.0"
+ironrdp-graphics = "=0.10.0"
+ironrdp-dvc = "=0.9.0"
+ironrdp-displaycontrol = "=0.9.0"
+ironrdp-cliprdr = "=0.8.0"
+ironrdp-rdpsnd = "=0.10.0"
+ironrdp-svc = "=0.9.0"
+ironrdp-rdpdr = "=0.8.0"
+
+[features]
+# Records sessions for golden-frame tests (see `capture`). Never in the app.
+capture = []
+
+[dev-dependencies]
+halo-rdp-testserver.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[[example]]
+name = "record"
+required-features = ["capture"]

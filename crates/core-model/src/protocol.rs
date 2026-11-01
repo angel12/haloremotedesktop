@@ -39,8 +39,12 @@ pub enum Scaling {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DpiScale {
+    /// Pixels at the screen's scale (200% on a Retina Mac or iPad, 300% on iPhone).
     Auto,
+    /// Pixels, with Windows scaling at this percentage.
     Percent(u16),
+    /// Points at 100%, scaled up locally: the least data.
+    LowResolution,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +222,18 @@ mod tests {
             panic!("not screen sharing");
         };
         assert_eq!(s.resize_to_window, Inheritable::Inherit);
+    }
+
+    #[test]
+    fn dpi_scale_names_round_trip() {
+        for (scale, json) in [
+            (DpiScale::Auto, r#""auto""#),
+            (DpiScale::Percent(150), r#"{"percent":150}"#),
+            (DpiScale::LowResolution, r#""low_resolution""#),
+        ] {
+            assert_eq!(serde_json::to_string(&scale).unwrap(), json);
+            assert_eq!(serde_json::from_str::<DpiScale>(json).unwrap(), scale);
+        }
     }
 
     #[test]

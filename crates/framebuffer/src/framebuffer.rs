@@ -110,6 +110,34 @@ impl PixelsMut<'_> {
         self.damage.push(clip);
     }
 
+    /// Copies `rect` from a BGRX image laid out like this frame (same
+    /// coordinates; rows `stride` bytes apart), forcing alpha opaque. Parts
+    /// outside either one are skipped.
+    pub fn put_bgrx_from(&mut self, rect: Rect, image: &[u8], stride: usize) {
+        let clip = rect.clipped(self.width, self.height);
+        if clip.is_empty() {
+            return;
+        }
+        let row_bytes = clip.w as usize * 4;
+        for row in clip.y..clip.bottom() {
+            let src_start = row as usize * stride + clip.x as usize * 4;
+            let Some(src_row) = image.get(src_start..src_start + row_bytes) else {
+                break;
+            };
+            let dst_start = row as usize * self.stride + clip.x as usize * 4;
+            let dst = &mut self.bytes[dst_start..dst_start + row_bytes];
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                *d = [s[0], s[1], s[2], 255];
+            }
+        }
+        self.damage.push(clip);
+    }
+
     /// Fills `rect` with one BGRA colour.
     pub fn fill(&mut self, rect: Rect, bgra: [u8; 4]) {
         let clip = rect.clipped(self.width, self.height);
@@ -367,6 +395,36 @@ mod tests {
             assert_eq!(px.pixel(5, 5), [7, 7, 7, 255], "alpha forced opaque");
             assert_eq!(px.pixel(52, 52), [1, 2, 3, 255]);
         });
+    }
+
+    #[test]
+    fn put_bgrx_from_copies_a_rect_of_a_strided_image() {
+        let fb = Framebuffer::new(4, 3);
+        // A 4×3 image with 2 bytes of padding per row; pixel (x, y) = [x, y, 9, 0].
+        let stride = 4 * 4 + 2;
+        let mut image = vec![0u8; stride * 3];
+        for y in 0..3 {
+            for x in 0..4 {
+                image[y * stride + x * 4..][..4].copy_from_slice(&[x as u8, y as u8, 9, 0]);
+            }
+        }
+        let _ = fb.lock(32);
+        fb.unlock();
+        fb.write(|px| px.put_bgrx_from(Rect::new(1, 1, 2, 2), &image, stride));
+        let (_, damage) = fb.lock(32);
+        fb.unlock();
+        assert_eq!(damage, vec![Rect::new(1, 1, 2, 2)]);
+        fb.write(|px| {
+            assert_eq!(px.pixel(2, 2), [2, 2, 9, 255]);
+            assert_eq!(
+                px.pixel(0, 0),
+                [0, 0, 0, 255],
+                "outside the rect: still black"
+            );
+        });
+        // A rect past the image's end stops at its last full row.
+        fb.write(|px| px.put_bgrx_from(Rect::new(0, 0, 4, 3), &image[..stride * 2], stride));
+        fb.write(|px| assert_eq!(px.pixel(3, 2), [0, 0, 0, 255]));
     }
 
     #[test]
