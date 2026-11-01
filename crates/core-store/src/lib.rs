@@ -17,4 +17,4 @@ pub use repository::{
 };
 pub use snapshot::{list_snapshots, prune_snapshots, restore_snapshot, SNAPSHOT_PREFIX};
 pub use store::Store;
-pub use sync::{keys as sync_keys, InboxRow, OutboxEntry, MAX_CONFLICTS};
+pub use sync::{keys as sync_keys, InboxRow, OutboxEntry, MAX_CONFLICTS, RTYPE_DELETED_MARKER};

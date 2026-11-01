@@ -36,6 +36,11 @@ pub struct OutboxEntry {
     pub flagged: bool,
 }
 
+/// The inbox `rtype` of a remote deletion that arrived before the zone was
+/// confirmed as this vault's: it waits there and applies when the inbox
+/// drains. A later save for the same id replaces it.
+pub const RTYPE_DELETED_MARKER: &str = "deleted";
+
 /// A remote record waiting to be merged, still encrypted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxRow {
@@ -219,6 +224,24 @@ impl Store {
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?)
+    }
+
+    /// Applies a deletion made on another device: an unpushed local edit is
+    /// quarantined first, never lost. Also removes `id` from the inbox.
+    /// Returns the removed row's type, if there was one.
+    pub fn apply_remote_delete(
+        &mut self,
+        id: Uuid,
+        now_ms: i64,
+    ) -> Result<Option<String>, StoreError> {
+        let local = self.get(id)?;
+        if let Some(row) = &local {
+            if !row.deleted && self.outbox_entry(id)?.is_some() {
+                self.quarantine(id, "deleted on another device while edited here", now_ms)?;
+            }
+        }
+        self.remove_record(id)?;
+        Ok(local.map(|r| r.rtype))
     }
 
     /// The record was deleted on the server: forget it here too.

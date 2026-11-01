@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::repository::quarantine_reason;
 use crate::{
-    rules_for, InboxRow, RecordRow, RepoError, Repository, RTYPE_INSECURE_ACK, RTYPE_KNOWN_HOST,
-    RTYPE_NODE, RTYPE_PINNED_CERT,
+    rules_for, InboxRow, RecordRow, RepoError, Repository, RTYPE_DELETED_MARKER,
+    RTYPE_INSECURE_ACK, RTYPE_KNOWN_HOST, RTYPE_NODE, RTYPE_PINNED_CERT,
 };
 
 /// Trashed nodes are deleted for good after this many days (spec §3).
@@ -156,6 +156,15 @@ impl Repository {
     pub fn drain_inbox(&mut self, now_ms: i64) -> Result<DrainReport, RepoError> {
         let mut report = DrainReport::default();
         for entry in self.store().inbox()? {
+            if entry.rtype == RTYPE_DELETED_MARKER {
+                // A deletion held until the zone was confirmed.
+                let rtype = self.store_mut().apply_remote_delete(entry.id, now_ms)?;
+                report.changed.push(entry.id);
+                report
+                    .types
+                    .insert(rtype.unwrap_or_else(|| RTYPE_NODE.to_owned()));
+                continue;
+            }
             if !is_vault_record(&entry.rtype) {
                 if entry.rtype == RTYPE_VAULT_HEADER {
                     continue;
@@ -413,6 +422,49 @@ mod tests {
 
     fn node(r: &mut Repository, id: Uuid) -> Node {
         r.load_tree(0).unwrap().tree.get(id).unwrap().clone()
+    }
+
+    fn marker(id: Uuid) -> InboxRow {
+        InboxRow {
+            id,
+            rtype: RTYPE_DELETED_MARKER.to_owned(),
+            schema: 0,
+            envelope: vec![],
+            version: vec![],
+        }
+    }
+
+    #[test]
+    fn a_held_deletion_quarantines_a_dirty_local_row() {
+        let key = VaultKey::generate();
+        let mut r = device(&key);
+        let f = Node::new_folder("Prod", None, "V");
+        r.save_node(&f, 1_000).unwrap();
+        r.store_mut().inbox_put(&marker(f.id)).unwrap();
+        let report = r.drain_inbox(2_000).unwrap();
+        assert_eq!(report.changed, vec![f.id]);
+        assert!(report.types.contains(RTYPE_NODE));
+        assert_eq!(r.store().get(f.id).unwrap(), None);
+        let q = r.store().quarantined().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, f.id);
+        assert!(r.store().inbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_record_sent_again_after_a_held_deletion_wins() {
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let f = Node::new_folder("Prod", None, "V");
+        mac.save_node(&f, 1_000).unwrap();
+        phone.store_mut().inbox_put(&marker(f.id)).unwrap();
+        phone
+            .store_mut()
+            .inbox_put(&sent(&mac, f.id, b"t2"))
+            .unwrap();
+        phone.drain_inbox(2_000).unwrap();
+        assert_eq!(node(&mut phone, f.id), f);
+        assert!(phone.store().quarantined().unwrap().is_empty());
     }
 
     #[test]

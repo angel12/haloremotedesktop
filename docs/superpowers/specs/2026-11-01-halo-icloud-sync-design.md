@@ -86,7 +86,7 @@ After every batch of remote records is merged, `core-sync` looks for parent loop
 |---|---|
 | `records.version BLOB` (replaces `remote_version TEXT`, which is copied over and then ignored) | CloudKit's archived system fields, about 2 KB, opaque |
 | `outbox.generation INTEGER NOT NULL DEFAULT 0` (generations come from a never-repeating counter in `meta`), `outbox.conflicts INTEGER NOT NULL DEFAULT 0`, `outbox.flagged INTEGER NOT NULL DEFAULT 0` | Generation-checked pushes; the conflict retry counter (§5 of the parent spec) |
-| New `inbox (id PRIMARY KEY, rtype, schema, envelope, version, seq)`; remote deletes need no key and apply at once through `remote_deleted` | Remote records waiting for the vault key |
+| New `inbox (id PRIMARY KEY, rtype, schema, envelope, version, seq)`; remote deletes need no key and apply at once through `remote_deleted` | Remote records waiting for the vault key; deletions received before the zone is confirmed wait there as markers |
 | `meta`: `device_id`, `hlc_last`, `sync_engine_state`, `sync_enabled`, `sync_account`, `sync_phase`, `sync_remote_header` | All sync state in one place, so a backup carries it consistently |
 
 - **`put_local`** takes the next generation each time. A local edit doesn't reset the conflict counter or the flag; only **Retry** (`unflag`) or `mark_all_dirty` does.
@@ -185,7 +185,7 @@ On unlock, nodes whose `deleted_at` is more than 30 days old are replaced with t
 1. Check `accountStatus()`. Fetch `userRecordID` and call `enable(account)`, which stores it as `sync_account` and sets `AwaitingFirstFetch`.
 2. Take a snapshot: `halo-snapshot-<stamp>-presync.sqlite`, using the Beta readiness shape, which daily pruning never deletes.
 3. The driver queues the zone save and calls `fetchChanges()`. When the fetch succeeds, `initial_fetch_done()` decides:
-   - **No header in iCloud:** queue the header alone (`UploadingHeader`). When its push succeeds, mark every record dirty and go `Active`.
+   - **No header in iCloud:** queue the header alone (`UploadingHeader`). When its push succeeds, go `Active`; `enable` already queued every record.
      - If the header save hits a conflict, another device won the race to an empty zone. The phase becomes `Paused(DifferentVault)`, or `Active` if it turns out to be the same vault.
      - No record is ever uploaded before this device's header is confirmed as the zone's header.
    - **Same vault:** go `Active`. The inbox merges, then local dirty records push.

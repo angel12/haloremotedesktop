@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use halo_core_store::{InboxRow, Repository, Store, StoreError};
+use halo_core_store::{InboxRow, Repository, Store, StoreError, RTYPE_DELETED_MARKER};
 use halo_core_vault::{RecoveryKey, VaultHeader};
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -943,27 +943,33 @@ impl SyncEngine {
     pub fn remote_deleted(&self, ids: Vec<String>) -> Result<ApplyReport, HaloError> {
         self.with(|inner, _| {
             let store = store_of(&mut inner.phase)?;
-            // Before the zone is confirmed as this vault's, a deletion is
-            // ignored: the record comes back in a later full fetch if it
-            // still exists.
-            if ignores_server(store)? || !may_merge(store)? {
+            if ignores_server(store)? {
                 return Ok((ApplyReport::default(), Effects::default()));
             }
+            // Before the zone is confirmed as this vault's, a deletion waits
+            // in the inbox as a marker (the engine won't send it again).
+            let hold = !may_merge(store)?;
             let now = now_ms();
             let mut removed = Vec::new();
             for id in ids.iter().filter(|id| id.as_str() != HEADER_RECORD_ID) {
                 let uuid = parse_id(id)?;
                 let store = store_of(&mut inner.phase)?;
-                if let Some(row) = store.get(uuid).map_err(st)? {
-                    removed.push(id.clone());
-                    if !row.deleted && store.outbox_entry(uuid).map_err(st)?.is_some() {
-                        // An unpushed edit is set aside, never lost.
-                        store
-                            .quarantine(uuid, "deleted on another device while edited here", now)
-                            .map_err(st)?;
-                    }
+                if hold {
+                    store
+                        .inbox_put(&InboxRow {
+                            id: uuid,
+                            rtype: RTYPE_DELETED_MARKER.to_owned(),
+                            schema: 0,
+                            envelope: Vec::new(),
+                            version: Vec::new(),
+                        })
+                        .map_err(st)?;
+                    continue;
                 }
-                store.remove_record(uuid).map_err(st)?;
+                // An unpushed edit is set aside in quarantine, never lost.
+                if store.apply_remote_delete(uuid, now).map_err(st)?.is_some() {
+                    removed.push(id.clone());
+                }
             }
             let mut fx = Effects::status();
             if !removed.is_empty() {
@@ -1597,13 +1603,26 @@ mod tests {
     }
 
     #[test]
-    fn a_deletion_before_the_zone_is_confirmed_is_ignored() {
+    fn a_deletion_before_the_zone_is_confirmed_waits_for_it() {
         let (_dir, core) = unlocked_test_core();
+        let sync = activate(&core);
         let id = folder(&core);
-        let sync = core.clone().sync();
-        sync.enable("acct".into()).unwrap();
+        flush(&sync);
+        sync.account_changed(None).unwrap();
+        assert_eq!(
+            sync.account_changed(Some("acct".into())).unwrap(),
+            AccountCheck::Same
+        );
+        assert_eq!(phase(&core), SyncPhase::AwaitingFirstFetch);
         sync.remote_deleted(vec![id.clone()]).unwrap();
-        assert!(has_row(&core, &id));
+        assert!(has_row(&core, &id), "held, not applied yet");
+        assert_eq!(inbox_len(&core), 1);
+        assert_eq!(sync.initial_fetch_done().unwrap(), FetchOutcome::Active);
+        assert!(!has_row(&core, &id), "applied once the zone is confirmed");
+        assert_eq!(inbox_len(&core), 0);
+        assert!(core
+            .read(|tree, _| Ok(tree.get(Uuid::parse_str(&id).unwrap()).is_none()))
+            .unwrap());
     }
 
     #[test]
