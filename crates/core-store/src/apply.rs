@@ -72,10 +72,15 @@ impl Repository {
         }
         if remote.schema > SCHEMA_VERSION {
             // Written by a newer app: keep it untouched (read-only here).
-            self.store_mut().put_remote(&remote_row)?;
-            if let Some(entry) = dirty {
-                self.store_mut().drop_outbox(remote.id, entry.generation)?;
+            // An unpushed local edit is set aside first, never overwritten.
+            if local.is_some() && dirty.is_some() {
+                self.store_mut().quarantine(
+                    remote.id,
+                    "superseded by a newer version of Halo",
+                    now_ms,
+                )?;
             }
+            self.store_mut().put_remote(&remote_row)?;
             return Ok(Merged::Changed);
         }
         let theirs = match self.payload(&remote_row) {
@@ -291,7 +296,10 @@ impl Repository {
     /// Tombstones are dropped and versions cleared. Used to copy this
     /// device's items into another vault and after a restore (§5, §7).
     ///
-    /// Records this build can't read are left out and counted.
+    /// Records this build can't read are never dropped: with no `target`,
+    /// newer-schema rows are carried over unchanged (version cleared); every
+    /// other unreadable row is copied to quarantine first. All of them are
+    /// counted in the return value (the rows not re-sealed).
     pub fn reseal_all(
         &mut self,
         target: Option<(&VaultKey, u32)>,
@@ -313,13 +321,30 @@ impl Repository {
             if row.deleted || !is_vault_record(&row.rtype) {
                 continue;
             }
-            let Ok(old) = (if row.schema > SCHEMA_VERSION {
-                Err(RepoError::WrongVaultKey)
-            } else {
-                self.payload(&row)
-            }) else {
+            if row.schema > SCHEMA_VERSION {
                 skipped += 1;
+                if target.is_none() {
+                    fresh.push(RecordRow {
+                        version: None,
+                        ..row
+                    });
+                } else {
+                    self.store_mut().quarantine(
+                        row.id,
+                        "newer schema; can't move to another vault",
+                        now_ms,
+                    )?;
+                }
                 continue;
+            }
+            let old = match self.payload(&row) {
+                Ok(p) => p,
+                Err(e) => {
+                    skipped += 1;
+                    let reason = quarantine_reason(&e);
+                    self.store_mut().quarantine(row.id, &reason, now_ms)?;
+                    continue;
+                }
             };
             let mut c = Default::default();
             stamp(rules_for(&row.rtype), None, &old.r, &mut c, at);
@@ -644,5 +669,68 @@ mod tests {
             .payload(&in_y.store().get(host.id).unwrap().unwrap())
             .unwrap();
         assert!(p.c.values().all(|h| h.wall_ms == 2_000), "fresh clocks win");
+    }
+
+    #[test]
+    fn a_newer_schema_copy_keeps_an_unpushed_local_edit_in_quarantine() {
+        let key = VaultKey::generate();
+        let mut r = device(&key);
+        let f = Node::new_folder("Prod", None, "V");
+        r.save_node(&f, 1_000).unwrap();
+        let old = r.store().get(f.id).unwrap().unwrap();
+        let mut remote = sent(&r, f.id, b"t9");
+        remote.schema = SCHEMA_VERSION + 1;
+        remote.envelope = vec![9, 9, 9];
+        assert_eq!(r.merge_remote(&remote, 2_000).unwrap(), Merged::Changed);
+        let row = r.store().get(f.id).unwrap().unwrap();
+        assert_eq!(row.schema, SCHEMA_VERSION + 1);
+        let q = r.store().quarantined().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].envelope, old.envelope);
+        assert!(r.store().outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn resealing_keeps_what_it_cannot_read() {
+        let key = VaultKey::generate();
+        let other = VaultKey::generate();
+        let setup = || {
+            let mut r = device(&key);
+            let good = Node::new_folder("good", None, "V");
+            r.save_node(&good, 1_000).unwrap();
+            let mut stranger = device(&VaultKey::generate());
+            let junk = Node::new_folder("junk", None, "k");
+            stranger.save_node(&junk, 1_000).unwrap();
+            let mut garbage = stranger.store().get(junk.id).unwrap().unwrap();
+            garbage.version = None;
+            r.store_mut().put_remote(&garbage).unwrap();
+            let mut newer = stranger.store().get(junk.id).unwrap().unwrap();
+            newer.id = Uuid::new_v4();
+            newer.schema = SCHEMA_VERSION + 1;
+            newer.version = None;
+            r.store_mut().put_remote(&newer).unwrap();
+            (r, good, junk, newer)
+        };
+
+        let (mut r, good, junk, newer) = setup();
+        assert_eq!(r.reseal_all(None, 2_000).unwrap(), 2);
+        let kept = r.store().get(newer.id).unwrap().unwrap();
+        assert_eq!(kept.envelope, newer.envelope);
+        assert_eq!(kept.schema, newer.schema);
+        assert!(r.store().get(junk.id).unwrap().is_none());
+        let q = r.store().quarantined().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, junk.id);
+        assert!(r.load_tree(0).unwrap().tree.get(good.id).is_some());
+
+        let (mut r, _good, _junk, newer) = setup();
+        assert_eq!(r.reseal_all(Some((&other, 1)), 2_000).unwrap(), 2);
+        assert!(r.store().get(newer.id).unwrap().is_none());
+        assert!(r
+            .store()
+            .quarantined()
+            .unwrap()
+            .iter()
+            .any(|q| q.id == newer.id));
     }
 }
