@@ -70,7 +70,7 @@ Unit by unit, the side with the newer clock wins. Equal clocks are impossible ac
 
 - **Map entries:** if one side's presence clock says "absent" and is newer than every clock inside the other side's entry, the entry is deleted. Otherwise the entry survives with its fields merged.
 - **The merged clock map:** the per-unit maximum.
-- **Determinism:** the merge is commutative, associative and idempotent. Property tests check all three.
+- **Determinism:** the merge is commutative and idempotent, and absorbs a copy it already merged; property tests check these. It is not associative across delete-vs-edit of an endpoint, which a hub (every merge is device copy vs. server copy) doesn't need. Any edit inside an endpoint renews its presence clock.
 
 ### Breaking cycles
 
@@ -85,11 +85,11 @@ After every batch of remote records is merged, `core-sync` looks for parent loop
 | Change | Why |
 |---|---|
 | `records.version BLOB` (replaces `remote_version TEXT`, which is copied over and then ignored) | CloudKit's archived system fields, about 2 KB, opaque |
-| `outbox.generation INTEGER NOT NULL DEFAULT 1`, `outbox.conflicts INTEGER NOT NULL DEFAULT 0`, `outbox.flagged INTEGER NOT NULL DEFAULT 0` | Generation-checked pushes; the conflict retry counter (§5 of the parent spec) |
-| New `inbox (id PRIMARY KEY, rtype, schema, envelope, deleted, version)` | Remote records waiting for the vault key |
+| `outbox.generation INTEGER NOT NULL DEFAULT 0` (generations come from a never-repeating counter in `meta`), `outbox.conflicts INTEGER NOT NULL DEFAULT 0`, `outbox.flagged INTEGER NOT NULL DEFAULT 0` | Generation-checked pushes; the conflict retry counter (§5 of the parent spec) |
+| New `inbox (id PRIMARY KEY, rtype, schema, envelope, version, seq)`; remote deletes need no key and apply at once through `remote_deleted` | Remote records waiting for the vault key |
 | `meta`: `device_id`, `hlc_last`, `sync_engine_state`, `sync_enabled`, `sync_account`, `sync_phase`, `sync_remote_header` | All sync state in one place, so a backup carries it consistently |
 
-- **`put_local`** bumps the generation each time (insert with 1, else `generation + 1`, and reset `conflicts`).
+- **`put_local`** takes the next generation each time. A local edit doesn't reset the conflict counter or the flag; only **Retry** (`unflag`) or `mark_all_dirty` does.
 - **`put_remote(row)`** writes the record and its version and never touches the outbox. This closes "Remote apply path".
 - **`push_succeeded(id, version, sent_generation)`** stores the version. It deletes the outbox entry only if its generation is still `sent_generation`, and returns whether the record is still dirty. This closes the "`mark_pushed` race"; `mark_pushed` is removed.
 - **Tombstones:** a pushed tombstone (`deleted = 1`) is removed from `records` once its delete succeeds.
@@ -101,12 +101,12 @@ After every batch of remote records is merged, `core-sync` looks for parent loop
 `HaloCore.sync()` returns an `Arc<SyncEngine>` that shares the core's lock. Swift drives it; Rust never calls out to make progress.
 
 ```rust
-fn pending_changes(limit: u32) -> Vec<String>;      // ids; withheld: flagged ids, ids with an inbox entry, and everything but the header until the header is confirmed
+fn pending_changes(limit: u32) -> Vec<PendingChange>;  // { id, delete }; withheld: flagged ids, ids with an inbox entry, everything while a restore awaits its re-stamp, and everything but the header until the header is confirmed
 fn outgoing(id: String) -> Option<OutgoingRecord>;  // None = no longer dirty (or withheld)
 fn apply_remote(records: Vec<RemoteRecord>) -> ApplyReport;
 fn remote_deleted(ids: Vec<String>) -> ApplyReport;
 fn push_succeeded(id: String, version: Vec<u8>, sent_generation: u64) -> bool; // true = still dirty
-fn delete_succeeded(id: String, sent_generation: u64) -> bool;
+fn delete_succeeded(id: String) -> bool;
 fn resolve_conflict(id: String, server: RemoteRecord);  // merge (or inbox if locked); driver re-queues
 fn record_gone(id: String);                         // unknownItem on save: clear version, keep dirty
 fn save_engine_state(bytes: Vec<u8>); fn load_engine_state() -> Option<Vec<u8>>;
@@ -132,9 +132,9 @@ Every remote record first goes into the `inbox`, and its version is stored. Drai
 | Local state | Result |
 |---|---|
 | No local row | Decrypt to validate, then `put_remote` |
-| Local row, not dirty | Merge. Normally the remote copy simply wins, because its clocks dominate |
+| Local row, not dirty | The server copy wins whole: it already holds everything this device pushed (merging could bring back fields the server's history dropped) |
 | Local row, dirty | Merge. If the merge equals the server copy, drop the outbox entry; otherwise store the merge, keep it dirty and report it in `requeued` |
-| Schema newer than this build | `put_remote` the raw envelope untouched; the record is read-only here (§5 "Unknown newer schema") |
+| Schema newer than this build | `put_remote` the raw envelope untouched; the record is read-only here (§5 "Unknown newer schema"). A dirty local copy is quarantined first, never dropped |
 | Fails to decrypt or parse | Quarantine (existing rules), never merge |
 
 The header record is handled separately (§5).
