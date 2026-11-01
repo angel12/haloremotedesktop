@@ -19,7 +19,7 @@ enum SaveFailurePlan: Equatable {
     case resolveConflictAndRequeue
     /// The zone isn't there yet while this vault is first uploading: create it, then send again.
     case recreateZoneAndRequeue
-    /// The zone was deleted while syncing: pause; never recreate it silently.
+    /// The zone was deleted while Active: pause; never recreate it silently.
     case zoneGone
     /// The server no longer has the record: Rust forgets its version, then send again.
     case recordGoneAndRequeue
@@ -218,7 +218,9 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         case .zoneNotFound:
             switch phase {
             case .awaitingFirstFetch, .uploadingHeader: .recreateZoneAndRequeue
-            default: .zoneGone
+            case .active: .zoneGone
+            // Paused (keep its reason), off or unknown: nothing to recreate or re-pause.
+            default: .permanent
             }
         case .unknownItem:
             .recordGoneAndRequeue
@@ -270,12 +272,13 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
             again.append(.saveRecord(recordID))
         }
         var zoneGone = false
+        // Read once: pausing for one failure mustn't turn the rest of the batch into permanent failures.
+        let phase = try? sync.status().phase
         for failed in sent.failedRecordSaves {
             let recordID = failed.record.recordID
             let id = recordID.recordName
             _ = generations.take(id)
             let server = failed.error.serverRecord
-            let phase = try? sync.status().phase
             switch Self.plan(for: failed.error.code, hasServerRecord: server != nil, phase: phase) {
             case .resolveConflictAndRequeue:
                 if let server {

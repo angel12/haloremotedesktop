@@ -106,8 +106,10 @@ final class SyncTests: XCTestCase {
         }
         // A zone deleted while syncing is never recreated silently.
         XCTAssertEqual(plan(.zoneNotFound, .active), .zoneGone)
-        XCTAssertEqual(plan(.zoneNotFound, .paused(reason: .differentVault)), .zoneGone)
-        XCTAssertEqual(plan(.zoneNotFound, nil), .zoneGone)
+        // Paused or unknown: keep the existing pause reason.
+        XCTAssertEqual(plan(.zoneNotFound, .paused(reason: .differentVault)), .permanent)
+        XCTAssertEqual(plan(.zoneNotFound, .paused(reason: .accountChanged)), .permanent)
+        XCTAssertEqual(plan(.zoneNotFound, nil), .permanent)
         // The first upload creates it.
         XCTAssertEqual(plan(.zoneNotFound, .awaitingFirstFetch), .recreateZoneAndRequeue)
         XCTAssertEqual(plan(.zoneNotFound, .uploadingHeader), .recreateZoneAndRequeue)
@@ -182,13 +184,26 @@ final class SyncTests: XCTestCase {
         XCTAssertNotEqual(WaitingForICloud().localizedDescription, NoICloudAccount().localizedDescription)
     }
 
-    func testAnUnavailableBuildHasNoVaultToJoinIntoAndAbandoningIsHarmless() async throws {
+    func testAbandoningAJoinLeavesAnArrivedVaultsSyncAlone() async throws {
         let store = try await TestVault.unlockedStore()
         let sync = try XCTUnwrap(store.sync)
         XCTAssertTrue(sync.hasVault)
         // A vault is here: leaving Join never turns sync off on its behalf.
         await sync.abandonJoin()
         XCTAssertEqual(sync.status?.phase, .off)
+    }
+
+    func testAbandoningAJoinWithNoVaultTurnsSyncOff() async throws {
+        let core = try HaloCore.open(dataDir: TestVault.freshDir())
+        let sync = SyncController(core: core, containerID: nil, keyStore: EphemeralKeyStore())
+        XCTAssertFalse(sync.hasVault)
+        // As `join()` leaves it while waiting for iCloud's header.
+        try core.sync().enable(account: "_account")
+        sync.refresh()
+        XCTAssertEqual(sync.status?.phase, .awaitingFirstFetch)
+        await sync.abandonJoin()
+        XCTAssertEqual(sync.status?.phase, .off)
+        XCTAssertFalse(sync.isOn)
     }
 }
 

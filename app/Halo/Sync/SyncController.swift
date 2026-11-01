@@ -159,9 +159,15 @@ final class SyncController {
     }
 
     /// Leaving the Join screen: turns sync off again, unless a vault arrived meanwhile.
+    /// Rust is disabled before the driver stops, so a header arriving while it
+    /// stops is ignored (Rust drops server input while Off) instead of landing
+    /// on a device whose sync is then off.
     func abandonJoin() async {
         guard !hasVault else { return }
-        await turnOff()
+        try? engine.disable()
+        await driver?.stop()
+        driver = nil
+        refresh()
     }
 
     /// Whether this device has a vault (locked or not).
