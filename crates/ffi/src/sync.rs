@@ -213,10 +213,27 @@ fn header_dirty(store: &Store) -> Result<bool, StoreError> {
     Ok(store.meta_get(META_HEADER_DIRTY)?.is_some())
 }
 
+/// The header's dirty generation: 8 little-endian bytes. Any other
+/// non-empty value (a restore writes `1`) reads as generation 0.
+fn header_generation(store: &Store) -> Result<u64, StoreError> {
+    Ok(store
+        .meta_get(META_HEADER_DIRTY)?
+        .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+        .map(u64::from_le_bytes)
+        .unwrap_or(0))
+}
+
+/// Marks the header as needing upload, bumping its generation so an edit
+/// made while a push is in flight isn't lost.
+fn mark_header_dirty(store: &mut Store) -> Result<(), StoreError> {
+    let next = header_generation(store)?.wrapping_add(1);
+    store.meta_set(META_HEADER_DIRTY, &next.to_le_bytes())
+}
+
 /// A local passphrase or Recovery Key change: the header must upload.
 pub(crate) fn header_edited(store: &mut Store) -> Result<(), StoreError> {
     if enabled(store)? {
-        store.meta_set(META_HEADER_DIRTY, b"1")?;
+        mark_header_dirty(store)?;
     }
     Ok(())
 }
@@ -240,7 +257,7 @@ fn reset(store: &mut Store, has_vault: bool) -> Result<(), StoreError> {
     }
     store.mark_all_dirty(now_ms())?;
     if has_vault {
-        store.meta_set(META_HEADER_DIRTY, b"1")?;
+        mark_header_dirty(store)?;
     } else {
         store.meta_remove(META_HEADER_DIRTY)?;
     }
@@ -308,6 +325,35 @@ fn adopt_header(store: &mut Store, remote: &VaultHeader, version: &[u8]) -> Resu
     store.meta_remove(META_REMOTE_HEADER_VERSION)
 }
 
+/// The meta changes that make `json` this device's header, atomically with
+/// the record switch.
+fn switch_meta<'a>(json: &'a [u8], version: &'a [u8]) -> [(&'static str, Option<&'a [u8]>); 6] {
+    [
+        (META_HEADER, Some(json)),
+        (META_HEADER_VERSION, Some(version)),
+        (META_HEADER_DIRTY, None),
+        (META_REMOTE_HEADER, None),
+        (META_REMOTE_HEADER_VERSION, None),
+        (META_PHASE, Some(SyncPhase::Active.encode().as_bytes())),
+    ]
+}
+
+/// Merges records that waited in the inbox for the zone's header to be
+/// confirmed (sync just became `Active`).
+fn drain_into(inner: &mut Inner, fx: &mut Effects) -> Result<(), HaloError> {
+    let (queued, change) = drain(&mut inner.phase, now_ms())?;
+    fx.outbox |= !queued.is_empty();
+    if fx.change.is_none() {
+        fx.change = change;
+    }
+    Ok(())
+}
+
+/// Sync is off: late traffic from the server is ignored.
+fn is_off(inner: &mut Inner) -> Result<bool, HaloError> {
+    Ok(phase_of(store_of(&mut inner.phase)?).map_err(st)? == SyncPhase::Off)
+}
+
 /// Runs inside `HaloCore::install`, before the tree loads: purges old Trash,
 /// adopts a verified remote header that arrived while locked, and merges
 /// remote records that waited for the key.
@@ -324,10 +370,8 @@ pub(crate) fn on_unlock(
     {
         // After a restore: the restored values must win when they meet
         // newer copies from other devices (spec §7).
-        repo.reseal_all(None, now).map_err(HaloError::from_repo)?;
-        repo.store_mut()
-            .meta_remove(META_RESTAMP_PENDING)
-            .map_err(st)?;
+        repo.reseal_all(None, now, &[(META_RESTAMP_PENDING, None)])
+            .map_err(HaloError::from_repo)?;
     }
     repo.purge_trash(now).map_err(HaloError::from_repo)?;
     if !enabled(repo.store()).map_err(st)? {
@@ -362,14 +406,16 @@ pub(crate) fn on_unlock(
     Ok(())
 }
 
-/// Remote records may be merged unless the zone holds another vault (or
-/// one that couldn't be verified).
+/// Remote records are merged once the zone's header is confirmed to be this
+/// vault's; until then they wait in the inbox.
 fn may_merge(store: &Store) -> Result<bool, HaloError> {
-    Ok(!matches!(
+    Ok(matches!(
         phase_of(store).map_err(st)?,
-        SyncPhase::Off
+        SyncPhase::Active
             | SyncPhase::Paused {
-                reason: PauseReason::DifferentVault | PauseReason::HeaderUnverified
+                reason: PauseReason::NoAccount
+                    | PauseReason::AccountChanged
+                    | PauseReason::ZoneDeleted
             }
     ))
 }
@@ -473,7 +519,9 @@ fn take_remote_header(
         });
         return Ok(());
     }
-    let local = local_header(&inner.phase).cloned().expect("a vault exists");
+    let local = local_header(&inner.phase)
+        .cloned()
+        .ok_or_else(|| HaloError::unexpected("The vault is changing state."))?;
     let known = store_of(&mut inner.phase)?
         .meta_get(META_HEADER_VERSION)
         .map_err(st)?;
@@ -545,6 +593,7 @@ fn take_remote_header(
         set_phase(store, SyncPhase::Active).map_err(st)?;
         store.mark_all_dirty(now_ms()).map_err(st)?;
         fx.outbox = true;
+        drain_into(inner, fx)?;
     }
     Ok(())
 }
@@ -687,7 +736,8 @@ impl SyncEngine {
     pub fn initial_fetch_done(&self) -> Result<FetchOutcome, HaloError> {
         self.with(|inner, _| {
             let mut fx = Effects::status();
-            let has_vault = local_header(&inner.phase).is_some();
+            let local_vault = local_header(&inner.phase).map(|h| h.vault_id);
+            let has_vault = local_vault.is_some();
             let store = store_of(&mut inner.phase)?;
             let outcome = match phase_of(store).map_err(st)? {
                 SyncPhase::AwaitingFirstFetch => match remote_header(store)? {
@@ -698,13 +748,38 @@ impl SyncEngine {
                         set_phase(store, SyncPhase::Off).map_err(st)?;
                         FetchOutcome::NoVaultInICloud
                     }
+                    None if store.meta_get(META_HEADER_VERSION).map_err(st)?.is_some() => {
+                        // The zone already holds this vault's header (adopted
+                        // during this fetch): sync normally, no header upload.
+                        set_phase(store, SyncPhase::Active).map_err(st)?;
+                        store.mark_all_dirty(now_ms()).map_err(st)?;
+                        fx.outbox = true;
+                        FetchOutcome::Active
+                    }
                     None => {
-                        store.meta_set(META_HEADER_DIRTY, b"1").map_err(st)?;
+                        mark_header_dirty(store).map_err(st)?;
                         set_phase(store, SyncPhase::UploadingHeader).map_err(st)?;
                         fx.outbox = true;
                         FetchOutcome::Uploading
                     }
-                    Some(_) => FetchOutcome::DifferentVault,
+                    Some((remote, _)) if Some(remote.vault_id) != local_vault => {
+                        set_phase(
+                            store,
+                            SyncPhase::Paused {
+                                reason: PauseReason::DifferentVault,
+                            },
+                        )
+                        .map_err(st)?;
+                        FetchOutcome::DifferentVault
+                    }
+                    Some(_) => {
+                        // The same vault, its header changed elsewhere and
+                        // waits for verification on unlock.
+                        set_phase(store, SyncPhase::Active).map_err(st)?;
+                        store.mark_all_dirty(now_ms()).map_err(st)?;
+                        fx.outbox = true;
+                        FetchOutcome::Active
+                    }
                 },
                 SyncPhase::Active if !has_vault => FetchOutcome::NotWaiting,
                 SyncPhase::Active => FetchOutcome::Active,
@@ -713,6 +788,9 @@ impl SyncEngine {
                 } => FetchOutcome::DifferentVault,
                 _ => FetchOutcome::NotWaiting,
             };
+            if outcome == FetchOutcome::Active {
+                drain_into(inner, &mut fx)?;
+            }
             Ok((outcome, fx))
         })
     }
@@ -772,7 +850,7 @@ impl SyncEngine {
                         version: store.meta_get(META_HEADER_VERSION).map_err(st)?,
                         envelope: h.to_json(),
                         deleted: false,
-                        generation: 0,
+                        generation: header_generation(store).map_err(st)?,
                     }),
                     _ => None,
                 };
@@ -805,14 +883,20 @@ impl SyncEngine {
     /// otherwise on unlock.
     pub fn apply_remote(&self, records: Vec<RemoteRecord>) -> Result<ApplyReport, HaloError> {
         self.with(|inner, _| {
+            if is_off(inner)? {
+                return Ok((ApplyReport::default(), Effects::default()));
+            }
             let mut fx = Effects::default();
             for r in &records {
                 if r.record_type == RTYPE_VAULT_HEADER {
                     take_remote_header(inner, &r.envelope, &r.version, &mut fx)?;
                     continue;
                 }
+                let Ok(id) = parse_id(&r.id) else {
+                    continue;
+                };
                 let row = InboxRow {
-                    id: parse_id(&r.id)?,
+                    id,
                     rtype: r.record_type.clone(),
                     schema: r.schema,
                     envelope: r.envelope.clone(),
@@ -836,6 +920,9 @@ impl SyncEngine {
     /// Records deleted on the server: removed here too (spec §4 "Purge").
     pub fn remote_deleted(&self, ids: Vec<String>) -> Result<ApplyReport, HaloError> {
         self.with(|inner, _| {
+            if is_off(inner)? {
+                return Ok((ApplyReport::default(), Effects::default()));
+            }
             let now = now_ms();
             let mut removed = Vec::new();
             for id in ids.iter().filter(|id| id.as_str() != HEADER_RECORD_ID) {
@@ -885,15 +972,23 @@ impl SyncEngine {
             let store = store_of(&mut inner.phase)?;
             if id == HEADER_RECORD_ID {
                 store.meta_set(META_HEADER_VERSION, &version).map_err(st)?;
-                store.meta_remove(META_HEADER_DIRTY).map_err(st)?;
                 let mut fx = Effects::status();
+                // Edited again while this push was in flight: still dirty.
+                let edited_since = header_dirty(store).map_err(st)?
+                    && header_generation(store).map_err(st)? != generation;
+                if edited_since {
+                    fx.outbox = true;
+                } else {
+                    store.meta_remove(META_HEADER_DIRTY).map_err(st)?;
+                }
                 if phase_of(store).map_err(st)? == SyncPhase::UploadingHeader {
                     // This vault is now the zone's: everything may follow.
                     store.mark_all_dirty(now_ms()).map_err(st)?;
                     set_phase(store, SyncPhase::Active).map_err(st)?;
                     fx.outbox = true;
+                    drain_into(inner, &mut fx)?;
                 }
-                return Ok((false, fx));
+                return Ok((edited_since, fx));
             }
             let dirty = store
                 .push_succeeded(parse_id(&id)?, &version, generation)
@@ -917,6 +1012,9 @@ impl SyncEngine {
     /// with it (now, or on unlock); the driver then queues `id` again.
     pub fn resolve_conflict(&self, id: String, server: RemoteRecord) -> Result<(), HaloError> {
         self.with(|inner, _| {
+            if is_off(inner)? {
+                return Ok(((), Effects::default()));
+            }
             let mut fx = Effects::status();
             if id == HEADER_RECORD_ID {
                 take_remote_header(inner, &server.envelope, &server.version, &mut fx)?;
@@ -947,7 +1045,7 @@ impl SyncEngine {
             let store = store_of(&mut inner.phase)?;
             if id == HEADER_RECORD_ID {
                 store.meta_remove(META_HEADER_VERSION).map_err(st)?;
-                store.meta_set(META_HEADER_DIRTY, b"1").map_err(st)?;
+                mark_header_dirty(store).map_err(st)?;
                 return Ok(((), Effects::default()));
             }
             let uuid = parse_id(&id)?;
@@ -1007,7 +1105,21 @@ impl SyncEngine {
                 return Ok((AccountCheck::Disabled, Effects::default()));
             }
             let bound = store.meta_get(META_ACCOUNT).map_err(st)?;
+            // A safety pause (another vault, an unverified header, a deleted
+            // zone) is never replaced by an account pause.
+            let safety = matches!(
+                phase,
+                SyncPhase::Paused {
+                    reason: PauseReason::DifferentVault
+                        | PauseReason::HeaderUnverified
+                        | PauseReason::ZoneDeleted
+                }
+            );
             let check = match account {
+                None if safety => AccountCheck::SignedOut,
+                Some(ref a) if safety && bound.as_deref() != Some(a.as_bytes()) => {
+                    AccountCheck::Different
+                }
                 None => {
                     set_phase(
                         store,
@@ -1100,7 +1212,12 @@ impl SyncEngine {
             let (remote, version) = remote_header(store)?
                 .ok_or_else(|| HaloError::invalid("iCloud's vault hasn't arrived yet."))?;
             presync_snapshot(store, data_dir)?;
-            let mut store = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
+            let json = remote.to_json();
+            // One transaction: nothing changes on disk unless all of it does.
+            store
+                .clear_vault_data(&switch_meta(&json, &version))
+                .map_err(st)?;
+            let store = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
                 Phase::Locked { store, .. } => store,
                 Phase::Unlocked { repo, .. } => repo.into_store(),
                 other => {
@@ -1108,15 +1225,10 @@ impl SyncEngine {
                     return Err(HaloError::unexpected("The vault is changing state."));
                 }
             };
-            let result = store
-                .clear_vault_data()
-                .and_then(|_| adopt_header(&mut store, &remote, &version))
-                .and_then(|_| set_phase(&mut store, SyncPhase::Active));
             inner.phase = Phase::Locked {
                 store,
                 header: remote,
             };
-            result.map_err(st)?;
             let fx = Effects {
                 status: true,
                 outbox: false,
@@ -1167,17 +1279,33 @@ impl SyncEngine {
             k
         }
         .map_err(HaloError::from_vault)?;
-        let handoff = KeyHandoff {
-            bytes: key.as_bytes().to_vec(),
-        };
         self.with(move |inner, data_dir| {
             let now = now_ms();
             let Phase::Unlocked { repo, .. } = &mut inner.phase else {
                 return Err(HaloError::locked());
             };
-            presync_snapshot(repo.store(), data_dir)?;
-            repo.reseal_all(Some((&key, remote.key_id)), now)
-                .map_err(HaloError::from_repo)?;
+            // The slow unlock ran without the lock: nothing may have changed.
+            let store = repo.store();
+            let unchanged = phase_of(store).map_err(st)?
+                == (SyncPhase::Paused {
+                    reason: PauseReason::DifferentVault,
+                })
+                && remote_header(store)?.is_some_and(|(h, v)| h == remote && v == version);
+            if !unchanged {
+                return Err(HaloError::invalid(
+                    "Sync changed while this was running. Try again.",
+                ));
+            }
+            presync_snapshot(store, data_dir)?;
+            let json = remote.to_json();
+            // Re-encryption and the header switch are one transaction; on
+            // failure nothing on disk changed and the old repository stays.
+            repo.reseal_all(
+                Some((&key, remote.key_id)),
+                now,
+                &switch_meta(&json, &version),
+            )
+            .map_err(HaloError::from_repo)?;
             let Phase::Unlocked {
                 repo,
                 tree,
@@ -1188,15 +1316,16 @@ impl SyncEngine {
             else {
                 unreachable!()
             };
-            let mut store = repo.into_store();
-            let adopted = adopt_header(&mut store, &remote, &version)
-                .and_then(|_| set_phase(&mut store, SyncPhase::Active));
+            let handoff = KeyHandoff {
+                bytes: key.as_bytes().to_vec(),
+            };
+            let store = repo.into_store();
             let mut repo = Repository::new_verified(store, key, remote.key_id);
             let (mut tree, mut credentials, mut status) = (tree, credentials, status);
-            let loaded = adopted.map_err(st).and_then(|_| {
-                repo.drain_inbox(now).map_err(HaloError::from_repo)?;
-                reload(&mut repo, &mut tree, &mut credentials, &mut status, now)
-            });
+            let loaded = repo
+                .drain_inbox(now)
+                .map_err(HaloError::from_repo)
+                .and_then(|_| reload(&mut repo, &mut tree, &mut credentials, &mut status, now));
             inner.phase = Phase::Unlocked {
                 repo,
                 header: remote,
@@ -1204,7 +1333,11 @@ impl SyncEngine {
                 credentials,
                 status,
             };
-            loaded?;
+            if let Err(e) = loaded {
+                let mut handoff = handoff;
+                handoff.bytes.zeroize();
+                return Err(e);
+            }
             let fx = Effects {
                 status: true,
                 outbox: true,
@@ -1256,5 +1389,100 @@ mod tests {
         ] {
             assert_eq!(SyncPhase::decode(p.encode().as_bytes()), p);
         }
+    }
+
+    use crate::halo_core::unlocked_test_core;
+
+    fn phase(core: &Arc<HaloCore>) -> SyncPhase {
+        phase_of(store_of(&mut core.lock_inner().phase).unwrap()).unwrap()
+    }
+
+    fn inbox_len(core: &Arc<HaloCore>) -> usize {
+        store_of(&mut core.lock_inner().phase)
+            .unwrap()
+            .inbox()
+            .unwrap()
+            .len()
+    }
+
+    fn header_of(core: &Arc<HaloCore>) -> VaultHeader {
+        local_header(&core.lock_inner().phase).unwrap().clone()
+    }
+
+    #[test]
+    fn signing_out_keeps_a_safety_pause() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = core.clone().sync();
+        sync.enable("acct".into()).unwrap();
+        sync.zone_deleted().unwrap();
+        let zone = SyncPhase::Paused {
+            reason: PauseReason::ZoneDeleted,
+        };
+        assert_eq!(sync.account_changed(None).unwrap(), AccountCheck::SignedOut);
+        assert_eq!(phase(&core), zone);
+        assert_eq!(
+            sync.account_changed(Some("other".into())).unwrap(),
+            AccountCheck::Different
+        );
+        assert_eq!(phase(&core), zone);
+        assert_eq!(
+            sync.account_changed(Some("acct".into())).unwrap(),
+            AccountCheck::Same
+        );
+        assert_eq!(phase(&core), zone);
+    }
+
+    #[test]
+    fn a_stashed_same_vault_header_is_not_a_different_vault() {
+        let (_dir, core) = unlocked_test_core();
+        let old = header_of(&core);
+        core.change_passphrase("pw".into(), "pw2".into()).unwrap();
+        core.lock();
+        let sync = core.clone().sync();
+        sync.enable("acct".into()).unwrap();
+        sync.apply_remote(vec![RemoteRecord {
+            id: HEADER_RECORD_ID.into(),
+            record_type: RTYPE_VAULT_HEADER.into(),
+            schema: 1,
+            version: b"v1".to_vec(),
+            envelope: old.to_json(),
+        }])
+        .unwrap();
+        assert_eq!(sync.initial_fetch_done().unwrap(), FetchOutcome::Active);
+        assert_eq!(phase(&core), SyncPhase::Active);
+    }
+
+    #[test]
+    fn records_wait_until_the_header_is_confirmed() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = core.clone().sync();
+        sync.enable("acct".into()).unwrap();
+        let report = sync
+            .apply_remote(vec![RemoteRecord {
+                id: Uuid::new_v4().to_string(),
+                record_type: "node".into(),
+                schema: 2,
+                version: b"v".to_vec(),
+                envelope: vec![1, 2, 3],
+            }])
+            .unwrap();
+        assert!(!report.changed);
+        assert_eq!(phase(&core), SyncPhase::AwaitingFirstFetch);
+        assert_eq!(inbox_len(&core), 1);
+    }
+
+    #[test]
+    fn a_header_edit_during_its_upload_stays_dirty() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = core.clone().sync();
+        sync.enable("acct".into()).unwrap();
+        assert_eq!(sync.initial_fetch_done().unwrap(), FetchOutcome::Uploading);
+        let out = sync.outgoing(HEADER_RECORD_ID.into()).unwrap().unwrap();
+        core.change_passphrase("pw".into(), "pw2".into()).unwrap();
+        assert!(sync
+            .push_succeeded(HEADER_RECORD_ID.into(), b"v".to_vec(), out.generation)
+            .unwrap());
+        let pending = sync.pending_changes(10).unwrap();
+        assert!(pending.iter().any(|p| p.id == HEADER_RECORD_ID));
     }
 }

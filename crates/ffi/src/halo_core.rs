@@ -187,6 +187,7 @@ impl HaloCore {
             vault: true,
             ..ChangeSet::default()
         });
+        self.outbox_changed();
         Ok(())
     }
 

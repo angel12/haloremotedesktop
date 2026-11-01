@@ -304,6 +304,7 @@ impl Repository {
         &mut self,
         target: Option<(&VaultKey, u32)>,
         now_ms: i64,
+        meta: &[(&str, Option<&[u8]>)],
     ) -> Result<usize, RepoError> {
         let rows = self.store().all_records()?;
         let at = self.tick(now_ms)?;
@@ -358,7 +359,7 @@ impl Repository {
                 .seal_payload(row.id, &row.rtype, &payload)?;
             fresh.push(sealed);
         }
-        self.store_mut().replace_all_records(&fresh, now_ms)?;
+        self.store_mut().replace_all_records(&fresh, now_ms, meta)?;
         Ok(skipped)
     }
 }
@@ -657,7 +658,7 @@ mod tests {
             .push_succeeded(host.id, b"old-tag", g)
             .unwrap();
 
-        assert_eq!(r.reseal_all(Some((&y, 1)), 2_000).unwrap(), 0);
+        assert_eq!(r.reseal_all(Some((&y, 1)), 2_000, &[]).unwrap(), 0);
         let store = r.into_store();
         assert_eq!(store.get(gone.id).unwrap(), None, "tombstones are dropped");
         assert_eq!(store.get(host.id).unwrap().unwrap().version, None);
@@ -713,7 +714,7 @@ mod tests {
         };
 
         let (mut r, good, junk, newer) = setup();
-        assert_eq!(r.reseal_all(None, 2_000).unwrap(), 2);
+        assert_eq!(r.reseal_all(None, 2_000, &[]).unwrap(), 2);
         let kept = r.store().get(newer.id).unwrap().unwrap();
         assert_eq!(kept.envelope, newer.envelope);
         assert_eq!(kept.schema, newer.schema);
@@ -724,7 +725,7 @@ mod tests {
         assert!(r.load_tree(0).unwrap().tree.get(good.id).is_some());
 
         let (mut r, _good, _junk, newer) = setup();
-        assert_eq!(r.reseal_all(Some((&other, 1)), 2_000).unwrap(), 2);
+        assert_eq!(r.reseal_all(Some((&other, 1)), 2_000, &[]).unwrap(), 2);
         assert!(r.store().get(newer.id).unwrap().is_none());
         assert!(r
             .store()

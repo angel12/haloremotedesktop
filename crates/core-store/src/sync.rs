@@ -266,9 +266,13 @@ impl Store {
 
     /// Removes every record, the outbox and the quarantine (switching this
     /// device to another vault; a snapshot is taken first by the caller).
-    pub fn clear_vault_data(&mut self) -> Result<(), StoreError> {
-        self.conn
-            .execute_batch("DELETE FROM records; DELETE FROM outbox; DELETE FROM quarantine;")?;
+    /// `meta` pairs are applied in the same transaction: `Some` sets the
+    /// key, `None` deletes it.
+    pub fn clear_vault_data(&mut self, meta: &[(&str, Option<&[u8]>)]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("DELETE FROM records; DELETE FROM outbox; DELETE FROM quarantine;")?;
+        apply_meta(&tx, meta)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -377,10 +381,13 @@ impl Store {
 
     /// Replaces every record with `rows` and queues them all, in one
     /// transaction (re-encrypting the vault). Clears the outbox and versions.
+    /// `meta` pairs are applied in the same transaction: `Some` sets the key,
+    /// `None` deletes it.
     pub fn replace_all_records(
         &mut self,
         rows: &[RecordRow],
         now_ms: i64,
+        meta: &[(&str, Option<&[u8]>)],
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute_batch("DELETE FROM records; DELETE FROM outbox;")?;
@@ -398,6 +405,7 @@ impl Store {
             )?;
             enqueue(&tx, row.id, now_ms)?;
         }
+        apply_meta(&tx, meta)?;
         tx.commit()?;
         Ok(())
     }
@@ -407,6 +415,20 @@ impl Store {
             .execute("DELETE FROM meta WHERE key = ?1", [key])?;
         Ok(())
     }
+}
+
+fn apply_meta(tx: &Transaction<'_>, meta: &[(&str, Option<&[u8]>)]) -> Result<(), StoreError> {
+    for (key, value) in meta {
+        match value {
+            Some(v) => tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            )?,
+            None => tx.execute("DELETE FROM meta WHERE key = ?1", [key])?,
+        };
+    }
+    Ok(())
 }
 
 fn clear_if_current(tx: &Transaction<'_>, id: Uuid, sent: u64) -> Result<bool, StoreError> {
