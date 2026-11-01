@@ -1488,6 +1488,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-core-sync"
+version = "0.1.0"
+dependencies = [
+ "halo-core-model",
+ "proptest",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "halo-core-vault"
 version = "0.1.0"
 dependencies = [
