@@ -61,8 +61,8 @@ xcodebuild archive \
   -skipPackagePluginValidation -allowProvisioningUpdates \
   CURRENT_PROJECT_VERSION=$build_number
 
-options=build/export/ExportOptions-$platform.plist
-cat > $options <<EOF
+export_options=build/export/ExportOptions-$platform.plist
+cat > $export_options <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -75,7 +75,7 @@ cat > $options <<EOF
 </plist>
 EOF
 xcodebuild -exportArchive -archivePath $archive -exportPath $export_dir \
-  -exportOptionsPlist $options -allowProvisioningUpdates
+  -exportOptionsPlist $export_options -allowProvisioningUpdates
 
 if [[ $method == app-store-connect ]]; then
   echo "exported to $export_dir; upload it with Xcode's Organizer or Transporter"
@@ -83,7 +83,7 @@ elif [[ $platform == mac ]]; then
   app=$export_dir/Halo.app
   codesign --verify --deep --strict $app
   echo "entitlements:"
-  codesign -d --entitlements - --xml $app | plutil -p - | grep -E 'keychain|sandbox|network' || true
+  codesign -d --entitlements - --xml $app | plutil -p - | grep -E 'keychain|sandbox|network|files|Z4JCFHY88D' || true
   if [[ -n $notary_profile ]]; then
     [[ $method == developer-id ]] || { echo "only Developer ID builds can be notarized"; exit 2; }
     ditto -c -k --keepParent $app $export_dir/Halo.zip
