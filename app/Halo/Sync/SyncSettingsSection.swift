@@ -18,6 +18,12 @@ struct SyncSettingsSection: View {
                 ))
                 .disabled(sync.working)
                 .accessibilityIdentifier("syncToggle")
+                .confirmationDialog("Turn on iCloud sync?", isPresented: $confirmingOn, titleVisibility: .visible) {
+                    Button("Turn On") { Task { await sync.turnOn() } }
+                        .accessibilityIdentifier("confirmSyncOn")
+                } message: {
+                    Text("Halo saves a snapshot of this vault, then uploads it, still encrypted, to your iCloud account. Your other devices can then join it.")
+                }
             }
             LabeledContent("Status") {
                 Label(summary.title, systemImage: summary.symbol)
@@ -62,12 +68,6 @@ struct SyncSettingsSection: View {
             if sync.available {
                 Text("Your vault syncs end-to-end encrypted through your private iCloud database. Apple can't read it.")
             }
-        }
-        .confirmationDialog("Turn on iCloud sync?", isPresented: $confirmingOn, titleVisibility: .visible) {
-            Button("Turn On") { Task { await sync.turnOn() } }
-                .accessibilityIdentifier("confirmSyncOn")
-        } message: {
-            Text("Halo saves a snapshot of this vault, then uploads it, still encrypted, to your iCloud account. Your other devices can then join it.")
         }
     }
 }

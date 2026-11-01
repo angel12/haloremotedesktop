@@ -3,6 +3,7 @@ import SwiftUI
 struct BannerSection: View {
     @Environment(CoreStore.self) private var store
     @Environment(LibraryStore.self) private var library
+    @State private var choosingVault = false
 
     var body: some View {
         let status = store.status
@@ -11,10 +12,11 @@ struct BannerSection: View {
             if case .paused = store.sync?.status?.phase { return true }
             return false
         }()
+        Group {
         if status.quarantined > 0 || needsNewer > 0 || library.message != nil || syncPaused {
             Section {
                 if let sync = store.sync, syncPaused {
-                    SyncBanners(sync: sync)
+                    SyncBanners(sync: sync) { choosingVault = true }
                 }
                 if status.quarantined > 0 {
                     HStack {
@@ -39,6 +41,10 @@ struct BannerSection: View {
                     .accessibilityIdentifier("errorBanner")
                 }
             }
+        }
+        }
+        .sheet(isPresented: $choosingVault) {
+            if let sync = store.sync { TwoVaultsSheet(sync: sync) }
         }
     }
 }

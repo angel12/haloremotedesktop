@@ -3,7 +3,7 @@ import SwiftUI
 /// Sidebar banners for a paused sync, each with the action that resolves it.
 struct SyncBanners: View {
     let sync: SyncController
-    @State private var choosingVault = false
+    let choose: () -> Void
 
     var body: some View {
         if case .paused(let reason) = sync.status?.phase {
@@ -16,7 +16,7 @@ struct SyncBanners: View {
                 case .accountChanged:
                     Button("Sync with This Account") { Task { await sync.useThisAccount() } }
                 case .differentVault:
-                    Button("Choose…") { choosingVault = true }
+                    Button("Choose…", action: choose)
                 case .zoneDeleted:
                     Button("Upload Again") { Task { await sync.uploadAgain() } }
                 case .noAccount, .headerUnverified:
@@ -25,7 +25,6 @@ struct SyncBanners: View {
             }
             .disabled(sync.working)
             .accessibilityIdentifier("syncBanner")
-            .sheet(isPresented: $choosingVault) { TwoVaultsSheet(sync: sync) }
         }
     }
 }
@@ -40,6 +39,10 @@ struct TwoVaultsSheet: View {
     @State private var useRecoveryKey = false
     @State private var error: String?
 
+    private func finish() {
+        if sync.lastError == nil { dismiss() }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -52,10 +55,19 @@ struct TwoVaultsSheet: View {
                             TextField("iCloud vault's Recovery Key", text: $secret)
                                 .font(.system(.body, design: .monospaced))
                                 .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
                         } else {
                             SecureField("iCloud vault's passphrase", text: $secret)
                         }
                         Toggle("Use Recovery Key", isOn: $useRecoveryKey)
+                            .onChange(of: useRecoveryKey) { secret = "" }
+                        Button("Back") {
+                            secret = ""
+                            error = nil
+                            copying = false
+                        }
                         AsyncActionButton(
                             title: "Copy Items", identifier: "copyIntoICloud",
                             disabled: secret.isEmpty, error: $error
@@ -70,23 +82,27 @@ struct TwoVaultsSheet: View {
                 } else {
                     Section {
                         Button("Copy This Device's Items into the iCloud Vault…") { copying = true }
+                            .disabled(sync.working)
                         Button("Use the iCloud Vault Instead") {
                             Task {
                                 await sync.useICloudVault()
-                                dismiss()
+                                finish()
                             }
                         }
+                        .disabled(sync.working)
                         Button("Keep This Vault on This Device Only") {
                             Task {
                                 await sync.keepLocalOnly()
-                                dismiss()
+                                finish()
                             }
                         }
+                        .disabled(sync.working)
                     } footer: {
                         Text("Using the iCloud vault saves this device's vault as a snapshot first, then locks Halo until you enter the iCloud vault's passphrase.")
                     }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
+                else if let lastError = sync.lastError, !copying { Text(lastError).foregroundStyle(.red) }
             }
             .formStyle(.grouped)
             .navigationTitle("Two Vaults")
@@ -117,6 +133,11 @@ struct SyncFooter: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .accessibilityIdentifier("syncFooter")
+            .background(.bar)
+            #if os(macOS)
+            .padding(.top, 1)
+            .overlay(alignment: .top) { Divider() }
+            #endif
         }
     }
 }
