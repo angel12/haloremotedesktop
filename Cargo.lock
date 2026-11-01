@@ -1477,6 +1477,7 @@ version = "0.1.0"
 dependencies = [
  "data-encoding",
  "halo-core-model",
+ "halo-core-sync",
  "halo-core-vault",
  "rusqlite",
  "serde",

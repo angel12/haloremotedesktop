@@ -2,12 +2,16 @@ use halo_core_model::{
     Credential, InsecureAck, InsecureKind, KnownHost, Node, PinnedCert, Protocol, Tree,
     SCHEMA_VERSION,
 };
+use halo_core_sync::{
+    stamp, Clock, Hlc, Payload, Rules, CREDENTIAL_RULES, NODE_RULES, TRUST_RULES,
+};
 use halo_core_vault::{open, seal, Envelope, RecordAad, VaultError, VaultKey};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::sync::{new_device_id, META_DEVICE_ID};
 use crate::{RecordRow, Store, StoreError};
 
 pub const RTYPE_NODE: &str = "node";
@@ -15,6 +19,30 @@ pub const RTYPE_CREDENTIAL: &str = "credential";
 pub const RTYPE_KNOWN_HOST: &str = "known_host";
 pub const RTYPE_INSECURE_ACK: &str = "insecure_ack";
 pub const RTYPE_PINNED_CERT: &str = "pinned_cert";
+
+const META_HLC_LAST: &str = "hlc_last";
+
+/// How a record type splits into merge units.
+pub fn rules_for(rtype: &str) -> &'static Rules {
+    match rtype {
+        RTYPE_NODE => &NODE_RULES,
+        RTYPE_CREDENTIAL => &CREDENTIAL_RULES,
+        _ => &TRUST_RULES,
+    }
+}
+
+/// This device's clock, from `meta` (a random device id on first use).
+fn load_clock(store: &mut Store) -> Result<Clock, StoreError> {
+    let device = match store.meta_get(META_DEVICE_ID)? {
+        Some(bytes) if bytes.len() == 4 => u32::from_le_bytes(bytes.try_into().expect("4 bytes")),
+        _ => new_device_id(store)?,
+    };
+    let last = store
+        .meta_get(META_HLC_LAST)?
+        .and_then(|b| serde_json::from_slice::<Hlc>(&b).ok())
+        .unwrap_or_default();
+    Ok(Clock::new(device, last))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
@@ -55,7 +83,7 @@ struct LoadCounts {
 }
 
 /// Quarantine reason that never embeds decrypted data.
-fn quarantine_reason(e: &RepoError) -> String {
+pub(crate) fn quarantine_reason(e: &RepoError) -> String {
     match e {
         RepoError::Vault(v) => format!("decrypt: {v}"),
         RepoError::Json(j) => format!(
@@ -76,27 +104,62 @@ pub struct Repository {
     key_id: u32,
     /// True when the key was proven against the vault header (`VaultHeader::verify_key`).
     key_verified: bool,
+    clock: Clock,
 }
 
 impl Repository {
     /// The key was verified against the vault header, so every decrypt failure is corruption.
     pub fn new_verified(store: Store, key: VaultKey, key_id: u32) -> Self {
-        Self {
-            store,
-            key,
-            key_id,
-            key_verified: true,
-        }
+        Self::new(store, key, key_id, true)
     }
 
     /// The key is unproven; a load where nothing decrypts is treated as a wrong key.
     pub fn new_unverified(store: Store, key: VaultKey, key_id: u32) -> Self {
+        Self::new(store, key, key_id, false)
+    }
+
+    fn new(mut store: Store, key: VaultKey, key_id: u32, key_verified: bool) -> Self {
+        // A clock that can't be read or saved starts from zero with a fresh
+        // device id: still correct, only less likely to win ties.
+        let clock = load_clock(&mut store)
+            .unwrap_or_else(|_| Clock::new(Uuid::new_v4().as_u128() as u32, Hlc::default()));
         Self {
             store,
             key,
             key_id,
-            key_verified: false,
+            key_verified,
+            clock,
         }
+    }
+
+    pub fn key_id(&self) -> u32 {
+        self.key_id
+    }
+
+    /// The vault key, to verify a header that arrived from another device.
+    pub fn key(&self) -> &VaultKey {
+        &self.key
+    }
+
+    /// A clock reading for a local edit, persisted so it never repeats.
+    pub fn tick(&mut self, now_ms: i64) -> Result<Hlc, RepoError> {
+        let at = self.clock.tick(now_ms);
+        self.store
+            .meta_set(META_HLC_LAST, &serde_json::to_vec(&at)?)?;
+        Ok(at)
+    }
+
+    /// Moves this device's clock past readings seen in merged records.
+    pub fn observe(&mut self, payload: &Payload) -> Result<(), RepoError> {
+        let before = self.clock.last();
+        for h in payload.c.values() {
+            self.clock.observe(*h);
+        }
+        if self.clock.last() != before {
+            self.store
+                .meta_set(META_HLC_LAST, &serde_json::to_vec(&self.clock.last())?)?;
+        }
+        Ok(())
     }
 
     /// Gives the store back, dropping (and zeroizing) the key.
@@ -341,6 +404,9 @@ impl Repository {
         Ok((items, counts))
     }
 
+    /// Saves a local edit: stamps every unit that changed since the stored
+    /// copy with one new clock reading, seals it and queues it. Saving an
+    /// unchanged record writes nothing.
     fn put<T: Serialize>(
         &mut self,
         id: Uuid,
@@ -348,26 +414,48 @@ impl Repository {
         value: &T,
         now_ms: i64,
     ) -> Result<(), RepoError> {
-        let plaintext = Zeroizing::new(serde_json::to_vec(value)?);
+        let old = match self.store.get(id)? {
+            Some(row) if !row.deleted && row.schema <= SCHEMA_VERSION => self.payload(&row).ok(),
+            _ => None,
+        };
+        let r = serde_json::to_value(value)?;
+        let mut c = old.as_ref().map(|p| p.c.clone()).unwrap_or_default();
+        let at = self.tick(now_ms)?;
+        let changed = stamp(rules_for(rtype), old.as_ref().map(|p| &p.r), &r, &mut c, at);
+        if !changed && old.is_some() {
+            return Ok(());
+        }
+        let row = self.seal_payload(id, rtype, &Payload { r, c })?;
+        self.store.put_local(&row, now_ms)?;
+        Ok(())
+    }
+
+    /// Seals a payload as a schema-2 row (no version; the store keeps the old one).
+    pub fn seal_payload(
+        &self,
+        id: Uuid,
+        rtype: &str,
+        payload: &Payload,
+    ) -> Result<RecordRow, RepoError> {
+        let plaintext = Zeroizing::new(serde_json::to_vec(payload)?);
         let aad = RecordAad {
             record_id: id,
             record_type: rtype,
             schema_version: SCHEMA_VERSION,
         };
         let envelope = seal(&self.key, self.key_id, &aad, &plaintext)?;
-        let row = RecordRow {
+        Ok(RecordRow {
             id,
             rtype: rtype.to_owned(),
             schema: SCHEMA_VERSION,
             envelope: envelope.to_bytes(),
             deleted: false,
             version: None,
-        };
-        self.store.put_local(&row, now_ms)?;
-        Ok(())
+        })
     }
 
-    fn decrypt<T: DeserializeOwned>(&self, row: &RecordRow) -> Result<T, RepoError> {
+    /// Opens a row into its record and clocks. Schema-1 rows have no clocks.
+    pub fn payload(&self, row: &RecordRow) -> Result<Payload, RepoError> {
         let envelope = Envelope::from_bytes(&row.envelope)?;
         let aad = RecordAad {
             record_id: row.id,
@@ -375,7 +463,19 @@ impl Repository {
             schema_version: row.schema,
         };
         let plaintext = open(&self.key, self.key_id, &aad, &envelope)?;
-        Ok(serde_json::from_slice(&plaintext)?)
+        if row.schema < 2 {
+            Ok(Payload {
+                r: serde_json::from_slice(&plaintext)?,
+                c: Default::default(),
+            })
+        } else {
+            Ok(serde_json::from_slice(&plaintext)?)
+        }
+    }
+
+    fn decrypt<T: DeserializeOwned>(&self, row: &RecordRow) -> Result<T, RepoError> {
+        let payload = self.payload(row)?;
+        Ok(T::deserialize(&payload.r)?)
     }
 }
 #[cfg(test)]
@@ -419,6 +519,106 @@ mod tests {
         assert!(!row.envelope.windows(needle.len()).any(|w| w == needle));
         assert_eq!(row.rtype, RTYPE_NODE);
         assert_eq!(row.schema, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn saves_stamp_only_what_changed_and_moves_count() {
+        let mut r = repo();
+        let (_, mut host) = sample_tree();
+        r.save_node(&host, 1_000).unwrap();
+        let first = r
+            .payload(&r.store().get(host.id).unwrap().unwrap())
+            .unwrap();
+        host.parent_id = None;
+        host.sort_key = "k".into();
+        r.save_node(&host, 2_000).unwrap();
+        let second = r
+            .payload(&r.store().get(host.id).unwrap().unwrap())
+            .unwrap();
+        assert_eq!(second.c["/name"], first.c["/name"]);
+        assert!(second.c["/parent_id"] > first.c["/parent_id"]);
+        assert_eq!(second.c["/parent_id"].wall_ms, 2_000);
+        assert_eq!(second.c["/sort_key"], second.c["/parent_id"]);
+    }
+
+    #[test]
+    fn saving_an_unchanged_record_queues_nothing() {
+        let mut r = repo();
+        let (folder, _) = sample_tree();
+        r.save_node(&folder, 1).unwrap();
+        let g = r
+            .store()
+            .outbox_entry(folder.id)
+            .unwrap()
+            .unwrap()
+            .generation;
+        r.save_node(&folder, 2).unwrap();
+        assert_eq!(
+            r.store()
+                .outbox_entry(folder.id)
+                .unwrap()
+                .unwrap()
+                .generation,
+            g
+        );
+    }
+
+    #[test]
+    fn schema_one_rows_still_load() {
+        let key = VaultKey::from_bytes([3; 32]);
+        let mut r = Repository::new_verified(Store::open_in_memory().unwrap(), key.clone(), 1);
+        let (folder, _) = sample_tree();
+        let aad = RecordAad {
+            record_id: folder.id,
+            record_type: RTYPE_NODE,
+            schema_version: 1,
+        };
+        let row = RecordRow {
+            id: folder.id,
+            rtype: RTYPE_NODE.to_owned(),
+            schema: 1,
+            envelope: seal(&key, 1, &aad, &serde_json::to_vec(&folder).unwrap())
+                .unwrap()
+                .to_bytes(),
+            deleted: false,
+            version: None,
+        };
+        r.store_mut().put_remote(&row).unwrap();
+        assert_eq!(r.load_tree(1).unwrap().tree.get(folder.id), Some(&folder));
+        let mut renamed = folder.clone();
+        renamed.name = "Renamed".into();
+        r.save_node(&renamed, 5).unwrap();
+        let stored = r.store().get(folder.id).unwrap().unwrap();
+        assert_eq!(stored.schema, SCHEMA_VERSION);
+        let p = r.payload(&stored).unwrap();
+        assert!(p.c.contains_key("/name"));
+        assert!(
+            !p.c.contains_key("/notes"),
+            "unchanged fields keep no clock"
+        );
+    }
+
+    #[test]
+    fn the_clock_survives_reopening_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.sqlite");
+        let key = VaultKey::from_bytes([4; 32]);
+        let (folder, _) = sample_tree();
+        let (device, last) = {
+            let mut r = Repository::new_verified(Store::open(&path).unwrap(), key.clone(), 1);
+            r.save_node(&folder, 9_000).unwrap();
+            let p = r
+                .payload(&r.store().get(folder.id).unwrap().unwrap())
+                .unwrap();
+            (p.c["/name"].device, p.c["/name"])
+        };
+        let mut r = Repository::new_verified(Store::open(&path).unwrap(), key, 1);
+        let next = r.tick(1).unwrap();
+        assert_eq!(next.device, device);
+        assert!(
+            next > last,
+            "a wall clock that went back still moves forward"
+        );
     }
 
     #[test]
