@@ -51,6 +51,15 @@ targets:
         # entitlement stops ad-hoc builds launching, so automated runs pass the -adhoc file.
         HALO_MAC_ENTITLEMENTS: Halo/Resources/Halo-macOS.entitlements
         "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": $(HALO_MAC_ENTITLEMENTS)
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Halo/Resources/Halo-iOS.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": Halo/Resources/Halo-iOS.entitlements
+        # iCloud sync's container, read at runtime from Info.plist's HaloCloudContainer.
+        # Only automatically signed builds carry the iCloud entitlement; ad-hoc
+        # (CODE_SIGN_STYLE=Manual) and unsigned (CODE_SIGNING_ALLOWED=NO) builds,
+        # like CI's, get an empty value, so sync stays off and never touches CloudKit.
+        HALO_ICLOUD_CONTAINER: $(HALO_ICLOUD_CONTAINER_$(CODE_SIGN_STYLE)_$(CODE_SIGNING_ALLOWED))
+        HALO_ICLOUD_CONTAINER_Automatic_YES: iCloud.com.spencermcguire.halord
+        INFOPLIST_FILE: Halo/Resources/Halo-Info.plist
         TARGETED_DEVICE_FAMILY: "1,2"
   HaloTests:
     type: bundle.unit-test

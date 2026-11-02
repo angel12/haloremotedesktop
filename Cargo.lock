@@ -1477,12 +1477,25 @@ version = "0.1.0"
 dependencies = [
  "data-encoding",
  "halo-core-model",
+ "halo-core-sync",
  "halo-core-vault",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "halo-core-sync"
+version = "0.1.0"
+dependencies = [
+ "halo-core-model",
+ "proptest",
+ "serde",
+ "serde_json",
  "uuid",
  "zeroize",
 ]

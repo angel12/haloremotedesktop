@@ -10,8 +10,9 @@ pub mod sort_key;
 pub mod tree;
 pub mod trust;
 
-/// Version of the serialized record payloads produced by this crate.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Version of the record payloads this build writes. 1: the bare record JSON.
+/// 2: `{"r": record, "c": clocks}` (iCloud sync). Both are read.
+pub const SCHEMA_VERSION: u32 = 2;
 
 pub use credential::{Credential, CredentialSecret};
 pub use inherit::{CredRef, Inheritable, Origin, Resolved};

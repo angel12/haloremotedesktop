@@ -14,7 +14,7 @@ use crate::backup::{format_stamp, PRE_RESTORE, SNAPSHOT_SUFFIX};
 use crate::error::HaloError;
 
 const DB_FILE: &str = "halo.sqlite";
-const META_HEADER: &str = "vault_header";
+pub(crate) const META_HEADER: &str = "vault_header";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum VaultState {
@@ -77,7 +77,7 @@ pub trait CoreListener: Send + Sync {
     fn changed(&self, change: ChangeSet);
 }
 
-enum Phase {
+pub(crate) enum Phase {
     NoVault {
         store: Store,
     },
@@ -96,18 +96,20 @@ enum Phase {
     Swapping,
 }
 
-struct Inner {
-    phase: Phase,
-    kdf: KdfParams,
+pub(crate) struct Inner {
+    pub(crate) phase: Phase,
+    pub(crate) kdf: KdfParams,
 }
 
 #[derive(uniffi::Object)]
 pub struct HaloCore {
     inner: Mutex<Inner>,
-    data_dir: PathBuf,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
     /// Created on the first `open_ssh`; owns the session runtime.
     sessions: OnceLock<halo_session::SessionManager>,
+    /// Halo's data folder (snapshots go in `snapshots/` inside it).
+    pub(crate) data_dir: PathBuf,
+    pub(crate) sync_listener: Mutex<Option<Arc<dyn crate::sync::SyncListener>>>,
 }
 
 /// The header changed while a slow header update was running; retryable.
@@ -149,13 +151,14 @@ impl HaloCore {
         };
         Ok(Arc::new(Self {
             inner: Mutex::new(Inner { phase, kdf }),
-            data_dir: data_dir.to_path_buf(),
             listener: Mutex::new(None),
             sessions: OnceLock::new(),
+            data_dir: data_dir.to_path_buf(),
+            sync_listener: Mutex::new(None),
         }))
     }
 
-    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -174,6 +177,7 @@ impl HaloCore {
                     repo.store_mut()
                         .meta_set(META_HEADER, &next.to_json())
                         .map_err(HaloError::from_store)?;
+                    crate::sync::header_edited(repo.store_mut()).map_err(HaloError::from_store)?;
                     *current = next;
                 }
                 Phase::Unlocked { .. } => return Err(header_changed()),
@@ -184,11 +188,12 @@ impl HaloCore {
             vault: true,
             ..ChangeSet::default()
         });
+        self.outbox_changed();
         Ok(())
     }
 
     /// Calls the listener with no core lock held.
-    fn notify(&self, change: ChangeSet) {
+    pub(crate) fn notify(&self, change: ChangeSet) {
         let listener = self
             .listener
             .lock()
@@ -199,7 +204,19 @@ impl HaloCore {
         }
     }
 
-    fn vault_changed(&self) {
+    /// Tells the sync driver the outbox may have new entries. No lock held.
+    pub(crate) fn outbox_changed(&self) {
+        let listener = self
+            .sync_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(listener) = listener {
+            listener.outbox_changed();
+        }
+    }
+
+    pub(crate) fn vault_changed(&self) {
         self.notify(ChangeSet {
             structure: true,
             vault: true,
@@ -232,6 +249,14 @@ impl HaloCore {
             };
             let mut repo = Repository::new_verified(store, key, current.key_id);
             let now = now_ms();
+            let mut current = current;
+            if let Err(e) = crate::sync::on_unlock(&mut repo, &mut current, now) {
+                inner.phase = Phase::Locked {
+                    store: repo.into_store(),
+                    header: current,
+                };
+                return Err(e);
+            }
             let loaded = repo
                 .load_tree(now)
                 .map_err(HaloError::from_repo)
@@ -268,6 +293,7 @@ impl HaloCore {
             }
         }
         self.vault_changed();
+        self.outbox_changed();
         Ok(())
     }
 
@@ -308,10 +334,12 @@ impl HaloCore {
         &self,
         f: impl FnOnce(&mut Repository, i64) -> Result<R, HaloError>,
     ) -> Result<R, HaloError> {
-        match &mut self.lock_inner().phase {
+        let result = match &mut self.lock_inner().phase {
             Phase::Unlocked { repo, .. } => f(repo, now_ms()),
             _ => Err(HaloError::locked()),
-        }
+        }?;
+        self.outbox_changed();
+        Ok(result)
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -450,6 +478,7 @@ impl HaloCore {
             }
         };
         self.notify(change);
+        self.outbox_changed();
         Ok(result)
     }
 }
@@ -567,6 +596,31 @@ impl HaloCore {
         old.zeroize();
         new.zeroize();
         let next = result.map_err(HaloError::from_vault)?;
+        self.replace_header(&header, next)
+    }
+
+    /// Slow (key derivation). Sets a new passphrase with the Recovery Key, for
+    /// a forgotten passphrase. The vault key and the Recovery Key are
+    /// unchanged; with sync on, the new passphrase reaches other devices.
+    pub fn reset_passphrase_with_recovery(
+        &self,
+        code: String,
+        new: String,
+    ) -> Result<(), HaloError> {
+        let (header, kdf) = {
+            let inner = self.lock_inner();
+            match &inner.phase {
+                Phase::Unlocked { header, .. } => (header.clone(), inner.kdf),
+                _ => return Err(HaloError::locked()),
+            }
+        };
+        let (mut code, mut new) = (code, new);
+        let parsed = RecoveryKey::parse(&code);
+        code.zeroize();
+        let result =
+            parsed.and_then(|recovery| header.reset_passphrase_with_recovery(&recovery, &new, kdf));
+        new.zeroize();
+        let next = result.map_err(from_header_unlock)?;
         self.replace_header(&header, next)
     }
 
@@ -741,6 +795,31 @@ mod tests {
         assert_eq!(
             kind(c.unlock_with_recovery(typo)),
             ErrorKind::RecoveryKeyTypo
+        );
+    }
+
+    #[test]
+    fn the_recovery_key_resets_a_forgotten_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        let info = c.create_vault("forgotten".into()).unwrap();
+        assert_eq!(
+            kind(c.reset_passphrase_with_recovery("not a key".into(), "new".into())),
+            ErrorKind::RecoveryKeyFormat
+        );
+        c.reset_passphrase_with_recovery(info.recovery_code.to_lowercase(), "new".into())
+            .unwrap();
+        c.lock();
+        assert_eq!(
+            kind(c.unlock_with_passphrase("forgotten".into())),
+            ErrorKind::WrongPassphrase
+        );
+        let key = c.unlock_with_passphrase("new".into()).unwrap();
+        assert_eq!(key.bytes, info.key.bytes, "same vault key");
+        c.lock();
+        assert_eq!(
+            kind(c.reset_passphrase_with_recovery(info.recovery_code.clone(), "x".into())),
+            ErrorKind::Locked
         );
     }
 

@@ -71,8 +71,13 @@ impl Store {
     /// Runs after a restore, once the schema is current. Sync extends this:
     /// re-stamp clocks, clear remote versions and engine state, and mark
     /// records dirty, since the restored data no longer matches the server.
+    /// Resets sync state and asks for a re-stamp on the next unlock (sync spec §7).
     pub fn after_restore(&mut self) -> Result<(), StoreError> {
-        Ok(())
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.reset_after_restore(now_ms)
     }
 }
 
@@ -219,7 +224,7 @@ mod tests {
             schema: 1,
             envelope: b"sealed".to_vec(),
             deleted: false,
-            remote_version: None,
+            version: None,
         }
     }
 
@@ -471,10 +476,15 @@ mod tests {
             let mut s = Store::open(&src).unwrap();
             s.meta_set("vault_header", b"h").unwrap();
         }
-        let two = [MIGRATIONS[0], "CREATE TABLE extra (x INTEGER);"];
-        let mut live = Store::open_with(&dir.path().join("live.sqlite"), &two).unwrap();
-        live.restore_from_with(&src, &two).unwrap();
-        assert_eq!(live.schema_version().unwrap(), 2);
+        // The restore hook needs the sync tables, so the extra migration comes after them.
+        let newer = [
+            MIGRATIONS[0],
+            MIGRATIONS[1],
+            "CREATE TABLE extra (x INTEGER);",
+        ];
+        let mut live = Store::open_with(&dir.path().join("live.sqlite"), &newer).unwrap();
+        live.restore_from_with(&src, &newer).unwrap();
+        assert_eq!(live.schema_version().unwrap(), 3);
         live.conn
             .execute("INSERT INTO extra VALUES (1)", [])
             .unwrap();
@@ -497,6 +507,30 @@ mod tests {
         assert_eq!(left.len(), 7);
         assert!(left[0].ends_with("halo-snapshot-20261003T000000Z.sqlite"));
         assert!(dir.path().join("unrelated.txt").exists());
+    }
+
+    #[test]
+    fn restoring_asks_sync_for_a_restamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("halo.sqlite");
+        let backup = dir.path().join("backup.sqlite");
+        {
+            let mut s = Store::open(&db).unwrap();
+            s.meta_set("vault_header", b"h").unwrap();
+            s.meta_set(crate::sync_keys::PHASE, b"active").unwrap();
+            s.snapshot_to(dir.path(), "x").unwrap();
+            std::fs::rename(dir.path().join("halo-snapshot-x.sqlite"), &backup).unwrap();
+        }
+        let mut s = Store::open(&db).unwrap();
+        s.restore_from(&backup).unwrap();
+        assert!(s
+            .meta_get(crate::sync_keys::RESTAMP_PENDING)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            s.meta_get(crate::sync_keys::PHASE).unwrap().as_deref(),
+            Some(crate::sync_keys::PHASE_AWAITING)
+        );
     }
 
     #[test]

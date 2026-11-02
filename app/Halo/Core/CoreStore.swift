@@ -28,6 +28,8 @@ final class CoreStore {
     private(set) var library: LibraryStore?
     /// The open session tabs; they keep running while the vault is locked.
     private(set) var sessions: SessionStore?
+    /// iCloud sync; nil only when Halo couldn't open its data.
+    private(set) var sync: SyncController?
     private(set) var status = CoreStatus(quarantined: 0, unreadable: 0, newerSchema: 0)
     private(set) var busy = false
     /// True while a Face ID / Touch ID prompt may be on screen; its sheet makes the
@@ -49,11 +51,16 @@ final class CoreStore {
     @ObservationIgnored private var wasInBackground = false
 
     /// `dataDir` is where open tabs are remembered; nil keeps them in memory (tests).
-    init(core: HaloCore, keyStore: VaultKeyStore, autoLock: AutoLock = AutoLock(), dataDir: URL? = nil) {
+    /// `cloudContainer` nil or empty leaves iCloud sync unavailable (tests, ad-hoc builds).
+    init(
+        core: HaloCore, keyStore: VaultKeyStore, autoLock: AutoLock = AutoLock(), dataDir: URL? = nil,
+        cloudContainer: String? = nil
+    ) {
         self.core = core
         self.keyStore = keyStore
         self.autoLock = autoLock
         sessions = SessionStore(core: core, dataDir: dataDir)
+        sync = SyncController(core: core, containerID: cloudContainer, keyStore: keyStore)
         let bridge = CoreBridge { [weak self] change in
             Task { @MainActor in self?.apply(change) }
         }
@@ -73,7 +80,9 @@ final class CoreStore {
         let config = LaunchConfig.current()
         do {
             let core = try HaloCore.open(dataDir: config.dataDir.path(percentEncoded: false))
-            let store = CoreStore(core: core, keyStore: config.keyStore, dataDir: config.dataDir)
+            let store = CoreStore(
+                core: core, keyStore: config.keyStore, dataDir: config.dataDir,
+                cloudContainer: SyncController.containerFromBundle())
             store.sessions?.startNetworkMonitor()
             store.sessions?.startMemoryWarnings()
             return store
@@ -86,6 +95,7 @@ final class CoreStore {
 
     func start() async {
         guard let core, phase == .loading else { return }
+        Task { await sync?.start() }
         switch core.state() {
         case .noVault: phase = .welcome
         case .unlocked: phase = .unlocked
@@ -174,6 +184,8 @@ final class CoreStore {
                 wasInBackground = false
                 sessions?.willEnterForeground()
             }
+            // macOS apps rarely reach `.background`, so fetch on every return.
+            sync?.foregrounded()
             let shouldLock = autoLock.shouldLockOnReturn()
             if shouldLock, !isShowingRecoveryKey {
                 lock()
@@ -211,6 +223,12 @@ final class CoreStore {
     func changePassphrase(old: String, new: String) async throws {
         let core = try unlockedCore
         try await Task.detached { try core.changePassphrase(old: old, new: new) }.value
+    }
+
+    /// For a forgotten passphrase: the Recovery Key stands in for the old one.
+    func resetPassphrase(recoveryCode: String, new: String) async throws {
+        let core = try unlockedCore
+        try await Task.detached { try core.resetPassphraseWithRecovery(code: recoveryCode, new: new) }.value
     }
 
     /// Regenerates the Recovery Key with the gate up for the whole call, so auto-lock
@@ -352,6 +370,8 @@ final class CoreStore {
 
     private func apply(_ change: ChangeSet) {
         library?.apply(change)
+        // Unlocking, locking and vault changes can change sync's phase.
+        if change.vault { sync?.refresh() }
         guard change.vault, !creating else { return }
         if case .recoveryKey = phase { return }
         syncPhaseWithCore()
@@ -359,9 +379,13 @@ final class CoreStore {
 
     private func syncPhaseWithCore() {
         guard let core else { return }
+        let joined = phase == .welcome
         switch core.state() {
         case .noVault: phase = .welcome
-        case .locked: phase = .locked
+        case .locked:
+            phase = .locked
+            // Joining from iCloud: the vault arrived and needs its passphrase.
+            if joined { message = "Enter your vault's passphrase or Recovery Key to finish joining." }
         case .unlocked: phase = .unlocked
         }
         refreshStatus()

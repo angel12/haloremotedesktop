@@ -15,6 +15,9 @@ mod inspector;
 mod keys;
 mod rdp;
 mod session;
+mod sync;
+#[cfg(test)]
+mod sync_e2e;
 mod tree;
 
 pub use backup::SnapshotInfo;
@@ -33,5 +36,10 @@ pub use keys::SshPublicKeyInfo;
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,
+};
+pub use sync::{
+    AccountCheck, ApplyReport, FetchOutcome, OutgoingRecord, PauseReason, PendingChange,
+    RemoteRecord, SyncEngine, SyncListener, SyncPhase, SyncStatus, HEADER_RECORD_ID,
+    RTYPE_VAULT_HEADER,
 };
 pub use tree::{EndpointRow, NodeKindTag, NodeRow, Position, ProtocolTag, SearchHit};

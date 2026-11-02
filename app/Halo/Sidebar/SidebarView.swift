@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(LibraryStore.self) private var library
+    @Environment(CoreStore.self) private var store
 
     var body: some View {
         @Bindable var library = library
@@ -41,6 +42,11 @@ struct SidebarView: View {
         .onDeleteCommand { library.trashSelection() }
         #endif
         .navigationTitle("Halo")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let sync = store.sync {
+                SyncFooter(sync: sync) { library.sheet = .settings }
+            }
+        }
     }
 }
 
