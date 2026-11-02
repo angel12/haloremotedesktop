@@ -45,9 +45,7 @@ struct SettingsView: View {
                             .accessibilityIdentifier("exportDiagnostics")
                     }
                 }
-                Section("Snapshots") {
-                    Text("Automatic local snapshots arrive in a later update.").foregroundStyle(.secondary)
-                }
+                BackupSection()
                 if let error { Text(error).foregroundStyle(.red) }
             }
             .formStyle(.grouped)

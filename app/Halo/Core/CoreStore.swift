@@ -152,6 +152,7 @@ final class CoreStore {
             try await Task.detached { try core.unlockWithKey(key: key) }.value
             phase = .unlocked
             refreshStatus()
+            snapshotIfDue()
         } catch let error as HaloError where error.kind == .wrongVaultKey {
             keyStore.delete()
             message = "Use your passphrase to unlock this vault."
@@ -277,6 +278,47 @@ final class CoreStore {
         return url
     }
 
+    // MARK: Backups
+
+    /// Writes a copy of the whole vault (still encrypted) to a temporary file for saving.
+    func exportBackup() async throws -> URL {
+        guard let core else { throw Self.noCore }
+        let day = Date.now.formatted(.iso8601.year().month().day())
+        let url = FileManager.default.temporaryDirectory.appending(path: "Halo Backup \(day).halobackup")
+        try await Task.detached { try core.exportBackup(path: url.path(percentEncoded: false)) }.value
+        return url
+    }
+
+    /// Replaces the vault with a backup or snapshot. The current vault is kept as a
+    /// snapshot first, and the vault is locked afterwards: it opens with the backup's
+    /// passphrase or Recovery Key.
+    func restoreBackup(from url: URL) async throws {
+        guard let core else { throw Self.noCore }
+        // A file from the open panel is readable only inside this scope; Rust reads a copy.
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let copy = FileManager.default.temporaryDirectory.appending(path: "halo-restore-\(UUID().uuidString).sqlite")
+        try FileManager.default.copyItem(at: url, to: copy)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try await Task.detached { try core.restoreBackup(path: copy.path(percentEncoded: false)) }.value
+        syncPhaseWithCore()
+        if phase == .locked {
+            message = "Backup restored. Unlock it with the passphrase it was made with."
+        }
+    }
+
+    /// Daily snapshots, newest first; empty when there are none or they can't be read.
+    func snapshots() -> [SnapshotInfo] {
+        (try? core?.listSnapshots()) ?? []
+    }
+
+    /// Takes today's snapshot if it hasn't been taken yet. Failures are not shown: the
+    /// next unlock tries again.
+    private func snapshotIfDue() {
+        guard let core else { return }
+        Task.detached(priority: .utility) { _ = try? core.snapshotIfDue() }
+    }
+
     /// Raises the Recovery Key gate flag, but only while unlocked: a lock that landed
     /// while a regenerate was running has already cleared it and must stay cleared.
     @discardableResult
@@ -318,6 +360,7 @@ final class CoreStore {
             phase = .unlocked
             if !saved { message = Self.biometricsUnavailable }
             refreshStatus()
+            snapshotIfDue()
             return true
         } catch {
             message = presentableMessage(error)
@@ -329,8 +372,13 @@ final class CoreStore {
         library?.apply(change)
         // Unlocking, locking and vault changes can change sync's phase.
         if change.vault { sync?.refresh() }
-        guard change.vault, !creating, let core else { return }
+        guard change.vault, !creating else { return }
         if case .recoveryKey = phase { return }
+        syncPhaseWithCore()
+    }
+
+    private func syncPhaseWithCore() {
+        guard let core else { return }
         let joined = phase == .welcome
         switch core.state() {
         case .noVault: phase = .welcome
@@ -342,6 +390,8 @@ final class CoreStore {
         }
         refreshStatus()
     }
+
+    private static let noCore = HaloError.Failed(kind: .unexpected, message: "Halo couldn't open its data folder.", retryable: false)
 
     /// A library exists exactly while unlocked; locking drops every cached name.
     private func syncLibrary() {
