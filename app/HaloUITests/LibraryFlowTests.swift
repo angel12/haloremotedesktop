@@ -84,17 +84,19 @@ final class LibraryFlowTests: XCTestCase {
     @MainActor
     func testSidebarRowClicks() throws {
         let app = XCUIApplication.freshUnlocked()
+        // A fresh window can open with the sidebar collapsed. Show it before adding,
+        // since Add can live in the sidebar.
+        let showSidebar = app.toolbars.buttons["Show Sidebar"]
+        if showSidebar.exists { showSidebar.click() }
+        let sidebar = app.outlines.firstMatch
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 5), app.debugDescription)
+
         app.addComputer("alpha", address: "10.0.0.1")
         app.addComputer("beta", address: "10.0.0.2")
         let summary = app.staticTexts["summaryName"]
         XCTAssertTrue(summary.waitForExistence(timeout: 5))
         XCTAssertEqual(summary.text, "beta", "a new computer is selected")
 
-        // A fresh window can open with the sidebar collapsed.
-        let showSidebar = app.toolbars.buttons["Show Sidebar"]
-        if showSidebar.exists { showSidebar.click() }
-        let sidebar = app.outlines.firstMatch
-        XCTAssertTrue(sidebar.waitForExistence(timeout: 5), app.debugDescription)
         sidebar.staticTexts["alpha"].click()
         XCTAssertEqual(summary.text, "alpha", "clicking the name selects the row")
         sidebar.staticTexts["10.0.0.2"].click()
