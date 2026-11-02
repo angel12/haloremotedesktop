@@ -3,8 +3,21 @@ import SwiftUI
 /// iPhone: one folder level as a drill-down list.
 struct CompactListView: View {
     @Environment(LibraryStore.self) private var library
+    #if os(iOS)
+    @Environment(\.editMode) private var editMode
+    #endif
     let parent: String?
     let title: String
+
+    /// Reordering waits for Edit: outside it, a row's long press is its context menu. (With
+    /// both, the lifted drag never settles, which also stalls UI tests 60 s per long press.)
+    private var reorderable: Bool {
+        #if os(iOS)
+        editMode?.wrappedValue.isEditing == true
+        #else
+        true
+        #endif
+    }
 
     var body: some View {
         @Bindable var library = library
@@ -21,7 +34,9 @@ struct CompactListView: View {
             if !library.isSearching || parent != nil {
                 Section {
                     ForEach(rows, id: \.id) { row in link(row) }
-                        .onMove { from, to in library.reorder(rows: rows, from: from, to: to, parent: parent) }
+                        .onMove(perform: reorderable
+                                ? { from, to in library.reorder(rows: rows, from: from, to: to, parent: parent) }
+                                : nil)
                 }
                 if parent == nil {
                     let orphans = library.orphans()
