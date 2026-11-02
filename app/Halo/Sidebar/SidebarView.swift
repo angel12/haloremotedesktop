@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(LibraryStore.self) private var library
+    @Environment(CoreStore.self) private var store
+    @Environment(SessionStore.self) private var sessions
 
     var body: some View {
         @Bindable var library = library
@@ -39,8 +41,19 @@ struct SidebarView: View {
         .safeAreaBar(edge: .top) { SidebarSearchRow() }
         #if os(macOS)
         .onDeleteCommand { library.trashSelection() }
+        // Double-click connects. Rows keep their own context menus, so this one is empty.
+        .contextMenu(forSelectionType: SidebarItem.self) { _ in } primaryAction: { items in
+            guard items.count == 1, let (host, endpoint) = sessions.target(for: items.first, library: library)
+            else { return }
+            sessions.open(host: host, endpoint: endpoint, library: library)
+        }
         #endif
         .navigationTitle("Halo")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let sync = store.sync {
+                SyncFooter(sync: sync) { library.sheet = .settings }
+            }
+        }
     }
 }
 

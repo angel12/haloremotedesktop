@@ -4,7 +4,10 @@ use rusqlite::{Connection, DatabaseName};
 
 use crate::StoreError;
 
-pub(crate) const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+pub(crate) const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_sync.sql"),
+];
 
 /// Local SQLite database. Holds only encrypted envelopes plus sync bookkeeping.
 pub struct Store {
@@ -48,7 +51,7 @@ fn user_version(conn: &Connection) -> Result<u32, StoreError> {
     Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 
-fn migrate(
+pub(crate) fn migrate(
     conn: &mut Connection,
     migrations: &[&str],
     backup: Option<PathBuf>,
@@ -111,7 +114,7 @@ mod tests {
                 .unwrap();
         }
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 1);
+        assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len() as u32);
         let n: i64 = s
             .conn
             .query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0))

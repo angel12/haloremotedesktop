@@ -1,0 +1,828 @@
+//! Merging remote records into the vault, and the whole-vault steps sync
+//! needs: breaking parent loops, collapsing duplicate trust records, the
+//! 30-day Trash purge, and re-stamping or re-encrypting every record
+//! (spec 2026-11-01 §2, §4, §5, §7).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use halo_core_model::{InsecureAck, KnownHost, PinnedCert, SCHEMA_VERSION};
+use halo_core_sync::{cycle_breaks, merge, stamp, Payload};
+use halo_core_vault::VaultKey;
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+
+use crate::repository::quarantine_reason;
+use crate::{
+    rules_for, InboxRow, RecordRow, RepoError, Repository, RTYPE_DELETED_MARKER,
+    RTYPE_INSECURE_ACK, RTYPE_KNOWN_HOST, RTYPE_NODE, RTYPE_PINNED_CERT,
+};
+
+/// Trashed nodes are deleted for good after this many days (spec §3).
+pub const TRASH_DAYS: i64 = 30;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What merging one remote record did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Merged {
+    /// The local copy already matched; nothing changed here.
+    Unchanged,
+    /// The local copy changed and now equals the server's.
+    Changed,
+    /// The merge differs from the server's copy: stored, and queued to push.
+    Requeued,
+    /// The remote copy couldn't be read; it was quarantined, the local copy kept.
+    Quarantined,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Records whose local copy changed.
+    pub changed: Vec<Uuid>,
+    /// Records queued to push (merges that differ from the server, broken
+    /// loops, removed duplicates).
+    pub queued: Vec<Uuid>,
+    pub quarantined: usize,
+    /// Record types that changed, so callers know what to reload.
+    pub types: BTreeSet<String>,
+}
+
+impl Repository {
+    /// Merges one remote record with the local copy (spec §4 "Applying
+    /// remote records"). The remote version is kept in every case, so the
+    /// next push carries the server's change tag.
+    pub fn merge_remote(&mut self, remote: &InboxRow, now_ms: i64) -> Result<Merged, RepoError> {
+        let remote_row = RecordRow {
+            id: remote.id,
+            rtype: remote.rtype.clone(),
+            schema: remote.schema,
+            envelope: remote.envelope.clone(),
+            deleted: false,
+            version: Some(remote.version.clone()),
+        };
+        let local = self.store().get(remote.id)?;
+        let dirty = self.store().outbox_entry(remote.id)?;
+
+        if local
+            .as_ref()
+            .is_some_and(|l| l.version.as_deref() == Some(&remote.version[..]))
+        {
+            // The copy we already hold (often our own save coming back in a
+            // fetch): nothing to merge; any local edit stays queued.
+            return Ok(Merged::Unchanged);
+        }
+        if remote.schema > SCHEMA_VERSION {
+            // Written by a newer app: keep it untouched (read-only here).
+            // An unpushed local edit is set aside first, never overwritten.
+            if local.is_some() && dirty.is_some() {
+                self.store_mut().quarantine(
+                    remote.id,
+                    "superseded by a newer version of Halo",
+                    now_ms,
+                )?;
+            }
+            self.store_mut().put_remote(&remote_row)?;
+            return Ok(Merged::Changed);
+        }
+        let theirs = match self.payload(&remote_row) {
+            Ok(p) => p,
+            Err(e) => {
+                let reason = quarantine_reason(&e);
+                self.store_mut()
+                    .quarantine_remote(remote, &reason, now_ms)?;
+                return Ok(Merged::Quarantined);
+            }
+        };
+        self.observe(&theirs)?;
+
+        let local = match local {
+            None => {
+                self.store_mut().put_remote(&remote_row)?;
+                return Ok(Merged::Changed);
+            }
+            Some(row) if row.deleted => {
+                // Our delete is waiting to go out: it wins. Carry the
+                // server's version so the delete matches its change tag.
+                self.store_mut()
+                    .set_version(remote.id, Some(&remote.version))?;
+                return Ok(Merged::Unchanged);
+            }
+            Some(row) if row.schema > SCHEMA_VERSION => {
+                self.store_mut().put_remote(&remote_row)?;
+                return Ok(Merged::Changed);
+            }
+            Some(row) => row,
+        };
+        let ours = match self.payload(&local) {
+            Ok(p) => p,
+            Err(e) => {
+                let reason = quarantine_reason(&e);
+                self.store_mut().quarantine(remote.id, &reason, now_ms)?;
+                self.store_mut().put_remote(&remote_row)?;
+                return Ok(Merged::Changed);
+            }
+        };
+        let Some(entry) = dirty else {
+            // Nothing of ours is waiting to upload, so the server's copy
+            // already holds everything this device pushed: it wins whole.
+            // Merging here could bring back fields the server's history
+            // dropped (the merge isn't associative across delete-vs-edit).
+            self.store_mut().put_remote(&remote_row)?;
+            return Ok(if ours == theirs {
+                Merged::Unchanged
+            } else {
+                Merged::Changed
+            });
+        };
+        let merged = merge(rules_for(&remote.rtype), &ours, &theirs);
+        if merged == theirs {
+            self.store_mut().put_remote(&remote_row)?;
+            self.store_mut().drop_outbox(remote.id, entry.generation)?;
+            return Ok(if ours == theirs {
+                Merged::Unchanged
+            } else {
+                Merged::Changed
+            });
+        }
+        let mut row = self.seal_payload(remote.id, &remote.rtype, &merged)?;
+        row.version = Some(remote.version.clone());
+        self.store_mut().put_remote(&row)?;
+        self.store_mut().requeue(remote.id, now_ms)?;
+        Ok(Merged::Requeued)
+    }
+
+    /// Merges every waiting remote record except vault headers (the caller
+    /// handles those first), then breaks loops and collapses duplicate
+    /// trust records.
+    pub fn drain_inbox(&mut self, now_ms: i64) -> Result<DrainReport, RepoError> {
+        let mut report = DrainReport::default();
+        for entry in self.store().inbox()? {
+            if entry.rtype == RTYPE_DELETED_MARKER {
+                // A deletion held until the zone was confirmed.
+                let rtype = self.store_mut().apply_remote_delete(entry.id, now_ms)?;
+                report.changed.push(entry.id);
+                report
+                    .types
+                    .insert(rtype.unwrap_or_else(|| RTYPE_NODE.to_owned()));
+                continue;
+            }
+            if !is_vault_record(&entry.rtype) {
+                if entry.rtype == RTYPE_VAULT_HEADER {
+                    continue;
+                }
+                if entry.schema > SCHEMA_VERSION {
+                    // A type from a newer app: kept untouched, the same way
+                    // as a newer-schema record (merge_remote never decrypts it).
+                    self.merge_remote(&entry, now_ms)?;
+                }
+                // Otherwise a type this app should know but doesn't: dropped.
+                self.store_mut().inbox_remove(entry.id)?;
+                continue;
+            }
+            match self.merge_remote(&entry, now_ms)? {
+                Merged::Unchanged => {}
+                Merged::Changed => {
+                    report.changed.push(entry.id);
+                    report.types.insert(entry.rtype.clone());
+                }
+                Merged::Requeued => {
+                    report.changed.push(entry.id);
+                    report.queued.push(entry.id);
+                    report.types.insert(entry.rtype.clone());
+                }
+                Merged::Quarantined => report.quarantined += 1,
+            }
+            self.store_mut().inbox_remove(entry.id)?;
+        }
+        if report.types.contains(RTYPE_NODE) {
+            let broken = self.break_cycles(now_ms)?;
+            report.changed.extend(&broken);
+            report.queued.extend(broken);
+        }
+        if report.types.iter().any(|t| {
+            [RTYPE_KNOWN_HOST, RTYPE_INSECURE_ACK, RTYPE_PINNED_CERT].contains(&t.as_str())
+        }) {
+            report.queued.extend(self.dedupe_trust(now_ms)?);
+        }
+        for ids in [&mut report.changed, &mut report.queued] {
+            ids.sort();
+            ids.dedup();
+        }
+        Ok(report)
+    }
+
+    /// Moves to the root the node that closes each parent loop (spec §3).
+    pub fn break_cycles(&mut self, now_ms: i64) -> Result<Vec<Uuid>, RepoError> {
+        let tree = self.load_tree(now_ms)?.tree;
+        let mut clocks = BTreeMap::new();
+        for node in tree.iter() {
+            if let Some(row) = self.store().get(node.id)? {
+                if let Ok(p) = self.payload(&row) {
+                    clocks.insert(node.id, p.c.get("/parent_id").copied().unwrap_or_default());
+                }
+            }
+        }
+        let picks = cycle_breaks(&tree, |id| clocks.get(&id).copied().unwrap_or_default());
+        for id in &picks {
+            let mut node = tree.get(*id).expect("picked from the tree").clone();
+            node.parent_id = None;
+            self.save_node(&node, now_ms)?;
+        }
+        Ok(picks)
+    }
+
+    /// Keeps one trust record per server (the newest) and deletes the rest,
+    /// so two devices trusting the same server can't leave two answers.
+    pub fn dedupe_trust(&mut self, now_ms: i64) -> Result<Vec<Uuid>, RepoError> {
+        let mut gone = Vec::new();
+        gone.extend(self.dedupe::<KnownHost, _>(RTYPE_KNOWN_HOST, now_ms, |k| {
+            (k.host.clone(), k.port, String::new(), k.added_at_ms, k.id)
+        })?);
+        gone.extend(
+            self.dedupe::<InsecureAck, _>(RTYPE_INSECURE_ACK, now_ms, |a| {
+                (
+                    a.host.clone(),
+                    a.port,
+                    format!("{:?}", a.kind),
+                    a.added_at_ms,
+                    a.id,
+                )
+            })?,
+        );
+        gone.extend(
+            self.dedupe::<PinnedCert, _>(RTYPE_PINNED_CERT, now_ms, |c| {
+                (c.host.clone(), c.port, String::new(), c.added_at_ms, c.id)
+            })?,
+        );
+        Ok(gone)
+    }
+
+    fn dedupe<T: DeserializeOwned, F>(
+        &mut self,
+        rtype: &str,
+        now_ms: i64,
+        key: F,
+    ) -> Result<Vec<Uuid>, RepoError>
+    where
+        F: Fn(&T) -> (String, u16, String, i64, Uuid),
+    {
+        let mut newest: BTreeMap<(String, u16, String), (i64, Uuid)> = BTreeMap::new();
+        let mut all = Vec::new();
+        for row in self.store().list_by_type(rtype)? {
+            if row.deleted || row.schema > SCHEMA_VERSION {
+                continue;
+            }
+            let Ok(payload) = self.payload(&row) else {
+                continue;
+            };
+            let Ok(item) = T::deserialize(&payload.r) else {
+                continue;
+            };
+            let (host, port, kind, added, id) = key(&item);
+            let slot = newest.entry((host, port, kind)).or_insert((added, id));
+            if (added, id) > *slot {
+                *slot = (added, id);
+            }
+            all.push(id);
+        }
+        let keep: BTreeSet<Uuid> = newest.values().map(|(_, id)| *id).collect();
+        let mut gone = Vec::new();
+        for id in all.into_iter().filter(|id| !keep.contains(id)) {
+            self.delete_record(id, rtype, now_ms)?;
+            gone.push(id);
+        }
+        Ok(gone)
+    }
+
+    /// Deletes for good the nodes that have been in the Trash for more than
+    /// [`TRASH_DAYS`], with everything inside them. Returns the ids.
+    pub fn purge_trash(&mut self, now_ms: i64) -> Result<Vec<Uuid>, RepoError> {
+        let tree = self.load_tree(now_ms)?.tree;
+        let cutoff = now_ms - TRASH_DAYS * DAY_MS;
+        let mut gone = BTreeSet::new();
+        for node in tree.trashed() {
+            if node.deleted_at.is_some_and(|t| t < cutoff) {
+                gone.extend(tree.subtree(node.id));
+            }
+        }
+        for id in &gone {
+            self.delete_record(*id, RTYPE_NODE, now_ms)?;
+        }
+        Ok(gone.into_iter().collect())
+    }
+
+    /// Re-seals every live record with fresh clocks for every unit, under
+    /// `target` (another vault's key) or this key, and queues them all.
+    /// Tombstones are dropped and versions cleared. Used to copy this
+    /// device's items into another vault and after a restore (§5, §7).
+    ///
+    /// Records this build can't read are never dropped: with no `target`,
+    /// newer-schema rows are carried over unchanged (version cleared); every
+    /// other unreadable row is copied to quarantine first. All of them are
+    /// counted in the return value (the rows not re-sealed).
+    pub fn reseal_all(
+        &mut self,
+        target: Option<(&VaultKey, u32)>,
+        now_ms: i64,
+        meta: &[(&str, Option<&[u8]>)],
+    ) -> Result<usize, RepoError> {
+        let rows = self.store().all_records()?;
+        let at = self.tick(now_ms)?;
+        let sealer = match target {
+            Some((key, key_id)) => Some(Repository::new_verified(
+                crate::Store::open_in_memory()?,
+                key.clone(),
+                key_id,
+            )),
+            None => None,
+        };
+        let mut fresh = Vec::new();
+        let mut skipped = 0;
+        for row in rows {
+            if row.deleted || !is_vault_record(&row.rtype) {
+                continue;
+            }
+            if row.schema > SCHEMA_VERSION {
+                skipped += 1;
+                if target.is_none() {
+                    fresh.push(RecordRow {
+                        version: None,
+                        ..row
+                    });
+                } else {
+                    self.store_mut().quarantine(
+                        row.id,
+                        "newer schema; can't move to another vault",
+                        now_ms,
+                    )?;
+                }
+                continue;
+            }
+            let old = match self.payload(&row) {
+                Ok(p) => p,
+                Err(e) => {
+                    skipped += 1;
+                    let reason = quarantine_reason(&e);
+                    self.store_mut().quarantine(row.id, &reason, now_ms)?;
+                    continue;
+                }
+            };
+            let mut c = Default::default();
+            stamp(rules_for(&row.rtype), None, &old.r, &mut c, at);
+            let payload = Payload {
+                r: old.r.clone(),
+                c,
+            };
+            let sealed = sealer
+                .as_ref()
+                .unwrap_or(self)
+                .seal_payload(row.id, &row.rtype, &payload)?;
+            fresh.push(sealed);
+        }
+        self.store_mut().replace_all_records(&fresh, now_ms, meta)?;
+        Ok(skipped)
+    }
+}
+
+/// The vault header's record type; the sync engine handles those rows.
+const RTYPE_VAULT_HEADER: &str = "vault_header";
+
+/// Records that belong to the vault (not the header).
+fn is_vault_record(rtype: &str) -> bool {
+    [
+        RTYPE_NODE,
+        crate::RTYPE_CREDENTIAL,
+        RTYPE_KNOWN_HOST,
+        RTYPE_INSECURE_ACK,
+        RTYPE_PINNED_CERT,
+    ]
+    .contains(&rtype)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use halo_core_model::{Node, Protocol};
+
+    fn device(key: &VaultKey) -> Repository {
+        Repository::new_verified(Store::open_in_memory().unwrap(), key.clone(), 1)
+    }
+
+    /// What the server would hand the other device for `id`.
+    fn sent(from: &Repository, id: Uuid, version: &[u8]) -> InboxRow {
+        let row = from.store().get(id).unwrap().unwrap();
+        InboxRow {
+            id,
+            rtype: row.rtype,
+            schema: row.schema,
+            envelope: row.envelope,
+            version: version.to_vec(),
+        }
+    }
+
+    fn node(r: &mut Repository, id: Uuid) -> Node {
+        r.load_tree(0).unwrap().tree.get(id).unwrap().clone()
+    }
+
+    fn marker(id: Uuid) -> InboxRow {
+        InboxRow {
+            id,
+            rtype: RTYPE_DELETED_MARKER.to_owned(),
+            schema: 0,
+            envelope: vec![],
+            version: vec![],
+        }
+    }
+
+    #[test]
+    fn a_held_deletion_quarantines_a_dirty_local_row() {
+        let key = VaultKey::generate();
+        let mut r = device(&key);
+        let f = Node::new_folder("Prod", None, "V");
+        r.save_node(&f, 1_000).unwrap();
+        r.store_mut().inbox_put(&marker(f.id)).unwrap();
+        let report = r.drain_inbox(2_000).unwrap();
+        assert_eq!(report.changed, vec![f.id]);
+        assert!(report.types.contains(RTYPE_NODE));
+        assert_eq!(r.store().get(f.id).unwrap(), None);
+        let q = r.store().quarantined().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, f.id);
+        assert!(r.store().inbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_record_sent_again_after_a_held_deletion_wins() {
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let f = Node::new_folder("Prod", None, "V");
+        mac.save_node(&f, 1_000).unwrap();
+        phone.store_mut().inbox_put(&marker(f.id)).unwrap();
+        phone
+            .store_mut()
+            .inbox_put(&sent(&mac, f.id, b"t2"))
+            .unwrap();
+        phone.drain_inbox(2_000).unwrap();
+        assert_eq!(node(&mut phone, f.id), f);
+        assert!(phone.store().quarantined().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_inbox_types_are_kept_if_newer_or_dropped() {
+        let key = VaultKey::generate();
+        let mut r = device(&key);
+        let row = |rtype: &str, schema: u32| InboxRow {
+            id: Uuid::new_v4(),
+            rtype: rtype.to_owned(),
+            schema,
+            envelope: vec![1, 2, 3],
+            version: b"v".to_vec(),
+        };
+        let newer = row("gadget", SCHEMA_VERSION + 1);
+        let stale = row("gadget", SCHEMA_VERSION);
+        let header = row(RTYPE_VAULT_HEADER, 1);
+        for r_ in [&newer, &stale, &header] {
+            r.store_mut().inbox_put(r_).unwrap();
+        }
+        r.drain_inbox(1_000).unwrap();
+        let kept = r.store().get(newer.id).unwrap().unwrap();
+        assert_eq!(kept.envelope, newer.envelope);
+        assert_eq!(kept.version.as_deref(), Some(&b"v"[..]));
+        assert_eq!(r.store().get(stale.id).unwrap(), None);
+        let waiting: Vec<Uuid> = r.store().inbox().unwrap().iter().map(|i| i.id).collect();
+        assert_eq!(waiting, vec![header.id], "only the header row waits");
+    }
+
+    #[test]
+    fn a_new_remote_record_is_stored_with_its_version_and_not_queued() {
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let f = Node::new_folder("Prod", None, "V");
+        mac.save_node(&f, 1_000).unwrap();
+        assert_eq!(
+            phone.merge_remote(&sent(&mac, f.id, b"t1"), 2_000).unwrap(),
+            Merged::Changed
+        );
+        let row = phone.store().get(f.id).unwrap().unwrap();
+        assert_eq!(row.version.as_deref(), Some(&b"t1"[..]));
+        assert!(phone.store().outbox(10).unwrap().is_empty());
+        assert_eq!(node(&mut phone, f.id), f);
+    }
+
+    #[test]
+    fn offline_edits_on_both_devices_merge_field_by_field() {
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let f = Node::new_folder("Prod", None, "V");
+        mac.save_node(&f, 1_000).unwrap();
+        phone.merge_remote(&sent(&mac, f.id, b"t1"), 1_500).unwrap();
+
+        let mut on_mac = f.clone();
+        on_mac.name = "Production".into();
+        mac.save_node(&on_mac, 2_000).unwrap();
+        let mut on_phone = f.clone();
+        on_phone.notes = "racks 3-4".into();
+        phone.save_node(&on_phone, 3_000).unwrap();
+
+        // The Mac pushes first; the phone merges the server copy.
+        assert_eq!(
+            phone.merge_remote(&sent(&mac, f.id, b"t2"), 4_000).unwrap(),
+            Merged::Requeued
+        );
+        let merged = node(&mut phone, f.id);
+        assert_eq!(
+            (merged.name.as_str(), merged.notes.as_str()),
+            ("Production", "racks 3-4")
+        );
+        assert_eq!(phone.store().outbox(10).unwrap(), vec![f.id]);
+        assert_eq!(
+            phone.store().get(f.id).unwrap().unwrap().version.as_deref(),
+            Some(&b"t2"[..]),
+            "the push carries the server's version"
+        );
+        // The phone's merge reaches the Mac, which has nothing left to send.
+        let g = mac.store().outbox_entry(f.id).unwrap().unwrap().generation;
+        mac.store_mut().push_succeeded(f.id, b"t2", g).unwrap();
+        assert_eq!(
+            mac.merge_remote(&sent(&phone, f.id, b"t3"), 5_000).unwrap(),
+            Merged::Changed
+        );
+        assert_eq!(node(&mut mac, f.id), merged);
+        assert!(mac.store().outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dirty_record_the_server_already_covers_leaves_the_outbox() {
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let f = Node::new_folder("Prod", None, "V");
+        mac.save_node(&f, 1_000).unwrap();
+        phone.merge_remote(&sent(&mac, f.id, b"t1"), 1_500).unwrap();
+        let mut older = f.clone();
+        older.name = "old".into();
+        phone.save_node(&older, 2_000).unwrap();
+        let mut newer = f.clone();
+        newer.name = "new".into();
+        mac.save_node(&newer, 3_000).unwrap();
+        assert_eq!(
+            phone.merge_remote(&sent(&mac, f.id, b"t2"), 4_000).unwrap(),
+            Merged::Changed
+        );
+        assert_eq!(node(&mut phone, f.id).name, "new");
+        assert!(phone.store().outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_remote_copy_is_quarantined_and_the_local_kept() {
+        let key = VaultKey::generate();
+        let mut mac = device(&key);
+        let mut stranger = device(&VaultKey::generate());
+        let f = Node::new_folder("Prod", None, "V");
+        mac.save_node(&f, 1_000).unwrap();
+        stranger.save_node(&f, 1_000).unwrap();
+        assert_eq!(
+            mac.merge_remote(&sent(&stranger, f.id, b"t"), 2_000)
+                .unwrap(),
+            Merged::Quarantined
+        );
+        assert_eq!(node(&mut mac, f.id), f);
+        assert_eq!(mac.store().quarantine_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn our_own_save_coming_back_changes_nothing() {
+        let key = VaultKey::generate();
+        let mut mac = device(&key);
+        let f = Node::new_folder("Prod", None, "V");
+        mac.save_node(&f, 1_000).unwrap();
+        let g = mac.store().outbox_entry(f.id).unwrap().unwrap().generation;
+        mac.store_mut().push_succeeded(f.id, b"t1", g).unwrap();
+        let echo = sent(&mac, f.id, b"t1");
+        let mut renamed = f.clone();
+        renamed.name = "Renamed".into();
+        mac.save_node(&renamed, 2_000).unwrap();
+        assert_eq!(mac.merge_remote(&echo, 3_000).unwrap(), Merged::Unchanged);
+        assert_eq!(node(&mut mac, f.id).name, "Renamed");
+        assert_eq!(mac.store().outbox(10).unwrap(), vec![f.id]);
+    }
+
+    #[test]
+    fn a_clean_local_copy_takes_the_server_copy_whole() {
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let f = Node::new_folder("Prod", None, "V");
+        phone.save_node(&f, 1_000).unwrap();
+        // The Mac's copy carries a newer clock but nothing waiting to upload.
+        let mut newer = f.clone();
+        newer.name = "Mac".into();
+        mac.save_node(&newer, 5_000).unwrap();
+        let g = mac.store().outbox_entry(f.id).unwrap().unwrap().generation;
+        mac.store_mut().push_succeeded(f.id, b"t1", g).unwrap();
+        assert_eq!(
+            mac.merge_remote(&sent(&phone, f.id, b"t2"), 6_000).unwrap(),
+            Merged::Changed
+        );
+        assert_eq!(node(&mut mac, f.id).name, "Prod");
+        assert!(mac.store().outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pending_delete_wins_and_takes_the_server_version() {
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let f = Node::new_folder("Prod", None, "V");
+        mac.save_node(&f, 1_000).unwrap();
+        phone.merge_remote(&sent(&mac, f.id, b"t1"), 1_500).unwrap();
+        phone.delete_record(f.id, RTYPE_NODE, 2_000).unwrap();
+        assert_eq!(
+            phone.merge_remote(&sent(&mac, f.id, b"t2"), 3_000).unwrap(),
+            Merged::Unchanged
+        );
+        let row = phone.store().get(f.id).unwrap().unwrap();
+        assert!(row.deleted);
+        assert_eq!(row.version.as_deref(), Some(&b"t2"[..]));
+    }
+
+    #[test]
+    fn crossed_moves_converge_with_one_folder_at_the_root() {
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let a = Node::new_folder("A", None, "V");
+        let b = Node::new_folder("B", None, "k");
+        for n in [&a, &b] {
+            mac.save_node(n, 1_000).unwrap();
+            phone.merge_remote(&sent(&mac, n.id, b"t1"), 1_000).unwrap();
+        }
+        let mut a_in_b = a.clone();
+        a_in_b.parent_id = Some(b.id);
+        mac.save_node(&a_in_b, 2_000).unwrap();
+        let mut b_in_a = b.clone();
+        b_in_a.parent_id = Some(a.id);
+        phone.save_node(&b_in_a, 3_000).unwrap();
+
+        for (n, v) in [(a.id, b"m2"), (b.id, b"m2")] {
+            phone.store_mut().inbox_put(&sent(&mac, n, v)).unwrap();
+        }
+        let report = phone.drain_inbox(4_000).unwrap();
+        assert_eq!(
+            report.queued,
+            vec![b.id],
+            "B moved last, so B goes to the root"
+        );
+        let tree = phone.load_tree(0).unwrap().tree;
+        assert_eq!(tree.get(a.id).unwrap().parent_id, Some(b.id));
+        assert_eq!(tree.get(b.id).unwrap().parent_id, None);
+
+        // The Mac gets the phone's copies and agrees.
+        for n in [a.id, b.id] {
+            mac.store_mut().inbox_put(&sent(&phone, n, b"p3")).unwrap();
+        }
+        mac.drain_inbox(5_000).unwrap();
+        let mac_tree = mac.load_tree(0).unwrap().tree;
+        assert_eq!(mac_tree.get(a.id).unwrap().parent_id, Some(b.id));
+        assert_eq!(mac_tree.get(b.id).unwrap().parent_id, None);
+    }
+
+    #[test]
+    fn duplicate_trust_records_collapse_to_the_newest() {
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let old = mac
+            .trust_host("db01", 22, "ssh-ed25519", "SHA256:old", 1_000)
+            .unwrap();
+        let new = phone
+            .trust_host("DB01", 22, "ssh-ed25519", "SHA256:new", 2_000)
+            .unwrap();
+        phone
+            .store_mut()
+            .inbox_put(&sent(&mac, old.id, b"t"))
+            .unwrap();
+        let report = phone.drain_inbox(3_000).unwrap();
+        assert_eq!(report.queued, vec![old.id]);
+        let hosts = phone.load_known_hosts(0).unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].id, new.id);
+        assert!(phone.store().get(old.id).unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn trash_older_than_thirty_days_is_deleted_with_its_contents() {
+        let mut r = device(&VaultKey::generate());
+        let mut old = Node::new_folder("old", None, "V");
+        let inside = Node::new_host("h", Some(old.id), "V", "10.0.0.1");
+        let mut recent = Node::new_folder("recent", None, "k");
+        let now = 100 * DAY_MS;
+        old.deleted_at = Some(now - 31 * DAY_MS);
+        recent.deleted_at = Some(now - 29 * DAY_MS);
+        for n in [&old, &inside, &recent] {
+            r.save_node(n, 1).unwrap();
+        }
+        let mut gone = r.purge_trash(now).unwrap();
+        gone.sort();
+        let mut want = vec![old.id, inside.id];
+        want.sort();
+        assert_eq!(gone, want);
+        let tree = r.load_tree(now).unwrap().tree;
+        assert!(tree.get(old.id).is_none() && tree.get(inside.id).is_none());
+        assert!(tree.get(recent.id).is_some());
+        assert!(r.store().get(old.id).unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn resealing_under_another_key_keeps_every_item_and_queues_it() {
+        let (x, y) = (VaultKey::generate(), VaultKey::generate());
+        let mut r = device(&x);
+        let mut host = Node::new_host("db01", None, "V", "10.0.0.1");
+        host.as_host_mut()
+            .unwrap()
+            .add_endpoint(halo_core_model::Endpoint::new(
+                halo_core_model::ProtocolSettings::new_default(Protocol::Ssh),
+            ));
+        r.save_node(&host, 1_000).unwrap();
+        r.trust_host("db01", 22, "ssh-ed25519", "SHA256:k", 1_000)
+            .unwrap();
+        let gone = Node::new_folder("gone", None, "k");
+        r.save_node(&gone, 1_000).unwrap();
+        r.delete_record(gone.id, RTYPE_NODE, 1_500).unwrap();
+        let g = r.store().outbox_entry(host.id).unwrap().unwrap().generation;
+        r.store_mut()
+            .push_succeeded(host.id, b"old-tag", g)
+            .unwrap();
+
+        assert_eq!(r.reseal_all(Some((&y, 1)), 2_000, &[]).unwrap(), 0);
+        let store = r.into_store();
+        assert_eq!(store.get(gone.id).unwrap(), None, "tombstones are dropped");
+        assert_eq!(store.get(host.id).unwrap().unwrap().version, None);
+        assert_eq!(store.outbox(10).unwrap().len(), 2);
+        let mut in_y = Repository::new_verified(store, y, 1);
+        assert_eq!(in_y.load_tree(0).unwrap().tree.get(host.id), Some(&host));
+        assert_eq!(in_y.load_known_hosts(0).unwrap().len(), 1);
+        let p = in_y
+            .payload(&in_y.store().get(host.id).unwrap().unwrap())
+            .unwrap();
+        assert!(p.c.values().all(|h| h.wall_ms == 2_000), "fresh clocks win");
+    }
+
+    #[test]
+    fn a_newer_schema_copy_keeps_an_unpushed_local_edit_in_quarantine() {
+        let key = VaultKey::generate();
+        let mut r = device(&key);
+        let f = Node::new_folder("Prod", None, "V");
+        r.save_node(&f, 1_000).unwrap();
+        let old = r.store().get(f.id).unwrap().unwrap();
+        let mut remote = sent(&r, f.id, b"t9");
+        remote.schema = SCHEMA_VERSION + 1;
+        remote.envelope = vec![9, 9, 9];
+        assert_eq!(r.merge_remote(&remote, 2_000).unwrap(), Merged::Changed);
+        let row = r.store().get(f.id).unwrap().unwrap();
+        assert_eq!(row.schema, SCHEMA_VERSION + 1);
+        let q = r.store().quarantined().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].envelope, old.envelope);
+        assert!(r.store().outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn resealing_keeps_what_it_cannot_read() {
+        let key = VaultKey::generate();
+        let other = VaultKey::generate();
+        let setup = || {
+            let mut r = device(&key);
+            let good = Node::new_folder("good", None, "V");
+            r.save_node(&good, 1_000).unwrap();
+            let mut stranger = device(&VaultKey::generate());
+            let junk = Node::new_folder("junk", None, "k");
+            stranger.save_node(&junk, 1_000).unwrap();
+            let mut garbage = stranger.store().get(junk.id).unwrap().unwrap();
+            garbage.version = None;
+            r.store_mut().put_remote(&garbage).unwrap();
+            let mut newer = stranger.store().get(junk.id).unwrap().unwrap();
+            newer.id = Uuid::new_v4();
+            newer.schema = SCHEMA_VERSION + 1;
+            newer.version = None;
+            r.store_mut().put_remote(&newer).unwrap();
+            (r, good, junk, newer)
+        };
+
+        let (mut r, good, junk, newer) = setup();
+        assert_eq!(r.reseal_all(None, 2_000, &[]).unwrap(), 2);
+        let kept = r.store().get(newer.id).unwrap().unwrap();
+        assert_eq!(kept.envelope, newer.envelope);
+        assert_eq!(kept.schema, newer.schema);
+        assert!(r.store().get(junk.id).unwrap().is_none());
+        let q = r.store().quarantined().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, junk.id);
+        assert!(r.load_tree(0).unwrap().tree.get(good.id).is_some());
+
+        let (mut r, _good, _junk, newer) = setup();
+        assert_eq!(r.reseal_all(Some((&other, 1)), 2_000, &[]).unwrap(), 2);
+        assert!(r.store().get(newer.id).unwrap().is_none());
+        assert!(r
+            .store()
+            .quarantined()
+            .unwrap()
+            .iter()
+            .any(|q| q.id == newer.id));
+    }
+}

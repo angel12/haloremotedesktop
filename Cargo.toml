@@ -4,6 +4,7 @@ members = [
     "crates/core-model",
     "crates/core-vault",
     "crates/core-store",
+    "crates/core-sync",
     "crates/framebuffer",
     "crates/proto-ssh",
     "crates/proto-vnc",
@@ -25,6 +26,7 @@ publish = false
 halo-core-model = { path = "crates/core-model" }
 halo-core-vault = { path = "crates/core-vault" }
 halo-core-store = { path = "crates/core-store" }
+halo-core-sync = { path = "crates/core-sync" }
 halo-framebuffer = { path = "crates/framebuffer" }
 halo-proto-ssh = { path = "crates/proto-ssh" }
 halo-proto-vnc = { path = "crates/proto-vnc" }

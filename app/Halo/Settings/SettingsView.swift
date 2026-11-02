@@ -22,6 +22,9 @@ struct SettingsView: View {
                     NavigationLink("Regenerate Recovery Key") { RegenerateRecoveryView() }
                         .accessibilityIdentifier("regenerateRecovery")
                 }
+                if let sync = store.sync {
+                    SyncSettingsSection(sync: sync)
+                }
                 Section("Sessions") {
                     Toggle("Confirm before closing a connected tab", isOn: $confirmClose)
                         .accessibilityIdentifier("confirmCloseToggle")
@@ -42,9 +45,7 @@ struct SettingsView: View {
                             .accessibilityIdentifier("exportDiagnostics")
                     }
                 }
-                Section("Snapshots") {
-                    Text("Automatic local snapshots arrive in a later update.").foregroundStyle(.secondary)
-                }
+                BackupSection()
                 if let error { Text(error).foregroundStyle(.red) }
             }
             .formStyle(.grouped)
@@ -117,11 +118,25 @@ struct ChangePassphraseView: View {
     @State private var old = ""
     @State private var new = ""
     @State private var confirm = ""
+    @State private var useRecoveryKey = false
     @State private var error: String?
 
     var body: some View {
         Form {
-            SecureField("Current passphrase", text: $old).accessibilityIdentifier("oldPassphrase")
+            Toggle("I forgot it: use my Recovery Key", isOn: $useRecoveryKey)
+                .onChange(of: useRecoveryKey) { old = "" }
+                .accessibilityIdentifier("useRecoveryForPassphrase")
+            if useRecoveryKey {
+                TextField("Recovery Key", text: $old)
+                    .font(.system(.body, design: .monospaced))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .accessibilityIdentifier("recoveryForPassphrase")
+            } else {
+                SecureField("Current passphrase", text: $old).accessibilityIdentifier("oldPassphrase")
+            }
             SecureField("New passphrase", text: $new).accessibilityIdentifier("newPassphrase")
             SecureField("Confirm new passphrase", text: $confirm).accessibilityIdentifier("confirmNewPassphrase")
             if !confirm.isEmpty && new != confirm { Text("The new passphrases don't match.").foregroundStyle(.red) }
@@ -132,7 +147,11 @@ struct ChangePassphraseView: View {
                 disabled: old.isEmpty || new.isEmpty || new != confirm,
                 error: $error
             ) {
-                try await store.changePassphrase(old: old, new: new)
+                if useRecoveryKey {
+                    try await store.resetPassphrase(recoveryCode: old, new: new)
+                } else {
+                    try await store.changePassphrase(old: old, new: new)
+                }
                 dismiss()
             }
         }

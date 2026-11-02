@@ -1,0 +1,74 @@
+1258:    func sync()  -> SyncEngine
+1693:open func sync() -> SyncEngine  {
+2202:public protocol SyncEngineProtocol: AnyObject, Sendable {
+2208:    func accountChanged(account: String?) throws  -> AccountCheck
+2214:    func applyRemote(records: [RemoteRecord]) throws  -> ApplyReport
+2216:    func clearNotice() throws 
+2224:    func copyIntoRemoteVault(secret: String, isRecoveryKey: Bool) throws  -> KeyHandoff
+2230:    func deleteSucceeded(id: String) throws  -> Bool
+2249:    func initialFetchDone() throws  -> FetchOutcome
+2251:    func loadEngineState() throws  -> Data?
+2256:    func outgoing(id: String) throws  -> OutgoingRecord?
+2261:    func pendingChanges(limit: UInt32) throws  -> [PendingChange]
+2267:    func pushSucceeded(id: String, version: Data, generation: UInt64) throws  -> Bool
+2272:    func recordGone(id: String) throws 
+2277:    func remoteDeleted(ids: [String]) throws  -> ApplyReport
+2282:    func resetSyncState() throws 
+2288:    func resolveConflict(id: String, server: RemoteRecord) throws 
+2293:    func retryFlagged(id: String) throws 
+2295:    func saveEngineState(bytes: Data) throws 
+2297:    func setListener(listener: SyncListener?) 
+2299:    func status() throws  -> SyncStatus
+2304:    func uploadAgain() throws 
+2309:    func useAccount(account: String) throws 
+2316:    func useRemoteVault() throws 
+2321:    func zoneDeleted() throws 
+2327:open class SyncEngine: SyncEngineProtocol, @unchecked Sendable {
+2384:open func accountChanged(account: String?)throws  -> AccountCheck  {
+2398:open func applyRemote(records: [RemoteRecord])throws  -> ApplyReport  {
+2422:open func copyIntoRemoteVault(secret: String, isRecoveryKey: Bool)throws  -> KeyHandoff  {
+2437:open func deleteSucceeded(id: String)throws  -> Bool  {
+2477:open func initialFetchDone()throws  -> FetchOutcome  {
+2486:open func loadEngineState()throws  -> Data?  {
+2498:open func outgoing(id: String)throws  -> OutgoingRecord?  {
+2511:open func pendingChanges(limit: UInt32)throws  -> [PendingChange]  {
+2525:open func pushSucceeded(id: String, version: Data, generation: UInt64)throws  -> Bool  {
+2552:open func remoteDeleted(ids: [String])throws  -> ApplyReport  {
+2608:open func setListener(listener: SyncListener?)  {try! rustCall() {
+2617:open func status()throws  -> SyncStatus  {
+2726:public protocol SyncListener: AnyObject, Sendable {
+2731:    func outboxChanged() 
+2736:    func statusChanged() 
+2742:open class SyncListenerImpl: SyncListener, @unchecked Sendable {
+2798:open func outboxChanged()  {try! rustCall() {
+2809:open func statusChanged()  {try! rustCall() {
+2898:        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceSyncListener>.allocate(capacity: 1)
+2966:public struct ApplyReport: Equatable, Hashable {
+2995:extension ApplyReport: Sendable {}
+4196:public struct OutgoingRecord: Equatable, Hashable {
+4235:extension OutgoingRecord: Sendable {}
+4285:public struct PendingChange: Equatable, Hashable {
+4308:extension PendingChange: Sendable {}
+4345:public struct RemoteRecord: Equatable, Hashable {
+4374:extension RemoteRecord: Sendable {}
+4556:public struct SyncStatus: Equatable, Hashable {
+4557:    public var phase: SyncPhase
+4577:    public init(phase: SyncPhase, 
+4603:extension SyncStatus: Sendable {}
+4647:public enum AccountCheck: Equatable, Hashable {
+4673:extension AccountCheck: Sendable {}
+5354:public enum FetchOutcome: Equatable, Hashable {
+5384:extension FetchOutcome: Sendable {}
+6365:public enum PauseReason: Equatable, Hashable {
+6368:    case accountChanged
+6371:    case zoneDeleted
+6380:extension PauseReason: Sendable {}
+6395:        case 2: return .accountChanged
+6401:        case 5: return .zoneDeleted
+6415:        case .accountChanged:
+6427:        case .zoneDeleted:
+7089:public enum SyncPhase: Equatable, Hashable {
+7095:    case paused(reason: PauseReason
+7105:extension SyncPhase: Sendable {}
+7908:        var seq = [PendingChange]()
+7933:        var seq = [RemoteRecord]()

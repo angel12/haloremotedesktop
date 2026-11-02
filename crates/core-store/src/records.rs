@@ -14,8 +14,9 @@ pub struct RecordRow {
     pub envelope: Vec<u8>,
     /// Hard-deleted (purged) record kept as a tombstone for sync.
     pub deleted: bool,
-    /// Backend version (CloudKit change tag / server etag) of the last push or pull.
-    pub remote_version: Option<String>,
+    /// Backend version of the last push or pull: opaque bytes (CloudKit's
+    /// archived system fields, a server's etag).
+    pub version: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,30 +27,31 @@ pub struct QuarantinedRow {
     pub schema: u32,
     pub envelope: Vec<u8>,
     pub deleted: bool,
-    pub remote_version: Option<String>,
+    pub version: Option<Vec<u8>>,
     pub reason: String,
     pub at_ms: i64,
 }
 
-const RECORD_COLUMNS: &str = "id, rtype, schema, envelope, deleted, remote_version";
+pub(crate) const RECORD_COLUMNS: &str = "id, rtype, schema, envelope, deleted, version";
 
-fn to_record(r: &Row<'_>) -> rusqlite::Result<RecordRow> {
+pub(crate) fn to_record(r: &Row<'_>) -> rusqlite::Result<RecordRow> {
     Ok(RecordRow {
         id: r.get(0)?,
         rtype: r.get(1)?,
         schema: r.get(2)?,
         envelope: r.get(3)?,
         deleted: r.get(4)?,
-        remote_version: r.get(5)?,
+        version: r.get(5)?,
     })
 }
 
 impl Store {
-    /// Local edit: write the record and queue it for sync, atomically.
+    /// Local edit: write the record and queue it for sync with the next
+    /// generation, atomically. Keeps the stored version.
     pub fn put_local(&mut self, row: &RecordRow, now_ms: i64) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO records (id, rtype, schema, envelope, deleted, remote_version)
+            "INSERT INTO records (id, rtype, schema, envelope, deleted, version)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
                  rtype = excluded.rtype,
@@ -62,13 +64,10 @@ impl Store {
                 row.schema,
                 row.envelope,
                 row.deleted,
-                row.remote_version
+                row.version
             ],
         )?;
-        tx.execute(
-            "INSERT INTO outbox (id, queued_at) VALUES (?1, ?2) ON CONFLICT(id) DO NOTHING",
-            params![row.id, now_ms],
-        )?;
+        crate::sync::enqueue(&tx, row.id, now_ms)?;
         tx.commit()?;
         Ok(())
     }
@@ -94,33 +93,23 @@ impl Store {
         Ok(rows)
     }
 
+    /// Queued ids, oldest first. Flagged records are left out.
     pub fn outbox(&self, limit: u32) -> Result<Vec<Uuid>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM outbox ORDER BY queued_at, id LIMIT ?1")?;
+            .prepare("SELECT id FROM outbox WHERE flagged = 0 ORDER BY queued_at, id LIMIT ?1")?;
         let ids = stmt
             .query_map([limit], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<Uuid>>>()?;
         Ok(ids)
     }
 
-    pub fn mark_pushed(&mut self, id: Uuid, remote_version: &str) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "UPDATE records SET remote_version = ?2 WHERE id = ?1",
-            params![id, remote_version],
-        )?;
-        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Moves an unreadable record aside. Never deletes the data.
     pub fn quarantine(&mut self, id: Uuid, reason: &str, now_ms: i64) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO quarantine (id, rtype, schema, envelope, deleted, remote_version, reason, at)
-             SELECT id, rtype, schema, envelope, deleted, remote_version, ?2, ?3
+            "INSERT INTO quarantine (id, rtype, schema, envelope, deleted, version, reason, at)
+             SELECT id, rtype, schema, envelope, deleted, version, ?2, ?3
              FROM records WHERE id = ?1",
             params![id, reason, now_ms],
         )?;
@@ -134,8 +123,8 @@ impl Store {
     pub fn unquarantine(&mut self, qid: i64) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO records (id, rtype, schema, envelope, deleted, remote_version)
-             SELECT id, rtype, schema, envelope, deleted, remote_version
+            "INSERT OR REPLACE INTO records (id, rtype, schema, envelope, deleted, version)
+             SELECT id, rtype, schema, envelope, deleted, version
              FROM quarantine WHERE qid = ?1",
             [qid],
         )?;
@@ -147,7 +136,7 @@ impl Store {
     pub fn quarantined(&self) -> Result<Vec<QuarantinedRow>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT qid, id, rtype, schema, envelope, deleted, remote_version, reason, at FROM quarantine ORDER BY at, qid")?;
+            .prepare("SELECT qid, id, rtype, schema, envelope, deleted, version, reason, at FROM quarantine ORDER BY at, qid")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(QuarantinedRow {
@@ -157,7 +146,7 @@ impl Store {
                     schema: r.get(3)?,
                     envelope: r.get(4)?,
                     deleted: r.get(5)?,
-                    remote_version: r.get(6)?,
+                    version: r.get(6)?,
                     reason: r.get(7)?,
                     at_ms: r.get(8)?,
                 })
@@ -183,7 +172,7 @@ impl Store {
                 "rtype": q.rtype,
                 "schema": q.schema,
                 "deleted": q.deleted,
-                "remote_version": q.remote_version,
+                "version_b64": q.version.as_ref().map(|v| data_encoding::BASE64.encode(v)),
                 "reason": q.reason,
                 "at_ms": q.at_ms,
                 "envelope_b64": data_encoding::BASE64.encode(&q.envelope),
@@ -245,7 +234,7 @@ mod tests {
             schema: 1,
             envelope: payload.to_vec(),
             deleted: false,
-            remote_version: None,
+            version: None,
         }
     }
 
@@ -274,17 +263,18 @@ mod tests {
     }
 
     #[test]
-    fn mark_pushed_clears_outbox_and_survives_local_edits() {
+    fn a_push_clears_the_outbox_and_local_edits_keep_the_version() {
         let mut s = Store::open_in_memory().unwrap();
         let mut a = row("node", b"a");
         s.put_local(&a, 1).unwrap();
-        s.mark_pushed(a.id, "ck-tag-1").unwrap();
+        let generation = s.outbox_entry(a.id).unwrap().unwrap().generation;
+        assert!(!s.push_succeeded(a.id, b"ck-tag-1", generation).unwrap());
         assert!(s.outbox(10).unwrap().is_empty());
         a.envelope = b"a2".to_vec();
         s.put_local(&a, 2).unwrap();
         let stored = s.get(a.id).unwrap().unwrap();
         assert_eq!(stored.envelope, b"a2");
-        assert_eq!(stored.remote_version.as_deref(), Some("ck-tag-1"));
+        assert_eq!(stored.version.as_deref(), Some(&b"ck-tag-1"[..]));
         assert_eq!(s.outbox(10).unwrap(), vec![a.id]);
     }
 
@@ -293,7 +283,7 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         let a = row("node", b"garbage");
         s.put_local(&a, 1).unwrap();
-        s.mark_pushed(a.id, "ck-9").unwrap();
+        s.push_succeeded(a.id, b"ck-9", 1).unwrap();
         s.quarantine(a.id, "decryption failed", 5).unwrap();
         assert_eq!(s.get(a.id).unwrap(), None);
         assert!(s.outbox(10).unwrap().is_empty());
@@ -305,7 +295,7 @@ mod tests {
         assert_eq!(q[0].at_ms, 5);
         assert_eq!(q[0].schema, 1);
         assert!(!q[0].deleted);
-        assert_eq!(q[0].remote_version.as_deref(), Some("ck-9"));
+        assert_eq!(q[0].version.as_deref(), Some(&b"ck-9"[..]));
     }
 
     #[test]
@@ -329,13 +319,13 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         let a = row("node", b"payload");
         s.put_local(&a, 1).unwrap();
-        s.mark_pushed(a.id, "ck-3").unwrap();
+        s.push_succeeded(a.id, b"ck-3", 1).unwrap();
         s.quarantine(a.id, "decrypt: wrong key", 2).unwrap();
         let qid = s.quarantined().unwrap()[0].qid;
         s.unquarantine(qid).unwrap();
         let restored = s.get(a.id).unwrap().unwrap();
         assert_eq!(restored.envelope, b"payload");
-        assert_eq!(restored.remote_version.as_deref(), Some("ck-3"));
+        assert_eq!(restored.version.as_deref(), Some(&b"ck-3"[..]));
         assert!(s.quarantined().unwrap().is_empty());
         assert!(s.outbox(10).unwrap().is_empty());
     }

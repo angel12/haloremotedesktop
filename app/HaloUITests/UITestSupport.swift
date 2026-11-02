@@ -20,7 +20,7 @@ extension XCUIApplication {
         app.buttons["create"].tap()
         let code = app.staticTexts["recoveryCode"]
         XCTAssertTrue(code.waitForExistence(timeout: 20))
-        let lastGroup = String(code.label.split(separator: "-").last ?? "")
+        let lastGroup = String(code.text.split(separator: "-").last ?? "")
         XCTAssertEqual(lastGroup.count, 4)
         let field = app.textFields["lastGroup"]
         field.tap(); field.typeText(lastGroup.lowercased())
@@ -45,9 +45,13 @@ extension XCUIApplication {
         return app
     }
 
+    /// Any element with this id: macOS shows a toolbar menu as a menu button and its
+    /// entries as menu items, where iOS shows buttons.
+    func element(_ id: String) -> XCUIElement { descendants(matching: .any)[id].firstMatch }
+
     func addFolder(_ name: String) {
-        buttons["addMenu"].tap()
-        buttons["newFolder"].tap()
+        element("addMenu").tap()
+        element("newFolder").tap()
         let field = textFields["newFolderName"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap(); field.typeText(name)
@@ -55,8 +59,8 @@ extension XCUIApplication {
     }
 
     func addComputer(_ name: String, address: String) {
-        buttons["addMenu"].tap()
-        buttons["newComputer"].tap()
+        element("addMenu").tap()
+        element("newComputer").tap()
         let n = textFields["newComputerName"]
         XCTAssertTrue(n.waitForExistence(timeout: 5))
         n.tap(); n.typeText(name)
@@ -67,6 +71,12 @@ extension XCUIApplication {
 }
 
 extension XCUIElement {
+    /// A static text's string: iOS exposes it as the label, macOS as the value.
+    var text: String {
+        if let value = value as? String, !value.isEmpty { return value }
+        return label
+    }
+
     /// Swipes up (lazy forms only materialise visible rows) until the element exists and is hittable.
     func scrollIntoView(in app: XCUIApplication, maxSwipes: Int = 6) {
         var n = 0
@@ -123,14 +133,21 @@ enum TestServer {
         _ = log(port: 3392)
     }
 
-    /// Reads a log port until the server closes it.
+    /// Reads a log port until the server closes it. A server that stalls fails the test
+    /// within seconds: with no read timeout, it hung until the 300 s test allowance.
     private static func log(port: UInt16) -> [String] {
         guard let fd = connected(to: port) else { return [] }
         defer { close(fd) }
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
             let n = read(fd, &buffer, buffer.count)
+            if n < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                XCTFail("the test server's log on port \(port) stalled")
+                break
+            }
             if n <= 0 { break }
             data.append(contentsOf: buffer[0..<n])
         }
@@ -163,8 +180,8 @@ extension XCTestCase {
     /// port 5959 (`test-vncd`).
     @MainActor
     func addScreenSharingComputer(_ name: String, in app: XCUIApplication) {
-        app.buttons["addMenu"].tap()
-        app.buttons["newComputer"].tap()
+        app.element("addMenu").tap()
+        app.element("newComputer").tap()
         let n = app.textFields["newComputerName"]
         XCTAssertTrue(n.waitForExistence(timeout: 5))
         n.tap(); n.typeText(name)
@@ -217,8 +234,8 @@ extension XCTestCase {
     /// port 3390 (`test-rdpd`), with its sound off so the tests stay quiet.
     @MainActor
     func addRemoteDesktopComputer(_ name: String, in app: XCUIApplication) {
-        app.buttons["addMenu"].tap()
-        app.buttons["newComputer"].tap()
+        app.element("addMenu").tap()
+        app.element("newComputer").tap()
         let n = app.textFields["newComputerName"]
         XCTAssertTrue(n.waitForExistence(timeout: 5))
         n.tap(); n.typeText(name)

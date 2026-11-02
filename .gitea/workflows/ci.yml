@@ -12,6 +12,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Temp dir on tmpfs
+        # The store tests commit to SQLite row by row; on the container's disk every fsync is
+        # slow, which made halo-core-store and halo-ffi take minutes instead of seconds.
+        run: |
+          if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+            echo "TMPDIR=$(mktemp -d -p /dev/shm)" >> "$GITHUB_ENV"
+          fi
+          df -h /dev/shm || true
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -20,7 +29,7 @@ jobs:
       - run: cargo test -p halo-proto-rdp --features capture --test capture
 
   apple:
-    needs: rust
+    # Runs alongside the rust job (a different machine) rather than after it.
     runs-on: macos
     steps:
       - uses: actions/checkout@v4
@@ -79,13 +88,38 @@ jobs:
           -resultBundlePath build/macos.xcresult
           CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
           HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
-      - name: Test (iOS Simulator, unit + UI)
+      - name: Build for testing (iOS Simulator)
         run: >
-          xcodebuild test -project app/Halo.xcodeproj -scheme Halo
+          xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo
           -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
           -skipPackagePluginValidation
-          -resultBundlePath build/ios.xcresult
           CODE_SIGNING_ALLOWED=NO
+      - name: Test (iOS Simulator, unit)
+        # Serial, and apart from the UI tests: these also talk to test-rdpd, whose log the
+        # UI tests count and whose certificate they rotate.
+        run: >
+          xcodebuild test-without-building -project app/Halo.xcodeproj -scheme Halo
+          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
+          -only-testing:HaloTests
+          -resultBundlePath build/ios-unit.xcresult
+      - name: Test (iOS Simulator, UI)
+        # Parallel simulator clones, which Xcode fills a class at a time. Tests that share a
+        # server's state (the RDP certificate and log counts) are all in one class.
+        # Two clones: the runner has 16 GB, and with three the simulator sometimes stopped
+        # answering XCUITest's idle check (every step waited 60 s, so the test never ended).
+        # A stuck test is cut off by the allowance (the slowest takes ~150 s) and retried once;
+        # the sysdiagnose-style diagnostics after a failure took 10 minutes, so they're off.
+        timeout-minutes: 25
+        run: >
+          xcodebuild test-without-building -project app/Halo.xcodeproj -scheme Halo
+          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
+          -only-testing:HaloUITests
+          -parallel-testing-enabled YES -parallel-testing-worker-count 2
+          -test-timeouts-enabled YES
+          -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600
+          -retry-tests-on-failure -test-iterations 2
+          -collect-test-diagnostics never
+          -resultBundlePath build/ios-ui.xcresult
       - name: Stop the test servers
         if: always()
         run: |
