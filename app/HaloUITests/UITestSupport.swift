@@ -132,14 +132,21 @@ enum TestServer {
         _ = log(port: 3392)
     }
 
-    /// Reads a log port until the server closes it.
+    /// Reads a log port until the server closes it. A server that stalls fails the test
+    /// within seconds: with no read timeout, it hung until the 300 s test allowance.
     private static func log(port: UInt16) -> [String] {
         guard let fd = connected(to: port) else { return [] }
         defer { close(fd) }
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
             let n = read(fd, &buffer, buffer.count)
+            if n < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                XCTFail("the test server's log on port \(port) stalled")
+                break
+            }
             if n <= 0 { break }
             data.append(contentsOf: buffer[0..<n])
         }
