@@ -64,17 +64,23 @@ struct CompactHostRow: View {
     }
 }
 
-/// Mac and iPad sidebar: double-clicking a computer or connection connects it.
+/// iPad sidebar: double-tapping a computer or connection connects it. The Mac uses the
+/// List's primary action instead (`SidebarView`): a row gesture there swallows the
+/// clicks that select the row.
 struct ConnectOnDoubleClick: ViewModifier {
     @Environment(LibraryStore.self) private var library
     @Environment(SessionStore.self) private var sessions
     let item: SidebarItem
 
     func body(content: Content) -> some View {
+        #if os(macOS)
+        content
+        #else
         content.simultaneousGesture(TapGesture(count: 2).onEnded {
             guard let (host, endpoint) = sessions.target(for: item, library: library) else { return }
             sessions.open(host: host, endpoint: endpoint, library: library)
         })
+        #endif
     }
 }
 

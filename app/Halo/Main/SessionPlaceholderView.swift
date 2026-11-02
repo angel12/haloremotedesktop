@@ -24,7 +24,7 @@ struct SessionPlaceholderView: View {
         if let row = library.row(id) {
             VStack(spacing: 16) {
                 Image(systemName: row.symbol).font(.system(size: 48)).foregroundStyle(.tint)
-                Text(row.name).font(.title.bold())
+                Text(row.name).font(.title.bold()).accessibilityIdentifier("summaryName")
                 if let address = row.address { Text(address).foregroundStyle(.secondary) }
                 if row.isFolder {
                     Text("\(library.children(of: row.id).count) items").foregroundStyle(.secondary)

@@ -2,7 +2,7 @@ import XCTest
 
 final class LibraryFlowTests: XCTestCase {
     // These flows drive the iPhone (compact) drill-down list. The regular-width layout
-    // (Mac, iPad sidebar + inspector) has no UI test coverage yet.
+    // (Mac, iPad sidebar + inspector) only has the Mac sidebar click test below.
     #if os(iOS)
     /// Flow 2: a folder's SSH port default is inherited by a computer's SSH connection.
     @MainActor
@@ -75,6 +75,39 @@ final class LibraryFlowTests: XCTestCase {
         let hit = app.buttons["hit-db01"]
         XCTAssertTrue(hit.waitForExistence(timeout: 5))
         XCTAssertTrue(hit.label.contains("Prod"), "the hit shows its path: \(hit.label)")
+    }
+    #endif
+
+    #if os(macOS)
+    /// Issue 15: a click on a sidebar row's name or address selects it, a right-click still
+    /// shows the row's menu, and a double-click connects.
+    @MainActor
+    func testSidebarRowClicks() throws {
+        let app = XCUIApplication.freshUnlocked()
+        app.addComputer("alpha", address: "10.0.0.1")
+        app.addComputer("beta", address: "10.0.0.2")
+        let summary = app.staticTexts["summaryName"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        XCTAssertEqual(summary.text, "beta", "a new computer is selected")
+
+        // A fresh window can open with the sidebar collapsed.
+        let showSidebar = app.toolbars.buttons["Show Sidebar"]
+        if showSidebar.exists { showSidebar.click() }
+        let sidebar = app.outlines.firstMatch
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 5), app.debugDescription)
+        sidebar.staticTexts["alpha"].click()
+        XCTAssertEqual(summary.text, "alpha", "clicking the name selects the row")
+        sidebar.staticTexts["10.0.0.2"].click()
+        XCTAssertEqual(summary.text, "beta", "clicking the address selects the row")
+
+        sidebar.staticTexts["alpha"].rightClick()
+        let connect = app.menuItems["Connect"]
+        XCTAssertTrue(connect.waitForExistence(timeout: 5), "the row keeps its context menu")
+        app.typeKey(.escape, modifierFlags: [])
+
+        sidebar.staticTexts["alpha"].doubleClick()
+        XCTAssertTrue(app.descendants(matching: .any)["tab-alpha"].waitForExistence(timeout: 5),
+                      "double-click opens a tab")
     }
     #endif
 }
