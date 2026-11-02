@@ -20,6 +20,20 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertEqual(store.phase, .unlocked)
     }
 
+    func testTheRecoveryKeySetsANewPassphrase() async throws {
+        let store = CoreStore(core: try HaloCore.open(dataDir: freshDir()), keyStore: EphemeralKeyStore())
+        await store.start()
+        await store.createVault(passphrase: "forgotten")
+        guard case .recoveryKey(let code) = store.phase else { return XCTFail("expected recovery key") }
+        store.confirmRecoveryKeySaved()
+        try await store.resetPassphrase(recoveryCode: code, new: "remembered")
+        store.lock()
+        let old = await store.unlockWithPassphrase("forgotten")
+        XCTAssertFalse(old)
+        let new = await store.unlockWithPassphrase("remembered")
+        XCTAssertTrue(new)
+    }
+
     func testLockThenBiometricAndPassphraseUnlock() async throws {
         let dir = freshDir()
         let keys = EphemeralKeyStore()

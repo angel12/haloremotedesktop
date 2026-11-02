@@ -224,6 +224,12 @@ final class CoreStore {
         try await Task.detached { try core.changePassphrase(old: old, new: new) }.value
     }
 
+    /// For a forgotten passphrase: the Recovery Key stands in for the old one.
+    func resetPassphrase(recoveryCode: String, new: String) async throws {
+        let core = try unlockedCore
+        try await Task.detached { try core.resetPassphraseWithRecovery(code: recoveryCode, new: new) }.value
+    }
+
     /// Regenerates the Recovery Key with the gate up for the whole call, so auto-lock
     /// cannot fire in the window where the old key is dead and the new one isn't shown.
     /// Throws `.locked` when not unlocked. A failure lowers the gate. On success the gate

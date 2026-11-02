@@ -507,6 +507,31 @@ impl HaloCore {
         self.replace_header(&header, next)
     }
 
+    /// Slow (key derivation). Sets a new passphrase with the Recovery Key, for
+    /// a forgotten passphrase. The vault key and the Recovery Key are
+    /// unchanged; with sync on, the new passphrase reaches other devices.
+    pub fn reset_passphrase_with_recovery(
+        &self,
+        code: String,
+        new: String,
+    ) -> Result<(), HaloError> {
+        let (header, kdf) = {
+            let inner = self.lock_inner();
+            match &inner.phase {
+                Phase::Unlocked { header, .. } => (header.clone(), inner.kdf),
+                _ => return Err(HaloError::locked()),
+            }
+        };
+        let (mut code, mut new) = (code, new);
+        let parsed = RecoveryKey::parse(&code);
+        code.zeroize();
+        let result =
+            parsed.and_then(|recovery| header.reset_passphrase_with_recovery(&recovery, &new, kdf));
+        new.zeroize();
+        let next = result.map_err(from_header_unlock)?;
+        self.replace_header(&header, next)
+    }
+
     /// Slow (key derivation). Replaces the Recovery Key and returns the new code.
     pub fn regenerate_recovery_key(&self, passphrase: String) -> Result<String, HaloError> {
         let passphrase = Zeroizing::new(passphrase);
@@ -678,6 +703,31 @@ mod tests {
         assert_eq!(
             kind(c.unlock_with_recovery(typo)),
             ErrorKind::RecoveryKeyTypo
+        );
+    }
+
+    #[test]
+    fn the_recovery_key_resets_a_forgotten_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        let info = c.create_vault("forgotten".into()).unwrap();
+        assert_eq!(
+            kind(c.reset_passphrase_with_recovery("not a key".into(), "new".into())),
+            ErrorKind::RecoveryKeyFormat
+        );
+        c.reset_passphrase_with_recovery(info.recovery_code.to_lowercase(), "new".into())
+            .unwrap();
+        c.lock();
+        assert_eq!(
+            kind(c.unlock_with_passphrase("forgotten".into())),
+            ErrorKind::WrongPassphrase
+        );
+        let key = c.unlock_with_passphrase("new".into()).unwrap();
+        assert_eq!(key.bytes, info.key.bytes, "same vault key");
+        c.lock();
+        assert_eq!(
+            kind(c.reset_passphrase_with_recovery(info.recovery_code.clone(), "x".into())),
+            ErrorKind::Locked
         );
     }
 

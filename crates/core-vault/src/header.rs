@@ -309,12 +309,40 @@ impl VaultHeader {
         let new_passphrase = normalize_new(new_passphrase)?;
         kdf.check_create()?;
         let key = self.unlock_with_passphrase(old_passphrase)?;
+        self.rewrap_passphrase(&key, &new_passphrase, kdf)
+    }
+
+    /// Sets a new passphrase with the Recovery Key, for a forgotten passphrase.
+    ///
+    /// Unwrapping with the Recovery Key proves the header is genuine; a wrong
+    /// Recovery Key returns [`VaultError::BadSecret`]. The Vault Key and the
+    /// recovery wrap are unchanged, so the same Recovery Key keeps working.
+    pub fn reset_passphrase_with_recovery(
+        &self,
+        recovery_key: &RecoveryKey,
+        new_passphrase: &str,
+        kdf: KdfParams,
+    ) -> Result<VaultHeader, VaultError> {
+        let new_passphrase = normalize_new(new_passphrase)?;
+        kdf.check_create()?;
+        let key = self.unlock_with_recovery(recovery_key)?;
+        self.rewrap_passphrase(&key, &new_passphrase, kdf)
+    }
+
+    /// A copy of this header with `key` wrapped under a new (normalized)
+    /// passphrase, a fresh salt and `kdf`.
+    fn rewrap_passphrase(
+        &self,
+        key: &VaultKey,
+        new_passphrase: &str,
+        kdf: KdfParams,
+    ) -> Result<VaultHeader, VaultError> {
         let mut next = self.clone();
         next.passphrase_salt = random_salt();
         next.passphrase_kdf = kdf;
         let kek = derive_kek(new_passphrase.as_bytes(), &next.passphrase_salt, kdf)?;
-        next.wrapped_by_passphrase = wrap(&kek, next.vault_id, RT_WRAP_PASSPHRASE, &key)?;
-        next.seal_check(&key)?;
+        next.wrapped_by_passphrase = wrap(&kek, next.vault_id, RT_WRAP_PASSPHRASE, key)?;
+        next.seal_check(key)?;
         Ok(next)
     }
 
@@ -571,6 +599,48 @@ mod tests {
         assert_eq!(
             v.header.change_passphrase("wrong", "new", KDF).unwrap_err(),
             VaultError::BadSecret
+        );
+    }
+
+    #[test]
+    fn the_recovery_key_sets_a_new_passphrase() {
+        let v = create_vault("forgotten", KDF).unwrap();
+        let h2 = v
+            .header
+            .reset_passphrase_with_recovery(&v.recovery_key, "new", KDF)
+            .unwrap();
+        assert_eq!(
+            h2.unlock_with_passphrase("forgotten").unwrap_err(),
+            VaultError::BadSecret
+        );
+        assert_eq!(
+            h2.unlock_with_passphrase("new").unwrap().as_bytes(),
+            v.key.as_bytes()
+        );
+        // The same Recovery Key still works, and the vault is the same.
+        assert_eq!(
+            h2.unlock_with_recovery(&v.recovery_key).unwrap().as_bytes(),
+            v.key.as_bytes()
+        );
+        assert_eq!(h2.wrapped_by_recovery, v.header.wrapped_by_recovery);
+        assert_eq!(h2.vault_id, v.header.vault_id);
+    }
+
+    #[test]
+    fn a_wrong_recovery_key_sets_nothing() {
+        let v = create_vault("pw", KDF).unwrap();
+        let other = create_vault("pw", KDF).unwrap();
+        assert_eq!(
+            v.header
+                .reset_passphrase_with_recovery(&other.recovery_key, "new", KDF)
+                .unwrap_err(),
+            VaultError::BadSecret
+        );
+        assert_eq!(
+            v.header
+                .reset_passphrase_with_recovery(&v.recovery_key, "", KDF)
+                .unwrap_err(),
+            VaultError::EmptyPassphrase
         );
     }
 
