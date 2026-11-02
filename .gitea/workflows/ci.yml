@@ -105,16 +105,20 @@ jobs:
       - name: Test (iOS Simulator, UI)
         # Parallel simulator clones, which Xcode fills a class at a time. Tests that share a
         # server's state (the RDP certificate and log counts) are all in one class.
-        # Parallel runs print no per-test lines, so a stuck test is cut off by the allowance
-        # (the slowest takes ~150 s serially) and named in the xcresult uploaded on failure.
+        # Two clones: the runner has 16 GB, and with three the simulator sometimes stopped
+        # answering XCUITest's idle check (every step waited 60 s, so the test never ended).
+        # A stuck test is cut off by the allowance (the slowest takes ~150 s) and retried once;
+        # the sysdiagnose-style diagnostics after a failure took 10 minutes, so they're off.
         timeout-minutes: 25
         run: >
           xcodebuild test-without-building -project app/Halo.xcodeproj -scheme Halo
           -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
           -only-testing:HaloUITests
-          -parallel-testing-enabled YES -parallel-testing-worker-count 3
+          -parallel-testing-enabled YES -parallel-testing-worker-count 2
           -test-timeouts-enabled YES
           -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600
+          -retry-tests-on-failure -test-iterations 2
+          -collect-test-diagnostics never
           -resultBundlePath build/ios-ui.xcresult
       - name: Stop the test servers
         if: always()
