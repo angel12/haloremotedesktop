@@ -52,12 +52,17 @@ struct DisplayGeometry: Equatable {
         return base * zoom
     }
 
-    /// The desktop's rectangle in the view.
+    /// The desktop's rectangle in the view. At 1:1 it sits on whole pixels:
+    /// half a pixel off, the renderer's nearest sampler drops and doubles
+    /// columns (issue 17).
     var frame: CGRect {
         let size = CGSize(width: desktop.width * scale, height: desktop.height * scale)
         let p = clamped(pan, for: size)
-        return CGRect(x: (view.width - size.width) / 2 + p.x, y: (view.height - size.height) / 2 + p.y,
-                      width: size.width, height: size.height)
+        var origin = CGPoint(x: (view.width - size.width) / 2 + p.x, y: (view.height - size.height) / 2 + p.y)
+        if scale == 1 {
+            origin = CGPoint(x: origin.x.rounded(.down), y: origin.y.rounded(.down))
+        }
+        return CGRect(origin: origin, size: size)
     }
 
     /// Whether the desktop is bigger than the view, so panning means something.

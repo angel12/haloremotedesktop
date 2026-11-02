@@ -13,6 +13,17 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertTrue(g.canPan)
     }
 
+    /// Issue 17: half a pixel off at 1:1, the nearest sampler drops and doubles columns.
+    func testOneToOneSitsOnWholePixels() {
+        var g = DisplayGeometry(desktop: CGSize(width: 1000, height: 600), view: CGSize(width: 1001, height: 600))
+        XCTAssertEqual(g.scale, 1, "an odd-width view over an even-width desktop")
+        XCTAssertEqual(g.frame, CGRect(x: 0, y: 0, width: 1000, height: 600))
+        g = DisplayGeometry(desktop: CGSize(width: 1000, height: 500), view: CGSize(width: 500, height: 500),
+                            mode: .actualSize)
+        g.panBy(dx: 10.4, dy: 0)
+        XCTAssertEqual(g.frame.origin, CGPoint(x: -240, y: 0), "a fractional pan too")
+    }
+
     func testPanningStopsAtTheDesktopsEdges() {
         var g = DisplayGeometry(desktop: CGSize(width: 1000, height: 500), view: CGSize(width: 500, height: 500),
                                 mode: .actualSize)
