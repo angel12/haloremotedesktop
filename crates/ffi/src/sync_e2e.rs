@@ -620,21 +620,10 @@ fn a_restored_backup_wins_over_newer_edits_and_waits_for_unlock() {
     phone.sync_with(&mut server);
     mac.sync_with(&mut server);
 
-    // The user restores the backup on the Mac (what `Store::restore_from`
-    // does: swap the file in, then the hook), and the app relaunches.
-    let dir = mac.dir().to_path_buf();
-    let placeholder = Device::new();
-    mac.core = placeholder.core.clone();
-    mac.sync = placeholder.sync.clone();
-    halo_core_store::restore_snapshot(&backup, &dir.join("halo.sqlite")).unwrap();
-    {
-        let mut store = halo_core_store::Store::open(&dir.join("halo.sqlite")).unwrap();
-        store
-            .reset_after_restore(crate::halo_core::now_ms())
-            .unwrap();
-    }
-    mac.core = HaloCore::open_with_kdf(&dir, KdfParams::INSECURE_FOR_TESTS).unwrap();
-    mac.sync = mac.core.clone().sync();
+    // The user restores the backup on the Mac; the vault locks.
+    mac.core
+        .restore_store_from(&backup, crate::halo_core::now_ms())
+        .unwrap();
     mac.seen = 0;
 
     assert_eq!(mac.phase(), SyncPhase::AwaitingFirstFetch);
