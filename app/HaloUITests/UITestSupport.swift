@@ -25,7 +25,8 @@ extension XCUIApplication {
         let field = app.textFields["lastGroup"]
         field.tap(); field.typeText(lastGroup.lowercased())
         app.buttons["continue"].tap()
-        XCTAssertTrue(app.buttons["lock"].waitForExistence(timeout: 5))
+        // Not "lock": iPad's toolbar can fold it into its overflow menu.
+        XCTAssertTrue(app.descendants(matching: .any)["mainView"].waitForExistence(timeout: 5))
         return app
     }
 

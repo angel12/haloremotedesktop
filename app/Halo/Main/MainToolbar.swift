@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Add, credentials, settings and lock, shared by both layouts.
+/// Credentials, settings and lock, shared by both layouts. On iPhone it also holds
+/// Add; on Mac and iPad, Add sits beside the sidebar's search field instead.
 struct MainToolbar: ToolbarContent {
     @Environment(CoreStore.self) private var store
     @Environment(SessionStore.self) private var sessions
@@ -11,29 +12,8 @@ struct MainToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            Menu {
-                Button("New Computer", systemImage: "desktopcomputer") {
-                    library.sheet = .newComputer(parent: library.parentForNew())
-                }
-                // On macOS, ⌘N / ⇧⌘N belong to LibraryCommands (the File menu).
-                #if os(iOS)
-                .keyboardShortcut("n", modifiers: .command)
-                #endif
-                .disabled(!store.canCreateItems)
-                .accessibilityIdentifier("newComputer")
-                Button("New Folder", systemImage: "folder.badge.plus") {
-                    library.sheet = .newFolder(parent: library.parentForNew())
-                }
-                #if os(iOS)
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-                #endif
-                .disabled(!store.canCreateItems)
-                .accessibilityIdentifier("newFolder")
-            } label: {
-                Label("Add", systemImage: "plus")
-            }
-            .accessibilityIdentifier("addMenu")
             #if os(iOS)
+            if sizeClass == .compact { AddMenu(library: library) }
             // On macOS, ⌘↩ belongs to the Session menu (SessionCommands); iPhone rows connect on tap.
             if sizeClass != .compact {
                 Button("Connect", systemImage: "play.fill") { sessions.connectSelection(library: library) }
@@ -50,5 +30,36 @@ struct MainToolbar: ToolbarContent {
                 .keyboardShortcut("l", modifiers: [.command, .control])
                 .accessibilityIdentifier("lock")
         }
+    }
+}
+
+/// New Computer and New Folder.
+struct AddMenu: View {
+    @Environment(CoreStore.self) private var store
+    let library: LibraryStore
+
+    var body: some View {
+        Menu {
+            Button("New Computer", systemImage: "desktopcomputer") {
+                library.sheet = .newComputer(parent: library.parentForNew())
+            }
+            // On macOS, ⌘N / ⇧⌘N belong to LibraryCommands (the File menu).
+            #if os(iOS)
+            .keyboardShortcut("n", modifiers: .command)
+            #endif
+            .disabled(!store.canCreateItems)
+            .accessibilityIdentifier("newComputer")
+            Button("New Folder", systemImage: "folder.badge.plus") {
+                library.sheet = .newFolder(parent: library.parentForNew())
+            }
+            #if os(iOS)
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            #endif
+            .disabled(!store.canCreateItems)
+            .accessibilityIdentifier("newFolder")
+        } label: {
+            Label("Add", systemImage: "plus")
+        }
+        .accessibilityIdentifier("addMenu")
     }
 }

@@ -36,11 +36,69 @@ struct SidebarView: View {
                 }
             }
         }
-        .searchable(text: $library.searchText, placement: .sidebar, prompt: "Search connections")
+        .safeAreaBar(edge: .top) { SidebarSearchRow() }
         #if os(macOS)
         .onDeleteCommand { library.trashSelection() }
         #endif
         .navigationTitle("Halo")
+    }
+}
+
+/// Search and Add share one row above the list, so Add sits in the list's frame.
+/// `.searchable` owns its own row, so the field here is drawn by hand.
+struct SidebarSearchRow: View {
+    @Environment(LibraryStore.self) private var library
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        @Bindable var library = library
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("Search connections", text: $library.searchText)
+                    .textFieldStyle(.plain)
+                    .focused($focused)
+                    .onKeyPress(.escape) {
+                        guard !library.searchText.isEmpty else { return .ignored }
+                        library.searchText = ""
+                        return .handled
+                    }
+                    .accessibilityIdentifier("searchConnections")
+                if !library.searchText.isEmpty {
+                    Button("Clear Search", systemImage: "xmark.circle.fill") { library.searchText = "" }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, fieldPadding)
+            .background(.fill.tertiary, in: .capsule)
+            AddMenu(library: library)
+                .labelStyle(.iconOnly)
+                .menuIndicator(.hidden)
+                .buttonStyle(.borderless)
+                .fixedSize()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        // ⌘F finds, as it did with `.searchable`.
+        .background {
+            Button("Find") { focused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var fieldPadding: CGFloat {
+        #if os(macOS)
+        4
+        #else
+        8
+        #endif
     }
 }
 
