@@ -7,9 +7,10 @@ cd $root
 export IPHONEOS_DEPLOYMENT_TARGET=26.0
 export MACOSX_DEPLOYMENT_TARGET=26.0
 lib=libhalo_ffi.a
-for t in aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin x86_64-apple-darwin; do
-  cargo build --locked --release -p halo-ffi --lib --target $t
-done
+# One invocation for all targets, so cargo builds them side by side.
+cargo build --locked --release -p halo-ffi --lib \
+  --target aarch64-apple-ios --target aarch64-apple-ios-sim \
+  --target aarch64-apple-darwin --target x86_64-apple-darwin
 # Host build: its dylib carries the UniFFI metadata the bindgen reads.
 cargo build --locked --release -p halo-ffi --lib
 out=$root/target/xcframework
