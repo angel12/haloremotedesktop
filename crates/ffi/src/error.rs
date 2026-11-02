@@ -82,6 +82,8 @@ impl HaloError {
     pub(crate) fn from_store(e: StoreError) -> Self {
         match e {
             StoreError::TooNew { .. } => Self::new(ErrorKind::Corrupt, e.to_string(), false),
+            StoreError::NotABackup => Self::invalid("That file isn't a Halo backup."),
+            StoreError::InvalidStamp(_) => Self::new(ErrorKind::Unexpected, e.to_string(), false),
             other => Self::new(ErrorKind::Storage, other.to_string(), true),
         }
     }

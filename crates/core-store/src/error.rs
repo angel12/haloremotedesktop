@@ -14,4 +14,8 @@ pub enum StoreError {
     },
     #[error("database schema v{found} is newer than this app supports (v{supported})")]
     TooNew { found: u32, supported: u32 },
+    #[error("that file isn't a Halo backup")]
+    NotABackup,
+    #[error("invalid snapshot stamp {0:?}")]
+    InvalidStamp(String),
 }
