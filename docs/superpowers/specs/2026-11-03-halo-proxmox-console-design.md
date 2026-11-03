@@ -270,7 +270,7 @@ Token secrets, tickets and generated passwords never appear in errors, logs or `
 
 ## 12. Risks
 
-- **API tokens on `vncwebsocket`.** `pveproxy` checks the token on the upgrade request as on any API call, but this is confirmed only against a real server, in G1's capture step. If a token is refused there, the fallback is the ticket-cookie sign-in the spec leaves out of scope.
+- **API tokens on `vncwebsocket`.** `pveproxy` checks the token on the upgrade request as on any API call, and G1's capture step confirmed it against a real Proxmox VE on 2026-11-03 (settled; see §13).
 - **Container consoles** may not support ExtendedDesktopSize, so "Resize remote to window" has no effect there, as with other VNC servers.
 - **Ticket lifetime** is about 10 seconds, so `vncproxy` and the WebSocket run back-to-back with every prompt before them. A slow network could still miss it; the error then reads as a lost connection and the reconnect loop retries with a new ticket.
 - **Cluster forwarding.** A WebSocket opened on one node for a guest on another relies on `pveproxy` forwarding it. The manual checklist covers it.
@@ -304,3 +304,4 @@ Changes made while drafting G1:
 - **A power action's outcome is Ok, Failed or Slow.** Only a failure ends the restart window; a slow Reboot or Reset keeps it, and a Reboot or Reset whose follow-up status is Running ends it, because the guest is back.
 - **A refused console upgrade on a first connect names the token.** A 401 on the `vncwebsocket` upgrade is `Network(Lost)` on a reconnect (a stale ticket, retried with a new one), but on a first connect it is `AuthFailed("Proxmox refused the console for this token.")`, so the user isn't left with "connection lost".
 - **The ignored-shutdown session test uses real time with a short limit** rather than paused time (spec §10), because the test server answers over real sockets and paused time would fire the 15 s call timeouts.
+- **Confirmed against a real Proxmox VE** (2026-11-03, a QEMU guest): an API token is accepted on `vncwebsocket`; the console offers only security type 2 and signs in with the generated password; `vncproxy`'s `port` is a string; the status, guest-list and `vncproxy` replies parse unchanged. The fixtures (`crates/proto-proxmox/tests/fixtures/qemu-*.json`) have node and guest names replaced. A container console wasn't captured.

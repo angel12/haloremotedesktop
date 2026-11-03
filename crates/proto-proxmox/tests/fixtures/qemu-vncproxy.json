@@ -1,0 +1,10 @@
+{
+  "data": {
+    "cert": "<redacted>",
+    "password": "<redacted>",
+    "port": "5900",
+    "ticket": "<redacted>",
+    "upid": "<redacted>",
+    "user": "<redacted>"
+  }
+}
