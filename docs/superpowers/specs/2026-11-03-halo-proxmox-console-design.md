@@ -40,7 +40,7 @@ Proxmox's console is ordinary RFB carried in binary WebSocket frames over the Pr
 | Guests | VMs (`qemu`) and containers (`lxc`). The API paths differ only in that segment. |
 | Choosing a guest | A picker in the inspector lists the cluster's guests (`/cluster/resources`); node, VM ID and type can also be typed. |
 | Trust | TLS throughout. A certificate the OS trusts is accepted silently; otherwise `PinnedCert` and RDP's certificate prompt. No "not encrypted" acknowledgement. |
-| Inner VNC sign-in | Security type 2 with the password from `vncproxy`'s `generate-password=1`. Confirmed against a real server first in G1 (§11). |
+| Inner VNC sign-in | Security type 2 with the `password` `vncproxy` returns for a WebSocket console (§13). |
 | Stopped guest on connect | Ask "*name* is stopped. Start it?"; on Start, start it and wait until it runs. A reconnect never asks. |
 | Power controls | A power menu in the session toolbar: Reboot, Shut Down, Reset (VMs only), Stop, and Start when off. Each one asks first. Toolbar only. |
 | After Shut Down or Stop | The tab shows "*name* is off" with Start and Close, and doesn't retry. |
@@ -106,7 +106,7 @@ Nothing else in the client changes. VNC and Screen Sharing behave exactly as bef
 | `guest_status` | `GET /nodes/{node}/{type}/{vmid}/status/current` | `GuestStatus { status: Running\|Stopped\|Paused\|Other(String), name, uptime_secs }` |
 | `power(action)` | `POST /nodes/{node}/{type}/{vmid}/status/{start\|reboot\|shutdown\|reset\|stop}` | the task's UPID |
 | `task_status` | `GET /nodes/{node}/tasks/{upid}/status` | `Running` or `Stopped { exitstatus }` |
-| `vncproxy` | `POST /nodes/{node}/{type}/{vmid}/vncproxy` with `websocket=1`, `generate-password=1` | `VncProxy { port, ticket, password }` (ticket and password zeroized on drop) |
+| `vncproxy` | `POST /nodes/{node}/{type}/{vmid}/vncproxy` with `websocket=1`; for a container also `width` and `height` (§13) | `VncProxy { port, ticket, password }` (ticket and password zeroized on drop); no `password` → `ProxmoxError::TooOld` |
 | `list_guests` | `GET /cluster/resources?type=vm` | `Vec<GuestSummary { node, vmid, kind, name, status }>`, templates left out |
 
 HTTP errors map to `ProxmoxError`: 401 → `Unauthorized`, 403 → `Forbidden(message)`, 404 or a "no such VM/node" message → `NoSuchGuest`, 5xx → `Server(message)`. The message comes from Proxmox's JSON (`message`, or the `errors` map flattened), trimmed to 200 characters.
@@ -163,7 +163,7 @@ pub proxmox: ProtocolDefaults<VncSettings>,
 3. **Stopped guest.** If the status is Stopped, a first connect asks with the new prompt `StartGuest { name }` → bool. On Start: `power(Start)`, then poll `guest_status` every second until Running (at most 60 s; otherwise "web-01 didn't start in time"). On Cancel: `Cancelled`. A reconnect doesn't ask; it ends in the off state (§7.3). Paused guests are connected as they are; the console shows the paused screen.
 4. **`vncproxy`.**
 5. **`connect_console`.**
-6. **VNC.** `proto_vnc::connect_stream(ws)`; require security type 2 and `auth_vnc(password)`. If the server offers only VeNCrypt (19), fail with `Unsupported("VeNCrypt")`. Then the existing VNC init, encodings and update loop.
+6. **VNC.** `proto_vnc::connect_stream(ws)`; require security type 2 and `auth_vnc(password)`. If type 2 isn't offered, fail with `Unsupported("security type")`. Then the existing VNC init, encodings and update loop.
 7. **Connected.** The driver returns the same `VncSessionReader` / `VncSessionWriter` as `VncDriver`, so the graphical session, framebuffer, input, clipboard and resize don't change.
 
 Every attempt, reconnects included, repeats steps 1–6: tickets are single-use. No connection is held open across a prompt.
@@ -221,7 +221,8 @@ Cancel is the default button in each confirmation. Start appears in the menu onl
 | 403 | `AuthFailed("The token can't open this console (needs VM.Console).")` |
 | Guest not found | `Internal` worded "No guest 104 on pve2." |
 | Start timed out | `Internal` worded "web-01 didn't start in time." |
-| VeNCrypt only | `Unsupported("VeNCrypt")` |
+| No VNC password offered | `Unsupported("security type")` |
+| No `password` from `vncproxy` | `Unsupported("This Proxmox VE is too old for Halo's console.")` |
 | Other API errors | `Internal(server_message(...))` |
 | WebSocket closed during the handshake | `Network(Lost)` |
 
@@ -233,7 +234,7 @@ Token secrets, tickets and generated passwords never appear in errors, logs or `
 - TLS from an `rcgen` self-signed certificate that can be rotated, ring by name;
 - a hyper server answering `status/current`, the five power actions, `tasks/{upid}/status`, `vncproxy` and `/cluster/resources` from in-memory guests (VMs and containers), checking the token header (401 / 403 by token);
 - `vncwebsocket` checking the ticket, port and token, then bridging binary frames to an in-process `vnc-testserver` requiring the generated password;
-- hooks to fail any step, delay a start, ignore a shutdown, drop the WebSocket on reboot (container behaviour), and offer only VeNCrypt;
+- hooks to fail any step, delay a start, ignore a shutdown, drop the WebSocket on reboot (container behaviour), and leave `password` out of `vncproxy` (an old server);
 - `test-pved --port 8007` for UI tests, with a log on 8008 the UI tests read, as `test-vncd` does.
 
 **Rust tests:**
@@ -252,7 +253,7 @@ Token secrets, tickets and generated passwords never appear in errors, logs or `
 ## 11. Delivery
 
 - **G1 (Rust):**
-  - first, with the user present, capturing a real `vncproxy` / `vncwebsocket` handshake and the API JSON fixtures from the user's Proxmox server, to confirm the inner security type (§12). The token comes from `~/.config/halo-spikes/.env` and is never typed or printed;
+  - last, with the user present, capturing API JSON fixtures and a console handshake from the user's Proxmox server with the `capture` example, confirming that an API token is accepted on `vncwebsocket` (§12). The token comes from `~/.config/halo-spikes/.env` and is never typed or printed;
   - `halo-tls`;
   - `proto-vnc` over any stream;
   - `proto-proxmox`;
@@ -269,7 +270,17 @@ Token secrets, tickets and generated passwords never appear in errors, logs or `
 
 ## 12. Risks
 
-- **The inner VNC sign-in.** Current Proxmox VE is expected to offer VNC authentication with the `generate-password` password over the WebSocket; older releases used VeNCrypt with the ticket as the password. G1's capture settles this first. If it's VeNCrypt, G1 adds VeNCrypt's Plain sub-type over the already-encrypted WebSocket (no inner TLS) before anything else.
+- **API tokens on `vncwebsocket`.** `pveproxy` checks the token on the upgrade request as on any API call, but this is confirmed only against a real server, in G1's capture step. If a token is refused there, the fallback is the ticket-cookie sign-in the spec leaves out of scope.
 - **Container consoles** may not support ExtendedDesktopSize, so "Resize remote to window" has no effect there, as with other VNC servers.
 - **Ticket lifetime** is about 10 seconds, so `vncproxy` and the WebSocket run back-to-back with every prompt before them. A slow network could still miss it; the error then reads as a lost connection and the reconnect loop retries with a new ticket.
 - **Cluster forwarding.** A WebSocket opened on one node for a guest on another relies on `pveproxy` forwarding it. The manual checklist covers it.
+
+## 13. Changes made while planning G1
+
+Read from Proxmox VE's source (`qemu-server` `src/PVE/API2/Qemu.pm` and `pve-container` `src/PVE/API2/LXC.pm`, as of 2026-11-03):
+
+- **The inner sign-in is VNC authentication.** For a WebSocket console, `vncproxy` always generates an 8-character password (printable ASCII), returns it as `password`, and has QEMU (`qm vncproxy`) or the container's `vncterm -notls` check it with security type 2. The returned `ticket` is `<password>:<ticket>`; Halo sends it to `vncwebsocket` exactly as returned. VeNCrypt is used only by non-WebSocket consoles, so Halo never sees it.
+- **`generate-password` is not sent.** It is deprecated for VMs, and the container endpoint (`additionalProperties => 0`) rejects it. A response without `password` comes from a release older than this behaviour and fails as `ProxmoxError::TooOld`.
+- **A container console takes a size.** The container `vncproxy` accepts `width` (16–4096) and `height` (16–2160), so a container console opens at the window's size, clamped to those limits; `vncterm` can't be resized afterwards. VMs ignore the size.
+- **Both calls go to the same host.** `vncproxy` starts its listener on the node that received the request (reaching another node's guest over SSH) and `vncwebsocket` connects to it on localhost, so Halo must send both to the same address — the computer's host, never a different node.
+- **`vncwebsocket` is a GET** whose `port` must be 5900–5999 and whose `vncticket` is at most 512 characters; anything else from `vncproxy` is a protocol error.
