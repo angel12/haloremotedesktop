@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use halo_session::{
-    CloseReason, ConnectCtx, ConnectError, Driver, InputEvent, MouseButton, NetworkKind, ReadEvent,
-    Reader, RemoteSize, SessionEvent, SessionHandle, SessionManager, SessionState, TermSize,
-    TrustKind, TrustRequest, Writer,
+    CloseReason, ConnectCtx, ConnectError, Driver, InputEvent, MouseButton, NetworkKind,
+    PowerAction, ReadEvent, Reader, RemoteSize, SessionEvent, SessionHandle, SessionManager,
+    SessionState, TermSize, TrustKind, TrustRequest, Writer,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{timeout, Instant};
@@ -82,8 +82,9 @@ impl Driver for Fake {
         let wanted = ctx.wanted.map_or(String::new(), |s| {
             format!(" wanted={}x{}@{}", s.width, s.height, s.scale_percent)
         });
+        let start = if ctx.start { " start=true" } else { "" };
         w.log.lock().unwrap().push(format!(
-            "connect {}x{} reconnect={}{wanted}",
+            "connect {}x{} reconnect={}{wanted}{start}",
             ctx.size.cols, ctx.size.rows, ctx.reconnect
         ));
         // An empty script keeps failing, like an unreachable server.
@@ -168,6 +169,10 @@ impl Writer for FakeWriter {
             "size {}x{}@{}",
             size.width, size.height, size.scale_percent
         ));
+    }
+
+    async fn power(&mut self, action: PowerAction) {
+        self.0.log.lock().unwrap().push(format!("power {action:?}"));
     }
 }
 
@@ -733,6 +738,202 @@ async fn the_requested_size_is_asked_again_after_a_reconnect() {
             "connect 80x24 reconnect=false",
             "size 800x600@100",
             "connect 80x24 reconnect=true wanted=1024x768@100",
+            "size 1024x768@100",
+        ]
+    );
+}
+
+fn guest_off() -> SessionEvent {
+    SessionEvent::State(SessionState::GuestOff)
+}
+
+#[tokio::test(start_paused = true)]
+async fn power_goes_to_the_writer_while_connected() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    h.power(PowerAction::Reboot);
+    h.send(b"after".to_vec());
+    h.power(PowerAction::Shutdown);
+    settle().await;
+    assert_eq!(
+        world.log()[1..],
+        ["power Reboot", "write after", "power Shutdown"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guest_switched_off_waits_and_close_ends_it() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::GuestOff);
+    assert_eq!(next_state(&h).await, guest_off());
+    // No retry, however long it waits.
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(world.connects(), 1);
+    assert_eq!(world.writers_dropped.load(Ordering::SeqCst), 1);
+    // Commands that mean nothing while off are ignored; other power actions too.
+    h.power(PowerAction::Reboot);
+    h.reconnect();
+    h.send(b"x".to_vec());
+    h.close();
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+    assert_eq!(world.connects(), 1);
+    assert!(!world.log().iter().any(|l| l.starts_with("power")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_that_finds_the_guest_off_waits_instead_of_closing() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok, Attempt::Fail(ConnectError::GuestOff)]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::Lost);
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::State(SessionState::Reconnecting { .. })
+    ));
+    assert_eq!(next_state(&h).await, guest_off());
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(world.connects(), 2);
+    h.close();
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_from_the_off_state_reconnects_with_start_set() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok, Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::GuestOff);
+    assert_eq!(next_state(&h).await, guest_off());
+    h.power(PowerAction::Start);
+    assert_eq!(next_state(&h).await, connecting());
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::Reconnected { .. }
+    ));
+    assert_eq!(next_state(&h).await, connected());
+    assert_eq!(
+        world.log(),
+        vec![
+            "connect 80x24 reconnect=false",
+            "connect 80x24 reconnect=true start=true",
+        ]
+    );
+    // The new connection works as usual.
+    h.power(PowerAction::Stop);
+    settle().await;
+    assert_eq!(world.log().last().map(String::as_str), Some("power Stop"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_says_why_and_stays_off() {
+    let m = manager();
+    let world = World::new(&[
+        Attempt::Ok,
+        Attempt::Fail(ConnectError::AuthFailed(Some("Token rejected".into()))),
+        Attempt::Fail(ConnectError::Network(NetworkKind::Timeout)),
+        Attempt::Ok,
+    ]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::GuestOff);
+    assert_eq!(next_state(&h).await, guest_off());
+    h.power(PowerAction::Start);
+    assert_eq!(h.next_event().await, connecting());
+    assert_eq!(
+        h.next_event().await,
+        SessionEvent::Notice {
+            message: "Token rejected".into()
+        }
+    );
+    // The off screen comes back, and no retry follows.
+    assert_eq!(h.next_event().await, guest_off());
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(world.connects(), 2);
+    // A second failure is no different, and a later Start can still work.
+    h.power(PowerAction::Start);
+    assert_eq!(h.next_event().await, connecting());
+    assert!(matches!(h.next_event().await, SessionEvent::Notice { .. }));
+    assert_eq!(h.next_event().await, guest_off());
+    h.power(PowerAction::Start);
+    assert_eq!(next_state(&h).await, connecting());
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::Reconnected { .. }
+    ));
+    assert_eq!(next_state(&h).await, connected());
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_while_starting_closes() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok, Attempt::AskTrust]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::GuestOff);
+    assert_eq!(next_state(&h).await, guest_off());
+    h.power(PowerAction::Start);
+    assert!(matches!(
+        h.next_event().await,
+        SessionEvent::State(SessionState::Connecting)
+    ));
+    assert!(matches!(
+        h.next_event().await,
+        SessionEvent::TrustPrompt { .. }
+    ));
+    h.close();
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sizes_asked_for_while_off_are_used_by_the_start() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok, Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::GuestOff);
+    assert_eq!(next_state(&h).await, guest_off());
+    h.resize(TermSize::new(100, 30));
+    h.request_size(RemoteSize {
+        width: 1024,
+        height: 768,
+        scale_percent: 100,
+    });
+    h.power(PowerAction::Start);
+    assert_eq!(next_state(&h).await, connecting());
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::Reconnected { .. }
+    ));
+    assert_eq!(next_state(&h).await, connected());
+    settle().await;
+    assert_eq!(
+        world.log(),
+        vec![
+            "connect 80x24 reconnect=false",
+            "connect 100x30 reconnect=true wanted=1024x768@100 start=true",
             "size 1024x768@100",
         ]
     );

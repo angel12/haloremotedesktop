@@ -5,7 +5,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::driver::Driver;
 use crate::events::{
-    CloseReason, CredentialAnswer, InputEvent, RemoteSize, SessionEvent, TermSize,
+    CloseReason, CredentialAnswer, InputEvent, PowerAction, RemoteSize, SessionEvent, TermSize,
 };
 use crate::machine::{run, Command, Shared};
 use crate::prompts::Prompts;
@@ -120,6 +120,12 @@ impl SessionHandle {
     /// asked again after a reconnect.
     pub fn request_size(&self, size: RemoteSize) {
         let _ = self.cmds.send(Command::RequestSize(size));
+    }
+
+    /// Powers the remote machine on, off or around (Proxmox). From the off
+    /// state, `Start` starts it and reconnects.
+    pub fn power(&self, action: PowerAction) {
+        let _ = self.cmds.send(Command::Power(action));
     }
 
     /// Skips the current wait between reconnect attempts.

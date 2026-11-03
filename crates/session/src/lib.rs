@@ -15,9 +15,9 @@ mod vnc;
 
 pub use driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 pub use events::{
-    CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InputEvent, InsecureKind,
-    KbdQuestion, MouseButton, NetworkKind, PromptReason, RemoteSize, SessionEvent, SessionState,
-    TermSize, TrustKind,
+    CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, GuestPower, InputEvent,
+    InsecureKind, KbdQuestion, MouseButton, NetworkKind, PowerAction, PromptReason, RemoteSize,
+    SessionEvent, SessionState, TermSize, TrustKind,
 };
 pub use machine::{BACKOFF_SECS, GIVE_UP_AFTER};
 pub use manager::{SessionHandle, SessionManager};

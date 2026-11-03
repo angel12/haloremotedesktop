@@ -27,7 +27,33 @@ pub enum SessionState {
     Connecting,
     Authenticating,
     Connected,
-    Reconnecting { attempt: u32, next_retry_secs: u32 },
+    Reconnecting {
+        attempt: u32,
+        next_retry_secs: u32,
+    },
+    /// The remote machine is switched off (a Proxmox guest after Shut Down or
+    /// Stop). The session doesn't retry; it waits for `Power(Start)` or Close.
+    GuestOff,
+}
+
+/// What the user asks a remote machine's power to do (Proxmox). Mirrored here,
+/// like [`CertificateKind`], so this crate's public types don't name a protocol crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    Start,
+    Reboot,
+    Shutdown,
+    Reset,
+    Stop,
+}
+
+/// Whether a remote machine is running, as far as its host says (Proxmox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestPower {
+    Running,
+    Stopped,
+    Paused,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +121,10 @@ pub enum CredentialPromptKind {
     /// A password with no user name (VNC). `max_len`: only that many bytes count.
     PasswordOnly {
         max_len: Option<u8>,
+    },
+    /// An API token for a hypervisor (Proxmox). `id_hint`: the token id, when one is known.
+    ApiToken {
+        id_hint: Option<String>,
     },
 }
 
@@ -205,6 +235,17 @@ pub enum SessionEvent {
         host: String,
         port: u16,
         kind: InsecureKind,
+    },
+    /// Asks whether to start a stopped guest before connecting to it (Proxmox);
+    /// answered with `answer_trust`.
+    StartGuestPrompt {
+        prompt_id: u64,
+        name: String,
+    },
+    /// The remote machine's power state, when it changes (Proxmox).
+    GuestStatus {
+        state: GuestPower,
+        uptime_secs: u64,
     },
     /// The remote desktop has a new size (and the framebuffer a new epoch).
     DesktopResized {
