@@ -364,6 +364,10 @@ async fn write_loop(
         if wr.write_all(&bytes).await.is_err() {
             return;
         }
+        // Streams such as Proxmox's WebSocket hold a frame until flushed.
+        if wr.flush().await.is_err() {
+            return;
+        }
     }
     let _ = wr.shutdown().await;
 }

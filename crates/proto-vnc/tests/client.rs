@@ -1,9 +1,12 @@
 //! The client against the in-process test server.
 
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 
 use halo_framebuffer::Framebuffer;
@@ -481,6 +484,65 @@ async fn the_handshake_runs_over_any_stream() {
     let (_reader, writer) = authed.start(fb);
     let mut server = server.await.unwrap();
     assert_eq!(server.read_u8().await.unwrap(), 0); // SetPixelFormat
+    writer.close();
+}
+
+/// A duplex stream that counts the flushes the client makes on it.
+struct CountingStream {
+    inner: tokio::io::DuplexStream,
+    flushes: Arc<AtomicUsize>,
+}
+
+impl AsyncRead for CountingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CountingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn the_writer_flushes_each_message() {
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let client = CountingStream {
+        inner: client,
+        flushes: flushes.clone(),
+    };
+    let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let authed = hs.auth_vnc("secret12").await.unwrap();
+    let before_start = flushes.load(Ordering::SeqCst);
+    let (_reader, writer) = authed.start(Arc::new(Framebuffer::new(1, 1)));
+    let mut server = server.await.unwrap();
+    assert_eq!(server.read_u8().await.unwrap(), 0); // SetPixelFormat
+    until("a flush after the setup message", || {
+        flushes.load(Ordering::SeqCst) > before_start
+    })
+    .await;
     writer.close();
 }
 
