@@ -151,7 +151,7 @@ pub proxmox: ProtocolDefaults<VncSettings>,
 - Folders hand down the credential, port and console settings; the guest lives only on the computer. A "Proxmox" folder holding the token, with a computer per guest, is the expected setup.
 - `resolve.rs` resolves `console` with `resolve_vnc`. `EffectiveSettings::Proxmox` carries the guest and the effective VNC settings.
 - `PinnedCert.protocol` is `Protocol::Proxmox` for these pins.
-- Sync: an older Halo can't decode a `Proxmox` endpoint. G1 bumps `SCHEMA_VERSION`, so an older app on another device keeps such records untouched and read-only, the way `core-store` already handles records from a newer app.
+- Sync: an older Halo can't decode a `Proxmox` endpoint. G1 stamps those records with schema 3: a computer with a Proxmox endpoint, or a folder with non-default Proxmox defaults. An older app on another device keeps such records untouched and read-only, the way `core-store` already handles records from a newer app. Everything else stays at 2 (see §13).
 - The inspector's protocol name is "Proxmox Console".
 
 ## 7. Session and FFI
@@ -241,7 +241,7 @@ Token secrets, tickets and generated passwords never appear in errors, logs or `
 - `halo-tls`: RDP's certificate tests, moved.
 - `proto-vnc`: all existing tests over TCP, plus a handshake over `tokio::io::duplex`.
 - `proto-proxmox`: `WsStream` framing (split frames, pings, close, text frame rejected); API parsing against JSON fixtures captured from a real PVE server in G1; error mapping; the token header; `ApiToken`'s `Debug` hides the secret.
-- `session`: first connect asks for the certificate, then connects; a changed certificate on reconnect fails; a wrong token prompts, and a reconnect never prompts; stopped → Start prompt → started → connected; Cancel ends it; Reboot redraws; a container's dropped console reconnects; Shut Down → `GuestOff` → Start → connected; a Shutdown ignored for 2 minutes sends the notice (time paused); Reset on a container is refused; 403 on a power action is a notice.
+- `session`: first connect asks for the certificate, then connects; a changed certificate on reconnect fails; a wrong token prompts, and a reconnect never prompts; stopped → Start prompt → started → connected; Cancel ends it; Reboot redraws; a container's dropped console reconnects; Shut Down → `GuestOff` → Start → connected; a Shutdown ignored for 2 minutes sends the notice (real time, with a short limit); Reset on a container is refused; 403 on a power action is a notice.
 - `ffi`: open, power and `list_proxmox_guests` against the test server.
 
 **Swift UI tests** against `test-pved`: choose a guest in the picker, connect and see pixels, each power action's confirmation, the off screen and Start.
@@ -292,7 +292,7 @@ Changes made while drafting G1:
 - **`list_proxmox_guests` never prompts.** Rather than taking prompt objects, it returns `ProxmoxListError` (`NoGuestToken`, `Untrusted`, `CertificateChanged`, `TokenRejected`, `Forbidden`, `Network`, `Other`), and the app shows its own sheet. `trust_proxmox_certificate(endpoint_id, sha256)` pins the certificate last seen for that endpoint's address, and only if the fingerprint matches what was seen.
 - **`ServerCertificate`** is the record's name for a certificate in that error, because the app already has a `CertificateDetails` of its own.
 - **Pin lookup and storing are shared.** RDP and Proxmox both use `find_pin` and `store_pin`; RDP's behaviour is unchanged.
-- **A restart has a grace window.** After Reboot or Reset the driver expects the guest to show Stopped briefly (a container's console drops as it goes down). For `restart_grace` (120 s) a reconnect that finds the guest stopped retries instead of showing the guest as off. Shut Down, Stop, a successful connect or a Start end the window, as does a failed power action or a Reboot or Reset whose follow-up status is Running (see the outcome bullet below).
+- **A restart has a grace window.** After Reboot or Reset the driver expects the guest to show Stopped briefly (a container's console drops as it goes down). For `restart_grace` (120 s) a reconnect that finds the guest stopped retries instead of showing the guest as off. Shut Down, Stop or a successful connect end the window (a Start leaves it, and the connect that follows clears it), as does a failed power action or a Reboot or Reset whose follow-up status is Running (see the outcome bullet below).
 - **A pending power action outlasts the console.** If the console drops while Reboot, Reset, Shut Down or Stop is waiting for its task, the reader holds the loss back until the result arrives, not only for Shut Down and Stop. A successful Shut Down or Stop then ends in the off state.
 - **A failed Start goes back to the off state.** Pressing Start replaces the off screen with Connecting, so a failure pushes a Notice and then `GuestOff` again.
 - **`GuestOff` closes as `RemoteClosed`** with the message "The guest is off.", so no new `CloseReason` reaches the app.
