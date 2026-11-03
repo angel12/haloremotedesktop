@@ -9,14 +9,19 @@
 //! PROXMOX_NODE=pve1
 //! PROXMOX_VMID=100
 //! PROXMOX_KIND=qemu            (qemu or lxc)
+//! PROXMOX_FINGERPRINT=AB:CD:...   (the server certificate's SHA-256)
 //! ```
+//!
+//! Without `PROXMOX_FINGERPRINT` the tool connects, sends nothing, prints the
+//! certificate's fingerprint and subject and stops: check them, then add the
+//! key. A different certificate stops it before anything is sent, so the API
+//! token only ever goes to a server whose certificate you confirmed.
 //!
 //! It asks for the guest's status and the guest list, opens the console,
 //! signs in to VNC and reads up to ServerInit. Proxmox's replies are saved
 //! as they came, with every ticket, password, certificate, task id and
 //! token id replaced, to `tests/fixtures/`. Nothing
-//! secret is printed. The server's certificate is accepted as it is (this is a
-//! spike tool); its fingerprint is printed so you can compare it.
+//! secret is printed.
 //!
 //! Run: `cargo run -p halo-proto-proxmox --features capture --example capture`
 
@@ -105,13 +110,30 @@ async fn run() -> Result<(), String> {
     };
     let timeout = Duration::from_secs(15);
 
+    // Look at the certificate first; nothing is sent over this connection.
     let (_tls, cert) = tls::open(&host, port, timeout, None)
         .await
         .map_err(|e| format!("TLS: {e}"))?;
     println!("certificate sha256 {}", cert.sha256);
     println!("certificate subject {}", cert.subject);
     println!("name matches the host: {}", cert.name_matches);
-    let api = Api::new(host, port, token.clone(), cert.sha256.clone());
+    let Some(expected) = env.get("PROXMOX_FINGERPRINT") else {
+        return Err(
+            "PROXMOX_FINGERPRINT is missing. Nothing was sent. Check the fingerprint and \
+             subject above against your server, then add PROXMOX_FINGERPRINT=<sha256> to \
+             the .env file."
+                .into(),
+        );
+    };
+    let expected = expected.trim().to_uppercase();
+    if expected != cert.sha256.to_uppercase() {
+        return Err(
+            "the server's certificate doesn't match PROXMOX_FINGERPRINT. \
+             Nothing was sent."
+                .into(),
+        );
+    }
+    let api = Api::new(host, port, token.clone(), expected);
 
     let node = &guest.node;
     let seg = guest.kind.path_segment();
