@@ -89,12 +89,13 @@ where
                 return Poll::Ready(Ok(()));
             }
             match Pin::new(&mut this.inner).poll_next(cx) {
-                Poll::Pending => {
-                    // tungstenite queues the pong to a ping while reading; send it
-                    // now, because nothing else may write for a long while.
-                    let _ = Pin::new(&mut this.inner).poll_flush(cx);
-                    return Poll::Pending;
-                }
+                // A queued pong is sent by tungstenite's own `read`, which flushes
+                // it first and wakes both slots. Flushing here with the reader's
+                // context would take over the writer's waker slot.
+                // A queued pong is sent by tungstenite's own `read`, which flushes
+                // it first and wakes both slots. Flushing here with the reader's
+                // context would take over the writer's waker slot.
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => this.eof = true,
                 Poll::Ready(Some(Err(e))) => match to_io(e) {
                     Some(e) => return Poll::Ready(Err(e)),
@@ -109,10 +110,8 @@ where
                         )))
                     }
                     Message::Close(_) => this.eof = true,
-                    Message::Ping(_) => {
-                        let _ = Pin::new(&mut this.inner).poll_flush(cx);
-                    }
-                    Message::Pong(_) | Message::Frame(_) => {}
+                    // The pong goes out on the next `poll_next`, at the top of its read.
+                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                 },
             }
         }
@@ -317,6 +316,45 @@ mod tests {
             .unwrap();
         assert_eq!(&got, b"after");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reader_does_not_steal_the_writers_wakeup() {
+        // A tiny pipe the server doesn't read at first: the writer's flush is Pending.
+        let (ws, mut server) = pair(1024).await;
+        let (mut read, mut write) = tokio::io::split(ws);
+        // The reader polls on its own schedule, so it polls after the writer's
+        // last poll, as a reader task woken for another reason would.
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            loop {
+                let _ = timeout(Duration::from_millis(2), read.read(&mut buf)).await;
+            }
+        });
+        let writer = tokio::spawn(async move {
+            write.write_all(&vec![7u8; 256 * 1024]).await.unwrap();
+            write.flush().await.unwrap();
+        });
+        // Let both tasks run into the full pipe, the reader polling after the writer.
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let drain = tokio::spawn(async move {
+            let mut total = 0;
+            while total < 256 * 1024 {
+                match server.next().await.unwrap().unwrap() {
+                    Message::Binary(d) => total += d.len(),
+                    other => panic!("expected a binary frame, got {other:?}"),
+                }
+            }
+            server
+        });
+        timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the writer was never woken")
+            .unwrap();
+        let _server = drain.await.unwrap();
+        reader.abort();
     }
 
     #[tokio::test]
