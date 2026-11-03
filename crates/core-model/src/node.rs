@@ -26,8 +26,27 @@ pub struct Node {
     pub kind: NodeKind,
 }
 
+/// The record schema a node needs: 3 for a computer with a Proxmox endpoint,
+/// otherwise 2. Folder defaults never raise it: an older app ignores the
+/// `proxmox` key in `Defaults` (no struct denies unknown fields).
+pub fn node_schema(node: &Node) -> u32 {
+    match node.as_host() {
+        Some(h)
+            if h.endpoints
+                .values()
+                .any(|e| matches!(e.settings, ProtocolSettings::Proxmox(_))) =>
+        {
+            crate::PROXMOX_SCHEMA_VERSION
+        }
+        _ => crate::BASE_SCHEMA_VERSION,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// A folder carries a set of defaults per protocol; boxing it would touch every
+// match on `NodeKind` for no gain, as nodes are few and mostly held in one map.
+#[allow(clippy::large_enum_variant)]
 pub enum NodeKind {
     Folder(Folder),
     Host(Host),

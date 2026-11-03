@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use halo_core_model::{
-    ArdAuthMode, AudioMode, ColorDepth, CredRef, Credential, Defaults, DpiScale, EffectiveRdp,
-    EffectiveScreenSharing, EffectiveSettings, EffectiveSsh, EffectiveVnc, Inheritable, Node,
-    NodeKind, Origin, Protocol, ProtocolSettings, RdpSettings, Resolution, Resolved, Scaling,
-    ScreenSharingSettings, SshSettings, Tree, VncQuality, VncSettings,
+    ArdAuthMode, AudioMode, ColorDepth, CredRef, Credential, Defaults, DpiScale, EffectiveProxmox,
+    EffectiveRdp, EffectiveScreenSharing, EffectiveSettings, EffectiveSsh, EffectiveVnc, GuestKind,
+    Inheritable, Node, NodeKind, Origin, Protocol, ProtocolSettings, ProxmoxGuest, ProxmoxSettings,
+    RdpSettings, Resolution, Resolved, Scaling, ScreenSharingSettings, SshSettings, Tree,
+    VncQuality, VncSettings,
 };
 use uuid::Uuid;
 
@@ -127,6 +128,51 @@ pub enum CredChoice {
     Saved { id: String },
     Prompt,
     NoCredential,
+}
+
+/// Which kind of Proxmox guest (`GuestKind` across the FFI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum GuestKindRecord {
+    Qemu,
+    Lxc,
+}
+
+/// The guest a Proxmox endpoint opens. `name` is display only.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProxmoxGuestRecord {
+    pub node: String,
+    pub vmid: u32,
+    pub kind: GuestKindRecord,
+    pub name: Option<String>,
+}
+
+impl From<GuestKind> for GuestKindRecord {
+    fn from(k: GuestKind) -> Self {
+        match k {
+            GuestKind::Qemu => Self::Qemu,
+            GuestKind::Lxc => Self::Lxc,
+        }
+    }
+}
+
+impl From<GuestKindRecord> for GuestKind {
+    fn from(k: GuestKindRecord) -> Self {
+        match k {
+            GuestKindRecord::Qemu => Self::Qemu,
+            GuestKindRecord::Lxc => Self::Lxc,
+        }
+    }
+}
+
+impl From<&ProxmoxGuest> for ProxmoxGuestRecord {
+    fn from(g: &ProxmoxGuest) -> Self {
+        Self {
+            node: g.node.clone(),
+            vmid: g.vmid,
+            kind: g.kind.into(),
+            name: g.name.clone(),
+        }
+    }
 }
 
 // ---------- conversions ----------
@@ -420,7 +466,7 @@ impl<S, E, T: Conv> SettingField<S, E> for Field<S, E, T> {
 }
 
 macro_rules! field {
-    ($key:literal, $label:literal, $kind:expr, $valid:expr, $S:ty, $E:ty, $($path:ident).+ ; $eff:ident) => {
+    ($key:literal, $label:literal, $kind:expr, $valid:expr, $S:ty, $E:ty, $($path:ident).+ ; $($eff:ident).+) => {
         Box::new(Field::<$S, $E, _> {
             key: $key,
             label: $label,
@@ -428,7 +474,7 @@ macro_rules! field {
             valid: $valid,
             get: |s| &s.$($path).+,
             get_mut: |s| &mut s.$($path).+,
-            eff: |e| &e.$eff,
+            eff: |e| &e.$($eff).+,
         }) as Box<dyn SettingField<$S, $E>>
     };
 }
@@ -533,6 +579,17 @@ fn vnc_fields() -> Fields<VncSettings, EffectiveVnc> {
     ]
 }
 
+/// The console's display settings: VNC's, under the Proxmox endpoint's `console`.
+fn proxmox_fields() -> Fields<ProxmoxSettings, EffectiveProxmox> {
+    vec![
+        field!("proxmox.quality", "Quality", choice_kind(quality_options()), any, ProxmoxSettings, EffectiveProxmox, console.quality; console.quality),
+        field!("proxmox.view_only", "View only", FieldKind::Toggle, any, ProxmoxSettings, EffectiveProxmox, console.view_only; console.view_only),
+        field!("proxmox.clipboard", "Share clipboard", FieldKind::Toggle, any, ProxmoxSettings, EffectiveProxmox, console.clipboard; console.clipboard),
+        field!("proxmox.resize_to_window", "Resize remote to window", FieldKind::Toggle, any, ProxmoxSettings, EffectiveProxmox, console.resize_to_window; console.resize_to_window),
+        field!("proxmox.scaling", "Scaling", choice_kind(scaling_options()), any, ProxmoxSettings, EffectiveProxmox, console.scaling; console.scaling),
+    ]
+}
+
 fn screen_sharing_fields() -> Fields<ScreenSharingSettings, EffectiveScreenSharing> {
     vec![
         field!("screen_sharing.auth_mode", "Sign in with", choice_kind(ard_options()), any, ScreenSharingSettings, EffectiveScreenSharing, auth_mode; auth_mode),
@@ -557,6 +614,9 @@ fn protocol_fields(
         (ProtocolSettings::Vnc(s), EffectiveSettings::Vnc(e)) => models(vnc_fields(), s, e, tree),
         (ProtocolSettings::ScreenSharing(s), EffectiveSettings::ScreenSharing(e)) => {
             models(screen_sharing_fields(), s, e, tree)
+        }
+        (ProtocolSettings::Proxmox(s), EffectiveSettings::Proxmox(e)) => {
+            models(proxmox_fields(), s, e, tree)
         }
         _ => Vec::new(),
     }
@@ -584,6 +644,7 @@ fn set_protocol_field(
         ProtocolSettings::Ssh(s) => set_in(ssh_fields(), s, key, input),
         ProtocolSettings::Vnc(s) => set_in(vnc_fields(), s, key, input),
         ProtocolSettings::ScreenSharing(s) => set_in(screen_sharing_fields(), s, key, input),
+        ProtocolSettings::Proxmox(s) => set_in(proxmox_fields(), s, key, input),
     }
 }
 
@@ -593,6 +654,7 @@ fn protocol_title(p: Protocol) -> &'static str {
         Protocol::Ssh => "SSH",
         Protocol::Vnc => "VNC",
         Protocol::ScreenSharing => "Screen Sharing",
+        Protocol::Proxmox => "Proxmox Console",
     }
 }
 
@@ -604,6 +666,11 @@ fn folder_settings(d: &Defaults, p: Protocol) -> ProtocolSettings {
         Protocol::ScreenSharing => {
             ProtocolSettings::ScreenSharing(d.screen_sharing.settings.clone())
         }
+        // A folder hands down the console settings, never a guest.
+        Protocol::Proxmox => ProtocolSettings::Proxmox(ProxmoxSettings {
+            guest: None,
+            console: d.proxmox.settings.clone(),
+        }),
     }
 }
 
@@ -613,6 +680,7 @@ fn store_folder_settings(d: &mut Defaults, s: ProtocolSettings) {
         ProtocolSettings::Ssh(s) => d.ssh.settings = s,
         ProtocolSettings::Vnc(s) => d.vnc.settings = s,
         ProtocolSettings::ScreenSharing(s) => d.screen_sharing.settings = s,
+        ProtocolSettings::Proxmox(s) => d.proxmox.settings = s.console,
     }
 }
 
@@ -622,6 +690,7 @@ fn folder_port_mut(d: &mut Defaults, p: Protocol) -> &mut Inheritable<u16> {
         Protocol::Ssh => &mut d.ssh.port,
         Protocol::Vnc => &mut d.vnc.port,
         Protocol::ScreenSharing => &mut d.screen_sharing.port,
+        Protocol::Proxmox => &mut d.proxmox.port,
     }
 }
 
@@ -631,6 +700,7 @@ fn folder_credential_mut(d: &mut Defaults, p: Protocol) -> &mut CredRef {
         Protocol::Ssh => &mut d.ssh.credential,
         Protocol::Vnc => &mut d.vnc.credential,
         Protocol::ScreenSharing => &mut d.screen_sharing.credential,
+        Protocol::Proxmox => &mut d.proxmox.credential,
     }
 }
 
@@ -794,6 +864,7 @@ fn node_model(
                 Protocol::Ssh,
                 Protocol::Vnc,
                 Protocol::ScreenSharing,
+                Protocol::Proxmox,
             ] {
                 links.push(InspectorLink {
                     title: format!("{} defaults", protocol_title(p)),
@@ -1066,6 +1137,76 @@ impl HaloCore {
                 ChangeSet {
                     nodes: vec![node_id.to_string()],
                     structure,
+                    ..ChangeSet::default()
+                },
+            ))
+        })
+    }
+
+    /// The guest a Proxmox endpoint opens, or `None` until one is chosen.
+    /// Per endpoint: a guest is never inherited from a folder.
+    pub fn proxmox_guest(
+        &self,
+        host: String,
+        endpoint: String,
+    ) -> Result<Option<ProxmoxGuestRecord>, HaloError> {
+        let (host, endpoint) = (parse_id(&host)?, parse_id(&endpoint)?);
+        self.read(|tree, _| {
+            let ep = tree
+                .get(host)
+                .and_then(Node::as_host)
+                .and_then(|h| h.endpoints.get(&endpoint))
+                .ok_or_else(HaloError::not_found)?;
+            match &ep.settings {
+                ProtocolSettings::Proxmox(s) => Ok(s.guest.as_ref().map(Into::into)),
+                _ => Err(HaloError::invalid("This isn't a Proxmox connection.")),
+            }
+        })
+    }
+
+    /// Chooses (or with `None` clears) the guest of a Proxmox endpoint.
+    pub fn set_proxmox_guest(
+        &self,
+        host: String,
+        endpoint: String,
+        guest: Option<ProxmoxGuestRecord>,
+    ) -> Result<(), HaloError> {
+        let (host_id, endpoint) = (parse_id(&host)?, parse_id(&endpoint)?);
+        let guest = guest
+            .map(|g| {
+                let node = g.node.trim().to_owned();
+                if node.is_empty() || g.vmid == 0 {
+                    return Err(HaloError::invalid("Choose a guest."));
+                }
+                Ok(ProxmoxGuest {
+                    node,
+                    vmid: g.vmid,
+                    kind: g.kind.into(),
+                    name: g
+                        .name
+                        .map(|n| n.trim().to_owned())
+                        .filter(|n| !n.is_empty()),
+                })
+            })
+            .transpose()?;
+        self.write(move |repo, tree, _, now| {
+            update_node(repo, tree, host_id, now, |node| {
+                let ep = node
+                    .as_host_mut()
+                    .and_then(|h| h.endpoints.get_mut(&endpoint))
+                    .ok_or_else(HaloError::not_found)?;
+                match &mut ep.settings {
+                    ProtocolSettings::Proxmox(s) => {
+                        s.guest = guest;
+                        Ok(())
+                    }
+                    _ => Err(HaloError::invalid("This isn't a Proxmox connection.")),
+                }
+            })?;
+            Ok((
+                (),
+                ChangeSet {
+                    nodes: vec![host_id.to_string()],
                     ..ChangeSet::default()
                 },
             ))
@@ -1521,6 +1662,153 @@ mod tests {
                 id: f.folder.clone(),
             })
             .unwrap();
-        assert_eq!(folder.links.len(), 4, "one link per protocol's defaults");
+        assert_eq!(folder.links.len(), 5, "one link per protocol's defaults");
+    }
+
+    fn proxmox_host(f: &Fx) -> (String, Target) {
+        let host =
+            f.c.create_host(
+                Some(f.folder.clone()),
+                "pve".into(),
+                "10.0.0.5".into(),
+                vec![ProtocolTag::Proxmox],
+                Position::End,
+            )
+            .unwrap();
+        let ep =
+            f.c.children(Some(f.folder.clone()))
+                .unwrap()
+                .iter()
+                .find(|r| r.id == host)
+                .unwrap()
+                .endpoints[0]
+                .id
+                .clone();
+        let target = Target::Endpoint {
+            host: host.clone(),
+            endpoint: ep.clone(),
+        };
+        (ep, target)
+    }
+
+    #[test]
+    fn a_proxmox_endpoint_shows_port_8006_and_console_settings() {
+        let f = fx();
+        let (_, target) = proxmox_host(&f);
+        let m = f.c.inspector(target.clone()).unwrap();
+        assert!(m.title.ends_with("Proxmox Console"));
+        assert_eq!(field(&m, "port").value, FieldValue::Integer { value: 8006 });
+        assert_eq!(field(&m, "port").origin, OriginModel::BuiltIn);
+        assert_eq!(
+            field(&m, "proxmox.view_only").value,
+            FieldValue::Bool { value: false }
+        );
+        assert!(m.sections.iter().any(|s| s.title == "Proxmox Console"));
+
+        f.c.set_field(
+            target.clone(),
+            "proxmox.view_only".into(),
+            FieldInput::Set {
+                value: FieldValue::Bool { value: true },
+            },
+        )
+        .unwrap();
+        let m = f.c.inspector(target.clone()).unwrap();
+        assert_eq!(
+            field(&m, "proxmox.view_only").value,
+            FieldValue::Bool { value: true }
+        );
+        assert!(field(&m, "proxmox.view_only").overridden);
+        assert_eq!(
+            kind(f.c.set_field(target, "vnc.view_only".into(), FieldInput::Inherit)),
+            ErrorKind::Invalid,
+            "VNC's keys don't apply to a Proxmox endpoint"
+        );
+    }
+
+    #[test]
+    fn folder_defaults_for_proxmox_hand_down_port_and_console_settings() {
+        let f = fx();
+        let (_, target) = proxmox_host(&f);
+        let fp = Target::FolderProtocol {
+            id: f.folder.clone(),
+            protocol: ProtocolTag::Proxmox,
+        };
+        let m = f.c.inspector(fp.clone()).unwrap();
+        assert!(m.title.ends_with("Proxmox Console defaults"));
+        assert!(
+            !m.sections
+                .iter()
+                .flat_map(|s| &s.fields)
+                .any(|x| x.key.contains("guest")),
+            "a guest is never a folder default"
+        );
+        f.c.set_field(
+            fp.clone(),
+            "port".into(),
+            FieldInput::Set {
+                value: FieldValue::Integer { value: 8007 },
+            },
+        )
+        .unwrap();
+        f.c.set_field(
+            fp,
+            "proxmox.clipboard".into(),
+            FieldInput::Set {
+                value: FieldValue::Bool { value: false },
+            },
+        )
+        .unwrap();
+        let m = f.c.inspector(target).unwrap();
+        assert_eq!(field(&m, "port").value, FieldValue::Integer { value: 8007 });
+        assert_eq!(
+            field(&m, "proxmox.clipboard").value,
+            FieldValue::Bool { value: false }
+        );
+        assert!(!field(&m, "proxmox.clipboard").overridden);
+    }
+
+    #[test]
+    fn the_proxmox_guest_is_set_cleared_and_never_inherited() {
+        let f = fx();
+        let (ep, _) = proxmox_host(&f);
+        let host = f.c.children(Some(f.folder.clone())).unwrap()[1].id.clone();
+        assert_eq!(f.c.proxmox_guest(host.clone(), ep.clone()).unwrap(), None);
+
+        let guest = ProxmoxGuestRecord {
+            node: " pve1 ".into(),
+            vmid: 104,
+            kind: GuestKindRecord::Lxc,
+            name: Some("web-01 (104)".into()),
+        };
+        f.c.set_proxmox_guest(host.clone(), ep.clone(), Some(guest))
+            .unwrap();
+        assert_eq!(
+            f.c.proxmox_guest(host.clone(), ep.clone()).unwrap(),
+            Some(ProxmoxGuestRecord {
+                node: "pve1".into(),
+                vmid: 104,
+                kind: GuestKindRecord::Lxc,
+                name: Some("web-01 (104)".into()),
+            })
+        );
+        let bad = ProxmoxGuestRecord {
+            node: "".into(),
+            vmid: 104,
+            kind: GuestKindRecord::Qemu,
+            name: None,
+        };
+        assert_eq!(
+            kind(f.c.set_proxmox_guest(host.clone(), ep.clone(), Some(bad))),
+            ErrorKind::Invalid
+        );
+        // An SSH endpoint has no guest.
+        assert_eq!(
+            kind(f.c.proxmox_guest(host.clone(), f.ssh.clone())),
+            ErrorKind::NotFound
+        );
+        f.c.set_proxmox_guest(host.clone(), ep.clone(), None)
+            .unwrap();
+        assert_eq!(f.c.proxmox_guest(host, ep).unwrap(), None);
     }
 }

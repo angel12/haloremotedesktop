@@ -1,12 +1,13 @@
 use halo_core_model::{
-    Credential, InsecureAck, InsecureKind, KnownHost, Node, PinnedCert, Protocol, Tree,
-    SCHEMA_VERSION,
+    node_schema, Credential, InsecureAck, InsecureKind, KnownHost, Node, PinnedCert, Protocol,
+    Tree, BASE_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use halo_core_sync::{
     stamp, Clock, Hlc, Payload, Rules, CREDENTIAL_RULES, NODE_RULES, TRUST_RULES,
 };
 use halo_core_vault::{open, seal, Envelope, RecordAad, VaultError, VaultKey};
 use serde::de::DeserializeOwned;
+use serde::Deserialize as _;
 use serde::Serialize;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -341,7 +342,9 @@ impl Repository {
         let row = RecordRow {
             id,
             rtype: rtype.to_owned(),
-            schema: SCHEMA_VERSION,
+            // Readable by every app that can read the sync format, so an
+            // older device still applies the delete.
+            schema: BASE_SCHEMA_VERSION,
             envelope: Vec::new(),
             deleted: true,
             version: None,
@@ -430,7 +433,17 @@ impl Repository {
         Ok(())
     }
 
-    /// Seals a payload as a schema-2 row (no version; the store keeps the old one).
+    /// The schema a record needs: a computer with a Proxmox endpoint is 3 so
+    /// older apps keep it untouched; everything else is 2. A node this build
+    /// can't parse gets the newest, the safe side.
+    fn schema_for(rtype: &str, payload: &Payload) -> u32 {
+        if rtype != RTYPE_NODE {
+            return BASE_SCHEMA_VERSION;
+        }
+        Node::deserialize(&payload.r).map_or(SCHEMA_VERSION, |n| node_schema(&n))
+    }
+
+    /// Seals a payload as a row at the schema it needs (no version; the store keeps the old one).
     pub fn seal_payload(
         &self,
         id: Uuid,
@@ -438,16 +451,17 @@ impl Repository {
         payload: &Payload,
     ) -> Result<RecordRow, RepoError> {
         let plaintext = Zeroizing::new(serde_json::to_vec(payload)?);
+        let schema = Self::schema_for(rtype, payload);
         let aad = RecordAad {
             record_id: id,
             record_type: rtype,
-            schema_version: SCHEMA_VERSION,
+            schema_version: schema,
         };
         let envelope = seal(&self.key, self.key_id, &aad, &plaintext)?;
         Ok(RecordRow {
             id,
             rtype: rtype.to_owned(),
-            schema: SCHEMA_VERSION,
+            schema,
             envelope: envelope.to_bytes(),
             deleted: false,
             version: None,
@@ -518,7 +532,7 @@ mod tests {
         let needle = b"very-secret-hostname";
         assert!(!row.envelope.windows(needle.len()).any(|w| w == needle));
         assert_eq!(row.rtype, RTYPE_NODE);
-        assert_eq!(row.schema, SCHEMA_VERSION);
+        assert_eq!(row.schema, BASE_SCHEMA_VERSION);
     }
 
     #[test]
@@ -589,7 +603,7 @@ mod tests {
         renamed.name = "Renamed".into();
         r.save_node(&renamed, 5).unwrap();
         let stored = r.store().get(folder.id).unwrap().unwrap();
-        assert_eq!(stored.schema, SCHEMA_VERSION);
+        assert_eq!(stored.schema, BASE_SCHEMA_VERSION);
         let p = r.payload(&stored).unwrap();
         assert!(p.c.contains_key("/name"));
         assert!(
@@ -701,6 +715,95 @@ mod tests {
         assert_eq!(loaded.quarantined, 1);
         assert!(loaded.tree.get(folder.id).is_some());
         assert!(loaded.tree.get(host.id).is_none());
+    }
+
+    fn host_with(protocol: Protocol) -> Node {
+        let mut host = Node::new_host("pve", None, "V", "10.0.0.5");
+        host.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(protocol)));
+        host
+    }
+
+    #[test]
+    fn a_proxmox_host_is_stamped_schema_3_and_other_records_stay_at_2() {
+        let mut r = repo();
+        let vnc = host_with(Protocol::Vnc);
+        let pve = host_with(Protocol::Proxmox);
+        let mut folder = Node::new_folder("Prod", None, "V");
+        // Folder defaults for Proxmox don't raise the schema: older apps ignore the key.
+        folder.as_folder_mut().unwrap().defaults.proxmox.port =
+            halo_core_model::Inheritable::Value(8007);
+        for n in [&vnc, &pve, &folder] {
+            r.save_node(n, 1).unwrap();
+        }
+        let schema = |r: &Repository, id| r.store().get(id).unwrap().unwrap().schema;
+        assert_eq!(schema(&r, vnc.id), 2);
+        assert_eq!(schema(&r, pve.id), 3);
+        assert_eq!(schema(&r, folder.id), 2);
+        assert_eq!(schema(&r, vnc.id), BASE_SCHEMA_VERSION);
+        assert_eq!(schema(&r, pve.id), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_host_that_loses_its_proxmox_endpoint_goes_back_to_schema_2() {
+        let mut r = repo();
+        let mut host = host_with(Protocol::Proxmox);
+        r.save_node(&host, 1).unwrap();
+        assert_eq!(r.store().get(host.id).unwrap().unwrap().schema, 3);
+        host.as_host_mut().unwrap().endpoints.clear();
+        r.save_node(&host, 2).unwrap();
+        assert_eq!(r.store().get(host.id).unwrap().unwrap().schema, 2);
+        host.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(
+                Protocol::Proxmox,
+            )));
+        r.save_node(&host, 3).unwrap();
+        assert_eq!(r.store().get(host.id).unwrap().unwrap().schema, 3);
+    }
+
+    #[test]
+    fn a_schema_3_row_round_trips_through_load_and_is_sealed_with_its_schema() {
+        let mut r = repo();
+        let host = host_with(Protocol::Proxmox);
+        r.save_node(&host, 1).unwrap();
+        let loaded = r.load_tree(2).unwrap();
+        assert_eq!(loaded.newer_schema, 0);
+        assert_eq!(loaded.quarantined, 0);
+        assert_eq!(loaded.tree.get(host.id), Some(&host));
+        // The schema is in the AAD: claiming 2 for a schema-3 envelope fails to open.
+        let mut row = r.store().get(host.id).unwrap().unwrap();
+        row.schema = 2;
+        assert!(matches!(
+            r.payload(&row),
+            Err(RepoError::Vault(VaultError::Decrypt))
+        ));
+    }
+
+    #[test]
+    fn a_delete_is_a_schema_2_tombstone_even_for_a_proxmox_host() {
+        let mut r = repo();
+        let host = host_with(Protocol::Proxmox);
+        r.save_node(&host, 1).unwrap();
+        r.delete_record(host.id, RTYPE_NODE, 2).unwrap();
+        let row = r.store().get(host.id).unwrap().unwrap();
+        assert!(row.deleted);
+        assert_eq!(row.schema, BASE_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_proxmox_row_is_above_what_an_older_app_reads() {
+        // An app whose SCHEMA_VERSION is BASE_SCHEMA_VERSION takes the
+        // `row.schema > SCHEMA_VERSION` branch for this row (kept untouched,
+        // counted as newer, never opened); `newer_schema_records_are_left_alone`
+        // drives that branch with SCHEMA_VERSION + 1.
+        let mut r = repo();
+        let host = host_with(Protocol::Proxmox);
+        r.save_node(&host, 1).unwrap();
+        let row = r.store().get(host.id).unwrap().unwrap();
+        assert!(row.schema > BASE_SCHEMA_VERSION);
+        assert!(row.schema <= SCHEMA_VERSION);
     }
 
     #[test]

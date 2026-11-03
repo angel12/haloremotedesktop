@@ -2,7 +2,8 @@
 //! (one that picks a variant by a `type`, `kind` or `protocol` key) must be
 //! merged whole, or be one whose variant never changes after creation.
 use halo_core_model::{
-    Credential, CredentialSecret, Endpoint, Node, Protocol, ProtocolSettings, SecretText,
+    Credential, CredentialSecret, Endpoint, GuestKind, Node, Protocol, ProtocolSettings,
+    ProxmoxGuest, SecretText,
 };
 use halo_core_sync::{Rules, CREDENTIAL_RULES, NODE_RULES};
 use serde_json::Value;
@@ -52,10 +53,22 @@ fn hosts_with_every_protocol_and_folders_follow_the_rules() {
         Protocol::Ssh,
         Protocol::Vnc,
         Protocol::ScreenSharing,
+        Protocol::Proxmox,
     ] {
         host.as_host_mut()
             .unwrap()
             .add_endpoint(Endpoint::new(ProtocolSettings::new_default(p)));
+    }
+    // A chosen guest carries a `kind` key, so it must be merged whole.
+    for ep in host.as_host_mut().unwrap().endpoints.values_mut() {
+        if let ProtocolSettings::Proxmox(s) = &mut ep.settings {
+            s.guest = Some(ProxmoxGuest {
+                node: "pve1".into(),
+                vmid: 100,
+                kind: GuestKind::Qemu,
+                name: Some("web-01 (100)".into()),
+            });
+        }
     }
     check(&NODE_RULES, &serde_json::to_value(&host).unwrap());
     let folder = Node::new_folder("f", None, "V");

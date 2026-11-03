@@ -477,6 +477,13 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), ErrorKind::Invalid);
+        let (_, proxmox) = add_host(&core, 8006, Protocol::Proxmox, None);
+        let err = core
+            .clone()
+            .open_graphical(proxmox.to_string(), view())
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
         let (_, vnc) = add_host(&core, 5900, Protocol::Vnc, None);
         let err = core
             .clone()
