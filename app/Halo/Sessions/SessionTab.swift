@@ -218,6 +218,12 @@ final class SessionTab: Identifiable {
             prompt = .certificate(promptId: id, details: CertificateDetails(
                 host: host, port: port, sha256: sha256, subject: subject, issuer: issuer, notBeforeMs: notBeforeMs,
                 notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind))
+        case .startGuestPrompt(let id, _):
+            // Plan G2 adds its sheet; until then a stopped guest is not started (Cancel).
+            session?.answerTrust(promptId: id, trust: false)
+        case .guestStatus:
+            // Plan G2 shows the power state.
+            break
         case .desktopResized(let width, let height):
             graphics?.desktopResized(width: width, height: height)
         case .cursor(let width, let height, let hotspotX, let hotspotY, let rgba):

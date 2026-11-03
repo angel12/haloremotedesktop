@@ -13,6 +13,7 @@ mod graphical;
 mod halo_core;
 mod inspector;
 mod keys;
+mod proxmox;
 mod rdp;
 mod session;
 mod sync;
@@ -33,6 +34,7 @@ pub use inspector::{
     InspectorModel, InspectorSection, OriginModel, Target,
 };
 pub use keys::SshPublicKeyInfo;
+pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, ServerCertificate};
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,

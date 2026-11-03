@@ -86,6 +86,42 @@ fn vault_username(c: &hs::RdpCredential) -> String {
     }
 }
 
+/// The certificate pinned for `host:port`, if any (RDP and Proxmox share pins).
+pub(crate) fn find_pin(
+    core: &HaloCore,
+    host: &str,
+    port: u16,
+) -> Result<Option<hs::PinnedCertInfo>, HaloError> {
+    core.with_repo(|repo, now| {
+        repo.find_pinned_cert(host, port, now)
+            .map_err(HaloError::from_repo)
+    })
+    .map(|pin| {
+        pin.map(|p| hs::PinnedCertInfo {
+            sha256: p.sha256,
+            not_after_ms: p.not_after_ms,
+        })
+    })
+}
+
+/// Pins `cert` for `host:port`, replacing any pin.
+pub(crate) fn store_pin(
+    core: &HaloCore,
+    protocol: Protocol,
+    host: &str,
+    port: u16,
+    cert: &hs::CertInfo,
+) -> Result<(), HaloError> {
+    let (sha256, subject, not_after_ms) =
+        (cert.sha256.clone(), cert.subject.clone(), cert.not_after_ms);
+    core.with_repo(|repo, now| {
+        let pin = PinnedCert::new(host, port, protocol, sha256, subject, not_after_ms, now);
+        repo.pin_cert(pin, now)
+            .map(|_| ())
+            .map_err(HaloError::from_repo)
+    })
+}
+
 pub(crate) struct RdpEnv {
     pub(crate) core: Weak<HaloCore>,
     pub(crate) host: Uuid,
@@ -108,39 +144,11 @@ impl hs::RdpEnvironment for RdpEnv {
     }
 
     fn pinned_cert(&self, host: &str, port: u16) -> Result<Option<hs::PinnedCertInfo>, EnvError> {
-        self.core()?
-            .with_repo(|repo, now| {
-                repo.find_pinned_cert(host, port, now)
-                    .map_err(HaloError::from_repo)
-            })
-            .map(|pin| {
-                pin.map(|p| hs::PinnedCertInfo {
-                    sha256: p.sha256,
-                    not_after_ms: p.not_after_ms,
-                })
-            })
-            .map_err(env_error)
+        find_pin(&*self.core()?, host, port).map_err(env_error)
     }
 
     fn pin_cert(&self, host: &str, port: u16, cert: &hs::CertInfo) -> Result<(), EnvError> {
-        let (sha256, subject, not_after_ms) =
-            (cert.sha256.clone(), cert.subject.clone(), cert.not_after_ms);
-        self.core()?
-            .with_repo(|repo, now| {
-                let pin = PinnedCert::new(
-                    host,
-                    port,
-                    Protocol::Rdp,
-                    sha256,
-                    subject,
-                    not_after_ms,
-                    now,
-                );
-                repo.pin_cert(pin, now)
-                    .map(|_| ())
-                    .map_err(HaloError::from_repo)
-            })
-            .map_err(env_error)
+        store_pin(&*self.core()?, Protocol::Rdp, host, port, cert).map_err(env_error)
     }
 
     fn save_typed(&self, typed: &hs::RdpCredential) -> Result<(), EnvError> {

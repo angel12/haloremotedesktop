@@ -9,6 +9,8 @@ extension ProtocolTag {
         case .ssh: "SSH"
         case .vnc: "VNC"
         case .screenSharing: "Screen Sharing"
+        // Not offered in the picker yet; Plan G2 adds the Proxmox Console UI.
+        case .proxmox: "Proxmox Console"
         }
     }
 
@@ -18,6 +20,7 @@ extension ProtocolTag {
         case .ssh: "terminal"
         case .vnc: "display"
         case .screenSharing: "macwindow"
+        case .proxmox: "server.rack"
         }
     }
 }

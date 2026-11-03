@@ -18,6 +18,8 @@ enum TabPhase: Equatable {
         case .authenticating: self = .authenticating
         case .connected: self = .connected
         case .reconnecting(let attempt, let secs): self = .reconnecting(attempt: attempt, nextRetrySecs: secs)
+        // Plan G2 adds the off screen with its Start button; until then the tab only offers Close.
+        case .guestOff: self = .unavailable("This guest is off. Halo can't start it yet.")
         }
     }
 

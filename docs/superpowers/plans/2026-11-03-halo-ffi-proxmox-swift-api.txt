@@ -1,0 +1,56 @@
+902:    func power(action: PowerActionRecord) 
+1075:open func power(action: PowerActionRecord)  {try! rustCall() {
+1274:    func proxmoxGuest(host: String, endpoint: String) throws  -> ProxmoxGuestRecord?
+1283:    func setProxmoxGuest(host: String, endpoint: String, guest: ProxmoxGuestRecord?) throws 
+1308:    func listProxmoxGuests(endpointId: String) async throws  -> [GuestSummaryRecord]
+1314:    func trustProxmoxCertificate(endpointId: String, sha256: String) throws 
+1736:open func proxmoxGuest(host: String, endpoint: String)throws  -> ProxmoxGuestRecord?  {
+1834:open func listProxmoxGuests(endpointId: String)async throws  -> [GuestSummaryRecord]  {
+3971:public struct GuestSummaryRecord: Equatable, Hashable {
+3974:    public var kind: GuestKindRecord
+3976:    public var state: GuestPower
+3980:    public init(node: String, vmid: UInt32, kind: GuestKindRecord, name: String?, state: GuestPower) {
+3994:extension GuestSummaryRecord: Sendable {}
+4620:public struct ProxmoxGuestRecord: Equatable, Hashable {
+4623:    public var kind: GuestKindRecord
+4628:    public init(node: String, vmid: UInt32, kind: GuestKindRecord, name: String?) {
+4641:extension ProxmoxGuestRecord: Sendable {}
+4817:public struct ServerCertificate: Equatable, Hashable {
+4848:extension ServerCertificate: Sendable {}
+5294:    case network(kind: NetworkKind
+5586:    case apiToken(idHint: String?
+5644:        case let .apiToken(idHint):
+6268:public enum GuestKindRecord: Equatable, Hashable {
+6280:extension GuestKindRecord: Sendable {}
+6337:public enum GuestPower: Equatable, Hashable {
+6351:extension GuestPower: Sendable {}
+7186:public enum PowerActionRecord: Equatable, Hashable {
+7201:extension PowerActionRecord: Sendable {}
+7345:    case proxmox
+7375:        case 5: return .proxmox
+7401:        case .proxmox:
+7430:enum ProxmoxListError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+7437:    case NoGuestToken
+7442:    case Untrusted(certificate: ServerCertificate
+7447:    case CertificateChanged(certificate: ServerCertificate, oldSha256: String, oldNotAfterMs: Int64
+7449:    case TokenRejected
+7450:    case Forbidden(message: String
+7452:    case Network(kind: NetworkKind
+7454:    case Other(message: String
+7469:extension ProxmoxListError: Sendable {}
+7485:        case 1: return .NoGuestToken
+7486:        case 2: return .Untrusted(
+7489:        case 3: return .CertificateChanged(
+7494:        case 4: return .TokenRejected
+7516:        case .NoGuestToken:
+7520:        case let .Untrusted(certificate):
+7525:        case let .CertificateChanged(certificate,oldSha256,oldNotAfterMs):
+7532:        case .TokenRejected:
+7688:    case startGuestPrompt(promptId: UInt64, name: String
+7693:    case guestStatus(state: GuestPower, uptimeSecs: UInt64
+7863:        case let .startGuestPrompt(promptId,name):
+7869:        case let .guestStatus(state,uptimeSecs):
+7930:    case guestOff
+7961:        case 5: return .guestOff
+7989:        case .guestOff:
+8757:        var seq = [GuestSummaryRecord]()

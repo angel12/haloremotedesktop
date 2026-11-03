@@ -264,6 +264,9 @@ struct CredentialPromptView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                case .apiToken:
+                    // Plan G2 adds the token sheet; until then Cancel is the only way out.
+                    Text("Signing in to Proxmox isn't available yet.")
                 }
                 if canSave {
                     Toggle(saveLabel, isOn: $save).accessibilityIdentifier("promptSave")

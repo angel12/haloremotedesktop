@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::error::HaloError;
 use crate::halo_core::{ChangeSet, HaloCore};
+use crate::proxmox::{resolve_proxmox, PowerActionRecord, ProxmoxEnv};
 use crate::rdp::{resolve_rdp, RdpEnv};
 use crate::session::{
     env_error, host_of, is_password, openable, own_credential, save_typed, CredentialAnswer,
@@ -97,7 +98,7 @@ pub struct AudioChunk {
     pub pcm: Vec<u8>,
 }
 
-/// One open RDP, VNC or Screen Sharing session. Dropping it closes the connection.
+/// One open RDP, VNC, Screen Sharing or Proxmox Console session. Dropping it closes the connection.
 #[derive(uniffi::Object)]
 pub struct GraphicalSession {
     handle: hs::SessionHandle,
@@ -165,6 +166,12 @@ impl GraphicalSession {
         if let Some(audio) = &self.audio {
             audio.close();
         }
+    }
+
+    /// Starts, reboots, shuts down, resets or stops the guest (Proxmox).
+    /// Other connections ignore it.
+    pub fn power(&self, action: PowerActionRecord) {
+        self.handle.power(action.into());
     }
 
     pub fn input(&self, event: InputEvent) {
@@ -355,9 +362,16 @@ impl HaloCore {
         let endpoint = parse_id(&endpoint_id)?;
         let (host, protocol) = self.read(|tree, creds| {
             let host = host_of(tree, endpoint).ok_or_else(HaloError::not_found)?;
-            if let EffectiveSettings::Rdp(_) = openable(tree, host, endpoint)?.0.settings {
-                resolve_rdp(tree, creds, host, endpoint)?;
-                return Ok((host, Protocol::Rdp));
+            match openable(tree, host, endpoint)?.0.settings {
+                EffectiveSettings::Rdp(_) => {
+                    resolve_rdp(tree, creds, host, endpoint)?;
+                    return Ok((host, Protocol::Rdp));
+                }
+                EffectiveSettings::Proxmox(_) => {
+                    resolve_proxmox(tree, creds, host, endpoint)?;
+                    return Ok((host, Protocol::Proxmox));
+                }
+                _ => {}
             }
             let (_, protocol) = resolve_target(tree, creds, host, endpoint)?;
             Ok((host, protocol))
@@ -386,6 +400,26 @@ impl HaloCore {
                 handle,
                 fb,
                 audio: Some(audio),
+            }));
+        }
+        if protocol == Protocol::Proxmox {
+            let env = Arc::new(ProxmoxEnv {
+                core: Arc::downgrade(&self),
+                host,
+                endpoint,
+            });
+            // Only a container's console uses the size; a VM keeps its own.
+            let open = hs::RemoteSize {
+                width: view.width,
+                height: view.height,
+                scale_percent: 100,
+            };
+            let driver = hs::ProxmoxDriver::new(env, fb.clone(), open);
+            let handle = manager.open(driver, hs::TermSize::DEFAULT);
+            return Ok(Arc::new(GraphicalSession {
+                handle,
+                fb,
+                audio: None,
             }));
         }
         let env = Arc::new(GraphicalEnv {
@@ -474,13 +508,6 @@ mod tests {
         let err = core
             .clone()
             .open_graphical(ssh.to_string(), view())
-            .err()
-            .unwrap();
-        assert_eq!(err.kind(), ErrorKind::Invalid);
-        let (_, proxmox) = add_host(&core, 8006, Protocol::Proxmox, None);
-        let err = core
-            .clone()
-            .open_graphical(proxmox.to_string(), view())
             .err()
             .unwrap();
         assert_eq!(err.kind(), ErrorKind::Invalid);
