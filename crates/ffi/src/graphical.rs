@@ -80,13 +80,15 @@ impl From<InputEvent> for hs::InputEvent {
 
 /// How the app opens a graphical session: the view's size in pixels and the
 /// remote scale it wants (RDP), and the hardware keyboard's layout as a
-/// BCP-47 tag. VNC and Screen Sharing ignore all of it.
+/// BCP-47 tag, and whether this is an iPhone (RDP's `phone_resolution`
+/// applies). VNC and Screen Sharing ignore all of it.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct GraphicalOpen {
     pub width: u32,
     pub height: u32,
     pub scale_percent: u32,
     pub keyboard_layout: String,
+    pub phone: bool,
 }
 
 /// One block of 16-bit interleaved PCM from the remote computer (RDP).
@@ -356,7 +358,7 @@ impl HaloCore {
         let (host, protocol) = self.read(|tree, creds| {
             let host = host_of(tree, endpoint).ok_or_else(HaloError::not_found)?;
             if let EffectiveSettings::Rdp(_) = openable(tree, host, endpoint)?.0.settings {
-                resolve_rdp(tree, creds, host, endpoint)?;
+                resolve_rdp(tree, creds, host, endpoint, view.phone)?;
                 return Ok((host, Protocol::Rdp));
             }
             let (_, protocol) = resolve_target(tree, creds, host, endpoint)?;
@@ -369,6 +371,7 @@ impl HaloCore {
                 core: Arc::downgrade(&self),
                 host,
                 endpoint,
+                phone: view.phone,
             });
             let audio = Arc::new(hs::AudioQueue::default());
             let open = hs::RdpOpen {
@@ -449,6 +452,7 @@ mod tests {
             height: 480,
             scale_percent: 100,
             keyboard_layout: "en-US".into(),
+            phone: false,
         }
     }
 

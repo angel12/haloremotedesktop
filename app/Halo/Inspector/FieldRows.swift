@@ -28,8 +28,8 @@ struct FieldRow: View {
             Picker(field.label, selection: Binding(get: { field.value.choiceId }, set: { set(.choice(id: $0)) })) {
                 ForEach(options, id: \.id) { Text($0.label).tag($0.id) }
             }
-        case .resolution:
-            ResolutionField(label: field.label, value: field.value) { set($0) }
+        case .resolution(let sameAsResolution):
+            ResolutionField(label: field.label, value: field.value, sameAsResolution: sameAsResolution) { set($0) }
         case .tags:
             TextCommitField(label: field.label, placeholder: "comma separated", multiline: false,
                             value: field.value.tags.joined(separator: ", "), id: "input-\(field.key)") { text in
@@ -138,6 +138,8 @@ struct IntegerCommitField: View {
 struct ResolutionField: View {
     let label: String
     let value: FieldValue
+    /// Offers "Same as Resolution" (`rdp.phone_resolution`).
+    var sameAsResolution = false
     let commit: (FieldValue) -> Void
     private static let presets: [(String, UInt32, UInt32)] = [
         ("1280 × 720", 1280, 720), ("1920 × 1080", 1920, 1080),
@@ -155,6 +157,7 @@ struct ResolutionField: View {
             let (w, h) = current.width > 0 ? (current.width, current.height) : (1920, 1080)
             commit(.resolution(mode: mode, width: w, height: h))
         })) {
+            if sameAsResolution { Text("Same as Resolution").tag("same_as_resolution") }
             Text("Fit window").tag("fit_window")
             Text("Match display").tag("match_display")
             Text("Fixed size").tag("fixed")
