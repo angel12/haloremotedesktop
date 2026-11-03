@@ -304,22 +304,23 @@ async fn list_guests(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert((host.clone(), port), cert.clone());
-    match find_pin(&core, &host, port)? {
-        Some(pin) if pin.sha256 == cert.sha256 => {}
-        Some(pin) => {
-            return Err(ProxmoxListError::CertificateChanged {
-                certificate: details(&host, port, &cert),
-                old_sha256: pin.sha256,
-                old_not_after_ms: pin.not_after_ms,
-            })
-        }
-        None => {
-            let trusted_by_system = tls::check_system_trust(&presented, &host).await;
-            if !(trusted_by_system && cert.name_matches) {
-                let mut certificate = details(&host, port, &cert);
-                certificate.trusted_by_system = trusted_by_system;
-                return Err(ProxmoxListError::Untrusted { certificate });
-            }
+    // The session's order: a pin match goes ahead; so does a certificate the
+    // system trusts for this name; otherwise a different pin is a change, and
+    // no pin is an untrusted certificate.
+    let pin = find_pin(&core, &host, port)?;
+    if !matches!(&pin, Some(pin) if pin.sha256 == cert.sha256) {
+        let trusted_by_system = tls::check_system_trust(&presented, &host).await;
+        if !(trusted_by_system && cert.name_matches) {
+            let mut certificate = details(&host, port, &cert);
+            certificate.trusted_by_system = trusted_by_system;
+            return Err(match pin {
+                Some(pin) => ProxmoxListError::CertificateChanged {
+                    certificate,
+                    old_sha256: pin.sha256,
+                    old_not_after_ms: pin.not_after_ms,
+                },
+                None => ProxmoxListError::Untrusted { certificate },
+            });
         }
     }
     let guests = Api::new(&host, port, token, cert.sha256)
