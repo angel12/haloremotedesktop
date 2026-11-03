@@ -319,7 +319,9 @@ final class LibraryStore {
             expandedFolders.insert(folder)
             next = (try? core.node(id: folder))?.parentId
         }
-        if selectsNewItems { selection = .node(id) }
+        // Selected a turn later, once the sidebar has the row: selecting it in the same update
+        // as an empty folder gains it left the Mac sidebar drawing it as selected for good.
+        if selectsNewItems { Task { self.selection = .node(id) } }
         return id
     }
 

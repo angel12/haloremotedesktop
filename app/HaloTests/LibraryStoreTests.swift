@@ -138,16 +138,20 @@ final class LibraryStoreTests: XCTestCase {
     func testNewItemsAreSelectedAndParentExpanded() async throws {
         let (_, lib) = try await unlockedLibrary()
         let a = try XCTUnwrap(lib.newFolder(name: "A", parent: nil))
+        await Task.yield()
         XCTAssertEqual(lib.selection, .node(a))
         let b = try XCTUnwrap(lib.newFolder(name: "B", parent: a))
+        await Task.yield()
         XCTAssertEqual(lib.selection, .node(b))
         let host = try XCTUnwrap(lib.newComputer(name: "h", address: "h.local", protocols: [.ssh], parent: b))
+        await Task.yield()
         XCTAssertEqual(lib.selection, .node(host))
         XCTAssertTrue(lib.expandedFolders.isSuperset(of: [a, b]), "the new item's folders open")
         // The iPhone list uses the selection as "the folder on screen"; it keeps it.
         lib.selectsNewItems = false
         lib.selection = .folder(a)
         _ = lib.newFolder(name: "C", parent: a)
+        await Task.yield()
         XCTAssertEqual(lib.selection, .folder(a))
     }
 
