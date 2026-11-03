@@ -66,13 +66,17 @@ final class SessionModelTests: XCTestCase {
 
     func testThemes() {
         XCTAssertEqual(TerminalTheme(id: "dracula"), .dracula)
-        XCTAssertEqual(TerminalTheme(id: "neon"), .standard)
+        XCTAssertEqual(TerminalTheme(id: "neon"), .dark)
         for theme in TerminalTheme.allCases {
             XCTAssertEqual(theme.palette(dark: false).ansi.count, 16, "\(theme)")
             XCTAssertEqual(theme.palette(dark: true).ansi.count, 16, "\(theme)")
         }
-        XCTAssertNotEqual(TerminalTheme.standard.palette(dark: true).background,
-                          TerminalTheme.standard.palette(dark: false).background)
+        XCTAssertEqual(TerminalTheme(id: "default"), .system)
+        XCTAssertNotEqual(TerminalTheme.system.palette(dark: true).background,
+                          TerminalTheme.system.palette(dark: false).background)
+        XCTAssertEqual(TerminalTheme.dark.palette(dark: false), TerminalTheme.dark.palette(dark: true))
+        XCTAssertEqual(TerminalTheme.dark.palette(dark: false).background, 0x000000)
+        XCTAssertEqual(TerminalTheme.dark.palette(dark: false).foreground, 0xFFFFFF)
         XCTAssertEqual(TerminalTheme.dracula.palette(dark: false), TerminalTheme.dracula.palette(dark: true))
     }
 

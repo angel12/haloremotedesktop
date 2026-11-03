@@ -217,7 +217,7 @@ fn resolve_ssh(own: &SshSettings, folders: &[(Origin, &Defaults)]) -> EffectiveS
         font_size: first_set(layers.iter().map(|(o, s)| (*o, &s.font_size)), 13),
         theme: first_set(
             layers.iter().map(|(o, s)| (*o, &s.theme)),
-            "default".to_string(),
+            "dark".to_string(),
         ),
         keepalive_secs: first_set(layers.iter().map(|(o, s)| (*o, &s.keepalive_secs)), 30),
         initial_command: first_set(

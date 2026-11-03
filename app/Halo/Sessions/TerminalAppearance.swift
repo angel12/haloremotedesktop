@@ -2,14 +2,17 @@ import Foundation
 
 /// A built-in terminal color theme. Ids match the Rust inspector's `ssh.theme` choices.
 enum TerminalTheme: String, CaseIterable {
-    case standard = "default"
+    /// White on black; the built-in default.
+    case dark
+    /// Follows light and dark mode.
+    case system = "default"
     case solarizedDark = "solarized-dark"
     case solarizedLight = "solarized-light"
     case dracula
 
     /// Unknown names (from a newer version) fall back to the default theme.
     init(id: String) {
-        self = TerminalTheme(rawValue: id) ?? .standard
+        self = TerminalTheme(rawValue: id) ?? .dark
     }
 
     struct Palette: Equatable {
@@ -23,7 +26,9 @@ enum TerminalTheme: String, CaseIterable {
     /// The colors to use; `default` follows light and dark mode.
     func palette(dark: Bool) -> Palette {
         switch self {
-        case .standard:
+        case .dark:
+            return Palette(ansi: Self.xterm, foreground: 0xFFFFFF, background: 0x000000, cursor: 0xFFFFFF)
+        case .system:
             return dark
                 ? Palette(ansi: Self.xterm, foreground: 0xE5E5E5, background: 0x1E1E1E, cursor: 0xE5E5E5)
                 : Palette(ansi: Self.xterm, foreground: 0x1D1D1F, background: 0xFFFFFF, cursor: 0x1D1D1F)
@@ -63,7 +68,7 @@ struct TerminalAppearance: Equatable {
     static let builtInSize: Double = 13
     #endif
 
-    static let standard = TerminalAppearance(fontFamily: "SF Mono", fontSize: builtInSize, theme: .standard)
+    static let standard = TerminalAppearance(fontFamily: "SF Mono", fontSize: builtInSize, theme: .dark)
 
     /// Reads `ssh.font_family`, `ssh.font_size` and `ssh.theme` from an endpoint's inspector
     /// model. A size left at Halo's default uses the platform size above.
