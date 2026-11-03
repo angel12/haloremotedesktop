@@ -253,14 +253,19 @@ impl Api {
         guest: &GuestRef,
         size: Option<(u32, u32)>,
     ) -> Result<VncProxy, ProxmoxError> {
-        let mut form = form_urlencoded::Serializer::new(String::new());
-        form.append_pair("websocket", "1");
-        if let (Kind::Lxc, Some((width, height))) = (guest.kind, size) {
-            form.append_pair("width", &width.clamp(WIDTH.0, WIDTH.1).to_string());
-            form.append_pair("height", &height.clamp(HEIGHT.0, HEIGHT.1).to_string());
-        }
+        // Finished before the await: the serializer isn't `Send`, and the
+        // session driver's future must be.
+        let body = {
+            let mut form = form_urlencoded::Serializer::new(String::new());
+            form.append_pair("websocket", "1");
+            if let (Kind::Lxc, Some((width, height))) = (guest.kind, size) {
+                form.append_pair("width", &width.clamp(WIDTH.0, WIDTH.1).to_string());
+                form.append_pair("height", &height.clamp(HEIGHT.0, HEIGHT.1).to_string());
+            }
+            form.finish()
+        };
         let path = format!("{}/vncproxy", guest_path(guest));
-        parse_vncproxy(&self.call(Method::POST, &path, Some(form.finish())).await?)
+        parse_vncproxy(&self.call(Method::POST, &path, Some(body)).await?)
     }
 
     /// `GET /cluster/resources?type=vm`: the VMs and containers, templates left out.

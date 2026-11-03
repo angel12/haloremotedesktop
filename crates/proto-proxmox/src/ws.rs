@@ -180,9 +180,13 @@ pub async fn connect_console(
     proxy: &VncProxy,
 ) -> Result<WsStream<TlsStream>, ProxmoxError> {
     let tls = api.connect().await?;
-    let mut query = form_urlencoded::Serializer::new(String::new());
-    query.append_pair("port", &proxy.port.to_string());
-    query.append_pair("vncticket", proxy.ticket.as_str());
+    // Built before any later await: the serializer isn't `Send`. It holds the ticket.
+    let query = Zeroizing::new({
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query.append_pair("port", &proxy.port.to_string());
+        query.append_pair("vncticket", proxy.ticket.as_str());
+        query.finish()
+    });
     let host = api.host();
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
@@ -196,7 +200,7 @@ pub async fn connect_console(
         form_urlencoded::byte_serialize(guest.node.as_bytes()).collect::<String>(),
         guest.kind.path_segment(),
         guest.vmid,
-        query.finish()
+        query.as_str()
     ));
     let mut request = uri
         .as_str()

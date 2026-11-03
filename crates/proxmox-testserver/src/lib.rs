@@ -92,6 +92,10 @@ pub struct Script {
     pub ignore_shutdown: bool,
     /// A reboot cuts the guest's console WebSockets (containers do).
     pub drop_ws_on_reboot: bool,
+    /// A reboot's task ends at once, but the guest then reports stopped (and
+    /// its console is cut) for this long before it runs again, as a real
+    /// reboot is a shutdown plus a start. Zero: the reboot is instant.
+    pub reboot_stopped_gap: Duration,
     /// `vncproxy` leaves out `password`, like a release before it was added.
     pub omit_password: bool,
     /// Power tasks end with this exit status instead of `OK` and change
@@ -936,6 +940,7 @@ impl Job {
         let exit = self.script.task_exit_status.clone();
         if exit.is_none() {
             let mut stopped = false;
+            let mut gap = false;
             {
                 let mut guests = lock(&state.guests);
                 if let Some(g) = guests
@@ -943,6 +948,11 @@ impl Job {
                     .find(|g| g.vmid == self.vmid && g.kind == self.kind)
                 {
                     match self.action.as_str() {
+                        "reboot" if !self.script.reboot_stopped_gap.is_zero() => {
+                            g.power = Power::Stopped;
+                            stopped = true;
+                            gap = true;
+                        }
                         "start" | "reboot" | "reset" => {
                             g.power = Power::Running;
                             g.restart();
@@ -956,6 +966,22 @@ impl Job {
             }
             if stopped || (self.action == "reboot" && self.script.drop_ws_on_reboot) {
                 state.drop_sockets(self.kind, self.vmid);
+            }
+            if gap {
+                let state = state.clone();
+                let (kind, vmid, wait) = (self.kind, self.vmid, self.script.reboot_stopped_gap);
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    if let Some(g) = lock(&state.guests)
+                        .iter_mut()
+                        .find(|g| g.vmid == vmid && g.kind == kind)
+                    {
+                        if g.power == Power::Stopped {
+                            g.power = Power::Running;
+                            g.restart();
+                        }
+                    }
+                });
             }
         }
         if let Some(t) = lock(&state.tasks).get_mut(&self.upid) {

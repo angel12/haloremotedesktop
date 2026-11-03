@@ -1667,9 +1667,11 @@ name = "halo-session"
 version = "0.1.0"
 dependencies = [
  "halo-framebuffer",
+ "halo-proto-proxmox",
  "halo-proto-rdp",
  "halo-proto-ssh",
  "halo-proto-vnc",
+ "halo-proxmox-testserver",
  "halo-rdp-testserver",
  "halo-ssh-testserver",
  "halo-vnc-testserver",
