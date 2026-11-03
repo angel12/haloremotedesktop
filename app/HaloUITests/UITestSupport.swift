@@ -77,6 +77,26 @@ extension XCUIElement {
         return label
     }
 
+    #if os(macOS)
+    /// Whether this list draws a selection highlight behind `label`'s row: the row's
+    /// padding just above the label differs from the list's background at its left edge.
+    func drawsHighlight(at label: XCUIElement) -> Bool {
+        guard let image = screenshot().image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data)
+        else { return false }
+        let scale = CGFloat(image.width) / frame.width
+        func brightness(_ point: CGPoint) -> CGFloat {
+            let x = Int((point.x - frame.minX) * scale), y = Int((point.y - frame.minY) * scale)
+            let i = y * image.bytesPerRow + x * image.bitsPerPixel / 8
+            return (CGFloat(bytes[i]) + CGFloat(bytes[i + 1]) + CGFloat(bytes[i + 2])) / (3 * 255)
+        }
+        let y = label.frame.minY - 4
+        let row = brightness(CGPoint(x: label.frame.minX + 4, y: y))
+        let background = brightness(CGPoint(x: frame.minX + 2, y: y))
+        return abs(row - background) > 0.04
+    }
+    #endif
+
     /// Swipes up (lazy forms only materialise visible rows) until the element exists and is hittable.
     func scrollIntoView(in app: XCUIApplication, maxSwipes: Int = 6) {
         var n = 0

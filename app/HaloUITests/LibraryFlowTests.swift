@@ -134,5 +134,33 @@ final class LibraryFlowTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["tab-alpha"].waitForExistence(timeout: 5),
                       "double-click opens a tab")
     }
+
+    /// A computer added to a new folder inside another folder doesn't stay drawn as
+    /// selected once the folder is clicked. The outline's accessibility selection was
+    /// right all along, so this reads the row's pixels.
+    @MainActor
+    func testSidebarSelectionAfterAddingIntoFolder() throws {
+        let app = XCUIApplication.freshUnlocked()
+        let showSidebar = app.toolbars.buttons["Show Sidebar"]
+        if showSidebar.exists { showSidebar.click() }
+        let sidebar = app.outlines.firstMatch
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 5), app.debugDescription)
+
+        app.addFolder("Office")
+        app.addFolder("Servers")
+        app.addComputer("adfs", address: "10.0.0.3")
+        let summary = app.staticTexts["summaryName"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        XCTAssertEqual(summary.text, "adfs", "the new computer is selected")
+
+        sidebar.staticTexts["Servers"].click()
+        XCTAssertEqual(summary.text, "Servers", "clicking the folder selects it")
+        let shot = XCTAttachment(screenshot: sidebar.screenshot())
+        shot.lifetime = .keepAlways
+        add(shot)
+        XCTAssertFalse(sidebar.drawsHighlight(at: sidebar.staticTexts["adfs"]),
+                       "the computer's row is no longer highlighted")
+        XCTAssertTrue(sidebar.drawsHighlight(at: sidebar.staticTexts["Servers"]), "the folder's row is")
+    }
     #endif
 }
