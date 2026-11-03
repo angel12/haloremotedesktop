@@ -1,0 +1,275 @@
+# Halo Proxmox Console — Design
+
+**Status:** Design approved, 2026-11-03
+**Parent spec:** `docs/superpowers/specs/2026-10-20-halo-remote-desktop-design.md`. This adds a fifth connection type after the parent's build steps.
+**Builds on:**
+- the VNC and Screen Sharing milestone (`2026-10-23-halo-vnc-screen-sharing-design.md`, plans D1–D3): `proto-vnc`, the framebuffer, `MetalSessionView`, the input model, clipboard sync, graphical tabs and the session toolbar;
+- the RDP milestone (`2026-10-27-halo-rdp-design.md`, plans E1–E3): `PinnedCert`, the certificate prompt, and the record-then-decide TLS verifier;
+- the SSH milestone: the session layer, the pulled event stream, prompts and reconnects.
+
+## 1. Goal and scope
+
+The goal is to open a **Proxmox VE guest's console** — a QEMU VM or an LXC container — in a Halo graphical tab, the way the Proxmox web UI's noVNC console does, and to **power-manage** that guest from the tab.
+
+Proxmox's console is ordinary RFB carried in binary WebSocket frames over the Proxmox API's TLS port (8006). Halo makes the same API calls the browser does, then runs its existing VNC client over the WebSocket.
+
+**In scope**
+- A new `halo-tls` crate holding the certificate code moved out of `proto-rdp` (§3).
+- `proto-vnc` running over any byte stream, not only TCP (§4).
+- A new `proto-proxmox` crate: TLS, a small API client, and the WebSocket stream (§5).
+- `Protocol::Proxmox` and its settings in `core-model` (§6).
+- `ProxmoxDriver` in `session`, the start prompt, power commands, and the "guest is off" state (§7).
+- FFI: opening a Proxmox tab, listing guests for the picker, power actions (§7).
+- App: the inspector's guest row and picker, the toolbar's power menu, and the off screen (§8).
+- `proxmox-testserver` with its `test-pved` binary, the tests, and a manual checklist (§10).
+
+**Out of scope**
+- Signing in with a user name and password (and so two-factor login). API tokens only.
+- SPICE, and the xterm.js serial terminal (`termproxy`).
+- Power actions from the sidebar without an open console.
+- Importing a whole cluster as a folder of computers.
+- Snapshots, migration, backups, hardware changes, suspend/resume.
+- Proxmox Backup Server and Proxmox Mail Gateway.
+
+**Decisions**
+
+| Topic | Decision |
+|---|---|
+| Architecture | Approach A: `proto-proxmox` produces a byte stream over the WebSocket, and `proto-vnc` runs over it. No loopback bridge, no web view. |
+| Sign-in | API tokens only, saved as an ordinary password credential: user name = token ID (`root@pam!halo`), password = token secret. Sent as `Authorization: PVEAPIToken=<id>=<secret>`. |
+| Guests | VMs (`qemu`) and containers (`lxc`). The API paths differ only in that segment. |
+| Choosing a guest | A picker in the inspector lists the cluster's guests (`/cluster/resources`); node, VM ID and type can also be typed. |
+| Trust | TLS throughout. A certificate the OS trusts is accepted silently; otherwise `PinnedCert` and RDP's certificate prompt. No "not encrypted" acknowledgement. |
+| Inner VNC sign-in | Security type 2 with the password from `vncproxy`'s `generate-password=1`. Confirmed against a real server first in G1 (§11). |
+| Stopped guest on connect | Ask "*name* is stopped. Start it?"; on Start, start it and wait until it runs. A reconnect never asks. |
+| Power controls | A power menu in the session toolbar: Reboot, Shut Down, Reset (VMs only), Stop, and Start when off. Each one asks first. Toolbar only. |
+| After Shut Down or Stop | The tab shows "*name* is off" with Start and Close, and doesn't retry. |
+| Tests | An in-process fake `pveproxy` bridging to `vnc-testserver`, `test-pved` on 127.0.0.1:8007 for UI tests, and a manual checklist against a real server. |
+| Delivery | Plans **G1** (Rust) and **G2** (Swift). See §11. |
+
+## 2. Repository layout
+
+```
+crates/tls/                    NEW halo-tls (moved from proto-rdp, behaviour unchanged)
+  src/cert.rs                  CertInfo, fingerprint, system_trust, name matching, server_name
+  src/recorder.rs              Recorder verifier, Presented, `within` (OS-trust time limit)
+crates/proto-rdp               depends on halo-tls; keeps its RDP-specific upgrade in tls.rs
+crates/proto-vnc               connect_stream() over any stream; connect() opens TCP and calls it
+crates/proto-proxmox/          NEW halo-proto-proxmox
+  src/tls.rs                   TLS to host:port; the first open yields CertInfo for the trust
+                               decision; later opens must present the accepted fingerprint
+  src/api.rs                   hyper 1 http1 client, one request per connection: guest_status,
+                               power, vncproxy, list_guests
+  src/ws.rs                    WebSocket upgrade (tokio-tungstenite over our TLS stream) and
+                               WsStream: AsyncRead + AsyncWrite over binary frames
+  src/token.rs                 ApiToken (id + secret; Debug hides the secret), header value
+  src/error.rs                 ProxmoxError
+crates/proxmox-testserver/     NEW fake pveproxy for tests; bin `test-pved`
+crates/core-model, core-store  Protocol::Proxmox, ProxmoxSettings, ProxmoxGuest, Defaults.proxmox
+crates/session/src/proxmox.rs  ProxmoxDriver, power commands, the guest-off state
+crates/ffi                     Proxmox in open_graphical; list_proxmox_guests; power; StartGuest prompt
+app/Halo/Inspector/            Proxmox section: guest row, Choose…, typed fields
+app/Halo/Graphics/             SessionToolbar power menu; the off overlay
+```
+
+## 3. `halo-tls`
+
+`proto-rdp/src/cert.rs` and the shared part of `proto-rdp/src/tls.rs` — the `Recorder` verifier (accepts any chain, keeps it, still checks the handshake signature against the certificate's key), `Presented`, `within` and `SYSTEM_TRUST_LIMIT` — move to `crates/tls` unchanged, along with their tests. `CertInfo::parse` returns a `halo_tls::Error`, which `proto-rdp` maps into `RdpError::Protocol` as it does now. `CertInfo.public_key` stays (CredSSP needs it; Proxmox ignores it).
+
+The rule stays: ring by name, no aws-lc or OpenSSL in the app (`cargo tree -p halo-ffi -e normal` has none).
+
+## 4. `proto-vnc` over any stream
+
+- A trait alias `VncStream: AsyncRead + AsyncWrite + Unpin + Send + 'static`, with a blanket impl.
+- `Handshake` and `Authed` hold `Box<dyn VncStream>` instead of `TcpStream`.
+- `connect_stream(stream, timeout) -> Result<Handshake, VncError>` runs the RFB 3.8 greeting and reads the offered security types.
+- `connect(params)` resolves, opens TCP, sets nodelay and keepalive as now, then calls `connect_stream`.
+- `into_split()` becomes `tokio::io::split()`; `read_loop`, `write_loop`, `read_body_len`, `read_body` and `skip` take `ReadHalf` / `WriteHalf`.
+
+Nothing else in the client changes. VNC and Screen Sharing behave exactly as before, and every existing test passes unchanged.
+
+## 5. `proto-proxmox`
+
+### 5.1 TLS
+
+`open(host, port, timeout, expect: Option<&str>) -> Result<(TlsStream, CertInfo), ProxmoxError>`
+- connects TCP (nodelay, keepalive), then TLS with `halo_tls::Recorder`, SNI from `server_name(host)`, ALPN `http/1.1`;
+- returns the leaf's `CertInfo` so the driver can decide trust *after* the handshake and before anything is sent;
+- with `expect` set (a fingerprint already accepted in this connect), a different leaf fails with `ProxmoxError::CertChanged` and nothing is sent.
+
+### 5.2 API
+
+`Api { host, port, token, accepted_sha256 }`. Every call opens a fresh TLS connection (with `expect`), sends one HTTP/1.1 request through `hyper::client::conn::http1`, and reads a JSON body capped at 4 MiB. Paths are under `/api2/json`; `{type}` is `qemu` or `lxc`.
+
+| Call | Request | Returns |
+|---|---|---|
+| `guest_status` | `GET /nodes/{node}/{type}/{vmid}/status/current` | `GuestStatus { status: Running\|Stopped\|Paused\|Other(String), name, uptime_secs }` |
+| `power(action)` | `POST /nodes/{node}/{type}/{vmid}/status/{start\|reboot\|shutdown\|reset\|stop}` | the task's UPID |
+| `task_status` | `GET /nodes/{node}/tasks/{upid}/status` | `Running` or `Stopped { exitstatus }` |
+| `vncproxy` | `POST /nodes/{node}/{type}/{vmid}/vncproxy` with `websocket=1`, `generate-password=1` | `VncProxy { port, ticket, password }` (ticket and password zeroized on drop) |
+| `list_guests` | `GET /cluster/resources?type=vm` | `Vec<GuestSummary { node, vmid, kind, name, status }>`, templates left out |
+
+HTTP errors map to `ProxmoxError`: 401 → `Unauthorized`, 403 → `Forbidden(message)`, 404 or a "no such VM/node" message → `NoSuchGuest`, 5xx → `Server(message)`. The message comes from Proxmox's JSON (`message`, or the `errors` map flattened), trimmed to 200 characters.
+
+### 5.3 WebSocket
+
+`connect_console(api, guest, proxy) -> Result<WsStream, ProxmoxError>`
+- opens a new TLS connection with `expect`;
+- upgrades with `tokio_tungstenite::client_async_with_config` to `wss://{host}:{port}/api2/json/nodes/{node}/{type}/{vmid}/vncwebsocket?port={port}&vncticket={ticket}` (ticket percent-encoded), sending the token header and `Sec-WebSocket-Protocol: binary`;
+- limits frames to 64 MiB, matching `proto-vnc`'s `MAX_BODY`.
+
+`WsStream` implements `AsyncRead + AsyncWrite`: reads drain binary frames (text frames are a protocol error), pings are answered, a close frame ends the stream as EOF, and each write becomes one binary frame. `proto-vnc` sees an ordinary byte stream.
+
+Steps 4 and 5 of §7.1 run back-to-back, because the ticket is single-use and expires after about 10 seconds.
+
+## 6. Model
+
+```rust
+pub enum Protocol { Rdp, Ssh, Vnc, ScreenSharing, Proxmox }      // default port 8006
+
+pub enum GuestKind { Qemu, Lxc }
+
+pub struct ProxmoxGuest {
+    pub node: String,
+    pub vmid: u32,
+    pub kind: GuestKind,
+    /// Display only, from the picker: "web-01 (104)".
+    pub name: Option<String>,
+}
+
+pub struct ProxmoxSettings {
+    /// Which guest; per computer, never inherited. None until one is chosen.
+    pub guest: Option<ProxmoxGuest>,
+    /// The console's display settings, inherited as VNC's are.
+    pub console: VncSettings,
+}
+
+// Defaults gains (with #[serde(default)], since older records lack it):
+pub proxmox: ProtocolDefaults<VncSettings>,
+```
+
+- Folders hand down the credential, port and console settings; the guest lives only on the computer. A "Proxmox" folder holding the token, with a computer per guest, is the expected setup.
+- `resolve.rs` resolves `console` with `resolve_vnc`. `EffectiveSettings::Proxmox` carries the guest and the effective VNC settings.
+- `PinnedCert.protocol` is `Protocol::Proxmox` for these pins.
+- Sync: an older Halo can't decode a `Proxmox` endpoint. G1 bumps `SCHEMA_VERSION`, so an older app on another device keeps such records untouched and read-only, the way `core-store` already handles records from a newer app.
+- The inspector's protocol name is "Proxmox Console".
+
+## 7. Session and FFI
+
+### 7.1 Connecting (`ProxmoxDriver::connect`)
+
+1. **Connecting.** `open()` to `host:port`. If the chain is trusted by the system (within `SYSTEM_TRUST_LIMIT`) and names the host, accept it. Otherwise match against `PinnedCert`: a match is accepted; a new or changed certificate drops the connection and asks with the certificate prompt (`CertificateKind::New` / `Changed`), as RDP does. On accept the pin is saved. A reconnect never prompts: an unpinned or changed certificate fails with `TrustRejected` / `HostKeyChanged`.
+2. **Authenticating.** `guest_status`. On `Unauthorized`, ask for credentials with a new `CredentialPromptKind::ApiToken { id_hint }`, which the app shows with "Token ID" and "Secret" fields and the saved token ID as the hint, and retry, using VNC's loop: typed credentials are remembered for the session and can be saved; a reconnect never prompts. `Forbidden` ends with "The token can't open this console (needs VM.Console)." `NoSuchGuest` ends with "No guest 104 on pve2." No guest set ends with "Choose a guest in the inspector first."
+3. **Stopped guest.** If the status is Stopped, a first connect asks with the new prompt `StartGuest { name }` → bool. On Start: `power(Start)`, then poll `guest_status` every second until Running (at most 60 s; otherwise "web-01 didn't start in time"). On Cancel: `Cancelled`. A reconnect doesn't ask; it ends in the off state (§7.3). Paused guests are connected as they are; the console shows the paused screen.
+4. **`vncproxy`.**
+5. **`connect_console`.**
+6. **VNC.** `proto_vnc::connect_stream(ws)`; require security type 2 and `auth_vnc(password)`. If the server offers only VeNCrypt (19), fail with `Unsupported("VeNCrypt")`. Then the existing VNC init, encodings and update loop.
+7. **Connected.** The driver returns the same `VncSessionReader` / `VncSessionWriter` as `VncDriver`, so the graphical session, framebuffer, input, clipboard and resize don't change.
+
+Every attempt, reconnects included, repeats steps 1–6: tickets are single-use. No connection is held open across a prompt.
+
+### 7.2 Power actions
+
+A new `SessionCommand::Power(PowerAction)`, where `PowerAction` is `Start | Reboot | Shutdown | Reset | Stop`. The driver runs it as a one-off API call with the session's accepted fingerprint and token, so it never prompts.
+- `Reset` on a container is refused before any call (the app hides it).
+- The driver polls `task_status` (every second, up to 2 minutes for Shutdown, 30 s otherwise). A failed task or API error becomes a `SessionEvent::Notice`: a 403 reads "This token can't power-manage web-01 (needs VM.PowerMgmt)". A Shutdown still running after 2 minutes reads "web-01 is still running. It may be ignoring the shutdown request; Stop turns it off."
+- A new `SessionEvent::GuestStatus { status, uptime_secs }` is sent on connect and after each action, for the menu's header.
+
+### 7.3 Reboot, reset and the off state
+
+- **Reboot / Reset:** QEMU's VNC server usually survives, so the console just redraws. If the WebSocket drops (as container consoles do), the normal reconnect loop opens a new console.
+- **Shut Down / Stop** (or any reconnect that finds the guest Stopped): the session moves to a new `SessionState::GuestOff`, which doesn't retry. The app shows the off screen. `SessionCommand::Power(Start)` from that state starts the guest, waits as in §7.1 step 3, then connects as a reconnect would (no prompts).
+- An intentional Shut Down marks the driver so the drop that follows goes straight to `GuestOff` rather than to "Reconnecting".
+
+### 7.4 FFI
+
+- `open_graphical` accepts Proxmox endpoints (same `GraphicalSession` object as VNC and RDP).
+- `GraphicalSession::power(action)`.
+- `list_proxmox_guests(endpoint_id) -> Vec<GuestSummary>` for the picker. It runs §7.1 steps 1–2 (trust, then token) with the same prompt objects a session uses, so the app answers them with the same prompt sheet, then makes one `list_guests` call. A pin or typed token accepted here is saved exactly as a connect would save it.
+- The new prompt (`StartGuest`), event (`GuestStatus`) and state (`GuestOff`) are added to the Swift API record, `docs/superpowers/plans/<G1 date>-halo-ffi-proxmox-swift-api.txt` (dated when G1 is written, like the others).
+
+## 8. App
+
+**Inspector.** "Proxmox Console" appears in the protocol picker. Its section has host, port (8006), credential, then a **Guest** row showing "web-01 · VM 104 on pve2" (or "None chosen") with **Choose…**. The picker is a searchable list of name, ID, node, VM/CT and a running dot. Picking one saves the guest. An **Advanced** disclosure has typed node, VM ID and type fields. Console settings are VNC's. The credential editor shows "Token ID (user@realm!name)" and "Secret" labels when the credential is used by a Proxmox connection, with a link to the setup help.
+
+**Session.** The existing graphical tab, Metal view, keys bar and toolbar.
+
+**Power menu** (`SessionToolbar`, Proxmox tabs only). The header shows the state ("Running · up 3 d").
+
+| Item | VM | Container | Confirmation |
+|---|---|---|---|
+| Reboot | ✓ | ✓ | "Reboot web-01?" (asks the guest OS) |
+| Shut Down | ✓ | ✓ | "Shut down web-01?" (asks the guest OS) |
+| Reset | ✓ | hidden | "Reset web-01? This is like pressing the reset button; unsaved work is lost." Destructive style. |
+| Stop | ✓ | ✓ | "Stop web-01? This is like pulling the power cord." Destructive style. |
+
+Cancel is the default button in each confirmation. Start appears in the menu only when the guest is off.
+
+**Off screen.** "*name* is off", with **Start** (primary) and **Close**. While starting: "Starting web-01…".
+
+**Start prompt.** A sheet: "web-01 is stopped", with **Start** and **Cancel**.
+
+**Setup help.** A short help page: create a token under Datacenter → Permissions → API Tokens, and give it `VM.Console`, `VM.Audit` and `VM.PowerMgmt` on `/vms` (or per guest) — either with privilege separation off, or by granting those to the token itself.
+
+## 9. Errors
+
+| Cause | `ConnectError` / shown |
+|---|---|
+| DNS, refused, timeout, unreachable, lost | `Network(…)`, as now |
+| Certificate rejected / changed on reconnect | `TrustRejected` / `HostKeyChanged`, RDP's wording with "server" for "computer" |
+| 401 after prompts, or on a reconnect | `AuthFailed("The API token was rejected.")` |
+| 403 | `AuthFailed("The token can't open this console (needs VM.Console).")` |
+| Guest not found | `Internal` worded "No guest 104 on pve2." |
+| Start timed out | `Internal` worded "web-01 didn't start in time." |
+| VeNCrypt only | `Unsupported("VeNCrypt")` |
+| Other API errors | `Internal(server_message(...))` |
+| WebSocket closed during the handshake | `Network(Lost)` |
+
+Token secrets, tickets and generated passwords never appear in errors, logs or `Debug` output.
+
+## 10. Testing
+
+**`proxmox-testserver`** (never shipped):
+- TLS from an `rcgen` self-signed certificate that can be rotated, ring by name;
+- a hyper server answering `status/current`, the five power actions, `tasks/{upid}/status`, `vncproxy` and `/cluster/resources` from in-memory guests (VMs and containers), checking the token header (401 / 403 by token);
+- `vncwebsocket` checking the ticket, port and token, then bridging binary frames to an in-process `vnc-testserver` requiring the generated password;
+- hooks to fail any step, delay a start, ignore a shutdown, drop the WebSocket on reboot (container behaviour), and offer only VeNCrypt;
+- `test-pved --port 8007` for UI tests, with a log on 8008 the UI tests read, as `test-vncd` does.
+
+**Rust tests:**
+- `halo-tls`: RDP's certificate tests, moved.
+- `proto-vnc`: all existing tests over TCP, plus a handshake over `tokio::io::duplex`.
+- `proto-proxmox`: `WsStream` framing (split frames, pings, close, text frame rejected); API parsing against JSON fixtures captured from a real PVE server in G1; error mapping; the token header; `ApiToken`'s `Debug` hides the secret.
+- `session`: first connect asks for the certificate, then connects; a changed certificate on reconnect fails; a wrong token prompts, and a reconnect never prompts; stopped → Start prompt → started → connected; Cancel ends it; Reboot redraws; a container's dropped console reconnects; Shut Down → `GuestOff` → Start → connected; a Shutdown ignored for 2 minutes sends the notice (time paused); Reset on a container is refused; 403 on a power action is a notice.
+- `ffi`: open, power and `list_proxmox_guests` against the test server.
+
+**Swift UI tests** against `test-pved`: choose a guest in the picker, connect and see pixels, each power action's confirmation, the off screen and Start.
+
+**CI** builds and starts `test-pved` next to `test-sshd`, `test-vncd` and `test-rdpd`.
+
+**Manual checklist** (`docs/superpowers/<G2 date>-proxmox-manual-checklist.md`) against a real Proxmox VE: a VM and a container; a self-signed and a Let's Encrypt certificate; a token with and without `VM.PowerMgmt`; each power action; a guest rebooting from inside; iPad and iPhone touch input; a cluster address that forwards to another node.
+
+## 11. Delivery
+
+- **G1 (Rust):**
+  - first, with the user present, capturing a real `vncproxy` / `vncwebsocket` handshake and the API JSON fixtures from the user's Proxmox server, to confirm the inner security type (§12). The token comes from `~/.config/halo-spikes/.env` and is never typed or printed;
+  - `halo-tls`;
+  - `proto-vnc` over any stream;
+  - `proto-proxmox`;
+  - `proxmox-testserver` and `test-pved`;
+  - the model, `SCHEMA_VERSION` and storage;
+  - `ProxmoxDriver`, power commands and `GuestOff`;
+  - the FFI and the Swift API record;
+  - building and starting `test-pved` in CI.
+- **G2 (Swift):**
+  - the inspector section, guest picker and credential labels;
+  - Proxmox tabs, the start prompt, the power menu and the off screen;
+  - setup help;
+  - UI tests and the manual checklist.
+
+## 12. Risks
+
+- **The inner VNC sign-in.** Current Proxmox VE is expected to offer VNC authentication with the `generate-password` password over the WebSocket; older releases used VeNCrypt with the ticket as the password. G1's capture settles this first. If it's VeNCrypt, G1 adds VeNCrypt's Plain sub-type over the already-encrypted WebSocket (no inner TLS) before anything else.
+- **Container consoles** may not support ExtendedDesktopSize, so "Resize remote to window" has no effect there, as with other VNC servers.
+- **Ticket lifetime** is about 10 seconds, so `vncproxy` and the WebSocket run back-to-back with every prompt before them. A slow network could still miss it; the error then reads as a lost connection and the reconnect loop retries with a new ticket.
+- **Cluster forwarding.** A WebSocket opened on one node for a guest on another relies on `pveproxy` forwarding it. The manual checklist covers it.
