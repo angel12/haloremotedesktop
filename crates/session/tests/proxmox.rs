@@ -936,20 +936,32 @@ async fn a_slow_reboot_keeps_the_restart_window() {
     connected(&s.h).await;
     s.h.power(PowerAction::Reboot);
     let mut noticed = false;
-    let mut reconnecting = false;
+    // As in the gap test: a reconnect saw the guest stopped, then retried.
+    let mut attempts = 0;
+    let mut stopped_in_reconnect = false;
+    let mut retried_after_stop = false;
     loop {
         match next_interesting(&s.h, "the slow reboot and reconnect").await {
             SessionEvent::Notice { message } => {
                 assert_eq!(message, "web-01 is taking too long to reboot.");
                 noticed = true;
             }
-            SessionEvent::State(SessionState::Reconnecting { .. }) => reconnecting = true,
+            SessionEvent::State(SessionState::Reconnecting { .. }) => {
+                attempts += 1;
+                if stopped_in_reconnect {
+                    retried_after_stop = true;
+                }
+            }
+            SessionEvent::GuestStatus {
+                state: GuestPower::Stopped,
+                ..
+            } if attempts > 0 => stopped_in_reconnect = true,
             SessionEvent::State(SessionState::Connected) => break,
             SessionEvent::State(SessionState::GuestOff) => panic!("went off after a slow reboot"),
             SessionEvent::Closed(reason) => panic!("closed: {reason:?}"),
             _ => {}
         }
     }
-    assert!(noticed && reconnecting);
+    assert!(noticed && stopped_in_reconnect && retried_after_stop);
     assert_eq!(server.power(VM_RUNNING), Some(Power::Running));
 }
