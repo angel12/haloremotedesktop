@@ -806,23 +806,32 @@ async fn a_reconnect_in_the_gap_of_our_own_reboot_retries_instead_of_going_off()
     s.h.power(PowerAction::Reboot);
     // The guest shows stopped for a while and its console is cut: the first
     // reconnect lands in the gap and must not give up.
-    let mut reconnecting = false;
-    let mut saw_stopped = false;
+    // Ordered proof that a reconnect landed in the gap: a reconnect attempt
+    // (Reconnecting) saw the guest stopped, and then retried (Reconnecting
+    // again) before it connected. The stop reported before the first
+    // Reconnecting is the reboot's own result, so it doesn't count.
+    let mut attempts = 0;
+    let mut stopped_in_reconnect = false;
+    let mut retried_after_stop = false;
     loop {
         match next_interesting(&s.h, "the reconnect").await {
-            SessionEvent::State(SessionState::Reconnecting { .. }) => reconnecting = true,
+            SessionEvent::State(SessionState::Reconnecting { .. }) => {
+                attempts += 1;
+                if stopped_in_reconnect {
+                    retried_after_stop = true;
+                }
+            }
             SessionEvent::GuestStatus {
                 state: GuestPower::Stopped,
                 ..
-            } => saw_stopped = true,
+            } if attempts > 0 => stopped_in_reconnect = true,
             SessionEvent::State(SessionState::Connected) => break,
             SessionEvent::State(SessionState::GuestOff) => panic!("went off mid-reboot"),
             SessionEvent::Closed(reason) => panic!("closed: {reason:?}"),
             _ => {}
         }
     }
-    // The reconnect really landed in the gap: it saw the guest stopped and retried.
-    assert!(reconnecting || saw_stopped);
+    assert!(stopped_in_reconnect && retried_after_stop);
     assert_eq!(server.power(VM_RUNNING), Some(Power::Running));
 }
 
@@ -857,24 +866,49 @@ async fn a_guest_stopped_from_outside_still_goes_off_even_after_an_old_reboot() 
 
 #[tokio::test]
 async fn a_shutdown_ends_the_restart_window() {
-    let (server, env) = trusted(Script::default(), VM_RUNNING, GuestKind::Qemu, good_token()).await;
-    let s = open(&env);
+    // A slow reboot keeps its window open (its task is still running). Then a
+    // shutdown the guest ignores is slow too, so the guest stays running and
+    // the window must still be open until the shutdown ends it.
+    let script = Script {
+        power_delay: Duration::from_millis(500),
+        ignore_shutdown: true,
+        ..Script::default()
+    };
+    let (server, env) = trusted(script, VM_RUNNING, GuestKind::Qemu, good_token()).await;
+    // A long grace, so a window that survives the shutdown keeps the session
+    // retrying well past the point where this test has judged it.
+    let s = open_with(
+        &env,
+        ProxmoxLimits {
+            other: Duration::from_millis(150),
+            restart_grace: Duration::from_secs(3),
+            ..QUICK
+        },
+    );
     connected(&s.h).await;
     s.h.power(PowerAction::Reboot);
-    assert!(matches!(
-        next_interesting(&s.h, "the status after the reboot").await,
-        SessionEvent::GuestStatus { .. }
-    ));
+    assert_eq!(notice(&s.h).await, "web-01 is taking too long to reboot.");
     s.h.power(PowerAction::Shutdown);
-    wait_for_state(&s.h, SessionState::GuestOff).await;
-    assert_eq!(server.power(VM_RUNNING), Some(Power::Stopped));
+    assert_eq!(
+        notice(&s.h).await,
+        "web-01 is still running. It may be ignoring the shutdown request; Stop turns it off."
+    );
+    assert_eq!(server.power(VM_RUNNING), Some(Power::Running));
 
-    // Started again, then stopped from outside: no reboot explains this stop,
-    // so the reconnect goes off rather than retrying.
-    s.h.power(PowerAction::Start);
-    wait_for_state(&s.h, SessionState::Connected).await;
+    // Stopped from outside, console cut. The shutdown ended the window, so the
+    // reconnect finds the guest off and goes off at once: one retry at most.
     server.set_power(VM_RUNNING, Power::Stopped);
-    wait_for_state(&s.h, SessionState::GuestOff).await;
+    let mut attempts = 0;
+    loop {
+        match next_interesting(&s.h, "the off state").await {
+            SessionEvent::State(SessionState::Reconnecting { .. }) => attempts += 1,
+            SessionEvent::State(SessionState::GuestOff) => break,
+            SessionEvent::State(SessionState::Connected) => panic!("connected to a stopped guest"),
+            SessionEvent::Closed(reason) => panic!("closed: {reason:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(attempts, 1, "retried a stop that no restart explains");
     // Off: no retries.
     let before = server.requests().len();
     tokio::time::sleep(Duration::from_millis(300)).await;
