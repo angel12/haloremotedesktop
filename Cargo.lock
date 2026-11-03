@@ -1549,9 +1549,19 @@ dependencies = [
 name = "halo-proto-proxmox"
 version = "0.1.0"
 dependencies = [
+ "form_urlencoded",
  "futures-util",
+ "halo-framebuffer",
+ "halo-proto-vnc",
+ "halo-proxmox-testserver",
+ "halo-tls",
+ "halo-vnc-testserver",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",

@@ -7,10 +7,18 @@ use std::task::{Context, Poll};
 
 use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message};
-use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::{client_async_with_config, WebSocketStream};
+use zeroize::Zeroizing;
+
+use crate::api::Api;
+use crate::model::{GuestRef, VncProxy};
+use crate::tls::TlsStream;
+use crate::ProxmoxError;
 
 /// Largest WebSocket message or frame accepted, matching `proto-vnc`'s `MAX_BODY`.
 pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
@@ -160,6 +168,67 @@ where
 /// A WebSocket error while writing: a closed connection is a broken pipe.
 fn to_io_write(e: WsError) -> io::Error {
     to_io(e).unwrap_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+}
+
+/// Opens the console of `guest` with the ticket from `Api::vncproxy`: a new
+/// TLS connection (it must present the accepted certificate), upgraded to a
+/// WebSocket with the `binary` subprotocol. The ticket is single-use and
+/// short-lived, so call this right after `vncproxy`.
+pub async fn connect_console(
+    api: &Api,
+    guest: &GuestRef,
+    proxy: &VncProxy,
+) -> Result<WsStream<TlsStream>, ProxmoxError> {
+    let tls = api.connect().await?;
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.append_pair("port", &proxy.port.to_string());
+    query.append_pair("vncticket", proxy.ticket.as_str());
+    let host = api.host();
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    // The ticket is in the URL, so the URL is never put in an error or a log.
+    let uri = Zeroizing::new(format!(
+        "wss://{host}:{}/api2/json/nodes/{}/{}/{}/vncwebsocket?{}",
+        api.port(),
+        form_urlencoded::byte_serialize(guest.node.as_bytes()).collect::<String>(),
+        guest.kind.path_segment(),
+        guest.vmid,
+        query.finish()
+    ));
+    let mut request = uri
+        .as_str()
+        .into_client_request()
+        .map_err(|_| ProxmoxError::Protocol("bad console address".into()))?;
+    let mut auth = HeaderValue::from_str(api.token().header_value().as_str())
+        .map_err(|_| ProxmoxError::Protocol("the API token isn't valid in a header".into()))?;
+    auth.set_sensitive(true);
+    let headers = request.headers_mut();
+    headers.insert("authorization", auth);
+    headers.insert("sec-websocket-protocol", HeaderValue::from_static("binary"));
+    let (ws, _) = tokio::time::timeout(
+        api.timeout(),
+        client_async_with_config(request, tls, Some(config())),
+    )
+    .await
+    .map_err(|_| ProxmoxError::Timeout)?
+    .map_err(upgrade_error)?;
+    Ok(WsStream::new(ws))
+}
+
+/// A failed upgrade: Proxmox's HTTP answer if it gave one, else the connection.
+fn upgrade_error(e: WsError) -> ProxmoxError {
+    match e {
+        WsError::Http(reply) => {
+            let body = reply.body().as_deref().unwrap_or_default();
+            ProxmoxError::from_http(reply.status().as_u16(), body)
+        }
+        WsError::Io(e) => e.into(),
+        WsError::ConnectionClosed | WsError::AlreadyClosed => ProxmoxError::Lost,
+        _ => ProxmoxError::Protocol("the console upgrade failed".into()),
+    }
 }
 
 #[cfg(test)]
