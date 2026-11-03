@@ -1551,6 +1551,7 @@ version = "0.1.0"
 dependencies = [
  "halo-framebuffer",
  "halo-rdp-testserver",
+ "halo-tls",
  "ironrdp-cliprdr 0.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "ironrdp-connector 0.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "ironrdp-core 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -1563,14 +1564,11 @@ dependencies = [
  "ironrdp-session",
  "ironrdp-svc 0.9.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "ironrdp-tokio 0.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "rcgen",
- "rustls-platform-verifier",
  "sha2 0.10.9",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
- "x509-cert 0.2.5",
  "zeroize",
 ]
 
@@ -1645,6 +1643,19 @@ dependencies = [
  "russh",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "halo-tls"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustls-platform-verifier",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]

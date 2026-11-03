@@ -34,13 +34,12 @@ use tokio::time::{timeout_at, Instant};
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use zeroize::Zeroizing;
 
-use crate::cert::{system_trust, CertInfo};
 use crate::clipboard::{ClipBackend, ClipEvent};
 use crate::display::DisplayRequest;
 use crate::error::RdpError;
 use crate::session::ReconnectCookie;
 use crate::sound::{AudioQueue, Speaker};
-use crate::tls::{upgrade, within, Presented, TlsStream, SYSTEM_TRUST_LIMIT};
+use halo_tls::{system_trust, within, CertInfo, Presented, TlsStream, SYSTEM_TRUST_LIMIT};
 
 /// A user name, domain and password for NLA or automatic sign-in.
 #[derive(Clone, PartialEq, Eq)]
@@ -332,9 +331,11 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
     .map_err(|_| RdpError::Timeout)?
     .map_err(from_connector)?;
     let (tcp, leftover) = framed.into_inner();
-    let (tls, certificate, presented) = timeout_at(deadline, upgrade(tcp, &params.host))
+    // RDP's TLS carries CredSSP, which needs no ALPN.
+    let (tls, presented) = timeout_at(deadline, halo_tls::connect(tcp, &params.host, &[]))
         .await
         .map_err(|_| RdpError::Timeout)??;
+    let certificate = CertInfo::parse(presented.leaf.as_ref(), &params.host)?;
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     Ok(Handshake {
         framed: TokioFramed::new_with_leftover(tls, leftover),

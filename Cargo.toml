@@ -6,6 +6,7 @@ members = [
     "crates/core-store",
     "crates/core-sync",
     "crates/framebuffer",
+    "crates/tls",
     "crates/proto-ssh",
     "crates/proto-vnc",
     "crates/proto-rdp",
@@ -28,6 +29,7 @@ halo-core-vault = { path = "crates/core-vault" }
 halo-core-store = { path = "crates/core-store" }
 halo-core-sync = { path = "crates/core-sync" }
 halo-framebuffer = { path = "crates/framebuffer" }
+halo-tls = { path = "crates/tls" }
 halo-proto-ssh = { path = "crates/proto-ssh" }
 halo-proto-vnc = { path = "crates/proto-vnc" }
 halo-proto-rdp = { path = "crates/proto-rdp" }

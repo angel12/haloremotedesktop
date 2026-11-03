@@ -14,7 +14,7 @@ use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::Certificate;
 
-use crate::error::RdpError;
+use crate::Error;
 
 /// The common-name attribute (2.5.4.3).
 const OID_COMMON_NAME: &str = "2.5.4.3";
@@ -42,9 +42,9 @@ pub struct CertInfo {
 impl CertInfo {
     /// Reads `der` for a connection to `host`. `trusted_by_system` starts false;
     /// `Handshake::system_trust` answers it on demand (see [`system_trust`]).
-    pub fn parse(der: &[u8], host: &str) -> Result<Self, RdpError> {
+    pub fn parse(der: &[u8], host: &str) -> Result<Self, Error> {
         let cert = Certificate::from_der(der)
-            .map_err(|e| RdpError::Protocol(format!("server certificate: {e}")))?;
+            .map_err(|e| Error::Protocol(format!("server certificate: {e}")))?;
         let tbs = &cert.tbs_certificate;
         let (dns, ips) = alt_names(&cert);
         let name_matches = if dns.is_empty() && ips.is_empty() {
@@ -185,10 +185,10 @@ pub fn system_trust(
 
 /// The name rustls checks and sends: the host itself, or a placeholder when
 /// it isn't a valid DNS name or IP address.
-pub(crate) fn server_name(host: &str) -> ServerName<'static> {
+pub fn server_name(host: &str) -> ServerName<'static> {
     let host = host.trim_matches(['[', ']']);
     ServerName::try_from(host.to_owned())
-        .unwrap_or_else(|_| ServerName::try_from("rdp.invalid").expect("valid name"))
+        .unwrap_or_else(|_| ServerName::try_from("halo.invalid").expect("valid name"))
 }
 
 #[cfg(test)]
@@ -256,7 +256,7 @@ mod tests {
     fn garbage_is_a_protocol_error() {
         assert!(matches!(
             CertInfo::parse(b"not a certificate", "pc01"),
-            Err(RdpError::Protocol(_))
+            Err(Error::Protocol(_))
         ));
     }
 
