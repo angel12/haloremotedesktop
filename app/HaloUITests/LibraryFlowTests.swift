@@ -76,6 +76,29 @@ final class LibraryFlowTests: XCTestCase {
         XCTAssertTrue(hit.waitForExistence(timeout: 5))
         XCTAssertTrue(hit.label.contains("Prod"), "the hit shows its path: \(hit.label)")
     }
+
+    /// iPad sidebar: Add shares the search row, and both work.
+    @MainActor
+    func testSidebarAddBesideSearch() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "the sidebar layout is iPad's")
+        // Portrait collapses the sidebar.
+        XCUIDevice.shared.orientation = .landscapeLeft
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication.freshUnlocked()
+        let search = app.textFields["searchConnections"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        let addMenu = app.buttons["addMenu"]
+        XCTAssertEqual(addMenu.frame.midY, search.frame.midY, accuracy: 12, "Add sits beside the search field")
+        XCTAssertLessThan(addMenu.frame.maxX, app.frame.midX, "Add is in the sidebar, not the window toolbar")
+        app.addComputer("db01", address: "10.99.4.21")
+        XCTAssertTrue(app.descendants(matching: .any)["node-db01"].waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("10.99.4")
+        XCTAssertTrue(app.descendants(matching: .any)["hit-db01"].waitForExistence(timeout: 5))
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
     #endif
 
     #if os(macOS)
