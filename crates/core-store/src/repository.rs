@@ -731,7 +731,6 @@ mod tests {
         let vnc = host_with(Protocol::Vnc);
         let pve = host_with(Protocol::Proxmox);
         let mut folder = Node::new_folder("Prod", None, "V");
-        // Folder defaults for Proxmox don't raise the schema: older apps ignore the key.
         folder.as_folder_mut().unwrap().defaults.proxmox.port =
             halo_core_model::Inheritable::Value(8007);
         for n in [&vnc, &pve, &folder] {
@@ -740,9 +739,34 @@ mod tests {
         let schema = |r: &Repository, id| r.store().get(id).unwrap().unwrap().schema;
         assert_eq!(schema(&r, vnc.id), 2);
         assert_eq!(schema(&r, pve.id), 3);
-        assert_eq!(schema(&r, folder.id), 2);
+        // A folder with Proxmox defaults is 3: an older app would drop the key on re-save.
+        assert_eq!(schema(&r, folder.id), 3);
         assert_eq!(schema(&r, vnc.id), BASE_SCHEMA_VERSION);
         assert_eq!(schema(&r, pve.id), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_folder_with_only_vnc_defaults_stays_at_schema_2() {
+        let mut r = repo();
+        let mut folder = Node::new_folder("Prod", None, "V");
+        folder.as_folder_mut().unwrap().defaults.vnc.port =
+            halo_core_model::Inheritable::Value(5901);
+        r.save_node(&folder, 1).unwrap();
+        assert_eq!(r.store().get(folder.id).unwrap().unwrap().schema, 2);
+    }
+
+    #[test]
+    fn a_folder_returns_to_schema_2_when_its_proxmox_defaults_are_cleared() {
+        let mut r = repo();
+        let mut folder = Node::new_folder("Prod", None, "V");
+        folder.as_folder_mut().unwrap().defaults.proxmox.port =
+            halo_core_model::Inheritable::Value(8007);
+        r.save_node(&folder, 1).unwrap();
+        assert_eq!(r.store().get(folder.id).unwrap().unwrap().schema, 3);
+        folder.as_folder_mut().unwrap().defaults.proxmox =
+            halo_core_model::ProtocolDefaults::default();
+        r.save_node(&folder, 2).unwrap();
+        assert_eq!(r.store().get(folder.id).unwrap().unwrap().schema, 2);
     }
 
     #[test]

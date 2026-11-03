@@ -376,9 +376,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_are_ignored_so_older_apps_read_defaults_with_proxmox() {
-        // No model struct denies unknown fields: an app without `proxmox` in
-        // `Defaults` skips the key, which is why folders need no higher schema.
+    fn unknown_keys_are_ignored_when_reading_defaults() {
+        // Parse check only: no model struct denies unknown fields, so a
+        // `Defaults` with a key this build doesn't know still loads. That is
+        // not enough for a folder: an older app drops the unknown key when it
+        // re-saves the folder, so `node_schema` raises such a folder to 3.
         let json = serde_json::to_string(&Defaults::default()).unwrap();
         assert!(json.contains(r#""proxmox""#));
         let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
