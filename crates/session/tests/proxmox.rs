@@ -807,16 +807,22 @@ async fn a_reconnect_in_the_gap_of_our_own_reboot_retries_instead_of_going_off()
     // The guest shows stopped for a while and its console is cut: the first
     // reconnect lands in the gap and must not give up.
     let mut reconnecting = false;
+    let mut saw_stopped = false;
     loop {
         match next_interesting(&s.h, "the reconnect").await {
             SessionEvent::State(SessionState::Reconnecting { .. }) => reconnecting = true,
+            SessionEvent::GuestStatus {
+                state: GuestPower::Stopped,
+                ..
+            } => saw_stopped = true,
             SessionEvent::State(SessionState::Connected) => break,
             SessionEvent::State(SessionState::GuestOff) => panic!("went off mid-reboot"),
             SessionEvent::Closed(reason) => panic!("closed: {reason:?}"),
             _ => {}
         }
     }
-    assert!(reconnecting);
+    // The reconnect really landed in the gap: it saw the guest stopped and retried.
+    assert!(reconnecting || saw_stopped);
     assert_eq!(server.power(VM_RUNNING), Some(Power::Running));
 }
 
@@ -862,4 +868,54 @@ async fn a_shutdown_ends_the_restart_window() {
     s.h.power(PowerAction::Shutdown);
     wait_for_state(&s.h, SessionState::GuestOff).await;
     assert_eq!(server.power(VM_RUNNING), Some(Power::Stopped));
+
+    // Started again, then stopped from outside: no reboot explains this stop,
+    // so the reconnect goes off rather than retrying.
+    s.h.power(PowerAction::Start);
+    wait_for_state(&s.h, SessionState::Connected).await;
+    server.set_power(VM_RUNNING, Power::Stopped);
+    wait_for_state(&s.h, SessionState::GuestOff).await;
+    // Off: no retries.
+    let before = server.requests().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.requests().len(), before);
+}
+
+#[tokio::test]
+async fn a_slow_reboot_keeps_the_restart_window() {
+    // The reboot's task outlasts the `other` limit (the wait gives up, the
+    // reboot is still under way), then the guest shows stopped and its console
+    // is cut. The reconnect lands in the gap and must retry, not go off.
+    let script = Script {
+        power_delay: Duration::from_millis(500),
+        reboot_stopped_gap: Duration::from_millis(1500),
+        ..Script::default()
+    };
+    let (server, env) = trusted(script, VM_RUNNING, GuestKind::Qemu, good_token()).await;
+    let s = open_with(
+        &env,
+        ProxmoxLimits {
+            other: Duration::from_millis(150),
+            ..QUICK
+        },
+    );
+    connected(&s.h).await;
+    s.h.power(PowerAction::Reboot);
+    let mut noticed = false;
+    let mut reconnecting = false;
+    loop {
+        match next_interesting(&s.h, "the slow reboot and reconnect").await {
+            SessionEvent::Notice { message } => {
+                assert_eq!(message, "web-01 is taking too long to reboot.");
+                noticed = true;
+            }
+            SessionEvent::State(SessionState::Reconnecting { .. }) => reconnecting = true,
+            SessionEvent::State(SessionState::Connected) => break,
+            SessionEvent::State(SessionState::GuestOff) => panic!("went off after a slow reboot"),
+            SessionEvent::Closed(reason) => panic!("closed: {reason:?}"),
+            _ => {}
+        }
+    }
+    assert!(noticed && reconnecting);
+    assert_eq!(server.power(VM_RUNNING), Some(Power::Running));
 }

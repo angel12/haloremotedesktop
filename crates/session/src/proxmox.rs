@@ -587,6 +587,7 @@ impl<E: ProxmoxEnvironment> Driver for ProxmoxDriver<E> {
                 pending: pending.clone(),
                 queued: VecDeque::new(),
                 lost: None,
+                closed: false,
             },
             ProxmoxWriter {
                 inner: writer,
@@ -610,12 +611,53 @@ fn default_name(guest: &GuestRef) -> String {
     }
 }
 
-/// How a power action ended.
+/// How a power action ended, for the restart window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// The task finished as asked.
+    Ok,
+    /// Proxmox refused the action, or its task ended with an error.
+    Failed,
+    /// The task was still running when the wait gave up.
+    Slow,
+}
+
+/// How a power action ended, as the reader sees it.
 struct Outcome {
     /// Whether the reader was waiting for it (see `ProxmoxReader::pending`).
     counted: bool,
     /// What the session sees, in order.
     events: Vec<ReadEvent>,
+}
+
+/// Sends a power action's result to the reader. Dropped without a send (the
+/// job panicked), it still reports an empty result, so the reader's count
+/// goes down and a held loss is released.
+struct Report {
+    results: Option<mpsc::UnboundedSender<Outcome>>,
+    counted: bool,
+}
+
+impl Report {
+    fn send(mut self, events: Vec<ReadEvent>) {
+        if let Some(results) = self.results.take() {
+            let _ = results.send(Outcome {
+                counted: self.counted,
+                events,
+            });
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        if let Some(results) = self.results.take() {
+            let _ = results.send(Outcome {
+                counted: self.counted,
+                events: Vec::new(),
+            });
+        }
+    }
 }
 
 /// Whether a power action takes the console down, so a drop that comes with
@@ -636,6 +678,8 @@ pub struct ProxmoxReader {
     /// The console dropped; held back while a power action is still running,
     /// whose result says what the drop meant.
     lost: Option<ReadEvent>,
+    /// Every sender is gone, so no result will come.
+    closed: bool,
 }
 
 impl Reader for ProxmoxReader {
@@ -644,17 +688,22 @@ impl Reader for ProxmoxReader {
             if let Some(event) = self.queued.pop_front() {
                 return event;
             }
-            if self.lost.is_some() && self.pending.load(Ordering::SeqCst) == 0 {
+            if self.lost.is_some() && (self.closed || self.pending.load(Ordering::SeqCst) == 0) {
                 return self.lost.take().expect("checked above");
             }
+            // Always one branch enabled: the console while no loss is held,
+            // else the results, which are closed only once they're all in.
             tokio::select! {
                 biased;
-                Some(outcome) = self.outcomes.recv() => {
-                    if outcome.counted {
-                        self.pending.fetch_sub(1, Ordering::SeqCst);
+                outcome = self.outcomes.recv(), if !self.closed => match outcome {
+                    Some(outcome) => {
+                        if outcome.counted {
+                            self.pending.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        self.queued.extend(outcome.events);
                     }
-                    self.queued.extend(outcome.events);
-                }
+                    None => self.closed = true,
+                },
                 event = self.inner.next(), if self.lost.is_none() => match event {
                     ReadEvent::Lost | ReadEvent::Failed(_) => self.lost = Some(event),
                     other => return other,
@@ -736,18 +785,37 @@ impl Writer for ProxmoxWriter {
         };
         *self.restarting.lock().unwrap_or_else(|e| e.into_inner()) = window;
         let restarting = self.restarting.clone();
-        let results = self.results.clone();
+        let report = Report {
+            results: Some(self.results.clone()),
+            counted,
+        };
+        let restarts = matches!(action, PowerAction::Reboot | PowerAction::Reset);
         tokio::spawn(async move {
-            let events = job.run().await;
-            // A reboot that failed isn't restarting anything.
-            let failed = events
-                .iter()
-                .any(|e| matches!(e, ReadEvent::Event(SessionEvent::Notice { .. })));
-            if failed && matches!(action, PowerAction::Reboot | PowerAction::Reset) {
-                *restarting.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let (ended, events) = job.run().await;
+            // The window closes when the restart failed, or when the guest is
+            // back. A slow restart is still under way, so the window stays.
+            let back = events.iter().any(|e| {
+                matches!(
+                    e,
+                    ReadEvent::Event(SessionEvent::GuestStatus {
+                        state: GuestPower::Running,
+                        ..
+                    })
+                )
+            });
+            if restarts && (ended == Ended::Failed || (ended == Ended::Ok && back)) {
+                end_window(&restarting, window);
             }
-            let _ = results.send(Outcome { counted, events });
+            report.send(events);
         });
+    }
+}
+
+/// Ends a restart window, unless a later action has replaced it.
+fn end_window(restarting: &Restarting, window: Option<Instant>) {
+    let mut until = restarting.lock().unwrap_or_else(|e| e.into_inner());
+    if *until == window {
+        *until = None;
     }
 }
 
@@ -764,12 +832,18 @@ impl PowerJob {
         vec![ReadEvent::Event(SessionEvent::Notice { message })]
     }
 
-    /// Runs the action and waits for its task; the events say how it went.
-    async fn run(self) -> Vec<ReadEvent> {
+    /// Runs the action and waits for its task; the events say how it went,
+    /// and the outcome says whether it failed, is still running, or is done.
+    async fn run(self) -> (Ended, Vec<ReadEvent>) {
         let action = self.action;
         let upid = match self.api.power(&self.guest, action.into()).await {
             Ok(upid) => upid,
-            Err(e) => return self.notice(power_failed(&e, &self.name, action)),
+            Err(e) => {
+                return (
+                    Ended::Failed,
+                    self.notice(power_failed(&e, &self.name, action)),
+                )
+            }
         };
         let limit = if action == PowerAction::Shutdown {
             self.limits.shutdown
@@ -779,35 +853,43 @@ impl PowerJob {
         match self.api.wait_task(&self.guest.node, &upid, limit).await {
             Ok(TaskState::Stopped { ok: true, .. }) => {}
             Ok(TaskState::Stopped { exit_status, .. }) => {
-                return self.notice(format!(
+                let message = format!(
                     "Couldn't {} {}: {}",
                     verb(action),
                     self.name,
                     short(&exit_status)
-                ))
+                );
+                return (Ended::Failed, self.notice(message));
             }
             Ok(TaskState::Running) | Err(ProxmoxError::Timeout) => {
-                return self.notice(power_slow(&self.name, action))
+                return (Ended::Slow, self.notice(power_slow(&self.name, action)))
             }
-            Err(e) => return self.notice(power_failed(&e, &self.name, action)),
+            Err(e) => {
+                return (
+                    Ended::Failed,
+                    self.notice(power_failed(&e, &self.name, action)),
+                )
+            }
         }
         if matches!(action, PowerAction::Shutdown | PowerAction::Stop) {
-            return vec![
+            let events = vec![
                 ReadEvent::Event(SessionEvent::GuestStatus {
                     state: GuestPower::Stopped,
                     uptime_secs: 0,
                 }),
                 ReadEvent::GuestOff,
             ];
+            return (Ended::Ok, events);
         }
         // The menu's header shows what the guest is now.
-        match self.api.guest_status(&self.guest).await {
+        let events = match self.api.guest_status(&self.guest).await {
             Ok(status) => vec![ReadEvent::Event(SessionEvent::GuestStatus {
                 state: power_of(&status.state),
                 uptime_secs: status.uptime_secs,
             })],
             Err(_) => Vec::new(),
-        }
+        };
+        (Ended::Ok, events)
     }
 }
 
