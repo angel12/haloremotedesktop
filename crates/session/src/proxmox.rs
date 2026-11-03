@@ -431,11 +431,15 @@ fn from_status(e: &ProxmoxError, guest: &GuestRef) -> ConnectError {
     }
 }
 
-/// The console's own steps: a ticket Proxmox no longer knows is a dropped
-/// connection, which the reconnect loop retries with a new one.
-fn from_console(e: &ProxmoxError) -> ConnectError {
+/// The console's own steps: on a reconnect, a ticket Proxmox no longer knows
+/// is a dropped connection, which the reconnect loop retries with a new one.
+/// On a first connect the token was just accepted, so a refusal says so.
+fn from_console(e: &ProxmoxError, reconnect: bool) -> ConnectError {
     match e {
-        ProxmoxError::Unauthorized => ConnectError::Network(NetworkKind::Lost),
+        ProxmoxError::Unauthorized if reconnect => ConnectError::Network(NetworkKind::Lost),
+        ProxmoxError::Unauthorized => {
+            ConnectError::AuthFailed(Some("Proxmox refused the console for this token.".into()))
+        }
         e => from_proxmox(e),
     }
 }
@@ -561,7 +565,7 @@ impl<E: ProxmoxEnvironment> Driver for ProxmoxDriver<E> {
             .map_err(|e| from_status(&e, &guest))?;
         let stream = ws::connect_console(&api, &guest, &proxy)
             .await
-            .map_err(|e| from_console(&e))?;
+            .map_err(|e| from_console(&e, ctx.reconnect))?;
         let hs = connect_stream(stream, CONNECT_TIMEOUT)
             .await
             .map_err(from_vnc)?;
@@ -930,8 +934,12 @@ mod tests {
             ConnectError::HostKeyChanged
         );
         assert_eq!(
-            from_console(&ProxmoxError::Unauthorized),
+            from_console(&ProxmoxError::Unauthorized, true),
             ConnectError::Network(NetworkKind::Lost)
+        );
+        assert_eq!(
+            from_console(&ProxmoxError::Unauthorized, false),
+            ConnectError::AuthFailed(Some("Proxmox refused the console for this token.".into()))
         );
         assert_eq!(
             from_proxmox(&ProxmoxError::Server("evil\u{202E}text".into())),

@@ -505,6 +505,20 @@ async fn a_token_without_console_rights_is_told_what_it_needs() {
 }
 
 #[tokio::test]
+async fn a_refused_console_upgrade_on_a_first_connect_says_so() {
+    let script = Script {
+        fail: vec![(Step::VncWebSocket, 401)],
+        ..Script::default()
+    };
+    let (_server, env) = trusted(script, VM_RUNNING, GuestKind::Qemu, good_token()).await;
+    let s = open(&env);
+    assert_eq!(
+        closed(&s.h).await,
+        CloseReason::AuthFailed(Some("Proxmox refused the console for this token.".into()))
+    );
+}
+
+#[tokio::test]
 async fn an_old_server_without_a_console_password_is_unsupported() {
     let script = Script {
         omit_password: true,

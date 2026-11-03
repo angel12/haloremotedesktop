@@ -302,4 +302,5 @@ Changes made while drafting G1:
 - **A WebSocket that ends without a close frame is the end of the stream.** Proxmox cuts the console that way when a guest stops, so `WsStream` reads it as EOF rather than an error.
 - **The VNC writer flushes each message,** because a WebSocket stream holds a frame until it's flushed.
 - **A power action's outcome is Ok, Failed or Slow.** Only a failure ends the restart window; a slow Reboot or Reset keeps it, and a Reboot or Reset whose follow-up status is Running ends it, because the guest is back.
+- **A refused console upgrade on a first connect names the token.** A 401 on the `vncwebsocket` upgrade is `Network(Lost)` on a reconnect (a stale ticket, retried with a new one), but on a first connect it is `AuthFailed("Proxmox refused the console for this token.")`, so the user isn't left with "connection lost".
 - **The ignored-shutdown session test uses real time with a short limit** rather than paused time (spec §10), because the test server answers over real sockets and paused time would fire the 15 s call timeouts.
