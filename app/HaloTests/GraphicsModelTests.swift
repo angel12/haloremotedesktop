@@ -172,6 +172,29 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(RdpResolution(mode: "fixed", width: 0, height: 0), .fitWindow, "no size: fit the window")
     }
 
+    /// An iPhone uses Resolution on iPhone unless it's Same as Resolution; nothing else does.
+    func testAnIPhoneUsesItsOwnResolution() {
+        func model(_ phone: FieldValue) -> InspectorModel {
+            let fields: [(String, FieldValue)] = [
+                ("rdp.resolution", .resolution(mode: "fit_window", width: 0, height: 0)),
+                ("rdp.phone_resolution", phone),
+            ]
+            return InspectorModel(title: "t", sections: [InspectorSection(
+                id: "s", title: "Remote Desktop",
+                fields: fields.map { key, value in
+                    FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
+                               inheritable: true, overridden: true)
+                })], links: [])
+        }
+        let hd = model(.resolution(mode: "fixed", width: 1920, height: 1080))
+        XCTAssertEqual(GraphicalSettings(model: hd, protocol: .rdp, phone: true).rdp?.resolution,
+                       .fixed(width: 1920, height: 1080))
+        XCTAssertEqual(GraphicalSettings(model: hd, protocol: .rdp, phone: false).rdp?.resolution, .fitWindow)
+        let same = model(.resolution(mode: "same_as_resolution", width: 0, height: 0))
+        XCTAssertEqual(GraphicalSettings(model: same, protocol: .rdp, phone: true).rdp?.resolution, .fitWindow)
+        XCTAssertTrue(GraphicalSettings(model: same, protocol: .rdp, phone: true).phone)
+    }
+
     func testDisplayScalingIdsAndTitles() {
         XCTAssertEqual(DisplayScaling.menu.map(\.title),
                        ["Auto", "100%", "125%", "150%", "200%", "300%", "Low resolution"])
@@ -216,7 +239,8 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(first(.fitWindow, .auto, tiny).scalePercent, 100)
 
         let open = GraphicalOpen(rdp: RdpDisplay(), space: mac, keyboardLayout: "en-GB")
-        XCTAssertEqual(open, GraphicalOpen(width: 2000, height: 1200, scalePercent: 200, keyboardLayout: "en-GB"))
+        XCTAssertEqual(open, GraphicalOpen(width: 2000, height: 1200, scalePercent: 200, keyboardLayout: "en-GB",
+                                             phone: false))
     }
 
     /// Sizes are fitted as Rust's `DisplayRequest::fit` fits them, so

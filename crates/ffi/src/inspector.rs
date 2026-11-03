@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use halo_core_model::{
     ArdAuthMode, AudioMode, ColorDepth, CredRef, Credential, Defaults, DpiScale, EffectiveRdp,
     EffectiveScreenSharing, EffectiveSettings, EffectiveSsh, EffectiveVnc, Inheritable, Node,
-    NodeKind, Origin, Protocol, ProtocolSettings, RdpSettings, Resolution, Resolved, Scaling,
-    ScreenSharingSettings, SshSettings, Tree, VncQuality, VncSettings,
+    NodeKind, Origin, PhoneResolution, Protocol, ProtocolSettings, RdpSettings, Resolution,
+    Resolved, Scaling, ScreenSharingSettings, SshSettings, Tree, VncQuality, VncSettings,
 };
 use uuid::Uuid;
 
@@ -72,7 +72,11 @@ pub enum FieldKind {
     Choice {
         options: Vec<ChoiceOption>,
     },
-    Resolution,
+    /// A size; `same_as_resolution` adds the "same_as_resolution" mode
+    /// (`rdp.phone_resolution`).
+    Resolution {
+        same_as_resolution: bool,
+    },
     Tags,
     /// The `credential` field. Change it with `set_credential`, not `set_field`.
     Credential,
@@ -266,6 +270,31 @@ impl Conv for Resolution {
             },
             _ => None,
         }
+    }
+}
+
+impl Conv for PhoneResolution {
+    fn to_value(&self) -> FieldValue {
+        match self {
+            PhoneResolution::SameAsResolution => FieldValue::Resolution {
+                mode: "same_as_resolution".into(),
+                width: 0,
+                height: 0,
+            },
+            other => other.or(Resolution::FitWindow).to_value(),
+        }
+    }
+    fn from_value(v: &FieldValue) -> Option<Self> {
+        if let FieldValue::Resolution { mode, .. } = v {
+            if mode == "same_as_resolution" {
+                return Some(PhoneResolution::SameAsResolution);
+            }
+        }
+        Some(match Resolution::from_value(v)? {
+            Resolution::FitWindow => PhoneResolution::FitWindow,
+            Resolution::MatchDisplay => PhoneResolution::MatchDisplay,
+            Resolution::Fixed { width, height } => PhoneResolution::Fixed { width, height },
+        })
     }
 }
 
@@ -498,7 +527,8 @@ impl<S, E> SettingField<S, E> for TextChoice<S, E> {
 
 fn rdp_fields() -> Fields<RdpSettings, EffectiveRdp> {
     vec![
-        field!("rdp.resolution", "Resolution", FieldKind::Resolution, any, RdpSettings, EffectiveRdp, display.resolution; resolution),
+        field!("rdp.resolution", "Resolution", FieldKind::Resolution { same_as_resolution: false }, any, RdpSettings, EffectiveRdp, display.resolution; resolution),
+        field!("rdp.phone_resolution", "Resolution on iPhone", FieldKind::Resolution { same_as_resolution: true }, any, RdpSettings, EffectiveRdp, display.phone_resolution; phone_resolution),
         field!("rdp.scaling", "Scaling", choice_kind(scaling_options()), any, RdpSettings, EffectiveRdp, display.scaling; scaling),
         field!("rdp.dpi_scale", "Display scaling", choice_kind(dpi_options()), any, RdpSettings, EffectiveRdp, display.dpi_scale; dpi_scale),
         field!("rdp.color_depth", "Color depth", choice_kind(color_depth_options()), any, RdpSettings, EffectiveRdp, color_depth; color_depth),
@@ -1365,6 +1395,67 @@ mod tests {
         };
         assert_eq!(
             kind(f.c.set_field(ep, "rdp.resolution".into(), FieldInput::Set { value: tiny })),
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn rdp_phone_resolution_defaults_to_same_and_roundtrips() {
+        let f = fx();
+        let rdp = f.c.add_endpoint(f.host.clone(), ProtocolTag::Rdp).unwrap();
+        let ep = Target::Endpoint {
+            host: f.host.clone(),
+            endpoint: rdp,
+        };
+        let m = f.c.inspector(ep.clone()).unwrap();
+        let phone = field(&m, "rdp.phone_resolution");
+        assert_eq!(phone.label, "Resolution on iPhone");
+        assert_eq!(
+            phone.kind,
+            FieldKind::Resolution {
+                same_as_resolution: true
+            }
+        );
+        let same = FieldValue::Resolution {
+            mode: "same_as_resolution".into(),
+            width: 0,
+            height: 0,
+        };
+        assert_eq!(phone.value, same);
+        assert_eq!(
+            field(&m, "rdp.resolution").kind,
+            FieldKind::Resolution {
+                same_as_resolution: false
+            }
+        );
+        let hd = FieldValue::Resolution {
+            mode: "fixed".into(),
+            width: 1920,
+            height: 1080,
+        };
+        f.c.set_field(
+            ep.clone(),
+            "rdp.phone_resolution".into(),
+            FieldInput::Set { value: hd.clone() },
+        )
+        .unwrap();
+        let m = f.c.inspector(ep.clone()).unwrap();
+        assert_eq!(field(&m, "rdp.phone_resolution").value, hd);
+        // Same as Resolution can be set here too, over a folder's size.
+        f.c.set_field(
+            ep.clone(),
+            "rdp.phone_resolution".into(),
+            FieldInput::Set {
+                value: same.clone(),
+            },
+        )
+        .unwrap();
+        let m = f.c.inspector(ep.clone()).unwrap();
+        assert_eq!(field(&m, "rdp.phone_resolution").value, same);
+        assert!(field(&m, "rdp.phone_resolution").overridden);
+        // The usual Resolution has no such choice.
+        assert_eq!(
+            kind(f.c.set_field(ep, "rdp.resolution".into(), FieldInput::Set { value: same })),
             ErrorKind::Invalid
         );
     }

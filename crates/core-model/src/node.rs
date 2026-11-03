@@ -28,6 +28,8 @@ pub struct Node {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// A folder's defaults make it the larger variant; a library has few enough nodes not to box it.
+#[allow(clippy::large_enum_variant)]
 pub enum NodeKind {
     Folder(Folder),
     Host(Host),
