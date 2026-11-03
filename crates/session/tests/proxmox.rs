@@ -499,7 +499,7 @@ async fn a_token_without_console_rights_is_told_what_it_needs() {
     assert_eq!(
         closed(&s.h).await,
         CloseReason::AuthFailed(Some(
-            "The token can't open this console (needs VM.Console).".into()
+            "The token can't open this console (needs VM.Audit and VM.Console).".into()
         ))
     );
 }

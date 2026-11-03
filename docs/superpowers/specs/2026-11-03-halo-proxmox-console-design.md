@@ -159,7 +159,7 @@ pub proxmox: ProtocolDefaults<VncSettings>,
 ### 7.1 Connecting (`ProxmoxDriver::connect`)
 
 1. **Connecting.** `open()` to `host:port`. If the chain is trusted by the system (within `SYSTEM_TRUST_LIMIT`) and names the host, accept it. Otherwise match against `PinnedCert`: a match is accepted; a new or changed certificate drops the connection and asks with the certificate prompt (`CertificateKind::New` / `Changed`), as RDP does. On accept the pin is saved. A reconnect never prompts: an unpinned or changed certificate fails with `TrustRejected` / `HostKeyChanged`.
-2. **Authenticating.** `guest_status`. On `Unauthorized`, ask for credentials with a new `CredentialPromptKind::ApiToken { id_hint }`, which the app shows with "Token ID" and "Secret" fields and the saved token ID as the hint, and retry, using VNC's loop: typed credentials are remembered for the session and can be saved; a reconnect never prompts. `Forbidden` ends with "The token can't open this console (needs VM.Console)." `NoSuchGuest` ends with "No guest 104 on pve2." No guest set ends with "Choose a guest in the inspector first."
+2. **Authenticating.** `guest_status`. On `Unauthorized`, ask for credentials with a new `CredentialPromptKind::ApiToken { id_hint }`, which the app shows with "Token ID" and "Secret" fields and the saved token ID as the hint, and retry, using VNC's loop: typed credentials are remembered for the session and can be saved; a reconnect never prompts. `Forbidden` ends with "The token can't open this console (needs VM.Audit and VM.Console)." `NoSuchGuest` ends with "No guest 104 on pve2." No guest set ends with "Choose a guest in the inspector first."
 3. **Stopped guest.** If the status is Stopped, a first connect asks with the new prompt `StartGuest { name }` → bool. On Start: `power(Start)`, then poll `guest_status` every second until Running (at most 60 s; otherwise "web-01 didn't start in time"). On Cancel: `Cancelled`. A reconnect doesn't ask; it ends in the off state (§7.3). Paused guests are connected as they are; the console shows the paused screen.
 4. **`vncproxy`.**
 5. **`connect_console`.**
@@ -218,7 +218,7 @@ Cancel is the default button in each confirmation. Start appears in the menu onl
 | DNS, refused, timeout, unreachable, lost | `Network(…)`, as now |
 | Certificate rejected / changed on reconnect | `TrustRejected` / `HostKeyChanged`, RDP's wording with "server" for "computer" |
 | 401 after prompts, or on a reconnect | `AuthFailed("The API token was rejected.")` |
-| 403 | `AuthFailed("The token can't open this console (needs VM.Console).")` |
+| 403 | `AuthFailed("The token can't open this console (needs VM.Audit and VM.Console).")` |
 | Guest not found | `Internal` worded "No guest 104 on pve2." |
 | Start timed out | `Internal` worded "web-01 didn't start in time." |
 | No VNC password offered | `Unsupported("security type")` |

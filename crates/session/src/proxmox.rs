@@ -408,7 +408,7 @@ fn from_proxmox(e: &ProxmoxError) -> ConnectError {
             ConnectError::AuthFailed(Some("The API token was rejected.".into()))
         }
         ProxmoxError::Forbidden(_) => ConnectError::AuthFailed(Some(
-            "The token can't open this console (needs VM.Console).".into(),
+            "The token can't open this console (needs VM.Audit and VM.Console).".into(),
         )),
         ProxmoxError::NoSuchGuest => ConnectError::Internal("That guest wasn't found.".into()),
         ProxmoxError::TooOld => {
@@ -914,7 +914,7 @@ mod tests {
         assert_eq!(
             from_proxmox(&ProxmoxError::Forbidden("Permission check failed".into())),
             ConnectError::AuthFailed(Some(
-                "The token can't open this console (needs VM.Console).".into()
+                "The token can't open this console (needs VM.Audit and VM.Console).".into()
             ))
         );
         assert_eq!(
