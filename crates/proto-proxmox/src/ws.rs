@@ -1,0 +1,325 @@
+//! The console WebSocket as a plain byte stream, so the VNC client can run
+//! over it unchanged.
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use futures_util::{Sink, Stream};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message};
+use tokio_tungstenite::WebSocketStream;
+
+/// Largest WebSocket message or frame accepted, matching `proto-vnc`'s `MAX_BODY`.
+pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
+/// The WebSocket limits for a console connection.
+pub fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
+}
+
+/// A `WebSocketStream` read and written as bytes. Reads drain binary frames;
+/// each write is sent as one binary frame. A text frame is an `InvalidData`
+/// error, a close frame (or the connection ending) is EOF, and pings are
+/// answered.
+pub struct WsStream<S> {
+    inner: WebSocketStream<S>,
+    /// The rest of the binary frame being read.
+    pending: Bytes,
+    /// A close frame or the end of the connection was seen.
+    eof: bool,
+}
+
+impl<S> WsStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    pub fn new(inner: WebSocketStream<S>) -> Self {
+        Self {
+            inner,
+            pending: Bytes::new(),
+            eof: false,
+        }
+    }
+}
+
+/// A WebSocket error as an I/O error; an orderly end is not an error.
+fn to_io(e: WsError) -> Option<io::Error> {
+    match e {
+        WsError::ConnectionClosed | WsError::AlreadyClosed => None,
+        // Proxmox drops the socket without a close frame when a guest goes away.
+        WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => None,
+        WsError::Io(e) => Some(e),
+        other => Some(io::Error::new(
+            io::ErrorKind::InvalidData,
+            other.to_string(),
+        )),
+    }
+}
+
+impl<S> AsyncRead for WsStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if !this.pending.is_empty() {
+                let n = this.pending.len().min(buf.remaining());
+                buf.put_slice(&this.pending.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            if this.eof || buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut this.inner).poll_next(cx) {
+                Poll::Pending => {
+                    // tungstenite queues the pong to a ping while reading; send it
+                    // now, because nothing else may write for a long while.
+                    let _ = Pin::new(&mut this.inner).poll_flush(cx);
+                    return Poll::Pending;
+                }
+                Poll::Ready(None) => this.eof = true,
+                Poll::Ready(Some(Err(e))) => match to_io(e) {
+                    Some(e) => return Poll::Ready(Err(e)),
+                    None => this.eof = true,
+                },
+                Poll::Ready(Some(Ok(message))) => match message {
+                    Message::Binary(data) => this.pending = data,
+                    Message::Text(_) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected text frame on the console",
+                        )))
+                    }
+                    Message::Close(_) => this.eof = true,
+                    Message::Ping(_) => {
+                        let _ = Pin::new(&mut this.inner).poll_flush(cx);
+                    }
+                    Message::Pong(_) | Message::Frame(_) => {}
+                },
+            }
+        }
+    }
+}
+
+impl<S> AsyncWrite for WsStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match Pin::new(&mut this.inner).poll_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(to_io_write(e))),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.inner)
+            .start_send(Message::Binary(Bytes::copy_from_slice(data)))
+            .map_err(to_io_write)?;
+        // Push the frame out now; if the socket is busy it stays queued and the
+        // next write or flush finishes it. A failure here is a broken connection.
+        if let Poll::Ready(Err(e)) = Pin::new(&mut this.inner).poll_flush(cx) {
+            return Poll::Ready(Err(to_io_write(e)));
+        }
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner)
+            .poll_flush(cx)
+            .map_err(to_io_write)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_close(cx) {
+            Poll::Ready(Err(e)) => Poll::Ready(match to_io(e) {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }),
+            other => other.map_err(to_io_write),
+        }
+    }
+}
+
+/// A WebSocket error while writing: a closed connection is a broken pipe.
+fn to_io_write(e: WsError) -> io::Error {
+    to_io(e).unwrap_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::time::timeout;
+    use tokio_tungstenite::{accept_async_with_config, client_async_with_config};
+
+    use super::*;
+
+    type Server = WebSocketStream<DuplexStream>;
+
+    /// A client `WsStream` and the tungstenite server it talks to, over memory.
+    async fn pair(buffer: usize) -> (WsStream<DuplexStream>, Server) {
+        let (a, b) = duplex(buffer);
+        let server = accept_async_with_config(b, Some(config()));
+        let client = client_async_with_config("ws://console.test/", a, Some(config()));
+        let (server, client) = tokio::join!(server, client);
+        (WsStream::new(client.unwrap().0), server.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_binary_frame_is_read_in_pieces() {
+        let (mut ws, mut server) = pair(4096).await;
+        server
+            .send(Message::Binary(Bytes::from_static(b"RFB 003.008\n")))
+            .await
+            .unwrap();
+        server
+            .send(Message::Binary(Bytes::from_static(b"next")))
+            .await
+            .unwrap();
+        let mut small = [0u8; 5];
+        ws.read_exact(&mut small).await.unwrap();
+        assert_eq!(&small, b"RFB 0");
+        let mut rest = [0u8; 7 + 4];
+        ws.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"03.008\nnext");
+    }
+
+    #[tokio::test]
+    async fn each_write_is_one_binary_frame() {
+        let (mut ws, mut server) = pair(4096).await;
+        ws.write_all(b"one").await.unwrap();
+        ws.write_all(b"two!").await.unwrap();
+        ws.flush().await.unwrap();
+        for expected in [&b"one"[..], b"two!"] {
+            match server.next().await.unwrap().unwrap() {
+                Message::Binary(data) => assert_eq!(&data[..], expected),
+                other => panic!("expected a binary frame, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ping_is_answered_while_the_client_only_reads() {
+        let (mut ws, mut server) = pair(4096).await;
+        let server = tokio::spawn(async move {
+            server
+                .send(Message::Ping(Bytes::from_static(b"hi")))
+                .await
+                .unwrap();
+            // The data below is only sent once the pong has come back.
+            loop {
+                if let Message::Pong(data) = server.next().await.unwrap().unwrap() {
+                    assert_eq!(&data[..], b"hi");
+                    break;
+                }
+            }
+            server
+                .send(Message::Binary(Bytes::from_static(b"after")))
+                .await
+                .unwrap();
+        });
+        let mut got = [0u8; 5];
+        timeout(Duration::from_secs(5), ws.read_exact(&mut got))
+            .await
+            .expect("the pong was never sent")
+            .unwrap();
+        assert_eq!(&got, b"after");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_close_frame_is_end_of_file() {
+        let (mut ws, mut server) = pair(4096).await;
+        server
+            .send(Message::Binary(Bytes::from_static(b"bye")))
+            .await
+            .unwrap();
+        server.close(None).await.unwrap();
+        let mut all = Vec::new();
+        ws.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"bye");
+        // Still at the end on a further read.
+        assert_eq!(ws.read(&mut [0u8; 4]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_connection_dropping_is_end_of_file() {
+        let (mut ws, server) = pair(4096).await;
+        drop(server);
+        assert_eq!(ws.read(&mut [0u8; 4]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_text_frame_is_invalid_data() {
+        let (mut ws, mut server) = pair(4096).await;
+        server.send(Message::Text("hello".into())).await.unwrap();
+        let err = ws.read(&mut [0u8; 8]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn a_large_write_arrives_whole_through_a_small_pipe() {
+        let (mut ws, mut server) = pair(16 * 1024).await;
+        let sent: Vec<u8> = (0..8 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let expected = sent.clone();
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while got.len() < expected.len() {
+                match server.next().await.unwrap().unwrap() {
+                    Message::Binary(data) => got.extend_from_slice(&data),
+                    other => panic!("expected a binary frame, got {other:?}"),
+                }
+            }
+            assert!(got == expected, "the data arrived changed");
+        });
+        ws.write_all(&sent).await.unwrap();
+        ws.flush().await.unwrap();
+        timeout(Duration::from_secs(20), reader)
+            .await
+            .expect("the large write never arrived")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn writing_after_the_peer_left_fails() {
+        let (mut ws, server) = pair(4096).await;
+        drop(server);
+        let mut result = Ok(());
+        for _ in 0..64 {
+            result = ws.write_all(b"data").await;
+            if result.is_err() {
+                break;
+            }
+        }
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_the_websocket() {
+        let (mut ws, mut server) = pair(4096).await;
+        ws.shutdown().await.unwrap();
+        assert!(matches!(
+            server.next().await,
+            Some(Ok(Message::Close(_))) | None
+        ));
+    }
+}
