@@ -442,6 +442,7 @@ type Fields<S, E> = Vec<Box<dyn SettingField<S, E>>>;
 /// The terminal themes the app ships (`TerminalTheme` in Swift).
 fn theme_options() -> Vec<ChoiceOption> {
     [
+        ("dark", "Dark"),
         ("default", "Match system"),
         ("solarized-dark", "Solarized Dark"),
         ("solarized-light", "Solarized Light"),
@@ -514,7 +515,7 @@ fn ssh_fields() -> Fields<SshSettings, EffectiveSsh> {
         field!("ssh.font_family", "Font", text("SF Mono"), |s: &String| !s.is_empty(), SshSettings, EffectiveSsh, font_family; font_family),
         field!("ssh.font_size", "Font size", FieldKind::Integer { min: 6, max: 72 }, |v: &u16| (6..=72).contains(v), SshSettings, EffectiveSsh, font_size; font_size),
         Box::new(TextChoice {
-            inner: field!("ssh.theme", "Theme", text("default"), is_theme, SshSettings, EffectiveSsh, theme; theme),
+            inner: field!("ssh.theme", "Theme", text("dark"), is_theme, SshSettings, EffectiveSsh, theme; theme),
             options: theme_options,
         }),
         field!("ssh.keepalive_secs", "Keep-alive (seconds)", FieldKind::Integer { min: 0, max: 3600 }, |v: &u32| *v <= 3600, SshSettings, EffectiveSsh, keepalive_secs; keepalive_secs),
@@ -1225,14 +1226,15 @@ mod tests {
         let ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["default", "solarized-dark", "solarized-light", "dracula"]
+            [
+                "dark",
+                "default",
+                "solarized-dark",
+                "solarized-light",
+                "dracula"
+            ]
         );
-        assert_eq!(
-            theme.value,
-            FieldValue::Choice {
-                id: "default".into()
-            }
-        );
+        assert_eq!(theme.value, FieldValue::Choice { id: "dark".into() });
         let set = |id: &str| {
             f.c.set_field(
                 ep.clone(),
