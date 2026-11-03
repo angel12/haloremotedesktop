@@ -69,3 +69,12 @@ These were found by the per-task and whole-branch reviews of `feat/core-foundati
 - **A hidden or inactive Halo on the Mac** keeps playing its front tab's sound. That matches §15 and the usual Mac clients; revisit if users ask.
 - **`test-rdpd`'s log lines are counted exactly** by the tests, so run one suite at a time per server.
 - **The end-to-end sound check has one block of margin,** because `FakeAudioOutput.now` stays 0. Tightening the jitter limit below 120 ms would turn it into a timeout.
+
+## Proxmox Console (from Plan G1)
+- **The QEMU reboot edge.** A VM's console survives a reboot, but a container's drops while the guest is briefly stopped. `restart_grace` (120 s) covers a reconnect in that gap only for Reboot or Reset pressed in Halo; a restart started elsewhere that stops the guest at the moment of a reconnect shows the off state until Start is pressed.
+- **System trust has no session test.** A certificate the OS trusts is accepted without a prompt, but the test server's certificate is self-signed and the OS store can't be extended in a test; only `check_system_trust` is covered, in `proto-proxmox`.
+- **VNC's RFB version isn't exposed.** `proto-vnc` agrees 3.8 with any 3.8 or later server and doesn't report the server's version, so the `capture` example prints "3.8 agreed".
+- **Golden fixtures.** `cargo run -p halo-proto-proxmox --features capture --example capture` against a real Proxmox VE still needs the user (it reads `~/.config/halo-spikes/.env`); `tests/fixtures/` holds only `.gitkeep` until then.
+- **The app's Proxmox screens are Plan G2's.** Until then the Swift app declines the start prompt, shows the off state as unavailable, stubs the API token sheet and leaves `.proxmox` out of `ProtocolTag.all` and `scalingKey`.
+- **The token's header bytes** inside hyper and tungstenite aren't zeroized; only Halo's own copies are.
+- **`Api` opens a connection per call** (`Connection: close`), so a Shut Down wait polls over a new TLS handshake each second.

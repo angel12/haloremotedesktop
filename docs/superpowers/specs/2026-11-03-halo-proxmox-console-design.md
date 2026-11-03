@@ -173,7 +173,7 @@ Every attempt, reconnects included, repeats steps 1–6: tickets are single-use.
 A new `SessionCommand::Power(PowerAction)`, where `PowerAction` is `Start | Reboot | Shutdown | Reset | Stop`. The driver runs it as a one-off API call with the session's accepted fingerprint and token, so it never prompts.
 - `Reset` on a container is refused before any call (the app hides it).
 - The driver polls `task_status` (every second, up to 2 minutes for Shutdown, 30 s otherwise). A failed task or API error becomes a `SessionEvent::Notice`: a 403 reads "This token can't power-manage web-01 (needs VM.PowerMgmt)". A Shutdown still running after 2 minutes reads "web-01 is still running. It may be ignoring the shutdown request; Stop turns it off."
-- A new `SessionEvent::GuestStatus { status, uptime_secs }` is sent on connect and after each action, for the menu's header.
+- A new `SessionEvent::GuestStatus { state, uptime_secs }` is sent on connect and after each action, for the menu's header.
 
 ### 7.3 Reboot, reset and the off state
 
@@ -284,3 +284,22 @@ Read from Proxmox VE's source (`qemu-server` `src/PVE/API2/Qemu.pm` and `pve-con
 - **A container console takes a size.** The container `vncproxy` accepts `width` (16–4096) and `height` (16–2160), so a container console opens at the window's size, clamped to those limits; `vncterm` can't be resized afterwards. A VM's `vncproxy` takes no size (it refuses parameters it doesn't list), so Halo sends the size only for a container.
 - **Both calls go to the same host.** `vncproxy` starts its listener on the node that received the request (reaching another node's guest over SSH) and `vncwebsocket` connects to it on localhost, so Halo must send both to the same address — the computer's host, never a different node.
 - **`vncwebsocket` is a GET** whose `port` must be 5900–5999 and whose `vncticket` is at most 512 characters; anything else from `vncproxy` is a protocol error.
+
+Changes made while drafting G1:
+
+- **The schema stamp is per record.** `SCHEMA_VERSION` is 3, but a row is stamped 3 only when it's a computer with a Proxmox endpoint or a folder with non-default Proxmox defaults (`node_schema`); every other row, deletions included, stays at `BASE_SCHEMA_VERSION` 2. A single bump would have made every record the new app writes unreadable on older apps. An older app keeps a Proxmox computer's row untouched and doesn't show it. A folder is stamped 3 when its Proxmox defaults differ from the default, because an older app would otherwise drop them when it re-saves the folder; on an older device such a folder is hidden and its computers show at the top level until the device upgrades. A folder with empty Proxmox defaults stays at 2.
+- **The guest is one value when syncing.** `core-sync` treats `/kind/endpoints/*/settings/guest` as atomic, because the guest has a `kind` key and would otherwise merge field by field with its `node` and `vmid` from different devices.
+- **`list_proxmox_guests` never prompts.** Rather than taking prompt objects, it returns `ProxmoxListError` (`NoGuestToken`, `Untrusted`, `CertificateChanged`, `TokenRejected`, `Forbidden`, `Network`, `Other`), and the app shows its own sheet. `trust_proxmox_certificate(endpoint_id, sha256)` pins the certificate last seen for that endpoint's address, and only if the fingerprint matches what was seen.
+- **`ServerCertificate`** is the record's name for a certificate in that error, because the app already has a `CertificateDetails` of its own.
+- **Pin lookup and storing are shared.** RDP and Proxmox both use `find_pin` and `store_pin`; RDP's behaviour is unchanged.
+- **A restart has a grace window.** After Reboot or Reset the driver expects the guest to show Stopped briefly (a container's console drops as it goes down). For `restart_grace` (120 s) a reconnect that finds the guest stopped retries instead of showing the guest as off. Shut Down, Stop, a successful connect or a Start end the window, as does a failed power action or a Reboot or Reset whose follow-up status is Running (see the outcome bullet below).
+- **A pending power action outlasts the console.** If the console drops while Reboot, Reset, Shut Down or Stop is waiting for its task, the reader holds the loss back until the result arrives, not only for Shut Down and Stop. A successful Shut Down or Stop then ends in the off state.
+- **A failed Start goes back to the off state.** Pressing Start replaces the off screen with Connecting, so a failure pushes a Notice and then `GuestOff` again.
+- **`GuestOff` closes as `RemoteClosed`** with the message "The guest is off.", so no new `CloseReason` reaches the app.
+- **Reset on a container is refused before any request.** `Api::power` returns an error for it, and the session shows a Notice ("dns is a container, which has no Reset. Use Reboot or Stop.") without calling Proxmox.
+- **Fixtures are raw.** A `capture` feature on `proto-proxmox` (as on `proto-rdp`) adds `Api::get_raw` and `post_raw` and a `redact` function; the `capture` example saves Proxmox's own bodies with tickets, passwords, UPIDs and the token id replaced. CI builds and tests it.
+- **`vncproxy`'s port is a string, and a missing guest is a 500.** Proxmox sends `"port": "5900"`, which the parser accepts as well as a number, and answers a guest that doesn't exist with HTTP 500 and "Configuration file ... does not exist", not 404. A "does not exist" message maps to `NoSuchGuest`, like a 404.
+- **A WebSocket that ends without a close frame is the end of the stream.** Proxmox cuts the console that way when a guest stops, so `WsStream` reads it as EOF rather than an error.
+- **The VNC writer flushes each message,** because a WebSocket stream holds a frame until it's flushed.
+- **A power action's outcome is Ok, Failed or Slow.** Only a failure ends the restart window; a slow Reboot or Reset keeps it, and a Reboot or Reset whose follow-up status is Running ends it, because the guest is back.
+- **The ignored-shutdown session test uses real time with a short limit** rather than paused time (spec §10), because the test server answers over real sockets and paused time would fire the 15 s call timeouts.
