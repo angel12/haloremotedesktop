@@ -436,3 +436,70 @@ async fn the_next_request_goes_out_while_an_update_is_drawn_and_a_bad_one_still_
     let asked = tokio::time::timeout(Duration::from_secs(2), asked_rx).await;
     assert_eq!(asked, Ok(Ok(true)), "the next request went out");
 }
+
+/// The server side of a VNC-password sign-in, written by hand over a stream.
+async fn serve_vnc_auth(mut s: tokio::io::DuplexStream, password: &str) -> tokio::io::DuplexStream {
+    s.write_all(b"RFB 003.008\n").await.unwrap();
+    let mut version = [0u8; 12];
+    s.read_exact(&mut version).await.unwrap();
+    assert_eq!(&version, b"RFB 003.008\n");
+    s.write_all(&[1, 2]).await.unwrap();
+    assert_eq!(s.read_u8().await.unwrap(), 2);
+    let challenge = [7u8; 16];
+    s.write_all(&challenge).await.unwrap();
+    let mut reply = [0u8; 16];
+    s.read_exact(&mut reply).await.unwrap();
+    let ok = reply == halo_proto_vnc::auth::vnc_response(&challenge, password);
+    s.write_u32(if ok { 0 } else { 1 }).await.unwrap();
+    if !ok {
+        s.write_u32(6).await.unwrap();
+        s.write_all(b"Denied").await.unwrap();
+        return s;
+    }
+    assert_eq!(s.read_u8().await.unwrap(), 1); // ClientInit: shared
+    s.write_u16(64).await.unwrap();
+    s.write_u16(48).await.unwrap();
+    s.write_all(&[0u8; 16]).await.unwrap(); // pixel format, ignored
+    s.write_u32(6).await.unwrap();
+    s.write_all(b"duplex").await.unwrap();
+    s
+}
+
+#[tokio::test]
+async fn the_handshake_runs_over_any_stream() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(hs.offered(), &[2]);
+    let authed = hs.auth_vnc("secret12").await.unwrap();
+    assert_eq!((authed.width, authed.height), (64, 48));
+    assert_eq!(authed.name, "duplex");
+    // Starting it splits the stream; the client's first words are its setup.
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, writer) = authed.start(fb);
+    let mut server = server.await.unwrap();
+    assert_eq!(server.read_u8().await.unwrap(), 0); // SetPixelFormat
+    writer.close();
+}
+
+#[tokio::test]
+async fn a_wrong_password_over_a_stream_is_refused() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    match hs.auth_vnc("wrong").await {
+        Err(VncError::AuthFailed(reason)) => assert_eq!(reason, "Denied"),
+        other => panic!("unexpected: {:?}", other.map(|_| ())),
+    }
+}
+
+#[tokio::test]
+async fn a_silent_stream_times_out() {
+    let (client, _server) = tokio::io::duplex(1024);
+    let r = halo_proto_vnc::connect_stream(client, Duration::from_millis(100)).await;
+    assert!(matches!(r, Err(VncError::Timeout)));
+}

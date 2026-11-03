@@ -9,5 +9,8 @@ pub mod input;
 pub mod messages;
 mod pixels;
 
-pub use client::{connect, Authed, ConnectParams, Handshake, VncEvent, VncReader, VncWriter};
+pub use client::{
+    connect, connect_stream, Authed, ConnectParams, Handshake, VncEvent, VncReader, VncStream,
+    VncWriter,
+};
 pub use error::VncError;
