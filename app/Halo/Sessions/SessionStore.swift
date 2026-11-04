@@ -109,6 +109,9 @@ final class SessionStore {
     /// One laid out before starts at once, at its last size, even off screen.
     func connect(_ tab: SessionTab, library: LibraryStore) {
         if let row = library.row(tab.hostId) { tab.hostName = row.name }
+        if tab.endpointProtocol == .proxmox {
+            tab.guest = library.proxmoxGuest(host: tab.hostId, endpoint: tab.endpointId)
+        }
         guard Self.waitsForLayout(tab.endpointProtocol), let graphics = tab.graphics, !graphics.hasLayout else {
             return openSession(tab, library: library)
         }
@@ -188,6 +191,9 @@ final class SessionStore {
                          settings: GraphicalSettings(model: model, protocol: endpoint.protocol, phone: isPhone))
             : SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
                          protocolTitle: endpoint.protocol.title, appearance: TerminalAppearance(model: model))
+        if endpoint.protocol == .proxmox {
+            tab.guest = library?.proxmoxGuest(host: hostId, endpoint: endpoint.id)
+        }
         tab.onBell = { [weak self, weak tab] in
             guard let self, let tab, tab.id != self.selectedId else { return }
             tab.bell = true

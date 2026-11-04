@@ -251,6 +251,20 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(tab.phase, .closed(.internal(message: "Choose a guest in the inspector first.")))
         XCTAssertEqual(f.sessions.lastGraphicalOpen?.scalePercent, 100)
         XCTAssertEqual(f.sessions.lastGraphicalOpen?.keyboardLayout, "")
+        XCTAssertNil(tab.guest)
+        XCTAssertEqual(tab.guestName, "pve", "no guest: the computer's name")
+
+        // A guest chosen since is read when the tab connects again.
+        let web = ProxmoxGuestRecord(node: "pve2", vmid: 104, kind: .qemu, name: "web-01")
+        try f.core.setProxmoxGuest(host: host.id, endpoint: endpoint.id, guest: web)
+        f.sessions.connect(tab, library: f.library)
+        XCTAssertEqual(tab.guest, web)
+        XCTAssertEqual(tab.guestName, "web-01")
+        tab.apply(.guestStatus(state: .running, uptimeSecs: 90))
+        XCTAssertEqual(tab.guestStatus?.uptimeSecs, 90)
+        XCTAssertFalse(tab.isGuestOff)
+        tab.apply(.guestStatus(state: .stopped, uptimeSecs: 0))
+        XCTAssertTrue(tab.isGuestOff)
     }
 
     func testAVNCTabAsksAboutEncryptionFirst() async throws {

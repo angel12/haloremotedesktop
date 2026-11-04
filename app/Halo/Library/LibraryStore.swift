@@ -115,6 +115,11 @@ final class LibraryStore {
         }
     }
 
+    /// The guest a Proxmox connection opens, or nil until one is chosen.
+    func proxmoxGuest(host: String, endpoint: String) -> ProxmoxGuestRecord? {
+        query { try core.proxmoxGuest(host: host, endpoint: endpoint) } ?? nil
+    }
+
     /// Every live folder with its depth, for "Move to...".
     func allFolders() -> [(row: NodeRow, depth: Int)] {
         var out: [(NodeRow, Int)] = []

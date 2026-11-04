@@ -41,6 +41,11 @@ final class SessionTab: Identifiable {
     var touchMode: TouchMode = .trackpad {
         didSet { graphics?.touchMode = touchMode }
     }
+    /// Proxmox tabs: the guest the connection opens, read from its settings
+    /// when the tab opens and each time it connects.
+    var guest: ProxmoxGuestRecord?
+    /// Proxmox tabs: the guest's power state, for the power menu.
+    var guestStatus: GuestStatus?
     /// Mac: keys just started going to the remote; the view says how to get them back.
     var keyboardHint = false
     /// Graphical tabs: the screen has the keyboard (iOS: the software keyboard is up).
@@ -66,6 +71,12 @@ final class SessionTab: Identifiable {
     @ObservationIgnored var isFront: () -> Bool = { true }
 
     var title: String { "\(hostName) · \(protocolTitle)" }
+
+    /// Proxmox: what the power menu and its questions call the guest.
+    var guestName: String { guest?.displayName ?? hostName }
+
+    /// Proxmox: the guest is switched off, so the power menu offers Start.
+    var isGuestOff: Bool { guestStatus?.state == .stopped }
 
     /// RDP: the session's sound is being read.
     var readsAudio: Bool { audioPump != nil }
@@ -226,9 +237,8 @@ final class SessionTab: Identifiable {
         case .startGuestPrompt(let id, _):
             // Plan G2 adds its sheet; until then a stopped guest is not started (Cancel).
             session?.answerTrust(promptId: id, trust: false)
-        case .guestStatus:
-            // Plan G2 shows the power state.
-            break
+        case .guestStatus(let state, let uptimeSecs):
+            guestStatus = GuestStatus(state: state, uptimeSecs: uptimeSecs, at: .now)
         case .desktopResized(let width, let height):
             graphics?.desktopResized(width: width, height: height)
         case .cursor(let width, let height, let hotspotX, let hotspotY, let rgba):
@@ -272,6 +282,12 @@ final class SessionTab: Identifiable {
         guard case .kbd(let id, _, _, _)? = prompt else { return }
         prompt = nil
         ssh?.answerKbdInteractive(promptId: id, answers: answers)
+    }
+
+    /// Proxmox: starts, reboots, shuts down, resets or stops the guest. Rust
+    /// reports the outcome as a notice, a status or the off state.
+    func power(_ action: PowerActionRecord) {
+        graphical?.power(action: action)
     }
 
     /// Skips the wait before the next automatic reconnect attempt.

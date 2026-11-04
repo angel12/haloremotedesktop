@@ -222,6 +222,55 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(GraphicalSettings.scalingKey(for: .proxmox), "proxmox.scaling")
     }
 
+    func testAGuestIsNamedByItsNameOrId() {
+        let web = ProxmoxGuestRecord(node: "pve2", vmid: 104, kind: .qemu, name: "web-01")
+        XCTAssertEqual(web.summary, "web-01 · VM 104 on pve2")
+        XCTAssertEqual(web.displayName, "web-01")
+        let unnamed = ProxmoxGuestRecord(node: "pve1", vmid: 200, kind: .lxc, name: nil)
+        XCTAssertEqual(unnamed.summary, "CT 200 on pve1")
+        XCTAssertEqual(unnamed.displayName, "CT 200")
+    }
+
+    /// The power menu's header counts the uptime on from when Rust reported it.
+    func testTheGuestStatusHeader() {
+        let at = Date(timeIntervalSince1970: 1_000_000)
+        let running = GuestStatus(state: .running, uptimeSecs: 3 * 86_400, at: at)
+        XCTAssertEqual(running.header(now: at), "Running · up 3 d")
+        XCTAssertEqual(GuestStatus(state: .running, uptimeSecs: 3_000, at: at).header(now: at + 600),
+                       "Running · up 1 h", "50 min, then 10 more")
+        XCTAssertEqual(GuestStatus(state: .running, uptimeSecs: 0, at: at).header(now: at + 5), "Running",
+                       "just started")
+        XCTAssertEqual(GuestStatus(state: .stopped, uptimeSecs: 0, at: at).header(now: at), "Off")
+        XCTAssertEqual(GuestStatus(state: .paused, uptimeSecs: 9, at: at).header(now: at), "Paused")
+        XCTAssertEqual(GuestStatus(state: .unknown, uptimeSecs: 0, at: at).header(now: at), "State unknown")
+        XCTAssertEqual(GuestStatus.duration(59), "59 s")
+        XCTAssertEqual(GuestStatus.duration(60), "1 min")
+        XCTAssertEqual(GuestStatus.duration(86_399), "23 h")
+    }
+
+    /// Spec §8's table: Reset only for a VM, Start only when off, and what each one asks.
+    func testThePowerMenu() {
+        XCTAssertEqual(PowerActionRecord.menu(kind: .qemu, off: false), [.reboot, .shutdown, .reset, .stop])
+        XCTAssertEqual(PowerActionRecord.menu(kind: .lxc, off: false), [.reboot, .shutdown, .stop])
+        XCTAssertEqual(PowerActionRecord.menu(kind: .qemu, off: true), [.start])
+        XCTAssertEqual(PowerActionRecord.menu(kind: .lxc, off: true), [.start])
+        XCTAssertEqual([PowerActionRecord.start, .reboot, .shutdown, .reset, .stop].map(\.title),
+                       ["Start", "Reboot", "Shut Down", "Reset", "Stop"])
+        XCTAssertEqual(PowerActionRecord.shutdown.id, "shutdown")
+        XCTAssertNil(PowerActionRecord.start.confirmation(name: "web-01"))
+        XCTAssertEqual(PowerActionRecord.reboot.confirmation(name: "web-01"),
+                       PowerConfirmation(title: "Reboot web-01?",
+                                         message: "Halo asks web-01's operating system to restart."))
+        XCTAssertEqual(PowerActionRecord.shutdown.confirmation(name: "web-01")?.title, "Shut down web-01?")
+        XCTAssertEqual(PowerActionRecord.reset.confirmation(name: "web-01"),
+                       PowerConfirmation(title: "Reset web-01?",
+                                         message: "This is like pressing the reset button; unsaved work is lost."))
+        XCTAssertEqual(PowerActionRecord.stop.confirmation(name: "web-01"),
+                       PowerConfirmation(title: "Stop web-01?", message: "This is like pulling the power cord."))
+        XCTAssertEqual([PowerActionRecord.reboot, .shutdown, .reset, .stop].map(\.isDestructive),
+                       [false, false, true, true])
+    }
+
     func testDisplayScalingIdsAndTitles() {
         XCTAssertEqual(DisplayScaling.menu.map(\.title),
                        ["Auto", "100%", "125%", "150%", "200%", "300%", "Low resolution"])

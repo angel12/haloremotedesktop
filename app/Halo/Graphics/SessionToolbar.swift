@@ -3,14 +3,15 @@ import SwiftUI
 import AppKit
 #endif
 
-/// The graphical session's controls: display mode (with Save as Connection
-/// Default), RDP's display scaling, Send Keys, Paste to Remote, the keyboard
+/// The graphical session's controls: Proxmox's power menu, display mode
+/// (with Save as Connection Default), RDP's display scaling, Send Keys, Paste to Remote, the keyboard
 /// and trackpad/touch buttons (iOS), full screen and the view-only lock. A
 /// view-only session gets no input controls.
 struct SessionToolbarItems: View {
     let tab: SessionTab
 
     var body: some View {
+        if tab.endpointProtocol == .proxmox { PowerMenu(tab: tab) }
         DisplayModeMenu(tab: tab)
         if tab.endpointProtocol == .rdp { DisplayScalingMenu(tab: tab) }
         if !tab.viewOnly {
@@ -28,6 +29,55 @@ struct SessionToolbarItems: View {
                 .help("View only: Halo sends no input or clipboard")
                 .accessibilityLabel("View only")
                 .accessibilityIdentifier("viewOnly")
+        }
+    }
+}
+
+/// Proxmox: Reboot, Shut Down, Reset (VMs only) and Stop, each asked first
+/// with Cancel as the default; Start when the guest is off. The header shows
+/// the guest's state.
+struct PowerMenu: View {
+    let tab: SessionTab
+    @State private var asking: PowerActionRecord?
+
+    private var usable: Bool {
+        guard tab.guest != nil else { return false }
+        return tab.phase == .connected || tab.isGuestOff
+    }
+
+    var body: some View {
+        let confirmation = asking?.confirmation(name: tab.guestName)
+        Menu {
+            Section(tab.guestStatus?.header(now: .now) ?? tab.guestName) {
+                ForEach(PowerActionRecord.menu(kind: tab.guest?.kind ?? .qemu, off: tab.isGuestOff),
+                        id: \.self) { action in
+                    Button(action.title, systemImage: action.symbol) {
+                        if action.confirmation(name: tab.guestName) == nil { tab.power(action) } else {
+                            asking = action
+                        }
+                    }
+                    .accessibilityIdentifier("power-\(action.id)")
+                }
+            }
+        } label: {
+            Label("Power", systemImage: "power")
+        }
+        .disabled(!usable)
+        .help("Power")
+        .accessibilityIdentifier("powerMenu")
+        .alert(confirmation?.title ?? "", isPresented: Binding(
+            get: { asking != nil }, set: { if !$0 { asking = nil } }
+        ), presenting: asking) { action in
+            Button("Cancel", role: .cancel) { asking = nil }
+                .keyboardShortcut(.defaultAction)
+                .accessibilityIdentifier("powerCancel")
+            Button(action.title, role: action.isDestructive ? .destructive : nil) {
+                asking = nil
+                tab.power(action)
+            }
+            .accessibilityIdentifier("powerConfirm")
+        } message: { _ in
+            Text(confirmation?.message ?? "")
         }
     }
 }
