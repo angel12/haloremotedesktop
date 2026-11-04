@@ -14,12 +14,12 @@ struct CredentialsView: View {
                 SheetErrorRow()
                 if library.credentials.isEmpty {
                     ContentUnavailableView("No saved credentials", systemImage: "key",
-                                           description: Text("Add a password or SSH key to reuse it across computers."))
+                                           description: Text("Add a password, SSH key or Proxmox API token to reuse it across computers."))
                 }
                 ForEach(library.credentials, id: \.id) { c in
                     Button { editing = c } label: {
                         HStack {
-                            Image(systemName: c.kind == .sshKey ? "key.horizontal" : "person.badge.key")
+                            Image(systemName: Self.icon(c.kind))
                             VStack(alignment: .leading) {
                                 Text(c.name)
                                 Text([c.username, c.domain].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " @ "))
@@ -48,7 +48,7 @@ struct CredentialsView: View {
                 }
                 ToolbarItem(placement: Self.addPlacement) {
                     Menu {
-                        Button("Password or Key…", systemImage: "key") { adding = true }
+                        Button("Password, Key or Token…", systemImage: "key") { adding = true }
                             .accessibilityIdentifier("addPasswordOrKey")
                         Button("Generate SSH Key…", systemImage: "key.horizontal") { generating = true }
                             .accessibilityIdentifier("generateSshKey")
@@ -75,6 +75,14 @@ struct CredentialsView: View {
 }
 
 extension CredentialsView {
+    static func icon(_ kind: CredKindTag) -> String {
+        switch kind {
+        case .password: "person.badge.key"
+        case .sshKey: "key.horizontal"
+        case .apiToken: "server.rack"
+        }
+    }
+
     /// A Mac sheet draws only its automatic item (bottom left) beside Done;
     /// a primary action there is dropped, taking the Add menu with it.
     static var addPlacement: ToolbarItemPlacement {

@@ -174,5 +174,30 @@ final class SessionFlowTests: XCTestCase {
         app.buttons["generateDone"].tap()
         XCTAssertTrue(app.buttons["credential-Laptop"].waitForExistence(timeout: 5))
     }
+
+    /// The Proxmox API token type names its fields for a token and has no domain.
+    @MainActor
+    func testAnApiTokenIsCreatedWithTokenFields() throws {
+        let app = XCUIApplication.freshUnlocked()
+        app.buttons["credentialsButton"].tap()
+        app.buttons["addCredential"].tap()
+        app.buttons["addPasswordOrKey"].tap()
+        let kind = app.buttons["credKind"]
+        XCTAssertTrue(kind.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["credDomain"].exists)
+        kind.tap()
+        app.buttons["Proxmox API token"].tap()
+        XCTAssertTrue(app.textFields["credDomain"].waitForNonExistence(timeout: 5))
+        let user = app.textFields["credUser"]
+        XCTAssertEqual(user.placeholderValue, "Token ID (user@realm!name)")
+        let secret = app.secureTextFields["credPassword"]
+        XCTAssertEqual(secret.placeholderValue, "Secret")
+        let name = app.textFields["credName"]
+        name.tap(); name.typeText("pve")
+        user.tap(); user.typeText("halo@pve!console")
+        secret.tap(); secret.typeText("token-secret")
+        app.buttons["credSave"].tap()
+        XCTAssertTrue(app.buttons["credential-pve"].waitForExistence(timeout: 5))
+    }
     #endif
 }
