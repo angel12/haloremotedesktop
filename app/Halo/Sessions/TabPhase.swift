@@ -103,8 +103,10 @@ extension InsecureKind {
 
 extension CloseReason {
     /// A plain-language sentence for the closed overlay (spec §8).
-    /// `certificates`: the server proves itself with a certificate (RDP), not a host key.
-    func message(host: String, certificates: Bool = false) -> String {
+    /// `certificates`: the server proves itself with a certificate (RDP,
+    /// Proxmox), not a host key. `explained`: an internal error carries a
+    /// sentence for the user (Proxmox: "No guest 104 on pve2.").
+    func message(host: String, certificates: Bool = false, explained: Bool = false) -> String {
         switch self {
         case .network(let kind):
             switch kind {
@@ -134,16 +136,18 @@ extension CloseReason {
                 "Session ended."
             }
         case .userClosed: "Not connected."
-        case .internal: "Something went wrong in Halo."
+        case .internal(let message): explained && !message.isEmpty ? message : "Something went wrong in Halo."
         }
     }
 
-    /// Whether "Edit Connection" is worth offering next to Reconnect.
-    var offersEdit: Bool {
+    /// Whether "Edit Connection" is worth offering next to Reconnect. An
+    /// explained internal error (Proxmox) is usually the guest's setting.
+    func offersEdit(explained: Bool = false) -> Bool {
         switch self {
         case .network(let kind): kind != .lost
         case .authFailed, .unsupported: true
-        case .trustRejected, .hostKeyChanged, .remoteClosed, .userClosed, .internal: false
+        case .internal: explained
+        case .trustRejected, .hostKeyChanged, .remoteClosed, .userClosed: false
         }
     }
 }

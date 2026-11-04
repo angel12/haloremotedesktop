@@ -195,6 +195,33 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertTrue(GraphicalSettings(model: same, protocol: .rdp, phone: true).phone)
     }
 
+    /// A Proxmox console reads `proxmox.*` (VNC's settings) and opens at the view's size.
+    func testProxmoxSettingsComeFromTheInspectorModel() {
+        let fields: [(String, FieldValue)] = [
+            ("proxmox.scaling", .choice(id: "actual_size")),
+            ("proxmox.resize_to_window", .bool(value: false)),
+            ("proxmox.view_only", .bool(value: true)),
+            ("proxmox.clipboard", .bool(value: false)),
+        ]
+        let model = InspectorModel(title: "t", sections: [InspectorSection(
+            id: "s", title: "Proxmox Console",
+            fields: fields.map { key, value in
+                FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
+                           inheritable: true, overridden: true)
+            })], links: [])
+        let s = GraphicalSettings(model: model, protocol: .proxmox)
+        XCTAssertEqual(s.scaling, .actualSize)
+        XCTAssertFalse(s.resizeToWindow)
+        XCTAssertTrue(s.viewOnly)
+        XCTAssertFalse(s.clipboard)
+        XCTAssertTrue(s.sizesConsole)
+        XCTAssertNil(s.rdp, "a console has no RDP display")
+        XCTAssertFalse(s.playsSound)
+        XCTAssertTrue(GraphicalSettings(model: nil, protocol: .proxmox).sizesConsole)
+        XCTAssertFalse(GraphicalSettings(model: nil, protocol: .vnc).sizesConsole)
+        XCTAssertEqual(GraphicalSettings.scalingKey(for: .proxmox), "proxmox.scaling")
+    }
+
     func testDisplayScalingIdsAndTitles() {
         XCTAssertEqual(DisplayScaling.menu.map(\.title),
                        ["Auto", "100%", "125%", "150%", "200%", "300%", "Low resolution"])

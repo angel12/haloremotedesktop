@@ -222,6 +222,35 @@ final class SessionStoreTests: XCTestCase {
                       "Rust reconnects at the iPhone resolution")
         XCTAssertEqual(SessionStore.graphicalOpen(settings: .standard, space: space) { "de-CH" }, .ignored,
                        "VNC and Screen Sharing")
+        var console = GraphicalSettings.standard
+        console.sizesConsole = true
+        XCTAssertEqual(SessionStore.graphicalOpen(settings: console, space: space) { "de-CH" },
+                       GraphicalOpen(width: 2000, height: 1200, scalePercent: 100, keyboardLayout: "", phone: false),
+                       "a Proxmox console opens at the view's size")
+        let unlaid = DisplaySpace(view: .zero, screen: .zero, pointScale: 1)
+        XCTAssertEqual(SessionStore.graphicalOpen(settings: console, space: unlaid) { "de-CH" }.width, 0)
+    }
+
+    /// Proxmox Console opens in a graphical tab, and its own errors reach the overlay.
+    func testAProxmoxTabIsAGraphicalTab() async throws {
+        let f = try await fixture()
+        f.sessions.layoutWait = .milliseconds(10)
+        let (host, endpoint) = try computer("pve", port: 9, protocol: .proxmox, in: f)
+        XCTAssertTrue(ProtocolTag.all.contains(.proxmox), "offered in Add Connection")
+        XCTAssertTrue(SessionStore.isGraphical(.proxmox))
+        XCTAssertTrue(SessionStore.waitsForLayout(.proxmox))
+        XCTAssertFalse(SessionStore.waitsForLayout(.vnc))
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        XCTAssertEqual(tab.title, "pve · Proxmox Console")
+        XCTAssertNotNil(tab.graphics)
+        XCTAssertTrue(tab.usesCertificates)
+        XCTAssertNil(tab.audio)
+        await waitUntil { if case .closed = tab.phase { true } else { false } }
+        // No guest is chosen, so Rust stops before it connects.
+        XCTAssertEqual(tab.phase, .closed(.internal(message: "Choose a guest in the inspector first.")))
+        XCTAssertEqual(f.sessions.lastGraphicalOpen?.scalePercent, 100)
+        XCTAssertEqual(f.sessions.lastGraphicalOpen?.keyboardLayout, "")
     }
 
     func testAVNCTabAsksAboutEncryptionFirst() async throws {

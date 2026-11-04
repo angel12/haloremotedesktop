@@ -70,6 +70,9 @@ final class SessionTab: Identifiable {
     /// RDP: the session's sound is being read.
     var readsAudio: Bool { audioPump != nil }
 
+    /// RDP and Proxmox servers prove themselves with a certificate, not a host key.
+    var usesCertificates: Bool { endpointProtocol == .rdp || endpointProtocol == .proxmox }
+
     /// Screen Sharing tabs say they aren't encrypted (in the tooltip and the iPhone menu).
     var isScreenSharing: Bool { endpointProtocol == .screenSharing }
 
@@ -215,9 +218,11 @@ final class SessionTab: Identifiable {
             prompt = .insecure(promptId: id, host: host, port: port, kind: kind)
         case .certificatePrompt(let id, let host, let port, let sha256, let subject, let issuer, let notBeforeMs,
                                 let notAfterMs, let trustedBySystem, let nameMatches, let kind):
-            prompt = .certificate(promptId: id, details: CertificateDetails(
+            var details = CertificateDetails(
                 host: host, port: port, sha256: sha256, subject: subject, issuer: issuer, notBeforeMs: notBeforeMs,
-                notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind))
+                notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind)
+            details.server = endpointProtocol == .proxmox ? .proxmox : .windows
+            prompt = .certificate(promptId: id, details: details)
         case .startGuestPrompt(let id, _):
             // Plan G2 adds its sheet; until then a stopped guest is not started (Cancel).
             session?.answerTrust(promptId: id, trust: false)

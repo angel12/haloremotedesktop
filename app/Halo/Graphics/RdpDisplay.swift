@@ -140,6 +140,14 @@ extension GraphicalOpen {
                   keyboardLayout: keyboardLayout, phone: phone)
     }
 
+    /// A Proxmox console at the view's size in pixels. Rust sends it only for
+    /// a container, clamped to what Proxmox accepts.
+    init(console space: DisplaySpace) {
+        func pixels(_ v: CGFloat) -> UInt32 { v.isFinite && v > 0 ? UInt32(clamping: Int(v.rounded())) : 0 }
+        self.init(width: pixels(space.view.width), height: pixels(space.view.height), scalePercent: 100,
+                  keyboardLayout: "", phone: false)
+    }
+
     /// VNC and Screen Sharing ignore the view.
     static let ignored = GraphicalOpen(width: 0, height: 0, scalePercent: 100, keyboardLayout: "", phone: false)
 }

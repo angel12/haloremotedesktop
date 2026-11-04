@@ -35,10 +35,21 @@ final class SessionModelTests: XCTestCase {
                        "Session ended (exit status 3).")
         XCTAssertEqual(CloseReason.remoteClosed(exitStatus: nil, message: "You signed out of Windows.")
             .message(host: "pc01"), "You signed out of Windows.")
-        XCTAssertTrue(CloseReason.network(kind: .refused).offersEdit)
-        XCTAssertFalse(CloseReason.network(kind: .lost).offersEdit)
-        XCTAssertTrue(CloseReason.authFailed(message: nil).offersEdit)
-        XCTAssertFalse(CloseReason.hostKeyChanged.offersEdit)
+        XCTAssertTrue(CloseReason.network(kind: .refused).offersEdit())
+        XCTAssertFalse(CloseReason.network(kind: .lost).offersEdit())
+        XCTAssertTrue(CloseReason.authFailed(message: nil).offersEdit())
+        XCTAssertFalse(CloseReason.hostKeyChanged.offersEdit())
+    }
+
+    /// Proxmox's internal errors are sentences for the user; elsewhere they stay hidden.
+    func testProxmoxExplainsItsInternalErrors() {
+        let noGuest = CloseReason.internal(message: "No guest 104 on pve2.")
+        XCTAssertEqual(noGuest.message(host: "pve", explained: true), "No guest 104 on pve2.")
+        XCTAssertEqual(noGuest.message(host: "pve"), "Something went wrong in Halo.")
+        XCTAssertEqual(CloseReason.internal(message: "").message(host: "pve", explained: true),
+                       "Something went wrong in Halo.")
+        XCTAssertTrue(noGuest.offersEdit(explained: true), "the guest is in the connection's settings")
+        XCTAssertFalse(noGuest.offersEdit())
     }
 
     func testExtraKeyBytesFollowTheCursorMode() {
@@ -146,6 +157,30 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(other.commonName, "pc01.example.com")
         other.subject = "O=Example"
         XCTAssertEqual(other.commonName, "O=Example", "no common name: the whole subject")
+    }
+
+    /// A Proxmox server's certificate: "server", port 8006 left out, and Proxmox's own hints.
+    func testProxmoxCertificateWording() {
+        let now = Date(timeIntervalSince1970: 1_793_188_800) // 2026-10-28 12:00 UTC
+        func wording(_ details: CertificateDetails) -> CertificateWording {
+            details.wording(now: now, locale: Locale(identifier: "en_US"), timeZone: TimeZone(identifier: "UTC")!)
+        }
+        var pve = CertificateDetails(host: "pve.home.arpa", port: 8006, sha256: "AB:CD", subject: "CN=pve1.home.arpa",
+                                     issuer: "CN=Proxmox Virtual Environment", notBeforeMs: 1_790_812_800_000,
+                                     notAfterMs: 1_806_537_600_000, trustedBySystem: false, nameMatches: false,
+                                     kind: .new)
+        pve.server = .proxmox
+        let new = wording(pve)
+        XCTAssertEqual(new.title, "Trust This Server?")
+        XCTAssertEqual(new.headline, "Halo hasn't seen this server's certificate before.")
+        XCTAssertEqual(new.server, "pve.home.arpa")
+        XCTAssertEqual(new.name, "It's issued to pve1.home.arpa, not pve.home.arpa. Proxmox VE names its own certificate "
+                       + "after the node, so this is usual for an address it doesn't list.")
+        pve.port = 3389
+        XCTAssertEqual(wording(pve).server, "pve.home.arpa:3389")
+        pve.kind = .changed(oldSha256: "EF:01", oldNotAfterMs: 1_793_188_800_000 - 86_400_000)
+        XCTAssertEqual(wording(pve).warning, "The previous certificate expired on October 27, 2026. "
+                       + "Proxmox VE renews its certificates, so this is expected if nothing else changed.")
     }
 
     func testCertificateClosesSayCertificate() {

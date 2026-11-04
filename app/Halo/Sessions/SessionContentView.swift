@@ -76,14 +76,15 @@ struct SessionStatusOverlay: View {
                     Button("Cancel") { sessions.close(tab) }
                 }
             case .closed(let reason):
-                Text(reason.message(host: tab.hostName, certificates: tab.endpointProtocol == .rdp))
+                Text(reason.message(host: tab.hostName, certificates: tab.usesCertificates,
+                                    explained: tab.endpointProtocol == .proxmox))
                     .multilineTextAlignment(.center)
                     .accessibilityIdentifier("overlayMessage")
                 HStack {
                     Button("Reconnect") { sessions.connect(tab, library: library) }
                         .buttonStyle(.borderedProminent)
                         .accessibilityIdentifier("overlayReconnect")
-                    if reason.offersEdit { editButton }
+                    if reason.offersEdit(explained: tab.endpointProtocol == .proxmox) { editButton }
                 }
             case .notConnected:
                 Text("Not connected")
