@@ -28,12 +28,14 @@ fn rdp_credential(c: &Credential) -> Option<hs::RdpCredential> {
     }
 }
 
-/// Resolves one RDP connection. Runs under the core lock.
+/// Resolves one RDP connection, at the iPhone resolution when `phone`.
+/// Runs under the core lock.
 pub(crate) fn resolve_rdp(
     tree: &Tree,
     credentials: &std::collections::BTreeMap<Uuid, Credential>,
     host: Uuid,
     endpoint: Uuid,
+    phone: bool,
 ) -> Result<hs::RdpTarget, HaloError> {
     let (eff, address) = openable(tree, host, endpoint)?;
     let EffectiveSettings::Rdp(r) = &eff.settings else {
@@ -47,7 +49,12 @@ pub(crate) fn resolve_rdp(
     };
     let own = own_credential(eff.credential.origin, eff.credential.value)
         .and_then(|id| credentials.get(&id));
-    let (fixed_size, follow_window) = match r.resolution.value {
+    let resolution = if phone {
+        r.phone_resolution.value.or(r.resolution.value)
+    } else {
+        r.resolution.value
+    };
+    let (fixed_size, follow_window) = match resolution {
         Resolution::FitWindow => (None, true),
         Resolution::MatchDisplay => (None, false),
         Resolution::Fixed { width, height } => (Some((width, height)), false),
@@ -126,6 +133,8 @@ pub(crate) struct RdpEnv {
     pub(crate) core: Weak<HaloCore>,
     pub(crate) host: Uuid,
     pub(crate) endpoint: Uuid,
+    /// Connect at the iPhone resolution.
+    pub(crate) phone: bool,
 }
 
 impl RdpEnv {
@@ -139,7 +148,7 @@ impl RdpEnv {
 impl hs::RdpEnvironment for RdpEnv {
     fn resolve(&self) -> Result<hs::RdpTarget, EnvError> {
         self.core()?
-            .read(|tree, creds| resolve_rdp(tree, creds, self.host, self.endpoint))
+            .read(|tree, creds| resolve_rdp(tree, creds, self.host, self.endpoint, self.phone))
             .map_err(env_error)
     }
 
@@ -176,6 +185,36 @@ impl hs::RdpEnvironment for RdpEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_connects_at_its_own_resolution() {
+        use halo_core_model::{
+            Endpoint, Inheritable, Node, PhoneResolution, ProtocolSettings, RdpSettings,
+        };
+        let mut tree = Tree::default();
+        let mut node = Node::new_host("pc", None, "a", "127.0.0.1");
+        let mut settings = RdpSettings::default();
+        settings.display.phone_resolution = Inheritable::Value(PhoneResolution::Fixed {
+            width: 1920,
+            height: 1080,
+        });
+        let endpoint = node
+            .as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::Rdp(settings)));
+        let host = node.id;
+        tree.upsert(node);
+        let creds = std::collections::BTreeMap::new();
+
+        let t = resolve_rdp(&tree, &creds, host, endpoint, false).unwrap();
+        assert_eq!(
+            (t.fixed_size, t.follow_window),
+            (None, true),
+            "Fit window elsewhere"
+        );
+        let t = resolve_rdp(&tree, &creds, host, endpoint, true).unwrap();
+        assert_eq!((t.fixed_size, t.follow_window), (Some((1920, 1080)), false));
+    }
 
     #[test]
     fn domains_go_back_into_the_user_name() {

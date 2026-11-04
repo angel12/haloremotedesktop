@@ -127,20 +127,29 @@ final class SessionStore {
     /// it falls back to its window's or the screen's size.
     var layoutWait: Duration = .seconds(1)
 
+    /// RDP connects at its "Resolution on iPhone" setting (tests set it).
+    var isPhone: Bool = {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }()
+
     /// What `openGraphical` is given: RDP's first size, scale and keyboard
     /// layout from its settings and where the view is. VNC and Screen Sharing ignore it.
     static func graphicalOpen(settings: GraphicalSettings, space: DisplaySpace,
                               hardwareKeyboard: () -> String) -> GraphicalOpen {
         guard let rdp = settings.rdp else { return .ignored }
         let keyboard = KeyboardLayout.tag(setting: settings.keyboardLayout, hardware: hardwareKeyboard)
-        return GraphicalOpen(rdp: rdp, space: space, keyboardLayout: keyboard)
+        return GraphicalOpen(rdp: rdp, space: space, keyboardLayout: keyboard, phone: settings.phone)
     }
 
     private func openSession(_ tab: SessionTab, library: LibraryStore) {
         let model = library.inspector(.endpoint(host: tab.hostId, endpoint: tab.endpointId))
         do {
             if let graphics = tab.graphics {
-                var settings = GraphicalSettings(model: model, protocol: tab.endpointProtocol)
+                var settings = GraphicalSettings(model: model, protocol: tab.endpointProtocol, phone: isPhone)
                 // The display scaling stays as the user left it, as the display mode does.
                 settings.rdp?.scaling = tab.displayScaling
                 graphics.update(settings: settings)
@@ -171,7 +180,7 @@ final class SessionStore {
         let model = library?.inspector(.endpoint(host: hostId, endpoint: endpoint.id))
         let tab = Self.isGraphical(endpoint.protocol)
             ? SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName, graphical: endpoint.protocol,
-                         settings: GraphicalSettings(model: model, protocol: endpoint.protocol))
+                         settings: GraphicalSettings(model: model, protocol: endpoint.protocol, phone: isPhone))
             : SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
                          protocolTitle: endpoint.protocol.title, appearance: TerminalAppearance(model: model))
         tab.onBell = { [weak self, weak tab] in

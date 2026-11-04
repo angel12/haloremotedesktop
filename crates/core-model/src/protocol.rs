@@ -31,6 +31,28 @@ pub enum Resolution {
     Fixed { width: u32, height: u32 },
 }
 
+/// The resolution to use when connecting from an iPhone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneResolution {
+    SameAsResolution,
+    FitWindow,
+    MatchDisplay,
+    Fixed { width: u32, height: u32 },
+}
+
+impl PhoneResolution {
+    /// The resolution an iPhone connects at, given the usual one.
+    pub fn or(self, normal: Resolution) -> Resolution {
+        match self {
+            PhoneResolution::SameAsResolution => normal,
+            PhoneResolution::FitWindow => Resolution::FitWindow,
+            PhoneResolution::MatchDisplay => Resolution::MatchDisplay,
+            PhoneResolution::Fixed { width, height } => Resolution::Fixed { width, height },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scaling {
@@ -86,6 +108,9 @@ pub struct RdpDisplay {
     pub resolution: Inheritable<Resolution>,
     pub scaling: Inheritable<Scaling>,
     pub dpi_scale: Inheritable<DpiScale>,
+    /// Used instead of `resolution` when connecting from an iPhone.
+    #[serde(default)]
+    pub phone_resolution: Inheritable<PhoneResolution>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -258,6 +283,34 @@ mod tests {
             panic!("not screen sharing");
         };
         assert_eq!(s.resize_to_window, Inheritable::Inherit);
+    }
+
+    #[test]
+    fn records_written_before_phone_resolution_still_load() {
+        let old = r#"{"resolution":{"mode":"inherit"},"scaling":{"mode":"inherit"},"dpi_scale":{"mode":"inherit"}}"#;
+        let d = serde_json::from_str::<RdpDisplay>(old).unwrap();
+        assert_eq!(d.phone_resolution, Inheritable::Inherit);
+    }
+
+    #[test]
+    fn phone_resolution_falls_back_to_resolution() {
+        let normal = Resolution::FitWindow;
+        assert_eq!(PhoneResolution::SameAsResolution.or(normal), normal);
+        assert_eq!(
+            PhoneResolution::Fixed {
+                width: 1920,
+                height: 1080
+            }
+            .or(normal),
+            Resolution::Fixed {
+                width: 1920,
+                height: 1080
+            }
+        );
+        assert_eq!(
+            PhoneResolution::MatchDisplay.or(normal),
+            Resolution::MatchDisplay
+        );
     }
 
     #[test]

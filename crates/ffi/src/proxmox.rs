@@ -624,6 +624,7 @@ mod tests {
             height: 480,
             scale_percent: 100,
             keyboard_layout: "en-US".into(),
+            phone: false,
         }
     }
 

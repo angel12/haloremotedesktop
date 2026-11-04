@@ -210,10 +210,16 @@ final class SessionStoreTests: XCTestCase {
         ]
         for (resolution, scaling, width, height, scale) in cases {
             XCTAssertEqual(open(resolution, scaling),
-                           GraphicalOpen(width: width, height: height, scalePercent: scale, keyboardLayout: "de-CH"),
+                           GraphicalOpen(width: width, height: height, scalePercent: scale, keyboardLayout: "de-CH",
+                                         phone: false),
                            "\(resolution) \(scaling)")
         }
         XCTAssertEqual(open(.fitWindow, .auto, layout: "fr-FR").keyboardLayout, "fr-FR", "the setting, unless auto")
+        var phone = GraphicalSettings.standard
+        phone.rdp = RdpDisplay()
+        phone.phone = true
+        XCTAssertTrue(SessionStore.graphicalOpen(settings: phone, space: space) { "de-CH" }.phone,
+                      "Rust reconnects at the iPhone resolution")
         XCTAssertEqual(SessionStore.graphicalOpen(settings: .standard, space: space) { "de-CH" }, .ignored,
                        "VNC and Screen Sharing")
     }

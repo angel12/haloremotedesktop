@@ -11,6 +11,9 @@ struct GraphicalSettings: Equatable {
     var clipboard = true
     /// RDP: the desktop's resolution and display scaling; `nil` for VNC and Screen Sharing.
     var rdp: RdpDisplay?
+    /// RDP: this is an iPhone, so `rdp.phone_resolution` (unless "same as
+    /// Resolution") replaces `rdp.resolution`, and Rust is told so.
+    var phone = false
     /// RDP: the keyboard layout setting ("auto": the hardware keyboard's).
     var keyboardLayout = "auto"
     /// RDP: sound plays on this device (`rdp.audio` "local", the built-in
@@ -23,12 +26,14 @@ struct GraphicalSettings: Equatable {
 
     /// RDP gets its display defaults even without a model (the inspector
     /// failed, or the connection is in the Trash).
-    init(model: InspectorModel?, protocol tag: ProtocolTag) {
+    init(model: InspectorModel?, protocol tag: ProtocolTag, phone: Bool = false) {
+        self.phone = phone
         if tag == .rdp {
             rdp = RdpDisplay()
             playsSound = true
         }
         guard let model else { return }
+        var phoneResolution: RdpResolution?
         for field in model.sections.flatMap(\.fields) {
             let key = field.key.split(separator: ".", maxSplits: 1).last.map(String.init) ?? ""
             guard ["rdp.", "vnc.", "screen_sharing."].contains(where: field.key.hasPrefix) else { continue }
@@ -43,6 +48,8 @@ struct GraphicalSettings: Equatable {
                 clipboard = on
             case ("resolution", .resolution(let mode, let width, let height)):
                 rdp?.resolution = RdpResolution(mode: mode, width: width, height: height)
+            case ("phone_resolution", .resolution(let mode, let width, let height)) where mode != "same_as_resolution":
+                phoneResolution = RdpResolution(mode: mode, width: width, height: height)
             case ("dpi_scale", .choice(let id)):
                 rdp?.scaling = DisplayScaling(id: id) ?? .auto
             case ("keyboard_layout", .text(let value)):
@@ -53,6 +60,7 @@ struct GraphicalSettings: Equatable {
                 break
             }
         }
+        if phone, let phoneResolution { rdp?.resolution = phoneResolution }
     }
 
     /// The inspector key for the scaling setting of a connection's protocol.

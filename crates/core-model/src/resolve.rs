@@ -3,9 +3,9 @@ use uuid::Uuid;
 use crate::inherit::{CredRef, Inheritable, Origin, Resolved};
 use crate::node::{Endpoint, Host};
 use crate::protocol::{
-    ArdAuthMode, AudioMode, ColorDepth, Defaults, DpiScale, Protocol, ProtocolSettings,
-    ProxmoxGuest, ProxmoxSettings, RdpSettings, Resolution, Scaling, ScreenSharingSettings,
-    SshSettings, VncQuality, VncSettings,
+    ArdAuthMode, AudioMode, ColorDepth, Defaults, DpiScale, PhoneResolution, Protocol,
+    ProtocolSettings, ProxmoxGuest, ProxmoxSettings, RdpSettings, Resolution, Scaling,
+    ScreenSharingSettings, SshSettings, VncQuality, VncSettings,
 };
 use crate::tree::{Tree, TreeError};
 
@@ -35,6 +35,7 @@ pub struct EffectiveRdp {
     pub resolution: Resolved<Resolution>,
     pub scaling: Resolved<Scaling>,
     pub dpi_scale: Resolved<DpiScale>,
+    pub phone_resolution: Resolved<PhoneResolution>,
     pub color_depth: Resolved<ColorDepth>,
     pub nla: Resolved<bool>,
     pub audio: Resolved<AudioMode>,
@@ -195,6 +196,12 @@ fn resolve_rdp(own: &RdpSettings, folders: &[(Origin, &Defaults)]) -> EffectiveR
         dpi_scale: first_set(
             layers.iter().map(|(o, s)| (*o, &s.display.dpi_scale)),
             DpiScale::Auto,
+        ),
+        phone_resolution: first_set(
+            layers
+                .iter()
+                .map(|(o, s)| (*o, &s.display.phone_resolution)),
+            PhoneResolution::SameAsResolution,
         ),
         color_depth: first_set(
             layers.iter().map(|(o, s)| (*o, &s.color_depth)),
@@ -828,6 +835,43 @@ mod tests {
             Resolved {
                 value: 2200,
                 origin: Origin::Own
+            }
+        );
+    }
+
+    #[test]
+    fn phone_resolution_defaults_to_same_and_inherits() {
+        let mut fx = fixture();
+        let e = fx.tree.resolve(fx.web02, fx.web02_rdp).unwrap();
+        assert_eq!(
+            rdp(&e).phone_resolution,
+            Resolved {
+                value: PhoneResolution::SameAsResolution,
+                origin: Origin::BuiltIn
+            }
+        );
+        fx.tree
+            .get_mut(fx.prod)
+            .unwrap()
+            .as_folder_mut()
+            .unwrap()
+            .defaults
+            .rdp
+            .settings
+            .display
+            .phone_resolution = Inheritable::Value(PhoneResolution::Fixed {
+            width: 1920,
+            height: 1080,
+        });
+        let e = fx.tree.resolve(fx.web02, fx.web02_rdp).unwrap();
+        assert_eq!(
+            rdp(&e).phone_resolution,
+            Resolved {
+                value: PhoneResolution::Fixed {
+                    width: 1920,
+                    height: 1080
+                },
+                origin: Origin::Folder(fx.prod)
             }
         );
     }

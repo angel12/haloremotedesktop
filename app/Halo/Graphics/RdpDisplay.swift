@@ -132,13 +132,14 @@ struct RdpDisplay: Equatable {
 }
 
 extension GraphicalOpen {
-    /// RDP's first desktop size, scale and keyboard layout.
-    init(rdp: RdpDisplay, space: DisplaySpace, keyboardLayout: String) {
+    /// RDP's first desktop size, scale and keyboard layout, and whether
+    /// Rust should use the iPhone resolution when it reconnects.
+    init(rdp: RdpDisplay, space: DisplaySpace, keyboardLayout: String, phone: Bool = false) {
         let size = rdp.first(in: space)
         self.init(width: size.width, height: size.height, scalePercent: size.scalePercent,
-                  keyboardLayout: keyboardLayout)
+                  keyboardLayout: keyboardLayout, phone: phone)
     }
 
     /// VNC and Screen Sharing ignore the view.
-    static let ignored = GraphicalOpen(width: 0, height: 0, scalePercent: 100, keyboardLayout: "")
+    static let ignored = GraphicalOpen(width: 0, height: 0, scalePercent: 100, keyboardLayout: "", phone: false)
 }
