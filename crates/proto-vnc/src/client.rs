@@ -310,6 +310,12 @@ struct Layout {
 }
 
 impl Authed {
+    /// The signed-in stream, for tools that speak RFB themselves (the
+    /// `clipboard_probe` example). Nothing has been sent after ClientInit.
+    pub fn into_stream(self) -> Box<dyn VncStream> {
+        self.stream
+    }
+
     /// Sets the pixel format and encodings, asks for the first full update,
     /// and starts the reader, writer and pixel thread. The pixel thread
     /// resizes `fb` to the server's size first if it differs (a reconnect
