@@ -64,7 +64,9 @@ struct SessionStatusOverlay: View {
             switch tab.phase {
             case .connecting, .authenticating:
                 ProgressView()
-                Text(tab.phase == .connecting ? "Connecting to \(tab.hostName)…" : "Signing in…")
+                Text(tab.starting ? "Starting \(tab.guestName)…"
+                     : tab.phase == .connecting ? "Connecting to \(tab.hostName)…" : "Signing in…")
+                    .accessibilityIdentifier("overlayProgress")
                 Button("Cancel") { sessions.close(tab) }
                     .accessibilityIdentifier("overlayCancel")
             case .reconnecting(let attempt, let secs):
@@ -76,14 +78,15 @@ struct SessionStatusOverlay: View {
                     Button("Cancel") { sessions.close(tab) }
                 }
             case .closed(let reason):
-                Text(reason.message(host: tab.hostName, certificates: tab.endpointProtocol == .rdp))
+                Text(reason.message(host: tab.hostName, certificates: tab.usesCertificates,
+                                    explained: tab.endpointProtocol == .proxmox))
                     .multilineTextAlignment(.center)
                     .accessibilityIdentifier("overlayMessage")
                 HStack {
                     Button("Reconnect") { sessions.connect(tab, library: library) }
                         .buttonStyle(.borderedProminent)
                         .accessibilityIdentifier("overlayReconnect")
-                    if reason.offersEdit { editButton }
+                    if reason.offersEdit(explained: tab.endpointProtocol == .proxmox) { editButton }
                 }
             case .notConnected:
                 Text("Not connected")
@@ -92,6 +95,16 @@ struct SessionStatusOverlay: View {
                         .buttonStyle(.borderedProminent)
                         .accessibilityIdentifier("overlayConnect")
                     editButton
+                }
+            case .guestOff:
+                Text("\(tab.guestName) is off")
+                    .accessibilityIdentifier("overlayMessage")
+                HStack {
+                    Button("Start") { tab.power(.start) }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("overlayStart")
+                    Button("Close") { sessions.close(tab) }
+                        .accessibilityIdentifier("overlayClose")
                 }
             case .unavailable(let message):
                 Text(message).multilineTextAlignment(.center)

@@ -110,11 +110,13 @@ extension XCUIElement {
 /// `test-sshd` (from `crates/ssh-testserver`) on 127.0.0.1:2222, `test-vncd`
 /// (from `crates/vnc-testserver`) on 127.0.0.1:5959 with its log on 5960, and
 /// `test-rdpd` (from `crates/rdp-testserver`) on 127.0.0.1:3390 with its log on
-/// 3391 and certificate rotation on 3392. The simulator shares the Mac's network.
+/// 3391 and certificate rotation on 3392, and `test-pved` (from `crates/proxmox-testserver`)
+/// on 127.0.0.1:8007 with its log on 8008. The simulator shares the Mac's network.
 enum TestServer {
     static var isRunning: Bool { portOpen(2222) }
     static var vncIsRunning: Bool { portOpen(5959) }
     static var rdpIsRunning: Bool { portOpen(3390) }
+    static var pvedIsRunning: Bool { portOpen(8007) }
 
     private static func connected(to port: UInt16) -> Int32? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -147,6 +149,11 @@ enum TestServer {
     /// `uni <1|0> <unit hex>`, `ptr …`, `cut <text>` and `size <w> <h> <scale>`
     /// lines. The log covers the server's whole life, so tests compare counts.
     static func rdpLog() -> [String] { log(port: 3391) }
+
+    /// The API requests `test-pved` has answered so far:
+    /// `<method> <path under /api2/json> <status> <token id>` lines, then
+    /// `websockets <n>`. It covers the server's whole life, so tests compare counts.
+    static func pvedLog() -> [String] { log(port: 8008) }
 
     /// Gives `test-rdpd` a new certificate for later connections.
     static func rotateRdpCertificate() {
@@ -285,6 +292,38 @@ extension XCTestCase {
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(row.waitForExistence(timeout: 5))
+    }
+
+    /// Adds a computer at 127.0.0.1 with one connection, Proxmox Console on
+    /// port 8007 (`test-pved`), and leaves its connection's settings open.
+    @MainActor
+    func addProxmoxComputer(_ name: String, in app: XCUIApplication) {
+        app.element("addMenu").tap()
+        app.element("newComputer").tap()
+        let n = app.textFields["newComputerName"]
+        XCTAssertTrue(n.waitForExistence(timeout: 5))
+        n.tap(); n.typeText(name)
+        let a = app.textFields["newComputerAddress"]
+        a.tap(); a.typeText("127.0.0.1")
+        app.switches["protocol-ssh"].switches.firstMatch.tap()
+        let proxmox = app.switches["protocol-proxmox"]
+        proxmox.scrollIntoView(in: app)
+        proxmox.switches.firstMatch.tap()
+        app.buttons["createComputer"].tap()
+        let row = app.buttons["node-\(name)"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.swipeLeft()
+        app.buttons["edit-\(name)"].tap()
+        let link = app.buttons["link-Proxmox Console (default)"]
+        link.scrollIntoView(in: app)
+        link.tap()
+        let port = app.textFields["input-port"]
+        XCTAssertTrue(port.waitForExistence(timeout: 5))
+        port.tap()
+        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "8007")
+        // Number pad has no Return: commit by moving focus to another field.
+        let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
+        other?.tap()
     }
 
     /// Taps a Remote Desktop computer, trusts its certificate and signs in.

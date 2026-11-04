@@ -305,3 +305,19 @@ Changes made while drafting G1:
 - **A refused console upgrade on a first connect names the token.** A 401 on the `vncwebsocket` upgrade is `Network(Lost)` on a reconnect (a stale ticket, retried with a new one), but on a first connect it is `AuthFailed("Proxmox refused the console for this token.")`, so the user isn't left with "connection lost".
 - **The ignored-shutdown session test uses real time with a short limit** rather than paused time (spec §10), because the test server answers over real sockets and paused time would fire the 15 s call timeouts.
 - **Confirmed against a real Proxmox VE** (2026-11-03, a QEMU guest): an API token is accepted on `vncwebsocket`; the console offers only security type 2 and signs in with the generated password; `vncproxy`'s `port` is a string; the status, guest-list and `vncproxy` replies parse unchanged. The fixtures (`crates/proto-proxmox/tests/fixtures/qemu-*.json`) have node and guest names replaced. A container console wasn't captured.
+
+## 14. Changes made while planning G2
+
+- **The closed overlay shows Proxmox's own messages.** Elsewhere an internal error reads "Something went wrong in Halo."; a Proxmox tab shows its sentence ("No guest 104 on pve2.", "Choose a guest in the inspector first.") and offers Edit Connection next to Reconnect, since the guest is usually the fix.
+- **The certificate prompt says "server" for Proxmox.** "Trust This Server?", port 8006 left out of the server line, Proxmox's renewal in the changed-certificate hint, and for a name that doesn't match: "Proxmox VE names its own certificate after the node, so this is usual for an address it doesn't list." RDP's wording is unchanged.
+- **A Proxmox tab waits for its layout**, as RDP's does (at most 1 s), and sends the view's size in pixels. Rust uses it only for a container's console.
+- **The tab reads its guest when it connects**, so the power menu names it before the console is up. The menu, its questions and the off screen call the guest by its saved name, else "VM 104" / "CT 200".
+- **Start doesn't ask** in the power menu or on the off screen; only Reboot, Shut Down, Reset and Stop do. The menu offers only Start while the guest is off, and is disabled until a guest is chosen and the tab is connected or off.
+- **The confirmations explain Reboot and Shut Down** as "Halo asks *name*'s operating system to restart / shut down."
+- **The power menu's header** shows the largest whole unit of uptime ("up 3 d", "up 5 h", "up 12 min"), counted on from the last status, and just "Running" right after a start.
+- **The start prompt** is titled "Start *name*?" and reads "*name* is stopped. Start it and connect to its console?"
+- **The guest picker answers its own errors.** An unknown or changed certificate shows the certificate in the picker, with **Trust and Continue** (or **Trust the New Certificate**, destructive); no token, a rejected token and a 403 explain themselves and offer the setup help. The list is sorted by ID, searchable by name, ID and node.
+- **Advanced's typed guest keeps the saved name** when the node, ID and type are unchanged; otherwise it has none until it's picked from the list. **Clear** removes the guest.
+- **Token labels in the credential editor** show when a computer with a Proxmox connection uses the credential. A folder's credential used only through a folder's Proxmox defaults keeps the usual labels.
+- **The setup help** is a sheet ("How to Make a Token…") opened from the token prompt, the credential editor and the picker's token errors.
+- **UI tests use only container 200**, since the unit tests' end-to-end runs stop and start VMs 100 and 101 on the same `test-pved` and leave them as they found them.

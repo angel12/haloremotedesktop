@@ -75,10 +75,13 @@ final class SessionStore {
         row.endpoints.first(where: \.isDefault) ?? row.endpoints.first
     }
 
-    /// Every protocol connects: SSH, Remote Desktop, VNC and Screen Sharing.
+    /// Every protocol connects: SSH, Remote Desktop, VNC, Screen Sharing and Proxmox Console.
     static func canConnect(_ endpoint: EndpointRow) -> Bool { true }
 
-    static func isGraphical(_ tag: ProtocolTag) -> Bool { tag == .rdp || tag == .vnc || tag == .screenSharing }
+    static func isGraphical(_ tag: ProtocolTag) -> Bool { tag != .ssh }
+
+    /// RDP and Proxmox start at the view's size, so a new tab waits for its layout.
+    static func waitsForLayout(_ tag: ProtocolTag) -> Bool { tag == .rdp || tag == .proxmox }
 
     /// Opens a connection: focuses its existing tab unless `newTab`, else adds one and connects.
     func open(host: NodeRow, endpoint: EndpointRow, library: LibraryStore, newTab: Bool = false) {
@@ -101,12 +104,15 @@ final class SessionStore {
     }
 
     /// Starts a new session for the tab (Connect, Reconnect). Its scrollback or last frame stays.
-    /// An RDP tab whose view hasn't been laid out yet (it has just opened)
-    /// waits for its size, at most `layoutWait`, so the desktop starts at it.
+    /// An RDP or Proxmox tab whose view hasn't been laid out yet (it has just
+    /// opened) waits for its size, at most `layoutWait`, so the desktop starts at it.
     /// One laid out before starts at once, at its last size, even off screen.
     func connect(_ tab: SessionTab, library: LibraryStore) {
         if let row = library.row(tab.hostId) { tab.hostName = row.name }
-        guard tab.endpointProtocol == .rdp, let graphics = tab.graphics, !graphics.hasLayout else {
+        if tab.endpointProtocol == .proxmox {
+            tab.guest = library.proxmoxGuest(host: tab.hostId, endpoint: tab.endpointId)
+        }
+        guard Self.waitsForLayout(tab.endpointProtocol), let graphics = tab.graphics, !graphics.hasLayout else {
             return openSession(tab, library: library)
         }
         tab.detach()
@@ -123,7 +129,7 @@ final class SessionStore {
     /// The last `GraphicalOpen` a tab connected with (tests read it).
     @ObservationIgnored private(set) var lastGraphicalOpen: GraphicalOpen?
 
-    /// RDP: how long a connecting tab waits for its view's first layout before
+    /// RDP and Proxmox: how long a connecting tab waits for its view's first layout before
     /// it falls back to its window's or the screen's size.
     var layoutWait: Duration = .seconds(1)
 
@@ -137,9 +143,11 @@ final class SessionStore {
     }()
 
     /// What `openGraphical` is given: RDP's first size, scale and keyboard
-    /// layout from its settings and where the view is. VNC and Screen Sharing ignore it.
+    /// layout from its settings and where the view is; Proxmox's console size
+    /// (the view's). VNC and Screen Sharing ignore it.
     static func graphicalOpen(settings: GraphicalSettings, space: DisplaySpace,
                               hardwareKeyboard: () -> String) -> GraphicalOpen {
+        if settings.sizesConsole { return GraphicalOpen(console: space) }
         guard let rdp = settings.rdp else { return .ignored }
         let keyboard = KeyboardLayout.tag(setting: settings.keyboardLayout, hardware: hardwareKeyboard)
         return GraphicalOpen(rdp: rdp, space: space, keyboardLayout: keyboard, phone: settings.phone)
@@ -183,6 +191,9 @@ final class SessionStore {
                          settings: GraphicalSettings(model: model, protocol: endpoint.protocol, phone: isPhone))
             : SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
                          protocolTitle: endpoint.protocol.title, appearance: TerminalAppearance(model: model))
+        if endpoint.protocol == .proxmox {
+            tab.guest = library?.proxmoxGuest(host: hostId, endpoint: endpoint.id)
+        }
         tab.onBell = { [weak self, weak tab] in
             guard let self, let tab, tab.id != self.selectedId else { return }
             tab.bell = true

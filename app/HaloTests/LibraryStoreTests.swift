@@ -9,6 +9,30 @@ final class LibraryStoreTests: XCTestCase {
         return (store, library)
     }
 
+    /// A Proxmox connection's guest is chosen and cleared through the library;
+    /// without a token the picker is told so before anything is sent.
+    func testAProxmoxGuestIsChosenAndListingNeedsAToken() async throws {
+        let (_, library) = try await unlockedLibrary()
+        let id = try XCTUnwrap(library.newComputer(name: "pve", address: "127.0.0.1", protocols: [.proxmox],
+                                                  parent: nil))
+        let endpoint = try XCTUnwrap(library.row(id)?.endpoints.first?.id)
+        XCTAssertNil(library.proxmoxGuest(host: id, endpoint: endpoint))
+        let web = ProxmoxGuestRecord(node: "pve2", vmid: 104, kind: .qemu, name: "web-01")
+        XCTAssertTrue(library.setProxmoxGuest(host: id, endpoint: endpoint, guest: web))
+        XCTAssertEqual(library.proxmoxGuest(host: id, endpoint: endpoint), web)
+        XCTAssertFalse(library.setProxmoxGuest(host: id, endpoint: endpoint,
+                                               guest: ProxmoxGuestRecord(node: " ", vmid: 1, kind: .qemu, name: nil)))
+        XCTAssertEqual(library.message, "Choose a guest.")
+        XCTAssertTrue(library.setProxmoxGuest(host: id, endpoint: endpoint, guest: nil))
+        XCTAssertNil(library.proxmoxGuest(host: id, endpoint: endpoint))
+
+        let picker = GuestPickerModel(endpointId: endpoint)
+        await picker.load(library)
+        XCTAssertEqual(picker.phase, .failed(.NoGuestToken))
+        XCTAssertFalse(library.trustProxmoxCertificate(endpoint: endpoint, sha256: "AB"),
+                       "nothing was seen to trust")
+    }
+
     func testLibraryExistsOnlyWhileUnlocked() async throws {
         let (store, _) = try await unlockedLibrary()
         store.lock()

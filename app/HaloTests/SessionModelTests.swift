@@ -35,10 +35,21 @@ final class SessionModelTests: XCTestCase {
                        "Session ended (exit status 3).")
         XCTAssertEqual(CloseReason.remoteClosed(exitStatus: nil, message: "You signed out of Windows.")
             .message(host: "pc01"), "You signed out of Windows.")
-        XCTAssertTrue(CloseReason.network(kind: .refused).offersEdit)
-        XCTAssertFalse(CloseReason.network(kind: .lost).offersEdit)
-        XCTAssertTrue(CloseReason.authFailed(message: nil).offersEdit)
-        XCTAssertFalse(CloseReason.hostKeyChanged.offersEdit)
+        XCTAssertTrue(CloseReason.network(kind: .refused).offersEdit())
+        XCTAssertFalse(CloseReason.network(kind: .lost).offersEdit())
+        XCTAssertTrue(CloseReason.authFailed(message: nil).offersEdit())
+        XCTAssertFalse(CloseReason.hostKeyChanged.offersEdit())
+    }
+
+    /// Proxmox's internal errors are sentences for the user; elsewhere they stay hidden.
+    func testProxmoxExplainsItsInternalErrors() {
+        let noGuest = CloseReason.internal(message: "No guest 104 on pve2.")
+        XCTAssertEqual(noGuest.message(host: "pve", explained: true), "No guest 104 on pve2.")
+        XCTAssertEqual(noGuest.message(host: "pve"), "Something went wrong in Halo.")
+        XCTAssertEqual(CloseReason.internal(message: "").message(host: "pve", explained: true),
+                       "Something went wrong in Halo.")
+        XCTAssertTrue(noGuest.offersEdit(explained: true), "the guest is in the connection's settings")
+        XCTAssertFalse(noGuest.offersEdit())
     }
 
     func testExtraKeyBytesFollowTheCursorMode() {
@@ -148,6 +159,30 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(other.commonName, "O=Example", "no common name: the whole subject")
     }
 
+    /// A Proxmox server's certificate: "server", port 8006 left out, and Proxmox's own hints.
+    func testProxmoxCertificateWording() {
+        let now = Date(timeIntervalSince1970: 1_793_188_800) // 2026-10-28 12:00 UTC
+        func wording(_ details: CertificateDetails) -> CertificateWording {
+            details.wording(now: now, locale: Locale(identifier: "en_US"), timeZone: TimeZone(identifier: "UTC")!)
+        }
+        var pve = CertificateDetails(host: "pve.home.arpa", port: 8006, sha256: "AB:CD", subject: "CN=pve1.home.arpa",
+                                     issuer: "CN=Proxmox Virtual Environment", notBeforeMs: 1_790_812_800_000,
+                                     notAfterMs: 1_806_537_600_000, trustedBySystem: false, nameMatches: false,
+                                     kind: .new)
+        pve.server = .proxmox
+        let new = wording(pve)
+        XCTAssertEqual(new.title, "Trust This Server?")
+        XCTAssertEqual(new.headline, "Halo hasn't seen this server's certificate before.")
+        XCTAssertEqual(new.server, "pve.home.arpa")
+        XCTAssertEqual(new.name, "It's issued to pve1.home.arpa, not pve.home.arpa. Proxmox VE names its own certificate "
+                       + "after the node, so this is usual for an address it doesn't list.")
+        pve.port = 3389
+        XCTAssertEqual(wording(pve).server, "pve.home.arpa:3389")
+        pve.kind = .changed(oldSha256: "EF:01", oldNotAfterMs: 1_793_188_800_000 - 86_400_000)
+        XCTAssertEqual(wording(pve).warning, "The previous certificate expired on October 27, 2026. "
+                       + "Proxmox VE renews its certificates, so this is expected if nothing else changed.")
+    }
+
     func testCertificateClosesSayCertificate() {
         XCTAssertEqual(CloseReason.trustRejected.message(host: "pc01", certificates: true),
                        "Not connected: the certificate wasn't trusted.")
@@ -178,5 +213,69 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(tab.prompt, .certificate(promptId: 8, details: Self.certificate(kind: changed)))
         tab.answerTrust(false)
         XCTAssertNil(tab.prompt)
+    }
+
+    /// The off state waits for Start or Close; it's live but not connected.
+    func testTheGuestOffPhase() {
+        XCTAssertEqual(TabPhase(.guestOff), .guestOff)
+        XCTAssertTrue(TabPhase.guestOff.isLive, "the session waits for Start")
+        XCTAssertEqual(TabPhase.guestOff.dot, .grey)
+        XCTAssertEqual(TabPhase.guestOff.accessibilityValue, "off")
+    }
+
+    /// The start prompt is answered as trust; Start from the off screen says "Starting…"
+    /// until the console connects or the start fails.
+    @MainActor
+    func testStartingAGuest() {
+        let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "pve", graphical: .proxmox, settings: .standard)
+        tab.guest = ProxmoxGuestRecord(node: "pve1", vmid: 101, kind: .qemu, name: "db-01")
+        tab.apply(.startGuestPrompt(promptId: 9, name: "db-01"))
+        XCTAssertEqual(tab.prompt, .startGuest(promptId: 9, name: "db-01"))
+        XCTAssertEqual(tab.prompt?.id, 9)
+        tab.answerTrust(true)
+        XCTAssertNil(tab.prompt)
+        XCTAssertTrue(tab.starting, "Start was chosen at the prompt")
+
+        tab.apply(.state(state: .guestOff))
+        XCTAssertEqual(tab.phase, .guestOff)
+        XCTAssertTrue(tab.isGuestOff, "the power menu offers Start")
+        XCTAssertFalse(tab.starting)
+        tab.power(.start)
+        XCTAssertTrue(tab.starting)
+        tab.apply(.state(state: .connecting))
+        XCTAssertTrue(tab.starting, "still starting while the console connects")
+        tab.apply(.state(state: .connected))
+        XCTAssertFalse(tab.starting)
+        XCTAssertFalse(tab.isGuestOff)
+
+        // A failed start: a notice, then the off screen again.
+        tab.apply(.state(state: .guestOff))
+        tab.power(.start)
+        tab.apply(.state(state: .connecting))
+        tab.apply(.notice(message: "db-01 didn't start in time."))
+        tab.apply(.state(state: .guestOff))
+        XCTAssertFalse(tab.starting)
+        XCTAssertEqual(tab.notice, "db-01 didn't start in time.")
+
+        // Start in the power menu of a running tab isn't "starting" from the off screen.
+        tab.apply(.state(state: .connected))
+        tab.power(.start)
+        XCTAssertFalse(tab.starting)
+    }
+
+    @MainActor
+    func testStaleStoppedStatusDoesNotEnablePower() {
+        let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "pve", graphical: .proxmox, settings: .standard)
+        tab.apply(.guestStatus(state: .stopped, uptimeSecs: 0))
+        tab.apply(.startGuestPrompt(promptId: 1, name: "db-01"))
+        tab.answerTrust(false)
+        tab.apply(.closed(reason: .userClosed))
+        XCTAssertEqual(tab.phase, .notConnected)
+        XCTAssertFalse(tab.isGuestOff)
+
+        tab.apply(.state(state: .connecting))
+        XCTAssertFalse(tab.isGuestOff)
+        tab.apply(.state(state: .connected))
+        XCTAssertTrue(tab.isGuestOff)
     }
 }

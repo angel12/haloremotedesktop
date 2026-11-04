@@ -1,7 +1,7 @@
 import Foundation
 
 extension ProtocolTag {
-    static let all: [ProtocolTag] = [.rdp, .ssh, .vnc, .screenSharing]
+    static let all: [ProtocolTag] = [.rdp, .ssh, .vnc, .screenSharing, .proxmox]
 
     var title: String {
         switch self {
@@ -9,7 +9,6 @@ extension ProtocolTag {
         case .ssh: "SSH"
         case .vnc: "VNC"
         case .screenSharing: "Screen Sharing"
-        // Not offered in the picker yet; Plan G2 adds the Proxmox Console UI.
         case .proxmox: "Proxmox Console"
         }
     }

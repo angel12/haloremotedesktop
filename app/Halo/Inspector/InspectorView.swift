@@ -23,13 +23,19 @@ struct InspectorPane: View {
 struct InspectorView: View {
     @Environment(LibraryStore.self) private var library
     let target: Target
+    /// Proxmox: the guest picker is open.
+    @State private var choosingGuest = false
 
     var body: some View {
         if let model = library.inspector(target) {
             Form {
-                ForEach(model.sections, id: \.id) { section in
+                ForEach(Array(model.sections.enumerated()), id: \.element.id) { index, section in
                     Section(section.title) {
                         ForEach(section.fields, id: \.key) { FieldRow(target: target, field: $0) }
+                    }
+                    // After the address, port and credential: the guest (spec §8).
+                    if index == 0, let ids = proxmoxEndpoint {
+                        ProxmoxGuestSection(host: ids.host, endpoint: ids.endpoint, choosing: $choosingGuest)
                     }
                 }
                 if case .node(let id) = target, let row = library.row(id), !row.isFolder {
@@ -46,9 +52,22 @@ struct InspectorView: View {
             }
             .formStyle(.grouped)
             .navigationTitle(model.title)
+            .sheet(isPresented: $choosingGuest) {
+                if let ids = proxmoxEndpoint {
+                    GuestPickerSheet(host: ids.host, endpoint: ids.endpoint,
+                                     hostName: library.row(ids.host)?.name ?? "the server")
+                }
+            }
         } else {
             ContentUnavailableView("This item no longer exists", systemImage: "questionmark.folder")
         }
+    }
+
+    /// The host and endpoint ids when this is a Proxmox connection.
+    private var proxmoxEndpoint: (host: String, endpoint: String)? {
+        guard case .endpoint(let host, let endpoint) = target,
+              library.row(host)?.endpoints.first(where: { $0.id == endpoint })?.protocol == .proxmox else { return nil }
+        return (host, endpoint)
     }
 
     private var linksTitle: String {

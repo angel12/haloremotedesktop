@@ -20,11 +20,13 @@ enum TestVault {
 
 /// `test-sshd` (from `crates/ssh-testserver`) on 127.0.0.1:2222, which CI starts before the tests,
 /// `test-vncd` (from `crates/vnc-testserver`) on 127.0.0.1:5959, and `test-rdpd` (from
-/// `crates/rdp-testserver`) on 127.0.0.1:3390 with its log on 3391.
+/// `crates/rdp-testserver`) on 127.0.0.1:3390 with its log on 3391, and `test-pved` (from
+/// `crates/proxmox-testserver`) on 127.0.0.1:8007 with its log on 8008.
 enum TestServer {
     static var isRunning: Bool { portOpen(2222) }
     static var vncIsRunning: Bool { portOpen(5959) }
     static var rdpIsRunning: Bool { portOpen(3390) }
+    static var pvedIsRunning: Bool { portOpen(8007) }
 
     static func portOpen(_ port: UInt16) -> Bool {
         let fd = connected(port)
@@ -35,8 +37,16 @@ enum TestServer {
     /// What `test-rdpd` has received so far: one line per key, pointer event,
     /// clipboard text or size request (`size <w> <h> <scale>`). The log covers
     /// the server's whole life, so tests compare counts from before and after.
-    static func rdpLog() -> String {
-        let fd = connected(3391)
+    static func rdpLog() -> String { log(port: 3391) }
+
+    /// The API requests `test-pved` has answered so far, one line each:
+    /// `<method> <path under /api2/json> <status> <token id>`, then
+    /// `websockets <n>`. It covers the server's whole life too.
+    static func pvedLog() -> String { log(port: 8008) }
+
+    /// Everything a log port sends before it closes.
+    private static func log(port: UInt16) -> String {
+        let fd = connected(port)
         guard fd >= 0 else { return "" }
         defer { close(fd) }
         // A server that keeps the connection open can't hang the test.

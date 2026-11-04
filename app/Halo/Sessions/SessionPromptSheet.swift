@@ -21,6 +21,8 @@ struct SessionPromptSheet: View {
                     InsecurePromptView(tab: tab, host: host, port: port, kind: kind)
                 case .certificate(_, let details):
                     CertificatePromptView(tab: tab, details: details)
+                case .startGuest(_, let name):
+                    StartGuestPromptView(tab: tab, name: name)
                 }
             }
             .formStyle(.grouped)
@@ -105,44 +107,7 @@ struct CertificatePromptView: View {
     var body: some View {
         let wording = details.wording(now: .now)
         Form {
-            Section {
-                if details.isChanged {
-                    Label(wording.headline, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .font(.headline)
-                } else {
-                    Text(wording.headline)
-                }
-                if let warning = wording.warning {
-                    Text(warning).accessibilityIdentifier("certificateWarning")
-                }
-            }
-            Section("Certificate") {
-                LabeledContent("Server", value: wording.server)
-                LabeledContent("Issued to", value: details.subject)
-                LabeledContent("Issued by", value: details.issuer)
-                LabeledContent("Valid", value: wording.validity)
-                LabeledContent("Fingerprint") {
-                    Text(details.sha256).font(.caption.monospaced()).textSelection(.enabled)
-                        .accessibilityIdentifier("certificateFingerprint")
-                }
-                Label(wording.authority, systemImage: details.trustedBySystem ? "checkmark.seal" : "seal")
-                    .accessibilityIdentifier("certificateAuthority")
-                if let name = wording.name {
-                    Text(name).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-            if let previous = wording.previous {
-                Section("Previous certificate") {
-                    LabeledContent("Fingerprint") {
-                        Text(previous).font(.caption.monospaced()).textSelection(.enabled)
-                            .accessibilityIdentifier("certificatePrevious")
-                    }
-                    if let expiry = wording.previousExpiry {
-                        LabeledContent("Valid until", value: expiry)
-                    }
-                }
-            }
+            CertificateSections(details: details, wording: wording)
         }
         .navigationTitle(wording.title)
         .background {
@@ -164,6 +129,82 @@ struct CertificatePromptView: View {
             ToolbarItem(placement: details.isChanged ? .destructiveAction : .confirmationAction) {
                 Button("Connect", role: details.isChanged ? .destructive : nil) { tab.answerTrust(true) }
                     .accessibilityIdentifier("certificateConnect")
+            }
+        }
+    }
+}
+
+/// A certificate's headline, warning, details and previous fingerprint: the
+/// certificate prompt's sections, and the guest picker's when it asks.
+struct CertificateSections: View {
+    let details: CertificateDetails
+    let wording: CertificateWording
+
+    var body: some View {
+        Section {
+            if details.isChanged {
+                Label(wording.headline, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .font(.headline)
+            } else {
+                Text(wording.headline)
+            }
+            if let warning = wording.warning {
+                Text(warning).accessibilityIdentifier("certificateWarning")
+            }
+        }
+        Section("Certificate") {
+            LabeledContent("Server", value: wording.server)
+            LabeledContent("Issued to", value: details.subject)
+            LabeledContent("Issued by", value: details.issuer)
+            LabeledContent("Valid", value: wording.validity)
+            LabeledContent("Fingerprint") {
+                Text(details.sha256).font(.caption.monospaced()).textSelection(.enabled)
+                    .accessibilityIdentifier("certificateFingerprint")
+            }
+            Label(wording.authority, systemImage: details.trustedBySystem ? "checkmark.seal" : "seal")
+                .accessibilityIdentifier("certificateAuthority")
+            if let name = wording.name {
+                Text(name).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        if let previous = wording.previous {
+            Section("Previous certificate") {
+                LabeledContent("Fingerprint") {
+                    Text(previous).font(.caption.monospaced()).textSelection(.enabled)
+                        .accessibilityIdentifier("certificatePrevious")
+                }
+                if let expiry = wording.previousExpiry {
+                    LabeledContent("Valid until", value: expiry)
+                }
+            }
+        }
+    }
+}
+
+/// Proxmox: the guest is stopped. Start starts it and connects once it runs;
+/// Cancel ends the attempt. A reconnect never asks.
+struct StartGuestPromptView: View {
+    let tab: SessionTab
+    let name: String
+
+    var body: some View {
+        Form {
+            Section {
+                Label("\(name) is stopped.", systemImage: "power")
+                    .accessibilityIdentifier("startGuestMessage")
+                Text("Start it and connect to its console?")
+            }
+        }
+        .navigationTitle("Start \(name)?")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { tab.answerTrust(false) }
+                    .accessibilityIdentifier("startGuestCancel")
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Start") { tab.answerTrust(true) }
+                    .accessibilityIdentifier("startGuestStart")
             }
         }
     }
@@ -218,7 +259,14 @@ struct CredentialPromptView: View {
     }
 
     private var needsUsername: Bool {
-        if case .usernamePassword = kind { return true }
+        switch kind {
+        case .usernamePassword, .apiToken: true
+        case .keyPassphrase, .passwordOnly: false
+        }
+    }
+
+    private var isToken: Bool {
+        if case .apiToken = kind { return true }
         return false
     }
 
@@ -230,7 +278,8 @@ struct CredentialPromptView: View {
     var body: some View {
         Form {
             if reason == .rejected {
-                Label(isPassphrase ? "That passphrase didn't unlock the key." : "The saved sign-in was rejected.",
+                Label(isPassphrase ? "That passphrase didn't unlock the key."
+                      : isToken ? "The API token was rejected." : "The saved sign-in was rejected.",
                       systemImage: "exclamationmark.circle")
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("promptRejected")
@@ -265,17 +314,31 @@ struct CredentialPromptView: View {
                             .foregroundStyle(.secondary)
                     }
                 case .apiToken:
-                    // Plan G2 adds the token sheet; until then Cancel is the only way out.
-                    Text("Signing in to Proxmox isn't available yet.")
+                    TextField("Token ID", text: $username, prompt: Text(verbatim: "user@realm!name"))
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .accessibilityIdentifier("promptUser")
+                    SecureField("Secret", text: $secret)
+                        .accessibilityIdentifier("promptSecret")
                 }
                 if canSave {
                     Toggle(saveLabel, isOn: $save).accessibilityIdentifier("promptSave")
                 }
             }
+            if isToken {
+                Section {
+                    ProxmoxHelpButton()
+                }
+            }
         }
         .navigationTitle(isPassphrase ? "Key Passphrase" : "Sign In to \(tab.hostName)")
         .onAppear {
-            if case .usernamePassword(let hint) = kind { username = hint ?? "" }
+            switch kind {
+            case .usernamePassword(let hint), .apiToken(let hint): username = hint ?? ""
+            case .keyPassphrase, .passwordOnly: break
+            }
         }
         .onSubmit(connect)
         .toolbar {

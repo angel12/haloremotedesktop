@@ -1,6 +1,18 @@
 import Foundation
 
-/// An RDP server's TLS certificate, as its prompt shows it (spec §5).
+/// Whose certificate a prompt shows: a Windows computer's (RDP) or a
+/// Proxmox VE server's. The wording differs a little.
+enum CertificateServer: Equatable {
+    case windows
+    case proxmox
+
+    var defaultPort: UInt16 { self == .windows ? 3389 : 8006 }
+    /// "computer" or "server".
+    var noun: String { self == .windows ? "computer" : "server" }
+    var renewer: String { self == .windows ? "Windows renews its own certificate" : "Proxmox VE renews its certificates" }
+}
+
+/// An RDP or Proxmox server's TLS certificate, as its prompt shows it (RDP spec §5).
 struct CertificateDetails: Equatable {
     var host: String
     var port: UInt16
@@ -15,6 +27,7 @@ struct CertificateDetails: Equatable {
     /// It names the address typed into Halo.
     var nameMatches: Bool
     var kind: CertificateKind
+    var server: CertificateServer = .windows
 
     init(host: String, port: UInt16, sha256: String, subject: String, issuer: String, notBeforeMs: Int64,
          notAfterMs: Int64, trustedBySystem: Bool, nameMatches: Bool, kind: CertificateKind) {
@@ -36,7 +49,7 @@ struct CertificateDetails: Equatable {
     }
 
     /// A changed certificate this close to its predecessor's expiry is most
-    /// likely Windows renewing its own.
+    /// likely the server renewing its own.
     static let renewalWindow: TimeInterval = 30 * 24 * 60 * 60
 
     /// The subject's common name ("PC01" in "CN=PC01"), else the whole subject.
@@ -64,29 +77,37 @@ struct CertificateDetails: Equatable {
             previousExpiry = oldExpiry?.formatted(style)
             if let oldExpiry, oldExpiry.timeIntervalSince(now) <= Self.renewalWindow {
                 let verb = oldExpiry <= now ? "expired" : "expires"
-                warning = "The previous certificate \(verb) on \(oldExpiry.formatted(style)). Windows renews its "
-                    + "own certificate, so this is expected if nothing else changed."
+                warning = "The previous certificate \(verb) on \(oldExpiry.formatted(style)). \(server.renewer), "
+                    + "so this is expected if nothing else changed."
             } else {
                 warning = "This could mean someone is intercepting the connection."
             }
         }
         return CertificateWording(
-            title: isChanged ? "Certificate Changed" : "Trust This Computer?",
+            title: isChanged ? "Certificate Changed" : "Trust This \(server.noun.capitalized)?",
             headline: isChanged
                 ? "The certificate for \(host) has changed."
-                : "Halo hasn't seen this computer's certificate before.",
+                : "Halo hasn't seen this \(server.noun)'s certificate before.",
             warning: warning,
             previous: previous,
             previousExpiry: previousExpiry,
-            server: port == 3389 ? host : "\(host):\(port)",
+            server: port == server.defaultPort ? host : "\(host):\(port)",
             validity: "\(notBefore.formatted(style)) to \(notAfter.formatted(style))",
             authority: trustedBySystem
                 ? "Issued by an authority this device trusts"
                 : "Self-signed, or not trusted by this device",
-            name: nameMatches
-                ? nil
-                : "It's issued to \(commonName), not \(host). Windows names its certificate after the computer, "
-                    + "so this is usual.")
+            name: nameMatches ? nil : nameNote)
+    }
+
+    private var nameNote: String {
+        switch server {
+        case .windows:
+            "It's issued to \(commonName), not \(host). Windows names its certificate after the computer, "
+                + "so this is usual."
+        case .proxmox:
+            "It's issued to \(commonName), not \(host). Proxmox VE names its own certificate after the node, "
+                + "so this is usual for an address it doesn't list."
+        }
     }
 }
 

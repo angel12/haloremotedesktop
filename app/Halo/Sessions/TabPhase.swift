@@ -11,6 +11,8 @@ enum TabPhase: Equatable {
     case closed(CloseReason)
     /// The connection can't be opened (in the Trash, no address, locked...): offers only Close.
     case unavailable(String)
+    /// Proxmox: the guest is off. The session waits for Start or Close and doesn't retry.
+    case guestOff
 
     init(_ state: SessionState) {
         switch state {
@@ -18,8 +20,7 @@ enum TabPhase: Equatable {
         case .authenticating: self = .authenticating
         case .connected: self = .connected
         case .reconnecting(let attempt, let secs): self = .reconnecting(attempt: attempt, nextRetrySecs: secs)
-        // Plan G2 adds the off screen with its Start button; until then the tab only offers Close.
-        case .guestOff: self = .unavailable("This guest is off. Halo can't start it yet.")
+        case .guestOff: self = .guestOff
         }
     }
 
@@ -32,14 +33,14 @@ enum TabPhase: Equatable {
         case .connected: .green
         case .connecting, .authenticating, .reconnecting: .amber
         case .closed, .unavailable: .red
-        case .notConnected: .grey
+        case .notConnected, .guestOff: .grey
         }
     }
 
     /// A session object exists and may still produce events.
     var isLive: Bool {
         switch self {
-        case .connecting, .authenticating, .connected, .reconnecting: true
+        case .connecting, .authenticating, .connected, .reconnecting, .guestOff: true
         case .notConnected, .closed, .unavailable: false
         }
     }
@@ -54,6 +55,7 @@ enum TabPhase: Equatable {
         case .reconnecting: "reconnecting"
         case .closed: "closed"
         case .unavailable: "unavailable"
+        case .guestOff: "off"
         }
     }
 }
@@ -66,13 +68,15 @@ enum TabPrompt: Equatable, Identifiable {
     case kbd(promptId: UInt64, name: String, instructions: String, prompts: [KbdQuestion])
     /// VNC and Screen Sharing: go ahead unencrypted, or without a password?
     case insecure(promptId: UInt64, host: String, port: UInt16, kind: InsecureKind)
-    /// RDP: trust this certificate (new, or changed since it was pinned)?
+    /// RDP and Proxmox: trust this certificate (new, or changed since it was pinned)?
     case certificate(promptId: UInt64, details: CertificateDetails)
+    /// Proxmox: the guest is stopped; start it and connect?
+    case startGuest(promptId: UInt64, name: String)
 
     var id: UInt64 {
         switch self {
         case .trust(let id, _, _, _, _, _), .credential(let id, _, _, _, _, _), .kbd(let id, _, _, _),
-             .insecure(let id, _, _, _), .certificate(let id, _): id
+             .insecure(let id, _, _, _), .certificate(let id, _), .startGuest(let id, _): id
         }
     }
 }
@@ -103,8 +107,10 @@ extension InsecureKind {
 
 extension CloseReason {
     /// A plain-language sentence for the closed overlay (spec §8).
-    /// `certificates`: the server proves itself with a certificate (RDP), not a host key.
-    func message(host: String, certificates: Bool = false) -> String {
+    /// `certificates`: the server proves itself with a certificate (RDP,
+    /// Proxmox), not a host key. `explained`: an internal error carries a
+    /// sentence for the user (Proxmox: "No guest 104 on pve2.").
+    func message(host: String, certificates: Bool = false, explained: Bool = false) -> String {
         switch self {
         case .network(let kind):
             switch kind {
@@ -134,16 +140,18 @@ extension CloseReason {
                 "Session ended."
             }
         case .userClosed: "Not connected."
-        case .internal: "Something went wrong in Halo."
+        case .internal(let message): explained && !message.isEmpty ? message : "Something went wrong in Halo."
         }
     }
 
-    /// Whether "Edit Connection" is worth offering next to Reconnect.
-    var offersEdit: Bool {
+    /// Whether "Edit Connection" is worth offering next to Reconnect. An
+    /// explained internal error (Proxmox) is usually the guest's setting.
+    func offersEdit(explained: Bool = false) -> Bool {
         switch self {
         case .network(let kind): kind != .lost
         case .authFailed, .unsupported: true
-        case .trustRejected, .hostKeyChanged, .remoteClosed, .userClosed, .internal: false
+        case .internal: explained
+        case .trustRejected, .hostKeyChanged, .remoteClosed, .userClosed: false
         }
     }
 }

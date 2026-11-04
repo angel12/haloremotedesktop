@@ -195,6 +195,133 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertTrue(GraphicalSettings(model: same, protocol: .rdp, phone: true).phone)
     }
 
+    /// A Proxmox console reads `proxmox.*` (VNC's settings) and opens at the view's size.
+    func testProxmoxSettingsComeFromTheInspectorModel() {
+        let fields: [(String, FieldValue)] = [
+            ("proxmox.scaling", .choice(id: "actual_size")),
+            ("proxmox.resize_to_window", .bool(value: false)),
+            ("proxmox.view_only", .bool(value: true)),
+            ("proxmox.clipboard", .bool(value: false)),
+        ]
+        let model = InspectorModel(title: "t", sections: [InspectorSection(
+            id: "s", title: "Proxmox Console",
+            fields: fields.map { key, value in
+                FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
+                           inheritable: true, overridden: true)
+            })], links: [])
+        let s = GraphicalSettings(model: model, protocol: .proxmox)
+        XCTAssertEqual(s.scaling, .actualSize)
+        XCTAssertFalse(s.resizeToWindow)
+        XCTAssertTrue(s.viewOnly)
+        XCTAssertFalse(s.clipboard)
+        XCTAssertTrue(s.sizesConsole)
+        XCTAssertNil(s.rdp, "a console has no RDP display")
+        XCTAssertFalse(s.playsSound)
+        XCTAssertTrue(GraphicalSettings(model: nil, protocol: .proxmox).sizesConsole)
+        XCTAssertFalse(GraphicalSettings(model: nil, protocol: .vnc).sizesConsole)
+        XCTAssertEqual(GraphicalSettings.scalingKey(for: .proxmox), "proxmox.scaling")
+    }
+
+    func testAGuestIsNamedByItsNameOrId() {
+        let web = ProxmoxGuestRecord(node: "pve2", vmid: 104, kind: .qemu, name: "web-01")
+        XCTAssertEqual(web.summary, "web-01 · VM 104 on pve2")
+        XCTAssertEqual(web.displayName, "web-01")
+        let unnamed = ProxmoxGuestRecord(node: "pve1", vmid: 200, kind: .lxc, name: nil)
+        XCTAssertEqual(unnamed.summary, "CT 200 on pve1")
+        XCTAssertEqual(unnamed.displayName, "CT 200")
+    }
+
+    /// The power menu's header counts the uptime on from when Rust reported it.
+    func testTheGuestStatusHeader() {
+        let at = Date(timeIntervalSince1970: 1_000_000)
+        let running = GuestStatus(state: .running, uptimeSecs: 3 * 86_400, at: at)
+        XCTAssertEqual(running.header(now: at), "Running · up 3 d")
+        XCTAssertEqual(GuestStatus(state: .running, uptimeSecs: 3_000, at: at).header(now: at + 600),
+                       "Running · up 1 h", "50 min, then 10 more")
+        XCTAssertEqual(GuestStatus(state: .running, uptimeSecs: 0, at: at).header(now: at + 5), "Running",
+                       "just started")
+        XCTAssertEqual(GuestStatus(state: .stopped, uptimeSecs: 0, at: at).header(now: at), "Off")
+        XCTAssertEqual(GuestStatus(state: .paused, uptimeSecs: 9, at: at).header(now: at), "Paused")
+        XCTAssertEqual(GuestStatus(state: .unknown, uptimeSecs: 0, at: at).header(now: at), "State unknown")
+        XCTAssertEqual(GuestStatus.duration(59), "59 s")
+        XCTAssertEqual(GuestStatus.duration(60), "1 min")
+        XCTAssertEqual(GuestStatus.duration(86_399), "23 h")
+    }
+
+    /// Spec §8's table: Reset only for a VM, Start only when off, and what each one asks.
+    func testThePowerMenu() {
+        XCTAssertEqual(PowerActionRecord.menu(kind: .qemu, off: false), [.reboot, .shutdown, .reset, .stop])
+        XCTAssertEqual(PowerActionRecord.menu(kind: .lxc, off: false), [.reboot, .shutdown, .stop])
+        XCTAssertEqual(PowerActionRecord.menu(kind: .qemu, off: true), [.start])
+        XCTAssertEqual(PowerActionRecord.menu(kind: .lxc, off: true), [.start])
+        XCTAssertEqual([PowerActionRecord.start, .reboot, .shutdown, .reset, .stop].map(\.title),
+                       ["Start", "Reboot", "Shut Down", "Reset", "Stop"])
+        XCTAssertEqual(PowerActionRecord.shutdown.id, "shutdown")
+        XCTAssertNil(PowerActionRecord.start.confirmation(name: "web-01"))
+        XCTAssertEqual(PowerActionRecord.reboot.confirmation(name: "web-01"),
+                       PowerConfirmation(title: "Reboot web-01?",
+                                         message: "Halo asks web-01's operating system to restart."))
+        XCTAssertEqual(PowerActionRecord.shutdown.confirmation(name: "web-01")?.title, "Shut down web-01?")
+        XCTAssertEqual(PowerActionRecord.reset.confirmation(name: "web-01"),
+                       PowerConfirmation(title: "Reset web-01?",
+                                         message: "This is like pressing the reset button; unsaved work is lost."))
+        XCTAssertEqual(PowerActionRecord.stop.confirmation(name: "web-01"),
+                       PowerConfirmation(title: "Stop web-01?", message: "This is like pulling the power cord."))
+        XCTAssertEqual([PowerActionRecord.reboot, .shutdown, .reset, .stop].map(\.isDestructive),
+                       [false, false, true, true])
+    }
+
+    /// The picker searches names, IDs and nodes, and lists by ID.
+    func testThePickerSearchesAndSorts() {
+        let guests = [
+            GuestSummaryRecord(node: "pve1", vmid: 200, kind: .lxc, name: "dns", state: .running),
+            GuestSummaryRecord(node: "pve1", vmid: 101, kind: .qemu, name: "db-01", state: .stopped),
+            GuestSummaryRecord(node: "pve2", vmid: 100, kind: .qemu, name: "web-01", state: .running),
+        ]
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: "").map(\.vmid), [100, 101, 200])
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: " DB ").map(\.vmid), [101])
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: "pve2").map(\.vmid), [100])
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: "CT 200").map(\.vmid), [200])
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: "10").map(\.vmid), [100, 101])
+        XCTAssertEqual(guests[0].record, ProxmoxGuestRecord(node: "pve1", vmid: 200, kind: .lxc, name: "dns"))
+    }
+
+    /// What the picker says for each error, and the certificate it asks about.
+    func testThePickerExplainsWhyItHasNoGuests() {
+        XCTAssertEqual(ProxmoxListError.TokenRejected.explanation(host: "pve"),
+                       "The API token was rejected. Check the token ID and secret in its credential.")
+        XCTAssertEqual(ProxmoxListError.Forbidden(message: "Permission check failed").explanation(host: "pve"),
+                       "The token can't list guests (it needs VM.Audit). Proxmox said \u{201C}Permission check failed\u{201D}")
+        XCTAssertEqual(ProxmoxListError.Network(kind: .refused).explanation(host: "pve"), "pve refused the connection.")
+        XCTAssertEqual(ProxmoxListError.Other(message: "Proxmox couldn't find that.").explanation(host: "pve"),
+                       "Proxmox couldn't find that.")
+        XCTAssertTrue(ProxmoxListError.NoGuestToken.offersHelp)
+        XCTAssertFalse(ProxmoxListError.Network(kind: .dns).offersHelp)
+        XCTAssertNil(ProxmoxListError.TokenRejected.certificate)
+
+        let cert = ServerCertificate(host: "pve.home.arpa", port: 8006, sha256: "AB:CD", subject: "CN=pve1",
+                                     issuer: "CN=Proxmox", notBeforeMs: 0, notAfterMs: 1_000,
+                                     trustedBySystem: false, nameMatches: false)
+        let new = try! XCTUnwrap(ProxmoxListError.Untrusted(certificate: cert).certificate)
+        XCTAssertEqual(new.kind, .new)
+        XCTAssertEqual(new.server, .proxmox)
+        XCTAssertEqual(new.sha256, "AB:CD")
+        let changed = try! XCTUnwrap(ProxmoxListError.CertificateChanged(certificate: cert, oldSha256: "EF",
+                                                                         oldNotAfterMs: 5).certificate)
+        XCTAssertEqual(changed.kind, .changed(oldSha256: "EF", oldNotAfterMs: 5))
+    }
+
+    /// Advanced's typed fields name a guest only when complete, and keep a matching name.
+    func testATypedGuest() {
+        let saved = ProxmoxGuestRecord(node: "pve1", vmid: 100, kind: .qemu, name: "web-01")
+        XCTAssertEqual(ProxmoxGuestRecord.typed(node: " pve1 ", vmid: "100", kind: .qemu, keeping: saved), saved)
+        XCTAssertEqual(ProxmoxGuestRecord.typed(node: "pve1", vmid: "101", kind: .qemu, keeping: saved),
+                       ProxmoxGuestRecord(node: "pve1", vmid: 101, kind: .qemu, name: nil))
+        XCTAssertNil(ProxmoxGuestRecord.typed(node: "", vmid: "100", kind: .qemu, keeping: nil))
+        XCTAssertNil(ProxmoxGuestRecord.typed(node: "pve1", vmid: "0", kind: .qemu, keeping: nil))
+        XCTAssertNil(ProxmoxGuestRecord.typed(node: "pve1", vmid: "web", kind: .lxc, keeping: nil))
+    }
+
     func testDisplayScalingIdsAndTitles() {
         XCTAssertEqual(DisplayScaling.menu.map(\.title),
                        ["Auto", "100%", "125%", "150%", "200%", "300%", "Low resolution"])

@@ -1,7 +1,7 @@
 import Foundation
 
 /// A graphical connection's display settings, from its effective values in
-/// the inspector model (keys `vnc.*`, `screen_sharing.*` or `rdp.*`).
+/// the inspector model (keys `vnc.*`, `screen_sharing.*`, `rdp.*` or `proxmox.*`).
 struct GraphicalSettings: Equatable {
     var scaling: DisplayMode = .smartSizing
     /// VNC: ask the server to match the view's size (ExtendedDesktopSize).
@@ -19,6 +19,9 @@ struct GraphicalSettings: Equatable {
     /// RDP: sound plays on this device (`rdp.audio` "local", the built-in
     /// default). With "remote" or "off" Windows sends none here.
     var playsSound = false
+    /// Proxmox: the console opens at the view's size (a container's console
+    /// takes it; a VM keeps its own).
+    var sizesConsole = false
 
     static let standard = GraphicalSettings()
 
@@ -32,11 +35,12 @@ struct GraphicalSettings: Equatable {
             rdp = RdpDisplay()
             playsSound = true
         }
+        sizesConsole = tag == .proxmox
         guard let model else { return }
         var phoneResolution: RdpResolution?
         for field in model.sections.flatMap(\.fields) {
             let key = field.key.split(separator: ".", maxSplits: 1).last.map(String.init) ?? ""
-            guard ["rdp.", "vnc.", "screen_sharing."].contains(where: field.key.hasPrefix) else { continue }
+            guard ["rdp.", "vnc.", "screen_sharing.", "proxmox."].contains(where: field.key.hasPrefix) else { continue }
             switch (key, field.value) {
             case ("scaling", .choice(let id)):
                 scaling = DisplayMode(rawValue: id) ?? .smartSizing
@@ -69,9 +73,8 @@ struct GraphicalSettings: Equatable {
         case .vnc: "vnc.scaling"
         case .screenSharing: "screen_sharing.scaling"
         case .rdp: "rdp.scaling"
+        case .proxmox: "proxmox.scaling"
         case .ssh: nil
-        // Plan G2 opens Proxmox consoles and reads "proxmox.scaling".
-        case .proxmox: nil
         }
     }
 }

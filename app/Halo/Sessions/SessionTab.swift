@@ -14,8 +14,14 @@ final class SessionTab: Identifiable {
     var hostName: String
     var protocolTitle: String
     var phase: TabPhase = .notConnected {
-        didSet { graphics?.live = phase == .connected }
+        didSet {
+            graphics?.live = phase == .connected
+            // Starting lasts until the guest's console connects, or the start fails.
+            if phase.isLive == false || phase == .connected || phase == .guestOff { starting = false }
+        }
     }
+    /// Proxmox: Start was pressed on the off screen; the overlay says "Starting…".
+    var starting = false
     /// The question the session is waiting on, shown as a sheet over the tab.
     var prompt: TabPrompt?
     /// A bell rang while the tab was in the background.
@@ -41,6 +47,11 @@ final class SessionTab: Identifiable {
     var touchMode: TouchMode = .trackpad {
         didSet { graphics?.touchMode = touchMode }
     }
+    /// Proxmox tabs: the guest the connection opens, read from its settings
+    /// when the tab opens and each time it connects.
+    var guest: ProxmoxGuestRecord?
+    /// Proxmox tabs: the guest's power state, for the power menu.
+    var guestStatus: GuestStatus?
     /// Mac: keys just started going to the remote; the view says how to get them back.
     var keyboardHint = false
     /// Graphical tabs: the screen has the keyboard (iOS: the software keyboard is up).
@@ -67,8 +78,17 @@ final class SessionTab: Identifiable {
 
     var title: String { "\(hostName) · \(protocolTitle)" }
 
+    /// Proxmox: what the power menu and its questions call the guest.
+    var guestName: String { guest?.displayName ?? hostName }
+
+    /// Proxmox: the guest is switched off, so the power menu offers Start.
+    var isGuestOff: Bool { phase == .guestOff || (phase == .connected && guestStatus?.state == .stopped) }
+
     /// RDP: the session's sound is being read.
     var readsAudio: Bool { audioPump != nil }
+
+    /// RDP and Proxmox servers prove themselves with a certificate, not a host key.
+    var usesCertificates: Bool { endpointProtocol == .rdp || endpointProtocol == .proxmox }
 
     /// Screen Sharing tabs say they aren't encrypted (in the tooltip and the iPhone menu).
     var isScreenSharing: Bool { endpointProtocol == .screenSharing }
@@ -141,6 +161,7 @@ final class SessionTab: Identifiable {
             graphics.attach(framebuffer)
         }
         if case .graphical(let s) = session { startAudio(s) }
+        guestStatus = nil
         phase = .connecting
         prompt = nil
         pump = Task { [weak self] in
@@ -215,15 +236,15 @@ final class SessionTab: Identifiable {
             prompt = .insecure(promptId: id, host: host, port: port, kind: kind)
         case .certificatePrompt(let id, let host, let port, let sha256, let subject, let issuer, let notBeforeMs,
                                 let notAfterMs, let trustedBySystem, let nameMatches, let kind):
-            prompt = .certificate(promptId: id, details: CertificateDetails(
+            var details = CertificateDetails(
                 host: host, port: port, sha256: sha256, subject: subject, issuer: issuer, notBeforeMs: notBeforeMs,
-                notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind))
-        case .startGuestPrompt(let id, _):
-            // Plan G2 adds its sheet; until then a stopped guest is not started (Cancel).
-            session?.answerTrust(promptId: id, trust: false)
-        case .guestStatus:
-            // Plan G2 shows the power state.
-            break
+                notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind)
+            details.server = endpointProtocol == .proxmox ? .proxmox : .windows
+            prompt = .certificate(promptId: id, details: details)
+        case .startGuestPrompt(let id, let name):
+            prompt = .startGuest(promptId: id, name: name)
+        case .guestStatus(let state, let uptimeSecs):
+            guestStatus = GuestStatus(state: state, uptimeSecs: uptimeSecs, at: .now)
         case .desktopResized(let width, let height):
             graphics?.desktopResized(width: width, height: height)
         case .cursor(let width, let height, let hotspotX, let hotspotY, let rgba):
@@ -244,14 +265,15 @@ final class SessionTab: Identifiable {
         }
     }
 
-    /// Answers a host-key, insecure-connection or certificate prompt.
+    /// Answers a host-key, insecure-connection, certificate or start-guest prompt.
     func answerTrust(_ trust: Bool) {
         let id: UInt64
         switch prompt {
         case .trust(let promptId, _, _, _, _, _)?, .insecure(let promptId, _, _, _)?,
-             .certificate(let promptId, _)?: id = promptId
+             .certificate(let promptId, _)?, .startGuest(let promptId, _)?: id = promptId
         default: return
         }
+        if case .startGuest? = prompt, trust { starting = true }
         prompt = nil
         session?.answerTrust(promptId: id, trust: trust)
     }
@@ -267,6 +289,13 @@ final class SessionTab: Identifiable {
         guard case .kbd(let id, _, _, _)? = prompt else { return }
         prompt = nil
         ssh?.answerKbdInteractive(promptId: id, answers: answers)
+    }
+
+    /// Proxmox: starts, reboots, shuts down, resets or stops the guest. Rust
+    /// reports the outcome as a notice, a status or the off state.
+    func power(_ action: PowerActionRecord) {
+        if action == .start && phase == .guestOff { starting = true }
+        graphical?.power(action: action)
     }
 
     /// Skips the wait before the next automatic reconnect attempt.
