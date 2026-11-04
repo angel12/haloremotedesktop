@@ -370,6 +370,16 @@ async fn within<F: std::future::Future>(limit: Duration, f: F) -> Result<F::Outp
     timeout(limit, f).await.map_err(|_| VncError::Timeout)
 }
 
+/// The pasteboard on Apple's revision, shared by the reader and writer.
+#[derive(Debug, Default)]
+struct Pasteboard {
+    /// The last text sent to the Mac, until the next text fetched from it:
+    /// the Mac reports Halo's own paste as a change, and that echo is dropped.
+    sent: Option<String>,
+    /// The next fetch's id.
+    next_fetch: u32,
+}
+
 /// What the reader learned about SetDesktopSize support.
 #[derive(Debug, Default)]
 struct Layout {
@@ -420,6 +430,7 @@ impl Authed {
         let writer = tokio::spawn(write_loop(wr, out_rx)).abort_handle();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let layout = Arc::new(Mutex::new(Layout::default()));
+        let pasteboard = Arc::new(Mutex::new(Pasteboard::default()));
         let cx = ReadCtx {
             rd,
             out: out_tx.clone(),
@@ -429,6 +440,8 @@ impl Authed {
             events: ev_tx,
             layout: layout.clone(),
             drawing: None,
+            apple: self.apple,
+            pasteboard: pasteboard.clone(),
         };
         let reader = tokio::spawn(read_loop(cx)).abort_handle();
         (
@@ -437,6 +450,8 @@ impl Authed {
                 out: out_tx,
                 layout,
                 tasks: [reader, writer],
+                apple: self.apple,
+                pasteboard,
             },
         )
     }
@@ -477,6 +492,8 @@ pub struct VncWriter {
     out: mpsc::UnboundedSender<Vec<u8>>,
     layout: Arc<Mutex<Layout>>,
     tasks: [AbortHandle; 2],
+    apple: Option<AppleFeatures>,
+    pasteboard: Arc<Mutex<Pasteboard>>,
 }
 
 impl Drop for VncWriter {
@@ -498,8 +515,22 @@ impl VncWriter {
         self.send(m::pointer_event(mask, x, y));
     }
 
+    /// Sends clipboard text: on Apple's revision as the Mac's pasteboard
+    /// (UTF-8; empty text clears it; over [`MAX_CUT_TEXT`] bytes isn't sent),
+    /// otherwise as Latin-1 ClientCutText.
     pub fn cut_text(&self, text: &str) {
-        self.send(m::client_cut_text(text));
+        match self.apple {
+            Some(a) if a.clipboard => {
+                if text.len() > MAX_CUT_TEXT {
+                    return;
+                }
+                lock(&self.pasteboard).sent = Some(text.to_owned());
+                self.send(apple::pasteboard(0, text));
+            }
+            // A Mac without the pasteboard ignores ClientCutText too.
+            Some(_) => {}
+            None => self.send(m::client_cut_text(text)),
+        }
     }
 
     /// Asks the server for a new desktop size. Until the server has shown
@@ -538,6 +569,13 @@ struct ReadCtx {
     layout: Arc<Mutex<Layout>>,
     /// The last update, still being drawn: its result, an error ending the session.
     drawing: Option<Drawn>,
+    /// Speaking Apple's 003.889, and what the Mac takes.
+    apple: Option<AppleFeatures>,
+    pasteboard: Arc<Mutex<Pasteboard>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 type Drawn = oneshot::Receiver<Result<(), VncError>>;
@@ -638,8 +676,59 @@ async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError
                 .send(VncEvent::ClipboardText(m::from_latin1(&text)));
             Ok(None)
         }
+        apple::MISC_STATUS if cx.apple.is_some() => {
+            rd.read_u8().await?;
+            let len = usize::from(rd.read_u16().await?);
+            let body = read_body(rd, len).await?;
+            let command = body.get(2..4).map(|c| u16::from_be_bytes([c[0], c[1]]));
+            let clipboard = cx.apple.is_some_and(|a| a.clipboard);
+            if clipboard && command == Some(apple::PASTEBOARD_CHANGED) {
+                let id = {
+                    let mut p = lock(&cx.pasteboard);
+                    p.next_fetch = p.next_fetch.wrapping_add(1);
+                    p.next_fetch
+                };
+                let _ = cx.out.send(apple::fetch(id).to_vec());
+            }
+            Ok(None)
+        }
+        apple::PASTEBOARD if cx.apple.is_some() => {
+            read_pasteboard(cx).await?;
+            Ok(None)
+        }
         other => Err(VncError::Protocol(format!("message type {other}"))),
     }
+}
+
+/// Reads the Mac's pasteboard (`0x1f`) and passes on its text. Too large
+/// is skipped and unreadable is dropped: either way the session goes on.
+async fn read_pasteboard(cx: &mut ReadCtx) -> Result<(), VncError> {
+    let rd = &mut cx.rd;
+    let mut head = [0u8; apple::PASTEBOARD_HEADER - 1];
+    rd.read_exact(&mut head).await?;
+    let size = u32::from_be_bytes([head[7], head[8], head[9], head[10]]);
+    let clen = u32::from_be_bytes([head[11], head[12], head[13], head[14]]);
+    if clen as usize > MAX_BODY || size > apple::MAX_ARCHIVE {
+        return skip(rd, u64::from(clen)).await;
+    }
+    let compressed = read_body(rd, clen as usize).await?;
+    // Inflating can take a while: off the async runtime.
+    let text = tokio::task::spawn_blocking(move || {
+        let archive = apple::inflate(&compressed, size as usize).ok()?;
+        apple::first_text(&apple::parse_archive(&archive).ok()?)
+    })
+    .await
+    .ok()
+    .flatten();
+    // The echo of Halo's own paste is dropped; anything else is new.
+    let sent = lock(&cx.pasteboard).sent.take();
+    match text {
+        Some(text) if text.len() <= MAX_CUT_TEXT && sent.as_ref() != Some(&text) => {
+            let _ = cx.events.send(VncEvent::ClipboardText(text));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn drawn(done: Drawn) -> Result<(), VncError> {

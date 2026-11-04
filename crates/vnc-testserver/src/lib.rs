@@ -89,6 +89,8 @@ pub struct VncLog {
     pub cut_text: Vec<String>,
     pub size_requests: Vec<(u16, u16)>,
     pub updates_sent: u32,
+    /// Pasteboard fetches (Apple's revision).
+    pub fetches: u32,
 }
 
 impl VncLog {
@@ -131,7 +133,11 @@ struct Frame {
 enum Push {
     Request(bool),
     Changed,
+    /// New text on the server's clipboard: from the test, or (on Apple's
+    /// revision) pasted by the client, which the Mac reports back too.
     Clipboard(String),
+    /// A pasteboard fetch, with its id.
+    Fetched(u32),
     /// ExtendedDesktopSize reply to a SetDesktopSize: reason 1, `status`.
     Resized(u32),
     /// A CopyRect: source x, y and the destination rectangle.
@@ -288,19 +294,27 @@ async fn serve(
     rx: mpsc::UnboundedReceiver<Push>,
 ) {
     let (mut rd, mut wr) = tokio::io::split(stream);
-    if handshake(&state, &mut rd, &mut wr).await.is_err() {
+    let Ok(apple) = handshake(&state, &mut rd, &mut wr).await else {
         return;
-    }
+    };
     let encodings = Arc::new(Mutex::new(Vec::new()));
-    tokio::spawn(writer(state.clone(), wr, rx, encodings.clone()));
-    let _ = reader(&state, &mut rd, &tx, &encodings).await;
+    let watching = Arc::new(AtomicBool::new(false));
+    tokio::spawn(writer(
+        state.clone(),
+        wr,
+        rx,
+        encodings.clone(),
+        apple.then(|| watching.clone()),
+    ));
+    let _ = reader(&state, &mut rd, &tx, &encodings, &watching).await;
 }
 
+/// Runs the handshake; true when the client answered Apple's revision.
 async fn handshake(
     state: &State,
     rd: &mut ReadHalf<DuplexStream>,
     wr: &mut WriteHalf<DuplexStream>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let config = &state.config;
     let version: &[u8] = if config.apple_version {
         b"RFB 003.889\n"
@@ -391,7 +405,7 @@ async fn handshake(
         wr.write_all(&m::server_init(w, h, &PixelFormat::BGRX, &config.name))
             .await?;
     }
-    Ok(())
+    Ok(apple)
 }
 
 async fn reader(
@@ -399,6 +413,7 @@ async fn reader(
     rd: &mut ReadHalf<DuplexStream>,
     tx: &mpsc::UnboundedSender<Push>,
     encodings: &Mutex<Vec<i32>>,
+    watching: &AtomicBool,
 ) -> std::io::Result<()> {
     loop {
         let ty = rd.read_u8().await?;
@@ -477,6 +492,33 @@ async fn reader(
             apple::AUTO_PASTEBOARD => {
                 let mut b = [0u8; 7];
                 rd.read_exact(&mut b).await?;
+                watching.store(b[2] == 1, Ordering::SeqCst);
+            }
+            apple::FETCH => {
+                let mut b = [0u8; 7];
+                rd.read_exact(&mut b).await?;
+                let id = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                let _ = tx.send(Push::Fetched(id));
+                // Counted once queued, so a test that waits for it runs after.
+                lock(&state.log).fetches += 1;
+            }
+            apple::PASTEBOARD => {
+                let mut head = [0u8; apple::PASTEBOARD_HEADER - 1];
+                rd.read_exact(&mut head).await?;
+                let size = u32::from_be_bytes([head[7], head[8], head[9], head[10]]);
+                let clen = u32::from_be_bytes([head[11], head[12], head[13], head[14]]);
+                if size > apple::MAX_ARCHIVE || clen > apple::MAX_ARCHIVE {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                let mut compressed = vec![0u8; clen as usize];
+                rd.read_exact(&mut compressed).await?;
+                let text = apple::inflate(&compressed, size as usize)
+                    .and_then(|a| apple::parse_archive(&a))
+                    .map(|items| apple::first_text(&items).unwrap_or_default())
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+                lock(&state.log).cut_text.push(text.clone());
+                // Like a Mac, report the change, the client's own paste included.
+                let _ = tx.send(Push::Clipboard(text));
             }
             _ => return Err(std::io::ErrorKind::InvalidData.into()),
         }
@@ -488,8 +530,11 @@ async fn writer(
     mut wr: WriteHalf<DuplexStream>,
     mut rx: mpsc::UnboundedReceiver<Push>,
     encodings: Arc<Mutex<Vec<i32>>>,
+    // On Apple's revision: whether the client started AutoPasteboard.
+    watching: Option<Arc<AtomicBool>>,
 ) -> std::io::Result<()> {
     let mut zrle = ZrleEncoder::default();
+    let mut pasteboard = String::new();
     let mut pending: Option<bool> = None;
     let mut dirty = false;
     let mut first = true;
@@ -502,7 +547,22 @@ async fn writer(
             Push::Resized(status) => ext_status = Some(status),
             Push::Copied(c) => copies.push(c),
             Push::Clipboard(text) => {
-                wr.write_all(&m::server_cut_text(&text)).await?;
+                match &watching {
+                    // A Mac says its pasteboard changed, after a heartbeat.
+                    Some(w) if w.load(Ordering::SeqCst) => {
+                        pasteboard = text;
+                        let mut msg = apple::misc_status(apple::HEARTBEAT).to_vec();
+                        msg.extend_from_slice(&apple::misc_status(apple::PASTEBOARD_CHANGED));
+                        wr.write_all(&msg).await?;
+                    }
+                    // A Mac without AutoPasteboard says nothing.
+                    Some(_) => {}
+                    None => wr.write_all(&m::server_cut_text(&text)).await?,
+                }
+                continue;
+            }
+            Push::Fetched(id) => {
+                wr.write_all(&apple::pasteboard(id, &pasteboard)).await?;
                 continue;
             }
         }

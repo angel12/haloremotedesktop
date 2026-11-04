@@ -230,6 +230,138 @@ async fn the_pasteboard_switch_on_goes_first_on_apples_version() {
 }
 
 #[tokio::test]
+async fn the_clipboard_goes_both_ways_on_apples_version_without_echoes() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (mut reader, writer) = open_apple(&mac, &fb).await;
+    writer.cut_text("from Halo ☕");
+    until("the paste", || mac.log().cut_text.len() == 1).await;
+    assert_eq!(mac.log().cut_text, vec!["from Halo ☕".to_owned()]);
+    // The Mac reports Halo's paste as a change; that echo is fetched and dropped.
+    until("the echo's fetch", || mac.log().fetches == 1).await;
+
+    mac.send_clipboard("from the Mac 🍎");
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::ClipboardText(_))).await;
+    assert_eq!(e, VncEvent::ClipboardText("from the Mac 🍎".into()));
+
+    // The same text copied on the Mac later still comes through.
+    writer.cut_text("again");
+    until("the second echo's fetch", || mac.log().fetches == 3).await;
+    mac.send_clipboard("again");
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::ClipboardText(_))).await;
+    assert_eq!(e, VncEvent::ClipboardText("again".into()));
+
+    // Empty text clears the Mac's pasteboard.
+    writer.cut_text("");
+    until("the clear", || mac.log().cut_text.len() == 3).await;
+    assert_eq!(mac.log().cut_text[2], "");
+}
+
+/// A fake Mac: Apple's 003.889 with security type 1, an extended ServerInit
+/// that takes everything, then `after` on the socket.
+async fn fake_mac<F, Fut>(after: F) -> u16
+where
+    F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(apple::VERSION).await.unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, apple::VERSION);
+        s.write_all(&[1, m::SEC_NONE]).await.unwrap();
+        let mut ty = [0u8; 1];
+        s.read_exact(&mut ty).await.unwrap();
+        s.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let mut init = [0u8; 1];
+        s.read_exact(&mut init).await.unwrap();
+        assert_eq!(init[0], apple::CLIENT_INIT);
+        let all: Vec<u8> = (0..=127).collect();
+        let field = apple::name_field(2, &all, "fake Mac");
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&8u16.to_be_bytes());
+        msg.extend_from_slice(&8u16.to_be_bytes());
+        msg.extend_from_slice(&PixelFormat::BGRX.to_bytes());
+        msg.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        msg.extend_from_slice(&field);
+        s.write_all(&msg).await.unwrap();
+        after(s).await;
+    });
+    port
+}
+
+/// A pasteboard message with a hand-made header and body.
+fn raw_pasteboard(size: u32, body: &[u8]) -> Vec<u8> {
+    let mut msg = vec![apple::PASTEBOARD, 0, 0, 0, 0, 0, 0, 1];
+    msg.extend_from_slice(&size.to_be_bytes());
+    msg.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    msg.extend_from_slice(body);
+    msg
+}
+
+#[tokio::test]
+async fn unreadable_or_oversized_pasteboards_are_dropped_without_closing() {
+    let port = fake_mac(|mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        let mut u = apple::misc_status(apple::HEARTBEAT).to_vec();
+        // Declared past 100 MiB: skipped unread.
+        u.extend(raw_pasteboard(apple::MAX_ARCHIVE + 1, b"0123456789"));
+        // Not zlib.
+        u.extend(raw_pasteboard(64, b"garbage!"));
+        // Inflates past its declared size.
+        let good = apple::pasteboard(1, "a longer text than declared");
+        let clen = good.len() - apple::PASTEBOARD_HEADER;
+        u.extend(raw_pasteboard(4, &good[apple::PASTEBOARD_HEADER..][..clen]));
+        // No text: an item with no flavors.
+        u.extend(apple::pasteboard(1, ""));
+        u.extend(apple::pasteboard(2, "short"));
+        u.push(m::S_BELL);
+        s.write_all(&u).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    assert_eq!(authed.name, "fake Mac");
+    let (mut reader, _writer) = authed.start(fb);
+    let clips: Vec<_> = stays_up(&mut reader)
+        .await
+        .into_iter()
+        .filter(|e| matches!(e, VncEvent::ClipboardText(_)))
+        .collect();
+    assert_eq!(clips, vec![VncEvent::ClipboardText("short".into())]);
+}
+
+#[tokio::test]
+async fn apples_messages_are_errors_on_3_8() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        s.write_all(&apple::misc_status(apple::HEARTBEAT))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert_eq!(
+        e,
+        VncEvent::Lost(VncError::Protocol("message type 20".into()))
+    );
+}
+
+#[tokio::test]
 async fn wrong_credentials_and_missing_types_are_reported() {
     let server = TestVncServer::start(TestVncConfig::default()).await;
     let hs = connect(&params(&server)).await.unwrap();
