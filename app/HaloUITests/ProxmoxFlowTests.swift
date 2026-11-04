@@ -74,12 +74,16 @@ final class ProxmoxFlowTests: XCTestCase {
         // The power menu: no Reset for a container; Cancel leaves it running.
         let stops = count("POST /nodes/pve1/lxc/200/status/stop")
         let starts = count("POST /nodes/pve1/lxc/200/status/start")
+        // Menu items by label: Xcode 26's SDK (CI) drops identifiers on items inside a Menu.
+        func menuItem(_ label: String) -> XCUIElement? {
+            app.buttons.matching(identifier: label).allElementsBoundByIndex.first { $0.isHittable }
+        }
         app.buttons["powerMenu"].tap()
-        XCTAssertTrue(app.buttons["power-stop"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["power-reboot"].exists)
-        XCTAssertTrue(app.buttons["power-shutdown"].exists)
-        XCTAssertFalse(app.buttons["power-reset"].exists)
-        app.buttons["power-stop"].tap()
+        XCTAssertTrue(app.buttons["Stop"].firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertNotNil(menuItem("Reboot"))
+        XCTAssertNotNil(menuItem("Shut Down"))
+        XCTAssertNil(menuItem("Reset"))
+        try XCTUnwrap(menuItem("Stop"), "the menu's Stop").tap()
         let alert = app.alerts["Stop CT 200?"]
         XCTAssertTrue(alert.waitForExistence(timeout: 5), app.debugDescription)
         // An alert lists each of its buttons twice; tap the first.
@@ -88,7 +92,8 @@ final class ProxmoxFlowTests: XCTestCase {
 
         // Stop: the off screen, then Start brings the console back.
         app.buttons["powerMenu"].tap()
-        app.buttons["power-stop"].tap()
+        XCTAssertTrue(app.buttons["Stop"].firstMatch.waitForExistence(timeout: 5))
+        try XCTUnwrap(menuItem("Stop"), "the menu's Stop").tap()
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
         alert.buttons["Stop"].firstMatch.tap()
         let message = app.staticTexts["overlayMessage"]
