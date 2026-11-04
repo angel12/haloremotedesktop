@@ -41,6 +41,12 @@ use tokio::sync::mpsc;
 
 /// Apple's encoding numbers in the IANA RFB registry. Undocumented.
 const APPLE_ENCODINGS: [i32; 10] = [1000, 1001, 1002, 1011, 1100, 1101, 1102, 1103, 1104, 1105];
+/// Apple: the signed-in user's name and 32×32 picture. Seen on macOS 15:
+/// u16 name length, the name, u32 zlib length, u32 (6 seen), then zlib of
+/// 32×32 RGBA.
+const APPLE_USER: i32 = 1102;
+/// Apple: the display layout and pixel format, a u16 length and that many bytes.
+const APPLE_DISPLAYS: i32 = 1105;
 /// Extended Clipboard pseudo-encoding (0xC0A1E5CE).
 const EXTENDED_CLIPBOARD: i32 = 0xC0A1_E5CEu32 as i32;
 /// Bytes of an unknown message to dump.
@@ -354,6 +360,24 @@ async fn read_update(rd: &mut Rd, seen: &mut Seen, log: &Log) -> Result<(), Stri
                 let screens = rd.read_u8().await.map_err(io)?;
                 skip(rd, 3 + u64::from(screens) * 16).await?;
             }
+            APPLE_USER => {
+                let n = rd.read_u16().await.map_err(io)?;
+                let mut name = vec![0u8; usize::from(n)];
+                rd.read_exact(&mut name).await.map_err(io)?;
+                let zlen = rd.read_u32().await.map_err(io)?;
+                let unknown = rd.read_u32().await.map_err(io)?;
+                skip(rd, u64::from(zlen)).await?;
+                log(format!(
+                    "  Apple user {:?}, picture {zlen} bytes compressed, then {unknown}",
+                    String::from_utf8_lossy(&name)
+                ));
+            }
+            APPLE_DISPLAYS => {
+                let n = rd.read_u16().await.map_err(io)?;
+                let mut body = vec![0u8; usize::from(n)];
+                rd.read_exact(&mut body).await.map_err(io)?;
+                log(format!("  Apple displays, {n} bytes:\n{}", hex(&body)));
+            }
             other => {
                 let dump = dump(rd).await;
                 return Err(format!(
@@ -474,6 +498,42 @@ mod tests {
     #[test]
     fn hex_shows_offsets_and_text() {
         assert_eq!(hex(b"AB\x00"), format!("000000  {:<47}  AB.", "41 42 00"));
+    }
+
+    #[tokio::test]
+    async fn reads_past_apples_user_and_display_rectangles() {
+        // The shape a macOS 15 Mac sent once Apple's encodings were offered.
+        let mut wire = m::update_header(2);
+        wire.extend(m::rect_header(0, 0, 32, 32, APPLE_USER));
+        wire.extend([0, 6]);
+        wire.extend(b"Hermes");
+        wire.extend(3u32.to_be_bytes());
+        wire.extend(6u32.to_be_bytes());
+        wire.extend([0x78, 0xda, 0x01]);
+        wire.extend(m::rect_header(0, 0, 0, 0, APPLE_DISPLAYS));
+        wire.extend([0, 4, 0, 5, 7, 0x80]);
+        wire.extend(m::server_cut_text("after"));
+        let (ours, mut theirs) = tokio::io::duplex(1024);
+        theirs.write_all(&wire).await.unwrap();
+        drop(theirs);
+        let stream: Box<dyn VncStream> = Box::new(ours);
+        let (rd, _wr) = tokio::io::split(stream);
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let log: Log = Arc::new(move |l| sink.lock().unwrap().push(l));
+        let mut seen = Seen::default();
+        read_loop(rd, &mut seen, &log).await.unwrap();
+        let lines = lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("Apple user \"Hermes\", picture 3 bytes"),
+            "{lines}"
+        );
+        assert!(lines.contains("Apple displays, 4 bytes"), "{lines}");
+        assert!(
+            lines.contains("ServerCutText, 5 bytes: \"after\""),
+            "{lines}"
+        );
+        assert_eq!(seen.encodings.get(&APPLE_USER), Some(&1));
     }
 
     #[tokio::test]
