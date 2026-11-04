@@ -169,3 +169,12 @@ The conversion lives in the writer, so `VncSessionWriter` keeps calling the same
   - trackpad scrolling vertically and horizontally;
   - a reconnect keeps the clipboard working;
   - a wrong password gives the usual sign-in error.
+
+## 10. Changes made while planning
+
+- **The clipboard needs five accepted messages, not three.** `AppleFeatures::clipboard` is set only when the Mac's ServerInit accepts ViewerInfo, SetMode, AutoPasteboard, the fetch (`0x0b`) and the pasteboard message (`0x1f`). Without all five, nothing pasteboard-related is sent. `cut_text` then sends nothing, because a Mac ignores ClientCutText too.
+- **Names.** The revision's features are `AppleFeatures { clipboard, scroll }`, from `Authed::apple()`. The name field is `apple::NameField`. The input helpers are `apple::pointer_mask`, `apple::keysym` and `apple::scroll_wheel`.
+- **The probe signs in through the client.** `--apple889` sets `ConnectParams::apple` and uses `Authed::into_stream`, so the probe's own type-30 sign-in and its copy of the codec are gone.
+- **Compression.** Halo deflates at zlib's default level, not level 9. The Mac inflates any level.
+- **The test server behaves like a Mac.** On Apple's revision, a pasteboard the client sends is reported back with MiscStatus 2, after a heartbeat, as the Mac does. That lets the tests see the echo dropped. `VncLog` gains `versions`, `received`, `fetches` and `scrolls`.
+- **The UI tests are unchanged.** `test-vncd --apple` now speaks Apple's revision to a Mac-user connection. The UI tests check only Command, Tab, left clicks and clipboard text, which are the same on both revisions.

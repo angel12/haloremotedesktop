@@ -263,7 +263,10 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
         self.approve(&ctx, &target, InsecureKind::Unencrypted)
             .await?;
 
-        let params = ConnectParams::new(target.host.clone(), target.port);
+        let mut params = ConnectParams::new(target.host.clone(), target.port);
+        // A Mac signed in as a user speaks Apple's revision, which carries
+        // the pasteboard; anything else stays on RFB 3.8.
+        params.apple = target.uses_ard();
         let mut hs = connect(&params).await.map_err(from_vnc)?;
         let ty = choose(&target, hs.offered())?;
         if !ctx.reconnect {
