@@ -14,6 +14,11 @@
 //! pasting on the Mac.
 //!
 //! Options:
+//! - `--apple889`: speak Apple's own revision, RFB 003.889, as Apple's viewer
+//!   does, and start the Mac watching its pasteboard (see `apple.rs`). The Mac
+//!   then says when its pasteboard changes, the probe fetches it and prints its
+//!   flavors, and the marker and typed lines go to the Mac's pasteboard in
+//!   Apple's format. Needs `HALO_VNC_USER`.
 //! - `--apple`: also offer Apple's registered encodings (1000–1002, 1011,
 //!   1100–1105), in case one of them turns on the Mac's clipboard channel.
 //! - `--encodings 1104,1105`: offer these extra encodings (repeatable).
@@ -34,6 +39,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod apple;
+
 use halo_proto_vnc::messages as m;
 use halo_proto_vnc::{connect, ConnectParams, VncStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -47,6 +54,11 @@ const APPLE_ENCODINGS: [i32; 10] = [1000, 1001, 1002, 1011, 1100, 1101, 1102, 11
 const APPLE_USER: i32 = 1102;
 /// Apple: the display layout and pixel format, a u16 length and that many bytes.
 const APPLE_DISPLAYS: i32 = 1105;
+/// Apple's other metadata rectangles that start with a u16 length: vendor
+/// keysyms (0x453), keyboard source (0x455) and device information (0x456).
+const APPLE_COUNTED: [i32; 3] = [0x453, 0x455, 0x456];
+/// Apple: the cursor's position, with no payload.
+const APPLE_CURSOR_POS: i32 = 0x44c;
 /// Extended Clipboard pseudo-encoding (0xC0A1E5CE).
 const EXTENDED_CLIPBOARD: i32 = 0xC0A1_E5CEu32 as i32;
 /// Bytes of an unknown message to dump.
@@ -58,6 +70,7 @@ const PRINT_LIMIT: usize = 4096;
 struct Opts {
     extra: Vec<i32>,
     utf8: bool,
+    apple889: bool,
     seconds: u64,
     env: Option<PathBuf>,
 }
@@ -67,6 +80,7 @@ impl Default for Opts {
         Self {
             extra: Vec::new(),
             utf8: false,
+            apple889: false,
             seconds: 60,
             env: None,
         }
@@ -81,6 +95,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Opts {
             "--apple" => opts.extra.extend(APPLE_ENCODINGS),
             "--extended-clipboard" => opts.extra.push(EXTENDED_CLIPBOARD),
             "--utf8" => opts.utf8 = true,
+            "--apple889" => opts.apple889 = true,
             "--encodings" => {
                 let list = args
                     .next()
@@ -146,7 +161,47 @@ async fn main() {
         println!("{:>8.3}  {line}", start.elapsed().as_secs_f64());
     });
 
-    let hs = connect(&ConnectParams::new(host.clone(), port))
+    let (stream, size) = if opts.apple889 {
+        let user = user.expect("--apple889 needs HALO_VNC_USER");
+        let (stream, init, banner) = apple::sign_in(host, port, user, password)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        log(format!(
+            "connected to {host}:{port} ({banner}), answered RFB 003.889, signed in with type 30"
+        ));
+        log(format!(
+            "ServerInit: {}x{} {:?}, flags {:?}",
+            init.width, init.height, init.name, init.flags
+        ));
+        let takes = |kind: u8| match init.accepts(kind) {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown (no extended ServerInit)",
+        };
+        log(format!(
+            "the Mac accepts ViewerInfo: {}, SetMode: {}, AutoPasteboard: {}, fetch: {}, pasteboard: {}",
+            takes(apple::VIEWER_INFO),
+            takes(apple::SET_MODE),
+            takes(apple::AUTO_PASTEBOARD),
+            takes(apple::FETCH),
+            takes(apple::PASTEBOARD),
+        ));
+        (stream, (init.width, init.height))
+    } else {
+        sign_in_38(host, port, user, password, &log).await
+    };
+    listen(stream, size, &opts, log).await;
+}
+
+/// Standard RFB 3.8, as Halo speaks it today.
+async fn sign_in_38(
+    host: &str,
+    port: u16,
+    user: Option<&String>,
+    password: &str,
+    log: &Log,
+) -> (Box<dyn VncStream>, (u16, u16)) {
+    let hs = connect(&ConnectParams::new(host.to_owned(), port))
         .await
         .expect("connect");
     let offered = hs.offered().to_vec();
@@ -169,7 +224,10 @@ async fn main() {
         authed.width, authed.height, authed.name
     ));
     let size = (authed.width, authed.height);
+    (authed.into_stream(), size)
+}
 
+async fn listen(stream: Box<dyn VncStream>, size: (u16, u16), opts: &Opts, log: Log) {
     // Lines typed here go to the remote clipboard.
     let (lines_tx, lines) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
@@ -184,7 +242,7 @@ async fn main() {
         "listening for {} s. Copy text on the remote now; type a line and press Return to send it as clipboard text.",
         opts.seconds
     ));
-    let summary = probe(authed.into_stream(), size, &opts, lines, log.clone()).await;
+    let summary = probe(stream, size, opts, lines, log.clone()).await;
     log(summary);
     // The stdin thread may still be blocked on a read.
     std::process::exit(0);
@@ -201,21 +259,23 @@ async fn probe(
 ) -> String {
     let (rd, wr) = tokio::io::split(stream);
     let mut seen = Seen::default();
+    // Messages the reader wants sent, such as a pasteboard fetch.
+    let (raw_tx, raw) = mpsc::unbounded_channel();
     let deadline = tokio::time::sleep(Duration::from_secs(opts.seconds));
     let end = tokio::select! {
-        r = read_loop(rd, &mut seen, &log) => match r {
+        r = read_loop(rd, &mut seen, &raw_tx, &log) => match r {
             Ok(()) => "the server closed the connection".to_owned(),
             Err(e) => e,
         },
-        r = write_loop(wr, size, opts, lines, &log) => match r {
+        r = write_loop(wr, size, opts, lines, raw, &log) => match r {
             Ok(()) => "stopped writing".to_owned(),
             Err(e) => format!("write failed: {e}"),
         },
         _ = deadline => "time is up".to_owned(),
     };
     format!(
-        "done ({end}). Updates {}, rectangles by encoding {:?}, server clipboard messages {}, bells {}",
-        seen.updates, seen.encodings, seen.cut_texts, seen.bells
+        "done ({end}). Updates {}, rectangles by encoding {:?}, server clipboard messages {}, Apple pasteboard changes {} and archives {}, bells {}",
+        seen.updates, seen.encodings, seen.cut_texts, seen.pasteboard_changes, seen.archives, seen.bells
     )
 }
 
@@ -224,8 +284,17 @@ async fn write_loop(
     (w, h): (u16, u16),
     opts: &Opts,
     mut lines: mpsc::UnboundedReceiver<String>,
+    mut raw: mpsc::UnboundedReceiver<Vec<u8>>,
     log: &Log,
 ) -> std::io::Result<()> {
+    if opts.apple889 {
+        // In this order, before anything else (Apple's viewer's prelude).
+        let mut prelude = apple::viewer_info().to_vec();
+        prelude.extend(apple::set_mode_control());
+        prelude.extend(apple::auto_pasteboard_start());
+        wr.write_all(&prelude).await?;
+        log("sent ViewerInfo, SetMode(control) and AutoPasteboard(start)".into());
+    }
     let mut encodings = m::CLIENT_ENCODINGS.to_vec();
     encodings.extend(&opts.extra);
     log(format!("offering encodings {encodings:?}"));
@@ -242,20 +311,24 @@ async fn write_loop(
             .unwrap_or(0)
     );
     let mut marker = Some(marker);
+    let mut stdin_open = true;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
     loop {
         tokio::select! {
             _ = tick.tick() => {
                 if let Some(text) = marker.take() {
-                    send_cut_text(&mut wr, &text, opts.utf8, log).await?;
+                    send_cut_text(&mut wr, &text, opts, log).await?;
                 }
                 wr.write_all(&m::update_request(true, 0, 0, w, h)).await?;
             }
-            line = lines.recv() => match line {
-                Some(text) => send_cut_text(&mut wr, &text, opts.utf8, log).await?,
-                // Stdin closed: keep listening.
-                None => std::future::pending::<()>().await,
+            line = lines.recv(), if stdin_open => match line {
+                Some(text) => send_cut_text(&mut wr, &text, opts, log).await?,
+                // Stdin closed: stop reading it and keep listening.
+                None => stdin_open = false,
+            },
+            msg = raw.recv() => if let Some(msg) = msg {
+                wr.write_all(&msg).await?;
             },
         }
     }
@@ -264,9 +337,16 @@ async fn write_loop(
 async fn send_cut_text(
     wr: &mut WriteHalf<Box<dyn VncStream>>,
     text: &str,
-    utf8: bool,
+    opts: &Opts,
     log: &Log,
 ) -> std::io::Result<()> {
+    if opts.apple889 {
+        log(format!(
+            "sent Apple pasteboard (0x1f) {text:?}: paste on the remote to check"
+        ));
+        return wr.write_all(&apple::send_text(1, text)).await;
+    }
+    let utf8 = opts.utf8;
     let msg = if utf8 {
         let mut msg = vec![m::C_CUT_TEXT, 0, 0, 0];
         msg.extend_from_slice(&(text.len() as u32).to_be_bytes());
@@ -287,6 +367,8 @@ struct Seen {
     updates: u64,
     encodings: BTreeMap<i32, u64>,
     cut_texts: u64,
+    pasteboard_changes: u64,
+    archives: u64,
     bells: u64,
 }
 
@@ -294,7 +376,12 @@ type Rd = ReadHalf<Box<dyn VncStream>>;
 
 /// Reads server messages until the connection ends (`Ok`) or the probe can't
 /// go on (`Err` with why).
-async fn read_loop(mut rd: Rd, seen: &mut Seen, log: &Log) -> Result<(), String> {
+async fn read_loop(
+    mut rd: Rd,
+    seen: &mut Seen,
+    raw: &mpsc::UnboundedSender<Vec<u8>>,
+    log: &Log,
+) -> Result<(), String> {
     loop {
         let ty = match rd.read_u8().await {
             Ok(t) => t,
@@ -317,6 +404,8 @@ async fn read_loop(mut rd: Rd, seen: &mut Seen, log: &Log) -> Result<(), String>
                 Ok(())
             }
             m::S_CUT_TEXT => read_cut_text(&mut rd, seen, log).await,
+            apple::MISC_STATUS => read_misc_status(&mut rd, seen, raw, log).await,
+            apple::PASTEBOARD => read_pasteboard(&mut rd, seen, log).await,
             other => {
                 let dump = dump(&mut rd).await;
                 Err(format!(
@@ -378,6 +467,13 @@ async fn read_update(rd: &mut Rd, seen: &mut Seen, log: &Log) -> Result<(), Stri
                 rd.read_exact(&mut body).await.map_err(io)?;
                 log(format!("  Apple displays, {n} bytes:\n{}", hex(&body)));
             }
+            APPLE_CURSOR_POS => {}
+            e if APPLE_COUNTED.contains(&e) => {
+                let n = rd.read_u16().await.map_err(io)?;
+                let mut body = vec![0u8; usize::from(n)];
+                rd.read_exact(&mut body).await.map_err(io)?;
+                log(format!("  {n} bytes:\n{}", hex(&body)));
+            }
             other => {
                 let dump = dump(rd).await;
                 return Err(format!(
@@ -417,6 +513,91 @@ async fn read_cut_text(rd: &mut Rd, seen: &mut Seen, log: &Log) -> Result<(), St
     }
     if n > PRINT_LIMIT {
         line.push_str(" (cut short)");
+    }
+    log(line);
+    Ok(())
+}
+
+/// Apple's MiscStatus: a pad byte, a u16 length, then a u16 version and a
+/// u16 command. On a pasteboard change, asks for the pasteboard.
+async fn read_misc_status(
+    rd: &mut Rd,
+    seen: &mut Seen,
+    raw: &mpsc::UnboundedSender<Vec<u8>>,
+    log: &Log,
+) -> Result<(), String> {
+    rd.read_u8().await.map_err(io)?;
+    let len = rd.read_u16().await.map_err(io)?;
+    let mut body = vec![0u8; usize::from(len)];
+    rd.read_exact(&mut body).await.map_err(io)?;
+    let command = body.get(2..4).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let meaning = match command {
+        Some(1) => "the Mac's user ended the session",
+        Some(apple::PASTEBOARD_CHANGED) => "the Mac's pasteboard changed",
+        Some(3) => "the Mac wants data for a promised flavor",
+        Some(4) => "heartbeat",
+        Some(5) => "displays asleep",
+        Some(6) => "displays awake",
+        Some(9) => "control allowed",
+        Some(10) => "observe only",
+        Some(11) => "pointer hidden",
+        Some(12) => "pointer shown",
+        Some(17) => "the Mac's user session changed",
+        _ => "unknown",
+    };
+    log(format!(
+        "MiscStatus command {command:?} ({meaning}), body {}",
+        hex(&body)
+    ));
+    if command == Some(apple::PASTEBOARD_CHANGED) {
+        seen.pasteboard_changes += 1;
+        let _ = raw.send(apple::fetch(seen.pasteboard_changes as u32).to_vec());
+        log("asked for the Mac's pasteboard (fetch 0x0b)".into());
+    }
+    Ok(())
+}
+
+/// Apple's pasteboard archive: 15 more header bytes (pad, promises flag, pad,
+/// the fetch's id, uncompressed and compressed sizes), then zlib.
+async fn read_pasteboard(rd: &mut Rd, seen: &mut Seen, log: &Log) -> Result<(), String> {
+    seen.archives += 1;
+    let mut head = [0u8; 15];
+    rd.read_exact(&mut head).await.map_err(io)?;
+    let be = |at: usize| u32::from_be_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let (id, size, clen) = (be(3), be(7), be(11));
+    if size > apple::MAX_ARCHIVE || clen > apple::MAX_ARCHIVE {
+        return Err(format!(
+            "pasteboard archive of {size} bytes ({clen} compressed): too large"
+        ));
+    }
+    let mut compressed = vec![0u8; clen as usize];
+    rd.read_exact(&mut compressed).await.map_err(io)?;
+    let mut line = format!(
+        "Apple pasteboard (0x1f), id {id}, promises {}, {size} bytes ({clen} compressed)",
+        head[1] & 1
+    );
+    match apple::inflate(&compressed, size as usize).and_then(|a| apple::parse_archive(&a)) {
+        Ok(items) => {
+            for (i, item) in items.iter().enumerate() {
+                line.push_str(&format!("\n  item {i}: {} flavors", item.len()));
+                for f in item {
+                    line.push_str(&format!(
+                        "\n    {} ({} bytes, {} tags)",
+                        f.name,
+                        f.data.len(),
+                        f.tags.len()
+                    ));
+                    if let Some(text) = f.text() {
+                        let shown: String = text.chars().take(PRINT_LIMIT).collect();
+                        line.push_str(&format!(": {shown:?}"));
+                    }
+                }
+            }
+        }
+        Err(e) => line.push_str(&format!(
+            ": couldn't read it ({e}); the start:\n{}",
+            hex(&compressed[..compressed.len().min(256)])
+        )),
     }
     log(line);
     Ok(())
@@ -522,7 +703,8 @@ mod tests {
         let sink = lines.clone();
         let log: Log = Arc::new(move |l| sink.lock().unwrap().push(l));
         let mut seen = Seen::default();
-        read_loop(rd, &mut seen, &log).await.unwrap();
+        let (raw, _) = mpsc::unbounded_channel();
+        read_loop(rd, &mut seen, &raw, &log).await.unwrap();
         let lines = lines.lock().unwrap().join("\n");
         assert!(
             lines.contains("Apple user \"Hermes\", picture 3 bytes"),
@@ -537,20 +719,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pasteboard_change_is_fetched_and_its_text_printed() {
+        let mut wire = vec![apple::MISC_STATUS, 0, 0, 4, 0, 1, 0, 2];
+        wire.extend(apple::send_text(1, "from the Mac"));
+        let (ours, mut theirs) = tokio::io::duplex(4096);
+        theirs.write_all(&wire).await.unwrap();
+        drop(theirs);
+        let stream: Box<dyn VncStream> = Box::new(ours);
+        let (rd, _wr) = tokio::io::split(stream);
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let log: Log = Arc::new(move |l| sink.lock().unwrap().push(l));
+        let (raw, mut sent) = mpsc::unbounded_channel();
+        let mut seen = Seen::default();
+        read_loop(rd, &mut seen, &raw, &log).await.unwrap();
+        assert_eq!(sent.try_recv().unwrap(), apple::fetch(1));
+        let lines = lines.lock().unwrap().join("\n");
+        assert!(lines.contains("the Mac's pasteboard changed"), "{lines}");
+        assert!(
+            lines.contains("public.utf8-plain-text (12 bytes, 0 tags): \"from the Mac\""),
+            "{lines}"
+        );
+        assert_eq!((seen.pasteboard_changes, seen.archives), (1, 1));
+    }
+
+    #[tokio::test]
     async fn dumps_an_unknown_message_and_stops() {
         let (ours, mut theirs) = tokio::io::duplex(1024);
         theirs
-            .write_all(&[m::S_BELL, 0x14, 0, 0, 0, 2, b'h', b'i'])
+            .write_all(&[m::S_BELL, 0x30, 0, 0, 0, 2, b'h', b'i'])
             .await
             .unwrap();
         let stream: Box<dyn VncStream> = Box::new(ours);
         let (rd, _wr) = tokio::io::split(stream);
         let log: Log = Arc::new(|_| {});
         let mut seen = Seen::default();
-        let err = read_loop(rd, &mut seen, &log).await.unwrap_err();
+        let (raw, _) = mpsc::unbounded_channel();
+        let err = read_loop(rd, &mut seen, &raw, &log).await.unwrap_err();
         assert_eq!(seen.bells, 1);
         assert!(
-            err.contains("unknown server message type 20 (0x14)"),
+            err.contains("unknown server message type 48 (0x30)"),
             "{err}"
         );
         assert!(err.contains("00 00 00 02 68 69"), "{err}");
