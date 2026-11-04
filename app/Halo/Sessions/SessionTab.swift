@@ -14,8 +14,14 @@ final class SessionTab: Identifiable {
     var hostName: String
     var protocolTitle: String
     var phase: TabPhase = .notConnected {
-        didSet { graphics?.live = phase == .connected }
+        didSet {
+            graphics?.live = phase == .connected
+            // Starting lasts until the guest's console connects, or the start fails.
+            if phase.isLive == false || phase == .connected || phase == .guestOff { starting = false }
+        }
     }
+    /// Proxmox: Start was pressed on the off screen; the overlay says "Starting…".
+    var starting = false
     /// The question the session is waiting on, shown as a sheet over the tab.
     var prompt: TabPrompt?
     /// A bell rang while the tab was in the background.
@@ -76,7 +82,7 @@ final class SessionTab: Identifiable {
     var guestName: String { guest?.displayName ?? hostName }
 
     /// Proxmox: the guest is switched off, so the power menu offers Start.
-    var isGuestOff: Bool { guestStatus?.state == .stopped }
+    var isGuestOff: Bool { phase == .guestOff || guestStatus?.state == .stopped }
 
     /// RDP: the session's sound is being read.
     var readsAudio: Bool { audioPump != nil }
@@ -234,9 +240,8 @@ final class SessionTab: Identifiable {
                 notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind)
             details.server = endpointProtocol == .proxmox ? .proxmox : .windows
             prompt = .certificate(promptId: id, details: details)
-        case .startGuestPrompt(let id, _):
-            // Plan G2 adds its sheet; until then a stopped guest is not started (Cancel).
-            session?.answerTrust(promptId: id, trust: false)
+        case .startGuestPrompt(let id, let name):
+            prompt = .startGuest(promptId: id, name: name)
         case .guestStatus(let state, let uptimeSecs):
             guestStatus = GuestStatus(state: state, uptimeSecs: uptimeSecs, at: .now)
         case .desktopResized(let width, let height):
@@ -259,12 +264,12 @@ final class SessionTab: Identifiable {
         }
     }
 
-    /// Answers a host-key, insecure-connection or certificate prompt.
+    /// Answers a host-key, insecure-connection, certificate or start-guest prompt.
     func answerTrust(_ trust: Bool) {
         let id: UInt64
         switch prompt {
         case .trust(let promptId, _, _, _, _, _)?, .insecure(let promptId, _, _, _)?,
-             .certificate(let promptId, _)?: id = promptId
+             .certificate(let promptId, _)?, .startGuest(let promptId, _)?: id = promptId
         default: return
         }
         prompt = nil
@@ -287,6 +292,7 @@ final class SessionTab: Identifiable {
     /// Proxmox: starts, reboots, shuts down, resets or stops the guest. Rust
     /// reports the outcome as a notice, a status or the off state.
     func power(_ action: PowerActionRecord) {
+        if action == .start && phase == .guestOff { starting = true }
         graphical?.power(action: action)
     }
 

@@ -214,4 +214,51 @@ final class SessionModelTests: XCTestCase {
         tab.answerTrust(false)
         XCTAssertNil(tab.prompt)
     }
+
+    /// The off state waits for Start or Close; it's live but not connected.
+    func testTheGuestOffPhase() {
+        XCTAssertEqual(TabPhase(.guestOff), .guestOff)
+        XCTAssertTrue(TabPhase.guestOff.isLive, "the session waits for Start")
+        XCTAssertEqual(TabPhase.guestOff.dot, .grey)
+        XCTAssertEqual(TabPhase.guestOff.accessibilityValue, "off")
+    }
+
+    /// The start prompt is answered as trust; Start from the off screen says "Starting…"
+    /// until the console connects or the start fails.
+    @MainActor
+    func testStartingAGuest() {
+        let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "pve", graphical: .proxmox, settings: .standard)
+        tab.guest = ProxmoxGuestRecord(node: "pve1", vmid: 101, kind: .qemu, name: "db-01")
+        tab.apply(.startGuestPrompt(promptId: 9, name: "db-01"))
+        XCTAssertEqual(tab.prompt, .startGuest(promptId: 9, name: "db-01"))
+        XCTAssertEqual(tab.prompt?.id, 9)
+        tab.answerTrust(true)
+        XCTAssertNil(tab.prompt)
+
+        tab.apply(.state(state: .guestOff))
+        XCTAssertEqual(tab.phase, .guestOff)
+        XCTAssertTrue(tab.isGuestOff, "the power menu offers Start")
+        XCTAssertFalse(tab.starting)
+        tab.power(.start)
+        XCTAssertTrue(tab.starting)
+        tab.apply(.state(state: .connecting))
+        XCTAssertTrue(tab.starting, "still starting while the console connects")
+        tab.apply(.state(state: .connected))
+        XCTAssertFalse(tab.starting)
+        XCTAssertFalse(tab.isGuestOff)
+
+        // A failed start: a notice, then the off screen again.
+        tab.apply(.state(state: .guestOff))
+        tab.power(.start)
+        tab.apply(.state(state: .connecting))
+        tab.apply(.notice(message: "db-01 didn't start in time."))
+        tab.apply(.state(state: .guestOff))
+        XCTAssertFalse(tab.starting)
+        XCTAssertEqual(tab.notice, "db-01 didn't start in time.")
+
+        // Start in the power menu of a running tab isn't "starting" from the off screen.
+        tab.apply(.state(state: .connected))
+        tab.power(.start)
+        XCTAssertFalse(tab.starting)
+    }
 }

@@ -21,6 +21,8 @@ struct SessionPromptSheet: View {
                     InsecurePromptView(tab: tab, host: host, port: port, kind: kind)
                 case .certificate(_, let details):
                     CertificatePromptView(tab: tab, details: details)
+                case .startGuest(_, let name):
+                    StartGuestPromptView(tab: tab, name: name)
                 }
             }
             .formStyle(.grouped)
@@ -164,6 +166,34 @@ struct CertificatePromptView: View {
             ToolbarItem(placement: details.isChanged ? .destructiveAction : .confirmationAction) {
                 Button("Connect", role: details.isChanged ? .destructive : nil) { tab.answerTrust(true) }
                     .accessibilityIdentifier("certificateConnect")
+            }
+        }
+    }
+}
+
+/// Proxmox: the guest is stopped. Start starts it and connects once it runs;
+/// Cancel ends the attempt. A reconnect never asks.
+struct StartGuestPromptView: View {
+    let tab: SessionTab
+    let name: String
+
+    var body: some View {
+        Form {
+            Section {
+                Label("\(name) is stopped.", systemImage: "power")
+                    .accessibilityIdentifier("startGuestMessage")
+                Text("Start it and connect to its console?")
+            }
+        }
+        .navigationTitle("Start \(name)?")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { tab.answerTrust(false) }
+                    .accessibilityIdentifier("startGuestCancel")
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Start") { tab.answerTrust(true) }
+                    .accessibilityIdentifier("startGuestStart")
             }
         }
     }

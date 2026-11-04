@@ -64,7 +64,9 @@ struct SessionStatusOverlay: View {
             switch tab.phase {
             case .connecting, .authenticating:
                 ProgressView()
-                Text(tab.phase == .connecting ? "Connecting to \(tab.hostName)…" : "Signing in…")
+                Text(tab.starting ? "Starting \(tab.guestName)…"
+                     : tab.phase == .connecting ? "Connecting to \(tab.hostName)…" : "Signing in…")
+                    .accessibilityIdentifier("overlayProgress")
                 Button("Cancel") { sessions.close(tab) }
                     .accessibilityIdentifier("overlayCancel")
             case .reconnecting(let attempt, let secs):
@@ -93,6 +95,16 @@ struct SessionStatusOverlay: View {
                         .buttonStyle(.borderedProminent)
                         .accessibilityIdentifier("overlayConnect")
                     editButton
+                }
+            case .guestOff:
+                Text("\(tab.guestName) is off")
+                    .accessibilityIdentifier("overlayMessage")
+                HStack {
+                    Button("Start") { tab.power(.start) }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("overlayStart")
+                    Button("Close") { sessions.close(tab) }
+                        .accessibilityIdentifier("overlayClose")
                 }
             case .unavailable(let message):
                 Text(message).multilineTextAlignment(.center)
