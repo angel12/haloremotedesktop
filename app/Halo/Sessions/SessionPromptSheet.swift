@@ -248,7 +248,14 @@ struct CredentialPromptView: View {
     }
 
     private var needsUsername: Bool {
-        if case .usernamePassword = kind { return true }
+        switch kind {
+        case .usernamePassword, .apiToken: true
+        case .keyPassphrase, .passwordOnly: false
+        }
+    }
+
+    private var isToken: Bool {
+        if case .apiToken = kind { return true }
         return false
     }
 
@@ -260,7 +267,8 @@ struct CredentialPromptView: View {
     var body: some View {
         Form {
             if reason == .rejected {
-                Label(isPassphrase ? "That passphrase didn't unlock the key." : "The saved sign-in was rejected.",
+                Label(isPassphrase ? "That passphrase didn't unlock the key."
+                      : isToken ? "The API token was rejected." : "The saved sign-in was rejected.",
                       systemImage: "exclamationmark.circle")
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("promptRejected")
@@ -295,17 +303,31 @@ struct CredentialPromptView: View {
                             .foregroundStyle(.secondary)
                     }
                 case .apiToken:
-                    // Plan G2 adds the token sheet; until then Cancel is the only way out.
-                    Text("Signing in to Proxmox isn't available yet.")
+                    TextField("Token ID", text: $username, prompt: Text(verbatim: "user@realm!name"))
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .accessibilityIdentifier("promptUser")
+                    SecureField("Secret", text: $secret)
+                        .accessibilityIdentifier("promptSecret")
                 }
                 if canSave {
                     Toggle(saveLabel, isOn: $save).accessibilityIdentifier("promptSave")
                 }
             }
+            if isToken {
+                Section {
+                    ProxmoxHelpButton()
+                }
+            }
         }
         .navigationTitle(isPassphrase ? "Key Passphrase" : "Sign In to \(tab.hostName)")
         .onAppear {
-            if case .usernamePassword(let hint) = kind { username = hint ?? "" }
+            switch kind {
+            case .usernamePassword(let hint), .apiToken(let hint): username = hint ?? ""
+            case .keyPassphrase, .passwordOnly: break
+            }
         }
         .onSubmit(connect)
         .toolbar {

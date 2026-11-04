@@ -22,6 +22,17 @@ struct CredentialEditor: View {
 
     private var isEditing: Bool { existing != nil }
 
+    /// A computer with a Proxmox connection uses it: it holds an API token.
+    private var isToken: Bool {
+        guard let existing else { return false }
+        return Self.holdsToken(usedBy: library.credentialUsers(existing.id))
+    }
+
+    /// Whether any of these nodes opens a Proxmox console with the credential.
+    static func holdsToken(usedBy rows: [NodeRow]) -> Bool {
+        rows.contains { row in row.endpoints.contains { $0.protocol == .proxmox } }
+    }
+
     private var form: CredentialSecretForm {
         CredentialSecretForm(kind: kind, password: password, privateKey: importedKey ?? privateKey,
                              keyPassphrase: keyPassphrase, existingKind: existing?.kind)
@@ -32,7 +43,7 @@ struct CredentialEditor: View {
             Form {
                 Section {
                     TextField("Name", text: $name).accessibilityIdentifier("credName")
-                    TextField("User name", text: $username)
+                    TextField(isToken ? "Token ID (user@realm!name)" : "User name", text: $username)
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("credUser")
                     TextField("Domain (optional)", text: $domain)
@@ -47,8 +58,10 @@ struct CredentialEditor: View {
                     .accessibilityIdentifier("credKind")
                     let keep = form.keepsStoredSecret
                     if kind == .password {
-                        SecureField(keep ? "New password (leave blank to keep)" : "Password", text: $password)
+                        let noun = isToken ? "secret" : "password"
+                        SecureField(keep ? "New \(noun) (leave blank to keep)" : noun.capitalized, text: $password)
                             .accessibilityIdentifier("credPassword")
+                        if isToken { ProxmoxHelpButton() }
                     } else {
                         if importedKey != nil {
                             HStack {
