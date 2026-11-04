@@ -82,7 +82,7 @@ final class SessionTab: Identifiable {
     var guestName: String { guest?.displayName ?? hostName }
 
     /// Proxmox: the guest is switched off, so the power menu offers Start.
-    var isGuestOff: Bool { phase == .guestOff || guestStatus?.state == .stopped }
+    var isGuestOff: Bool { phase == .guestOff || (phase == .connected && guestStatus?.state == .stopped) }
 
     /// RDP: the session's sound is being read.
     var readsAudio: Bool { audioPump != nil }
@@ -161,6 +161,7 @@ final class SessionTab: Identifiable {
             graphics.attach(framebuffer)
         }
         if case .graphical(let s) = session { startAudio(s) }
+        guestStatus = nil
         phase = .connecting
         prompt = nil
         pump = Task { [weak self] in
@@ -272,6 +273,7 @@ final class SessionTab: Identifiable {
              .certificate(let promptId, _)?, .startGuest(let promptId, _)?: id = promptId
         default: return
         }
+        if case .startGuest? = prompt, trust { starting = true }
         prompt = nil
         session?.answerTrust(promptId: id, trust: trust)
     }

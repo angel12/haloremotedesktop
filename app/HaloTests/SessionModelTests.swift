@@ -234,6 +234,7 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(tab.prompt?.id, 9)
         tab.answerTrust(true)
         XCTAssertNil(tab.prompt)
+        XCTAssertTrue(tab.starting, "Start was chosen at the prompt")
 
         tab.apply(.state(state: .guestOff))
         XCTAssertEqual(tab.phase, .guestOff)
@@ -260,5 +261,21 @@ final class SessionModelTests: XCTestCase {
         tab.apply(.state(state: .connected))
         tab.power(.start)
         XCTAssertFalse(tab.starting)
+    }
+
+    @MainActor
+    func testStaleStoppedStatusDoesNotEnablePower() {
+        let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "pve", graphical: .proxmox, settings: .standard)
+        tab.apply(.guestStatus(state: .stopped, uptimeSecs: 0))
+        tab.apply(.startGuestPrompt(promptId: 1, name: "db-01"))
+        tab.answerTrust(false)
+        tab.apply(.closed(reason: .userClosed))
+        XCTAssertEqual(tab.phase, .notConnected)
+        XCTAssertFalse(tab.isGuestOff)
+
+        tab.apply(.state(state: .connecting))
+        XCTAssertFalse(tab.isGuestOff)
+        tab.apply(.state(state: .connected))
+        XCTAssertTrue(tab.isGuestOff)
     }
 }

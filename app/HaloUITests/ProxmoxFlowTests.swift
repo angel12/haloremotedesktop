@@ -58,6 +58,12 @@ final class ProxmoxFlowTests: XCTestCase {
         let secret = app.secureTextFields["promptSecret"]
         secret.tap(); secret.typeText("halo-test-secret")
         XCTAssertTrue(app.buttons["proxmoxHelp"].exists)
+        app.buttons["proxmoxHelp"].tap()
+        let helpDone = app.buttons["proxmoxHelpDone"]
+        XCTAssertTrue(helpDone.waitForExistence(timeout: 5), "the help sheet should open")
+        XCTAssertTrue(app.staticTexts["Proxmox API Tokens"].exists)
+        helpDone.tap()
+        XCTAssertTrue(app.textFields["promptUser"].waitForExistence(timeout: 5))
         let saveToken = app.switches["promptSave"]
         saveToken.switches.firstMatch.tap()
         XCTAssertEqual(saveToken.value as? String, "1", "Save should be on")

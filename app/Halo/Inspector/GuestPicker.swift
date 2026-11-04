@@ -108,7 +108,7 @@ final class GuestPickerModel {
 
     /// Pins the certificate the server just showed, then lists again.
     func trust(_ details: CertificateDetails, library: LibraryStore) async {
-        guard library.trustProxmoxCertificate(endpoint: endpointId, sha256: details.sha256) else { return }
+        _ = library.trustProxmoxCertificate(endpoint: endpointId, sha256: details.sha256)
         await load(library)
     }
 }
@@ -140,7 +140,9 @@ struct GuestPickerSheet: View {
                     }
                 }
         }
+        #if os(macOS)
         .frame(minWidth: 460, minHeight: 420)
+        #endif
         .task { await model.load(library) }
     }
 

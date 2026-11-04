@@ -264,6 +264,8 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(tab.guestStatus?.uptimeSecs, 90)
         XCTAssertFalse(tab.isGuestOff)
         tab.apply(.guestStatus(state: .stopped, uptimeSecs: 0))
+        XCTAssertFalse(tab.isGuestOff, "a stopped status alone doesn't offer Start unless connected")
+        tab.apply(.state(state: .connected))
         XCTAssertTrue(tab.isGuestOff)
     }
 

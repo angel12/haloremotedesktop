@@ -45,7 +45,9 @@ struct ProxmoxHelpView: View {
                 }
             }
         }
+        #if os(macOS)
         .frame(minWidth: 420, minHeight: 360)
+        #endif
     }
 }
 
