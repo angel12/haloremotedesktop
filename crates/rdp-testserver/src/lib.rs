@@ -336,6 +336,23 @@ impl TestRdpServer {
     }
 }
 
+/// Ends a connection the server has finished with without losing its last PDU.
+///
+/// Closing a socket that still holds unread client data (input, frame
+/// acknowledgements) sends a reset, and the client's kernel may then drop the
+/// Set Error Info PDU that was still waiting to be read: the client sees a
+/// dropped connection and reconnects instead of reporting why the session
+/// ended. So this sends a FIN and reads until the client closes its side.
+async fn close_gently(tcp: &mut tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = tcp.shutdown().await;
+    let mut buf = [0u8; 4096];
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while matches!(tcp.read(&mut buf).await, Ok(n) if n > 0) {}
+    })
+    .await;
+}
+
 /// The server's thread: accepts connections and obeys `commands`.
 fn serve(
     listener: std::net::TcpListener,
@@ -357,13 +374,14 @@ fn serve(
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    let Ok((tcp, _)) = accepted else { continue };
+                    let Ok((mut tcp, _)) = accepted else { continue };
                     let _ = tcp.set_nodelay(true);
                     let Some(mut server) = build_server(&shared) else { continue };
                     lock(&shared.log).connections += 1;
                     let events = server.event_sender().clone();
                     let task = tokio::task::spawn_local(async move {
-                        let _ = server.run_connection(tcp).await;
+                        let _ = server.run_connection(&mut tcp).await;
+                        close_gently(&mut tcp).await;
                     });
                     sessions.borrow_mut().push(Session { abort: task.abort_handle(), events });
                 }
