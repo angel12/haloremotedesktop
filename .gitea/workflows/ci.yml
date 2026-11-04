@@ -97,7 +97,7 @@ jobs:
       - name: Build for testing (iOS Simulator)
         run: >
           xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo
-          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
+          -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0'
           -skipPackagePluginValidation
           CODE_SIGNING_ALLOWED=NO
       - name: Test (iOS Simulator, unit)
@@ -105,7 +105,7 @@ jobs:
         # UI tests count and whose certificate they rotate.
         run: >
           xcodebuild test-without-building -project app/Halo.xcodeproj -scheme Halo
-          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
+          -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0'
           -only-testing:HaloTests
           -resultBundlePath build/ios-unit.xcresult
       - name: Test (iOS Simulator, UI)
@@ -118,7 +118,7 @@ jobs:
         timeout-minutes: 25
         run: >
           xcodebuild test-without-building -project app/Halo.xcodeproj -scheme Halo
-          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
+          -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0'
           -only-testing:HaloUITests
           -parallel-testing-enabled YES -parallel-testing-worker-count 2
           -test-timeouts-enabled YES
