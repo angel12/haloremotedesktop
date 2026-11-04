@@ -67,6 +67,10 @@ struct CredentialsView: View {
                 Button("Delete \(c.name)", role: .destructive) { _ = library.deleteCredential(id: c.id) }
             }
         }
+        // A List asks for no height, so a Mac sheet would collapse to its title and Done.
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 420)
+        #endif
     }
 }
 
