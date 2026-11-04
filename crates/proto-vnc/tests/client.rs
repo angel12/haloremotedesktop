@@ -10,9 +10,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 
 use halo_framebuffer::Framebuffer;
+use halo_proto_vnc::apple;
 use halo_proto_vnc::client::{MAX_BODY, MAX_CUT_TEXT};
 use halo_proto_vnc::messages::{self as m, PixelFormat};
-use halo_proto_vnc::{connect, ConnectParams, VncError, VncEvent, VncReader, VncWriter};
+use halo_proto_vnc::{
+    connect, AppleFeatures, ConnectParams, VncError, VncEvent, VncReader, VncWriter,
+};
 use halo_vnc_testserver::{TestVncConfig, TestVncServer};
 
 fn params(server: &TestVncServer) -> ConnectParams {
@@ -110,6 +113,120 @@ async fn screen_sharing_signs_in_with_type_30_after_apples_version() {
     let authed = hs.auth_ard("halo", "halo-test").await.unwrap();
     assert_eq!(authed.width, 320);
     assert_eq!(server.log().chosen_security, vec![m::SEC_ARD]);
+}
+
+fn apple_server_config() -> TestVncConfig {
+    TestVncConfig {
+        apple_version: true,
+        ..TestVncConfig::default()
+    }
+}
+
+fn apple_params(server: &TestVncServer) -> ConnectParams {
+    let mut p = params(server);
+    p.apple = true;
+    p
+}
+
+/// Signs in with type 30, as Halo signs in to a Mac.
+async fn open_apple(server: &TestVncServer, fb: &Arc<Framebuffer>) -> (VncReader, VncWriter) {
+    let hs = connect(&apple_params(server)).await.unwrap();
+    let authed = hs.auth_ard("halo", "halo-test").await.unwrap();
+    assert!(authed.apple().is_some());
+    authed.start(fb.clone())
+}
+
+#[tokio::test]
+async fn apples_version_is_answered_only_when_asked_for_and_announced() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let authed = connect(&apple_params(&mac))
+        .await
+        .unwrap()
+        .auth_ard("halo", "halo-test")
+        .await
+        .unwrap();
+    assert_eq!(
+        authed.apple(),
+        Some(AppleFeatures {
+            clipboard: true,
+            scroll: true
+        })
+    );
+    // The name comes out of Apple's extended name field.
+    assert_eq!(authed.name, "Halo test");
+    assert_eq!((authed.width, authed.height), (320, 200));
+
+    // Not asked for: 3.8, as before.
+    let authed = connect(&params(&mac))
+        .await
+        .unwrap()
+        .auth_ard("halo", "halo-test")
+        .await
+        .unwrap();
+    assert_eq!((authed.apple(), authed.name.as_str()), (None, "Halo test"));
+    assert_eq!(mac.log().versions, vec!["RFB 003.889", "RFB 003.008"]);
+
+    // Asked for, but the server announces 3.8.
+    let plain = TestVncServer::start(TestVncConfig::default()).await;
+    let authed = connect(&apple_params(&plain))
+        .await
+        .unwrap()
+        .auth_ard("halo", "halo-test")
+        .await
+        .unwrap();
+    assert_eq!(authed.apple(), None);
+    assert_eq!(plain.log().versions, vec!["RFB 003.008"]);
+}
+
+#[tokio::test]
+async fn a_refusal_on_apples_version_has_no_reason() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let hs = connect(&apple_params(&mac)).await.unwrap();
+    assert_eq!(
+        hs.auth_ard("halo", "nope").await.err(),
+        Some(VncError::AuthFailed(String::new()))
+    );
+}
+
+#[tokio::test]
+async fn the_pasteboard_switch_on_goes_first_on_apples_version() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, _writer) = open_apple(&mac, &fb).await;
+    until("the first frame", || shows(&fb, &mac)).await;
+    let received = mac.log().received;
+    assert_eq!(
+        received[..6],
+        [
+            apple::VIEWER_INFO,
+            apple::SET_MODE,
+            apple::AUTO_PASTEBOARD,
+            m::C_SET_PIXEL_FORMAT,
+            m::C_SET_ENCODINGS,
+            m::C_UPDATE_REQUEST
+        ]
+    );
+
+    // A Mac that doesn't take them gets none, and the session still runs.
+    let quiet = TestVncServer::start(TestVncConfig {
+        apple_accepts: vec![m::C_SET_PIXEL_FORMAT, m::C_SET_ENCODINGS],
+        ..apple_server_config()
+    })
+    .await;
+    let hs = connect(&apple_params(&quiet)).await.unwrap();
+    let authed = hs.auth_ard("halo", "halo-test").await.unwrap();
+    assert_eq!(authed.apple(), Some(AppleFeatures::default()));
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, _writer) = authed.start(fb.clone());
+    until("the first frame", || shows(&fb, &quiet)).await;
+    assert_eq!(
+        quiet.log().received[..3],
+        [
+            m::C_SET_PIXEL_FORMAT,
+            m::C_SET_ENCODINGS,
+            m::C_UPDATE_REQUEST
+        ]
+    );
 }
 
 #[tokio::test]

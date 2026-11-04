@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use halo_proto_vnc::apple;
 use halo_proto_vnc::auth::{ard_server_open, vnc_response, ArdChallenge};
 use halo_proto_vnc::decode::ZrleEncoder;
 use halo_proto_vnc::messages::{self as m, PixelFormat};
@@ -17,8 +18,12 @@ use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone)]
 pub struct TestVncConfig {
-    /// Announce Apple's `RFB 003.889` instead of `RFB 003.008`.
+    /// Announce Apple's `RFB 003.889` instead of `RFB 003.008`. A client may
+    /// answer either; one answering 003.889 gets Apple's revision.
     pub apple_version: bool,
+    /// On Apple's revision, the client messages the extended ServerInit says
+    /// are accepted.
+    pub apple_accepts: Vec<u8>,
     /// Offered security types, in order.
     pub security: Vec<u8>,
     pub ard_user: String,
@@ -36,6 +41,7 @@ impl Default for TestVncConfig {
     fn default() -> Self {
         Self {
             apple_version: false,
+            apple_accepts: TestVncConfig::APPLE_ACCEPTS.to_vec(),
             security: vec![m::SEC_ARD, m::SEC_VNC],
             ard_user: "halo".into(),
             ard_password: "halo-test".into(),
@@ -49,11 +55,32 @@ impl Default for TestVncConfig {
     }
 }
 
+impl TestVncConfig {
+    /// What a Mac on macOS 26 accepts, of the messages Halo uses.
+    pub const APPLE_ACCEPTS: [u8; 11] = [
+        m::C_SET_PIXEL_FORMAT,
+        m::C_SET_ENCODINGS,
+        m::C_UPDATE_REQUEST,
+        m::C_KEY,
+        m::C_POINTER,
+        apple::SET_MODE,
+        apple::FETCH,
+        apple::AUTO_PASTEBOARD,
+        apple::SCROLL_WHEEL,
+        apple::PASTEBOARD,
+        apple::VIEWER_INFO,
+    ];
+}
+
 /// What clients sent, for assertions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VncLog {
     pub connections: u32,
+    /// Each client's version reply, such as `RFB 003.008`.
+    pub versions: Vec<String>,
     pub chosen_security: Vec<u8>,
+    /// Every client message type, in the order received.
+    pub received: Vec<u8>,
     pub signed_in: u32,
     pub pixel_format: Option<PixelFormat>,
     pub encodings: Vec<i32>,
@@ -283,9 +310,14 @@ async fn handshake(
     wr.write_all(version).await?;
     let mut client_version = [0u8; 12];
     rd.read_exact(&mut client_version).await?;
-    if &client_version != b"RFB 003.008\n" {
-        return Err(std::io::ErrorKind::InvalidData.into());
-    }
+    let apple = match &client_version {
+        b"RFB 003.008\n" => false,
+        v if config.apple_version && v == apple::VERSION => true,
+        _ => return Err(std::io::ErrorKind::InvalidData.into()),
+    };
+    lock(&state.log)
+        .versions
+        .push(String::from_utf8_lossy(&client_version[..11]).into_owned());
     let mut offer = vec![config.security.len() as u8];
     offer.extend_from_slice(&config.security);
     wr.write_all(&offer).await?;
@@ -328,22 +360,37 @@ async fn handshake(
         _ => return Err(std::io::ErrorKind::InvalidData.into()),
     };
     if !ok {
-        let reason = b"Authentication failed";
         let mut msg = 1u32.to_be_bytes().to_vec();
-        msg.extend_from_slice(&(reason.len() as u32).to_be_bytes());
-        msg.extend_from_slice(reason);
+        // Apple's revision sends the result word alone.
+        if !apple {
+            let reason = b"Authentication failed";
+            msg.extend_from_slice(&(reason.len() as u32).to_be_bytes());
+            msg.extend_from_slice(reason);
+        }
         wr.write_all(&msg).await?;
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     wr.write_all(&0u32.to_be_bytes()).await?;
     lock(&state.log).signed_in += 1;
-    let _shared = rd.read_u8().await?;
+    let client_init = rd.read_u8().await?;
     let (w, h) = {
         let f = lock(&state.frame);
         (f.w, f.h)
     };
-    wr.write_all(&m::server_init(w, h, &PixelFormat::BGRX, &config.name))
-        .await?;
+    if apple && client_init & 0x80 != 0 {
+        // The extended ServerInit: flags (may control), the accepted
+        // messages, then the name.
+        let field = apple::name_field(0x02, &config.apple_accepts, &config.name);
+        let mut init = w.to_be_bytes().to_vec();
+        init.extend_from_slice(&h.to_be_bytes());
+        init.extend_from_slice(&PixelFormat::BGRX.to_bytes());
+        init.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        init.extend_from_slice(&field);
+        wr.write_all(&init).await?;
+    } else {
+        wr.write_all(&m::server_init(w, h, &PixelFormat::BGRX, &config.name))
+            .await?;
+    }
     Ok(())
 }
 
@@ -354,7 +401,9 @@ async fn reader(
     encodings: &Mutex<Vec<i32>>,
 ) -> std::io::Result<()> {
     loop {
-        match rd.read_u8().await? {
+        let ty = rd.read_u8().await?;
+        lock(&state.log).received.push(ty);
+        match ty {
             m::C_SET_PIXEL_FORMAT => {
                 let mut b = [0u8; 19];
                 rd.read_exact(&mut b).await?;
@@ -416,6 +465,18 @@ async fn reader(
                     };
                 }
                 let _ = tx.send(Push::Resized(if ok { 0 } else { 1 }));
+            }
+            apple::VIEWER_INFO => {
+                let mut b = [0u8; 65];
+                rd.read_exact(&mut b).await?;
+            }
+            apple::SET_MODE => {
+                let mut b = [0u8; 3];
+                rd.read_exact(&mut b).await?;
+            }
+            apple::AUTO_PASTEBOARD => {
+                let mut b = [0u8; 7];
+                rd.read_exact(&mut b).await?;
             }
             _ => return Err(std::io::ErrorKind::InvalidData.into()),
         }

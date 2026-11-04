@@ -11,7 +11,7 @@ pub mod messages;
 mod pixels;
 
 pub use client::{
-    connect, connect_stream, Authed, ConnectParams, Handshake, VncEvent, VncReader, VncStream,
-    VncWriter,
+    connect, connect_stream, AppleFeatures, Authed, ConnectParams, Handshake, VncEvent, VncReader,
+    VncStream, VncWriter,
 };
 pub use error::VncError;

@@ -15,7 +15,7 @@
 //!
 //! Options:
 //! - `--apple889`: speak Apple's own revision, RFB 003.889, as Apple's viewer
-//!   does, and start the Mac watching its pasteboard (see `apple.rs`). The Mac
+//!   does, and start the Mac watching its pasteboard (`halo_proto_vnc::apple`). The Mac
 //!   then says when its pasteboard changes, the probe fetches it and prints its
 //!   flavors, and the marker and typed lines go to the Mac's pasteboard in
 //!   Apple's format. Needs `HALO_VNC_USER`.
@@ -39,8 +39,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod apple;
-
+use halo_proto_vnc::apple;
 use halo_proto_vnc::messages as m;
 use halo_proto_vnc::{connect, ConnectParams, VncStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -161,49 +160,26 @@ async fn main() {
         println!("{:>8.3}  {line}", start.elapsed().as_secs_f64());
     });
 
-    let (stream, size) = if opts.apple889 {
-        let user = user.expect("--apple889 needs HALO_VNC_USER");
-        let (stream, init, banner) = apple::sign_in(host, port, user, password)
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
-        log(format!(
-            "connected to {host}:{port} ({banner}), answered RFB 003.889, signed in with type 30"
-        ));
-        log(format!(
-            "ServerInit: {}x{} {:?}, flags {:?}",
-            init.width, init.height, init.field.name, init.field.flags
-        ));
-        let takes = |kind: u8| match init.field.accepts(kind) {
-            Some(true) => "yes",
-            Some(false) => "no",
-            None => "unknown (no extended ServerInit)",
-        };
-        log(format!(
-            "the Mac accepts ViewerInfo: {}, SetMode: {}, AutoPasteboard: {}, fetch: {}, pasteboard: {}",
-            takes(apple::VIEWER_INFO),
-            takes(apple::SET_MODE),
-            takes(apple::AUTO_PASTEBOARD),
-            takes(apple::FETCH),
-            takes(apple::PASTEBOARD),
-        ));
-        (stream, (init.width, init.height))
-    } else {
-        sign_in_38(host, port, user, password, &log).await
-    };
+    if opts.apple889 && user.is_none() {
+        panic!("--apple889 needs HALO_VNC_USER");
+    }
+    let (stream, size) = sign_in(host, port, user, password, opts.apple889, &log).await;
     listen(stream, size, &opts, log).await;
 }
 
-/// Standard RFB 3.8, as Halo speaks it today.
-async fn sign_in_38(
+/// Signs in as Halo does: RFB 3.8, or with `apple`, Apple's 003.889 where
+/// the Mac announces it.
+async fn sign_in(
     host: &str,
     port: u16,
     user: Option<&String>,
     password: &str,
+    apple: bool,
     log: &Log,
 ) -> (Box<dyn VncStream>, (u16, u16)) {
-    let hs = connect(&ConnectParams::new(host.to_owned(), port))
-        .await
-        .expect("connect");
+    let mut params = ConnectParams::new(host.to_owned(), port);
+    params.apple = apple;
+    let hs = connect(&params).await.expect("connect");
     let offered = hs.offered().to_vec();
     log(format!(
         "connected to {host}:{port}; security types offered {offered:?}"
@@ -223,6 +199,11 @@ async fn sign_in_38(
         "signed in: {}x{} \"{}\"",
         authed.width, authed.height, authed.name
     ));
+    match (apple, authed.apple()) {
+        (false, _) => {}
+        (true, Some(features)) => log(format!("speaking RFB 003.889; the Mac takes {features:?}")),
+        (true, None) => panic!("the server didn't announce RFB 003.889"),
+    }
     let size = (authed.width, authed.height);
     (authed.into_stream(), size)
 }

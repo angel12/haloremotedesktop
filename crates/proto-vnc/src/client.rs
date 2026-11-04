@@ -16,6 +16,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::Zeroizing;
 
+use crate::apple::{self, NameField};
 use crate::auth::{ard_response, vnc_response, ArdChallenge, AuthError, MAX_ARD_KEY_LEN};
 use crate::decode::{cursor_len, cursor_rgba, raw_len};
 use crate::messages as m;
@@ -41,6 +42,10 @@ pub struct ConnectParams {
     pub port: u16,
     /// Covers name lookup, TCP connect, and each sign-in step.
     pub timeout: Duration,
+    /// Answer a Mac that announces `RFB 003.889` in its own revision, which
+    /// carries the pasteboard. Only for type-30 sign-in; other servers and
+    /// versions still get 3.8.
+    pub apple: bool,
 }
 
 impl ConnectParams {
@@ -51,6 +56,7 @@ impl ConnectParams {
             host: host.into(),
             port,
             timeout: Self::DEFAULT_TIMEOUT,
+            apple: false,
         }
     }
 }
@@ -66,6 +72,8 @@ pub struct Handshake {
     stream: Box<dyn VncStream>,
     offered: Vec<u8>,
     step: Duration,
+    /// Speaking Apple's 003.889.
+    apple: bool,
 }
 
 /// Signed in and initialised: the server's desktop size and name.
@@ -74,6 +82,35 @@ pub struct Authed {
     pub width: u16,
     pub height: u16,
     pub name: String,
+    apple: Option<AppleFeatures>,
+}
+
+/// What a Mac on Apple's revision takes, from its extended ServerInit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppleFeatures {
+    /// It accepts ViewerInfo, SetMode, AutoPasteboard, the fetch and the
+    /// pasteboard message: the pasteboard is synced.
+    pub clipboard: bool,
+    /// It accepts Apple's scroll-wheel event.
+    pub scroll: bool,
+}
+
+impl AppleFeatures {
+    fn from_field(field: &NameField) -> Self {
+        let takes = |kind| field.accepts(kind) == Some(true);
+        Self {
+            clipboard: [
+                apple::VIEWER_INFO,
+                apple::SET_MODE,
+                apple::AUTO_PASTEBOARD,
+                apple::FETCH,
+                apple::PASTEBOARD,
+            ]
+            .into_iter()
+            .all(takes),
+            scroll: takes(apple::SCROLL_WHEEL),
+        }
+    }
 }
 
 /// Something the reader task saw, besides pixels.
@@ -134,7 +171,7 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, VncError> {
         .with_interval(Duration::from_secs(10))
         .with_retries(3);
     let _ = SockRef::from(&stream).set_tcp_keepalive(&keepalive);
-    greet_by(Box::new(stream), deadline, params.timeout).await
+    greet_by(Box::new(stream), deadline, params.timeout, params.apple).await
 }
 
 /// Agrees on RFB 3.8 over a stream the caller opened and reads the offered
@@ -143,15 +180,16 @@ pub async fn connect_stream(
     stream: impl VncStream,
     timeout: Duration,
 ) -> Result<Handshake, VncError> {
-    greet_by(Box::new(stream), Instant::now() + timeout, timeout).await
+    greet_by(Box::new(stream), Instant::now() + timeout, timeout, false).await
 }
 
 async fn greet_by(
     mut stream: Box<dyn VncStream>,
     deadline: Instant,
     step: Duration,
+    apple: bool,
 ) -> Result<Handshake, VncError> {
-    let offered = match timeout_at(deadline, greet(&mut stream)).await {
+    let (offered, apple) = match timeout_at(deadline, greet(&mut stream, apple)).await {
         Err(_) => return Err(VncError::Timeout),
         Ok(r) => r?,
     };
@@ -159,10 +197,15 @@ async fn greet_by(
         stream,
         offered,
         step,
+        apple,
     })
 }
 
-async fn greet(s: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<Vec<u8>, VncError> {
+/// The offered security types, and whether the reply was Apple's 003.889.
+async fn greet(
+    s: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    apple: bool,
+) -> Result<(Vec<u8>, bool), VncError> {
     let mut version = [0u8; 12];
     s.read_exact(&mut version).await?;
     let major_minor = std::str::from_utf8(&version[4..11])
@@ -170,29 +213,40 @@ async fn greet(s: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<Vec<u8>,
         .and_then(|v| v.split_once('.'))
         .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
     match (&version[..4], major_minor) {
-        // 3.8 and Apple's 3.889 both get a 3.8 reply.
         (b"RFB ", Some((3, minor))) if minor >= 8 => {}
         _ => return Err(VncError::Unsupported("RFB version".into())),
     }
-    s.write_all(b"RFB 003.008\n").await?;
+    // Apple's revision only when asked for and announced; 3.8 otherwise.
+    let apple = apple && &version == apple::VERSION;
+    s.write_all(if apple {
+        apple::VERSION
+    } else {
+        b"RFB 003.008\n"
+    })
+    .await?;
     let n = s.read_u8().await?;
     if n == 0 {
         return Err(VncError::Protocol(read_reason(s).await?));
     }
     let mut offered = vec![0u8; usize::from(n)];
     s.read_exact(&mut offered).await?;
-    Ok(offered)
+    Ok((offered, apple))
 }
 
 /// A u32-length string (a failure reason, or the desktop name).
 async fn read_reason(s: &mut (impl AsyncRead + Unpin)) -> Result<String, VncError> {
+    Ok(String::from_utf8_lossy(&read_counted(s).await?).into_owned())
+}
+
+/// A u32-length field of at most 4096 bytes.
+async fn read_counted(s: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, VncError> {
     let len = s.read_u32().await? as usize;
     if len > 4096 {
         return Err(VncError::Protocol("reason too long".into()));
     }
-    let mut reason = vec![0u8; len];
-    s.read_exact(&mut reason).await?;
-    Ok(String::from_utf8_lossy(&reason).into_owned())
+    let mut bytes = vec![0u8; len];
+    s.read_exact(&mut bytes).await?;
+    Ok(bytes)
 }
 
 impl Handshake {
@@ -272,26 +326,42 @@ impl Handshake {
     /// Reads SecurityResult, then ClientInit / ServerInit.
     async fn finish(mut self) -> Result<Authed, VncError> {
         let s = &mut self.stream;
-        let (w, h, name) = within(self.step, async {
+        let apple = self.apple;
+        let (w, h, field) = within(self.step, async {
             if s.read_u32().await? != 0 {
-                let reason = read_reason(s).await.unwrap_or_default();
+                // Apple's revision sends the result word alone.
+                let reason = if apple {
+                    String::new()
+                } else {
+                    read_reason(s).await.unwrap_or_default()
+                };
                 return Err(VncError::AuthFailed(reason));
             }
-            s.write_all(&[1]).await?; // shared
+            // Shared; on Apple's revision, with its extended ServerInit.
+            s.write_all(&[if apple { apple::CLIENT_INIT } else { 1 }])
+                .await?;
             let (w, h) = (s.read_u16().await?, s.read_u16().await?);
             if u32::from(w) > MAX_DIMENSION || u32::from(h) > MAX_DIMENSION {
                 return Err(VncError::Protocol("desktop too large".into()));
             }
             let mut pf = [0u8; 16];
             s.read_exact(&mut pf).await?;
-            Ok((w, h, read_reason(s).await?))
+            Ok((w, h, read_counted(s).await?))
         })
         .await??;
+        let (name, apple) = if apple {
+            let field = NameField::parse(&field);
+            let features = AppleFeatures::from_field(&field);
+            (field.name, Some(features))
+        } else {
+            (String::from_utf8_lossy(&field).into_owned(), None)
+        };
         Ok(Authed {
             stream: self.stream,
             width: w,
             height: h,
             name,
+            apple,
         })
     }
 }
@@ -316,6 +386,11 @@ impl Authed {
         self.stream
     }
 
+    /// What the Mac takes, when the session speaks Apple's 003.889.
+    pub fn apple(&self) -> Option<AppleFeatures> {
+        self.apple
+    }
+
     /// Sets the pixel format and encodings, asks for the first full update,
     /// and starts the reader, writer and pixel thread. The pixel thread
     /// resizes `fb` to the server's size first if it differs (a reconnect
@@ -333,7 +408,12 @@ impl Authed {
         }
         let (rd, wr) = tokio::io::split(self.stream);
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let mut setup = m::set_pixel_format(&m::PixelFormat::BGRX);
+        // The pasteboard switch-on goes first, as Apple's viewer sends it.
+        let mut setup = match self.apple {
+            Some(a) if a.clipboard => apple::prelude(),
+            _ => Vec::new(),
+        };
+        setup.extend_from_slice(&m::set_pixel_format(&m::PixelFormat::BGRX));
         setup.extend_from_slice(&m::set_encodings(&m::CLIENT_ENCODINGS));
         setup.extend_from_slice(&m::update_request(false, 0, 0, w, h));
         let _ = out_tx.send(setup);
