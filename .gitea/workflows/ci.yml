@@ -71,8 +71,10 @@ jobs:
       - name: Simulator
         # The tests' own iPhone, made when missing: in run 65020 the runner's stock
         # "iPhone 17 Pro" was gone and every iOS step failed to find a destination.
+        # The newest iOS runtime may not run an iPhone 17 Pro ("Incompatible device"),
+        # so take the newest runtime that does, else that runtime's newest iPhone.
         run: |
-          name="Halo CI iPhone 17 Pro"
+          name="Halo CI iPhone"
           udid=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
           name = sys.argv[1]
@@ -80,12 +82,20 @@ jobs:
               for d in devs:
                   if d["name"] == name: print(d["udid"]); sys.exit()' "$name")
           if [ -z "$udid" ]; then
-            runtime=$(xcrun simctl list runtimes available -j | python3 -c '
+            read -r runtime devicetype < <(xcrun simctl list runtimes available -j | python3 -c '
           import json, sys
+          want = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
           ios = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS"]
-          print(max(ios, key=lambda r: [int(p) for p in r["version"].split(".")])["identifier"])')
-            udid=$(xcrun simctl create "$name" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
-            echo "created $name ($runtime)"
+          ios.sort(key=lambda r: [int(p) for p in r["version"].split(".")], reverse=True)
+          for r in ios:
+              print(r["identifier"], [t["identifier"] for t in r.get("supportedDeviceTypes", [])], file=sys.stderr)
+          for r in ios:
+              if any(t["identifier"] == want for t in r.get("supportedDeviceTypes", [])):
+                  print(r["identifier"], want); sys.exit()
+          phones = [t["identifier"] for t in ios[0].get("supportedDeviceTypes", []) if t.get("productFamily") == "iPhone"]
+          print(ios[0]["identifier"], phones[-1])')
+            udid=$(xcrun simctl create "$name" "$devicetype" "$runtime")
+            echo "created $name: $devicetype on $runtime"
           fi
           echo "HALO_SIM=id=$udid" >> "$GITHUB_ENV"
       - name: Rust toolchain
