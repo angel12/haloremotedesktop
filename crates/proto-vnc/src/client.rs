@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::apple::{self, NameField};
 use crate::auth::{ard_response, vnc_response, ArdChallenge, AuthError, MAX_ARD_KEY_LEN};
 use crate::decode::{cursor_len, cursor_rgba, raw_len};
+use crate::input::ScrollAccumulator;
 use crate::messages as m;
 use crate::pixels::{self, Work};
 use crate::VncError;
@@ -452,6 +453,7 @@ impl Authed {
                 tasks: [reader, writer],
                 apple: self.apple,
                 pasteboard,
+                scroll: Mutex::new(ScrollAccumulator::default()),
             },
         )
     }
@@ -494,6 +496,8 @@ pub struct VncWriter {
     tasks: [AbortHandle; 2],
     apple: Option<AppleFeatures>,
     pasteboard: Arc<Mutex<Pasteboard>>,
+    /// Scroll travel not yet sent as wheel clicks.
+    scroll: Mutex<ScrollAccumulator>,
 }
 
 impl Drop for VncWriter {
@@ -507,12 +511,40 @@ impl VncWriter {
         let _ = self.out.send(bytes);
     }
 
+    /// A key; on Apple's revision, Alt goes as Meta (the Mac's Option).
     pub fn key(&self, down: bool, keysym: u32) {
+        let keysym = match self.apple {
+            Some(_) => apple::keysym(keysym),
+            None => keysym,
+        };
         self.send(m::key_event(down, keysym));
     }
 
+    /// The pointer with RFB's button mask; on Apple's revision, middle and
+    /// right are swapped to the Mac's button numbers.
     pub fn pointer(&self, mask: u8, x: u16, y: u16) {
+        let mask = match self.apple {
+            Some(_) => apple::pointer_mask(mask),
+            None => mask,
+        };
         self.send(m::pointer_event(mask, x, y));
+    }
+
+    /// Scrolls by `dx`, `dy` points (positive: right, down) at `x`, `y` with
+    /// `buttons` held: Apple's scroll-wheel event where the Mac takes it,
+    /// otherwise wheel clicks, carrying the remainder to the next call.
+    pub fn scroll(&self, buttons: u8, x: u16, y: u16, dx: f32, dy: f32) {
+        if self.apple.is_some_and(|a| a.scroll) {
+            if let Some(msg) = apple::scroll_wheel(dx, dy, x, y) {
+                self.send(msg.to_vec());
+            }
+            return;
+        }
+        let clicks = lock(&self.scroll).add(dx, dy);
+        for wheel in clicks {
+            self.pointer(buttons | wheel, x, y);
+            self.pointer(buttons, x, y);
+        }
     }
 
     /// Sends clipboard text: on Apple's revision as the Mac's pasteboard

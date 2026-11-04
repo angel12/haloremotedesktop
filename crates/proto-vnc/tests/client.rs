@@ -362,6 +362,53 @@ async fn apples_messages_are_errors_on_3_8() {
 }
 
 #[tokio::test]
+async fn input_is_converted_on_apples_version() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, writer) = open_apple(&mac, &fb).await;
+    writer.key(true, 0xffe9); // Alt_L
+    writer.key(true, 0xffeb); // Super_L
+    writer.pointer(0b100, 5, 6); // right
+    writer.pointer(0b010, 5, 6); // middle
+    writer.scroll(0, 7, 8, 40.0, 25.0);
+    until("the scroll", || mac.log().scrolls.len() == 1).await;
+    let log = mac.log();
+    assert_eq!(log.keys, vec![(true, 0xffe7), (true, 0xffeb)]);
+    assert_eq!(log.pointer, vec![(0b010, 5, 6), (0b100, 5, 6)]);
+    assert_eq!(log.scrolls, vec![(-40, -25, 7, 8)]);
+
+    // A Mac without Apple's scroll event gets wheel clicks.
+    let old = TestVncServer::start(TestVncConfig {
+        apple_accepts: vec![m::C_POINTER],
+        ..apple_server_config()
+    })
+    .await;
+    let (_reader, writer) = open_apple(&old, &fb).await;
+    writer.scroll(0, 7, 8, 0.0, 25.0);
+    until("the clicks", || old.log().pointer.len() == 4).await;
+    assert_eq!(
+        old.log().pointer,
+        vec![(16, 7, 8), (0, 7, 8), (16, 7, 8), (0, 7, 8)]
+    );
+}
+
+#[tokio::test]
+async fn scrolling_on_3_8_is_wheel_clicks_with_the_buttons_held() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, writer) = open(&server, &fb).await;
+    writer.scroll(1, 7, 8, 0.0, 6.0);
+    writer.scroll(1, 7, 8, -12.0, 6.0);
+    until("the clicks", || server.log().pointer.len() == 4).await;
+    // 12 points down make one click; 12 left, another.
+    assert_eq!(
+        server.log().pointer,
+        vec![(17, 7, 8), (1, 7, 8), (33, 7, 8), (1, 7, 8)]
+    );
+    assert!(server.log().scrolls.is_empty());
+}
+
+#[tokio::test]
 async fn wrong_credentials_and_missing_types_are_reported() {
     let server = TestVncServer::start(TestVncConfig::default()).await;
     let hs = connect(&params(&server)).await.unwrap();

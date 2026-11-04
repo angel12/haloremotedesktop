@@ -91,6 +91,9 @@ pub struct VncLog {
     pub updates_sent: u32,
     /// Pasteboard fetches (Apple's revision).
     pub fetches: u32,
+    /// Apple's scroll-wheel events: the horizontal and vertical point deltas
+    /// (left and up positive) and the pointer's position.
+    pub scrolls: Vec<(i32, i32, u16, u16)>,
 }
 
 impl VncLog {
@@ -493,6 +496,17 @@ async fn reader(
                 let mut b = [0u8; 7];
                 rd.read_exact(&mut b).await?;
                 watching.store(b[2] == 1, Ordering::SeqCst);
+            }
+            apple::SCROLL_WHEEL => {
+                let mut b = [0u8; 57];
+                rd.read_exact(&mut b).await?;
+                // b is the message after its type byte.
+                let i32_at =
+                    |at: usize| i32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+                let u16_at = |at: usize| u16::from_be_bytes([b[at], b[at + 1]]);
+                lock(&state.log)
+                    .scrolls
+                    .push((i32_at(25), i32_at(29), u16_at(53), u16_at(55)));
             }
             apple::FETCH => {
                 let mut b = [0u8; 7];
