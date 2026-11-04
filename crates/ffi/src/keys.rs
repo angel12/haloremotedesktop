@@ -145,7 +145,7 @@ mod tests {
             CredentialSecret::SshKey { passphrase, .. } => {
                 Ok(passphrase.as_ref().map(|p| p.expose().to_owned()))
             }
-            CredentialSecret::Password { .. } => panic!("not a key"),
+            _ => panic!("not a key"),
         })
         .unwrap()
     }

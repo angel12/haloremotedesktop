@@ -297,6 +297,7 @@ fn offline_edits_on_both_devices_converge() {
                 secret: Some(SecretInput::Password {
                     password: "correct horse".into(),
                 }),
+                kind: None,
             },
         )
         .unwrap();

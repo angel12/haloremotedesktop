@@ -13,6 +13,8 @@ use crate::tree::{clean, parse_id, row, NodeRow};
 pub enum CredKindTag {
     Password,
     SshKey,
+    /// A Proxmox API token; the row's user name is the token id.
+    ApiToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -35,6 +37,9 @@ pub enum SecretInput {
         private_key: String,
         passphrase: Option<String>,
     },
+    ApiToken {
+        secret: String,
+    },
 }
 
 impl fmt::Debug for SecretInput {
@@ -42,6 +47,7 @@ impl fmt::Debug for SecretInput {
         match self {
             SecretInput::Password { .. } => f.write_str("SecretInput::Password(***)"),
             SecretInput::SshKey { .. } => f.write_str("SecretInput::SshKey(***)"),
+            SecretInput::ApiToken { .. } => f.write_str("SecretInput::ApiToken(***)"),
         }
     }
 }
@@ -63,6 +69,10 @@ pub struct CredentialUpdate {
     pub clear_domain: bool,
     /// `None` keeps the existing secret.
     pub secret: Option<SecretInput>,
+    /// With no new secret, switches between password and API token, keeping
+    /// the stored secret. `None` (or the current type) changes nothing.
+    #[uniffi(default = None)]
+    pub kind: Option<CredKindTag>,
 }
 
 impl SecretInput {
@@ -86,6 +96,14 @@ impl SecretInput {
                 Ok(CredentialSecret::SshKey {
                     private_key: SecretText::new(std::mem::take(&mut private_key)),
                     passphrase: passphrase.filter(|p| !p.is_empty()).map(SecretText::new),
+                })
+            }
+            SecretInput::ApiToken { mut secret } => {
+                if secret.is_empty() {
+                    return Err(HaloError::invalid("Enter the token secret."));
+                }
+                Ok(CredentialSecret::ApiToken {
+                    secret: SecretText::new(std::mem::take(&mut secret)),
                 })
             }
         }
@@ -132,11 +150,37 @@ fn credential_row(tree: &Tree, c: &Credential) -> CredentialRow {
         name: c.name.clone(),
         username: c.username.clone(),
         domain: c.domain.clone(),
-        kind: match c.secret {
-            CredentialSecret::Password { .. } => CredKindTag::Password,
-            CredentialSecret::SshKey { .. } => CredKindTag::SshKey,
-        },
+        kind: kind_of(&c.secret),
         used_by: users(tree, c.id).len() as u32,
+    }
+}
+
+fn kind_of(secret: &CredentialSecret) -> CredKindTag {
+    match secret {
+        CredentialSecret::Password { .. } => CredKindTag::Password,
+        CredentialSecret::SshKey { .. } => CredKindTag::SshKey,
+        CredentialSecret::ApiToken { .. } => CredKindTag::ApiToken,
+    }
+}
+
+/// The stored secret under a new type, when it carries over: a password and
+/// an API token are both one secret string.
+fn retyped(secret: &CredentialSecret, kind: CredKindTag) -> Result<CredentialSecret, HaloError> {
+    match (secret, kind) {
+        (s, k) if kind_of(s) == k => Ok(s.clone()),
+        (CredentialSecret::Password { password }, CredKindTag::ApiToken) => {
+            Ok(CredentialSecret::ApiToken {
+                secret: password.clone(),
+            })
+        }
+        (CredentialSecret::ApiToken { secret }, CredKindTag::Password) => {
+            Ok(CredentialSecret::Password {
+                password: secret.clone(),
+            })
+        }
+        _ => Err(HaloError::invalid(
+            "Enter a new password or key to change the type.",
+        )),
     }
 }
 
@@ -212,6 +256,8 @@ impl HaloCore {
             }
             if let Some(secret) = secret {
                 c.secret = secret;
+            } else if let Some(kind) = update.kind {
+                c.secret = retyped(&c.secret, kind)?;
             }
             repo.save_credential(&c, now)
                 .map_err(HaloError::from_repo)?;
@@ -306,6 +352,7 @@ mod tests {
                 domain: None,
                 clear_domain: true,
                 secret: None,
+                kind: None,
             },
         )
         .unwrap();
@@ -313,6 +360,100 @@ mod tests {
         assert_eq!(row.name, "admin");
         assert_eq!(row.domain, None);
         assert_eq!(row.username, "admin");
+    }
+
+    fn retype(c: &HaloCore, id: &str, kind: CredKindTag) -> Result<(), HaloError> {
+        c.update_credential(
+            id.to_owned(),
+            CredentialUpdate {
+                name: None,
+                username: None,
+                domain: None,
+                clear_domain: false,
+                secret: None,
+                kind: Some(kind),
+            },
+        )
+    }
+
+    fn stored(c: &HaloCore, id: &str) -> CredentialSecret {
+        let id: Uuid = id.parse().unwrap();
+        c.read(|_, creds| Ok(creds[&id].secret.clone())).unwrap()
+    }
+
+    #[test]
+    fn an_api_token_is_created_listed_and_its_secret_hidden() {
+        let (_d, c) = unlocked_test_core();
+        let id = c
+            .create_credential(CredentialInput {
+                name: "pve".into(),
+                username: "halo@pve!console".into(),
+                domain: None,
+                secret: SecretInput::ApiToken {
+                    secret: "token-secret".into(),
+                },
+            })
+            .unwrap();
+        let rows = c.credentials().unwrap();
+        assert_eq!(rows[0].kind, CredKindTag::ApiToken);
+        assert_eq!(rows[0].username, "halo@pve!console");
+        assert!(!format!("{rows:?}").contains("token-secret"));
+        assert!(matches!(stored(&c, &id),
+            CredentialSecret::ApiToken { secret } if secret.expose() == "token-secret"));
+
+        let empty = c.create_credential(CredentialInput {
+            name: "pve".into(),
+            username: "halo@pve!console".into(),
+            domain: None,
+            secret: SecretInput::ApiToken {
+                secret: String::new(),
+            },
+        });
+        assert_eq!(kind(empty), ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn a_password_becomes_an_api_token_and_back_keeping_its_secret() {
+        let (_d, c) = unlocked_test_core();
+        let id = c.create_credential(password("pve")).unwrap();
+        retype(&c, &id, CredKindTag::ApiToken).unwrap();
+        assert_eq!(c.credentials().unwrap()[0].kind, CredKindTag::ApiToken);
+        assert!(matches!(stored(&c, &id),
+            CredentialSecret::ApiToken { secret } if secret.expose() == "hunter2"));
+
+        retype(&c, &id, CredKindTag::Password).unwrap();
+        assert!(matches!(stored(&c, &id),
+            CredentialSecret::Password { password } if password.expose() == "hunter2"));
+    }
+
+    #[test]
+    fn a_key_needs_a_new_secret_to_change_type() {
+        let (_d, c) = unlocked_test_core();
+        let id = c.create_credential(password("p")).unwrap();
+        assert_eq!(
+            kind(retype(&c, &id, CredKindTag::SshKey)),
+            ErrorKind::Invalid
+        );
+        // A new secret wins over the type: the secret sets the type.
+        c.update_credential(
+            id.clone(),
+            CredentialUpdate {
+                name: None,
+                username: None,
+                domain: None,
+                clear_domain: false,
+                secret: Some(SecretInput::ApiToken {
+                    secret: "new".into(),
+                }),
+                kind: Some(CredKindTag::Password),
+            },
+        )
+        .unwrap();
+        assert!(matches!(stored(&c, &id), CredentialSecret::ApiToken { .. }));
+        assert_eq!(
+            kind(retype(&c, &id, CredKindTag::SshKey)),
+            ErrorKind::Invalid
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ fn rdp_credential(c: &Credential) -> Option<hs::RdpCredential> {
             c.domain.as_deref().unwrap_or_default(),
             Zeroizing::new(password.expose().to_owned()),
         )),
-        CredentialSecret::SshKey { .. } => None,
+        CredentialSecret::SshKey { .. } | CredentialSecret::ApiToken { .. } => None,
     }
 }
 

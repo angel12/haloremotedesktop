@@ -24,7 +24,8 @@ use crate::halo_core::{ChangeSet, HaloCore};
 use crate::inspector::GuestKindRecord;
 use crate::rdp::{find_pin, store_pin};
 use crate::session::{
-    env_error, host_of, is_password, openable, own_credential, save_typed, GuestPower, NetworkKind,
+    env_error, host_of, is_password, is_token, openable, own_credential, save_typed_as, GuestPower,
+    NetworkKind,
 };
 use crate::tree::parse_id;
 
@@ -126,7 +127,11 @@ fn kind_of(k: GuestKind) -> Kind {
 
 fn api_token(c: &Credential) -> Option<ApiToken> {
     match &c.secret {
-        // The token id is the credential's user name, the secret its password.
+        // The token id is the credential's user name.
+        CredentialSecret::ApiToken { secret } => {
+            Some(ApiToken::new(c.username.clone(), secret.expose()))
+        }
+        // Tokens saved before the API token type were passwords.
         CredentialSecret::Password { password } => {
             Some(ApiToken::new(c.username.clone(), password.expose()))
         }
@@ -167,7 +172,7 @@ pub(crate) fn resolve_proxmox(
         view_only: p.console.view_only.value,
         save: SaveOffer {
             can_save: true,
-            replaces: is_password(own),
+            replaces: is_password(own) || is_token(own),
         },
     })
 }
@@ -209,7 +214,17 @@ impl hs::ProxmoxEnvironment for ProxmoxEnv {
         };
         self.core()?
             .write(move |repo, tree, credentials, now| {
-                save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
+                save_typed_as(
+                    repo,
+                    tree,
+                    credentials,
+                    host,
+                    endpoint,
+                    true,
+                    typed,
+                    true,
+                    now,
+                )?;
                 Ok((
                     (),
                     ChangeSet {
@@ -390,10 +405,29 @@ mod tests {
             name: "pve".into(),
             username: id.into(),
             domain: None,
-            secret: CredentialSecret::Password {
-                password: SecretText::new(secret),
+            secret: CredentialSecret::ApiToken {
+                secret: SecretText::new(secret),
             },
         }
+    }
+
+    #[test]
+    fn a_token_saved_as_a_password_still_resolves() {
+        let (_d, core) = unlocked_test_core();
+        let mut old = token("halo@pve!test", "s3cret");
+        old.secret = CredentialSecret::Password {
+            password: SecretText::new("s3cret"),
+        };
+        let (host, endpoint) = add_pve(&core, 8006, Some(old));
+        let target = core
+            .read(|tree, creds| resolve_proxmox(tree, creds, host, endpoint))
+            .unwrap();
+        let t = target.token.unwrap();
+        assert_eq!(
+            (t.id.as_str(), t.secret.as_str()),
+            ("halo@pve!test", "s3cret")
+        );
+        assert!(target.save.replaces);
     }
 
     /// A host at 127.0.0.1:`port` with one Proxmox connection.
@@ -749,6 +783,9 @@ mod tests {
                 (t.id.as_str(), t.secret.as_str()),
                 ("halo@pve!test", "halo-test-secret")
             );
+            assert!(creds
+                .values()
+                .all(|c| matches!(c.secret, CredentialSecret::ApiToken { .. })));
             Ok(())
         })
         .unwrap();
