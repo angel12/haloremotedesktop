@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::events::{CloseReason, InputEvent, NetworkKind, RemoteSize, SessionEvent, TermSize};
+use crate::events::{
+    CloseReason, InputEvent, NetworkKind, PowerAction, RemoteSize, SessionEvent, TermSize,
+};
 use crate::prompts::Prompts;
 use crate::queue::EventQueue;
 
@@ -15,6 +17,9 @@ pub enum ConnectError {
     Unsupported(String),
     /// The user cancelled a prompt.
     Cancelled,
+    /// The remote machine is switched off (Proxmox), so a reconnect has
+    /// nothing to connect to: the session waits for the user to start it.
+    GuestOff,
     Internal(String),
 }
 
@@ -32,6 +37,12 @@ impl ConnectError {
             ConnectError::HostKeyChanged => CloseReason::HostKeyChanged,
             ConnectError::Unsupported(what) => CloseReason::Unsupported(what),
             ConnectError::Cancelled => CloseReason::UserClosed,
+            // Only reached when the first connect finds the machine off;
+            // later the session waits in `GuestOff` instead of closing.
+            ConnectError::GuestOff => CloseReason::RemoteClosed {
+                exit_status: None,
+                message: Some("The guest is off.".into()),
+            },
             ConnectError::Internal(what) => CloseReason::Internal(what),
         }
     }
@@ -52,6 +63,9 @@ pub enum ReadEvent {
     Failed(ConnectError),
     /// Anything else for the UI (graphical sessions: size, cursor, clipboard, bell).
     Event(SessionEvent),
+    /// The remote machine was switched off (Proxmox): don't reconnect, wait in
+    /// the `GuestOff` state for the user to start it or close.
+    GuestOff,
 }
 
 /// What a connect attempt may use.
@@ -64,6 +78,9 @@ pub struct ConnectCtx<'a> {
     /// True for automatic reconnects: never prompt for credentials, and stay in
     /// the `Reconnecting` state (no `Authenticating`).
     pub reconnect: bool,
+    /// True when the user pressed Start in the off state: a driver starts a
+    /// stopped machine without asking.
+    pub start: bool,
 }
 
 /// One protocol. A driver is used by one session and may keep state between
@@ -103,6 +120,11 @@ pub trait Writer: Send + 'static {
     fn request_size(&mut self, _size: RemoteSize) -> impl Future<Output = ()> + Send {
         async {}
     }
+
+    /// Hypervisor sessions: power the remote machine on, off or around.
+    fn power(&mut self, _action: PowerAction) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +140,7 @@ mod tests {
             ConnectError::HostKeyChanged,
             ConnectError::Cancelled,
             ConnectError::Unsupported("x".into()),
+            ConnectError::GuestOff,
             ConnectError::Internal("x".into()),
         ] {
             assert!(!e.is_retryable(), "{e:?}");
@@ -133,6 +156,17 @@ mod tests {
         assert_eq!(
             ConnectError::Network(NetworkKind::Dns).close_reason(),
             CloseReason::Network(NetworkKind::Dns)
+        );
+    }
+
+    #[test]
+    fn a_guest_that_is_off_closes_as_a_remote_close_with_a_message() {
+        assert_eq!(
+            ConnectError::GuestOff.close_reason(),
+            CloseReason::RemoteClosed {
+                exit_status: None,
+                message: Some("The guest is off.".into()),
+            }
         );
     }
 }

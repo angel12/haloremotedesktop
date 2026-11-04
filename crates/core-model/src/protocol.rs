@@ -9,6 +9,7 @@ pub enum Protocol {
     Ssh,
     Vnc,
     ScreenSharing,
+    Proxmox,
 }
 
 impl Protocol {
@@ -17,6 +18,7 @@ impl Protocol {
             Protocol::Rdp => 3389,
             Protocol::Ssh => 22,
             Protocol::Vnc | Protocol::ScreenSharing => 5900,
+            Protocol::Proxmox => 8006,
         }
     }
 }
@@ -156,6 +158,32 @@ pub struct ScreenSharingSettings {
     pub resize_to_window: Inheritable<bool>,
 }
 
+/// Which kind of Proxmox guest a console belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestKind {
+    Qemu,
+    Lxc,
+}
+
+/// The guest a Proxmox endpoint opens: a VM or container on one node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxmoxGuest {
+    pub node: String,
+    pub vmid: u32,
+    pub kind: GuestKind,
+    /// Display only, from the picker: "web-01 (104)".
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProxmoxSettings {
+    /// Which guest. Per computer, never inherited; `None` until one is chosen.
+    pub guest: Option<ProxmoxGuest>,
+    /// The console's display settings, inherited as VNC's are.
+    pub console: VncSettings,
+}
+
 /// An endpoint's own settings. The variant decides the endpoint's protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "snake_case")]
@@ -164,6 +192,7 @@ pub enum ProtocolSettings {
     Ssh(SshSettings),
     Vnc(VncSettings),
     ScreenSharing(ScreenSharingSettings),
+    Proxmox(ProxmoxSettings),
 }
 
 impl ProtocolSettings {
@@ -175,6 +204,7 @@ impl ProtocolSettings {
             Protocol::ScreenSharing => {
                 ProtocolSettings::ScreenSharing(ScreenSharingSettings::default())
             }
+            Protocol::Proxmox => ProtocolSettings::Proxmox(ProxmoxSettings::default()),
         }
     }
 
@@ -184,6 +214,7 @@ impl ProtocolSettings {
             ProtocolSettings::Ssh(_) => Protocol::Ssh,
             ProtocolSettings::Vnc(_) => Protocol::Vnc,
             ProtocolSettings::ScreenSharing(_) => Protocol::ScreenSharing,
+            ProtocolSettings::Proxmox(_) => Protocol::Proxmox,
         }
     }
 }
@@ -205,6 +236,9 @@ pub struct Defaults {
     pub ssh: ProtocolDefaults<SshSettings>,
     pub vnc: ProtocolDefaults<VncSettings>,
     pub screen_sharing: ProtocolDefaults<ScreenSharingSettings>,
+    /// Added after v1 records were written, so it defaults when missing.
+    #[serde(default)]
+    pub proxmox: ProtocolDefaults<VncSettings>,
 }
 
 impl Defaults {
@@ -214,6 +248,7 @@ impl Defaults {
             Protocol::Ssh => self.ssh.credential,
             Protocol::Vnc => self.vnc.credential,
             Protocol::ScreenSharing => self.screen_sharing.credential,
+            Protocol::Proxmox => self.proxmox.credential,
         }
     }
 
@@ -223,6 +258,7 @@ impl Defaults {
             Protocol::Ssh => &self.ssh.port,
             Protocol::Vnc => &self.vnc.port,
             Protocol::ScreenSharing => &self.screen_sharing.port,
+            Protocol::Proxmox => &self.proxmox.port,
         }
     }
 }
@@ -295,6 +331,7 @@ mod tests {
         assert_eq!(Protocol::Ssh.default_port(), 22);
         assert_eq!(Protocol::Vnc.default_port(), 5900);
         assert_eq!(Protocol::ScreenSharing.default_port(), 5900);
+        assert_eq!(Protocol::Proxmox.default_port(), 8006);
     }
 
     #[test]
@@ -304,6 +341,7 @@ mod tests {
             Protocol::Ssh,
             Protocol::Vnc,
             Protocol::ScreenSharing,
+            Protocol::Proxmox,
         ] {
             assert_eq!(ProtocolSettings::new_default(p).protocol(), p);
         }
@@ -332,5 +370,74 @@ mod tests {
         assert_eq!(d.credential_for(Protocol::Rdp), CredRef::Inherit);
         assert_eq!(d.port_for(Protocol::Ssh), &Inheritable::Value(2222));
         assert_eq!(d.port_for(Protocol::Vnc), &Inheritable::Inherit);
+    }
+
+    #[test]
+    fn defaults_written_before_proxmox_still_load() {
+        let old = r#"{"credential":{"mode":"inherit"},
+            "rdp":{"credential":{"mode":"inherit"},"port":{"mode":"inherit"},"settings":{"display":{"resolution":{"mode":"inherit"},"scaling":{"mode":"inherit"},"dpi_scale":{"mode":"inherit"}},"color_depth":{"mode":"inherit"},"nla":{"mode":"inherit"},"audio":{"mode":"inherit"},"clipboard":{"mode":"inherit"},"keyboard_layout":{"mode":"inherit"}}},
+            "ssh":{"credential":{"mode":"inherit"},"port":{"mode":"inherit"},"settings":{"term_type":{"mode":"inherit"},"font_family":{"mode":"inherit"},"font_size":{"mode":"inherit"},"theme":{"mode":"inherit"},"keepalive_secs":{"mode":"inherit"},"initial_command":{"mode":"inherit"}}},
+            "vnc":{"credential":{"mode":"inherit"},"port":{"mode":"value","value":5901},"settings":{"quality":{"mode":"inherit"},"view_only":{"mode":"inherit"},"clipboard":{"mode":"inherit"},"scaling":{"mode":"inherit"}}},
+            "screen_sharing":{"credential":{"mode":"inherit"},"port":{"mode":"inherit"},"settings":{"auth_mode":{"mode":"inherit"},"quality":{"mode":"inherit"},"clipboard":{"mode":"inherit"},"scaling":{"mode":"inherit"}}}}"#;
+        let d: Defaults = serde_json::from_str(old).unwrap();
+        assert_eq!(d.proxmox, ProtocolDefaults::default());
+        assert_eq!(d.vnc.port, Inheritable::Value(5901));
+    }
+
+    #[test]
+    fn a_vnc_record_still_loads_beside_the_proxmox_variant() {
+        // An endpoint written by an older app (no Proxmox anywhere) is unchanged.
+        let old = r#"{"protocol":"vnc","quality":{"mode":"value","value":"low"},"view_only":{"mode":"inherit"},"clipboard":{"mode":"inherit"},"scaling":{"mode":"inherit"}}"#;
+        let s = serde_json::from_str::<ProtocolSettings>(old).unwrap();
+        assert_eq!(s.protocol(), Protocol::Vnc);
+    }
+
+    #[test]
+    fn proxmox_settings_round_trip_with_snake_case_names() {
+        let s = ProtocolSettings::Proxmox(ProxmoxSettings {
+            guest: Some(ProxmoxGuest {
+                node: "pve1".into(),
+                vmid: 104,
+                kind: GuestKind::Lxc,
+                name: Some("web-01 (104)".into()),
+            }),
+            console: VncSettings::default(),
+        });
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""protocol":"proxmox""#));
+        assert!(json.contains(r#""kind":"lxc""#));
+        assert_eq!(serde_json::from_str::<ProtocolSettings>(&json).unwrap(), s);
+        assert_eq!(
+            serde_json::to_string(&GuestKind::Qemu).unwrap(),
+            r#""qemu""#
+        );
+        assert_eq!(
+            serde_json::to_string(&Protocol::Proxmox).unwrap(),
+            r#""proxmox""#
+        );
+    }
+
+    #[test]
+    fn defaults_lookup_covers_proxmox() {
+        let id = Uuid::new_v4();
+        let mut d = Defaults::default();
+        d.proxmox.credential = CredRef::Saved(id);
+        d.proxmox.port = Inheritable::Value(8007);
+        assert_eq!(d.credential_for(Protocol::Proxmox), CredRef::Saved(id));
+        assert_eq!(d.port_for(Protocol::Proxmox), &Inheritable::Value(8007));
+        assert_eq!(d.credential_for(Protocol::Vnc), CredRef::Inherit);
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored_when_reading_defaults() {
+        // Parse check only: no model struct denies unknown fields, so a
+        // `Defaults` with a key this build doesn't know still loads. That is
+        // not enough for a folder: an older app drops the unknown key when it
+        // re-saves the folder, so `node_schema` raises such a folder to 3.
+        let json = serde_json::to_string(&Defaults::default()).unwrap();
+        assert!(json.contains(r#""proxmox""#));
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["added_by_a_future_app"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<Defaults>(v).is_ok());
     }
 }

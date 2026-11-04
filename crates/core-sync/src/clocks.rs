@@ -52,7 +52,9 @@ pub struct Rules {
 }
 
 pub const NODE_RULES: Rules = Rules {
-    atomic: &[],
+    // A Proxmox endpoint's guest (node, vmid, kind, name) names one machine:
+    // merging it field by field could pair one device's node with another's vmid.
+    atomic: &["/kind/endpoints/*/settings/guest"],
     maps: &["/kind/endpoints"],
 };
 
@@ -245,6 +247,22 @@ mod tests {
         assert_eq!(c["/parent_id"], at(2), "a move is stamped");
         assert_eq!(c["/sort_key"], at(2));
         assert!(!stamp(&NODE_RULES, Some(&moved), &moved, &mut c, at(3)));
+    }
+
+    #[test]
+    fn a_proxmox_guest_is_one_unit() {
+        let ep = |vmid: u32| {
+            json!({"kind": {"type": "host", "endpoints": {"e1": {"settings": {
+                "protocol": "proxmox",
+                "guest": {"node": "pve1", "vmid": vmid, "kind": "qemu", "name": null}
+            }}}}})
+        };
+        let mut c = Clocks::new();
+        stamp(&NODE_RULES, None, &ep(100), &mut c, at(1));
+        assert_eq!(c["/kind/endpoints/e1/settings/guest"], at(1));
+        assert!(!c.keys().any(|k| k.contains("/guest/")));
+        stamp(&NODE_RULES, Some(&ep(100)), &ep(101), &mut c, at(2));
+        assert_eq!(c["/kind/endpoints/e1/settings/guest"], at(2));
     }
 
     #[test]

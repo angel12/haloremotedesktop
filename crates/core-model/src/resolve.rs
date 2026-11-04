@@ -4,8 +4,8 @@ use crate::inherit::{CredRef, Inheritable, Origin, Resolved};
 use crate::node::{Endpoint, Host};
 use crate::protocol::{
     ArdAuthMode, AudioMode, ColorDepth, Defaults, DpiScale, PhoneResolution, Protocol,
-    ProtocolSettings, RdpSettings, Resolution, Scaling, ScreenSharingSettings, SshSettings,
-    VncQuality, VncSettings,
+    ProtocolSettings, ProxmoxGuest, ProxmoxSettings, RdpSettings, Resolution, Scaling,
+    ScreenSharingSettings, SshSettings, VncQuality, VncSettings,
 };
 use crate::tree::{Tree, TreeError};
 
@@ -27,6 +27,7 @@ pub enum EffectiveSettings {
     Ssh(EffectiveSsh),
     Vnc(EffectiveVnc),
     ScreenSharing(EffectiveScreenSharing),
+    Proxmox(EffectiveProxmox),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,13 @@ pub struct EffectiveVnc {
     pub clipboard: Resolved<bool>,
     pub scaling: Resolved<Scaling>,
     pub resize_to_window: Resolved<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveProxmox {
+    /// The endpoint's own; never inherited.
+    pub guest: Option<ProxmoxGuest>,
+    pub console: EffectiveVnc,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,9 +244,25 @@ fn resolve_ssh(own: &SshSettings, folders: &[(Origin, &Defaults)]) -> EffectiveS
 }
 
 fn resolve_vnc(own: &VncSettings, folders: &[(Origin, &Defaults)]) -> EffectiveVnc {
-    let layers: Vec<(Origin, &VncSettings)> = std::iter::once((Origin::Own, own))
-        .chain(folders.iter().map(|(o, d)| (*o, &d.vnc.settings)))
-        .collect();
+    resolve_vnc_layers(own, folders.iter().map(|(o, d)| (*o, &d.vnc.settings)))
+}
+
+fn resolve_proxmox(own: &ProxmoxSettings, folders: &[(Origin, &Defaults)]) -> EffectiveProxmox {
+    EffectiveProxmox {
+        guest: own.guest.clone(),
+        console: resolve_vnc_layers(
+            &own.console,
+            folders.iter().map(|(o, d)| (*o, &d.proxmox.settings)),
+        ),
+    }
+}
+
+fn resolve_vnc_layers<'a>(
+    own: &'a VncSettings,
+    folders: impl Iterator<Item = (Origin, &'a VncSettings)>,
+) -> EffectiveVnc {
+    let layers: Vec<(Origin, &VncSettings)> =
+        std::iter::once((Origin::Own, own)).chain(folders).collect();
     EffectiveVnc {
         quality: first_set(
             layers.iter().map(|(o, s)| (*o, &s.quality)),
@@ -313,6 +337,9 @@ impl Tree {
             ProtocolSettings::Vnc(s) => EffectiveSettings::Vnc(resolve_vnc(s, &folders)),
             ProtocolSettings::ScreenSharing(s) => {
                 EffectiveSettings::ScreenSharing(resolve_screen_sharing(s, &folders))
+            }
+            ProtocolSettings::Proxmox(s) => {
+                EffectiveSettings::Proxmox(resolve_proxmox(s, &folders))
             }
         }
     }
@@ -917,5 +944,53 @@ mod tests {
             fx.tree.resolve(fx.db01, missing).unwrap_err(),
             TreeError::EndpointNotFound(missing)
         );
+    }
+
+    #[test]
+    fn proxmox_inherits_console_settings_credential_and_port_but_not_the_guest() {
+        use crate::protocol::{GuestKind, ProxmoxGuest, ProxmoxSettings};
+        let mut fx = fixture();
+        let token = Uuid::new_v4();
+        let d = &mut fx
+            .tree
+            .get_mut(fx.prod)
+            .unwrap()
+            .as_folder_mut()
+            .unwrap()
+            .defaults;
+        d.proxmox.credential = CredRef::Saved(token);
+        d.proxmox.port = Inheritable::Value(8007);
+        d.proxmox.settings.view_only = Inheritable::Value(true);
+        // VNC defaults on the same folder must not leak into Proxmox.
+        d.vnc.settings.quality = Inheritable::Value(VncQuality::Low);
+
+        let guest = ProxmoxGuest {
+            node: "pve1".into(),
+            vmid: 100,
+            kind: GuestKind::Qemu,
+            name: None,
+        };
+        let mut host = Node::new_host("pve", Some(fx.prod), "k", "10.0.0.5");
+        let ep =
+            host.as_host_mut()
+                .unwrap()
+                .add_endpoint(Endpoint::new(ProtocolSettings::Proxmox(ProxmoxSettings {
+                    guest: Some(guest.clone()),
+                    console: Default::default(),
+                })));
+        let host_id = host.id;
+        fx.tree.upsert(host);
+
+        let e = fx.tree.resolve(host_id, ep).unwrap();
+        assert_eq!(e.protocol, Protocol::Proxmox);
+        assert_eq!(e.port.value, 8007);
+        assert_eq!(e.credential.value, CredRef::Saved(token));
+        let EffectiveSettings::Proxmox(p) = e.settings else {
+            panic!("not proxmox")
+        };
+        assert_eq!(p.guest, Some(guest));
+        assert!(p.console.view_only.value);
+        assert_eq!(p.console.view_only.origin, Origin::Folder(fx.prod));
+        assert_eq!(p.console.quality.value, VncQuality::High);
     }
 }

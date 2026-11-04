@@ -764,6 +764,48 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_3_proxmox_host_syncs_between_devices_and_merges() {
+        use halo_core_model::{Endpoint, ProtocolSettings};
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let mut host = Node::new_host("pve", None, "V", "10.0.0.5");
+        host.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(
+                Protocol::Proxmox,
+            )));
+        mac.save_node(&host, 1_000).unwrap();
+        assert_eq!(mac.store().get(host.id).unwrap().unwrap().schema, 3);
+
+        // A plain apply of the copy.
+        assert_eq!(
+            phone
+                .merge_remote(&sent(&mac, host.id, b"t1"), 2_000)
+                .unwrap(),
+            Merged::Changed
+        );
+        assert_eq!(node(&mut phone, host.id), host);
+
+        // Both edit: the merge re-seals at schema 3 (AAD included) and loads.
+        let mut a = host.clone();
+        a.name = "pve-a".into();
+        mac.save_node(&a, 3_000).unwrap();
+        let mut b = host.clone();
+        b.notes = "lab".into();
+        phone.save_node(&b, 3_500).unwrap();
+        phone
+            .merge_remote(&sent(&mac, host.id, b"t2"), 4_000)
+            .unwrap();
+        let row = phone.store().get(host.id).unwrap().unwrap();
+        assert_eq!(row.schema, 3);
+        let merged = node(&mut phone, host.id);
+        assert_eq!(
+            (merged.name.as_str(), merged.notes.as_str()),
+            ("pve-a", "lab")
+        );
+    }
+
+    #[test]
     fn a_newer_schema_copy_keeps_an_unpushed_local_edit_in_quarantine() {
         let key = VaultKey::generate();
         let mut r = device(&key);

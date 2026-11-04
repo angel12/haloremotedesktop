@@ -146,6 +146,18 @@ impl Prompts {
         rx.await.unwrap_or(false)
     }
 
+    /// Asks whether to start a stopped guest (Proxmox). Answered like a trust
+    /// prompt; `false` if declined or the prompt went away.
+    pub async fn start_guest(&self, name: String) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let reg = self.register(Pending::Trust(tx));
+        self.queue.push(SessionEvent::StartGuestPrompt {
+            prompt_id: reg.id,
+            name,
+        });
+        rx.await.unwrap_or(false)
+    }
+
     /// `None` if cancelled.
     pub async fn credential(&self, req: CredentialRequest) -> Option<CredentialAnswer> {
         let (tx, rx) = oneshot::channel();
@@ -359,6 +371,24 @@ mod tests {
         assert_eq!(sha256, "AB:CD");
         prompts.answer_trust(prompt_id, true);
         assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_start_guest_prompt_is_answered_like_trust() {
+        let (queue, prompts) = setup();
+        for answer in [true, false] {
+            let waiter = tokio::spawn({
+                let prompts = prompts.clone();
+                async move { prompts.start_guest("web-01".into()).await }
+            });
+            let SessionEvent::StartGuestPrompt { prompt_id, name } = queue.next().await else {
+                panic!("expected a start-guest prompt");
+            };
+            assert_eq!(name, "web-01");
+            prompts.answer_trust(prompt_id, answer);
+            assert_eq!(waiter.await.unwrap(), answer);
+        }
+        assert_eq!(prompts.pending_count(), 0);
     }
 
     #[tokio::test]

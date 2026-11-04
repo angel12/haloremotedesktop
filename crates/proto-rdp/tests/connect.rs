@@ -1,6 +1,6 @@
-use halo_proto_rdp::cert::fingerprint;
 use halo_proto_rdp::{connect, ConnectParams, RdpCredential, RdpError};
 use halo_rdp_testserver::{Security, TestRdpConfig, TestRdpServer, PASSWORD, USER};
+use halo_tls::fingerprint;
 use zeroize::Zeroizing;
 
 fn credential(password: &str) -> RdpCredential {

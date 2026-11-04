@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::inherit::{CredRef, Inheritable};
-use crate::protocol::{Defaults, Protocol, ProtocolSettings};
+use crate::protocol::{Defaults, Protocol, ProtocolDefaults, ProtocolSettings};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
@@ -26,9 +26,36 @@ pub struct Node {
     pub kind: NodeKind,
 }
 
+/// The record schema a node needs. 3 for a computer with a Proxmox endpoint,
+/// and for a folder whose Proxmox defaults are set; otherwise 2.
+///
+/// A folder with Proxmox defaults needs 3 because an older app doesn't know
+/// the `proxmox` key in `Defaults`: it drops the key when it re-saves the
+/// folder (a rename, move or note), which would silently reset the folder's
+/// Proxmox credential, port and console settings on every device. Older apps
+/// also show an unreadable folder's children at the top level, so the
+/// folder is kept out of their reach rather than read without its defaults.
+/// A folder whose Proxmox defaults are empty stays at 2, as it always was.
+pub fn node_schema(node: &Node) -> u32 {
+    match &node.kind {
+        NodeKind::Host(h)
+            if h.endpoints
+                .values()
+                .any(|e| matches!(e.settings, ProtocolSettings::Proxmox(_))) =>
+        {
+            crate::PROXMOX_SCHEMA_VERSION
+        }
+        NodeKind::Folder(f) if f.defaults.proxmox != ProtocolDefaults::default() => {
+            crate::PROXMOX_SCHEMA_VERSION
+        }
+        _ => crate::BASE_SCHEMA_VERSION,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-// A folder's defaults make it the larger variant; a library has few enough nodes not to box it.
+// A folder carries a set of defaults per protocol; boxing it would touch every
+// match on `NodeKind` for no gain, as nodes are few and mostly held in one map.
 #[allow(clippy::large_enum_variant)]
 pub enum NodeKind {
     Folder(Folder),
@@ -226,5 +253,27 @@ mod tests {
         assert!(f.is_folder());
         assert!(f.as_host().is_none());
         assert_eq!(f.as_folder().unwrap().defaults, Defaults::default());
+    }
+
+    #[test]
+    fn node_schema_follows_proxmox_endpoints_and_folder_proxmox_defaults() {
+        use crate::{BASE_SCHEMA_VERSION, PROXMOX_SCHEMA_VERSION};
+        let mut folder = Node::new_folder("Prod", None, "V");
+        assert_eq!(super::node_schema(&folder), BASE_SCHEMA_VERSION);
+        folder.as_folder_mut().unwrap().defaults.vnc.port = crate::Inheritable::Value(5901);
+        assert_eq!(super::node_schema(&folder), BASE_SCHEMA_VERSION);
+        folder.as_folder_mut().unwrap().defaults.proxmox.port = crate::Inheritable::Value(8007);
+        assert_eq!(super::node_schema(&folder), PROXMOX_SCHEMA_VERSION);
+        folder.as_folder_mut().unwrap().defaults.proxmox = ProtocolDefaults::default();
+        assert_eq!(super::node_schema(&folder), BASE_SCHEMA_VERSION);
+
+        let mut host = Node::new_host("pve", None, "V", "10.0.0.5");
+        assert_eq!(super::node_schema(&host), BASE_SCHEMA_VERSION);
+        host.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(
+                Protocol::Proxmox,
+            )));
+        assert_eq!(super::node_schema(&host), PROXMOX_SCHEMA_VERSION);
     }
 }

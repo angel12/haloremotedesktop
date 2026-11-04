@@ -18,6 +18,7 @@ halo-core-model.workspace = true
 halo-core-vault.workspace = true
 halo-core-store.workspace = true
 halo-proto-ssh.workspace = true
+halo-proto-proxmox.workspace = true
 halo-session.workspace = true
 halo-framebuffer.workspace = true
 uniffi.workspace = true
@@ -30,5 +31,6 @@ halo-core-vault = { workspace = true, features = ["test-support"] }
 halo-ssh-testserver.workspace = true
 halo-vnc-testserver.workspace = true
 halo-rdp-testserver.workspace = true
+halo-proxmox-testserver.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

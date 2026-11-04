@@ -194,7 +194,7 @@ fn server_of(target: &VncTarget) -> Server {
     (target.host.clone(), target.port)
 }
 
-fn from_vnc(e: VncError) -> ConnectError {
+pub(crate) fn from_vnc(e: VncError) -> ConnectError {
     match e {
         VncError::Dns => ConnectError::Network(NetworkKind::Dns),
         VncError::Refused => ConnectError::Network(NetworkKind::Refused),
@@ -361,22 +361,32 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
             }
         };
 
-        let (width, height) = (u32::from(authed.width), u32::from(authed.height));
-        let (reader, writer) = authed.start(self.fb.clone());
-        Ok((
-            VncSessionReader {
-                inner: reader,
-                first: Some(SessionEvent::DesktopResized { width, height }),
-            },
-            VncSessionWriter {
-                inner: writer,
-                view_only: target.view_only,
-                buttons: 0,
-                at: (0, 0),
-                scroll: ScrollAccumulator::default(),
-            },
-        ))
+        Ok(start_session(authed, self.fb.clone(), target.view_only))
     }
+}
+
+/// Starts the signed-in connection and wraps it for the session layer. Shared
+/// with the Proxmox console, which signs in over a WebSocket.
+pub(crate) fn start_session(
+    authed: Authed,
+    fb: Arc<Framebuffer>,
+    view_only: bool,
+) -> (VncSessionReader, VncSessionWriter) {
+    let (width, height) = (u32::from(authed.width), u32::from(authed.height));
+    let (reader, writer) = authed.start(fb);
+    (
+        VncSessionReader {
+            inner: reader,
+            first: Some(SessionEvent::DesktopResized { width, height }),
+        },
+        VncSessionWriter {
+            inner: writer,
+            view_only,
+            buttons: 0,
+            at: (0, 0),
+            scroll: ScrollAccumulator::default(),
+        },
+    )
 }
 
 pub struct VncSessionReader {

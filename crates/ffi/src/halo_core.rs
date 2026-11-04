@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -110,6 +110,9 @@ pub struct HaloCore {
     /// Halo's data folder (snapshots go in `snapshots/` inside it).
     pub(crate) data_dir: PathBuf,
     pub(crate) sync_listener: Mutex<Option<Arc<dyn crate::sync::SyncListener>>>,
+    /// The certificate `list_proxmox_guests` last saw for each host and port;
+    /// `trust_proxmox_certificate` pins only one of these.
+    pub(crate) proxmox_seen: Mutex<HashMap<(String, u16), halo_session::CertInfo>>,
 }
 
 /// The header changed while a slow header update was running; retryable.
@@ -155,6 +158,7 @@ impl HaloCore {
             sessions: OnceLock::new(),
             data_dir: data_dir.to_path_buf(),
             sync_listener: Mutex::new(None),
+            proxmox_seen: Mutex::new(HashMap::new()),
         }))
     }
 

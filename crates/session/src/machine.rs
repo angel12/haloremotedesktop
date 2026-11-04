@@ -7,7 +7,8 @@ use tokio::time::Instant;
 
 use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 use crate::events::{
-    CloseReason, InputEvent, NetworkKind, RemoteSize, SessionEvent, SessionState, TermSize,
+    CloseReason, InputEvent, NetworkKind, PowerAction, RemoteSize, SessionEvent, SessionState,
+    TermSize,
 };
 use crate::prompts::Prompts;
 use crate::queue::EventQueue;
@@ -18,6 +19,7 @@ pub(crate) enum Command {
     Input(InputEvent),
     Clipboard(String),
     RequestSize(RemoteSize),
+    Power(PowerAction),
     /// Skip the current backoff wait.
     Reconnect,
     Close,
@@ -58,6 +60,7 @@ enum End {
     Exited(Option<u32>),
     Ended(Option<String>),
     Lost,
+    GuestOff,
     Failed(ConnectError),
     UserClosed,
 }
@@ -68,6 +71,7 @@ enum WriteOp {
     Input(InputEvent),
     Clipboard(String),
     RequestSize(RemoteSize),
+    Power(PowerAction),
     Close,
 }
 
@@ -90,6 +94,7 @@ impl WriterTask {
                     WriteOp::Input(event) => writer.input(event).await,
                     WriteOp::Clipboard(text) => writer.send_clipboard(text).await,
                     WriteOp::RequestSize(size) => writer.request_size(size).await,
+                    WriteOp::Power(action) => writer.power(action).await,
                     WriteOp::Close => return writer.close().await,
                 }
             }
@@ -126,7 +131,7 @@ struct Ctl<'a> {
 
 impl Ctl<'_> {
     /// A command while not connected: sizes are kept for the next connection;
-    /// input, clipboard and Reconnect mean nothing yet.
+    /// input, clipboard, power and Reconnect mean nothing yet.
     fn remember(&mut self, cmd: Command) {
         match cmd {
             Command::Resize(size) => self.size = size,
@@ -134,6 +139,7 @@ impl Ctl<'_> {
             Command::Send(_)
             | Command::Input(_)
             | Command::Clipboard(_)
+            | Command::Power(_)
             | Command::Reconnect
             | Command::Close => {}
         }
@@ -157,7 +163,7 @@ pub(crate) async fn run<D: Driver>(
     };
     let events = &shared.events;
     events.push(SessionEvent::State(SessionState::Connecting));
-    let (mut reader, mut writer) = match connect_once(&mut driver, &mut ctl, false).await {
+    let (mut reader, mut writer) = match connect_once(&mut driver, &mut ctl, false, false).await {
         Step::Ready(r, w) => (r, w),
         Step::Failed(e) => {
             events.close(e.close_reason());
@@ -170,7 +176,7 @@ pub(crate) async fn run<D: Driver>(
     };
     events.push(SessionEvent::State(SessionState::Connected));
     loop {
-        match pump(&mut reader, &writer, &mut ctl).await {
+        let step = match pump(&mut reader, &writer, &mut ctl).await {
             End::UserClosed => {
                 writer.close().await;
                 events.close(CloseReason::UserClosed);
@@ -191,13 +197,25 @@ pub(crate) async fn run<D: Driver>(
                 return;
             }
             // Drop the old connection's pending input now.
-            End::Lost => drop(writer),
+            End::Lost => {
+                drop(writer);
+                reconnect(&mut driver, &mut ctl).await
+            }
+            End::GuestOff => {
+                drop(writer);
+                Step::Failed(ConnectError::GuestOff)
+            }
             End::Failed(e) => {
                 events.close(e.close_reason());
                 return;
             }
-        }
-        match reconnect(&mut driver, &mut ctl).await {
+        };
+        // A machine found off, by its reader or by a reconnect, isn't retried.
+        let step = match step {
+            Step::Failed(ConnectError::GuestOff) => guest_off(&mut driver, &mut ctl).await,
+            other => other,
+        };
+        match step {
             Step::Ready(r, w) => {
                 (reader, writer) = (r, w);
                 events.push(SessionEvent::Reconnected { at_ms: now_ms() });
@@ -216,7 +234,12 @@ pub(crate) async fn run<D: Driver>(
 }
 
 /// One attempt, while still obeying Close and remembering Resize.
-async fn connect_once<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>, reconnect: bool) -> Step<D> {
+async fn connect_once<D: Driver>(
+    driver: &mut D,
+    ctl: &mut Ctl<'_>,
+    reconnect: bool,
+    start: bool,
+) -> Step<D> {
     let used = ctl.size;
     let result = {
         let attempt = driver.connect(ConnectCtx {
@@ -225,6 +248,7 @@ async fn connect_once<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>, reconnect: b
             size: used,
             wanted: ctl.wanted,
             reconnect,
+            start,
         });
         tokio::pin!(attempt);
         loop {
@@ -262,6 +286,7 @@ async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>)
                 ReadEvent::Exited(status) => return End::Exited(status),
                 ReadEvent::Ended(message) => return End::Ended(message),
                 ReadEvent::Lost => return End::Lost,
+                ReadEvent::GuestOff => return End::GuestOff,
                 ReadEvent::Failed(e) => return End::Failed(e),
                 ReadEvent::Event(e) => ctl.shared.events.push(e),
             },
@@ -279,9 +304,60 @@ async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>)
                     ctl.wanted = Some(size);
                     writer.send(WriteOp::RequestSize(size));
                 }
+                Some(Command::Power(action)) => writer.send(WriteOp::Power(action)),
                 Some(Command::Reconnect) => {}
             },
         }
+    }
+}
+
+/// The machine is off: waits, without retrying, for Close or `Power(Start)`.
+/// Start connects as a reconnect would, but starts the machine without
+/// asking; a failure becomes a notice and the wait goes on.
+async fn guest_off<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>) -> Step<D> {
+    ctl.shared
+        .events
+        .push(SessionEvent::State(SessionState::GuestOff));
+    loop {
+        match ctl.cmds.recv().await {
+            None | Some(Command::Close) => return Step::UserClosed,
+            Some(Command::Power(PowerAction::Start)) => {
+                ctl.shared
+                    .events
+                    .push(SessionEvent::State(SessionState::Connecting));
+                match connect_once(driver, ctl, true, true).await {
+                    Step::Failed(e) => {
+                        ctl.shared.events.push(SessionEvent::Notice {
+                            message: failure_message(&e),
+                        });
+                        // Back to the off screen, which Connecting replaced.
+                        ctl.shared
+                            .events
+                            .push(SessionEvent::State(SessionState::GuestOff));
+                    }
+                    other => return other,
+                }
+            }
+            Some(cmd) => ctl.remember(cmd),
+        }
+    }
+}
+
+/// What a failed start says, for the banner. Never contains secrets.
+fn failure_message(e: &ConnectError) -> String {
+    match e {
+        ConnectError::Network(NetworkKind::Dns) => "The server's name couldn't be found.".into(),
+        ConnectError::Network(NetworkKind::Refused) => "The server refused the connection.".into(),
+        ConnectError::Network(NetworkKind::Timeout) => "The server didn't answer in time.".into(),
+        ConnectError::Network(NetworkKind::Unreachable) => "The server can't be reached.".into(),
+        ConnectError::Network(NetworkKind::Lost) => "The connection was lost.".into(),
+        ConnectError::AuthFailed(Some(message)) => message.clone(),
+        ConnectError::AuthFailed(None) => "The server refused the sign-in.".into(),
+        ConnectError::TrustRejected => "The server wasn't trusted.".into(),
+        ConnectError::HostKeyChanged => "The server's identity changed.".into(),
+        ConnectError::Unsupported(what) | ConnectError::Internal(what) => what.clone(),
+        ConnectError::Cancelled => "Starting was cancelled.".into(),
+        ConnectError::GuestOff => "The guest is still off.".into(),
     }
 }
 
@@ -318,7 +394,7 @@ async fn reconnect<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>) -> Step<D> {
                 },
             }
         }
-        match connect_once(driver, ctl, true).await {
+        match connect_once(driver, ctl, true, false).await {
             Step::Failed(e) if e.is_retryable() => continue,
             other => return other,
         }

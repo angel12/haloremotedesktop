@@ -9,8 +9,7 @@ use std::time::Duration;
 
 use halo_framebuffer::{Framebuffer, Rect};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::AbortHandle;
@@ -56,17 +55,22 @@ impl ConnectParams {
     }
 }
 
+/// Any byte stream RFB can run over: TCP, or TCP wrapped in something else.
+pub trait VncStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> VncStream for T {}
+
 /// A connection that has agreed on the version and heard the server's
 /// security types; the caller picks one.
 pub struct Handshake {
-    stream: TcpStream,
+    stream: Box<dyn VncStream>,
     offered: Vec<u8>,
     step: Duration,
 }
 
 /// Signed in and initialised: the server's desktop size and name.
 pub struct Authed {
-    stream: TcpStream,
+    stream: Box<dyn VncStream>,
     pub width: u16,
     pub height: u16,
     pub name: String,
@@ -122,7 +126,7 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, VncError> {
             }
         }
     }
-    let mut stream = stream.ok_or(last)?;
+    let stream = stream.ok_or(last)?;
     let _ = stream.set_nodelay(true);
     // A dead peer shows up within about a minute even while nothing is sent.
     let keepalive = TcpKeepalive::new()
@@ -130,6 +134,23 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, VncError> {
         .with_interval(Duration::from_secs(10))
         .with_retries(3);
     let _ = SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+    greet_by(Box::new(stream), deadline, params.timeout).await
+}
+
+/// Agrees on RFB 3.8 over a stream the caller opened and reads the offered
+/// security types. `timeout` bounds the greeting and each later step.
+pub async fn connect_stream(
+    stream: impl VncStream,
+    timeout: Duration,
+) -> Result<Handshake, VncError> {
+    greet_by(Box::new(stream), Instant::now() + timeout, timeout).await
+}
+
+async fn greet_by(
+    mut stream: Box<dyn VncStream>,
+    deadline: Instant,
+    step: Duration,
+) -> Result<Handshake, VncError> {
     let offered = match timeout_at(deadline, greet(&mut stream)).await {
         Err(_) => return Err(VncError::Timeout),
         Ok(r) => r?,
@@ -137,11 +158,11 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, VncError> {
     Ok(Handshake {
         stream,
         offered,
-        step: params.timeout,
+        step,
     })
 }
 
-async fn greet(s: &mut TcpStream) -> Result<Vec<u8>, VncError> {
+async fn greet(s: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<Vec<u8>, VncError> {
     let mut version = [0u8; 12];
     s.read_exact(&mut version).await?;
     let major_minor = std::str::from_utf8(&version[4..11])
@@ -164,7 +185,7 @@ async fn greet(s: &mut TcpStream) -> Result<Vec<u8>, VncError> {
 }
 
 /// A u32-length string (a failure reason, or the desktop name).
-async fn read_reason(s: &mut TcpStream) -> Result<String, VncError> {
+async fn read_reason(s: &mut (impl AsyncRead + Unpin)) -> Result<String, VncError> {
     let len = s.read_u32().await? as usize;
     if len > 4096 {
         return Err(VncError::Protocol("reason too long".into()));
@@ -304,7 +325,7 @@ impl Authed {
                 height: size.1,
             });
         }
-        let (rd, wr) = self.stream.into_split();
+        let (rd, wr) = tokio::io::split(self.stream);
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let mut setup = m::set_pixel_format(&m::PixelFormat::BGRX);
         setup.extend_from_slice(&m::set_encodings(&m::CLIENT_ENCODINGS));
@@ -335,9 +356,16 @@ impl Authed {
     }
 }
 
-async fn write_loop(mut wr: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
+async fn write_loop(
+    mut wr: WriteHalf<Box<dyn VncStream>>,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) {
     while let Some(bytes) = rx.recv().await {
         if wr.write_all(&bytes).await.is_err() {
+            return;
+        }
+        // Streams such as Proxmox's WebSocket hold a frame until flushed.
+        if wr.flush().await.is_err() {
             return;
         }
     }
@@ -412,7 +440,7 @@ impl VncWriter {
 }
 
 struct ReadCtx {
-    rd: OwnedReadHalf,
+    rd: ReadHalf<Box<dyn VncStream>>,
     out: mpsc::UnboundedSender<Vec<u8>>,
     pixels: mpsc::Sender<Work>,
     /// Bytes of pixel data that may be queued; see [`pixels::QUEUE_BYTES`].
@@ -533,7 +561,7 @@ async fn drawn(done: Drawn) -> Result<(), VncError> {
 }
 
 /// Reads a body's u32 length, refusing anything over [`MAX_BODY`].
-async fn read_body_len(rd: &mut OwnedReadHalf) -> Result<usize, VncError> {
+async fn read_body_len(rd: &mut ReadHalf<Box<dyn VncStream>>) -> Result<usize, VncError> {
     let len = rd.read_u32().await? as usize;
     if len > MAX_BODY {
         return Err(VncError::Protocol("message too large".into()));
@@ -541,14 +569,14 @@ async fn read_body_len(rd: &mut OwnedReadHalf) -> Result<usize, VncError> {
     Ok(len)
 }
 
-async fn read_body(rd: &mut OwnedReadHalf, len: usize) -> Result<Vec<u8>, VncError> {
+async fn read_body(rd: &mut ReadHalf<Box<dyn VncStream>>, len: usize) -> Result<Vec<u8>, VncError> {
     let mut body = vec![0u8; len];
     rd.read_exact(&mut body).await?;
     Ok(body)
 }
 
 /// Reads and drops `n` bytes in bounded chunks, never allocating `n`.
-async fn skip(rd: &mut OwnedReadHalf, mut n: u64) -> Result<(), VncError> {
+async fn skip(rd: &mut ReadHalf<Box<dyn VncStream>>, mut n: u64) -> Result<(), VncError> {
     let mut buf = vec![0u8; SKIP_CHUNK];
     while n > 0 {
         let take = n.min(SKIP_CHUNK as u64) as usize;

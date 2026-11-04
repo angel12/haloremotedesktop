@@ -19,7 +19,21 @@ pub enum SessionState {
     Connecting,
     Authenticating,
     Connected,
-    Reconnecting { attempt: u32, next_retry_secs: u32 },
+    Reconnecting {
+        attempt: u32,
+        next_retry_secs: u32,
+    },
+    /// The remote machine is switched off (Proxmox); the session waits for Start or Close.
+    GuestOff,
+}
+
+/// Whether a remote machine is running, as its host says (Proxmox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum GuestPower {
+    Running,
+    Stopped,
+    Paused,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -84,6 +98,10 @@ pub enum CredentialPromptKind {
     /// A password with no user name (VNC). Only `max_len` bytes count, if set.
     PasswordOnly {
         max_len: Option<u8>,
+    },
+    /// An API token for a hypervisor (Proxmox); `id_hint` is the token id, if known.
+    ApiToken {
+        id_hint: Option<String>,
     },
 }
 
@@ -169,6 +187,16 @@ pub enum SessionEvent {
         port: u16,
         kind: InsecureKind,
     },
+    /// Start this stopped guest before connecting (Proxmox)? Answer with `answer_trust`.
+    StartGuestPrompt {
+        prompt_id: u64,
+        name: String,
+    },
+    /// The remote machine's power state, when it changes (Proxmox).
+    GuestStatus {
+        state: GuestPower,
+        uptime_secs: u64,
+    },
     /// The remote desktop has a new size; the framebuffer has a new epoch.
     DesktopResized {
         width: u32,
@@ -253,6 +281,18 @@ impl From<hs::SessionState> for SessionState {
                 attempt,
                 next_retry_secs,
             },
+            hs::SessionState::GuestOff => Self::GuestOff,
+        }
+    }
+}
+
+impl From<hs::GuestPower> for GuestPower {
+    fn from(p: hs::GuestPower) -> Self {
+        match p {
+            hs::GuestPower::Running => Self::Running,
+            hs::GuestPower::Stopped => Self::Stopped,
+            hs::GuestPower::Paused => Self::Paused,
+            hs::GuestPower::Unknown => Self::Unknown,
         }
     }
 }
@@ -303,6 +343,9 @@ impl From<hs::SessionEvent> for SessionEvent {
                     }
                     hs::CredentialPromptKind::PasswordOnly { max_len } => {
                         CredentialPromptKind::PasswordOnly { max_len }
+                    }
+                    hs::CredentialPromptKind::ApiToken { id_hint } => {
+                        CredentialPromptKind::ApiToken { id_hint }
                     }
                 },
                 reason: match reason {
@@ -381,6 +424,13 @@ impl From<hs::SessionEvent> for SessionEvent {
                     hs::InsecureKind::Unencrypted => InsecureKind::Unencrypted,
                     hs::InsecureKind::NoPassword => InsecureKind::NoPassword,
                 },
+            },
+            hs::SessionEvent::StartGuestPrompt { prompt_id, name } => {
+                Self::StartGuestPrompt { prompt_id, name }
+            }
+            hs::SessionEvent::GuestStatus { state, uptime_secs } => Self::GuestStatus {
+                state: state.into(),
+                uptime_secs,
             },
             hs::SessionEvent::DesktopResized { width, height } => {
                 Self::DesktopResized { width, height }
@@ -767,6 +817,39 @@ mod tests {
         }
         .into();
         assert!(matches!(e, super::SessionEvent::Notice { message } if message == "hi."));
+    }
+
+    #[test]
+    fn the_guest_events_convert() {
+        let off: super::SessionEvent =
+            super::hs::SessionEvent::State(super::hs::SessionState::GuestOff).into();
+        assert_eq!(
+            off,
+            super::SessionEvent::State {
+                state: super::SessionState::GuestOff
+            }
+        );
+        let status: super::SessionEvent = super::hs::SessionEvent::GuestStatus {
+            state: super::hs::GuestPower::Paused,
+            uptime_secs: 42,
+        }
+        .into();
+        assert_eq!(
+            status,
+            super::SessionEvent::GuestStatus {
+                state: super::GuestPower::Paused,
+                uptime_secs: 42
+            }
+        );
+        let start: super::SessionEvent = super::hs::SessionEvent::StartGuestPrompt {
+            prompt_id: 7,
+            name: "web-01".into(),
+        }
+        .into();
+        assert!(matches!(
+            start,
+            super::SessionEvent::StartGuestPrompt { prompt_id: 7, name } if name == "web-01"
+        ));
     }
 
     use halo_core_model::{Endpoint, Inheritable, Protocol, ProtocolSettings};

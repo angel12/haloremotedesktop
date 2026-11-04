@@ -1,9 +1,12 @@
 //! The client against the in-process test server.
 
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 
 use halo_framebuffer::Framebuffer;
@@ -435,4 +438,130 @@ async fn the_next_request_goes_out_while_an_update_is_drawn_and_a_bad_one_still_
     );
     let asked = tokio::time::timeout(Duration::from_secs(2), asked_rx).await;
     assert_eq!(asked, Ok(Ok(true)), "the next request went out");
+}
+
+/// The server side of a VNC-password sign-in, written by hand over a stream.
+async fn serve_vnc_auth(mut s: tokio::io::DuplexStream, password: &str) -> tokio::io::DuplexStream {
+    s.write_all(b"RFB 003.008\n").await.unwrap();
+    let mut version = [0u8; 12];
+    s.read_exact(&mut version).await.unwrap();
+    assert_eq!(&version, b"RFB 003.008\n");
+    s.write_all(&[1, 2]).await.unwrap();
+    assert_eq!(s.read_u8().await.unwrap(), 2);
+    let challenge = [7u8; 16];
+    s.write_all(&challenge).await.unwrap();
+    let mut reply = [0u8; 16];
+    s.read_exact(&mut reply).await.unwrap();
+    let ok = reply == halo_proto_vnc::auth::vnc_response(&challenge, password);
+    s.write_u32(if ok { 0 } else { 1 }).await.unwrap();
+    if !ok {
+        s.write_u32(6).await.unwrap();
+        s.write_all(b"Denied").await.unwrap();
+        return s;
+    }
+    assert_eq!(s.read_u8().await.unwrap(), 1); // ClientInit: shared
+    s.write_u16(64).await.unwrap();
+    s.write_u16(48).await.unwrap();
+    s.write_all(&[0u8; 16]).await.unwrap(); // pixel format, ignored
+    s.write_u32(6).await.unwrap();
+    s.write_all(b"duplex").await.unwrap();
+    s
+}
+
+#[tokio::test]
+async fn the_handshake_runs_over_any_stream() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(hs.offered(), &[2]);
+    let authed = hs.auth_vnc("secret12").await.unwrap();
+    assert_eq!((authed.width, authed.height), (64, 48));
+    assert_eq!(authed.name, "duplex");
+    // Starting it splits the stream; the client's first words are its setup.
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, writer) = authed.start(fb);
+    let mut server = server.await.unwrap();
+    assert_eq!(server.read_u8().await.unwrap(), 0); // SetPixelFormat
+    writer.close();
+}
+
+/// A duplex stream that counts the flushes the client makes on it.
+struct CountingStream {
+    inner: tokio::io::DuplexStream,
+    flushes: Arc<AtomicUsize>,
+}
+
+impl AsyncRead for CountingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CountingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn the_writer_flushes_each_message() {
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let client = CountingStream {
+        inner: client,
+        flushes: flushes.clone(),
+    };
+    let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let authed = hs.auth_vnc("secret12").await.unwrap();
+    let before_start = flushes.load(Ordering::SeqCst);
+    let (_reader, writer) = authed.start(Arc::new(Framebuffer::new(1, 1)));
+    let mut server = server.await.unwrap();
+    assert_eq!(server.read_u8().await.unwrap(), 0); // SetPixelFormat
+    until("a flush after the setup message", || {
+        flushes.load(Ordering::SeqCst) > before_start
+    })
+    .await;
+    writer.close();
+}
+
+#[tokio::test]
+async fn a_wrong_password_over_a_stream_is_refused() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    match hs.auth_vnc("wrong").await {
+        Err(VncError::AuthFailed(reason)) => assert_eq!(reason, "Denied"),
+        other => panic!("unexpected: {:?}", other.map(|_| ())),
+    }
+}
+
+#[tokio::test]
+async fn a_silent_stream_times_out() {
+    let (client, _server) = tokio::io::duplex(1024);
+    let r = halo_proto_vnc::connect_stream(client, Duration::from_millis(100)).await;
+    assert!(matches!(r, Err(VncError::Timeout)));
 }

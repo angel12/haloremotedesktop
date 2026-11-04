@@ -37,6 +37,15 @@ impl From<io::Error> for RdpError {
     }
 }
 
+impl From<halo_tls::Error> for RdpError {
+    fn from(e: halo_tls::Error) -> Self {
+        match e {
+            halo_tls::Error::Protocol(message) => RdpError::Protocol(message),
+            halo_tls::Error::Io(kind) => RdpError::from(io::Error::from(kind)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,5 +63,17 @@ mod tests {
         for (kind, expected) in cases {
             assert_eq!(RdpError::from(io::Error::from(kind)), expected, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn tls_errors_keep_their_meaning() {
+        assert_eq!(
+            RdpError::from(halo_tls::Error::Io(io::ErrorKind::ConnectionRefused)),
+            RdpError::Refused
+        );
+        assert_eq!(
+            RdpError::from(halo_tls::Error::Protocol("TLS: bad".into())),
+            RdpError::Protocol("TLS: bad".into())
+        );
     }
 }

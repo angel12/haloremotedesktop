@@ -70,6 +70,8 @@ struct GraphicalSettings: Equatable {
         case .screenSharing: "screen_sharing.scaling"
         case .rdp: "rdp.scaling"
         case .ssh: nil
+        // Plan G2 opens Proxmox consoles and reads "proxmox.scaling".
+        case .proxmox: nil
         }
     }
 }

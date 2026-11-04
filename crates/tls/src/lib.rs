@@ -1,8 +1,12 @@
-//! The TLS upgrade. Unlike `ironrdp-tls`, the handshake signature is still
-//! checked against the certificate's key; only the chain is left to the
-//! user's trust decision, which runs after the handshake and before anything
-//! is sent. Asking the OS whether it trusts the chain is separate, optional
-//! and time-limited (see [`within`]): only the certificate prompt wants it.
+//! TLS for Halo's clients (RDP, Proxmox). Unlike `ironrdp-tls`, the handshake
+//! signature is still checked against the certificate's key; only the chain is
+//! left to the user's trust decision, which runs after the handshake and before
+//! anything is sent. Asking the OS whether it trusts the chain is separate,
+//! optional and time-limited (see [`within`]): only the certificate prompt
+//! wants it.
+#![forbid(unsafe_code)]
+
+pub mod cert;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,17 +24,33 @@ use tokio_rustls::rustls::{
 };
 use tokio_rustls::TlsConnector;
 
-use crate::cert::{server_name, CertInfo};
-use crate::error::RdpError;
+pub use crate::cert::{fingerprint, server_name, system_trust, CertInfo};
+
+/// Why a TLS connection failed. Messages contain no secrets or addresses.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// The handshake or the certificate was unacceptable; the text says why.
+    #[error("{0}")]
+    Protocol(String),
+    /// The transport failed; callers classify the kind as they do for any I/O error.
+    #[error("I/O error: {0:?}")]
+    Io(std::io::ErrorKind),
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e.kind())
+    }
+}
 
 pub type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// How long the OS gets to judge a certificate chain before the prompt goes
 /// ahead without an answer.
-pub(crate) const SYSTEM_TRUST_LIMIT: Duration = Duration::from_secs(3);
+pub const SYSTEM_TRUST_LIMIT: Duration = Duration::from_secs(3);
 
 /// The certificates the server sent, kept for a later system-trust check.
-pub(crate) struct Presented {
+pub struct Presented {
     pub leaf: CertificateDer<'static>,
     pub chain: Vec<CertificateDer<'static>>,
 }
@@ -38,7 +58,7 @@ pub(crate) struct Presented {
 /// Runs a blocking `check` off the runtime; false if it takes longer than
 /// `limit` or fails. (A check that outlives the limit is left to finish on
 /// its own blocking thread.)
-pub(crate) async fn within(limit: Duration, check: impl FnOnce() -> bool + Send + 'static) -> bool {
+pub async fn within(limit: Duration, check: impl FnOnce() -> bool + Send + 'static) -> bool {
     tokio::time::timeout(limit, tokio::task::spawn_blocking(check))
         .await
         .map(|joined| joined.unwrap_or(false))
@@ -105,14 +125,16 @@ impl ServerCertVerifier for Recorder {
     }
 }
 
-/// Runs the TLS handshake over `tcp` and describes the server's certificate.
-/// `trusted_by_system` is left false: the OS is only asked on demand, from
-/// what comes back in [`Presented`].
-pub(crate) async fn upgrade(
+/// Runs the TLS handshake over `tcp`, offering `alpn`, and returns the
+/// stream with the certificates the server sent: the signature is checked,
+/// the chain is recorded and not judged. Describe the leaf with
+/// [`CertInfo::parse`]; the OS is only asked on demand, from [`Presented`].
+pub async fn connect(
     tcp: TcpStream,
     host: &str,
-) -> Result<(TlsStream, CertInfo, Presented), RdpError> {
-    // Always name the provider: test builds link aws-lc too, through the test server.
+    alpn: &[&[u8]],
+) -> Result<(TlsStream, Presented), Error> {
+    // Always name the provider: test builds link aws-lc too, through the test servers.
     let provider = Arc::new(ring::default_provider());
     let recorder = Arc::new(Recorder {
         provider: provider.clone(),
@@ -120,27 +142,27 @@ pub(crate) async fn upgrade(
     });
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| RdpError::Protocol(format!("TLS setup: {e}")))?
+        .map_err(|e| Error::Protocol(format!("TLS setup: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(recorder.clone())
         .with_no_client_auth();
-    // RDP's TLS carries CredSSP, which needs no ALPN and must never log keys.
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    // Session keys never go to a key log, whatever the environment says.
     config.key_log = Arc::new(tokio_rustls::rustls::NoKeyLog);
     let tls = TlsConnector::from(Arc::new(config))
         .connect(server_name(host), tcp)
         .await
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::InvalidData => RdpError::Protocol(format!("TLS: {e}")),
-            _ => RdpError::from(e),
+            std::io::ErrorKind::InvalidData => Error::Protocol(format!("TLS: {e}")),
+            kind => Error::Io(kind),
         })?;
     let (leaf, chain) = recorder
         .seen
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
-        .ok_or_else(|| RdpError::Protocol("TLS: no server certificate".into()))?;
-    let info = CertInfo::parse(leaf.as_ref(), host)?;
-    Ok((tls, info, Presented { leaf, chain }))
+        .ok_or_else(|| Error::Protocol("TLS: no server certificate".into()))?;
+    Ok((tls, Presented { leaf, chain }))
 }
 
 #[cfg(test)]
@@ -152,8 +174,6 @@ mod tests {
     use tokio_rustls::rustls::pki_types::PrivateKeyDer;
     use tokio_rustls::rustls::ServerConfig;
     use tokio_rustls::TlsAcceptor;
-
-    use crate::cert::fingerprint;
 
     #[tokio::test]
     async fn the_handshake_reports_the_servers_certificate() {
@@ -183,7 +203,8 @@ mod tests {
         });
 
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let (mut tls, info, _) = upgrade(tcp, "pc01").await.unwrap();
+        let (mut tls, presented) = connect(tcp, "pc01", &[]).await.unwrap();
+        let info = CertInfo::parse(presented.leaf.as_ref(), "pc01").unwrap();
         assert_eq!(info.sha256, fingerprint(&der));
         assert!(info.name_matches);
         // The handshake itself never asks the OS.
@@ -195,6 +216,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_offered_protocol_is_negotiated() {
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["pve.test".to_owned()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let mut server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.der().to_vec())],
+                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(tcp).await.unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (tls, _) = connect(tcp, "pve.test", &[b"http/1.1"]).await.unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+    }
+
+    #[tokio::test]
     async fn a_hang_up_before_tls_is_a_lost_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -203,7 +252,10 @@ mod tests {
             let _ = listener.accept().await.unwrap();
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
-        assert_eq!(upgrade(tcp, "pc01").await.err(), Some(RdpError::Lost));
+        assert!(matches!(
+            connect(tcp, "pc01", &[]).await.err(),
+            Some(Error::Io(_))
+        ));
     }
 
     #[tokio::test]

@@ -1,0 +1,757 @@
+//! The vault as a Proxmox session sees it (its settings, token, pinned
+//! certificate and what the user typed), plus the guest list the inspector's
+//! picker shows and the certificate it offers to trust.
+
+// The certificate details travel inside the error, so the app can show them;
+// boxing them would change the Swift API.
+#![allow(clippy::result_large_err)]
+
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use halo_core_model::{
+    CredRef, Credential, CredentialSecret, EffectiveSettings, GuestKind, Protocol, Tree,
+};
+use halo_proto_proxmox::model::{GuestState, Kind};
+use halo_proto_proxmox::{tls, Api, ApiToken, ProxmoxError};
+use halo_proto_ssh::Typed;
+use halo_session as hs;
+use halo_session::{EnvError, SaveOffer};
+use uuid::Uuid;
+
+use crate::error::HaloError;
+use crate::halo_core::{ChangeSet, HaloCore};
+use crate::inspector::GuestKindRecord;
+use crate::rdp::{find_pin, store_pin};
+use crate::session::{
+    env_error, host_of, is_password, openable, own_credential, save_typed, GuestPower, NetworkKind,
+};
+use crate::tree::parse_id;
+
+/// How long the guest list waits for the server to answer a connection.
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the user can do to a running guest from the toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PowerActionRecord {
+    Start,
+    Reboot,
+    Shutdown,
+    Reset,
+    Stop,
+}
+
+impl From<PowerActionRecord> for hs::PowerAction {
+    fn from(a: PowerActionRecord) -> Self {
+        match a {
+            PowerActionRecord::Start => Self::Start,
+            PowerActionRecord::Reboot => Self::Reboot,
+            PowerActionRecord::Shutdown => Self::Shutdown,
+            PowerActionRecord::Reset => Self::Reset,
+            PowerActionRecord::Stop => Self::Stop,
+        }
+    }
+}
+
+/// One guest in the picker. `name` is display only.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GuestSummaryRecord {
+    pub node: String,
+    pub vmid: u32,
+    pub kind: GuestKindRecord,
+    pub name: Option<String>,
+    pub state: GuestPower,
+}
+
+/// A server certificate the user is asked about. Times are Unix ms.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ServerCertificate {
+    pub host: String,
+    pub port: u16,
+    pub sha256: String,
+    pub subject: String,
+    pub issuer: String,
+    pub not_before_ms: i64,
+    pub not_after_ms: i64,
+    pub trusted_by_system: bool,
+    pub name_matches: bool,
+}
+
+/// Why the guest list couldn't be had. The list never asks the user anything;
+/// the app answers each case itself and calls again.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum ProxmoxListError {
+    /// The connection has no API token to list with.
+    #[error("There is no API token for this server.")]
+    NoGuestToken,
+    /// No certificate is pinned and the system doesn't vouch for this one.
+    /// `trust_proxmox_certificate` pins it, once the user agrees.
+    #[error("Halo doesn't know this server's certificate yet.")]
+    Untrusted { certificate: ServerCertificate },
+    /// The server's certificate isn't the pinned one.
+    #[error("This server's certificate has changed.")]
+    CertificateChanged {
+        certificate: ServerCertificate,
+        old_sha256: String,
+        old_not_after_ms: i64,
+    },
+    #[error("The API token was rejected.")]
+    TokenRejected,
+    #[error("{message}")]
+    Forbidden { message: String },
+    #[error("Couldn't reach the server.")]
+    Network { kind: NetworkKind },
+    #[error("{message}")]
+    Other { message: String },
+}
+
+fn other(message: impl Into<String>) -> ProxmoxListError {
+    ProxmoxListError::Other {
+        message: message.into(),
+    }
+}
+
+impl From<HaloError> for ProxmoxListError {
+    fn from(e: HaloError) -> Self {
+        other(e.to_string())
+    }
+}
+
+fn kind_of(k: GuestKind) -> Kind {
+    match k {
+        GuestKind::Qemu => Kind::Qemu,
+        GuestKind::Lxc => Kind::Lxc,
+    }
+}
+
+fn api_token(c: &Credential) -> Option<ApiToken> {
+    match &c.secret {
+        // The token id is the credential's user name, the secret its password.
+        CredentialSecret::Password { password } => {
+            Some(ApiToken::new(c.username.clone(), password.expose()))
+        }
+        CredentialSecret::SshKey { .. } => None,
+    }
+}
+
+/// Resolves one Proxmox connection. Runs under the core lock. Like RDP, the
+/// token is the resolved credential, inherited or not.
+pub(crate) fn resolve_proxmox(
+    tree: &Tree,
+    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    host: Uuid,
+    endpoint: Uuid,
+) -> Result<hs::ProxmoxTarget, HaloError> {
+    let (eff, address) = openable(tree, host, endpoint)?;
+    let EffectiveSettings::Proxmox(p) = &eff.settings else {
+        return Err(HaloError::invalid("This isn't a Proxmox connection."));
+    };
+    let token = match eff.credential.value {
+        CredRef::Saved(id) => credentials.get(&id).and_then(api_token),
+        _ => None,
+    };
+    let own = own_credential(eff.credential.origin, eff.credential.value)
+        .and_then(|id| credentials.get(&id));
+    Ok(hs::ProxmoxTarget {
+        host: address,
+        port: eff.port.value,
+        guest: p.guest.as_ref().map(|g| hs::ProxmoxGuestTarget {
+            guest: hs::GuestRef {
+                node: g.node.clone(),
+                vmid: g.vmid,
+                kind: kind_of(g.kind),
+            },
+            name: g.name.clone(),
+        }),
+        token,
+        view_only: p.console.view_only.value,
+        save: SaveOffer {
+            can_save: true,
+            replaces: is_password(own),
+        },
+    })
+}
+
+pub(crate) struct ProxmoxEnv {
+    pub(crate) core: Weak<HaloCore>,
+    pub(crate) host: Uuid,
+    pub(crate) endpoint: Uuid,
+}
+
+impl ProxmoxEnv {
+    fn core(&self) -> Result<Arc<HaloCore>, EnvError> {
+        self.core
+            .upgrade()
+            .ok_or_else(|| EnvError::Other("Halo has closed.".into()))
+    }
+}
+
+impl hs::ProxmoxEnvironment for ProxmoxEnv {
+    fn resolve(&self) -> Result<hs::ProxmoxTarget, EnvError> {
+        self.core()?
+            .read(|tree, creds| resolve_proxmox(tree, creds, self.host, self.endpoint))
+            .map_err(env_error)
+    }
+
+    fn pinned_cert(&self, host: &str, port: u16) -> Result<Option<hs::PinnedCertInfo>, EnvError> {
+        find_pin(&*self.core()?, host, port).map_err(env_error)
+    }
+
+    fn pin_cert(&self, host: &str, port: u16, cert: &hs::CertInfo) -> Result<(), EnvError> {
+        store_pin(&*self.core()?, Protocol::Proxmox, host, port, cert).map_err(env_error)
+    }
+
+    fn save_typed(&self, typed: &ApiToken) -> Result<(), EnvError> {
+        let (host, endpoint) = (self.host, self.endpoint);
+        let typed = Typed::Password {
+            username: typed.id.clone(),
+            password: typed.secret.clone(),
+        };
+        self.core()?
+            .write(move |repo, tree, credentials, now| {
+                save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
+                Ok((
+                    (),
+                    ChangeSet {
+                        nodes: vec![host.to_string()],
+                        credentials: true,
+                        ..ChangeSet::default()
+                    },
+                ))
+            })
+            .map_err(env_error)
+    }
+}
+
+fn details(host: &str, port: u16, c: &hs::CertInfo) -> ServerCertificate {
+    ServerCertificate {
+        host: host.to_owned(),
+        port,
+        sha256: c.sha256.clone(),
+        subject: c.subject.clone(),
+        issuer: c.issuer.clone(),
+        not_before_ms: c.not_before_ms,
+        not_after_ms: c.not_after_ms,
+        trusted_by_system: c.trusted_by_system,
+        name_matches: c.name_matches,
+    }
+}
+
+fn list_error(e: ProxmoxError) -> ProxmoxListError {
+    let network = |kind| ProxmoxListError::Network { kind };
+    match e {
+        ProxmoxError::Dns => network(NetworkKind::Dns),
+        ProxmoxError::Refused => network(NetworkKind::Refused),
+        ProxmoxError::Timeout => network(NetworkKind::Timeout),
+        ProxmoxError::Unreachable => network(NetworkKind::Unreachable),
+        ProxmoxError::Lost => network(NetworkKind::Lost),
+        ProxmoxError::Unauthorized => ProxmoxListError::TokenRejected,
+        ProxmoxError::Forbidden(message) => ProxmoxListError::Forbidden { message },
+        ProxmoxError::CertChanged => {
+            other("The server's certificate changed while Halo was asking. Try again.")
+        }
+        ProxmoxError::TooOld => other("This Proxmox VE is too old for Halo's console."),
+        ProxmoxError::NoSuchGuest => other("Proxmox couldn't find that."),
+        ProxmoxError::Server(message) => other(message),
+        ProxmoxError::Protocol(_) => other("Proxmox sent a reply Halo couldn't read."),
+    }
+}
+
+fn summary(g: halo_proto_proxmox::model::GuestSummary) -> GuestSummaryRecord {
+    GuestSummaryRecord {
+        node: g.node,
+        vmid: g.vmid,
+        kind: match g.kind {
+            Kind::Qemu => GuestKindRecord::Qemu,
+            Kind::Lxc => GuestKindRecord::Lxc,
+        },
+        name: g.name,
+        state: match g.state {
+            GuestState::Running => GuestPower::Running,
+            GuestState::Stopped => GuestPower::Stopped,
+            GuestState::Paused => GuestPower::Paused,
+            GuestState::Other(_) => GuestPower::Unknown,
+        },
+    }
+}
+
+/// The endpoint's server address and token, before anything is sent.
+fn resolve_server(
+    core: &HaloCore,
+    endpoint_id: &str,
+) -> Result<hs::ProxmoxTarget, ProxmoxListError> {
+    let endpoint = parse_id(endpoint_id)?;
+    Ok(core.read(|tree, creds| {
+        let host = host_of(tree, endpoint).ok_or_else(HaloError::not_found)?;
+        resolve_proxmox(tree, creds, host, endpoint)
+    })?)
+}
+
+async fn list_guests(
+    core: Arc<HaloCore>,
+    endpoint_id: String,
+) -> Result<Vec<GuestSummaryRecord>, ProxmoxListError> {
+    let target = resolve_server(&core, &endpoint_id)?;
+    let Some(token) = target.token else {
+        return Err(ProxmoxListError::NoGuestToken);
+    };
+    let (host, port) = (target.host, target.port);
+    let (tls, cert, presented) = tls::open_presented(&host, port, LIST_TIMEOUT, None)
+        .await
+        .map_err(list_error)?;
+    drop(tls);
+    core.proxmox_seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((host.clone(), port), cert.clone());
+    // The session's order: a pin match goes ahead; so does a certificate the
+    // system trusts for this name; otherwise a different pin is a change, and
+    // no pin is an untrusted certificate.
+    let pin = find_pin(&core, &host, port)?;
+    if !matches!(&pin, Some(pin) if pin.sha256 == cert.sha256) {
+        let trusted_by_system = tls::check_system_trust(&presented, &host).await;
+        if !(trusted_by_system && cert.name_matches) {
+            let mut certificate = details(&host, port, &cert);
+            certificate.trusted_by_system = trusted_by_system;
+            return Err(match pin {
+                Some(pin) => ProxmoxListError::CertificateChanged {
+                    certificate,
+                    old_sha256: pin.sha256,
+                    old_not_after_ms: pin.not_after_ms,
+                },
+                None => ProxmoxListError::Untrusted { certificate },
+            });
+        }
+    }
+    let guests = Api::new(&host, port, token, cert.sha256)
+        .list_guests()
+        .await
+        .map_err(list_error)?;
+    Ok(guests.into_iter().map(summary).collect())
+}
+
+#[uniffi::export]
+impl HaloCore {
+    /// The cluster's guests, for the inspector's picker. Never asks the user
+    /// anything: a missing token or an unknown or changed certificate comes
+    /// back as an error the app answers, then calls again.
+    pub async fn list_proxmox_guests(
+        self: Arc<Self>,
+        endpoint_id: String,
+    ) -> Result<Vec<GuestSummaryRecord>, ProxmoxListError> {
+        let runtime = self.session_manager()?.runtime().clone();
+        runtime
+            .spawn(list_guests(self, endpoint_id))
+            .await
+            .map_err(|_| other("Halo couldn't ask the server."))?
+    }
+
+    /// Pins the certificate the last `list_proxmox_guests` saw for this
+    /// connection's server, if `sha256` is that certificate's fingerprint.
+    pub fn trust_proxmox_certificate(
+        &self,
+        endpoint_id: String,
+        sha256: String,
+    ) -> Result<(), HaloError> {
+        let target = resolve_server(self, &endpoint_id).map_err(|e| match e {
+            ProxmoxListError::Other { message } => HaloError::invalid(&message),
+            e => HaloError::invalid(&e.to_string()),
+        })?;
+        let seen = self
+            .proxmox_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(target.host.clone(), target.port))
+            .cloned();
+        match seen {
+            Some(cert) if cert.sha256.eq_ignore_ascii_case(&sha256) => {
+                store_pin(self, Protocol::Proxmox, &target.host, target.port, &cert)
+            }
+            _ => Err(HaloError::invalid(
+                "That isn't the certificate Halo saw from this server. Check again.",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use halo_core_model::{Endpoint, Inheritable, Node, ProtocolSettings, SecretText};
+    use halo_proxmox_testserver::{Script, Step, TestPveServer};
+
+    use super::*;
+    use crate::graphical::{GraphicalOpen, GraphicalSession};
+    use crate::halo_core::unlocked_test_core;
+    use crate::session::{SessionEvent, SessionState};
+
+    fn token(id: &str, secret: &str) -> Credential {
+        Credential {
+            id: Uuid::new_v4(),
+            name: "pve".into(),
+            username: id.into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new(secret),
+            },
+        }
+    }
+
+    /// A host at 127.0.0.1:`port` with one Proxmox connection.
+    fn add_pve(core: &HaloCore, port: u16, credential: Option<Credential>) -> (Uuid, Uuid) {
+        core.write(move |repo, tree, creds, now| {
+            let mut node = Node::new_host("pve", None, "a", "127.0.0.1");
+            let host = node.as_host_mut().unwrap();
+            if let Some(c) = credential {
+                repo.save_credential(&c, now).unwrap();
+                host.credential = CredRef::Saved(c.id);
+                creds.insert(c.id, c);
+            }
+            let mut ep = Endpoint::new(ProtocolSettings::new_default(Protocol::Proxmox));
+            ep.port = Inheritable::Value(port);
+            let endpoint = host.add_endpoint(ep);
+            repo.save_node(&node, now).unwrap();
+            let ids = (node.id, endpoint);
+            tree.upsert(node);
+            Ok((ids, ChangeSet::default()))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_resolved_credential_is_the_token() {
+        let (_d, core) = unlocked_test_core();
+        let (host, endpoint) = add_pve(&core, 8006, Some(token("halo@pve!test", "s3cret")));
+        let target = core
+            .read(|tree, creds| resolve_proxmox(tree, creds, host, endpoint))
+            .unwrap();
+        let t = target.token.unwrap();
+        assert_eq!(
+            (t.id.as_str(), t.secret.as_str()),
+            ("halo@pve!test", "s3cret")
+        );
+        assert_eq!((target.port, target.host.as_str()), (8006, "127.0.0.1"));
+        assert!(target.guest.is_none());
+        let (_, bare) = add_pve(&core, 8006, None);
+        let host = core
+            .read(|tree, _| Ok(host_of(tree, bare).unwrap()))
+            .unwrap();
+        let target = core
+            .read(|tree, creds| resolve_proxmox(tree, creds, host, bare))
+            .unwrap();
+        assert!(target.token.is_none());
+    }
+
+    #[test]
+    fn power_actions_map_one_to_one() {
+        use hs::PowerAction as P;
+        assert_eq!(P::from(PowerActionRecord::Start), P::Start);
+        assert_eq!(P::from(PowerActionRecord::Reboot), P::Reboot);
+        assert_eq!(P::from(PowerActionRecord::Shutdown), P::Shutdown);
+        assert_eq!(P::from(PowerActionRecord::Reset), P::Reset);
+        assert_eq!(P::from(PowerActionRecord::Stop), P::Stop);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_token_the_list_says_so_before_any_network() {
+        let (_d, core) = unlocked_test_core();
+        let (_, endpoint) = add_pve(&core, 1, None);
+        let err = core
+            .clone()
+            .list_proxmox_guests(endpoint.to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(err, ProxmoxListError::NoGuestToken);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_certificate_is_offered_then_pinned_and_the_list_works() {
+        let server = TestPveServer::start(Script::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let (_, endpoint) = add_pve(
+            &core,
+            server.port(),
+            Some(token("halo@pve!test", "halo-test-secret")),
+        );
+        let id = endpoint.to_string();
+        let ProxmoxListError::Untrusted { certificate } = core
+            .clone()
+            .list_proxmox_guests(id.clone())
+            .await
+            .unwrap_err()
+        else {
+            panic!("expected Untrusted");
+        };
+        assert_eq!(certificate.sha256, server.certificate_fingerprint());
+        assert_eq!(certificate.port, server.port());
+        assert!(
+            server.requests().is_empty(),
+            "nothing is sent to an untrusted server"
+        );
+
+        // Only the certificate this core saw can be pinned.
+        let err = core
+            .trust_proxmox_certificate(id.clone(), "00:11".into())
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Invalid);
+        assert!(core
+            .with_repo(|repo, now| repo
+                .find_pinned_cert("127.0.0.1", server.port(), now)
+                .map_err(HaloError::from_repo))
+            .unwrap()
+            .is_none());
+
+        core.trust_proxmox_certificate(id.clone(), certificate.sha256.clone())
+            .unwrap();
+        let guests = core.clone().list_proxmox_guests(id.clone()).await.unwrap();
+        let web = guests.iter().find(|g| g.vmid == 100).unwrap();
+        assert_eq!(
+            (web.node.as_str(), web.kind, web.name.as_deref(), web.state),
+            (
+                "pve1",
+                GuestKindRecord::Qemu,
+                Some("web-01"),
+                GuestPower::Running
+            )
+        );
+        let db = guests.iter().find(|g| g.vmid == 101).unwrap();
+        assert_eq!(db.state, GuestPower::Stopped);
+        let ct = guests.iter().find(|g| g.vmid == 200).unwrap();
+        assert_eq!(ct.kind, GuestKindRecord::Lxc);
+        assert_eq!(guests.len(), 3, "templates are left out");
+
+        // The pin is Proxmox's and survives: a rotated certificate is a change.
+        server.rotate_cert();
+        let ProxmoxListError::CertificateChanged {
+            certificate: new,
+            old_sha256,
+            ..
+        } = core.clone().list_proxmox_guests(id).await.unwrap_err()
+        else {
+            panic!("expected CertificateChanged");
+        };
+        assert_eq!(old_sha256, certificate.sha256);
+        assert_eq!(new.sha256, server.certificate_fingerprint());
+        assert_ne!(new.sha256, old_sha256);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn token_and_privilege_failures_and_a_closed_port_have_their_own_errors() {
+        let server = TestPveServer::start(Script::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let (_, wrong) = add_pve(&core, server.port(), Some(token("halo@pve!test", "nope")));
+        let id = wrong.to_string();
+        let ProxmoxListError::Untrusted { certificate } = core
+            .clone()
+            .list_proxmox_guests(id.clone())
+            .await
+            .unwrap_err()
+        else {
+            panic!("expected Untrusted");
+        };
+        core.trust_proxmox_certificate(id.clone(), certificate.sha256)
+            .unwrap();
+        assert_eq!(
+            core.clone().list_proxmox_guests(id).await.unwrap_err(),
+            ProxmoxListError::TokenRejected
+        );
+
+        // A token without rights to list is told so, in Proxmox's words.
+        server.update_script(|s| s.fail.push((Step::Resources, 403)));
+        let (_, right) = add_pve(
+            &core,
+            server.port(),
+            Some(token("halo@pve!test", "halo-test-secret")),
+        );
+        let ProxmoxListError::Forbidden { message } = core
+            .clone()
+            .list_proxmox_guests(right.to_string())
+            .await
+            .unwrap_err()
+        else {
+            panic!("expected Forbidden");
+        };
+        assert!(!message.is_empty());
+
+        // The pin is per host and port, so a refused port is a network error
+        // before any certificate is seen.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (_, refused) = add_pve(
+            &core,
+            closed,
+            Some(token("halo@pve!test", "halo-test-secret")),
+        );
+        assert_eq!(
+            core.clone()
+                .list_proxmox_guests(refused.to_string())
+                .await
+                .unwrap_err(),
+            ProxmoxListError::Network {
+                kind: NetworkKind::Refused
+            }
+        );
+    }
+
+    #[test]
+    fn trusting_needs_a_certificate_this_core_has_seen() {
+        let (_d, core) = unlocked_test_core();
+        let (_, endpoint) = add_pve(&core, 8006, Some(token("a@pve!t", "s")));
+        let err = core
+            .trust_proxmox_certificate(endpoint.to_string(), "AA".into())
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Invalid);
+    }
+
+    fn choose_guest(core: &HaloCore, host: Uuid, endpoint: Uuid, vmid: u32) {
+        core.set_proxmox_guest(
+            host.to_string(),
+            endpoint.to_string(),
+            Some(crate::inspector::ProxmoxGuestRecord {
+                node: "pve1".into(),
+                vmid,
+                kind: GuestKindRecord::Qemu,
+                name: None,
+            }),
+        )
+        .unwrap();
+    }
+
+    fn view() -> GraphicalOpen {
+        GraphicalOpen {
+            width: 640,
+            height: 480,
+            scale_percent: 100,
+            keyboard_layout: "en-US".into(),
+            phone: false,
+        }
+    }
+
+    /// The next event `pick` wants, within 10 s; others are skipped.
+    async fn until<T>(s: &GraphicalSession, mut pick: impl FnMut(SessionEvent) -> Option<T>) -> T {
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(10), s.next_event())
+                .await
+                .expect("an event in time");
+            if let Some(found) = pick(e) {
+                return found;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxmox_console_opens_pins_its_certificate_and_follows_power() {
+        let server = TestPveServer::start(Script::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let (host, endpoint) = add_pve(
+            &core,
+            server.port(),
+            Some(token("halo@pve!test", "halo-test-secret")),
+        );
+        choose_guest(&core, host, endpoint, 100);
+        let s = core
+            .clone()
+            .open_graphical(endpoint.to_string(), view())
+            .unwrap();
+
+        let (prompt_id, sha256) = until(&s, |e| match e {
+            SessionEvent::CertificatePrompt {
+                prompt_id, sha256, ..
+            } => Some((prompt_id, sha256)),
+            _ => None,
+        })
+        .await;
+        assert_eq!(sha256, server.certificate_fingerprint());
+        s.answer_trust(prompt_id, true);
+        until(&s, |e| {
+            matches!(
+                e,
+                SessionEvent::State {
+                    state: SessionState::Connected
+                }
+            )
+            .then_some(())
+        })
+        .await;
+        let pin = find_pin(&core, "127.0.0.1", server.port())
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin.sha256, server.certificate_fingerprint());
+
+        s.power(PowerActionRecord::Shutdown);
+        until(&s, |e| {
+            matches!(
+                e,
+                SessionEvent::State {
+                    state: SessionState::GuestOff
+                }
+            )
+            .then_some(())
+        })
+        .await;
+        assert_eq!(
+            server.power(100),
+            Some(halo_proxmox_testserver::Power::Stopped)
+        );
+        s.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_typed_token_is_saved_as_the_connections_credential() {
+        let server = TestPveServer::start(Script::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let (host, endpoint) = add_pve(&core, server.port(), None);
+        choose_guest(&core, host, endpoint, 100);
+        let s = core
+            .clone()
+            .open_graphical(endpoint.to_string(), view())
+            .unwrap();
+        let prompt_id = until(&s, |e| match e {
+            SessionEvent::CertificatePrompt { prompt_id, .. } => Some(prompt_id),
+            _ => None,
+        })
+        .await;
+        s.answer_trust(prompt_id, true);
+        let (prompt_id, kind) = until(&s, |e| match e {
+            SessionEvent::CredentialPrompt {
+                prompt_id, kind, ..
+            } => Some((prompt_id, kind)),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            kind,
+            crate::session::CredentialPromptKind::ApiToken { id_hint: None }
+        );
+        s.answer_credential(
+            prompt_id,
+            Some(crate::session::CredentialAnswer {
+                username: "halo@pve!test".into(),
+                secret: "halo-test-secret".into(),
+                save: true,
+            }),
+        );
+        until(&s, |e| {
+            matches!(
+                e,
+                SessionEvent::State {
+                    state: SessionState::Connected
+                }
+            )
+            .then_some(())
+        })
+        .await;
+        core.read(|tree, creds| {
+            let target = resolve_proxmox(tree, creds, host, endpoint)?;
+            let t = target.token.expect("the token was saved");
+            assert_eq!(
+                (t.id.as_str(), t.secret.as_str()),
+                ("halo@pve!test", "halo-test-secret")
+            );
+            Ok(())
+        })
+        .unwrap();
+        s.close();
+    }
+}
