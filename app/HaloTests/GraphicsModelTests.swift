@@ -271,6 +271,57 @@ final class GraphicsModelTests: XCTestCase {
                        [false, false, true, true])
     }
 
+    /// The picker searches names, IDs and nodes, and lists by ID.
+    func testThePickerSearchesAndSorts() {
+        let guests = [
+            GuestSummaryRecord(node: "pve1", vmid: 200, kind: .lxc, name: "dns", state: .running),
+            GuestSummaryRecord(node: "pve1", vmid: 101, kind: .qemu, name: "db-01", state: .stopped),
+            GuestSummaryRecord(node: "pve2", vmid: 100, kind: .qemu, name: "web-01", state: .running),
+        ]
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: "").map(\.vmid), [100, 101, 200])
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: " DB ").map(\.vmid), [101])
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: "pve2").map(\.vmid), [100])
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: "CT 200").map(\.vmid), [200])
+        XCTAssertEqual(GuestSummaryRecord.listed(guests, matching: "10").map(\.vmid), [100, 101])
+        XCTAssertEqual(guests[0].record, ProxmoxGuestRecord(node: "pve1", vmid: 200, kind: .lxc, name: "dns"))
+    }
+
+    /// What the picker says for each error, and the certificate it asks about.
+    func testThePickerExplainsWhyItHasNoGuests() {
+        XCTAssertEqual(ProxmoxListError.TokenRejected.explanation(host: "pve"),
+                       "The API token was rejected. Check the token ID and secret in its credential.")
+        XCTAssertEqual(ProxmoxListError.Forbidden(message: "Permission check failed").explanation(host: "pve"),
+                       "The token can't list guests (it needs VM.Audit). Proxmox said \u{201C}Permission check failed\u{201D}")
+        XCTAssertEqual(ProxmoxListError.Network(kind: .refused).explanation(host: "pve"), "pve refused the connection.")
+        XCTAssertEqual(ProxmoxListError.Other(message: "Proxmox couldn't find that.").explanation(host: "pve"),
+                       "Proxmox couldn't find that.")
+        XCTAssertTrue(ProxmoxListError.NoGuestToken.offersHelp)
+        XCTAssertFalse(ProxmoxListError.Network(kind: .dns).offersHelp)
+        XCTAssertNil(ProxmoxListError.TokenRejected.certificate)
+
+        let cert = ServerCertificate(host: "pve.home.arpa", port: 8006, sha256: "AB:CD", subject: "CN=pve1",
+                                     issuer: "CN=Proxmox", notBeforeMs: 0, notAfterMs: 1_000,
+                                     trustedBySystem: false, nameMatches: false)
+        let new = try! XCTUnwrap(ProxmoxListError.Untrusted(certificate: cert).certificate)
+        XCTAssertEqual(new.kind, .new)
+        XCTAssertEqual(new.server, .proxmox)
+        XCTAssertEqual(new.sha256, "AB:CD")
+        let changed = try! XCTUnwrap(ProxmoxListError.CertificateChanged(certificate: cert, oldSha256: "EF",
+                                                                         oldNotAfterMs: 5).certificate)
+        XCTAssertEqual(changed.kind, .changed(oldSha256: "EF", oldNotAfterMs: 5))
+    }
+
+    /// Advanced's typed fields name a guest only when complete, and keep a matching name.
+    func testATypedGuest() {
+        let saved = ProxmoxGuestRecord(node: "pve1", vmid: 100, kind: .qemu, name: "web-01")
+        XCTAssertEqual(ProxmoxGuestRecord.typed(node: " pve1 ", vmid: "100", kind: .qemu, keeping: saved), saved)
+        XCTAssertEqual(ProxmoxGuestRecord.typed(node: "pve1", vmid: "101", kind: .qemu, keeping: saved),
+                       ProxmoxGuestRecord(node: "pve1", vmid: 101, kind: .qemu, name: nil))
+        XCTAssertNil(ProxmoxGuestRecord.typed(node: "", vmid: "100", kind: .qemu, keeping: nil))
+        XCTAssertNil(ProxmoxGuestRecord.typed(node: "pve1", vmid: "0", kind: .qemu, keeping: nil))
+        XCTAssertNil(ProxmoxGuestRecord.typed(node: "pve1", vmid: "web", kind: .lxc, keeping: nil))
+    }
+
     func testDisplayScalingIdsAndTitles() {
         XCTAssertEqual(DisplayScaling.menu.map(\.title),
                        ["Auto", "100%", "125%", "150%", "200%", "300%", "Low resolution"])

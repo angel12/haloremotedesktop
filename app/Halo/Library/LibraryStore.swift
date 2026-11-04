@@ -224,6 +224,23 @@ final class LibraryStore {
         perform { try core.setDefaultEndpoint(host: host, endpoint: endpoint) }
     }
 
+    /// Chooses (or with nil clears) the guest a Proxmox connection opens.
+    @discardableResult
+    func setProxmoxGuest(host: String, endpoint: String, guest: ProxmoxGuestRecord?) -> Bool {
+        perform { try core.setProxmoxGuest(host: host, endpoint: endpoint, guest: guest) } != nil
+    }
+
+    /// The guests of a Proxmox connection's server, for the picker. Throws
+    /// `ProxmoxListError` for what the picker answers itself.
+    func proxmoxGuests(endpoint: String) async throws -> [GuestSummaryRecord] {
+        try await core.listProxmoxGuests(endpointId: endpoint)
+    }
+
+    /// Pins the certificate the picker was just shown, if it's still the one the server presented.
+    func trustProxmoxCertificate(endpoint: String, sha256: String) -> Bool {
+        perform { try core.trustProxmoxCertificate(endpointId: endpoint, sha256: sha256) } != nil
+    }
+
     func setField(_ target: Target, key: String, input: FieldInput) {
         perform { try core.setField(target: target, key: key, value: input) }
     }

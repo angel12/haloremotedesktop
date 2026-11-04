@@ -107,44 +107,7 @@ struct CertificatePromptView: View {
     var body: some View {
         let wording = details.wording(now: .now)
         Form {
-            Section {
-                if details.isChanged {
-                    Label(wording.headline, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .font(.headline)
-                } else {
-                    Text(wording.headline)
-                }
-                if let warning = wording.warning {
-                    Text(warning).accessibilityIdentifier("certificateWarning")
-                }
-            }
-            Section("Certificate") {
-                LabeledContent("Server", value: wording.server)
-                LabeledContent("Issued to", value: details.subject)
-                LabeledContent("Issued by", value: details.issuer)
-                LabeledContent("Valid", value: wording.validity)
-                LabeledContent("Fingerprint") {
-                    Text(details.sha256).font(.caption.monospaced()).textSelection(.enabled)
-                        .accessibilityIdentifier("certificateFingerprint")
-                }
-                Label(wording.authority, systemImage: details.trustedBySystem ? "checkmark.seal" : "seal")
-                    .accessibilityIdentifier("certificateAuthority")
-                if let name = wording.name {
-                    Text(name).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-            if let previous = wording.previous {
-                Section("Previous certificate") {
-                    LabeledContent("Fingerprint") {
-                        Text(previous).font(.caption.monospaced()).textSelection(.enabled)
-                            .accessibilityIdentifier("certificatePrevious")
-                    }
-                    if let expiry = wording.previousExpiry {
-                        LabeledContent("Valid until", value: expiry)
-                    }
-                }
-            }
+            CertificateSections(details: details, wording: wording)
         }
         .navigationTitle(wording.title)
         .background {
@@ -166,6 +129,54 @@ struct CertificatePromptView: View {
             ToolbarItem(placement: details.isChanged ? .destructiveAction : .confirmationAction) {
                 Button("Connect", role: details.isChanged ? .destructive : nil) { tab.answerTrust(true) }
                     .accessibilityIdentifier("certificateConnect")
+            }
+        }
+    }
+}
+
+/// A certificate's headline, warning, details and previous fingerprint: the
+/// certificate prompt's sections, and the guest picker's when it asks.
+struct CertificateSections: View {
+    let details: CertificateDetails
+    let wording: CertificateWording
+
+    var body: some View {
+        Section {
+            if details.isChanged {
+                Label(wording.headline, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .font(.headline)
+            } else {
+                Text(wording.headline)
+            }
+            if let warning = wording.warning {
+                Text(warning).accessibilityIdentifier("certificateWarning")
+            }
+        }
+        Section("Certificate") {
+            LabeledContent("Server", value: wording.server)
+            LabeledContent("Issued to", value: details.subject)
+            LabeledContent("Issued by", value: details.issuer)
+            LabeledContent("Valid", value: wording.validity)
+            LabeledContent("Fingerprint") {
+                Text(details.sha256).font(.caption.monospaced()).textSelection(.enabled)
+                    .accessibilityIdentifier("certificateFingerprint")
+            }
+            Label(wording.authority, systemImage: details.trustedBySystem ? "checkmark.seal" : "seal")
+                .accessibilityIdentifier("certificateAuthority")
+            if let name = wording.name {
+                Text(name).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        if let previous = wording.previous {
+            Section("Previous certificate") {
+                LabeledContent("Fingerprint") {
+                    Text(previous).font(.caption.monospaced()).textSelection(.enabled)
+                        .accessibilityIdentifier("certificatePrevious")
+                }
+                if let expiry = wording.previousExpiry {
+                    LabeledContent("Valid until", value: expiry)
+                }
             }
         }
     }
