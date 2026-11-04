@@ -171,9 +171,9 @@ async fn main() {
         ));
         log(format!(
             "ServerInit: {}x{} {:?}, flags {:?}",
-            init.width, init.height, init.name, init.flags
+            init.width, init.height, init.field.name, init.field.flags
         ));
-        let takes = |kind: u8| match init.accepts(kind) {
+        let takes = |kind: u8| match init.field.accepts(kind) {
             Some(true) => "yes",
             Some(false) => "no",
             None => "unknown (no extended ServerInit)",
@@ -289,9 +289,7 @@ async fn write_loop(
 ) -> std::io::Result<()> {
     if opts.apple889 {
         // In this order, before anything else (Apple's viewer's prelude).
-        let mut prelude = apple::viewer_info().to_vec();
-        prelude.extend(apple::set_mode_control());
-        prelude.extend(apple::auto_pasteboard_start());
+        let prelude = apple::prelude();
         wr.write_all(&prelude).await?;
         log("sent ViewerInfo, SetMode(control) and AutoPasteboard(start)".into());
     }
@@ -344,7 +342,7 @@ async fn send_cut_text(
         log(format!(
             "sent Apple pasteboard (0x1f) {text:?}: paste on the remote to check"
         ));
-        return wr.write_all(&apple::send_text(1, text)).await;
+        return wr.write_all(&apple::pasteboard(1, text)).await;
     }
     let utf8 = opts.utf8;
     let msg = if utf8 {
@@ -721,7 +719,7 @@ mod tests {
     #[tokio::test]
     async fn a_pasteboard_change_is_fetched_and_its_text_printed() {
         let mut wire = vec![apple::MISC_STATUS, 0, 0, 4, 0, 1, 0, 2];
-        wire.extend(apple::send_text(1, "from the Mac"));
+        wire.extend(apple::pasteboard(1, "from the Mac"));
         let (ours, mut theirs) = tokio::io::duplex(4096);
         theirs.write_all(&wire).await.unwrap();
         drop(theirs);
