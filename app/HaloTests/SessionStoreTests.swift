@@ -673,6 +673,123 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertFalse(tab.readsAudio)
     }
 
+    /// A Proxmox connection with test-pved's token, saved on the connection.
+    private func proxmoxComputer(in f: Fixture, token: Bool = true) throws -> (NodeRow, EndpointRow) {
+        let (host, endpoint) = try computer("pved", port: 8007, protocol: .proxmox, in: f)
+        if token {
+            XCTAssertTrue(f.library.createCredential(CredentialInput(
+                name: "pved", username: "halo@pve!test", domain: nil,
+                secret: .password(password: "halo-test-secret"))))
+            let id = try XCTUnwrap(f.library.credentials.first { $0.name == "pved" }?.id)
+            f.library.setCredential(.endpoint(host: host.id, endpoint: endpoint.id), choice: .saved(id: id))
+        }
+        return (host, endpoint)
+    }
+
+    /// End to end against `test-pved` (locally run
+    /// `cargo run -p halo-proxmox-testserver --bin test-pved`; CI starts it from Plan G1):
+    /// the picker asks about the certificate, lists the guests and saves one;
+    /// its console draws the test pattern; Stop leaves the off screen and
+    /// Start brings the console back. Skipped when it isn't running.
+    func testProxmoxPickerConsoleAndPower() async throws {
+        try XCTSkipUnless(TestServer.pvedIsRunning, "test-pved isn't listening on 127.0.0.1:8007")
+        let f = try await fixture()
+        let (host, endpoint) = try proxmoxComputer(in: f)
+
+        let picker = GuestPickerModel(endpointId: endpoint.id)
+        await picker.load(f.library)
+        guard case .failed(let error) = picker.phase, let certificate = error.certificate else {
+            return XCTFail("expected a certificate to trust, got \(picker.phase)")
+        }
+        XCTAssertEqual(certificate.kind, .new)
+        XCTAssertEqual(certificate.server, .proxmox)
+        await picker.trust(certificate, library: f.library)
+        XCTAssertEqual(picker.shown.map(\.vmid), [100, 101, 200])
+        XCTAssertEqual(picker.shown.map(\.name), ["web-01", "db-01", "dns"])
+        XCTAssertEqual(picker.shown.map(\.kind), [.qemu, .qemu, .lxc])
+        let web = try XCTUnwrap(picker.shown.first)
+        XCTAssertTrue(f.library.setProxmoxGuest(host: host.id, endpoint: endpoint.id, guest: web.record))
+
+        let before = TestServer.pvedLog()
+        f.sessions.layoutWait = .milliseconds(10)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+        let graphics = try XCTUnwrap(tab.graphics)
+        try XCTSkipUnless(graphics.canDraw, "no Metal device")
+        // The picker pinned the certificate and the token is saved: no prompts.
+        await waitUntil { tab.phase == .connected }
+        XCTAssertEqual(tab.phase, .connected)
+        XCTAssertNil(tab.prompt)
+        XCTAssertEqual(tab.guestName, "web-01")
+        await waitUntil { tab.guestStatus?.state == .running }
+        XCTAssertEqual(tab.guestStatus?.state, .running)
+        let drawn = await drawsThePattern(graphics)
+        XCTAssertTrue(drawn, "the console draws the test pattern")
+
+        tab.power(.stop)
+        await waitUntil(30) { tab.phase == .guestOff }
+        XCTAssertEqual(tab.phase, .guestOff)
+        XCTAssertTrue(tab.isGuestOff)
+        tab.power(.start)
+        XCTAssertTrue(tab.starting)
+        await waitUntil(30) { tab.phase == .connected }
+        XCTAssertEqual(tab.phase, .connected)
+        XCTAssertFalse(tab.starting)
+
+        let log = TestServer.pvedLog()
+        func added(_ prefix: String) -> Int {
+            TestServer.lines(in: log, startingWith: prefix) - TestServer.lines(in: before, startingWith: prefix)
+        }
+        XCTAssertEqual(added("POST /nodes/pve1/qemu/100/status/stop 200 halo@pve!test"), 1)
+        XCTAssertEqual(added("POST /nodes/pve1/qemu/100/status/start 200 halo@pve!test"), 1)
+        f.sessions.close(tab)
+    }
+
+    /// A stopped guest asks before it's started; the token is asked for when
+    /// none is saved, and the session's certificate prompt says "server".
+    func testProxmoxAsksForTheCertificateTokenAndStart() async throws {
+        try XCTSkipUnless(TestServer.pvedIsRunning, "test-pved isn't listening on 127.0.0.1:8007")
+        let f = try await fixture()
+        let (host, endpoint) = try proxmoxComputer(in: f, token: false)
+        let db = ProxmoxGuestRecord(node: "pve1", vmid: 101, kind: .qemu, name: "db-01")
+        XCTAssertTrue(f.library.setProxmoxGuest(host: host.id, endpoint: endpoint.id, guest: db))
+        f.sessions.layoutWait = .milliseconds(10)
+        f.sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(f.sessions.selected)
+
+        await waitUntil { if case .certificate? = tab.prompt { true } else { false } }
+        guard case .certificate(_, let details)? = tab.prompt else {
+            return XCTFail("expected a certificate prompt, got \(String(describing: tab.prompt))")
+        }
+        XCTAssertEqual(details.server, .proxmox)
+        XCTAssertEqual(details.wording(now: .now).title, "Trust This Server?")
+        tab.answerTrust(true)
+        await waitUntil { if case .credential? = tab.prompt { true } else { false } }
+        guard case .credential(_, let kind, _, _, _, _)? = tab.prompt else { return XCTFail("no token prompt") }
+        XCTAssertEqual(kind, .apiToken(idHint: nil))
+        tab.answerCredential(CredentialAnswer(username: "halo@pve!test", secret: "halo-test-secret", save: false))
+        await waitUntil { if case .startGuest? = tab.prompt { true } else { false } }
+        XCTAssertEqual(tab.prompt, .startGuest(promptId: tab.prompt?.id ?? 0, name: "db-01"))
+        tab.answerTrust(false)
+        await waitUntil { tab.phase == .notConnected }
+        XCTAssertEqual(tab.phase, .notConnected, "Cancel leaves a tab that can connect again")
+
+        // Again: the certificate is pinned now, the token isn't saved, and Start starts db-01.
+        f.sessions.connect(tab, library: f.library)
+        await waitUntil { if case .credential? = tab.prompt { true } else { false } }
+        tab.answerCredential(CredentialAnswer(username: "halo@pve!test", secret: "halo-test-secret", save: false))
+        await waitUntil { if case .startGuest? = tab.prompt { true } else { false } }
+        tab.answerTrust(true)
+        await waitUntil(30) { tab.phase == .connected }
+        XCTAssertEqual(tab.phase, .connected)
+
+        // Leave db-01 stopped for the next run.
+        tab.power(.stop)
+        await waitUntil(30) { tab.phase == .guestOff }
+        XCTAssertEqual(tab.phase, .guestOff)
+        f.sessions.close(tab)
+    }
+
     /// Ticks the tab's controller until the renderer draws the test pattern at
     /// the current desktop size, 1:1.
     private func drawsThePattern(_ graphics: GraphicalController) async -> Bool {
