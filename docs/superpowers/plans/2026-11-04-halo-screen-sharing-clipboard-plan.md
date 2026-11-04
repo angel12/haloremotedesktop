@@ -2783,6 +2783,7 @@ cargo run -p halo-proto-vnc --example clipboard_probe -- --apple889 | tee probe-
   - **Shortcuts:** an Option shortcut (Option-click, or Option-letter for a special character) and a Command shortcut (⌘C/⌘V, ⌘Tab).
   - **Scrolling:** trackpad scrolling vertically and horizontally. Direction and speed should match local scrolling. If the axes are swapped or inverted, note it: the scroll message's layout comes from remotex's measurements.
   - **Reconnect:** drop the network briefly; after the reconnect, the clipboard still works.
+  - **Long session:** stay connected for at least 30 minutes through display sleep and wake, a screen lock and unlock, and fast user switching; the clipboard still works afterwards.
   - **Wrong password:** gives the usual sign-in failure and a re-prompt.
 
 ## Spec coverage

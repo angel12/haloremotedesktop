@@ -747,7 +747,7 @@ async fn read_pasteboard(cx: &mut ReadCtx) -> Result<(), VncError> {
     // Inflating can take a while: off the async runtime.
     let text = tokio::task::spawn_blocking(move || {
         let archive = apple::inflate(&compressed, size as usize).ok()?;
-        apple::first_text(&apple::parse_archive(&archive).ok()?)
+        apple::first_text_in(&archive)
     })
     .await
     .ok()

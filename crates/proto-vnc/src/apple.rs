@@ -96,6 +96,12 @@ pub fn name_field(flags: u32, accepted: &[u8], name: &str) -> Vec<u8> {
 /// application 2 (Screen Sharing) version 6.1.0, macOS 26.6.2, and a 32-byte
 /// bitmap of the server messages the viewer handles. Bit 20 (MiscStatus) is
 /// what lets the Mac send pasteboard notifications.
+///
+/// The bitmap claims server message types 0, 2, 3, 20, 21, 30, 31, 32, 35 and
+/// 81. Halo's reader handles only 0, 1, 2, 3, 20 (MiscStatus) and 31
+/// (pasteboard), so a Mac that sends one of the others ends the session with
+/// "message type N". The bitmap is kept as Apple sends it, because narrowing
+/// it is untested against a real Mac.
 pub fn viewer_info() -> [u8; 66] {
     let mut msg = [0u8; 66];
     msg[0] = VIEWER_INFO;
@@ -220,7 +226,9 @@ pub fn inflate(compressed: &[u8], size: usize) -> Result<Vec<u8>, String> {
         if out.len() > limit {
             return Err(format!("archive inflates past its {limit} bytes"));
         }
-        if z.total_in() as usize == compressed.len() || out.len() == before {
+        if z.total_in() as usize == compressed.len()
+            || (out.len() == before && z.total_in() as usize == read)
+        {
             break;
         }
     }
@@ -285,6 +293,42 @@ pub fn parse_archive(bytes: &[u8]) -> Result<Vec<Vec<Flavor>>, String> {
 /// The first item's UTF-8 text, if it has any.
 pub fn first_text(items: &[Vec<Flavor>]) -> Option<String> {
     items.first()?.iter().find_map(Flavor::text)
+}
+
+/// The first item's UTF-8 text, read straight from the archive's bytes. It
+/// walks only the first item, by offsets, and allocates only the text, so an
+/// archive of millions of empty flavors or tags costs no memory; each step
+/// consumes bytes or ends the scan. `None` for no text, or an archive that is
+/// empty, cut short or malformed.
+pub fn first_text_in(archive: &[u8]) -> Option<String> {
+    let mut at = 0usize;
+    let u32_at = |at: &mut usize| -> Option<u32> {
+        let end = at.checked_add(4)?;
+        let b = archive.get(*at..end)?;
+        *at = end;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let counted = |at: &mut usize| -> Option<&[u8]> {
+        let n = u32_at(at)? as usize;
+        let end = at.checked_add(n)?;
+        let b = archive.get(*at..end)?;
+        *at = end;
+        Some(b)
+    };
+    let flavors = u32_at(&mut at)?;
+    for _ in 0..flavors {
+        let name = counted(&mut at)?;
+        u32_at(&mut at)?; // reserved
+        for _ in 0..u32_at(&mut at)? {
+            counted(&mut at)?;
+            counted(&mut at)?;
+        }
+        let data = counted(&mut at)?;
+        if name == UTF8_TEXT.as_bytes() {
+            return Some(String::from_utf8_lossy(data).into_owned());
+        }
+    }
+    None
 }
 
 /// The pointer mask as this revision reads it: macOS button numbers, so
@@ -417,6 +461,65 @@ mod tests {
         assert_eq!(items[1][0].text().as_deref(), Some("second"));
         assert!(parse_archive(&a[..a.len() - 1]).is_err());
         assert!(parse_archive(&[0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff]).is_err());
+    }
+
+    #[test]
+    fn first_text_in_agrees_with_the_full_parse() {
+        let mut tagged = Vec::new();
+        let counted = |a: &mut Vec<u8>, b: &[u8]| {
+            a.extend((b.len() as u32).to_be_bytes());
+            a.extend(b);
+        };
+        tagged.extend(2u32.to_be_bytes());
+        counted(&mut tagged, b"public.rtf");
+        tagged.extend(0u32.to_be_bytes());
+        tagged.extend(1u32.to_be_bytes());
+        counted(&mut tagged, b"k");
+        counted(&mut tagged, b"v");
+        counted(&mut tagged, b"{\\rtf1}");
+        counted(&mut tagged, b"public.html");
+        tagged.extend([0; 8]);
+        counted(&mut tagged, b"");
+        tagged.extend(archive_text("second"));
+        // The same flavors with the text first, after a tagged one.
+        let mut texty = Vec::new();
+        texty.extend(2u32.to_be_bytes());
+        counted(&mut texty, b"public.rtf");
+        texty.extend(0u32.to_be_bytes());
+        texty.extend(1u32.to_be_bytes());
+        counted(&mut texty, b"k");
+        counted(&mut texty, b"v");
+        counted(&mut texty, b"x");
+        counted(&mut texty, UTF8_TEXT.as_bytes());
+        texty.extend([0; 8]);
+        counted(&mut texty, "héllo".as_bytes());
+        for a in [archive_text("copied ☕"), archive_text(""), tagged, texty] {
+            let full = first_text(&parse_archive(&a).unwrap());
+            assert_eq!(first_text_in(&a), full);
+        }
+        assert_eq!(first_text_in(&archive_text("hi")).as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn first_text_in_survives_truncated_and_hostile_archives() {
+        assert_eq!(first_text_in(&[]), None);
+        let a = archive_text("some text");
+        for n in 0..a.len() {
+            assert_eq!(first_text_in(&a[..n]), None, "cut at {n}");
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(first_text_in(&vec![0u8; 1 << 20]), None);
+        let mut huge = u32::MAX.to_be_bytes().to_vec();
+        huge.extend([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        huge.extend(u32::MAX.to_be_bytes());
+        assert_eq!(first_text_in(&huge), None);
+        // One flavor declaring u32::MAX tags.
+        let mut tags = 1u32.to_be_bytes().to_vec();
+        tags.extend([0, 0, 0, 1, b'a', 0, 0, 0, 0]);
+        tags.extend(u32::MAX.to_be_bytes());
+        tags.extend(vec![0u8; 4096]);
+        assert_eq!(first_text_in(&tags), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

@@ -362,6 +362,27 @@ async fn apples_messages_are_errors_on_3_8() {
 }
 
 #[tokio::test]
+async fn a_pasteboard_message_is_an_error_on_3_8() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        s.write_all(&apple::pasteboard(1, "hi")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert_eq!(
+        e,
+        VncEvent::Lost(VncError::Protocol("message type 31".into()))
+    );
+}
+
+#[tokio::test]
 async fn input_is_converted_on_apples_version() {
     let mac = TestVncServer::start(apple_server_config()).await;
     let fb = Arc::new(Framebuffer::new(1, 1));

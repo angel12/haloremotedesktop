@@ -168,6 +168,7 @@ The conversion lives in the writer, so `VncSessionWriter` keeps calling the same
   - Option and Command shortcuts;
   - trackpad scrolling vertically and horizontally;
   - a reconnect keeps the clipboard working;
+  - a session of at least 30 minutes that goes through display sleep and wake, a screen lock and unlock, and fast user switching, and stays connected with the clipboard working;
   - a wrong password gives the usual sign-in error.
 
 ## 10. Changes made while planning
@@ -178,3 +179,4 @@ The conversion lives in the writer, so `VncSessionWriter` keeps calling the same
 - **Compression.** Halo deflates at zlib's default level, not level 9. The Mac inflates any level.
 - **The test server behaves like a Mac.** On Apple's revision, a pasteboard the client sends is reported back with MiscStatus 2, after a heartbeat, as the Mac does. That lets the tests see the echo dropped. `VncLog` gains `versions`, `received`, `fetches` and `scrolls`.
 - **The UI tests are unchanged.** `test-vncd --apple` now speaks Apple's revision to a Mac-user connection. The UI tests check only Command, Tab, left clicks and clipboard text, which are the same on both revisions.
+- **The ViewerInfo bitmap claims server types Halo can't read.** It claims 0, 2, 3, 20, 21, 30, 31, 32, 35 and 81, and Halo's reader handles only 0, 1, 2, 3, 20 and 31. It is kept as measured from Apple's viewer, the only bytes proven to switch on the Mac's pasteboard; the long-session checklist item in §9 is where a problem would show.
