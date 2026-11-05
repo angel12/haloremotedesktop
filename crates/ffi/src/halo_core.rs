@@ -148,7 +148,14 @@ impl HaloCore {
         let phase = match store.meta_get(META_HEADER).map_err(HaloError::from_store)? {
             None => Phase::NoVault { store },
             Some(bytes) => Phase::Locked {
-                header: VaultHeader::from_json(&bytes).map_err(HaloError::from_vault)?,
+                header: VaultHeader::from_json(&bytes).map_err(|error| match error {
+                    VaultError::Malformed => HaloError::new(
+                        crate::error::ErrorKind::CorruptHeader,
+                        "The vault header is damaged. Restore a backup to recover it.",
+                        false,
+                    ),
+                    other => HaloError::from_vault(other),
+                })?,
                 store,
             },
         };

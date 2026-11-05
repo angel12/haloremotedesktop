@@ -371,7 +371,7 @@ impl VaultHeader {
     pub fn from_json(bytes: &[u8]) -> Result<Self, VaultError> {
         let header: Self = serde_json::from_slice(bytes).map_err(|_| VaultError::Malformed)?;
         if header.version != HEADER_VERSION {
-            return Err(VaultError::Malformed);
+            return Err(VaultError::UnsupportedHeaderVersion(header.version));
         }
         header.passphrase_kdf.validate()?;
         header.recovery_kdf.validate()?;
@@ -683,7 +683,7 @@ mod tests {
         h.version = 2;
         assert_eq!(
             VaultHeader::from_json(&h.to_json()).unwrap_err(),
-            VaultError::Malformed
+            VaultError::UnsupportedHeaderVersion(2)
         );
     }
 

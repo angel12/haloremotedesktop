@@ -78,6 +78,12 @@ final class CoreStore {
         phase = .failed(failure)
     }
 
+    var canRecoverFromBackup: Bool { recoveryConfig != nil }
+
+    static func recoveryIsAvailable(for error: Error) -> Bool {
+        (error as? HaloError)?.kind == .corruptHeader
+    }
+
     static func makeDefault() -> CoreStore {
         let config = LaunchConfig.current()
         do {
@@ -89,7 +95,7 @@ final class CoreStore {
             store.sessions?.startMemoryWarnings()
             return store
         } catch {
-            return CoreStore(failure: presentableMessage(error), recoveryConfig: config)
+            return CoreStore(failure: presentableMessage(error), recoveryConfig: recoveryIsAvailable(for: error) ? config : nil)
         }
     }
 

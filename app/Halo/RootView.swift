@@ -28,9 +28,14 @@ struct RootView: View {
                     ContentUnavailableView(
                         "Halo can't open its data",
                         systemImage: "exclamationmark.triangle",
-                        description: Text(recoveryError ?? message)
+                        description: Text(message)
                     )
-                    RestoreBackupButton(error: $recoveryError).disabled(store.busy)
+                    if let recoveryError { Text(recoveryError).foregroundStyle(.red) }
+                    if store.canRecoverFromBackup {
+                        RestoreBackupButton(error: $recoveryError).disabled(store.busy)
+                    } else {
+                        Text("Check access to the data folder and that Halo is up to date, then reopen Halo.")
+                    }
                 }
             }
             #if os(iOS)

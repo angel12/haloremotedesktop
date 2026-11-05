@@ -4,6 +4,8 @@ use halo_proto_ssh::KeyError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ErrorKind {
+    /// Malformed vault header at open; backup recovery is available.
+    CorruptHeader,
     WrongPassphrase,
     RecoveryKeyTypo,
     RecoveryKeyFormat,
@@ -118,6 +120,7 @@ impl HaloError {
             VaultError::Malformed
             | VaultError::Decrypt
             | VaultError::UnsupportedVersion(_)
+            | VaultError::UnsupportedHeaderVersion(_)
             | VaultError::WrongKeyId { .. } => (
                 K::Corrupt,
                 "The vault data is damaged or from a newer version of Halo.",

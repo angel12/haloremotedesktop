@@ -114,33 +114,37 @@ fn not_a_backup() -> HaloError {
     HaloError::invalid("That file isn't a Halo backup.")
 }
 
-impl HaloCore {
-    /// Rejects a path that is the live database or one of its sidecars.
-    pub(crate) fn reject_live_path(&self, path: &Path) -> Result<(), HaloError> {
-        let Some(target) = canonical(path) else {
-            return Ok(());
-        };
-        let Some(dir) = self.data_dir().canonicalize().ok() else {
-            return Ok(());
-        };
-        let live = ["halo.sqlite", "halo.sqlite-wal", "halo.sqlite-shm"];
-        if live.iter().any(|n| {
-            let live = dir.join(n);
-            if canonical(&live).as_ref() == Some(&target) {
-                return true;
-            }
-            #[cfg(unix)]
-            if let (Ok(a), Ok(b)) = (live.metadata(), target.metadata()) {
-                use std::os::unix::fs::MetadataExt;
-                return a.dev() == b.dev() && a.ino() == b.ino();
-            }
-            false
-        }) {
-            return Err(HaloError::invalid(
-                "Choose a different file; that one is Halo's own vault.",
-            ));
+/// Reject live database and sidecar aliases before reading or staging a backup.
+fn reject_live_path(data_dir: &Path, path: &Path) -> Result<(), HaloError> {
+    let Some(target) = canonical(path) else {
+        return Ok(());
+    };
+    let Some(dir) = data_dir.canonicalize().ok() else {
+        return Ok(());
+    };
+    let live = ["halo.sqlite", "halo.sqlite-wal", "halo.sqlite-shm"];
+    if live.iter().any(|n| {
+        let live = dir.join(n);
+        if canonical(&live).as_ref() == Some(&target) {
+            return true;
         }
-        Ok(())
+        #[cfg(unix)]
+        if let (Ok(a), Ok(b)) = (live.metadata(), target.metadata()) {
+            use std::os::unix::fs::MetadataExt;
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+        false
+    }) {
+        return Err(HaloError::invalid(
+            "Choose a different file; that one is Halo's own vault.",
+        ));
+    }
+    Ok(())
+}
+
+impl HaloCore {
+    pub(crate) fn reject_live_path(&self, path: &Path) -> Result<(), HaloError> {
+        reject_live_path(self.data_dir(), path)
     }
 
     pub(crate) fn snapshot_if_due_at(&self, now_ms: i64) -> Result<bool, HaloError> {
@@ -167,9 +171,12 @@ impl HaloCore {
 
 /// Repairs a vault whose header prevents opening HaloCore. No core or other
 /// database user may be alive for this directory. Preserves the damaged database.
+/// The caller must obtain replacement consent: validation is structural and does
+/// not prove possession of the backup's passphrase or Recovery Key.
 #[uniffi::export]
 pub fn recover_backup(data_dir: String, path: String) -> Result<(), HaloError> {
     let dir = Path::new(&data_dir);
+    reject_live_path(dir, Path::new(&path))?;
     let staged =
         halo_core_store::Store::prepare_restore(Path::new(&path)).map_err(HaloError::from_store)?;
     let header = staged
@@ -213,6 +220,8 @@ impl HaloCore {
 
     /// Replaces the vault with the backup at `path` and leaves it locked.
     /// An existing vault is snapshotted first (`*-pre-restore`).
+    /// Callers must confirm replacement and warn that the backup's credentials
+    /// are required. Structural validation does not verify those credentials.
     pub fn restore_backup(&self, path: String) -> Result<(), HaloError> {
         let source = Path::new(&path);
         self.reject_live_path(source)?;
@@ -282,6 +291,127 @@ mod tests {
 
     fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
         r.err().expect("expected an error").kind()
+    }
+
+    #[test]
+    fn invalid_backups_preserve_live_bytes_cache_and_existing_snapshot() {
+        for bad in ["empty", "truncated", "random", "schema", "header"] {
+            let (d, c) = unlocked_test_core();
+            c.create_folder(None, "Keep".into(), Position::End).unwrap();
+            c.snapshot_if_due_at(T0).unwrap();
+            let snapshots = c.list_snapshots().unwrap();
+            let saved = std::fs::read(&snapshots[0].path).unwrap();
+            let source = d.path().join("bad.sqlite");
+            c.export_backup(source.to_str().unwrap().into()).unwrap();
+            match bad {
+                "empty" => std::fs::write(&source, []).unwrap(),
+                "truncated" => {
+                    let bytes = std::fs::read(&source).unwrap();
+                    std::fs::write(&source, &bytes[..100]).unwrap();
+                }
+                "random" => std::fs::write(&source, [0xa5; 4096]).unwrap(),
+                "schema" => {
+                    let conn = rusqlite::Connection::open(&source).unwrap();
+                    conn.execute_batch("DROP TABLE inbox").unwrap();
+                }
+                _ => {
+                    let mut store = halo_core_store::Store::open(&source).unwrap();
+                    store.meta_set("vault_header", b"broken").unwrap();
+                }
+            }
+            let live = d.path().join("halo.sqlite");
+            let before = std::fs::read(&live).unwrap();
+            assert!(
+                c.restore_backup(source.to_str().unwrap().into()).is_err(),
+                "{bad}"
+            );
+            assert_eq!(std::fs::read(&live).unwrap(), before, "{bad}");
+            assert_eq!(c.state(), VaultState::Unlocked);
+            assert_eq!(names(&c), ["Keep"]);
+            drop(c);
+            let mut store = halo_core_store::Store::open(&live).unwrap();
+            store.meta_set("vault_header", b"broken").unwrap();
+            drop(store);
+            assert_eq!(
+                HaloCore::open(d.path().to_str().unwrap().into())
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::CorruptHeader
+            );
+            let before = std::fs::read(&live).unwrap();
+            assert!(
+                recover_backup(
+                    d.path().to_str().unwrap().into(),
+                    source.to_str().unwrap().into()
+                )
+                .is_err(),
+                "{bad}"
+            );
+            assert_eq!(std::fs::read(&live).unwrap(), before, "{bad}");
+            assert_eq!(std::fs::read(&snapshots[0].path).unwrap(), saved);
+            assert_eq!(
+                list_snapshots(&d.path().join("snapshots")).unwrap().len(),
+                1
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_rejects_live_files_and_aliases_without_mutation() {
+        let (d, c) = unlocked_test_core();
+        drop(c);
+        let live = d.path().join("halo.sqlite");
+        let mut store = halo_core_store::Store::open(&live).unwrap();
+        store.meta_set("vault_header", b"broken").unwrap();
+        drop(store);
+        assert!(HaloCore::open(d.path().to_str().unwrap().into()).is_err());
+        for name in ["halo.sqlite", "halo.sqlite-wal", "halo.sqlite-shm"] {
+            let file = d.path().join(name);
+            if !file.exists() {
+                std::fs::write(&file, b"sidecar").unwrap();
+            }
+            let before = std::fs::read(&file).unwrap();
+            let symlink = d.path().join(format!("{name}-symlink"));
+            let hardlink = d.path().join(format!("{name}-hardlink"));
+            std::os::unix::fs::symlink(&file, &symlink).unwrap();
+            std::fs::hard_link(&file, &hardlink).unwrap();
+            for source in [&file, &symlink, &hardlink] {
+                assert_eq!(
+                    kind(recover_backup(
+                        d.path().to_str().unwrap().into(),
+                        source.to_str().unwrap().into()
+                    )),
+                    ErrorKind::Invalid
+                );
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+                assert!(!d.path().join("snapshots").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_header_and_schema_do_not_offer_header_recovery() {
+        for header in [true, false] {
+            let (d, c) = unlocked_test_core();
+            drop(c);
+            let live = d.path().join("halo.sqlite");
+            if header {
+                let mut store = halo_core_store::Store::open(&live).unwrap();
+                let bytes = store.meta_get("vault_header").unwrap().unwrap();
+                let mut value = VaultHeader::from_json(&bytes).unwrap();
+                value.version = 999;
+                store.meta_set("vault_header", &value.to_json()).unwrap();
+            } else {
+                let conn = rusqlite::Connection::open(&live).unwrap();
+                conn.pragma_update(None, "user_version", 999).unwrap();
+            }
+            let error = HaloCore::open(d.path().to_str().unwrap().into())
+                .err()
+                .unwrap();
+            assert_ne!(error.kind(), ErrorKind::CorruptHeader);
+        }
     }
 
     #[test]
