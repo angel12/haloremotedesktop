@@ -707,6 +707,8 @@ impl SyncEngine {
         })
     }
 
+    /// Retains the listener on the core. Use weak owner captures (as Swift
+    /// SyncBridge does), or clear with None before tearing down the owner.
     pub fn set_listener(&self, listener: Option<Arc<dyn SyncListener>>) {
         *self
             .core

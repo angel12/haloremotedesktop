@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use russh::client::{self, Msg};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect};
 
@@ -17,20 +19,26 @@ pub enum ShellEvent {
 pub struct ShellReader {
     read: ChannelReadHalf,
     exit_status: Option<u32>,
+    pending: VecDeque<ChannelMsg>,
 }
 
 impl ShellReader {
-    pub(crate) fn new(read: ChannelReadHalf) -> Self {
+    pub(crate) fn new(read: ChannelReadHalf, pending: VecDeque<ChannelMsg>) -> Self {
         Self {
             read,
             exit_status: None,
+            pending,
         }
     }
 
     /// The next event. Cancel-safe: dropping the future loses nothing.
     pub async fn next(&mut self) -> ShellEvent {
         loop {
-            match self.read.wait().await {
+            let event = match self.pending.pop_front() {
+                Some(event) => Some(event),
+                None => self.read.wait().await,
+            };
+            match event {
                 Some(ChannelMsg::Data { data }) => return ShellEvent::Data(data.to_vec()),
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
                     return ShellEvent::Data(data.to_vec())

@@ -163,7 +163,11 @@ impl HaloCore {
     }
 
     pub(crate) fn lock_inner(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        // A panic may have committed storage changes and consumed the old phase.
+        // Never revive that state or continue using a partially transitioned core.
+        self.inner
+            .lock()
+            .expect("core state poisoned; reopen the vault")
     }
 
     /// Persists `next` and installs it, only if the unlocked vault's header is
@@ -695,6 +699,8 @@ impl HaloCore {
         }
     }
 
+    /// Retains the listener. Owners must capture the core weakly or clear this
+    /// with None on teardown. Swift CoreBridge captures CoreStore weakly.
     pub fn set_listener(&self, listener: Option<Arc<dyn CoreListener>>) {
         *self.listener.lock().unwrap_or_else(|e| e.into_inner()) = listener;
     }
@@ -720,6 +726,18 @@ mod tests {
 
     fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
         r.err().expect("expected an error").kind()
+    }
+
+    #[test]
+    fn a_panicked_transition_cannot_reuse_partial_core_state() {
+        let (_dir, core) = unlocked_test_core();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut inner = core.lock_inner();
+            inner.phase = Phase::Swapping;
+            panic!("injected transition failure");
+        }));
+        assert!(failed.is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.status())).is_err());
     }
 
     #[test]

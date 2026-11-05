@@ -22,6 +22,38 @@ pub struct SshPublicKeyInfo {
 }
 
 impl HaloCore {
+    /// Copies zeroizing material under the lock, then runs slow work without it.
+    fn with_ssh_key_snapshot<R>(
+        &self,
+        id: Uuid,
+        work: impl FnOnce(&str, &str, Option<&str>) -> Result<R, HaloError>,
+    ) -> Result<R, HaloError> {
+        let (name, private_key, passphrase) = self.read(|_, credentials| {
+            let c = credentials.get(&id).ok_or_else(HaloError::not_found)?;
+            let CredentialSecret::SshKey {
+                private_key,
+                passphrase,
+            } = &c.secret
+            else {
+                return Err(HaloError::invalid(
+                    "Only SSH key credentials have a public key.",
+                ));
+            };
+            Ok((
+                c.name.clone(),
+                Zeroizing::new(private_key.expose().to_owned()),
+                passphrase
+                    .as_ref()
+                    .map(|p| Zeroizing::new(p.expose().to_owned())),
+            ))
+        })?;
+        work(
+            &name,
+            &private_key,
+            passphrase.as_deref().map(String::as_str),
+        )
+    }
+
     fn add_key_credential(
         &self,
         name: &str,
@@ -90,27 +122,15 @@ impl HaloCore {
         self.add_key_credential(&name, &username, text, keep)
     }
 
-    /// The public key of an SSH key credential.
+    /// The public key of an SSH key credential. Run on a blocking worker: an
+    /// encrypted key can require an expensive KDF. The zeroizing snapshot is
+    /// independent of subsequent credential edits/locking; only public data returns.
     pub fn ssh_public_key(&self, credential_id: String) -> Result<SshPublicKeyInfo, HaloError> {
         let id = parse_id(&credential_id)?;
-        self.read(|_, credentials| {
-            let c = credentials.get(&id).ok_or_else(HaloError::not_found)?;
-            let CredentialSecret::SshKey {
-                private_key,
-                passphrase,
-            } = &c.secret
-            else {
-                return Err(HaloError::invalid(
-                    "Only SSH key credentials have a public key.",
-                ));
-            };
-            let public = public_key_of(
-                private_key.expose(),
-                passphrase.as_ref().map(SecretText::expose),
-            )
-            .map_err(HaloError::from_key)?;
+        self.with_ssh_key_snapshot(id, |name, private_key, passphrase| {
+            let public = public_key_of(private_key, passphrase).map_err(HaloError::from_key)?;
             Ok(SshPublicKeyInfo {
-                line: public_line(&public, &c.name),
+                line: public_line(&public, name),
                 fingerprint: fingerprint(&public),
                 key_type: key_type(&public),
             })
@@ -148,6 +168,46 @@ mod tests {
             CredentialSecret::Password { .. } => panic!("not a key"),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn key_processing_does_not_hold_the_core_lock() {
+        let (_dir, core) = unlocked_test_core();
+        let id = core
+            .import_ssh_key(
+                "encrypted".into(),
+                "u".into(),
+                fixture("ed25519_enc"),
+                Some("fixture-pass".into()),
+                true,
+            )
+            .unwrap();
+        let (started, processing) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let worker_core = core.clone();
+        let worker = std::thread::spawn(move || {
+            worker_core
+                .with_ssh_key_snapshot(id.parse().unwrap(), |_, key, pass| {
+                    started.send(()).unwrap();
+                    resumed.recv().unwrap();
+                    public_key_of(key, pass).map_err(HaloError::from_key)
+                })
+                .unwrap()
+        });
+        processing.recv().unwrap();
+        // Slow processing is paused; another reader must acquire the lock now.
+        let (read_done, read_result) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = read_done.send(core.credentials());
+        });
+        let responsive = read_result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok();
+        resume.send(()).unwrap();
+        let public = worker.join().unwrap();
+        reader.join().unwrap();
+        assert!(responsive, "key processing held the global core lock");
+        assert_eq!(fingerprint(&public), fixture_fingerprint("ed25519_enc"));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -46,7 +47,8 @@ pub struct ConnectParams {
     pub port: u16,
     /// Keepalive interval; three missed replies end the connection.
     pub keepalive: Option<Duration>,
-    /// Covers name lookup, TCP connect, and the handshake up to the host-key check.
+    /// Bounds connection setup and each authentication/shell network step.
+    /// Waiting for host-key or credential prompts does not consume this budget.
     pub timeout: Duration,
 }
 
@@ -65,7 +67,7 @@ impl ConnectParams {
 
 pub(crate) struct ClientHandler {
     check: Arc<dyn HostKeyCheck>,
-    reached_check: watch::Sender<bool>,
+    reached_check: watch::Sender<Option<Instant>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -75,20 +77,23 @@ impl client::Handler for ClientHandler {
         &mut self,
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let _ = self.reached_check.send(true);
+        let _ = self.reached_check.send(None);
         let key = match key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
             PublicKeyOrCertificate::Certificate(cert) => {
                 PublicKey::new(cert.public_key().clone(), "")
             }
         };
-        Ok(self.check.check(HostKeyInfo::of(&key)).await)
+        let accepted = self.check.check(HostKeyInfo::of(&key)).await;
+        let _ = self.reached_check.send(Some(Instant::now()));
+        Ok(accepted)
     }
 }
 
 /// An SSH connection that has passed the host-key check, ready to sign in.
 pub struct Connection {
     handle: client::Handle<ClientHandler>,
+    timeout: Duration,
 }
 
 /// One keyboard-interactive question.
@@ -170,7 +175,7 @@ pub async fn connect(
 }
 
 /// Runs the SSH handshake over an open stream, until `deadline` unless the
-/// host-key check has started.
+/// host-key check is pending; re-arm the budget after the decision.
 async fn handshake<S>(
     stream: S,
     params: &ConnectParams,
@@ -186,7 +191,7 @@ where
         nodelay: true,
         ..Default::default()
     });
-    let (reached_tx, mut reached_rx) = watch::channel(false);
+    let (reached_tx, mut reached_rx) = watch::channel(Some(deadline));
     let handler = ClientHandler {
         check,
         reached_check: reached_tx,
@@ -200,52 +205,73 @@ where
     loop {
         tokio::select! {
             biased;
-            r = &mut handshake => return r.map(|handle| Connection { handle }).map_err(SshError::from),
+            r = &mut handshake => return r.map(|handle| Connection { handle, timeout: params.timeout }).map_err(SshError::from),
             // Once the host-key check starts, the user may take their time.
-            _ = &mut timer, if !*reached_rx.borrow() => return Err(SshError::Timeout),
-            _ = reached_rx.changed(), if !*reached_rx.borrow() => {}
+            changed = reached_rx.changed() => {
+                if changed.is_err() { return Err(SshError::Lost); }
+                if let Some(resumed) = *reached_rx.borrow_and_update() {
+                    timer.as_mut().reset(resumed + params.timeout);
+                }
+            }
+            _ = &mut timer, if reached_rx.borrow().is_some() => return Err(SshError::Timeout),
         }
     }
 }
 
 impl Connection {
     pub async fn auth_password(&mut self, user: &str, password: &str) -> Result<bool, SshError> {
-        Ok(self
-            .handle
-            .authenticate_password(user, password)
-            .await?
-            .success())
+        tokio::time::timeout(self.timeout, async {
+            Ok(self
+                .handle
+                .authenticate_password(user, password)
+                .await?
+                .success())
+        })
+        .await
+        .map_err(|_| SshError::Timeout)?
     }
 
     pub async fn auth_key(&mut self, user: &str, key: PrivateKey) -> Result<bool, SshError> {
-        // No server-sig-algs extension: assume a modern server (rsa-sha2-256).
-        let hash = self
-            .handle
-            .best_supported_rsa_hash()
-            .await?
-            .unwrap_or(Some(HashAlg::Sha256));
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-        Ok(self
-            .handle
-            .authenticate_publickey(user, key)
-            .await?
-            .success())
+        tokio::time::timeout(self.timeout, async {
+            // No server-sig-algs extension: assume a modern server (rsa-sha2-256).
+            let hash = self
+                .handle
+                .best_supported_rsa_hash()
+                .await?
+                .unwrap_or(Some(HashAlg::Sha256));
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+            Ok(self
+                .handle
+                .authenticate_publickey(user, key)
+                .await?
+                .success())
+        })
+        .await
+        .map_err(|_| SshError::Timeout)?
     }
 
     pub async fn kbd_start(&mut self, user: &str) -> Result<KbdStep, SshError> {
-        Ok(self
-            .handle
-            .authenticate_keyboard_interactive_start(user, None)
-            .await?
-            .into())
+        tokio::time::timeout(self.timeout, async {
+            Ok(self
+                .handle
+                .authenticate_keyboard_interactive_start(user, None)
+                .await?
+                .into())
+        })
+        .await
+        .map_err(|_| SshError::Timeout)?
     }
 
     pub async fn kbd_respond(&mut self, answers: Vec<String>) -> Result<KbdStep, SshError> {
-        Ok(self
-            .handle
-            .authenticate_keyboard_interactive_respond(answers)
-            .await?
-            .into())
+        tokio::time::timeout(self.timeout, async {
+            Ok(self
+                .handle
+                .authenticate_keyboard_interactive_respond(answers)
+                .await?
+                .into())
+        })
+        .await
+        .map_err(|_| SshError::Timeout)?
     }
 
     /// Requests a PTY and a shell. Call only after signing in.
@@ -255,13 +281,53 @@ impl Connection {
         cols: u32,
         rows: u32,
     ) -> Result<(ShellReader, ShellWriter), SshError> {
-        let channel = self.handle.channel_open_session().await?;
-        channel
-            .request_pty(true, term, cols, rows, 0, 0, &[])
-            .await?;
-        channel.request_shell(true).await?;
-        let (read, write) = channel.split();
-        Ok((ShellReader::new(read), ShellWriter::new(write, self.handle)))
+        tokio::time::timeout(self.timeout, async {
+            let mut channel = self.handle.channel_open_session().await?;
+            let mut pending = VecDeque::new();
+            channel
+                .request_pty(true, term, cols, rows, 0, 0, &[])
+                .await?;
+            shell_reply(&mut channel, &mut pending).await?;
+            channel.request_shell(true).await?;
+            shell_reply(&mut channel, &mut pending).await?;
+            let (read, write) = channel.split();
+            Ok((
+                ShellReader::new(read, pending),
+                ShellWriter::new(write, self.handle),
+            ))
+        })
+        .await
+        .map_err(|_| SshError::Timeout)?
+    }
+}
+
+// Preserve early output, but bound what a peer can send before acknowledging setup.
+async fn shell_reply(
+    channel: &mut russh::Channel<client::Msg>,
+    pending: &mut VecDeque<russh::ChannelMsg>,
+) -> Result<(), SshError> {
+    let mut bytes = 0;
+    loop {
+        match channel.wait().await {
+            Some(russh::ChannelMsg::Success) => return Ok(()),
+            Some(russh::ChannelMsg::Failure) => {
+                return Err(SshError::Protocol("shell request rejected".into()))
+            }
+            None | Some(russh::ChannelMsg::Close) => return Err(SshError::Lost),
+            Some(message) => {
+                if let russh::ChannelMsg::Data { data }
+                | russh::ChannelMsg::ExtendedData { data, .. } = &message
+                {
+                    bytes += data.len();
+                }
+                if bytes > 1024 * 1024 || pending.len() >= 1024 {
+                    return Err(SshError::Protocol(
+                        "too much output before shell acknowledgement".into(),
+                    ));
+                }
+                pending.push_back(message);
+            }
+        }
     }
 }
 
@@ -278,6 +344,109 @@ mod tests {
         fn check(&self, _key: HostKeyInfo) -> BoxFuture<'_, bool> {
             Box::pin(async { true })
         }
+    }
+
+    struct SlowTrust;
+    impl HostKeyCheck for SlowTrust {
+        fn check(&self, _: HostKeyInfo) -> BoxFuture<'_, bool> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                true
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_waits_do_not_spend_the_network_budget() {
+        let server = TestServer::start(vec![TestUser::password("alice", "pw")]).await;
+        let (client, peer) = tokio::io::duplex(65536);
+        server.serve(peer);
+        let mut params = ConnectParams::new("localhost", 22);
+        params.timeout = Duration::from_millis(200);
+        let mut conn = handshake(
+            client,
+            &params,
+            Arc::new(SlowTrust),
+            Instant::now() + params.timeout,
+        )
+        .await
+        .unwrap();
+        // Represents time spent in the credential UI, outside network methods.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(conn.auth_password("alice", "pw").await.unwrap());
+        conn.open_shell("xterm", 80, 24).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_peer_times_out_authentication_and_shell() {
+        for step in 0..5 {
+            let user = if step == 4 {
+                TestUser::kbd_only("alice", "pw")
+            } else {
+                TestUser::password("alice", "pw")
+            };
+            let server = TestServer::start(vec![user]).await;
+            let (client, mut proxy_client) = tokio::io::duplex(65536);
+            let (mut proxy_server, peer) = tokio::io::duplex(65536);
+            server.serve(peer);
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (ready, paused) = tokio::sync::oneshot::channel();
+            let proxy = tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut proxy_client, &mut proxy_server) => {},
+                    _ = stopped => { let _ = ready.send(()); std::future::pending::<()>().await; }
+                }
+            });
+            let mut params = ConnectParams::new("localhost", 22);
+            params.timeout = Duration::from_millis(200);
+            let mut conn = handshake(
+                client,
+                &params,
+                Arc::new(TrustAll),
+                Instant::now() + params.timeout,
+            )
+            .await
+            .unwrap();
+            if step == 3 {
+                assert!(conn.auth_password("alice", "pw").await.unwrap());
+            }
+            if step == 4 {
+                assert!(matches!(
+                    conn.kbd_start("alice").await.unwrap(),
+                    KbdStep::Questions { .. }
+                ));
+            }
+            stop.send(()).unwrap();
+            paused.await.unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(2), async {
+                match step {
+                    0 => conn.auth_password("alice", "pw").await.err(),
+                    1 => conn
+                        .auth_key("alice", halo_ssh_testserver::random_key())
+                        .await
+                        .err(),
+                    2 => conn.kbd_start("alice").await.err(),
+                    4 => conn.kbd_respond(vec!["pw".into()]).await.err(),
+                    _ => conn.open_shell("xterm", 80, 24).await.err(),
+                }
+            })
+            .await
+            .expect("network operation hung");
+            proxy.abort();
+            assert_eq!(error, Some(SshError::Timeout), "step {step}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_acknowledgement_is_required_and_bounded() {
+        let server = TestServer::start(vec![TestUser::password("alice", "pw")]).await;
+        server.stall_shell();
+        let mut params = ConnectParams::new("127.0.0.1", server.port());
+        params.timeout = Duration::from_millis(200);
+        let mut conn = connect(&params, Arc::new(TrustAll)).await.unwrap();
+        assert!(conn.auth_password("alice", "pw").await.unwrap());
+        let result = conn.open_shell("xterm", 80, 24).await;
+        assert_eq!(result.err(), Some(SshError::Timeout));
     }
 
     /// Stock russh, on either end, reads nothing while one of its writes is

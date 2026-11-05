@@ -80,6 +80,7 @@ struct State {
     users: Vec<TestUser>,
     host_key: Mutex<PrivateKey>,
     accepting: AtomicBool,
+    reply_to_shell: AtomicBool,
     sessions: Mutex<Vec<AbortHandle>>,
     log: Mutex<ServerLog>,
 }
@@ -105,6 +106,11 @@ pub fn random_key() -> PrivateKey {
 }
 
 impl TestServer {
+    /// Keeps the session alive but withholds the shell acknowledgement and greeting.
+    pub fn stall_shell(&self) {
+        self.state.reply_to_shell.store(false, Ordering::SeqCst);
+    }
+
     /// Starts on `127.0.0.1` with a random free port.
     pub async fn start(users: Vec<TestUser>) -> TestServer {
         Self::start_on("127.0.0.1:0", users)
@@ -119,6 +125,7 @@ impl TestServer {
             users,
             host_key: Mutex::new(random_key()),
             accepting: AtomicBool::new(true),
+            reply_to_shell: AtomicBool::new(true),
             sessions: Mutex::new(Vec::new()),
             log: Mutex::new(ServerLog::default()),
         });
@@ -335,6 +342,9 @@ impl server::Handler for Handler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if !self.state.reply_to_shell.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         session.channel_success(channel)?;
         session.data(channel, &b"welcome\r\n"[..])?;
         Ok(())
