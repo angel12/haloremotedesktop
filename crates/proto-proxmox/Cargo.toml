@@ -34,3 +34,6 @@ halo-vnc-testserver.workspace = true
 [[example]]
 name = "capture"
 required-features = ["capture"]
+
+[lints]
+workspace = true

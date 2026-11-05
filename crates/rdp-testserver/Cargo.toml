@@ -25,3 +25,6 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 [[bin]]
 name = "test-rdpd"
 path = "src/bin/test-rdpd.rs"
+
+[lints]
+workspace = true

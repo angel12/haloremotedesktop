@@ -15,3 +15,6 @@ zeroize.workspace = true
 [[bin]]
 name = "test-sshd"
 path = "src/bin/test-sshd.rs"
+
+[lints]
+workspace = true

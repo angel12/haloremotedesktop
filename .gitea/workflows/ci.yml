@@ -5,6 +5,20 @@ on:
   pull_request:
 
 jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python3 scripts/check-rust-policy.py
+      - run: cargo +1.94.0 check --workspace --all-targets --all-features --locked
+
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -22,8 +36,11 @@ jobs:
           fi
           df -h /dev/shm || true
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
       # Golden-frame recordings: record a test-server session and replay it.
       - run: cargo clippy -p halo-proto-rdp --all-targets --features capture -- -D warnings
       - run: cargo test -p halo-proto-rdp --features capture --test capture
@@ -192,6 +209,7 @@ jobs:
           pkill -f "test-pved --port 8007" || true
       - uses: actions/upload-artifact@v3
         if: failure()
+        # Keep v3 pending deployment-specific validation; see docs/rust-ci.md.
         # Absolute paths: the job's own checkout isn't where the tests ran.
         with:
           name: xcresults

@@ -30,3 +30,6 @@ hyper = { version = "1", features = ["client", "http1"] }
 [[bin]]
 name = "test-pved"
 path = "src/bin/test-pved.rs"
+
+[lints]
+workspace = true

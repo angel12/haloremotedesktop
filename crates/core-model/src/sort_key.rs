@@ -13,6 +13,11 @@ pub enum SortKeyError {
 
 /// Returns a key strictly between `before` and `after`.
 /// `None` means "start of list" / "end of list".
+///
+/// # Errors
+/// Returns [`SortKeyError::Invalid`] for empty keys, keys ending in `0`, or
+/// characters outside ASCII `0-9`, `A-Z`, and `a-z`. Returns
+/// [`SortKeyError::OutOfOrder`] if both neighbours exist and `before >= after`.
 pub fn key_between(before: Option<&str>, after: Option<&str>) -> Result<String, SortKeyError> {
     if let Some(b) = before {
         validate(b)?;

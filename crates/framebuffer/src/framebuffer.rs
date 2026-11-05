@@ -215,6 +215,10 @@ fn add_damage(damage: &mut Vec<Rect>, rect: Rect) {
 
 impl Framebuffer {
     /// Opaque black, all damaged.
+    ///
+    /// # Panics
+    /// Panics if the dimensions cannot form a valid allocation layout.
+    /// Allocation failure may abort the process instead of unwinding.
     pub fn new(width: u32, height: u32) -> Self {
         let current = Buffer::new(width, height, 1);
         let damage = vec![Rect::new(0, 0, current.width, current.height)];

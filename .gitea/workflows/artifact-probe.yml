@@ -1,0 +1,38 @@
+name: Artifact compatibility probe
+on:
+  workflow_dispatch:
+
+jobs:
+  artifact-probe:
+    runs-on: macos
+    steps:
+      - name: Create isolated diagnostic fixtures
+        run: |
+          probe=$(mktemp -d)
+          echo "HALO_ARTIFACT_PROBE=$probe" >> "$GITHUB_ENV"
+          mkdir -p "$probe/build/probe.xcresult/Data"
+          printf 'synthetic result bundle\n' > "$probe/build/probe.xcresult/Data/fixture"
+          printf 'synthetic server log\n' > "$probe/build/test-probe.log"
+      - name: Deliberate failure to exercise failure-only upload
+        run: exit 1
+      - uses: actions/upload-artifact@v3
+        if: failure()
+        with:
+          name: halo-artifact-probe
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            ${{ env.HALO_ARTIFACT_PROBE }}/build/*.xcresult
+            ${{ env.HALO_ARTIFACT_PROBE }}/build/test-*.log
+      - uses: actions/download-artifact@v3
+        if: failure()
+        with:
+          name: halo-artifact-probe
+          path: ${{ env.HALO_ARTIFACT_PROBE }}/download
+      - name: Verify downloaded paths and bytes
+        if: failure()
+        run: |
+          diff -r "$HALO_ARTIFACT_PROBE/build" "$HALO_ARTIFACT_PROBE/download"
+      - name: Remove isolated fixtures
+        if: always() && env.HALO_ARTIFACT_PROBE != ''
+        run: rm -rf "$HALO_ARTIFACT_PROBE"
