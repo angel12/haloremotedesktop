@@ -179,4 +179,14 @@ The conversion lives in the writer, so `VncSessionWriter` keeps calling the same
 - **Compression.** Halo deflates at zlib's default level, not level 9. The Mac inflates any level.
 - **The test server behaves like a Mac.** On Apple's revision, a pasteboard the client sends is reported back with MiscStatus 2, after a heartbeat, as the Mac does. That lets the tests see the echo dropped. `VncLog` gains `versions`, `received`, `fetches` and `scrolls`.
 - **The UI tests are unchanged.** `test-vncd --apple` now speaks Apple's revision to a Mac-user connection. The UI tests check only Command, Tab, left clicks and clipboard text, which are the same on both revisions.
-- **The ViewerInfo bitmap claims server types Halo can't read.** It claims 0, 2, 3, 20, 21, 30, 31, 32, 35 and 81, and Halo's reader handles only 0, 1, 2, 3, 20 and 31. It is kept as measured from Apple's viewer, the only bytes proven to switch on the Mac's pasteboard; the long-session checklist item in §9 is where a problem would show.
+- **ViewerInfo advertises only reader-supported types:** 0, 1, 2, 3, 20 and 31, MSB-first. Removed captured Apple viewer bits 21, 30, 32, 35 and 81 have no Halo reader; receiving them remains a protocol error, never a guessed skip. The measured protocol reference is https://github.com/andrewtheguy/remotex/blob/main/docs/apple-vnc-889.md (ViewerInfo and ServerInit sections). Narrowed capabilities still require real Mac validation.
+
+## Pre-merge hardening and stack
+
+This PR layers after #77 at `5bc22df5bdf18382278853d5a098dcd5835492c3` (`t3/bound-graphical-resources`), preserving its queue, framebuffer and Swift clipboard admission changes. Retarget #69 to main only after #77 merges. No other PR dependency.
+
+The predecessor's 24 MiB aggregate clipboard working budget covers compressed input, declared archive plus one overflow byte, and up to 8 MiB extracted text. Both the network reader and standalone inflate helper reject over-budget declarations before allocation. The one pending echo stores exact text (bounded to 8 MiB); it is consumed on the next decoded reply. There is no prefix, length-only, or hash comparison. Session admission is further limited to 1 MiB by #77, leaving encoding headroom; Swift sends no paste chord on rejected admission.
+
+Inflation requires the exact declared output length and complete framing. Finished zlib streams must include a valid checksum and have no trailing bytes. Apple's measured sync-flush format has no checksum on the wire; Halo validates the flush marker and decoder boundary by completing it with an empty final block and a locally computed Adler-32. Truncated headers, bodies, trailers, length mismatches and malformed streams are rejected. A malformed fully framed pasteboard is dropped; a truncated network frame ends the connection, since the next message boundary is unavailable. Unsupported message types remain fatal. No undocumented payload is blindly skipped.
+
+Local automated checks do not establish live Mac interoperability. Real Mac Screen Sharing, sleep/wake, lock/unlock, user switching and live Proxmox validation remain unrun.

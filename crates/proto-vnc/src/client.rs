@@ -778,14 +778,7 @@ async fn read_pasteboard(cx: &mut ReadCtx) -> Result<(), VncError> {
     // One archive is decoded at a time. Bound compressed bytes, inflated
     // bytes (including the overflow sentinel), and the extracted text together.
     // The blocking job may finish after cancellation, but no next job is staged.
-    const MAX_CLIPBOARD_WORK: usize = 3 * MAX_CUT_TEXT;
-    let work = (clen as usize)
-        .checked_add(size as usize)
-        .and_then(|n| n.checked_add(MAX_CUT_TEXT + 1));
-    if clen as usize > MAX_BODY
-        || size > apple::MAX_ARCHIVE
-        || work.is_none_or(|n| n > MAX_CLIPBOARD_WORK)
-    {
+    if clen as usize > MAX_BODY || !apple::clipboard_work_fits(clen as usize, size as usize) {
         return skip(rd, u64::from(clen)).await;
     }
     let compressed = read_body(rd, clen as usize).await?;

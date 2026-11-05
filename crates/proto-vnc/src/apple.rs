@@ -10,7 +10,7 @@
 //! Halo's `clipboard_probe` run against a Mac mini. Nothing here is
 //! documented by Apple.
 
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 use crate::input::MAX_SCROLL_DELTA;
 
@@ -33,7 +33,7 @@ pub const MISC_STATUS: u8 = 0x14;
 pub const PASTEBOARD_CHANGED: u16 = 2;
 /// MiscStatus command: nothing was sent for 2 s.
 pub const HEARTBEAT: u16 = 4;
-/// Neither end takes a larger archive, compressed or not.
+/// Measured Apple protocol ceiling; Halo applies a tighter aggregate working budget.
 pub const MAX_ARCHIVE: u32 = 100 * 1024 * 1024;
 /// The pasteboard flavor Halo reads and writes.
 pub const UTF8_TEXT: &str = "public.utf8-plain-text";
@@ -97,11 +97,8 @@ pub fn name_field(flags: u32, accepted: &[u8], name: &str) -> Vec<u8> {
 /// bitmap of the server messages the viewer handles. Bit 20 (MiscStatus) is
 /// what lets the Mac send pasteboard notifications.
 ///
-/// The bitmap claims server message types 0, 2, 3, 20, 21, 30, 31, 32, 35 and
-/// 81. Halo's reader handles only 0, 1, 2, 3, 20 (MiscStatus) and 31
-/// (pasteboard), so a Mac that sends one of the others ends the session with
-/// "message type N". The bitmap is kept as Apple sends it, because narrowing
-/// it is untested against a real Mac.
+/// Advertises only messages Halo can frame and read. Bits are MSB-first,
+/// as in the measured ServerInit bitmap; unknown messages remain fatal.
 pub fn viewer_info() -> [u8; 66] {
     let mut msg = [0u8; 66];
     msg[0] = VIEWER_INFO;
@@ -112,9 +109,8 @@ pub fn viewer_info() -> [u8; 66] {
         let at = 6 + i * 4;
         msg[at..at + 4].copy_from_slice(&n.to_be_bytes());
     }
-    // The bitmap Apple's viewer sends.
-    for (at, byte) in [(0, 0xb0), (2, 0x0c), (3, 0x03), (4, 0x90), (10, 0x40)] {
-        msg[34 + at] = byte;
+    for kind in [0u8, 1, 2, 3, MISC_STATUS, PASTEBOARD] {
+        msg[34 + usize::from(kind / 8)] |= 0x80 >> (kind % 8);
     }
     msg
 }
@@ -210,26 +206,59 @@ pub fn deflate_sync(input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Inflates a pasteboard archive declared to be `size` bytes. More than
-/// `size` (or [`MAX_ARCHIVE`]) is an error, so a lying header can't make it
-/// allocate without bound.
+/// Checks the retained compressed bytes, archive, and decoded text together.
+/// This is the same 24 MiB working budget used by the network reader.
+pub fn clipboard_work_fits(compressed: usize, size: usize) -> bool {
+    compressed
+        .checked_add(size)
+        .and_then(|n| n.checked_add(crate::client::MAX_CUT_TEXT + 1))
+        .is_some_and(|n| n <= 3 * crate::client::MAX_CUT_TEXT)
+}
+
+/// Inflates an exact-length archive within the clipboard working budget.
+/// Accepts either a complete zlib stream (including its checksum), or Apple's
+/// measured sync-flushed stream. No trailing bytes or concatenated streams.
+/// Sync flush has no transmitted checksum: a synthetic final empty block and
+/// checksum verify that the decoder really ended at the claimed block boundary.
 pub fn inflate(compressed: &[u8], size: usize) -> Result<Vec<u8>, String> {
-    let limit = size.min(MAX_ARCHIVE as usize);
+    if !clipboard_work_fits(compressed.len(), size) {
+        return Err("clipboard working budget exceeded".into());
+    }
     let mut z = Decompress::new(true);
-    // One spare byte shows whether the stream runs past `limit`.
-    let mut out = Vec::with_capacity(limit + 1);
-    loop {
-        let read = z.total_in() as usize;
-        let before = out.len();
-        z.decompress_vec(&compressed[read..], &mut out, FlushDecompress::Sync)
-            .map_err(|e| format!("inflate: {e}"))?;
-        if out.len() > limit {
-            return Err(format!("archive inflates past its {limit} bytes"));
+    let mut out = Vec::with_capacity(size + 1);
+    let status = z
+        .decompress_vec(compressed, &mut out, FlushDecompress::Sync)
+        .map_err(|e| format!("inflate: {e}"))?;
+    if out.len() > size {
+        return Err("archive exceeds declared length".into());
+    }
+    if z.total_in() as usize != compressed.len() {
+        return Err("trailing compressed data or output cap reached".into());
+    }
+    if out.len() != size {
+        return Err("archive shorter than declared length".into());
+    }
+    if status != Status::StreamEnd {
+        if !compressed.ends_with(&[0, 0, 255, 255]) {
+            return Err("incomplete sync flush".into());
         }
-        if z.total_in() as usize == compressed.len()
-            || (out.len() == before && z.total_in() as usize == read)
+        // RFC 1950 Adler-32, computed over the bounded decoded archive.
+        let (mut a, mut b) = (1u32, 0u32);
+        for byte in &out {
+            a = (a + u32::from(*byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        let mut end = vec![1, 0, 0, 255, 255];
+        end.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let before = z.total_in();
+        let status = z
+            .decompress_vec(&end, &mut out, FlushDecompress::Finish)
+            .map_err(|e| format!("invalid sync boundary: {e}"))?;
+        if status != Status::StreamEnd
+            || z.total_in() - before != end.len() as u64
+            || out.len() != size
         {
-            break;
+            return Err("incomplete sync-flushed stream".into());
         }
     }
     Ok(out)
@@ -406,6 +435,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compressed_archives_require_exact_complete_framing() {
+        use std::io::Write;
+        for text in ["", "Unicode 🍎\n你好"] {
+            let archive = archive_text(text);
+            let sync = deflate_sync(&archive);
+            assert_eq!(inflate(&sync, archive.len()).unwrap(), archive);
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&archive).unwrap();
+            let complete = encoder.finish().unwrap();
+            assert_eq!(inflate(&complete, archive.len()).unwrap(), archive);
+            for encoded in [&sync, &complete] {
+                for end in 0..encoded.len() {
+                    assert!(
+                        inflate(&encoded[..end], archive.len()).is_err(),
+                        "prefix {end}"
+                    );
+                }
+                let mut forged_flush = encoded[..encoded.len() / 2].to_vec();
+                forged_flush.extend_from_slice(&[0, 0, 255, 255]);
+                assert!(inflate(&forged_flush, archive.len()).is_err());
+                let mut trailing = encoded.clone();
+                trailing.push(0);
+                assert!(inflate(&trailing, archive.len()).is_err());
+                assert!(inflate(encoded, archive.len() + 1).is_err());
+                assert!(inflate(encoded, archive.len() - 1).is_err());
+            }
+            let mut corrupt = complete;
+            *corrupt.last_mut().unwrap() ^= 1;
+            assert!(inflate(&corrupt, archive.len()).is_err());
+        }
+        assert!(inflate(b"tiny", 100 * 1024 * 1024).is_err());
+        assert!(inflate(b"tiny", usize::MAX).is_err());
+    }
+
+    #[test]
     fn text_limit_counts_invalid_utf8_expansion_before_allocation() {
         let mut archive = archive_text("ab");
         let end = archive.len();
@@ -425,8 +489,8 @@ mod tests {
         assert_eq!(info[..10], [0x21, 0, 0, 62, 0, 1, 0, 0, 0, 2]);
         assert_eq!(info[10..22], [0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0]);
         assert_eq!(info[22..34], [0, 0, 0, 26, 0, 0, 0, 6, 0, 0, 0, 2]);
-        assert_eq!(info[34..40], [0xb0, 0, 0x0c, 0x03, 0x90, 0]);
-        assert_eq!(info[44], 0x40);
+        assert_eq!(info[34..40], [0xf0, 0, 0x08, 0x01, 0, 0]);
+        assert_eq!(info[44], 0);
         assert_eq!(set_mode_control(), [0x0a, 0, 0, 1]);
         assert_eq!(auto_pasteboard_start(), [0x15, 0, 0, 1, 0, 0, 0, 0]);
         assert_eq!(prelude().len(), 66 + 4 + 8);

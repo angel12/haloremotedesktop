@@ -234,15 +234,15 @@ async fn the_clipboard_goes_both_ways_on_apples_version_without_echoes() {
     let mac = TestVncServer::start(apple_server_config()).await;
     let fb = Arc::new(Framebuffer::new(1, 1));
     let (mut reader, writer) = open_apple(&mac, &fb).await;
-    writer.cut_text("from Halo ☕");
+    writer.cut_text("from Halo 🍐");
     until("the paste", || mac.log().cut_text.len() == 1).await;
-    assert_eq!(mac.log().cut_text, vec!["from Halo ☕".to_owned()]);
+    assert_eq!(mac.log().cut_text, vec!["from Halo 🍐".to_owned()]);
     // The Mac reports Halo's paste as a change; that echo is fetched and dropped.
     until("the echo's fetch", || mac.log().fetches == 1).await;
 
-    mac.send_clipboard("from the Mac 🍎");
+    mac.send_clipboard("from Halo 🍎");
     let e = next_matching(&mut reader, |e| matches!(e, VncEvent::ClipboardText(_))).await;
-    assert_eq!(e, VncEvent::ClipboardText("from the Mac 🍎".into()));
+    assert_eq!(e, VncEvent::ClipboardText("from Halo 🍎".into()));
 
     // The same text copied on the Mac later still comes through.
     writer.cut_text("again");
@@ -1005,4 +1005,86 @@ async fn oversized_apple_paste_keeps_connection_usable() {
     mac.send_clipboard("still receiving");
     let event = next_matching(&mut reader, |e| matches!(e, VncEvent::ClipboardText(_))).await;
     assert_eq!(event, VncEvent::ClipboardText("still receiving".into()));
+}
+
+#[tokio::test]
+async fn advertised_messages_have_reader_coverage_and_unknown_types_are_fatal() {
+    let info = apple::viewer_info();
+    let advertised: Vec<_> = (0..=255u8)
+        .filter(|kind| info[34 + usize::from(kind / 8)] & (0x80 >> (kind % 8)) != 0)
+        .collect();
+    assert_eq!(advertised, [0, 1, 2, 3, 20, 31]);
+    for kind in advertised.into_iter().chain([21, 30, 32, 35, 81]) {
+        let supported = matches!(kind, 0 | 1 | 2 | 3 | 20 | 31);
+        let port = fake_mac(move |mut s| async move {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            let mut msg = match kind {
+                0 => vec![0, 0, 0, 0],       // empty framebuffer update
+                1 => vec![1, 0, 0, 0, 0, 0], // empty colour map
+                2 => vec![2],
+                3 => vec![3, 0, 0, 0, 0, 0, 0, 0],
+                20 => apple::misc_status(apple::HEARTBEAT).to_vec(),
+                31 => apple::pasteboard(1, "coverage"),
+                _ => vec![kind], // no undocumented length is guessed
+            };
+            msg.push(m::S_BELL);
+            s.write_all(&msg).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        })
+        .await;
+        let mut p = ConnectParams::new("127.0.0.1", port);
+        p.apple = true;
+        let (mut reader, _writer) = connect(&p)
+            .await
+            .unwrap()
+            .auth_none()
+            .await
+            .unwrap()
+            .start(Arc::new(Framebuffer::new(1, 1)));
+        let event = next_matching(&mut reader, |e| {
+            matches!(e, VncEvent::Bell | VncEvent::Lost(_))
+        })
+        .await;
+        if supported {
+            assert_eq!(event, VncEvent::Bell, "type {kind}");
+        } else {
+            assert_eq!(
+                event,
+                VncEvent::Lost(VncError::Protocol(format!("message type {kind}")))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn truncated_pasteboard_network_frames_end_the_connection() {
+    let message = apple::pasteboard(1, "Unicode 🍎");
+    for end in [1, 8, 15, 16, message.len() - 1] {
+        let partial = message[..end].to_vec();
+        let port = fake_mac(move |mut s| async move {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            s.write_all(&partial).await.unwrap();
+            s.shutdown().await.unwrap();
+        })
+        .await;
+        let mut p = ConnectParams::new("127.0.0.1", port);
+        p.apple = true;
+        let (mut reader, _writer) = connect(&p)
+            .await
+            .unwrap()
+            .auth_none()
+            .await
+            .unwrap()
+            .start(Arc::new(Framebuffer::new(1, 1)));
+        let event = next_matching(&mut reader, |e| {
+            matches!(e, VncEvent::Lost(_) | VncEvent::ClipboardText(_))
+        })
+        .await;
+        assert!(
+            matches!(event, VncEvent::Lost(_)),
+            "truncated at {end}: {event:?}"
+        );
+    }
 }
