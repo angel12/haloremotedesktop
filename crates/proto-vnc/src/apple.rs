@@ -301,6 +301,12 @@ pub fn first_text(items: &[Vec<Flavor>]) -> Option<String> {
 /// consumes bytes or ends the scan. `None` for no text, or an archive that is
 /// empty, cut short or malformed.
 pub fn first_text_in(archive: &[u8]) -> Option<String> {
+    first_text_in_limited(archive, usize::MAX)
+}
+
+/// Extracts text only when its decoded UTF-8 representation fits `limit`.
+/// Invalid UTF-8 is replaced, with expansion counted before allocating.
+pub fn first_text_in_limited(archive: &[u8], limit: usize) -> Option<String> {
     let mut at = 0usize;
     let u32_at = |at: &mut usize| -> Option<u32> {
         let end = at.checked_add(4)?;
@@ -325,7 +331,21 @@ pub fn first_text_in(archive: &[u8]) -> Option<String> {
         }
         let data = counted(&mut at)?;
         if name == UTF8_TEXT.as_bytes() {
-            return Some(String::from_utf8_lossy(data).into_owned());
+            let len = data.utf8_chunks().try_fold(0usize, |len, chunk| {
+                len.checked_add(chunk.valid().len())?
+                    .checked_add(if chunk.invalid().is_empty() { 0 } else { 3 })
+            })?;
+            if len > limit {
+                return None;
+            }
+            let mut text = String::with_capacity(len);
+            for chunk in data.utf8_chunks() {
+                text.push_str(chunk.valid());
+                if !chunk.invalid().is_empty() {
+                    text.push('�');
+                }
+            }
+            return Some(text);
         }
     }
     None
@@ -384,6 +404,20 @@ pub fn scroll_wheel(dx: f32, dy: f32, x: u16, y: u16) -> Option<[u8; 58]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_limit_counts_invalid_utf8_expansion_before_allocation() {
+        let mut archive = archive_text("ab");
+        let end = archive.len();
+        archive[end - 2..].copy_from_slice(&[0xff, 0xff]);
+        assert_eq!(first_text_in_limited(&archive, 5), None);
+        assert_eq!(first_text_in_limited(&archive, 6).as_deref(), Some("��"));
+        assert_eq!(
+            first_text_in_limited(&archive_text("🍎"), 4).as_deref(),
+            Some("🍎")
+        );
+        assert_eq!(first_text_in_limited(&archive_text("🍎"), 3), None);
+    }
 
     #[test]
     fn control_messages_have_their_measured_shapes() {

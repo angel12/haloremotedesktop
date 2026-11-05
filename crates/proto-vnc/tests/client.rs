@@ -310,6 +310,8 @@ async fn unreadable_or_oversized_pasteboards_are_dropped_without_closing() {
         let mut u = apple::misc_status(apple::HEARTBEAT).to_vec();
         // Declared past 100 MiB: skipped unread.
         u.extend(raw_pasteboard(apple::MAX_ARCHIVE + 1, b"0123456789"));
+        // Under the protocol maximum but beyond the clipboard working budget.
+        u.extend(raw_pasteboard(24 * 1024 * 1024, b"tiny"));
         // Not zlib.
         u.extend(raw_pasteboard(64, b"garbage!"));
         // Inflates past its declared size.
@@ -881,4 +883,126 @@ async fn a_silent_stream_times_out() {
     let (client, _server) = tokio::io::duplex(1024);
     let r = halo_proto_vnc::connect_stream(client, Duration::from_millis(100)).await;
     assert!(matches!(r, Err(VncError::Timeout)));
+}
+
+#[tokio::test]
+async fn stalled_wire_overflow_ends_the_reader_and_is_cancellable() {
+    let (client, server) = tokio::io::duplex(64);
+    let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let authed = hs.auth_vnc("secret12").await.unwrap();
+    let _stalled_server = server.await.unwrap();
+    let (mut reader, writer) = authed.start(Arc::new(Framebuffer::new(1, 1)));
+    // No transport reads: admission must fail at a finite byte budget.
+    for _ in 0..100 {
+        writer.cut_text(&"x".repeat(128 * 1024));
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .unwrap(),
+        VncEvent::Lost(_)
+    ));
+    writer.close();
+}
+
+#[tokio::test]
+async fn protocol_bell_flood_with_stalled_consumer_is_bounded() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let authed = hs.auth_vnc("secret12").await.unwrap();
+    let mut server = server.await.unwrap();
+    let (mut reader, writer) = authed.start(Arc::new(Framebuffer::new(1, 1)));
+    server.write_all(&vec![m::S_BELL; 4096]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut bells = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .unwrap()
+        {
+            VncEvent::Bell => bells += 1,
+            VncEvent::Lost(_) => break,
+            _ => {}
+        }
+    }
+    assert!(bells <= halo_bounded_queue::MAX_ITEMS);
+    writer.close();
+}
+
+#[tokio::test]
+async fn oversized_area_is_rejected_at_handshake_and_resize() {
+    let port = fake_server(16384, 16384, |_s| async {}).await;
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    assert!(matches!(hs.auth_none().await, Err(VncError::Protocol(_))));
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut setup = [0; 64];
+        let _ = s.read(&mut setup).await;
+        let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        update.extend_from_slice(&16384u16.to_be_bytes());
+        update.extend_from_slice(&16384u16.to_be_bytes());
+        update.extend_from_slice(&m::ENC_DESKTOP_SIZE.to_be_bytes());
+        s.write_all(&update).await.unwrap();
+    })
+    .await;
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb.clone());
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .unwrap(),
+        VncEvent::Lost(VncError::Protocol(_))
+    ));
+    assert_eq!(fb.size(), (8, 8));
+}
+
+#[tokio::test]
+async fn apple_stalled_clipboard_output_cancels_on_item_budget() {
+    let port = fake_mac(|_s| async move {
+        std::future::pending::<()>().await;
+    })
+    .await;
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (mut reader, writer) = authed.start(Arc::new(Framebuffer::new(1, 1)));
+    // No await: even highly compressible pastes must obey the item budget.
+    for _ in 0..=halo_bounded_queue::MAX_ITEMS {
+        writer.cut_text("small Apple paste");
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .unwrap(),
+        VncEvent::Lost(_)
+    ));
+    writer.close();
+}
+
+#[tokio::test]
+async fn oversized_apple_paste_keeps_connection_usable() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (mut reader, writer) = open_apple(&mac, &fb).await;
+    writer.cut_text(&"x".repeat(halo_proto_vnc::client::MAX_CUT_TEXT + 1));
+    writer.cut_text("after oversized paste");
+    until("accepted paste after oversize", || {
+        mac.log().cut_text.len() == 1
+    })
+    .await;
+    assert_eq!(mac.log().cut_text, vec!["after oversized paste".to_owned()]);
+    until("echo fetched", || mac.log().fetches == 1).await;
+    mac.send_clipboard("still receiving");
+    let event = next_matching(&mut reader, |e| matches!(e, VncEvent::ClipboardText(_))).await;
+    assert_eq!(event, VncEvent::ClipboardText("still receiving".into()));
 }

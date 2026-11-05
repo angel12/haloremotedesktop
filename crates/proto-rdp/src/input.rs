@@ -175,7 +175,7 @@ fn control_key(c: char) -> Option<Scancode> {
 pub fn text_events(text: &str) -> Vec<FastPathInputEvent> {
     let mut events = Vec::with_capacity(text.len() * 2);
     let mut units = [0u16; 2];
-    for c in text.chars() {
+    for c in text.replace("\r\n", "\n").chars() {
         if c.is_control() {
             if let Some(code) = control_key(c) {
                 events.push(key(code, true));
@@ -452,5 +452,15 @@ mod tests {
             panic!("not a mouse event");
         };
         assert_eq!((m.x_position, m.y_position), (3, 4));
+    }
+}
+
+#[cfg(test)]
+mod newline_tests {
+    use super::*;
+    #[test]
+    fn crlf_is_one_enter() {
+        assert_eq!(text_events("a\r\n\r\nb"), text_events("a\n\nb"));
+        assert_eq!(text_events("\r"), text_events("\n"));
     }
 }
