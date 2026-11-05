@@ -312,25 +312,28 @@ impl Repository {
         Ok(certs)
     }
 
-    /// The certificate pinned for `(host, port)`, if any. `host` is normalized first.
+    /// The certificate pinned for `(host, port, protocol)`, if any. `host` is normalized first.
     pub fn find_pinned_cert(
         &mut self,
         host: &str,
         port: u16,
+        protocol: Protocol,
         now_ms: i64,
     ) -> Result<Option<PinnedCert>, RepoError> {
         Ok(self
             .load_pinned_certs(now_ms)?
             .into_iter()
-            .find(|c| c.matches(host, port)))
+            .find(|c| c.matches(host, port, protocol)))
     }
 
-    /// Pins a certificate for `(host, port)`, replacing any pinned there (the
+    /// Pins a certificate for `(host, port, protocol)`, replacing any pinned there (the
     /// record keeps its id, so sync sees an update, not a new record).
     pub fn pin_cert(&mut self, cert: PinnedCert, now_ms: i64) -> Result<PinnedCert, RepoError> {
         let mut record = cert;
         record.host = KnownHost::normalize_host(&record.host);
-        if let Some(existing) = self.find_pinned_cert(&record.host, record.port, now_ms)? {
+        if let Some(existing) =
+            self.find_pinned_cert(&record.host, record.port, record.protocol, now_ms)?
+        {
             record.id = existing.id;
         }
         self.put(record.id, RTYPE_PINNED_CERT, &record, now_ms)?;
@@ -1143,7 +1146,10 @@ mod pinned_cert_tests {
     #[test]
     fn pins_are_found_and_replaced_in_place() {
         let mut r = repo();
-        assert_eq!(r.find_pinned_cert("pc01", 3389, 1).unwrap(), None);
+        assert_eq!(
+            r.find_pinned_cert("pc01", 3389, Protocol::Rdp, 1).unwrap(),
+            None
+        );
         let first = r
             .pin_cert(
                 PinnedCert::new("PC01", 3389, Protocol::Rdp, "AA:01", "CN=pc01", 100, 1),
@@ -1151,10 +1157,13 @@ mod pinned_cert_tests {
             )
             .unwrap();
         assert_eq!(
-            r.find_pinned_cert("pc01", 3389, 2).unwrap(),
+            r.find_pinned_cert("pc01", 3389, Protocol::Rdp, 2).unwrap(),
             Some(first.clone())
         );
-        assert_eq!(r.find_pinned_cert("pc01", 3390, 2).unwrap(), None);
+        assert_eq!(
+            r.find_pinned_cert("pc01", 3390, Protocol::Rdp, 2).unwrap(),
+            None
+        );
         let renewed = r
             .pin_cert(
                 PinnedCert::new("pc01", 3389, Protocol::Rdp, "BB:02", "CN=pc01", 200, 3),
@@ -1166,5 +1175,34 @@ mod pinned_cert_tests {
         let row = r.store().get(first.id).unwrap().unwrap();
         assert_eq!(row.rtype, RTYPE_PINNED_CERT);
         assert!(!row.envelope.windows(4).any(|w| w == b"pc01"));
+    }
+    #[test]
+    fn pins_are_separate_by_protocol_and_normalize_old_hosts() {
+        let mut r = repo();
+        let mut old = PinnedCert::new("pc01", 8006, Protocol::Rdp, "AA", "", 100, 1);
+        old.host = "PC01.".into();
+        r.put(old.id, RTYPE_PINNED_CERT, &old, 1).unwrap();
+        let other = r
+            .pin_cert(
+                PinnedCert::new("pc01.", 8006, Protocol::Proxmox, "BB", "", 100, 2),
+                2,
+            )
+            .unwrap();
+        assert_ne!(old.id, other.id);
+        r.dedupe_trust(3).unwrap();
+        assert_eq!(
+            r.find_pinned_cert("pc01", 8006, Protocol::Rdp, 4)
+                .unwrap()
+                .unwrap()
+                .id,
+            old.id
+        );
+        assert_eq!(
+            r.find_pinned_cert("PC01.", 8006, Protocol::Proxmox, 4)
+                .unwrap()
+                .unwrap()
+                .id,
+            other.id
+        );
     }
 }

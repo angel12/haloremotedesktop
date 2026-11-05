@@ -295,6 +295,10 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(ProxmoxListError.Network(kind: .refused).explanation(host: "pve"), "pve refused the connection.")
         XCTAssertEqual(ProxmoxListError.Other(message: "Proxmox couldn't find that.").explanation(host: "pve"),
                        "Proxmox couldn't find that.")
+        XCTAssertEqual(ProxmoxListError.Locked.explanation(host: "pve"), "Unlock the vault to choose a guest.")
+        XCTAssertEqual(ProxmoxListError.NotFound.explanation(host: "pve"), "That connection no longer exists.")
+        XCTAssertFalse(ProxmoxListError.Locked.offersHelp)
+        XCTAssertFalse(ProxmoxListError.NotFound.offersHelp)
         XCTAssertTrue(ProxmoxListError.NoGuestToken.offersHelp)
         XCTAssertFalse(ProxmoxListError.Network(kind: .dns).offersHelp)
         XCTAssertNil(ProxmoxListError.TokenRejected.certificate)

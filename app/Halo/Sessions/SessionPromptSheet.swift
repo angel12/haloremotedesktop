@@ -265,6 +265,12 @@ struct CredentialPromptView: View {
         }
     }
 
+    private var normalizedUsername: String { CredentialSubmission.normalizedUsername(username) }
+
+    private var canConnect: Bool {
+        CredentialSubmission.canSubmit(username: username, secret: secret, needsUsername: needsUsername)
+    }
+
     private var isToken: Bool {
         if case .apiToken = kind { return true }
         return false
@@ -348,7 +354,7 @@ struct CredentialPromptView: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Connect", action: connect)
-                    .disabled(secret.isEmpty || (needsUsername && username.isEmpty))
+                    .disabled(!canConnect)
                     .accessibilityIdentifier("promptConnect")
             }
         }
@@ -367,8 +373,8 @@ struct CredentialPromptView: View {
     }
 
     private func connect() {
-        guard !secret.isEmpty else { return }
-        let answer = CredentialAnswer(username: username.trimmingCharacters(in: .whitespaces),
+        guard canConnect else { return }
+        let answer = CredentialAnswer(username: normalizedUsername,
                                       secret: secret, save: save)
         secret = ""
         tab.answerCredential(answer)
