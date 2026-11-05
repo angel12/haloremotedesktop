@@ -116,7 +116,7 @@ fn not_a_backup() -> HaloError {
 
 impl HaloCore {
     /// Rejects a path that is the live database or one of its sidecars.
-    fn reject_live_path(&self, path: &Path) -> Result<(), HaloError> {
+    pub(crate) fn reject_live_path(&self, path: &Path) -> Result<(), HaloError> {
         let Some(target) = canonical(path) else {
             return Ok(());
         };
@@ -124,7 +124,18 @@ impl HaloCore {
             return Ok(());
         };
         let live = ["halo.sqlite", "halo.sqlite-wal", "halo.sqlite-shm"];
-        if live.iter().any(|n| dir.join(n) == target) {
+        if live.iter().any(|n| {
+            let live = dir.join(n);
+            if canonical(&live).as_ref() == Some(&target) {
+                return true;
+            }
+            #[cfg(unix)]
+            if let (Ok(a), Ok(b)) = (live.metadata(), target.metadata()) {
+                use std::os::unix::fs::MetadataExt;
+                return a.dev() == b.dev() && a.ino() == b.ino();
+            }
+            false
+        }) {
             return Err(HaloError::invalid(
                 "Choose a different file; that one is Halo's own vault.",
             ));
@@ -152,6 +163,38 @@ impl HaloCore {
         })?;
         Ok(written.unwrap_or(false))
     }
+}
+
+/// Repairs a vault whose header prevents opening HaloCore. No core or other
+/// database user may be alive for this directory. Preserves the damaged database.
+#[uniffi::export]
+pub fn recover_backup(data_dir: String, path: String) -> Result<(), HaloError> {
+    let dir = Path::new(&data_dir);
+    let staged =
+        halo_core_store::Store::prepare_restore(Path::new(&path)).map_err(HaloError::from_store)?;
+    let header = staged
+        .meta_get("vault_header")
+        .map_err(HaloError::from_store)?
+        .ok_or_else(not_a_backup)?;
+    VaultHeader::from_json(&header).map_err(|_| not_a_backup())?;
+    let mut live =
+        halo_core_store::Store::open(&dir.join("halo.sqlite")).map_err(HaloError::from_store)?;
+    let snapshots = dir.join("snapshots");
+    let mut at = now_ms();
+    let stamp = loop {
+        let stamp = format!("{}{PRE_RESTORE}", format_stamp(at));
+        if !snapshots
+            .join(format!("halo-snapshot-{stamp}.sqlite"))
+            .exists()
+        {
+            break stamp;
+        }
+        at += 1000;
+    };
+    live.snapshot_to(&snapshots, &stamp)
+        .map_err(HaloError::from_store)?;
+    live.replace_from_prepared(&staged)
+        .map_err(HaloError::from_store)
 }
 
 #[uniffi::export]
@@ -239,6 +282,60 @@ mod tests {
 
     fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
         r.err().expect("expected an error").kind()
+    }
+
+    #[test]
+    fn corrupt_header_can_be_recovered_without_a_core() {
+        let (d, c) = unlocked_test_core();
+        c.create_folder(None, "Recovered".into(), Position::End)
+            .unwrap();
+        let backup = d.path().join("healthy.sqlite");
+        c.export_backup(backup.to_str().unwrap().into()).unwrap();
+        drop(c);
+        let mut live = halo_core_store::Store::open(&d.path().join("halo.sqlite")).unwrap();
+        live.meta_set("vault_header", b"corrupt").unwrap();
+        drop(live);
+        for _ in 0..2 {
+            assert!(HaloCore::open(d.path().to_str().unwrap().into()).is_err());
+        }
+        recover_backup(
+            d.path().to_str().unwrap().into(),
+            backup.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let c = open(d.path());
+        assert_eq!(c.state(), VaultState::Locked);
+        c.unlock_with_passphrase("pw".into()).unwrap();
+        assert_eq!(names(&c), vec!["Recovered"]);
+        let snapshots = c.list_snapshots().unwrap();
+        assert_eq!(snapshots.len(), 1);
+        let damaged = halo_core_store::Store::open(Path::new(&snapshots[0].path)).unwrap();
+        assert_eq!(
+            damaged.meta_get("vault_header").unwrap(),
+            Some(b"corrupt".to_vec())
+        );
+        assert!(check_backup(&backup).is_ok());
+    }
+
+    #[test]
+    fn same_vault_malformed_backup_preserves_cache_and_database() {
+        let (d, c) = unlocked_test_core();
+        c.create_folder(None, "Before".into(), Position::End)
+            .unwrap();
+        let backup = d.path().join("bad.sqlite");
+        c.export_backup(backup.to_str().unwrap().into()).unwrap();
+        c.create_folder(None, "After".into(), Position::End)
+            .unwrap();
+        let conn = rusqlite::Connection::open(&backup).unwrap();
+        conn.execute_batch("DROP TABLE inbox").unwrap();
+        drop(conn);
+        assert!(c.restore_backup(backup.to_str().unwrap().into()).is_err());
+        assert_eq!(c.state(), VaultState::Unlocked);
+        assert_eq!(names(&c), vec!["After", "Before"]);
+        c.lock();
+        c.unlock_with_passphrase("pw".into()).unwrap();
+        assert_eq!(names(&c), vec!["After", "Before"]);
+        assert!(c.list_snapshots().unwrap().is_empty());
     }
 
     #[test]
@@ -467,6 +564,10 @@ mod tests {
                 kind(c.restore_backup(p.to_str().unwrap().into())),
                 ErrorKind::Invalid
             );
+            assert_eq!(
+                kind(c.export_quarantine(p.to_str().unwrap().into())),
+                ErrorKind::Invalid
+            );
             let dotted = d.path().join(".").join(name);
             assert_eq!(
                 kind(c.export_backup(dotted.to_str().unwrap().into())),
@@ -475,6 +576,24 @@ mod tests {
         }
         assert_eq!(c.state(), VaultState::Unlocked);
         assert_eq!(names(&c), vec!["Keep"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_export_rejects_vault_aliases() {
+        let (d, c) = unlocked_test_core();
+        let live = d.path().join("halo.sqlite");
+        let hard = d.path().join("hard");
+        let symbolic = d.path().join("symbolic");
+        std::fs::hard_link(&live, &hard).unwrap();
+        std::os::unix::fs::symlink(&live, &symbolic).unwrap();
+        for path in [hard, symbolic] {
+            assert_eq!(
+                kind(c.export_quarantine(path.to_str().unwrap().into())),
+                ErrorKind::Invalid
+            );
+        }
+        assert_eq!(c.state(), VaultState::Unlocked);
     }
 
     #[test]

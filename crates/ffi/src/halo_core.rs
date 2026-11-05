@@ -239,7 +239,19 @@ impl HaloCore {
 
     fn locked_header(&self) -> Result<VaultHeader, HaloError> {
         match &self.lock_inner().phase {
-            Phase::Locked { header, .. } => Ok(header.clone()),
+            Phase::Locked { store, header } => {
+                let bytes = store
+                    .meta_get(META_HEADER)
+                    .map_err(HaloError::from_store)?
+                    .ok_or_else(|| HaloError::invalid("Restore a backup to recover this vault."))?;
+                let stored = VaultHeader::from_json(&bytes).map_err(HaloError::from_vault)?;
+                if stored != *header {
+                    return Err(HaloError::invalid(
+                        "The vault changed. Reopen it before unlocking.",
+                    ));
+                }
+                Ok(stored)
+            }
             Phase::Unlocked { .. } => Err(HaloError::invalid("The vault is already unlocked.")),
             Phase::NoVault { .. } => Err(HaloError::invalid("No vault exists yet.")),
             Phase::Swapping => Err(HaloError::unexpected("The vault is changing state.")),
@@ -377,73 +389,79 @@ impl HaloCore {
     }
 
     /// Replaces the vault database with the backup at `source` and leaves the
-    /// core Locked. `header` is the backup's already-parsed header. A `-pre-restore`
+    /// core Locked. A `-pre-restore`
     /// snapshot (stamp from `now_ms`) is taken first when a vault exists; if that fails,
     /// nothing changes. Notifies after releasing the lock.
     pub(crate) fn restore_store_from(&self, source: &Path, now_ms: i64) -> Result<(), HaloError> {
-        let snapshots = self.snapshots_dir();
+        self.restore_store_using(source, now_ms, |store, staged| {
+            store
+                .replace_from_prepared(staged)
+                .map_err(HaloError::from_store)
+        })
+    }
+
+    fn restore_store_using(
+        &self,
+        source: &Path,
+        now_ms: i64,
+        replace: impl FnOnce(&mut Store, &Store) -> Result<(), HaloError>,
+    ) -> Result<(), HaloError> {
+        let staged = Store::prepare_restore(source).map_err(HaloError::from_store)?;
+        let bytes = staged
+            .meta_get(META_HEADER)
+            .map_err(HaloError::from_store)?
+            .ok_or_else(|| HaloError::invalid("That file isn't a Halo backup."))?;
+        let restored_header = VaultHeader::from_json(&bytes).map_err(HaloError::from_vault)?;
+        let outcome;
         {
             let mut inner = self.lock_inner();
-            let do_restore = |store: &mut Store, has_vault: bool| -> Result<(), HaloError> {
-                if has_vault {
-                    // Chosen under the lock, and never a name already in use: the
-                    // file being restored may be an earlier pre-restore snapshot.
-                    let mut at = now_ms;
-                    let stamp = loop {
-                        let stamp = format!("{}{PRE_RESTORE}", format_stamp(at));
-                        let taken = snapshots
-                            .join(format!("{SNAPSHOT_PREFIX}{stamp}{SNAPSHOT_SUFFIX}"))
-                            .exists();
-                        if !taken {
-                            break stamp;
-                        }
-                        at += 1000;
-                    };
-                    store
-                        .snapshot_to(&snapshots, &stamp)
-                        .map_err(HaloError::from_store)?;
+            let store = match &inner.phase {
+                Phase::Unlocked { repo, .. } => repo.store(),
+                Phase::Locked { store, .. } | Phase::NoVault { store } => store,
+                Phase::Swapping => {
+                    return Err(HaloError::unexpected("The vault is changing state."))
                 }
-                store.restore_from(source).map_err(HaloError::from_store)
             };
-            let stored_header = |store: &Store| match store.meta_get(META_HEADER) {
-                Ok(Some(bytes)) => VaultHeader::from_json(&bytes).ok(),
-                _ => None,
-            };
-            if let Phase::Unlocked { repo, header, .. } = &mut inner.phase {
-                // Keep the unlocked vault if the database ends up unchanged.
-                let result = do_restore(repo.store_mut(), true);
-                if result.is_err() && stored_header(repo.store()).as_ref() == Some(&*header) {
-                    return result;
-                }
-                let outcome = result;
-                let Phase::Unlocked { repo, .. } =
-                    std::mem::replace(&mut inner.phase, Phase::Swapping)
-                else {
-                    return Err(HaloError::unexpected("The vault is changing state."));
+            if !matches!(inner.phase, Phase::NoVault { .. }) {
+                let mut at = now_ms;
+                let stamp = loop {
+                    let stamp = format!("{}{PRE_RESTORE}", format_stamp(at));
+                    if !self
+                        .snapshots_dir()
+                        .join(format!("{SNAPSHOT_PREFIX}{stamp}{SNAPSHOT_SUFFIX}"))
+                        .exists()
+                    {
+                        break stamp;
+                    }
+                    at += 1000;
                 };
-                let store = repo.into_store();
-                inner.phase = match stored_header(&store) {
-                    Some(header) => Phase::Locked { store, header },
-                    None => Phase::NoVault { store },
-                };
-                outcome?;
-            } else {
-                let (mut store, old_header) =
-                    match std::mem::replace(&mut inner.phase, Phase::Swapping) {
-                        Phase::NoVault { store } => (store, None),
-                        Phase::Locked { store, header } => (store, Some(header)),
-                        _ => return Err(HaloError::unexpected("The vault is changing state.")),
-                    };
-                let outcome = do_restore(&mut store, old_header.is_some());
-                inner.phase = match (stored_header(&store), old_header) {
-                    (Some(header), _) => Phase::Locked { store, header },
-                    (None, _) => Phase::NoVault { store },
-                };
-                outcome?;
+                store
+                    .snapshot_to(&self.snapshots_dir(), &stamp)
+                    .map_err(HaloError::from_store)?;
             }
+            let old = std::mem::replace(&mut inner.phase, Phase::Swapping);
+            let mut store = match old {
+                Phase::Unlocked { repo, .. } => repo.into_store(),
+                Phase::Locked { store, .. } | Phase::NoVault { store } => store,
+                Phase::Swapping => unreachable!("phase checked under the lock"),
+            };
+            outcome = replace(&mut store, &staged);
+            // Never retain a decrypted tree after replacement was attempted. If reading
+            // fails, stay locked; corruption must never become an empty-vault state.
+            let header = store
+                .meta_get(META_HEADER)
+                .ok()
+                .flatten()
+                .and_then(|bytes| VaultHeader::from_json(&bytes).ok())
+                .unwrap_or(restored_header);
+            inner.phase = Phase::Locked { store, header };
         }
         self.vault_changed();
-        Ok(())
+        outcome.map_err(|_| HaloError::new(
+            crate::ErrorKind::RestoreIncomplete,
+            "Restore could not finish. Your previous vault is in snapshots; restore it before resuming sync.",
+            false,
+        ))
     }
 
     /// The session manager, if any session was ever opened.
@@ -685,6 +703,7 @@ impl HaloCore {
 
     /// Writes quarantined records (still encrypted) as JSON Lines. Returns the count.
     pub fn export_quarantine(&self, path: String) -> Result<u32, HaloError> {
+        self.reject_live_path(Path::new(&path))?;
         match &self.lock_inner().phase {
             Phase::Unlocked { repo, .. } => repo
                 .store()
@@ -720,6 +739,48 @@ mod tests {
 
     fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
         r.err().expect("expected an error").kind()
+    }
+
+    #[test]
+    fn failure_after_replacement_discards_same_vault_cache() {
+        let (dir, core) = unlocked_test_core();
+        core.create_folder(None, "Before".into(), crate::Position::End)
+            .unwrap();
+        let backup = dir.path().join("backup.sqlite");
+        core.export_backup(backup.to_str().unwrap().into()).unwrap();
+        core.create_folder(None, "After".into(), crate::Position::End)
+            .unwrap();
+        let recorder = Arc::new(Recorder {
+            core: Mutex::new(Some(Arc::downgrade(&core))),
+            seen: Mutex::new(Vec::new()),
+        });
+        core.set_listener(Some(recorder.clone()));
+        let result = core.restore_store_using(&backup, now_ms(), |live, staged| {
+            live.replace_from_prepared(staged)
+                .map_err(HaloError::from_store)?;
+            Err(HaloError::unexpected("injected failure after replacement"))
+        });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            crate::ErrorKind::RestoreIncomplete
+        );
+        {
+            let seen = recorder.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].0.vault);
+            assert_eq!(seen[0].1, VaultState::Locked);
+        }
+        assert_eq!(core.state(), VaultState::Locked);
+        assert!(core.children(None).is_err());
+        core.unlock_with_passphrase("pw".into()).unwrap();
+        let names: Vec<_> = core
+            .children(None)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(names, vec!["Before"]);
+        assert_eq!(core.list_snapshots().unwrap().len(), 1);
     }
 
     #[test]

@@ -45,6 +45,19 @@ final class SentGenerations: @unchecked Sendable {
     }
 }
 
+/// Serializes off-actor record providers with invalidation. Invalidation waits for
+/// an already-running provider, so it cannot read the replacement vault.
+final class RestoreCallbackGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var valid = true
+
+    func invalidate() { lock.withLock { valid = false } }
+
+    func withValid<T>(_ body: () -> T?) -> T? {
+        lock.withLock { valid ? body() : nil }
+    }
+}
+
 /// Drives Rust's passive sync engine with `CKSyncEngine` (spec §6). It only
 /// maps records and calls Rust synchronously; all decisions live in Rust.
 /// It never awaits the engine inside a delegate callback.
@@ -53,6 +66,8 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     private let sync: SyncEngine
     private let events: @Sendable (DriverEvent) -> Void
     private let generations = SentGenerations()
+    private let callbackGate = RestoreCallbackGate()
+    private var stopped = false
     private var engine: CKSyncEngine?
     /// Saves that failed for good: not re-registered after a send, only after a new local edit.
     private var failedPermanently: Set<String> = []
@@ -66,7 +81,7 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
 
     /// Creates the engine from the state Rust saved, and registers Rust's outbox.
     func start() {
-        guard engine == nil else { return }
+        guard !stopped, engine == nil else { return }
         var saved: CKSyncEngine.State.Serialization?
         if let bytes = (try? sync.loadEngineState()) ?? nil {
             saved = try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: bytes)
@@ -85,8 +100,11 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     }
 
     func stop() async {
-        await engine?.cancelOperations()
+        self.stopped = true
+        callbackGate.invalidate()
+        let stopped = engine
         engine = nil
+        await stopped?.cancelOperations()
     }
 
     var isRunning: Bool { engine != nil }
@@ -179,19 +197,22 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         }
         let sync = self.sync
         let generations = self.generations
+        let callbackGate = self.callbackGate
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: changes) { recordID in
-            // May run off the actor: Rust is synchronous and internally locked.
-            guard let out = (try? sync.outgoing(id: recordID.recordName)) ?? nil else {
-                syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-                return nil
+            callbackGate.withValid {
+                // May run off the actor: Rust is synchronous and internally locked.
+                guard let out = (try? sync.outgoing(id: recordID.recordName)) ?? nil else {
+                    syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+                    return nil
+                }
+                if out.deleted {
+                    syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+                    syncEngine.state.add(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+                    return nil
+                }
+                generations.set(out.id, out.generation)
+                return CloudRecords.record(for: out)
             }
-            if out.deleted {
-                syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-                syncEngine.state.add(pendingRecordZoneChanges: [.deleteRecord(recordID)])
-                return nil
-            }
-            generations.set(out.id, out.generation)
-            return CloudRecords.record(for: out)
         }
     }
 

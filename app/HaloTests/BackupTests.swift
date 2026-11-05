@@ -62,6 +62,22 @@ final class BackupTests: XCTestCase {
         XCTAssertEqual(try rootNames(core), ["Kept"])
     }
 
+    func testRestoreWithoutAnInitializedCoreReopensTheStore() async throws {
+        let (_, original) = try await unlocked(passphrase: "pw")
+        let backup = try await original.exportBackup()
+        let dir = URL(filePath: TestVault.freshDir())
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let failed = CoreStore(
+            failure: "Damaged vault header",
+            recoveryConfig: LaunchConfig(dataDir: dir, keyStore: EphemeralKeyStore()))
+        try await failed.restoreBackup(from: backup)
+        XCTAssertEqual(failed.phase, .locked)
+        let unlocked = await failed.unlockWithPassphrase("pw")
+        XCTAssertTrue(unlocked)
+        XCTAssertNotNil(failed.library)
+        XCTAssertNotNil(failed.sync)
+    }
+
     func testUnlockTakesTodaysSnapshot() async throws {
         let (_, store) = try await unlocked(passphrase: "pw")
         store.lock()

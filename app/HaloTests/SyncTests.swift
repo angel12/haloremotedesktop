@@ -4,6 +4,15 @@ import XCTest
 
 @MainActor
 final class SyncTests: XCTestCase {
+    func testInvalidatedRestoreCallbacksCannotReadReplacementVault() {
+        let gate = RestoreCallbackGate()
+        var reads = 0
+        XCTAssertEqual(gate.withValid { reads += 1; return reads }, 1)
+        gate.invalidate()
+        XCTAssertNil(gate.withValid { reads += 1; return reads })
+        XCTAssertEqual(reads, 1)
+    }
+
     private func outgoing(version: Data? = nil) -> OutgoingRecord {
         OutgoingRecord(
             id: "0b7f0c3e-34b1-4a39-9a3e-1b1f6f0b2c11", recordType: "node", schema: 2,

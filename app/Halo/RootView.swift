@@ -4,6 +4,8 @@ struct RootView: View {
     @Environment(CoreStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
 
+    @State private var recoveryError: String?
+
     var body: some View {
         ZStack {
             switch store.phase {
@@ -22,11 +24,14 @@ struct RootView: View {
                     ProgressView()
                 }
             case .failed(let message):
-                ContentUnavailableView(
-                    "Halo can't open its data",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text(message)
-                )
+                VStack {
+                    ContentUnavailableView(
+                        "Halo can't open its data",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(recoveryError ?? message)
+                    )
+                    RestoreBackupButton(error: $recoveryError).disabled(store.busy)
+                }
             }
             #if os(iOS)
             if scenePhase != .active {

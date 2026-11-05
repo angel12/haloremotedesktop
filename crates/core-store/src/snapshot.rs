@@ -10,7 +10,16 @@ pub const SNAPSHOT_PREFIX: &str = "halo-snapshot-";
 const SNAPSHOT_SUFFIX: &str = ".sqlite";
 
 /// Tables each migration creates, indexed by schema version - 1.
-const SCHEMA_TABLES: &[&[&str]] = &[&["records", "outbox", "quarantine", "meta"]];
+const SCHEMA_TABLES: &[&[&str]] = &[&["records", "outbox", "quarantine", "meta"], &["inbox"]];
+
+#[derive(PartialEq)]
+struct BackupColumn {
+    name: String,
+    declared_type: String,
+    required: bool,
+    default: Option<String>,
+    primary_key: i64,
+}
 
 impl Store {
     /// Copies the whole database (already-encrypted records, including what is
@@ -58,14 +67,38 @@ impl Store {
         source: &Path,
         migrations: &[&str],
     ) -> Result<(), StoreError> {
+        let staged = Self::prepare_restore_with(source, migrations)?;
+        self.replace_from_prepared(&staged)
+    }
+
+    /// Validates, migrates and resets a private copy before touching the live store.
+    pub fn prepare_restore(source: &Path) -> Result<Self, StoreError> {
+        Self::prepare_restore_with(source, MIGRATIONS)
+    }
+
+    fn prepare_restore_with(source: &Path, migrations: &[&str]) -> Result<Self, StoreError> {
         check_backup_with(source, migrations)?;
-        self.conn.restore(
+        let mut staged = Self {
+            conn: Connection::open_in_memory()?,
+        };
+        staged.conn.restore(
             DatabaseName::Main,
             source,
             None::<fn(rusqlite::backup::Progress)>,
         )?;
-        migrate(&mut self.conn, migrations, None)?;
-        self.after_restore()
+        // Validate the copied bytes too, rather than trusting a previous path read.
+        validate_backup(&staged.conn, migrations)?;
+        migrate(&mut staged.conn, migrations, None)?;
+        staged.after_restore()?;
+        Ok(staged)
+    }
+
+    /// Replaces the live database with a prepared copy. Callers must discard caches
+    /// even on failure: an I/O error here is not a pre-mutation rejection.
+    pub fn replace_from_prepared(&mut self, staged: &Self) -> Result<(), StoreError> {
+        let backup = rusqlite::backup::Backup::new(&staged.conn, &mut self.conn)?;
+        backup.run_to_completion(128, std::time::Duration::from_millis(10), None)?;
+        Ok(())
     }
 
     /// Runs after a restore, once the schema is current. Sync extends this:
@@ -109,6 +142,11 @@ fn check_backup_with(source: &Path, migrations: &[&str]) -> Result<Vec<u8>, Stor
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(not_a_backup)?;
+    validate_backup(&conn, migrations)
+}
+
+fn validate_backup(conn: &Connection, migrations: &[&str]) -> Result<Vec<u8>, StoreError> {
+    let not_a_backup = |_| StoreError::NotABackup;
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(not_a_backup)?;
@@ -128,6 +166,8 @@ fn check_backup_with(source: &Path, migrations: &[&str]) -> Result<Vec<u8>, Stor
     if quick != "ok" {
         return Err(StoreError::NotABackup);
     }
+    let mut expected = Connection::open_in_memory()?;
+    migrate(&mut expected, &migrations[..version as usize], None)?;
     for table in SCHEMA_TABLES
         .iter()
         .take(version as usize)
@@ -143,7 +183,27 @@ fn check_backup_with(source: &Path, migrations: &[&str]) -> Result<Vec<u8>, Stor
         if !found {
             return Err(StoreError::NotABackup);
         }
+        let columns = |db: &Connection| -> rusqlite::Result<Vec<BackupColumn>> {
+            db.prepare(&format!("PRAGMA table_info({table})"))?
+                .query_map([], |row| {
+                    Ok(BackupColumn {
+                        name: row.get(1)?,
+                        declared_type: row.get(2)?,
+                        required: row.get(3)?,
+                        default: row.get(4)?,
+                        primary_key: row.get(5)?,
+                    })
+                })?
+                .collect()
+        };
+        let actual = columns(conn).map_err(not_a_backup)?;
+        for required in columns(&expected).map_err(not_a_backup)? {
+            if !actual.contains(&required) {
+                return Err(StoreError::NotABackup);
+            }
+        }
     }
+
     let header: Option<Vec<u8>> = conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'vault_header'",
@@ -225,6 +285,28 @@ mod tests {
             envelope: b"sealed".to_vec(),
             deleted: false,
             version: None,
+        }
+    }
+
+    #[test]
+    fn damaged_schema_and_reset_failure_preserve_live_data() {
+        for damage in [
+            "DROP TABLE inbox",
+            "ALTER TABLE inbox RENAME COLUMN seq TO missing",
+            "ALTER TABLE records RENAME COLUMN envelope TO missing",
+            "ALTER TABLE outbox RENAME COLUMN generation TO missing",
+            "CREATE TRIGGER reject_reset BEFORE DELETE ON inbox BEGIN SELECT RAISE(ABORT, 'injected'); END; INSERT INTO inbox VALUES (x'00','x',1,x'00',x'00',1)",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("backup.sqlite");
+            let mut source = Store::open(&path).unwrap();
+            source.meta_set("vault_header", b"header").unwrap();
+            source.conn.execute_batch(damage).unwrap();
+            drop(source);
+            let mut live = Store::open_in_memory().unwrap();
+            live.meta_set("marker", b"original").unwrap();
+            assert!(live.restore_from(&path).is_err(), "{damage}");
+            assert_eq!(live.meta_get("marker").unwrap(), Some(b"original".to_vec()), "{damage}");
         }
     }
 

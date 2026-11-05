@@ -23,6 +23,8 @@ pub enum ErrorKind {
     /// The key needs a passphrase, or the one given is wrong.
     WrongKeyPassphrase,
     UnsupportedKeyType,
+    /// Replacement was attempted; restore a recovery snapshot before resuming sync.
+    RestoreIncomplete,
 }
 
 /// The only error type that crosses into Swift. `message` is user-presentable.
