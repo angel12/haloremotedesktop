@@ -729,7 +729,8 @@ pub(crate) fn save_typed(
 }
 
 /// [`save_typed`], where `token` saves a typed password as an API token (the
-/// user name is its id) and updates an own password or token credential.
+/// user name is its id). An own credential is reused only when exclusive to
+/// this connection; otherwise a new token is bound only to this endpoint.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_typed_as(
     repo: &mut halo_core_store::Repository,
@@ -746,8 +747,10 @@ pub(crate) fn save_typed_as(
         .resolve(host, endpoint)
         .map_err(|_| HaloError::not_found())?;
     let own = own_credential(eff.credential.origin, eff.credential.value)
-        .filter(|_| !endpoint_only || eff.credential.origin == Origin::Own);
-    let mut existing = own.and_then(|id| credentials.get(&id).cloned());
+        .filter(|_| token || !endpoint_only || eff.credential.origin == Origin::Own);
+    let mut existing = own
+        .filter(|&id| !token || crate::credentials::exclusive_to(tree, id, host, endpoint))
+        .and_then(|id| credentials.get(&id).cloned());
     match typed {
         Typed::Password { username, password } => {
             let secret = || {
@@ -763,6 +766,9 @@ pub(crate) fn save_typed_as(
             if let Some(c) = existing.as_mut().filter(reusable) {
                 c.username = username;
                 c.secret = secret();
+                if token {
+                    c.domain = None;
+                }
                 repo.save_credential(c, now).map_err(HaloError::from_repo)?;
                 credentials.insert(c.id, c.clone());
                 return Ok(());
@@ -782,7 +788,7 @@ pub(crate) fn save_typed_as(
                 .map_err(HaloError::from_repo)?;
             let id = credential.id;
             credentials.insert(id, credential);
-            let on_endpoint = endpoint_only || eff.credential.origin == Origin::Own;
+            let on_endpoint = token || endpoint_only || eff.credential.origin == Origin::Own;
             update_node(repo, tree, host, now, |n: &mut Node| {
                 let h = n
                     .as_host_mut()

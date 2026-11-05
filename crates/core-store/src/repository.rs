@@ -359,6 +359,16 @@ impl Repository {
         now_ms: i64,
         id_of: fn(&T) -> Uuid,
     ) -> Result<(Vec<T>, LoadCounts), RepoError> {
+        self.load_rows_at_schema(rtype, now_ms, id_of, SCHEMA_VERSION)
+    }
+
+    fn load_rows_at_schema<T: DeserializeOwned>(
+        &mut self,
+        rtype: &str,
+        now_ms: i64,
+        id_of: fn(&T) -> Uuid,
+        max_schema: u32,
+    ) -> Result<(Vec<T>, LoadCounts), RepoError> {
         let mut counts = LoadCounts::default();
         let mut items = Vec::new();
         // Pass 1: classify every row without mutating the store.
@@ -369,7 +379,7 @@ impl Repository {
             if row.deleted {
                 continue;
             }
-            if row.schema > SCHEMA_VERSION {
+            if row.schema > max_schema {
                 counts.newer_schema += 1;
                 continue;
             }
@@ -433,14 +443,20 @@ impl Repository {
         Ok(())
     }
 
-    /// The schema a record needs: a computer with a Proxmox endpoint is 3 so
-    /// older apps keep it untouched; everything else is 2. A node this build
-    /// can't parse gets the newest, the safe side.
+    /// Select the schema before sealing: it is authenticated as part of the AAD.
     fn schema_for(rtype: &str, payload: &Payload) -> u32 {
-        if rtype != RTYPE_NODE {
-            return BASE_SCHEMA_VERSION;
+        match rtype {
+            RTYPE_NODE => Node::deserialize(&payload.r).map_or(SCHEMA_VERSION, |n| node_schema(&n)),
+            RTYPE_CREDENTIAL => {
+                Credential::deserialize(&payload.r).map_or(SCHEMA_VERSION, |c| match c.secret {
+                    halo_core_model::CredentialSecret::ApiToken { .. } => {
+                        halo_core_model::API_TOKEN_SCHEMA_VERSION
+                    }
+                    _ => BASE_SCHEMA_VERSION,
+                })
+            }
+            _ => BASE_SCHEMA_VERSION,
         }
-        Node::deserialize(&payload.r).map_or(SCHEMA_VERSION, |n| node_schema(&n))
     }
 
     /// Seals a payload as a row at the schema it needs (no version; the store keeps the old one).
@@ -742,7 +758,7 @@ mod tests {
         // A folder with Proxmox defaults is 3: an older app would drop the key on re-save.
         assert_eq!(schema(&r, folder.id), 3);
         assert_eq!(schema(&r, vnc.id), BASE_SCHEMA_VERSION);
-        assert_eq!(schema(&r, pve.id), SCHEMA_VERSION);
+        assert_eq!(schema(&r, pve.id), halo_core_model::PROXMOX_SCHEMA_VERSION);
     }
 
     #[test]
@@ -1018,6 +1034,59 @@ mod delete_and_credential_tests {
         assert_eq!(row.version.as_deref(), Some(&b"v1"[..]));
         assert_eq!(r.store().outbox(10).unwrap(), vec![node.id]);
         assert!(r.load_tree(3).unwrap().tree.is_empty());
+    }
+
+    #[test]
+    fn token_schema_survives_edits_resealing_snapshots_and_old_readers() {
+        let mut r =
+            Repository::new_verified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
+        let mut c = cred("token");
+        c.secret = CredentialSecret::ApiToken {
+            secret: SecretText::new("secret"),
+        };
+        r.save_credential(&c, 1).unwrap();
+        c.name = "edited".into();
+        r.save_credential(&c, 2).unwrap();
+        let row = r.store().get(c.id).unwrap().unwrap();
+        assert_eq!(row.schema, 4);
+        assert_eq!(r.load_credentials(3).unwrap().credentials, vec![c.clone()]);
+        let payload = r.payload(&row).unwrap();
+        // Sync merges use the same sealing path.
+        let resealed = r.seal_payload(c.id, RTYPE_CREDENTIAL, &payload).unwrap();
+        assert_eq!(resealed.schema, 4);
+        assert_eq!(r.payload(&resealed).unwrap().r, payload.r);
+        let dir = tempfile::tempdir().unwrap();
+        let path = r
+            .store()
+            .snapshot_to(dir.path(), "20261105T000000Z")
+            .unwrap();
+        let backup = Store::open(&path).unwrap();
+        let restored = backup.get(c.id).unwrap().unwrap();
+        assert_eq!(restored.schema, row.schema);
+        assert_eq!(restored.envelope, row.envelope);
+        for old_schema in [2, 3] {
+            let (items, counts) = r
+                .load_rows_at_schema::<Credential>(RTYPE_CREDENTIAL, 4, |c| c.id, old_schema)
+                .unwrap();
+            assert!(items.is_empty());
+            assert_eq!(counts.newer_schema, 1);
+            assert_eq!(counts.quarantined, 0);
+            let preserved = r.store().get(c.id).unwrap().unwrap();
+            assert_eq!(preserved.schema, row.schema);
+            assert_eq!(preserved.envelope, row.envelope);
+        }
+        let mut wrong_aad = row;
+        wrong_aad.schema = 3;
+        assert!(matches!(
+            r.payload(&wrong_aad),
+            Err(RepoError::Vault(VaultError::Decrypt))
+        ));
+        // An explicit conversion back to password may use the old schema.
+        c.secret = CredentialSecret::Password {
+            password: SecretText::new("secret"),
+        };
+        r.save_credential(&c, 5).unwrap();
+        assert_eq!(r.store().get(c.id).unwrap().unwrap().schema, 2);
     }
 
     #[test]

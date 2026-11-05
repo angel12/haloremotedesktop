@@ -116,6 +116,45 @@ fn clean_domain(domain: Option<String>) -> Option<String> {
         .filter(|d| !d.is_empty())
 }
 
+/// Reuse requires one explicit slot and no other resolved connection, including
+/// connections in Trash. Counting nodes alone misses sibling endpoints.
+pub(crate) fn exclusive_to(tree: &Tree, id: Uuid, host: Uuid, endpoint: Uuid) -> bool {
+    let wanted = CredRef::Saved(id);
+    let mut slots = 0;
+    for node in tree.iter() {
+        match &node.kind {
+            NodeKind::Folder(f) => {
+                let d = &f.defaults;
+                slots += [
+                    d.credential,
+                    d.rdp.credential,
+                    d.ssh.credential,
+                    d.vnc.credential,
+                    d.screen_sharing.credential,
+                    d.proxmox.credential,
+                ]
+                .iter()
+                .filter(|&&c| c == wanted)
+                .count();
+            }
+            NodeKind::Host(h) => {
+                slots += usize::from(h.credential == wanted);
+                for ep in h.endpoints.values() {
+                    slots += usize::from(ep.credential == wanted);
+                    if (node.id, ep.id) != (host, endpoint) {
+                        match tree.resolve(node.id, ep.id) {
+                            Ok(eff) if eff.credential.value != wanted => {}
+                            // Be conservative if a connection cannot be resolved.
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    slots == 1
+}
+
 /// Ids of nodes that reference `id` from any credential slot. Nodes in the
 /// Trash count too: restoring one must not leave a dangling reference.
 fn users(tree: &Tree, id: Uuid) -> Vec<Uuid> {
@@ -131,6 +170,7 @@ fn users(tree: &Tree, id: Uuid) -> Vec<Uuid> {
                     d.ssh.credential,
                     d.vnc.credential,
                     d.screen_sharing.credential,
+                    d.proxmox.credential,
                 ]
                 .contains(&wanted)
             }
@@ -217,13 +257,16 @@ impl HaloCore {
     }
 
     pub fn create_credential(&self, input: CredentialInput) -> Result<String, HaloError> {
-        let credential = Credential {
+        let mut credential = Credential {
             id: Uuid::new_v4(),
             name: clean(&input.name, "Enter a name.")?,
             username: input.username.trim().to_owned(),
             domain: clean_domain(input.domain),
             secret: input.secret.into_secret()?,
         };
+        if matches!(credential.secret, CredentialSecret::ApiToken { .. }) {
+            credential.domain = None;
+        }
         self.write(move |repo, _, credentials, now| {
             repo.save_credential(&credential, now)
                 .map_err(HaloError::from_repo)?;
@@ -258,6 +301,9 @@ impl HaloCore {
                 c.secret = secret;
             } else if let Some(kind) = update.kind {
                 c.secret = retyped(&c.secret, kind)?;
+            }
+            if matches!(c.secret, CredentialSecret::ApiToken { .. }) {
+                c.domain = None;
             }
             repo.save_credential(&c, now)
                 .map_err(HaloError::from_repo)?;
@@ -388,7 +434,7 @@ mod tests {
             .create_credential(CredentialInput {
                 name: "pve".into(),
                 username: "halo@pve!console".into(),
-                domain: None,
+                domain: Some("CORP".into()),
                 secret: SecretInput::ApiToken {
                     secret: "token-secret".into(),
                 },
@@ -396,6 +442,7 @@ mod tests {
             .unwrap();
         let rows = c.credentials().unwrap();
         assert_eq!(rows[0].kind, CredKindTag::ApiToken);
+        assert_eq!(rows[0].domain, None);
         assert_eq!(rows[0].username, "halo@pve!console");
         assert!(!format!("{rows:?}").contains("token-secret"));
         assert!(matches!(stored(&c, &id),
@@ -421,9 +468,30 @@ mod tests {
         assert!(matches!(stored(&c, &id),
             CredentialSecret::ApiToken { secret } if secret.expose() == "hunter2"));
 
+        assert_eq!(c.credentials().unwrap()[0].domain, None);
         retype(&c, &id, CredKindTag::Password).unwrap();
         assert!(matches!(stored(&c, &id),
             CredentialSecret::Password { password } if password.expose() == "hunter2"));
+    }
+
+    #[test]
+    fn token_edits_cannot_restore_an_irrelevant_domain() {
+        let (_d, c) = unlocked_test_core();
+        let id = c.create_credential(password("pve")).unwrap();
+        retype(&c, &id, CredKindTag::ApiToken).unwrap();
+        c.update_credential(
+            id,
+            CredentialUpdate {
+                name: None,
+                username: None,
+                domain: Some("CORP".into()),
+                clear_domain: false,
+                secret: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.credentials().unwrap()[0].domain, None);
     }
 
     #[test]

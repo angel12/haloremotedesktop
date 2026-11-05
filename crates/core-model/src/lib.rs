@@ -12,9 +12,9 @@ pub mod trust;
 
 /// The highest record schema this build reads. 1: the bare record JSON.
 /// 2: `{"r": record, "c": clocks}` (iCloud sync). 3: a computer holding a
-/// Proxmox endpoint, which older apps can't decode. All three are read.
+/// Proxmox endpoint, which older apps can't decode. 4: an API token credential. All four are read.
 /// Rows above this are kept untouched, never opened.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// The schema of every row that needs nothing newer than the sync format.
 pub const BASE_SCHEMA_VERSION: u32 = 2;
@@ -22,6 +22,9 @@ pub const BASE_SCHEMA_VERSION: u32 = 2;
 /// The schema of a computer with a Proxmox endpoint: an app that stops at
 /// [`BASE_SCHEMA_VERSION`] leaves such a row alone instead of quarantining it.
 pub const PROXMOX_SCHEMA_VERSION: u32 = 3;
+
+/// API token credentials must be skipped by readers that only know passwords and keys.
+pub const API_TOKEN_SCHEMA_VERSION: u32 = 4;
 
 pub use credential::{Credential, CredentialSecret};
 pub use inherit::{CredRef, Inheritable, Origin, Resolved};

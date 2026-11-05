@@ -172,7 +172,10 @@ pub(crate) fn resolve_proxmox(
         view_only: p.console.view_only.value,
         save: SaveOffer {
             can_save: true,
-            replaces: is_password(own) || is_token(own),
+            replaces: own.is_some_and(|c| {
+                (is_password(Some(c)) || is_token(Some(c)))
+                    && crate::credentials::exclusive_to(tree, c.id, host, endpoint)
+            }),
         },
     })
 }
@@ -449,6 +452,134 @@ mod tests {
             Ok((ids, ChangeSet::default()))
         })
         .unwrap()
+    }
+
+    #[test]
+    fn saving_tokens_only_reuses_exclusive_credentials() {
+        // One host slot can feed multiple connections; multiple slots on a
+        // single node also count as sharing, even if one overrides the other.
+        for sharing in [
+            "exclusive",
+            "endpoint",
+            "explicit_sibling",
+            "sibling",
+            "other_host",
+            "two_slots",
+            "folder",
+            "trash",
+        ] {
+            let (_d, core) = unlocked_test_core();
+            let original = Credential {
+                id: Uuid::new_v4(),
+                name: "old".into(),
+                username: "old-user".into(),
+                domain: Some("CORP".into()),
+                secret: CredentialSecret::Password {
+                    password: SecretText::new("old-secret"),
+                },
+            };
+            let (host, endpoint) = add_pve(&core, 8006, Some(original.clone()));
+            core.write(|repo, tree, creds, now| {
+                let mut node = tree.get(host).unwrap().clone();
+                match sharing {
+                    "endpoint" | "explicit_sibling" => {
+                        let h = node.as_host_mut().unwrap();
+                        h.credential = CredRef::None;
+                        h.endpoints.get_mut(&endpoint).unwrap().credential =
+                            CredRef::Saved(original.id);
+                        if sharing == "explicit_sibling" {
+                            let mut sibling =
+                                Endpoint::new(ProtocolSettings::new_default(Protocol::Rdp));
+                            sibling.credential = CredRef::Saved(original.id);
+                            h.add_endpoint(sibling);
+                        }
+                    }
+                    "sibling" => {
+                        node.as_host_mut().unwrap().add_endpoint(Endpoint::new(
+                            ProtocolSettings::new_default(Protocol::Ssh),
+                        ));
+                    }
+                    "two_slots" => {
+                        node.as_host_mut()
+                            .unwrap()
+                            .endpoints
+                            .get_mut(&endpoint)
+                            .unwrap()
+                            .credential = CredRef::Saved(original.id);
+                    }
+                    "other_host" | "trash" => {
+                        let mut other = Node::new_host("other", None, "b", "other");
+                        other.as_host_mut().unwrap().credential = CredRef::Saved(original.id);
+                        other.as_host_mut().unwrap().add_endpoint(Endpoint::new(
+                            ProtocolSettings::new_default(Protocol::Vnc),
+                        ));
+                        if sharing == "trash" {
+                            other.deleted_at = Some(now);
+                        }
+                        repo.save_node(&other, now).unwrap();
+                        tree.upsert(other);
+                    }
+                    "folder" => {
+                        let mut folder = Node::new_folder("defaults", None, "c");
+                        folder.as_folder_mut().unwrap().defaults.proxmox.credential =
+                            CredRef::Saved(original.id);
+                        repo.save_node(&folder, now).unwrap();
+                        tree.upsert(folder);
+                    }
+                    _ => {}
+                }
+                repo.save_node(&node, now).unwrap();
+                tree.upsert(node);
+                assert_eq!(
+                    resolve_proxmox(tree, creds, host, endpoint)?.save.replaces,
+                    matches!(sharing, "exclusive" | "endpoint"),
+                    "{sharing}"
+                );
+                save_typed_as(
+                    repo,
+                    tree,
+                    creds,
+                    host,
+                    endpoint,
+                    true,
+                    Typed::Password {
+                        username: "new@pve!token".into(),
+                        password: "new-secret".to_owned().into(),
+                    },
+                    true,
+                    now,
+                )?;
+                let id = match tree.resolve(host, endpoint).unwrap().credential.value {
+                    CredRef::Saved(id) => id,
+                    _ => panic!("missing saved credential"),
+                };
+                assert_eq!(
+                    id == original.id,
+                    matches!(sharing, "exclusive" | "endpoint"),
+                    "{sharing}"
+                );
+                assert_eq!(creds[&id].domain, None);
+                assert!(matches!(&creds[&id].secret,
+                    CredentialSecret::ApiToken { secret } if secret.expose() == "new-secret"));
+                if !matches!(sharing, "exclusive" | "endpoint") {
+                    assert_eq!(creds[&original.id], original, "{sharing}");
+                    assert_eq!(
+                        tree.get(host).unwrap().as_host().unwrap().credential,
+                        if sharing == "explicit_sibling" {
+                            CredRef::None
+                        } else {
+                            CredRef::Saved(original.id)
+                        }
+                    );
+                    assert_eq!(
+                        tree.get(host).unwrap().as_host().unwrap().endpoints[&endpoint].credential,
+                        CredRef::Saved(id)
+                    );
+                }
+                Ok(((), ChangeSet::default()))
+            })
+            .unwrap();
+        }
     }
 
     #[test]
