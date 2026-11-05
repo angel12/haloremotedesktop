@@ -9,9 +9,14 @@ pub use buffer::{page_size, ROW_ALIGN};
 pub use framebuffer::{Framebuffer, PixelsMut, Snapshot, MAX_DAMAGE};
 pub use rect::Rect;
 
-/// Per-buffer CPU ceiling. Reserve headroom for replacement, retained epochs,
-/// protocol decode scratch, and GPU storage in addition to this allocation.
-pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Aligned CPU frame ceiling: supports 5K (57 MiB), 6K (78 MiB), and
+/// side-by-side 4K (64 MiB), including 256-byte rows and VM page rounding.
+/// GPU storage is additional; protocol scratch has its own budget. Admission is not
+/// an allocation guarantee on memory-constrained devices.
+pub const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
+
+/// Current, replacement, and one full-size retired epoch may coexist.
+pub const MAX_STORAGE_BYTES: usize = 3 * MAX_FRAME_BYTES;
 
 /// Checks aligned allocation bytes before a protocol accepts desktop dimensions.
 pub fn desktop_fits(width: u32, height: u32) -> bool {
@@ -30,7 +35,12 @@ mod limit_tests {
     use super::*;
     #[test]
     fn aligned_area_is_checked_without_allocating() {
-        assert!(desktop_fits(3840, 2160));
+        for (w, h) in [(3840, 2160), (5120, 2880), (6016, 3384), (7680, 2160)] {
+            assert!(desktop_fits(w, h), "{w}x{h}");
+        }
+        assert!(desktop_fits(6144, 4096)); // exactly 96 MiB
+        assert!(!desktop_fits(6145, 4096)); // row alignment crosses the ceiling
+        assert!(!desktop_fits(6144, 4097));
         assert!(!desktop_fits(16384, 16384));
         assert!(!desktop_fits(u32::MAX, u32::MAX));
         assert!(!desktop_fits(1, u32::MAX));

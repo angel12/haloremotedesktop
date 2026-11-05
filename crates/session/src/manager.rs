@@ -95,12 +95,14 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
-    fn submit(&self, command: Command) {
+    fn submit(&self, command: Command) -> bool {
         if self.cmds.send(command).is_err() {
             self.shared.events.close(CloseReason::Internal(
                 "The session input backlog exceeded its limit.".into(),
             ));
+            return false;
         }
+        true
     }
 
     /// The next event. After `Closed`, returns `Closed` again forever.
@@ -120,8 +122,18 @@ impl SessionHandle {
         self.submit(Command::Input(event));
     }
 
-    pub fn send_clipboard(&self, text: String) {
-        self.submit(Command::Clipboard(text));
+    /// Returns admission, not remote delivery. Rejected text must not be followed
+    /// by a paste chord. A single oversized clipboard leaves the session alive.
+    pub fn send_clipboard(&self, text: String) -> bool {
+        // Reserve ample headroom in the 8 MiB downstream queues for UTF-16,
+        // line-ending expansion, framing, and owned encoding capacities.
+        if text.capacity() > 1024 * 1024 {
+            self.shared.events.push(SessionEvent::Notice {
+                message: "Clipboard text is too large. Copy at most 1 MiB and try again.".into(),
+            });
+            return false;
+        }
+        self.submit(Command::Clipboard(text))
     }
 
     /// Asks the remote desktop for this size in pixels (and scale, for RDP);

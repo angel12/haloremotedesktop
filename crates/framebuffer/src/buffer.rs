@@ -38,21 +38,24 @@ impl Buffer {
     }
 
     pub(crate) fn with_page(width: u32, height: u32, epoch: u64, page: usize) -> Self {
+        Self::try_with_page(width, height, epoch, page).expect("framebuffer allocation failed")
+    }
+
+    pub fn try_new(width: u32, height: u32, epoch: u64) -> Option<Self> {
+        Self::try_with_page(width, height, epoch, page_size())
+    }
+
+    fn try_with_page(width: u32, height: u32, epoch: u64, page: usize) -> Option<Self> {
         let (width, height) = (width.max(1), height.max(1));
-        let row_bytes = (width as usize)
-            .checked_mul(4)
-            .expect("framebuffer row size overflows");
-        let stride = row_bytes
-            .checked_next_multiple_of(ROW_ALIGN)
-            .expect("framebuffer stride overflows");
+        let row_bytes = (width as usize).checked_mul(4)?;
+        let stride = row_bytes.checked_next_multiple_of(ROW_ALIGN)?;
         let len = stride
             .checked_mul(height as usize)
-            .and_then(|n| n.checked_next_multiple_of(page))
-            .expect("framebuffer size overflows");
-        let layout = Layout::from_size_align(len, page).expect("framebuffer layout");
+            .and_then(|n| n.checked_next_multiple_of(page))?;
+        let layout = Layout::from_size_align(len, page).ok()?;
         // SAFETY: the layout has a non-zero size (at least one page).
         let raw = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        let ptr = NonNull::new(raw)?;
         let buf = Self {
             ptr,
             layout,
@@ -66,7 +69,7 @@ impl Buffer {
         for px in bytes.as_chunks_mut::<4>().0 {
             *px = [0, 0, 0, 255];
         }
-        buf
+        Some(buf)
     }
 
     pub fn ptr(&self) -> *mut u8 {

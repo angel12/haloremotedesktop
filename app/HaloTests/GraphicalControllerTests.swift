@@ -330,7 +330,7 @@ final class GraphicalControllerTests: XCTestCase {
         let (c, board) = connected(settings)
         board.text = "secret"
         var sent: [String] = []
-        c.onClipboard = { sent.append($0) }
+        c.onClipboard = { sent.append($0); return true }
         c.focusChanged(true)
         XCTAssertFalse(c.capturing)
         c.pasteToRemote("x")
@@ -363,7 +363,7 @@ final class GraphicalControllerTests: XCTestCase {
     func testTheMacSendsThePasteboardOnFocusAndWhenItChanges() {
         let (c, board) = connected()
         var sent: [String] = []
-        c.onClipboard = { sent.append($0) }
+        c.onClipboard = { sent.append($0); return true }
         board.text = "one"
         c.tick(now: 1)
         XCTAssertTrue(sent.isEmpty, "not without focus")
@@ -398,8 +398,8 @@ final class GraphicalControllerTests: XCTestCase {
             c.tick(now: 0)
         }
         var sent: [String] = []
-        a.onClipboard = { sent.append($0) }
-        b.onClipboard = { sent.append("B:" + $0) }
+        a.onClipboard = { sent.append($0); return true }
+        b.onClipboard = { sent.append("B:" + $0); return true }
         board.text = "x"
         a.focusChanged(true)
         a.tick(now: 1)
@@ -418,7 +418,7 @@ final class GraphicalControllerTests: XCTestCase {
     func testARemoteEchoOfWhatWeSentLeavesThePasteboardAlone() {
         let (c, board) = connected()
         c.focusChanged(true)
-        c.onClipboard = { _ in }
+        c.onClipboard = { _ in true }
         c.pasteToRemote("one")
         board.text = "rich"
         let count = board.changeCount
@@ -430,7 +430,7 @@ final class GraphicalControllerTests: XCTestCase {
     func testTheRemoteCopyingWhatWeSentAfterSomethingElseReachesThePasteboard() {
         let (c, board) = connected()
         c.focusChanged(true)
-        c.onClipboard = { _ in }
+        c.onClipboard = { _ in true }
         c.pasteToRemote("one")
         c.remoteClipboard("two", isFront: true)
         XCTAssertEqual(board.text, "two")
@@ -443,7 +443,7 @@ final class GraphicalControllerTests: XCTestCase {
         c.focusChanged(true)
         board.text = "copied"
         var sent: [String] = []
-        c.onClipboard = { sent.append($0) }
+        c.onClipboard = { sent.append($0); return true }
         c.key(HIDUsage.leftGUI, down: true)
         inputs = []
         c.pasteFromKeyboard()
@@ -455,6 +455,34 @@ final class GraphicalControllerTests: XCTestCase {
         c.pasteFromKeyboard()
         XCTAssertEqual(inputs.first, .key(usage: HIDUsage.leftGUI, down: true), "otherwise ⌘ is pressed too")
         XCTAssertEqual(inputs.count, 4)
+    }
+
+    func testRejectedClipboardDoesNotPasteStaleTextAndInputStillWorks() {
+        let (c, board) = connected()
+        c.focusChanged(true)
+        board.text = "rejected"
+        c.onClipboard = { _ in false }
+        inputs = []
+        c.pasteFromKeyboard()
+        XCTAssertTrue(inputs.isEmpty)
+        c.onClipboard = { _ in true }
+        board.text = "accepted"
+        c.pasteFromKeyboard()
+        XCTAssertEqual(inputs.count, 4)
+    }
+
+    func testMacRejectedClipboardSuppressesVButReleasesHeldModifiers() {
+        let (c, board) = connected()
+        c.focusChanged(true)
+        board.text = "rejected"
+        c.onClipboard = { _ in false }
+        c.key(HIDUsage.leftGUI, down: true)
+        inputs = []
+        c.macKey(code: 9, kind: .down, flags: 1 << 20)
+        c.macKey(code: 9, kind: .up, flags: 1 << 20)
+        XCTAssertTrue(inputs.isEmpty)
+        c.key(HIDUsage.leftGUI, down: false)
+        XCTAssertEqual(inputs, [.key(usage: HIDUsage.leftGUI, down: false)])
     }
 
     // MARK: Touch

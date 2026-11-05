@@ -958,3 +958,35 @@ async fn flooding_a_stalled_writer_terminates_and_releases_it() {
     settle().await;
     assert_eq!(world.writers_dropped.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn oversized_clipboard_rejection_preserves_the_live_session() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    assert!(!h.send_clipboard("x".repeat(1024 * 1024 + 1)));
+    assert!(
+        matches!(h.next_event().await, SessionEvent::Notice { message } if message.contains("1 MiB"))
+    );
+    assert!(h.send_clipboard("accepted".into()));
+    h.input(InputEvent::Key {
+        usage: 4,
+        down: true,
+    });
+    h.input(InputEvent::Key {
+        usage: 4,
+        down: false,
+    });
+    settle().await;
+    assert_eq!(
+        world.log()[1..],
+        [
+            "clipboard accepted",
+            "input Key { usage: 4, down: true }",
+            "input Key { usage: 4, down: false }"
+        ]
+    );
+    assert_eq!(world.connects(), 1);
+}

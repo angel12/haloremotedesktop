@@ -45,7 +45,11 @@ mod tests {
     #[test]
     fn desktops_past_8192_or_empty_are_refused() {
         assert!(too_big(8192, 8192));
-        assert!(!too_big(3840, 2160));
+        for (w, h) in [(3840, 2160), (5120, 2880), (6016, 3384), (7680, 2160)] {
+            assert!(!too_big(w, h));
+            let request = DisplayRequest::fit(w.into(), h.into(), 100);
+            assert_eq!((request.width, request.height), (w.into(), h.into()));
+        }
         assert!(too_big(8193, 100));
         assert!(too_big(100, u16::MAX));
         assert!(too_big(0, 100));

@@ -23,7 +23,9 @@ use crate::pixels::{self, Work};
 use crate::VncError;
 
 /// Largest message body the client accepts (cut text, a ZRLE rectangle).
-pub const MAX_BODY: usize = 64 * 1024 * 1024;
+// Accommodate incompressible 6K ZRLE bodies; working-set admission still
+// charges compressed + inflated + output before allocating pixel data.
+pub const MAX_BODY: usize = 128 * 1024 * 1024;
 /// Largest desktop width or height the client accepts from a server.
 pub const MAX_DIMENSION: u32 = 16384;
 /// Largest cursor width or height the client shows. Bigger cursors are read

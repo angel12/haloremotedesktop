@@ -100,14 +100,17 @@ impl ZrleDecoder {
 
     fn inflate(&mut self, compressed: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
         let cap = (compressed.len().saturating_mul(4).saturating_add(1024)).min(limit + 1);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = Vec::new();
+        out.try_reserve_exact(cap)
+            .map_err(|_| DecodeError::Corrupt("pixel allocation failed"))?;
         let mut used = 0usize;
         loop {
             if out.len() > limit {
                 return Err(DecodeError::Corrupt("ZRLE data too large"));
             }
             if out.len() == out.capacity() {
-                out.reserve_exact((64 * 1024).min(limit + 1 - out.len()));
+                out.try_reserve_exact((64 * 1024).min(limit + 1 - out.len()))
+                    .map_err(|_| DecodeError::Corrupt("pixel allocation failed"))?;
             }
             let (in_before, out_before) = (self.inflater.total_in(), out.len());
             let status = self
@@ -142,7 +145,14 @@ impl ZrleDecoder {
         Self::working_bytes(w, h, compressed.len())?;
         let data = self.inflate(compressed, Self::max_inflated(w, h))?;
         let mut cur = Cursor { data: &data, at: 0 };
-        let mut out = vec![0u8; w * h * 4];
+        let len = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(DecodeError::Corrupt("ZRLE dimensions overflow"))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| DecodeError::Corrupt("pixel allocation failed"))?;
+        out.resize(len, 0);
         for ty in (0..h).step_by(TILE) {
             for tx in (0..w).step_by(TILE) {
                 let (tw, th) = (TILE.min(w - tx), TILE.min(h - ty));
@@ -486,6 +496,9 @@ mod budget_tests {
     use super::*;
     #[test]
     fn cost_includes_all_three_live_payloads_and_rejects_overflow() {
+        for (w, h) in [(5120, 2880), (6016, 3384), (7680, 2160)] {
+            assert!(ZrleDecoder::working_bytes(w, h, w * h * 4 + 65536).is_ok());
+        }
         let cost = ZrleDecoder::working_bytes(1024, 1024, 30_411).unwrap();
         assert!(cost >= 30_411 + 3_145_984 + 4_194_304);
         assert!(ZrleDecoder::default().decode(usize::MAX, 2, &[]).is_err());
