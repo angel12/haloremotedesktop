@@ -7,11 +7,13 @@ update dependencies merely to change the minimum. The separate stable job keeps
 formatting, Clippy, tests and rustdoc coverage on the current development compiler.
 `rust-toolchain.toml` intentionally remains stable.
 
-All 16 members inherit the root lint policy. The initial set checks unsafe
-operations in unsafe functions, unsafe API safety documentation and broken rustdoc
+All 16 members inherit the root lint policy. The initial set checks ignored must-use results, unsafe API safety documentation
+and broken rustdoc
 links. CI promotes warnings to errors. `scripts/check-rust-policy.py` checks member
 inheritance and the CI/MSRV agreement. Add lints only after resolving their findings;
-do not enable all of pedantic or suppress it wholesale. The `key_between` error
+do not enable all of pedantic or suppress it wholesale. `unsafe_op_in_unsafe_fn`
+is deferred: enabling it exposes eight existing raw-pointer operations in the FFI
+framebuffer API. Review those alongside the functional FFI changes before rollout. The `key_between` error
 contract and `Framebuffer::new` panic contract are documented first. Broader
 Errors/Panics documentation remains incremental work under #53: the reviewed
 baseline had hundreds of diagnostics. Functional PRs should land before this

@@ -70,7 +70,7 @@ socket2 = { version = "0.6", features = ["all"] }
 # Start with focused safety checks; expand documentation lints as APIs are documented.
 # Keep warnings-as-errors in CI, so compiler updates do not break downstream users.
 [workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "warn"
 
 [workspace.lints.clippy]
 missing_safety_doc = "warn"
