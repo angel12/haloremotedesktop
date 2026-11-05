@@ -50,8 +50,12 @@ pub(crate) enum Work {
 /// size; this bounds their number, including the small ones that cost nothing).
 pub(crate) const QUEUE: usize = 4;
 
-/// The strict byte budget for queued and in-flight pixel data.
-pub(crate) const QUEUE_BYTES: usize = 96 * 1024 * 1024;
+/// Strict queued + in-flight scratch ceiling, separate from framebuffer epochs.
+/// 6K fits compressed input (~78 MiB), worst-case inflation (~80 MiB), and
+/// BGRX output (~78 MiB). One sequential decoder retains the charge until draw.
+/// Together with 288 MiB of epochs this bounds CPU pixel storage at 608 MiB;
+/// GPU, allocator, and library overhead are additional.
+pub(crate) const QUEUE_BYTES: usize = 320 * 1024 * 1024;
 
 /// Takes the budget for a piece of `len` bytes. Call it before allocating the
 /// piece's buffer.

@@ -139,7 +139,14 @@ final class SessionTab: Identifiable {
         graphics.onRequestSize = { [weak self] size in
             self?.graphical?.requestSize(width: size.width, height: size.height, scalePercent: size.scalePercent)
         }
-        graphics.onClipboard = { [weak self] text in self?.graphical?.sendClipboard(text: text) }
+        graphics.onClipboard = { [weak self] text in
+            // Reject before UniFFI copies the Swift string into Rust.
+            guard text.utf8.count <= 1024 * 1024 else {
+                self?.notice = "Clipboard text is too large. Copy at most 1 MiB and try again."
+                return false
+            }
+            return self?.graphical?.sendClipboard(text: text) ?? false
+        }
         graphics.onCaptureStarted = { [weak self] in self?.keyboardHint = true }
         graphics.onKeyboardChanged = { [weak self] focused in self?.hasKeyboard = focused }
     }
