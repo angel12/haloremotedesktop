@@ -1,10 +1,18 @@
 import XCTest
 
 extension XCUIApplication {
+    /// The app as UI tests launch it: without animations, which XCUITest otherwise
+    /// waits on after every step (see HaloApp.init).
+    static func forTesting() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments += ["-HaloNoAnimations", "YES"]
+        return app
+    }
+
     /// Launches with a fresh data folder and no Keychain, then creates a vault and lands unlocked.
     static func freshUnlocked(passphrase: String = "correct horse battery",
                               dataName: String = "uitest-\(UUID().uuidString)") -> XCUIApplication {
-        let app = XCUIApplication()
+        let app = XCUIApplication.forTesting()
         app.launchArguments += [
             "-HaloTestDataName", dataName,
             "-HaloResetData", "YES",
@@ -32,7 +40,7 @@ extension XCUIApplication {
 
     /// Launches again on an existing test data folder (no reset) and unlocks with the passphrase.
     static func relaunchUnlocked(dataName: String, passphrase: String = "correct horse battery") -> XCUIApplication {
-        let app = XCUIApplication()
+        let app = XCUIApplication.forTesting()
         app.launchArguments += ["-HaloTestDataName", dataName, "-HaloNoKeychain", "YES"]
         app.launch()
         XCTAssertTrue(app.buttons["usePassphrase"].waitForExistence(timeout: 10))

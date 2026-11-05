@@ -7,6 +7,15 @@ struct HaloApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
     #endif
 
+    init() {
+        #if DEBUG && os(iOS)
+        // UI tests: XCUITest waits for animations to finish after every step. On a busy
+        // CI runner, closing the sign-in sheet as a session connected sometimes left one
+        // that never reported finishing, and every later step waited 60 s.
+        if UserDefaults.standard.bool(forKey: "HaloNoAnimations") { UIView.setAnimationsEnabled(false) }
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
