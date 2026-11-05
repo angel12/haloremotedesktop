@@ -20,9 +20,12 @@ final class SessionFlowTests: XCTestCase {
         XCTAssertTrue(port.waitForExistence(timeout: 5))
         port.tap()
         port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "2222")
-        // Number pad has no Return: commit by moving focus to another field.
+        // Number pad has no Return: move to a text field, submit, then leave the editor.
         let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
         other?.tap()
+        other?.typeText("\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5),
+                      "Dismiss the keyboard before popping the connection editor")
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(row.waitForExistence(timeout: 5))
@@ -52,6 +55,16 @@ final class SessionFlowTests: XCTestCase {
         let connected = NSPredicate(format: "value == 'connected'")
         expectation(for: connected, evaluatedWith: tab)
         waitForExpectations(timeout: 15)
+    }
+
+    /// Leaving a focused connection field must not strand an animation transaction.
+    @MainActor
+    func testConnectionEditorReturnsToLibraryWithoutAnimationStall() {
+        let app = XCUIApplication.freshUnlocked()
+        for index in 0..<3 {
+            addLocalComputer("navigation-\(index)", in: app)
+            XCTAssertTrue(app.buttons["node-navigation-\(index)"].isHittable)
+        }
     }
 
     @MainActor

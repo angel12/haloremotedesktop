@@ -228,9 +228,12 @@ extension XCTestCase {
         XCTAssertTrue(port.waitForExistence(timeout: 5))
         port.tap()
         port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "5959")
-        // Number pad has no Return: commit by moving focus to another field.
+        // Number pad has no Return: move to a text field, submit, then leave the editor.
         let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
         other?.tap()
+        other?.typeText("\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5),
+                      "Dismiss the keyboard before popping the connection editor")
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(row.waitForExistence(timeout: 5))
@@ -282,9 +285,12 @@ extension XCTestCase {
         XCTAssertTrue(port.waitForExistence(timeout: 5))
         port.tap()
         port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "3390")
-        // Number pad has no Return: commit by moving focus to another field.
+        // Number pad has no Return: move to a text field, submit, then leave the editor.
         let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
         other?.tap()
+        other?.typeText("\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5),
+                      "Dismiss the keyboard before popping the connection editor")
         let audio = app.descendants(matching: .any)["field-rdp.audio"]
         audio.scrollIntoView(in: app)
         audio.buttons.firstMatch.tap()
@@ -321,9 +327,12 @@ extension XCTestCase {
         XCTAssertTrue(port.waitForExistence(timeout: 5))
         port.tap()
         port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "8007")
-        // Number pad has no Return: commit by moving focus to another field.
+        // Number pad has no Return: move to a text field, submit, then leave the editor.
         let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
         other?.tap()
+        other?.typeText("\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5),
+                      "Dismiss the keyboard before popping the connection editor")
     }
 
     /// Taps a Remote Desktop computer, trusts its certificate and signs in.
