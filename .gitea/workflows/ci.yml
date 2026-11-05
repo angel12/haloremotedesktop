@@ -34,8 +34,70 @@ jobs:
   apple:
     # Runs alongside the rust job (a different machine) rather than after it.
     runs-on: macos
+    env:
+      # A fixed checkout on the Mac runner. Each job's own checkout lands in a new folder,
+      # so cargo and Xcode saw a new project every run; here target/ and DerivedData stay
+      # warm, and `git checkout` leaves unchanged files' timestamps alone. The runner takes
+      # one job at a time, so jobs never share it at once.
+      HALO_WS: /Users/runner/ci/halo
+      HALO_DERIVED: /Users/runner/ci/DerivedData
+    defaults:
+      run:
+        working-directory: /Users/runner/ci/halo
     steps:
       - uses: actions/checkout@v4
+      - name: Update the fixed checkout
+        working-directory: ${{ github.workspace }}
+        run: |
+          [ -d "$HALO_WS/.git" ] || git init -q "$HALO_WS"
+          git -C "$HALO_WS" fetch -q --no-tags --update-shallow "$PWD" HEAD
+          git -C "$HALO_WS" checkout -q --force --detach FETCH_HEAD
+          # Generated files stay so their timestamps do too; the steps below rewrite them
+          # only when their contents change.
+          git -C "$HALO_WS" clean -q -ffdx -e /target -e /app/Generated -e /app/Halo.xcodeproj
+          git -C "$HALO_WS" log --oneline -1
+      - name: Disk and cache upkeep
+        run: |
+          # Folders from before the fixed checkout: one per run, never reused.
+          rm -rf ~/Library/Developer/Xcode/DerivedData/Halo-*
+          # Nothing prunes target/ or DerivedData; start over when they get big.
+          for d in target "$HALO_DERIVED"; do
+            if [ -d "$d" ] && [ "$(du -sk "$d" | cut -f1)" -gt $((25 * 1024 * 1024)) ]; then
+              echo "clearing $d"; rm -rf "$d"
+            fi
+          done
+          du -sh target "$HALO_DERIVED" 2>/dev/null || true
+          df -h "$HOME" | tail -1
+      - name: Simulator
+        # The tests' own iPhone, made when missing: in run 65020 the runner's stock
+        # "iPhone 17 Pro" was gone and every iOS step failed to find a destination.
+        # The newest iOS runtime may not run an iPhone 18 Pro ("Incompatible device"),
+        # so take the newest runtime that does, else that runtime's newest iPhone.
+        run: |
+          name="Halo CI iPhone 18 Pro"
+          udid=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          name = sys.argv[1]
+          for devs in json.load(sys.stdin)["devices"].values():
+              for d in devs:
+                  if d["name"] == name: print(d["udid"]); sys.exit()' "$name")
+          if [ -z "$udid" ]; then
+            read -r runtime devicetype < <(xcrun simctl list runtimes available -j | python3 -c '
+          import json, sys
+          want = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+          ios = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS"]
+          ios.sort(key=lambda r: [int(p) for p in r["version"].split(".")], reverse=True)
+          for r in ios:
+              print(r["identifier"], [t["identifier"] for t in r.get("supportedDeviceTypes", [])], file=sys.stderr)
+          for r in ios:
+              if any(t["identifier"] == want for t in r.get("supportedDeviceTypes", [])):
+                  print(r["identifier"], want); sys.exit()
+          phones = [t["identifier"] for t in ios[0].get("supportedDeviceTypes", []) if t.get("productFamily") == "iPhone"]
+          print(ios[0]["identifier"], phones[-1])')
+            udid=$(xcrun simctl create "$name" "$devicetype" "$runtime")
+            echo "created $name: $devicetype on $runtime"
+          fi
+          echo "HALO_SIM=id=$udid" >> "$GITHUB_ENV"
       - name: Rust toolchain
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
@@ -49,12 +111,6 @@ jobs:
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin
       - name: XcodeGen
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: apple-${{ hashFiles('Cargo.lock') }}
       - name: Build XCFramework
         run: scripts/build-xcframework.sh
       - name: Build test-sshd, test-vncd, test-rdpd and test-pved
@@ -90,6 +146,7 @@ jobs:
         run: >
           xcodebuild test -project app/Halo.xcodeproj -scheme Halo
           -destination 'platform=macOS' -only-testing:HaloTests
+          -derivedDataPath "$HALO_DERIVED"
           -skipPackagePluginValidation
           -resultBundlePath build/macos.xcresult
           CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
@@ -97,7 +154,7 @@ jobs:
       - name: Build for testing (iOS Simulator)
         run: >
           xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo
-          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
+          -destination "$HALO_SIM" -derivedDataPath "$HALO_DERIVED"
           -skipPackagePluginValidation
           CODE_SIGNING_ALLOWED=NO
       - name: Test (iOS Simulator, unit)
@@ -105,7 +162,7 @@ jobs:
         # UI tests count and whose certificate they rotate.
         run: >
           xcodebuild test-without-building -project app/Halo.xcodeproj -scheme Halo
-          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
+          -destination "$HALO_SIM" -derivedDataPath "$HALO_DERIVED"
           -only-testing:HaloTests
           -resultBundlePath build/ios-unit.xcresult
       - name: Test (iOS Simulator, UI)
@@ -118,7 +175,7 @@ jobs:
         timeout-minutes: 25
         run: >
           xcodebuild test-without-building -project app/Halo.xcodeproj -scheme Halo
-          -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=27.0'
+          -destination "$HALO_SIM" -derivedDataPath "$HALO_DERIVED"
           -only-testing:HaloUITests
           -parallel-testing-enabled YES -parallel-testing-worker-count 2
           -test-timeouts-enabled YES
@@ -135,8 +192,9 @@ jobs:
           pkill -f "test-pved --port 8007" || true
       - uses: actions/upload-artifact@v3
         if: failure()
+        # Absolute paths: the job's own checkout isn't where the tests ran.
         with:
           name: xcresults
           path: |
-            build/*.xcresult
-            build/test-*.log
+            /Users/runner/ci/halo/build/*.xcresult
+            /Users/runner/ci/halo/build/test-*.log

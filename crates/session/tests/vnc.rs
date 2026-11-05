@@ -479,6 +479,40 @@ async fn a_screen_sharing_vnc_password_stays_on_3_8() {
 }
 
 #[tokio::test]
+async fn shift_and_caps_lock_send_capital_letters() {
+    // QEMU (Proxmox's console) turns the guest's Caps Lock on when a lowercase
+    // letter arrives with Shift held, so Shift+A has to send "A".
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let (_m, _env, _fb, h) = connected_vnc(&server, false).await;
+    for (usage, down) in [
+        (0xE1, true), // Shift
+        (0x04, true), // a
+        (0x04, false),
+        (0xE1, false),
+        (0x39, true), // Caps Lock
+        (0x39, false),
+        (0x05, true), // b
+        (0x05, false),
+    ] {
+        h.input(InputEvent::Key { usage, down });
+    }
+    until("the keys", || server.log().keys.len() == 8).await;
+    assert_eq!(
+        server.log().keys,
+        vec![
+            (true, 0xffe1),
+            (true, 0x41),
+            (false, 0x41),
+            (false, 0xffe1),
+            (true, 0xffe5),
+            (false, 0xffe5),
+            (true, 0x42),
+            (false, 0x42),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn view_only_sends_nothing() {
     let server = TestVncServer::start(TestVncConfig::default()).await;
     let (_m, _env, fb, h) = connected_vnc(&server, true).await;

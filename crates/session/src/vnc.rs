@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use halo_framebuffer::Framebuffer;
 use halo_proto_vnc::client::MAX_DIMENSION;
-use halo_proto_vnc::input::{text_keys, usage_to_keysym};
+use halo_proto_vnc::input::{text_keys, KeyCase};
 use halo_proto_vnc::messages::{SEC_ARD, SEC_NONE, SEC_VNC};
 use halo_proto_vnc::{connect, Authed, ConnectParams, Handshake, VncError, VncEvent};
 use zeroize::Zeroizing;
@@ -387,6 +387,7 @@ pub(crate) fn start_session(
             view_only,
             buttons: 0,
             at: (0, 0),
+            case: KeyCase::default(),
         },
     )
 }
@@ -439,6 +440,7 @@ pub struct VncSessionWriter {
     view_only: bool,
     buttons: u8,
     at: (u16, u16),
+    case: KeyCase,
 }
 
 fn button_mask(b: MouseButton) -> u8 {
@@ -469,7 +471,7 @@ impl Writer for VncSessionWriter {
         let w = &self.inner;
         match event {
             InputEvent::Key { usage, down } => {
-                if let Some(sym) = usage_to_keysym(usage) {
+                if let Some(sym) = self.case.keysym(usage, down) {
                     w.key(down, sym);
                 }
             }

@@ -46,7 +46,7 @@ struct CredentialsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }.accessibilityIdentifier("credentialsDone")
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItem(placement: Self.addPlacement) {
                     Menu {
                         Button("Password or Key…", systemImage: "key") { adding = true }
                             .accessibilityIdentifier("addPasswordOrKey")
@@ -67,6 +67,22 @@ struct CredentialsView: View {
                 Button("Delete \(c.name)", role: .destructive) { _ = library.deleteCredential(id: c.id) }
             }
         }
+        // A List asks for no height, so a Mac sheet would collapse to its title and Done.
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 420)
+        #endif
+    }
+}
+
+extension CredentialsView {
+    /// A Mac sheet draws only its automatic item (bottom left) beside Done;
+    /// a primary action there is dropped, taking the Add menu with it.
+    static var addPlacement: ToolbarItemPlacement {
+        #if os(macOS)
+        .automatic
+        #else
+        .primaryAction
+        #endif
     }
 }
 

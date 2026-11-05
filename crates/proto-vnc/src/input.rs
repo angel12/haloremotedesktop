@@ -126,6 +126,62 @@ pub fn text_keys(text: &str) -> Vec<(bool, u32)> {
     keys
 }
 
+/// Turns key presses into keysyms whose letters carry the case they type.
+///
+/// Letter keys map to lowercase keysyms; with Shift held or Caps Lock on
+/// (not both) the letter is sent as a capital, as other VNC viewers do. QEMU,
+/// behind Proxmox's console, keeps the guest's Caps Lock in step with the
+/// letters it receives: a lowercase keysym while Shift is held made it turn
+/// Caps Lock on, so Shift+A typed "a". Caps Lock starts off.
+#[derive(Debug, Default, Clone)]
+pub struct KeyCase {
+    /// Bit 0: left Shift held; bit 1: right Shift held.
+    shift: u8,
+    caps: bool,
+    /// Bit `n`: letter `n` (A = 0) went down as a capital, so it comes up as one.
+    capitals: u32,
+}
+
+impl KeyCase {
+    /// The keysym for a key's press or release.
+    pub fn keysym(&mut self, usage: u32, down: bool) -> Option<u32> {
+        let sym = usage_to_keysym(usage)?;
+        let set = |bits: &mut u8, bit: u8| {
+            if down {
+                *bits |= bit;
+            } else {
+                *bits &= !bit;
+            }
+        };
+        match sym {
+            0xffe1 => set(&mut self.shift, 1),
+            0xffe2 => set(&mut self.shift, 2),
+            0xffe5 if down => self.caps = !self.caps,
+            0x61..=0x7a => {
+                let bit = 1 << (sym - 0x61);
+                let capital = if down {
+                    let capital = (self.shift != 0) != self.caps;
+                    if capital {
+                        self.capitals |= bit;
+                    } else {
+                        self.capitals &= !bit;
+                    }
+                    capital
+                } else {
+                    let capital = self.capitals & bit != 0;
+                    self.capitals &= !bit;
+                    capital
+                };
+                if capital {
+                    return Some(sym - 0x20);
+                }
+            }
+            _ => {}
+        }
+        Some(sym)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
     Left,
@@ -231,6 +287,38 @@ mod tests {
             None,
             "other usage pages are refused"
         );
+    }
+
+    #[test]
+    fn letters_carry_the_case_shift_and_caps_lock_give() {
+        let mut k = KeyCase::default();
+        let mut press = |usage: u32, down: bool| k.keysym(usage, down).unwrap();
+        assert_eq!(press(0x04, true), 'a' as u32);
+        assert_eq!(press(0x04, false), 'a' as u32);
+        // Shift (either side): capitals; symbols and digits stay unshifted.
+        assert_eq!(press(0xe1, true), 0xffe1);
+        assert_eq!(press(0x04, true), 'A' as u32);
+        assert_eq!(press(0x04, false), 'A' as u32);
+        assert_eq!(press(0x1e, true), '1' as u32);
+        assert_eq!(press(0x1e, false), '1' as u32);
+        assert_eq!(press(0xe5, true), 0xffe2);
+        assert_eq!(press(0xe1, false), 0xffe1);
+        assert_eq!(press(0x1d, true), 'Z' as u32, "right Shift still held");
+        assert_eq!(press(0xe5, false), 0xffe2);
+        // A letter comes up as the case it went down as.
+        assert_eq!(press(0x1d, false), 'Z' as u32);
+        // Caps Lock toggles on its press; Shift inverts it.
+        assert_eq!(press(0x39, true), 0xffe5);
+        assert_eq!(press(0x39, false), 0xffe5);
+        assert_eq!(press(0x05, true), 'B' as u32);
+        press(0x05, false);
+        press(0xe1, true);
+        assert_eq!(press(0x05, true), 'b' as u32);
+        press(0x05, false);
+        press(0xe1, false);
+        press(0x39, true);
+        press(0x39, false);
+        assert_eq!(press(0x05, true), 'b' as u32, "Caps Lock off again");
     }
 
     #[test]
