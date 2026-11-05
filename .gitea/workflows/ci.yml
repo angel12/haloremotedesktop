@@ -71,10 +71,10 @@ jobs:
       - name: Simulator
         # The tests' own iPhone, made when missing: in run 65020 the runner's stock
         # "iPhone 17 Pro" was gone and every iOS step failed to find a destination.
-        # The newest iOS runtime may not run an iPhone 17 Pro ("Incompatible device"),
+        # The newest iOS runtime may not run an iPhone 18 Pro ("Incompatible device"),
         # so take the newest runtime that does, else that runtime's newest iPhone.
         run: |
-          name="Halo CI iPhone"
+          name="Halo CI iPhone 18 Pro"
           udid=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
           name = sys.argv[1]
@@ -84,7 +84,7 @@ jobs:
           if [ -z "$udid" ]; then
             read -r runtime devicetype < <(xcrun simctl list runtimes available -j | python3 -c '
           import json, sys
-          want = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
+          want = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
           ios = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS"]
           ios.sort(key=lambda r: [int(p) for p in r["version"].split(".")], reverse=True)
           for r in ios:
