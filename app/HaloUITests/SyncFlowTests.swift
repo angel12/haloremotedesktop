@@ -5,7 +5,7 @@ import XCTest
 final class SyncFlowTests: XCTestCase {
     @MainActor
     func testWelcomeOffersJoinOnlyWhenSyncIsAvailable() throws {
-        let app = XCUIApplication()
+        let app = XCUIApplication.forTesting()
         app.launchArguments += [
             "-HaloTestDataName", "uitest-\(UUID().uuidString)",
             "-HaloResetData", "YES",
