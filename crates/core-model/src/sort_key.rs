@@ -13,6 +13,9 @@ pub enum SortKeyError {
 
 /// Returns a key strictly between `before` and `after`.
 /// `None` means "start of list" / "end of list".
+/// Valid existing keys have no length cap: even oversized synced keys remain
+/// editable. Generation uses linear space and constant stack, so callers need
+/// not reject or rebalance compatible keys merely because they are long.
 pub fn key_between(before: Option<&str>, after: Option<&str>) -> Result<String, SortKeyError> {
     if let Some(b) = before {
         validate(b)?;
@@ -46,41 +49,38 @@ fn validate(key: &str) -> Result<(), SortKeyError> {
 }
 
 /// `a` < `b` as base-62 fractions; `a` may be empty (= 0); `b == None` means 1.
-fn midpoint(a: &[u8], b: Option<&[u8]>) -> String {
-    let empty: &[u8] = &[];
-    if let Some(b) = b {
-        // Shared prefix (a padded with '0') carries over unchanged.
-        let mut n = 0;
-        while n < b.len() && a.get(n).copied().unwrap_or(b'0') == b[n] {
-            n += 1;
+fn midpoint(mut a: &[u8], mut b: Option<&[u8]>) -> String {
+    let mut out = String::new();
+    loop {
+        if let Some(upper) = b {
+            let mut n = 0;
+            while n < upper.len() && a.get(n).copied().unwrap_or(b'0') == upper[n] {
+                n += 1;
+            }
+            if n > 0 {
+                out.push_str(std::str::from_utf8(&upper[..n]).expect("validated ascii"));
+                a = a.get(n..).unwrap_or_default();
+                b = Some(&upper[n..]);
+                continue;
+            }
         }
-        if n > 0 {
-            let rest_a = if n < a.len() { &a[n..] } else { empty };
-            let mut out = std::str::from_utf8(&b[..n])
-                .expect("validated ascii")
-                .to_owned();
-            out.push_str(&midpoint(rest_a, Some(&b[n..])));
+        let da = a
+            .first()
+            .map_or(0, |&c| digit_value(c).expect("validated digit"));
+        let db = b.map_or(DIGITS.len(), |b| {
+            digit_value(b[0]).expect("validated digit")
+        });
+        if db - da > 1 {
+            out.push(DIGITS[(da + db) / 2] as char);
             return out;
         }
-    }
-    let da = a
-        .first()
-        .map_or(0, |&c| digit_value(c).expect("validated digit"));
-    let db = b.map_or(DIGITS.len(), |b| {
-        digit_value(b[0]).expect("validated digit")
-    });
-    if db - da > 1 {
-        return (DIGITS[(da + db) / 2] as char).to_string();
-    }
-    match b {
-        // b's first digit alone sorts between a and b.
-        Some(b) if b.len() > 1 => (b[0] as char).to_string(),
-        _ => {
-            let rest_a = if a.len() > 1 { &a[1..] } else { empty };
-            let mut out = (DIGITS[da] as char).to_string();
-            out.push_str(&midpoint(rest_a, None));
-            out
+        if let Some(upper) = b.filter(|upper| upper.len() > 1) {
+            out.push(upper[0] as char);
+            return out;
         }
+        out.push(DIGITS[da] as char);
+        a = a.get(1..).unwrap_or_default();
+        b = None;
     }
 }
 
@@ -88,6 +88,18 @@ fn midpoint(a: &[u8], b: Option<&[u8]>) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn oversized_compatible_keys_remain_editable_without_recursion() {
+        let lower = "z".repeat(100_000);
+        let next = key_between(Some(&lower), None).unwrap();
+        assert!(next > lower);
+        let upper = format!("{}1", "0".repeat(100_000));
+        let before = key_between(None, Some(&upper)).unwrap();
+        assert!(before < upper);
+        let between = key_between(Some(&lower), Some(&next)).unwrap();
+        assert!(lower < between && between < next);
+    }
 
     #[test]
     fn known_values() {

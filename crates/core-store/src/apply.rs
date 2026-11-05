@@ -34,7 +34,7 @@ pub enum Merged {
     Quarantined,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DrainReport {
     /// Records whose local copy changed.
     pub changed: Vec<Uuid>,
@@ -154,59 +154,122 @@ impl Repository {
     /// handles those first), then breaks loops and collapses duplicate
     /// trust records.
     pub fn drain_inbox(&mut self, now_ms: i64) -> Result<DrainReport, RepoError> {
-        let mut report = DrainReport::default();
-        for entry in self.store().inbox()? {
-            if entry.rtype == RTYPE_DELETED_MARKER {
-                // A deletion held until the zone was confirmed.
-                let rtype = self.store_mut().apply_remote_delete(entry.id, now_ms)?;
-                report.changed.push(entry.id);
-                report
-                    .types
-                    .insert(rtype.unwrap_or_else(|| RTYPE_NODE.to_owned()));
-                continue;
+        const PENDING_REPORT: &str = "sync_pending_drain_report";
+        let recovering = self.store().meta_get(PENDING_REPORT)?.is_some();
+        let mut report: DrainReport = self
+            .store()
+            .meta_get(PENDING_REPORT)?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let entries = self.store().inbox()?;
+        if entries.is_empty() && !recovering {
+            return Ok(report);
+        }
+        // Journal reload/repair intent before any mutation, including deletions
+        // which remove their inbox marker. A retry (or restart) finishes cleanup.
+        let mut intent = report.clone();
+        for entry in &entries {
+            if is_vault_record(&entry.rtype) || entry.rtype == RTYPE_DELETED_MARKER {
+                intent.changed.push(entry.id);
+                intent.types.insert(if entry.rtype == RTYPE_DELETED_MARKER {
+                    self.store()
+                        .get(entry.id)?
+                        .map_or_else(|| RTYPE_NODE.to_owned(), |r| r.rtype)
+                } else {
+                    entry.rtype.clone()
+                });
             }
-            if !is_vault_record(&entry.rtype) {
-                if entry.rtype == RTYPE_VAULT_HEADER {
+        }
+        self.store_mut()
+            .meta_set(PENDING_REPORT, &serde_json::to_vec(&intent)?)?;
+        let merged = (|| -> Result<(), RepoError> {
+            for entry in &entries {
+                if entry.rtype == RTYPE_DELETED_MARKER {
+                    // A deletion held until the zone was confirmed.
+                    let rtype = self.store_mut().apply_remote_delete(entry.id, now_ms)?;
+                    report.changed.push(entry.id);
+                    report
+                        .types
+                        .insert(rtype.unwrap_or_else(|| RTYPE_NODE.to_owned()));
                     continue;
                 }
-                if entry.schema > SCHEMA_VERSION {
-                    // A type from a newer app: kept untouched, the same way
-                    // as a newer-schema record (merge_remote never decrypts it).
-                    self.merge_remote(&entry, now_ms)?;
+                if !is_vault_record(&entry.rtype) {
+                    if entry.rtype == RTYPE_VAULT_HEADER {
+                        continue;
+                    }
+                    if entry.schema > SCHEMA_VERSION {
+                        // A type from a newer app: kept untouched, the same way
+                        // as a newer-schema record (merge_remote never decrypts it).
+                        self.merge_remote(entry, now_ms)?;
+                    }
+                    // Otherwise a type this app should know but doesn't: dropped.
+                    continue;
                 }
-                // Otherwise a type this app should know but doesn't: dropped.
+                match self.merge_remote(entry, now_ms)? {
+                    Merged::Unchanged => {
+                        // A previous attempt may have committed this row but failed
+                        // before the caller refreshed its in-memory view.
+                        report.changed.push(entry.id);
+                        report.types.insert(entry.rtype.clone());
+                    }
+                    Merged::Changed => {
+                        report.changed.push(entry.id);
+                        report.types.insert(entry.rtype.clone());
+                    }
+                    Merged::Requeued => {
+                        report.changed.push(entry.id);
+                        report.queued.push(entry.id);
+                        report.types.insert(entry.rtype.clone());
+                    }
+                    Merged::Quarantined => report.quarantined += 1,
+                }
+            }
+            Ok(())
+        })();
+        if merged.is_err() {
+            // Still attempt the invariant-restoring steps for the committed
+            // prefix. The durable intent survives if storage also blocks repair.
+            report = intent;
+        }
+        let repaired = (|| -> Result<(), RepoError> {
+            if report.types.contains(RTYPE_NODE) {
+                let broken = self.break_cycles(now_ms)?;
+                report.changed.extend(&broken);
+                report.queued.extend(broken);
+            }
+            if report.types.iter().any(|t| {
+                [RTYPE_KNOWN_HOST, RTYPE_INSECURE_ACK, RTYPE_PINNED_CERT].contains(&t.as_str())
+            }) {
+                report.queued.extend(self.dedupe_trust(now_ms)?);
+            }
+            Ok(())
+        })();
+        merged?;
+        repaired?;
+        if recovering {
+            for id in self.store().outbox(u32::MAX)? {
+                if self
+                    .store()
+                    .get(id)?
+                    .is_some_and(|r| report.types.contains(&r.rtype))
+                {
+                    report.queued.push(id);
+                }
+            }
+        }
+        self.store_mut()
+            .meta_set(PENDING_REPORT, &serde_json::to_vec(&report)?)?;
+        for entry in entries {
+            if entry.rtype != RTYPE_VAULT_HEADER {
                 self.store_mut().inbox_remove(entry.id)?;
-                continue;
             }
-            match self.merge_remote(&entry, now_ms)? {
-                Merged::Unchanged => {}
-                Merged::Changed => {
-                    report.changed.push(entry.id);
-                    report.types.insert(entry.rtype.clone());
-                }
-                Merged::Requeued => {
-                    report.changed.push(entry.id);
-                    report.queued.push(entry.id);
-                    report.types.insert(entry.rtype.clone());
-                }
-                Merged::Quarantined => report.quarantined += 1,
-            }
-            self.store_mut().inbox_remove(entry.id)?;
-        }
-        if report.types.contains(RTYPE_NODE) {
-            let broken = self.break_cycles(now_ms)?;
-            report.changed.extend(&broken);
-            report.queued.extend(broken);
-        }
-        if report.types.iter().any(|t| {
-            [RTYPE_KNOWN_HOST, RTYPE_INSECURE_ACK, RTYPE_PINNED_CERT].contains(&t.as_str())
-        }) {
-            report.queued.extend(self.dedupe_trust(now_ms)?);
         }
         for ids in [&mut report.changed, &mut report.queued] {
             ids.sort();
             ids.dedup();
         }
+        self.store_mut().meta_remove(PENDING_REPORT)?;
         Ok(report)
     }
 
@@ -242,7 +305,11 @@ impl Repository {
                 (
                     a.host.clone(),
                     a.port,
-                    format!("{:?}", a.kind),
+                    match a.kind {
+                        halo_core_model::InsecureKind::Unencrypted => "unencrypted",
+                        halo_core_model::InsecureKind::NoPassword => "no_password",
+                    }
+                    .to_owned(),
                     a.added_at_ms,
                     a.id,
                 )
@@ -329,7 +396,7 @@ impl Repository {
     ) -> Result<usize, RepoError> {
         let rows = self.store().all_records()?;
         let mut clock = self.clock;
-        let at = clock.tick(now_ms);
+        let at = clock.tick(now_ms)?;
         let clock_bytes = serde_json::to_vec(&at)?;
         let sealer = match target {
             Some((key, key_id)) => Some(Repository::new_verified(
@@ -441,6 +508,92 @@ mod tests {
             envelope: vec![],
             version: vec![],
         }
+    }
+
+    #[test]
+    fn partial_merge_failure_keeps_repair_intent_across_repository_reopen() {
+        let key = VaultKey::generate();
+        let (mut source, mut target) = (device(&key), device(&key));
+        let mut a = Node::new_folder("a", None, "V");
+        let mut b = Node::new_folder("b", Some(a.id), "k");
+        a.parent_id = Some(b.id);
+        source.save_node(&a, 1).unwrap();
+        source.save_node(&b, 2).unwrap();
+        for id in [a.id, b.id] {
+            target
+                .store_mut()
+                .inbox_put(&sent(&source, id, b"v"))
+                .unwrap();
+        }
+        target.store().conn.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON records WHEN (SELECT count(*) FROM records) = 1 BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(target.drain_inbox(3).is_err());
+        assert!(target.store().get(a.id).unwrap().is_some());
+        target
+            .store()
+            .conn
+            .execute_batch("DROP TRIGGER fail_second")
+            .unwrap();
+        let mut target = Repository::new_verified(target.into_store(), key, 1);
+        let report = target.drain_inbox(4).unwrap();
+        assert!(report.changed.contains(&a.id));
+        assert!(report.changed.contains(&b.id));
+        assert!(!report.queued.is_empty());
+        b = node(&mut target, b.id);
+        assert_eq!(b.parent_id, None);
+        assert!(target.store().inbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deletion_failure_retains_the_report_for_already_removed_markers() {
+        let key = VaultKey::generate();
+        let mut target = device(&key);
+        let a = Node::new_folder("a", None, "V");
+        let b = Node::new_folder("b", None, "k");
+        for node in [&a, &b] {
+            target.save_node(node, 1).unwrap();
+            target.store_mut().inbox_put(&marker(node.id)).unwrap();
+        }
+        target.store().conn.execute_batch("CREATE TRIGGER fail_delete BEFORE DELETE ON records WHEN (SELECT count(*) FROM records) = 1 BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(target.drain_inbox(2).is_err());
+        assert!(target.store().get(a.id).unwrap().is_none());
+        target
+            .store()
+            .conn
+            .execute_batch("DROP TRIGGER fail_delete")
+            .unwrap();
+        let report = target.drain_inbox(3).unwrap();
+        assert!(report.changed.contains(&a.id) && report.changed.contains(&b.id));
+        assert!(target.store().inbox().unwrap().is_empty());
+        assert!(target.store().get(b.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_drain_retries_repairs_and_reports_committed_changes() {
+        let key = VaultKey::generate();
+        let (mut source, mut target) = (device(&key), device(&key));
+        let a = Node::new_folder("a", None, "V");
+        let b = Node::new_folder("b", None, "k");
+        source.save_node(&a, 1).unwrap();
+        source.save_node(&b, 1).unwrap();
+        for id in [a.id, b.id] {
+            target
+                .store_mut()
+                .inbox_put(&sent(&source, id, b"v"))
+                .unwrap();
+        }
+        target.store().conn.execute_batch("CREATE TRIGGER fail_cleanup BEFORE DELETE ON inbox BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(target.drain_inbox(2).is_err());
+        assert_eq!(target.store().inbox().unwrap().len(), 2);
+        target
+            .store()
+            .conn
+            .execute_batch("DROP TRIGGER fail_cleanup")
+            .unwrap();
+        let report = target.drain_inbox(3).unwrap();
+        assert!(report.changed.contains(&a.id) && report.changed.contains(&b.id));
+        assert!(report.types.contains(RTYPE_NODE));
+        assert!(target.store().inbox().unwrap().is_empty());
+        assert_eq!(target.drain_inbox(4).unwrap(), DrainReport::default());
     }
 
     #[test]
@@ -690,6 +843,31 @@ mod tests {
         let mac_tree = mac.load_tree(0).unwrap().tree;
         assert_eq!(mac_tree.get(a.id).unwrap().parent_id, Some(b.id));
         assert_eq!(mac_tree.get(b.id).unwrap().parent_id, None);
+    }
+
+    #[test]
+    fn insecure_ack_deduplication_keeps_distinct_kinds() {
+        use halo_core_model::InsecureKind;
+        let key = VaultKey::generate();
+        let (mut source, mut target) = (device(&key), device(&key));
+        let old = source
+            .ack_insecure("host", 5900, Protocol::Vnc, InsecureKind::Unencrypted, 1)
+            .unwrap();
+        let newer = target
+            .ack_insecure("host", 5900, Protocol::Vnc, InsecureKind::Unencrypted, 2)
+            .unwrap();
+        let other = target
+            .ack_insecure("host", 5900, Protocol::Vnc, InsecureKind::NoPassword, 2)
+            .unwrap();
+        target
+            .store_mut()
+            .inbox_put(&sent(&source, old.id, b"v"))
+            .unwrap();
+        target.drain_inbox(3).unwrap();
+        let kept = target.load_insecure_acks(3).unwrap();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|a| a.id == newer.id));
+        assert!(kept.iter().any(|a| a.id == other.id));
     }
 
     #[test]
