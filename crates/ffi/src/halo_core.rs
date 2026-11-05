@@ -178,10 +178,19 @@ impl HaloCore {
                     header: current,
                     ..
                 } if *current == *snapshot => {
+                    let queue_upload = crate::sync::phase_of(repo.store())
+                        .map_err(HaloError::from_store)?
+                        != crate::sync::SyncPhase::Off;
                     repo.store_mut()
-                        .meta_set(META_HEADER, &next.to_json())
+                        .replace_vault_header(
+                            &next.to_json(),
+                            if queue_upload {
+                                halo_core_store::HeaderUpload::Queue
+                            } else {
+                                halo_core_store::HeaderUpload::Skip
+                            },
+                        )
                         .map_err(HaloError::from_store)?;
-                    crate::sync::header_edited(repo.store_mut()).map_err(HaloError::from_store)?;
                     *current = next;
                 }
                 Phase::Unlocked { .. } => return Err(header_changed()),
@@ -977,6 +986,46 @@ mod tests {
         drop(c);
         let reopened = core(dir.path());
         reopened.unlock_with_recovery(code).unwrap();
+    }
+
+    #[test]
+    fn replace_header_failure_preserves_memory_and_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        c.create_vault("pw".into()).unwrap();
+        let snapshot = match &mut c.lock_inner().phase {
+            Phase::Unlocked { header, repo, .. } => {
+                repo.store_mut()
+                    .meta_set(halo_core_store::sync_keys::PHASE, b"active")
+                    .unwrap();
+                header.clone()
+            }
+            _ => unreachable!(),
+        };
+        let (next, _) = snapshot
+            .regenerate_recovery("pw", KdfParams::INSECURE_FOR_TESTS)
+            .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join(DB_FILE)).unwrap();
+        db.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON meta WHEN NEW.key = 'sync_header_dirty' BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(c.replace_header(&snapshot, next.clone()).is_err());
+        match &c.lock_inner().phase {
+            Phase::Unlocked { header, repo, .. } => {
+                assert_eq!(header, &snapshot);
+                assert_eq!(
+                    repo.store().meta_get(META_HEADER).unwrap().unwrap(),
+                    snapshot.to_json()
+                );
+            }
+            _ => unreachable!(),
+        }
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        c.replace_header(&snapshot, next.clone()).unwrap();
+        drop(c);
+        let store = Store::open(&dir.path().join(DB_FILE)).unwrap();
+        assert_eq!(
+            store.meta_get(META_HEADER).unwrap().unwrap(),
+            next.to_json()
+        );
     }
 
     #[test]

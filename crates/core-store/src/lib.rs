@@ -20,4 +20,6 @@ pub use snapshot::{
     snapshot_stamp, SNAPSHOT_PREFIX,
 };
 pub use store::Store;
-pub use sync::{keys as sync_keys, InboxRow, OutboxEntry, MAX_CONFLICTS, RTYPE_DELETED_MARKER};
+pub use sync::{
+    keys as sync_keys, HeaderUpload, InboxRow, OutboxEntry, MAX_CONFLICTS, RTYPE_DELETED_MARKER,
+};

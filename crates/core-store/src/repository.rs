@@ -21,7 +21,7 @@ pub const RTYPE_KNOWN_HOST: &str = "known_host";
 pub const RTYPE_INSECURE_ACK: &str = "insecure_ack";
 pub const RTYPE_PINNED_CERT: &str = "pinned_cert";
 
-const META_HLC_LAST: &str = "hlc_last";
+pub(crate) const META_HLC_LAST: &str = "hlc_last";
 
 /// How a record type splits into merge units.
 pub fn rules_for(rtype: &str) -> &'static Rules {
@@ -105,7 +105,7 @@ pub struct Repository {
     key_id: u32,
     /// True when the key was proven against the vault header (`VaultHeader::verify_key`).
     key_verified: bool,
-    clock: Clock,
+    pub(crate) clock: Clock,
 }
 
 impl Repository {

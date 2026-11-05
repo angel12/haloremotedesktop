@@ -7,6 +7,13 @@ use uuid::Uuid;
 use crate::records::{to_record, RECORD_COLUMNS};
 use crate::{RecordRow, Store, StoreError};
 
+/// Whether a local header edit must be uploaded to the sync backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderUpload {
+    Queue,
+    Skip,
+}
+
 /// After this many conflicts in a row, a record is flagged and held back.
 pub const MAX_CONFLICTS: u32 = 5;
 
@@ -277,17 +284,7 @@ impl Store {
     /// Queues every record (a first upload, or a new account or zone).
     pub fn mark_all_dirty(&mut self, now_ms: i64) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        let ids: Vec<Uuid> = {
-            let mut stmt = tx.prepare("SELECT id FROM records ORDER BY id")?;
-            let ids = stmt
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<Uuid>>>()?;
-            ids
-        };
-        for id in ids {
-            enqueue(&tx, id, now_ms)?;
-        }
-        tx.execute("UPDATE outbox SET conflicts = 0, flagged = 0", [])?;
+        mark_all_dirty(&tx, now_ms)?;
         tx.commit()?;
         Ok(())
     }
@@ -362,24 +359,39 @@ impl Store {
     /// records, and a re-stamp of every record on the next unlock. If sync
     /// was on, it starts again with a first fetch.
     pub fn reset_after_restore(&mut self, now_ms: i64) -> Result<(), StoreError> {
-        new_device_id(self)?;
-        self.clear_versions()?;
-        self.clear_inbox()?;
+        let tx = self.conn.transaction()?;
+        let phase: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [keys::PHASE],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let bytes = *Uuid::new_v4().as_bytes();
+        apply_meta(&tx, &[(META_DEVICE_ID, Some(&bytes[..4]))])?;
+        tx.execute("UPDATE records SET version = NULL", [])?;
+        tx.execute("DELETE FROM inbox", [])?;
         for key in [
             keys::ENGINE_STATE,
             keys::REMOTE_HEADER,
             keys::REMOTE_HEADER_VERSION,
             keys::HEADER_VERSION,
         ] {
-            self.meta_remove(key)?;
+            apply_meta(&tx, &[(key, None)])?;
         }
-        self.meta_set(keys::RESTAMP_PENDING, b"1")?;
-        let phase = self.meta_get(keys::PHASE)?;
+        apply_meta(&tx, &[(keys::RESTAMP_PENDING, Some(b"1"))])?;
         if phase.is_some_and(|p| p != keys::PHASE_OFF) {
-            self.meta_set(keys::PHASE, keys::PHASE_AWAITING)?;
-            self.meta_set(keys::HEADER_DIRTY, b"1")?;
+            apply_meta(
+                &tx,
+                &[
+                    (keys::PHASE, Some(keys::PHASE_AWAITING)),
+                    (keys::HEADER_DIRTY, Some(b"1")),
+                ],
+            )?;
         }
-        self.mark_all_dirty(now_ms)
+        mark_all_dirty(&tx, now_ms)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Queues `id` again with a new generation.
@@ -424,7 +436,25 @@ impl Store {
         now_ms: i64,
         meta: &[(&str, Option<&[u8]>)],
     ) -> Result<(), StoreError> {
+        self.replace_records_and_quarantine(rows, &[], now_ms, meta)
+    }
+
+    pub(crate) fn replace_records_and_quarantine(
+        &mut self,
+        rows: &[RecordRow],
+        quarantine: &[(Uuid, String)],
+        now_ms: i64,
+        meta: &[(&str, Option<&[u8]>)],
+    ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
+        for (id, reason) in quarantine {
+            tx.execute(
+                "INSERT INTO quarantine (id, rtype, schema, envelope, deleted, version, reason, at)
+                 SELECT id, rtype, schema, envelope, deleted, version, ?2, ?3
+                 FROM records WHERE id = ?1",
+                params![id, reason, now_ms],
+            )?;
+        }
         tx.execute_batch("DELETE FROM records; DELETE FROM outbox;")?;
         for row in rows {
             tx.execute(
@@ -441,6 +471,25 @@ impl Store {
             enqueue(&tx, row.id, now_ms)?;
         }
         apply_meta(&tx, meta)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persists a local vault header edit and its optional upload generation atomically.
+    pub fn replace_vault_header(
+        &mut self,
+        header: &[u8],
+        upload: HeaderUpload,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        apply_meta(&tx, &[("vault_header", Some(header))])?;
+        if upload == HeaderUpload::Queue {
+            let generation = next_seq(&tx)?;
+            apply_meta(
+                &tx,
+                &[(keys::HEADER_DIRTY, Some(&generation.to_le_bytes()))],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -477,6 +526,21 @@ fn clear_if_current(tx: &Transaction<'_>, id: Uuid, sent: u64) -> Result<bool, S
         })
         .optional()?;
     Ok(left.is_some())
+}
+
+fn mark_all_dirty(tx: &Transaction<'_>, now_ms: i64) -> Result<(), StoreError> {
+    let ids: Vec<Uuid> = {
+        let mut stmt = tx.prepare("SELECT id FROM records ORDER BY id")?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+        ids
+    };
+    for id in ids {
+        enqueue(tx, id, now_ms)?;
+    }
+    tx.execute("UPDATE outbox SET conflicts = 0, flagged = 0", [])?;
+    Ok(())
 }
 
 #[cfg(test)]

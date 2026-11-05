@@ -231,14 +231,6 @@ fn mark_header_dirty(store: &mut Store) -> Result<(), StoreError> {
     store.meta_set(META_HEADER_DIRTY, &next.to_le_bytes())
 }
 
-/// A local passphrase or Recovery Key change: the header must upload.
-pub(crate) fn header_edited(store: &mut Store) -> Result<(), StoreError> {
-    if enabled(store)? {
-        mark_header_dirty(store)?;
-    }
-    Ok(())
-}
-
 fn set_notice(store: &mut Store, text: &str) -> Result<(), StoreError> {
     store.meta_set(META_NOTICE, text.as_bytes())
 }
