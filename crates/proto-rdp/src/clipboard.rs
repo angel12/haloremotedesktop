@@ -1,7 +1,7 @@
 //! The clipboard channel's backend: it only reports what happened; the
 //! session thread acts on it (spec §6, "Clipboard").
 
-use std::sync::mpsc::Sender;
+use halo_bounded_queue::Sender;
 
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
@@ -89,6 +89,15 @@ impl CliprdrBackend for ClipBackend {
     fn on_unlock(&mut self, _: LockDataId) {}
 }
 
+impl ClipEvent {
+    pub(crate) fn cost(&self) -> usize {
+        match self {
+            Self::Text(text) => text.capacity(),
+            _ => 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,7 +105,7 @@ mod tests {
 
     #[test]
     fn monitor_ready_asks_the_session_for_a_format_list() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = halo_bounded_queue::channel(ClipEvent::cost);
         let mut backend = ClipBackend { events: tx };
         backend.on_request_format_list();
         assert_eq!(rx.try_recv(), Ok(ClipEvent::FormatListRequested));

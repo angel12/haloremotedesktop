@@ -279,7 +279,10 @@ impl Handshake {
             }
             s.write_all(&[1]).await?; // shared
             let (w, h) = (s.read_u16().await?, s.read_u16().await?);
-            if u32::from(w) > MAX_DIMENSION || u32::from(h) > MAX_DIMENSION {
+            if u32::from(w) > MAX_DIMENSION
+                || u32::from(h) > MAX_DIMENSION
+                || !halo_framebuffer::desktop_fits(u32::from(w), u32::from(h))
+            {
                 return Err(VncError::Protocol("desktop too large".into()));
             }
             let mut pf = [0u8; 16];
@@ -326,13 +329,21 @@ impl Authed {
             });
         }
         let (rd, wr) = tokio::io::split(self.stream);
-        let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (out_tx, out_rx) = halo_bounded_queue::channel(Vec::<u8>::capacity);
         let mut setup = m::set_pixel_format(&m::PixelFormat::BGRX);
         setup.extend_from_slice(&m::set_encodings(&m::CLIENT_ENCODINGS));
         setup.extend_from_slice(&m::update_request(false, 0, 0, w, h));
         let _ = out_tx.send(setup);
-        let writer = tokio::spawn(write_loop(wr, out_rx)).abort_handle();
-        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let mut cancel = out_tx.cancellation();
+        let writer = tokio::spawn(async move {
+            tokio::select! { _ = cancel.cancelled() => {}, _ = write_loop(wr, out_rx) => {} }
+        })
+        .abort_handle();
+        let (ev_tx, ev_rx) = halo_bounded_queue::channel(|event| match event {
+            VncEvent::Cursor { rgba, .. } => rgba.capacity(),
+            VncEvent::ClipboardText(text) => text.capacity(),
+            _ => 0,
+        });
         let layout = Arc::new(Mutex::new(Layout::default()));
         let cx = ReadCtx {
             rd,
@@ -344,7 +355,9 @@ impl Authed {
             layout: layout.clone(),
             drawing: None,
         };
-        let reader = tokio::spawn(read_loop(cx)).abort_handle();
+        let mut cancel = out_tx.cancellation();
+        let mut events_cancel = cx.events.cancellation();
+        let reader = tokio::spawn(async move { tokio::select! { _ = cancel.cancelled() => {}, _ = events_cancel.cancelled() => {}, _ = read_loop(cx) => {} } }).abort_handle();
         (
             VncReader { events: ev_rx },
             VncWriter {
@@ -358,7 +371,7 @@ impl Authed {
 
 async fn write_loop(
     mut wr: WriteHalf<Box<dyn VncStream>>,
-    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut rx: halo_bounded_queue::Receiver<Vec<u8>>,
 ) {
     while let Some(bytes) = rx.recv().await {
         if wr.write_all(&bytes).await.is_err() {
@@ -374,7 +387,7 @@ async fn write_loop(
 
 /// Receives what the reader task saw. Cancel-safe.
 pub struct VncReader {
-    events: mpsc::UnboundedReceiver<VncEvent>,
+    events: halo_bounded_queue::Receiver<VncEvent>,
 }
 
 impl VncReader {
@@ -388,7 +401,7 @@ impl VncReader {
 
 /// Sends input and requests. Owns the connection: dropping it disconnects.
 pub struct VncWriter {
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: halo_bounded_queue::Sender<Vec<u8>>,
     layout: Arc<Mutex<Layout>>,
     tasks: [AbortHandle; 2],
 }
@@ -441,14 +454,14 @@ impl VncWriter {
 
 struct ReadCtx {
     rd: ReadHalf<Box<dyn VncStream>>,
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: halo_bounded_queue::Sender<Vec<u8>>,
     pixels: mpsc::Sender<Work>,
     /// Bytes of pixel data that may be queued; see [`pixels::QUEUE_BYTES`].
     budget: Arc<Semaphore>,
     /// The desktop size once the queued work is done: rectangles are checked
     /// against it before their pixels are read.
     size: (u32, u32),
-    events: mpsc::UnboundedSender<VncEvent>,
+    events: halo_bounded_queue::Sender<VncEvent>,
     layout: Arc<Mutex<Layout>>,
     /// The last update, still being drawn: its result, an error ending the session.
     drawing: Option<Drawn>,
@@ -646,7 +659,8 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
         m::ENC_ZRLE => {
             inside()?;
             let len = read_body_len(rd).await?;
-            let permit = pixels::acquire(&cx.budget, len).await?;
+            let cost = crate::decode::ZrleDecoder::working_bytes(w as usize, h as usize, len)?;
+            let permit = pixels::acquire(&cx.budget, cost).await?;
             let body = read_body(rd, len).await?;
             let work = Work::Zrle {
                 rect,
@@ -706,7 +720,7 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
 }
 
 async fn resize(cx: &mut ReadCtx, w: u32, h: u32) -> Result<Option<(u32, u32)>, VncError> {
-    if w > MAX_DIMENSION || h > MAX_DIMENSION {
+    if w > MAX_DIMENSION || h > MAX_DIMENSION || !halo_framebuffer::desktop_fits(w, h) {
         return Err(VncError::Protocol("desktop too large".into()));
     }
     if cx.size == (w, h) || w == 0 || h == 0 {

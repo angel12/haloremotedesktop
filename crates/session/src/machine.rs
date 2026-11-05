@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -79,13 +79,13 @@ enum WriteOp {
 /// flow control that only reading unblocks, so the session task never awaits
 /// one. Dropping this drops the writer, which tears the connection down.
 struct WriterTask {
-    ops: mpsc::UnboundedSender<WriteOp>,
+    ops: halo_bounded_queue::Sender<WriteOp>,
     task: JoinHandle<()>,
 }
 
 impl WriterTask {
     fn spawn<W: Writer>(mut writer: W) -> Self {
-        let (ops, mut rx) = mpsc::unbounded_channel();
+        let (ops, mut rx) = halo_bounded_queue::channel(WriteOp::cost);
         let task = tokio::spawn(async move {
             while let Some(op) = rx.recv().await {
                 match op {
@@ -103,8 +103,10 @@ impl WriterTask {
     }
 
     fn send(&self, op: WriteOp) {
-        // Fails only once the task has ended, when the connection is gone.
-        let _ = self.ops.send(op);
+        // Overflow ends the connection instead of losing ordered input while it stays live.
+        if self.ops.send(op).is_err() {
+            self.task.abort();
+        }
     }
 
     /// Closes politely after the queued input, or gives up after [`CLOSE_TIMEOUT`].
@@ -122,7 +124,7 @@ impl Drop for WriterTask {
 
 struct Ctl<'a> {
     shared: &'a Shared,
-    cmds: &'a mut mpsc::UnboundedReceiver<Command>,
+    cmds: &'a mut halo_bounded_queue::Receiver<Command>,
     network: &'a mut watch::Receiver<u64>,
     size: TermSize,
     /// The last remote desktop size asked for; asked again after a reconnect.
@@ -150,7 +152,7 @@ impl Ctl<'_> {
 pub(crate) async fn run<D: Driver>(
     mut driver: D,
     shared: Arc<Shared>,
-    mut cmds: mpsc::UnboundedReceiver<Command>,
+    mut cmds: halo_bounded_queue::Receiver<Command>,
     mut network: watch::Receiver<u64>,
     size: TermSize,
 ) {
@@ -279,6 +281,12 @@ async fn connect_once<D: Driver>(
 /// Relays output and input until the connection ends or the user closes.
 async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>) -> End {
     loop {
+        if writer.ops.is_failed() {
+            ctl.shared.events.close(CloseReason::Internal(
+                "The session input backlog exceeded its limit.".into(),
+            ));
+            return End::UserClosed;
+        }
         let room = ctl.shared.events.has_room();
         tokio::select! {
             event = reader.next(), if room => match event {
@@ -397,6 +405,25 @@ async fn reconnect<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>) -> Step<D> {
         match connect_once(driver, ctl, true, false).await {
             Step::Failed(e) if e.is_retryable() => continue,
             other => return other,
+        }
+    }
+}
+
+impl Command {
+    pub(crate) fn cost(&self) -> usize {
+        match self {
+            Self::Send(b) => b.capacity(),
+            Self::Clipboard(t) | Self::Input(InputEvent::Text { text: t }) => t.capacity(),
+            _ => 0,
+        }
+    }
+}
+impl WriteOp {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Write(b) => b.capacity(),
+            Self::Clipboard(t) | Self::Input(InputEvent::Text { text: t }) => t.capacity(),
+            _ => 0,
         }
     }
 }

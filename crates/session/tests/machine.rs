@@ -938,3 +938,23 @@ async fn sizes_asked_for_while_off_are_used_by_the_start() {
         ]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn flooding_a_stalled_writer_terminates_and_releases_it() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok]);
+    let h = open(&m, &world);
+    next_state(&h).await;
+    next_state(&h).await;
+    world.stall_writes(true);
+    for _ in 0..300 {
+        h.send(vec![0; 64 * 1024]);
+        settle().await;
+    }
+    assert!(matches!(
+        soon("overload close", h.next_event()).await,
+        SessionEvent::Closed(CloseReason::Internal(_))
+    ));
+    settle().await;
+    assert_eq!(world.writers_dropped.load(Ordering::SeqCst), 1);
+}

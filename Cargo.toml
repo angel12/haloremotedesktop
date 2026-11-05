@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/bounded-queue",
     "crates/core-model",
     "crates/core-vault",
     "crates/core-store",
@@ -26,6 +27,7 @@ rust-version = "1.89"
 publish = false
 
 [workspace.dependencies]
+halo-bounded-queue = { path = "crates/bounded-queue" }
 halo-core-model = { path = "crates/core-model" }
 halo-core-vault = { path = "crates/core-vault" }
 halo-core-store = { path = "crates/core-store" }

@@ -565,3 +565,84 @@ async fn a_silent_stream_times_out() {
     let r = halo_proto_vnc::connect_stream(client, Duration::from_millis(100)).await;
     assert!(matches!(r, Err(VncError::Timeout)));
 }
+
+#[tokio::test]
+async fn stalled_wire_overflow_ends_the_reader_and_is_cancellable() {
+    let (client, server) = tokio::io::duplex(64);
+    let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let authed = hs.auth_vnc("secret12").await.unwrap();
+    let _stalled_server = server.await.unwrap();
+    let (mut reader, writer) = authed.start(Arc::new(Framebuffer::new(1, 1)));
+    // No transport reads: admission must fail at a finite byte budget.
+    for _ in 0..100 {
+        writer.cut_text(&"x".repeat(128 * 1024));
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .unwrap(),
+        VncEvent::Lost(_)
+    ));
+    writer.close();
+}
+
+#[tokio::test]
+async fn protocol_bell_flood_with_stalled_consumer_is_bounded() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let authed = hs.auth_vnc("secret12").await.unwrap();
+    let mut server = server.await.unwrap();
+    let (mut reader, writer) = authed.start(Arc::new(Framebuffer::new(1, 1)));
+    server.write_all(&vec![m::S_BELL; 4096]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut bells = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .unwrap()
+        {
+            VncEvent::Bell => bells += 1,
+            VncEvent::Lost(_) => break,
+            _ => {}
+        }
+    }
+    assert!(bells <= halo_bounded_queue::MAX_ITEMS);
+    writer.close();
+}
+
+#[tokio::test]
+async fn oversized_area_is_rejected_at_handshake_and_resize() {
+    let port = fake_server(16384, 16384, |_s| async {}).await;
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    assert!(matches!(hs.auth_none().await, Err(VncError::Protocol(_))));
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut setup = [0; 64];
+        let _ = s.read(&mut setup).await;
+        let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        update.extend_from_slice(&16384u16.to_be_bytes());
+        update.extend_from_slice(&16384u16.to_be_bytes());
+        update.extend_from_slice(&m::ENC_DESKTOP_SIZE.to_be_bytes());
+        s.write_all(&update).await.unwrap();
+    })
+    .await;
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb.clone());
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .unwrap(),
+        VncEvent::Lost(VncError::Protocol(_))
+    ));
+    assert_eq!(fb.size(), (8, 8));
+}

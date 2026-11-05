@@ -8,7 +8,9 @@ pub const MAX_SCALE: u32 = 500;
 /// Whether a desktop the server chose is too big to hold (spec §6: at most
 /// 8192 pixels per side, Display Control's own limit).
 pub fn too_big(width: u16, height: u16) -> bool {
-    u32::from(width) > MAX_SIDE || u32::from(height) > MAX_SIDE || width == 0 || height == 0
+    u32::from(width) > MAX_SIDE
+        || u32::from(height) > MAX_SIDE
+        || !halo_framebuffer::desktop_fits(u32::from(width), u32::from(height))
 }
 
 /// A desktop size in pixels and Windows' scale in percent.
@@ -26,7 +28,11 @@ impl DisplayRequest {
         let width = width.clamp(MIN_SIDE, MAX_SIDE) & !1;
         Self {
             width,
-            height: height.clamp(MIN_SIDE, MAX_SIDE),
+            height: height.clamp(MIN_SIDE, MAX_SIDE).min(
+                (halo_framebuffer::MAX_FRAME_BYTES
+                    / (width as usize * 4).next_multiple_of(halo_framebuffer::ROW_ALIGN))
+                    as u32,
+            ),
             scale_percent: scale_percent.clamp(MIN_SCALE, MAX_SCALE),
         }
     }
@@ -38,7 +44,8 @@ mod tests {
 
     #[test]
     fn desktops_past_8192_or_empty_are_refused() {
-        assert!(!too_big(8192, 8192));
+        assert!(too_big(8192, 8192));
+        assert!(!too_big(3840, 2160));
         assert!(too_big(8193, 100));
         assert!(too_big(100, u16::MAX));
         assert!(too_big(0, 100));

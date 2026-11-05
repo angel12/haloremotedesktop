@@ -70,15 +70,32 @@ impl ZrleDecoder {
     /// subencoding byte, a 127-entry palette and 4 bytes per pixel (plain RLE
     /// with run length 1 is the worst case).
     fn max_inflated(w: usize, h: usize) -> usize {
-        let mut total = 0usize;
-        for ty in (0..h).step_by(TILE) {
-            for tx in (0..w).step_by(TILE) {
-                let n = TILE.min(w - tx).saturating_mul(TILE.min(h - ty));
-                let tile = n.saturating_mul(4).saturating_add(1 + 127 * 3);
-                total = total.saturating_add(tile);
-            }
+        w.saturating_mul(h).saturating_mul(4).saturating_add(
+            w.div_ceil(TILE)
+                .saturating_mul(h.div_ceil(TILE))
+                .saturating_mul(382),
+        )
+    }
+
+    /// Compressed input, inflated storage (including the overflow sentinel), and output.
+    pub(crate) fn working_bytes(
+        w: usize,
+        h: usize,
+        compressed: usize,
+    ) -> Result<usize, DecodeError> {
+        let output = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(DecodeError::Corrupt("ZRLE dimensions overflow"))?;
+        let cost = Self::max_inflated(w, h)
+            .checked_add(1)
+            .and_then(|n| n.checked_add(output))
+            .and_then(|n| n.checked_add(compressed))
+            .ok_or(DecodeError::Corrupt("ZRLE dimensions overflow"))?;
+        if cost > crate::pixels::QUEUE_BYTES {
+            return Err(DecodeError::Corrupt("ZRLE working set too large"));
         }
-        total
+        Ok(cost)
     }
 
     fn inflate(&mut self, compressed: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
@@ -122,6 +139,7 @@ impl ZrleDecoder {
         h: usize,
         compressed: &[u8],
     ) -> Result<Vec<u8>, DecodeError> {
+        Self::working_bytes(w, h, compressed.len())?;
         let data = self.inflate(compressed, Self::max_inflated(w, h))?;
         let mut cur = Cursor { data: &data, at: 0 };
         let mut out = vec![0u8; w * h * 4];
@@ -460,5 +478,17 @@ mod tests {
         let rgba = cursor_rgba(2, 1, &pixels, &[0b1000_0000]).unwrap();
         assert_eq!(rgba, vec![0, 0, 255, 255, 0, 255, 0, 0]);
         assert_eq!(cursor_len(9, 2), 9 * 2 * 4 + 2 * 2);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[test]
+    fn cost_includes_all_three_live_payloads_and_rejects_overflow() {
+        let cost = ZrleDecoder::working_bytes(1024, 1024, 30_411).unwrap();
+        assert!(cost >= 30_411 + 3_145_984 + 4_194_304);
+        assert!(ZrleDecoder::default().decode(usize::MAX, 2, &[]).is_err());
+        assert!(ZrleDecoder::working_bytes(16384, 16384, 1).is_err());
     }
 }

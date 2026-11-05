@@ -38,31 +38,65 @@ impl AudioChunk {
         if per_second == 0 {
             return 0;
         }
-        u32::try_from(self.pcm.len() as u64 * 1000 / per_second).unwrap_or(u32::MAX)
+        u32::try_from(
+            (self.pcm.len() as u64)
+                .saturating_mul(1000)
+                .div_ceil(per_second),
+        )
+        .unwrap_or(u32::MAX)
     }
 }
 
 /// Sound waiting for the app. Closing it ends [`AudioQueue::next`].
 #[derive(Debug, Default)]
 pub struct AudioQueue {
-    chunks: Mutex<VecDeque<AudioChunk>>,
+    chunks: Mutex<AudioBacklog>,
     ready: Notify,
     closed: AtomicBool,
 }
 
+#[derive(Debug, Default)]
+struct AudioBacklog {
+    chunks: VecDeque<AudioChunk>,
+    millis: u64,
+    bytes: usize,
+}
+impl AudioBacklog {
+    fn pop_front(&mut self) -> Option<AudioChunk> {
+        let chunk = self.chunks.pop_front()?;
+        self.millis -= u64::from(chunk.millis());
+        self.bytes -= chunk.pcm.len();
+        Some(chunk)
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+}
+
 impl AudioQueue {
-    fn lock(&self) -> MutexGuard<'_, VecDeque<AudioChunk>> {
+    fn lock(&self) -> MutexGuard<'_, AudioBacklog> {
         self.chunks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Adds a block, dropping the oldest while more than [`MAX_QUEUED_MS`] wait.
     pub fn push(&self, chunk: AudioChunk) {
+        // A byte ceiling also bounds malformed formats with enormous rates.
+        const MAX_BYTES: usize = 1024 * 1024;
+        let millis = chunk.millis();
+        if self.closed.load(Ordering::Acquire)
+            || millis == 0
+            || millis > MAX_QUEUED_MS
+            || chunk.pcm.len() > MAX_BYTES
+        {
+            return;
+        }
         {
             let mut chunks = self.lock();
-            chunks.push_back(chunk);
-            while chunks.len() > 1
-                && chunks.iter().map(AudioChunk::millis).sum::<u32>() > MAX_QUEUED_MS
-            {
+            chunks.millis += u64::from(millis);
+            chunks.bytes += chunk.pcm.len();
+            chunks.chunks.push_back(chunk);
+            while chunks.millis > u64::from(MAX_QUEUED_MS) || chunks.bytes > MAX_BYTES {
                 chunks.pop_front();
             }
         }
@@ -205,5 +239,32 @@ mod tests {
         let c = q.lock().pop_front().unwrap();
         assert_eq!((c.sample_rate, c.channels, c.pcm.len()), (44_100, 2, 8));
         assert!(q.lock().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[tokio::test]
+    async fn tiny_packets_and_invalid_formats_are_bounded() {
+        let q = AudioQueue::default();
+        for _ in 0..20_000 {
+            q.push(AudioChunk {
+                sample_rate: 48_000,
+                channels: 2,
+                pcm: vec![0; 96],
+            });
+        }
+        q.push(AudioChunk {
+            sample_rate: 0,
+            channels: 0,
+            pcm: vec![1],
+        });
+        q.close();
+        let mut count = 0;
+        while q.next().await.is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 500);
     }
 }

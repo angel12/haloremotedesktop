@@ -290,9 +290,28 @@ impl Framebuffer {
 
     /// A new size: new memory, a new epoch, everything damaged. If `lock` handed
     /// the old memory to the UI and the UI hasn't acknowledged a newer epoch,
-    /// it stays valid until it does; otherwise it is freed now.
+    /// it stays valid until it does; otherwise it is freed now. Invalid or over-budget
+    /// requests leave the buffer unchanged; use [`Self::try_resize`] to observe rejection.
     pub fn resize(&self, width: u32, height: u32) {
+        let _ = self.try_resize(width, height);
+    }
+
+    /// Resizes only when aligned current, retained, and replacement storage fits
+    /// the 96 MiB CPU budget. Existing snapshots remain valid on rejection.
+    pub fn try_resize(&self, width: u32, height: u32) -> bool {
+        if !crate::desktop_fits(width, height) {
+            return false;
+        }
         let _hold = self.writer_hold();
+        {
+            let state = self.state();
+            let retained: usize = state.retired.iter().map(Buffer::len).sum();
+            // Reserve the full per-buffer ceiling before allocating replacement.
+            if retained + state.current.len() + crate::MAX_FRAME_BYTES > 3 * crate::MAX_FRAME_BYTES
+            {
+                return false;
+            }
+        }
         // As the Writer holder no one else can resize, so the epoch can't
         // change while the new buffer is allocated outside the mutex.
         let epoch = self.state().current.epoch + 1;
@@ -309,6 +328,7 @@ impl Framebuffer {
         };
         drop(state);
         drop(freed);
+        true
     }
 
     /// The UI's lock: waits for any writer, then returns the pixels and the
