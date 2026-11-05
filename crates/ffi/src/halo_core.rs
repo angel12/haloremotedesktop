@@ -21,6 +21,8 @@ pub enum VaultState {
     NoVault,
     Locked,
     Unlocked,
+    /// Terminal failure: discard this core and reopen the vault.
+    Failed,
 }
 
 /// The 32-byte vault key, handed to Swift only so it can be stored in the Keychain.
@@ -162,12 +164,16 @@ impl HaloCore {
         }))
     }
 
-    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+    pub(crate) fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>, HaloError> {
         // A panic may have committed storage changes and consumed the old phase.
         // Never revive that state or continue using a partially transitioned core.
-        self.inner
-            .lock()
-            .expect("core state poisoned; reopen the vault")
+        self.inner.lock().map_err(|_| {
+            HaloError::new(
+                crate::ErrorKind::Unexpected,
+                "Halo core failed. Restart Halo to reopen the vault.",
+                false,
+            )
+        })
     }
 
     /// Persists `next` and installs it, only if the unlocked vault's header is
@@ -175,7 +181,7 @@ impl HaloCore {
     /// `vault` after releasing the lock.
     fn replace_header(&self, snapshot: &VaultHeader, next: VaultHeader) -> Result<(), HaloError> {
         {
-            let mut inner = self.lock_inner();
+            let mut inner = self.lock_inner()?;
             match &mut inner.phase {
                 Phase::Unlocked {
                     repo,
@@ -242,7 +248,7 @@ impl HaloCore {
     }
 
     fn locked_header(&self) -> Result<VaultHeader, HaloError> {
-        match &self.lock_inner().phase {
+        match &self.lock_inner()?.phase {
             Phase::Locked { header, .. } => Ok(header.clone()),
             Phase::Unlocked { .. } => Err(HaloError::invalid("The vault is already unlocked.")),
             Phase::NoVault { .. } => Err(HaloError::invalid("No vault exists yet.")),
@@ -253,7 +259,7 @@ impl HaloCore {
     /// Installs a key already verified against `header` and loads the tree.
     fn install(&self, header: &VaultHeader, key: VaultKey) -> Result<(), HaloError> {
         {
-            let mut inner = self.lock_inner();
+            let mut inner = self.lock_inner()?;
             let (store, current) = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
                 Phase::Locked {
                     store,
@@ -337,7 +343,7 @@ impl HaloCore {
         &self,
         f: impl FnOnce(&Tree, &BTreeMap<Uuid, Credential>) -> Result<R, HaloError>,
     ) -> Result<R, HaloError> {
-        match &self.lock_inner().phase {
+        match &self.lock_inner()?.phase {
             Phase::Unlocked {
                 tree, credentials, ..
             } => f(tree, credentials),
@@ -351,7 +357,7 @@ impl HaloCore {
         &self,
         f: impl FnOnce(&mut Repository, i64) -> Result<R, HaloError>,
     ) -> Result<R, HaloError> {
-        let result = match &mut self.lock_inner().phase {
+        let result = match &mut self.lock_inner()?.phase {
             Phase::Unlocked { repo, .. } => f(repo, now_ms()),
             _ => Err(HaloError::locked()),
         }?;
@@ -372,7 +378,7 @@ impl HaloCore {
         &self,
         f: impl FnOnce(&Store) -> Result<R, HaloError>,
     ) -> Result<Option<R>, HaloError> {
-        match &self.lock_inner().phase {
+        match &self.lock_inner()?.phase {
             Phase::Locked { store, .. } => f(store).map(Some),
             Phase::Unlocked { repo, .. } => f(repo.store()).map(Some),
             Phase::NoVault { .. } => Ok(None),
@@ -387,7 +393,7 @@ impl HaloCore {
     pub(crate) fn restore_store_from(&self, source: &Path, now_ms: i64) -> Result<(), HaloError> {
         let snapshots = self.snapshots_dir();
         {
-            let mut inner = self.lock_inner();
+            let mut inner = self.lock_inner()?;
             let do_restore = |store: &mut Store, has_vault: bool| -> Result<(), HaloError> {
                 if has_vault {
                     // Chosen under the lock, and never a name already in use: the
@@ -483,7 +489,7 @@ impl HaloCore {
         ) -> Result<(R, ChangeSet), HaloError>,
     ) -> Result<R, HaloError> {
         let (result, change) = {
-            let mut inner = self.lock_inner();
+            let mut inner = self.lock_inner()?;
             match &mut inner.phase {
                 Phase::Unlocked {
                     repo,
@@ -509,7 +515,10 @@ impl HaloCore {
     }
 
     pub fn state(&self) -> VaultState {
-        match self.lock_inner().phase {
+        let Ok(inner) = self.lock_inner() else {
+            return VaultState::Failed;
+        };
+        match inner.phase {
             Phase::NoVault { .. } => VaultState::NoVault,
             Phase::Locked { .. } | Phase::Swapping => VaultState::Locked,
             Phase::Unlocked { .. } => VaultState::Unlocked,
@@ -519,7 +528,7 @@ impl HaloCore {
     /// Slow (key derivation). Call from a background task.
     pub fn create_vault(&self, passphrase: String) -> Result<NewVaultInfo, HaloError> {
         let kdf = {
-            let inner = self.lock_inner();
+            let inner = self.lock_inner()?;
             match inner.phase {
                 Phase::NoVault { .. } => inner.kdf,
                 _ => return Err(HaloError::invalid("A vault already exists.")),
@@ -536,7 +545,7 @@ impl HaloCore {
             },
         };
         {
-            let mut inner = self.lock_inner();
+            let mut inner = self.lock_inner()?;
             let mut store = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
                 Phase::NoVault { store } => store,
                 other => {
@@ -602,7 +611,7 @@ impl HaloCore {
     /// Slow (key derivation). The vault key, and so the Keychain item, is unchanged.
     pub fn change_passphrase(&self, old: String, new: String) -> Result<(), HaloError> {
         let (header, kdf) = {
-            let inner = self.lock_inner();
+            let inner = self.lock_inner()?;
             match &inner.phase {
                 Phase::Unlocked { header, .. } => (header.clone(), inner.kdf),
                 _ => return Err(HaloError::locked()),
@@ -625,7 +634,7 @@ impl HaloCore {
         new: String,
     ) -> Result<(), HaloError> {
         let (header, kdf) = {
-            let inner = self.lock_inner();
+            let inner = self.lock_inner()?;
             match &inner.phase {
                 Phase::Unlocked { header, .. } => (header.clone(), inner.kdf),
                 _ => return Err(HaloError::locked()),
@@ -645,7 +654,7 @@ impl HaloCore {
     pub fn regenerate_recovery_key(&self, passphrase: String) -> Result<String, HaloError> {
         let passphrase = Zeroizing::new(passphrase);
         let (header, kdf) = {
-            let inner = self.lock_inner();
+            let inner = self.lock_inner()?;
             match &inner.phase {
                 Phase::Unlocked { header, .. } => (header.clone(), inner.kdf),
                 _ => return Err(HaloError::locked()),
@@ -657,10 +666,15 @@ impl HaloCore {
         Ok(recovery.display())
     }
 
-    /// Drops the unlocked state; the vault key is zeroized.
+    /// Drops healthy unlocked state; the vault key is zeroized.
+    /// A poisoned core stays Failed and is never inspected or reused. Its remaining
+    /// owned secrets are dropped only when all owners release the core.
     pub fn lock(&self) {
         let changed = {
-            let mut inner = self.lock_inner();
+            let Ok(mut inner) = self.lock_inner() else {
+                self.vault_changed();
+                return;
+            };
             match std::mem::replace(&mut inner.phase, Phase::Swapping) {
                 Phase::Unlocked { repo, header, .. } => {
                     inner.phase = Phase::Locked {
@@ -680,16 +694,16 @@ impl HaloCore {
         }
     }
 
-    pub fn status(&self) -> CoreStatus {
-        match &self.lock_inner().phase {
+    pub fn status(&self) -> Result<CoreStatus, HaloError> {
+        Ok(match &self.lock_inner()?.phase {
             Phase::Unlocked { status, .. } => status.clone(),
             _ => CoreStatus::default(),
-        }
+        })
     }
 
     /// Writes quarantined records (still encrypted) as JSON Lines. Returns the count.
     pub fn export_quarantine(&self, path: String) -> Result<u32, HaloError> {
-        match &self.lock_inner().phase {
+        match &self.lock_inner()?.phase {
             Phase::Unlocked { repo, .. } => repo
                 .store()
                 .export_quarantine(Path::new(&path))
@@ -732,12 +746,22 @@ mod tests {
     fn a_panicked_transition_cannot_reuse_partial_core_state() {
         let (_dir, core) = unlocked_test_core();
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut inner = core.lock_inner();
+            let mut inner = core.lock_inner().unwrap();
             inner.phase = Phase::Swapping;
             panic!("injected transition failure");
         }));
         assert!(failed.is_err());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.status())).is_err());
+        assert_eq!(core.state(), VaultState::Failed);
+        assert_eq!(kind(core.status()), ErrorKind::Unexpected);
+        assert_eq!(kind(core.read(|_, _| Ok(()))), ErrorKind::Unexpected);
+        assert_eq!(
+            kind(core.unlock_with_passphrase("pw".into())),
+            ErrorKind::Unexpected
+        );
+        assert_eq!(kind(core.with_repo(|_, _| Ok(()))), ErrorKind::Unexpected);
+        assert_eq!(kind(core.clone().sync().status()), ErrorKind::Unexpected);
+        core.lock();
+        assert_eq!(core.state(), VaultState::Failed);
     }
 
     #[test]
@@ -904,7 +928,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = core(dir.path());
         c.create_vault("pw".into()).unwrap();
-        assert_eq!(c.status(), CoreStatus::default());
+        assert_eq!(c.status().unwrap(), CoreStatus::default());
         let out = dir.path().join("q.jsonl");
         assert_eq!(
             c.export_quarantine(out.to_string_lossy().into_owned())
@@ -1011,7 +1035,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = core(dir.path());
         c.create_vault("pw".into()).unwrap();
-        let snapshot = match &mut c.lock_inner().phase {
+        let snapshot = match &mut c.lock_inner().unwrap().phase {
             Phase::Unlocked { header, repo, .. } => {
                 repo.store_mut()
                     .meta_set(halo_core_store::sync_keys::PHASE, b"active")
@@ -1026,7 +1050,7 @@ mod tests {
         let db = rusqlite::Connection::open(dir.path().join(DB_FILE)).unwrap();
         db.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON meta WHEN NEW.key = 'sync_header_dirty' BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
         assert!(c.replace_header(&snapshot, next.clone()).is_err());
-        match &c.lock_inner().phase {
+        match &c.lock_inner().unwrap().phase {
             Phase::Unlocked { header, repo, .. } => {
                 assert_eq!(header, &snapshot);
                 assert_eq!(
@@ -1051,7 +1075,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = core(dir.path());
         c.create_vault("pw".into()).unwrap();
-        let snapshot = match &c.lock_inner().phase {
+        let snapshot = match &c.lock_inner().unwrap().phase {
             Phase::Unlocked { header, .. } => header.clone(),
             _ => unreachable!(),
         };

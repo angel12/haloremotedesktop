@@ -47,11 +47,29 @@ impl HaloCore {
                     .map(|p| Zeroizing::new(p.expose().to_owned())),
             ))
         })?;
-        work(
+        let result = work(
             &name,
             &private_key,
             passphrase.as_deref().map(String::as_str),
-        )
+        )?;
+        self.read(|_, credentials| {
+            let c = credentials.get(&id).ok_or_else(HaloError::not_found)?;
+            match &c.secret {
+                CredentialSecret::SshKey {
+                    private_key: current,
+                    passphrase: current_pass,
+                } if c.name == name
+                    && current.expose() == private_key.as_str()
+                    && current_pass.as_ref().map(|p| p.expose())
+                        == passphrase.as_deref().map(String::as_str) =>
+                {
+                    Ok(result)
+                }
+                _ => Err(HaloError::invalid(
+                    "The credential changed. Load its public key again.",
+                )),
+            }
+        })
     }
 
     fn add_key_credential(
@@ -124,7 +142,7 @@ impl HaloCore {
 
     /// The public key of an SSH key credential. Run on a blocking worker: an
     /// encrypted key can require an expensive KDF. The zeroizing snapshot is
-    /// independent of subsequent credential edits/locking; only public data returns.
+    /// owned by the worker; edits or locking reject its result. Only public data returns.
     pub fn ssh_public_key(&self, credential_id: String) -> Result<SshPublicKeyInfo, HaloError> {
         let id = parse_id(&credential_id)?;
         self.with_ssh_key_snapshot(id, |name, private_key, passphrase| {
@@ -208,6 +226,23 @@ mod tests {
         reader.join().unwrap();
         assert!(responsive, "key processing held the global core lock");
         assert_eq!(fingerprint(&public), fixture_fingerprint("ed25519_enc"));
+    }
+
+    #[test]
+    fn key_snapshot_rejects_lock_and_credential_changes() {
+        for lock in [false, true] {
+            let (_dir, core) = unlocked_test_core();
+            let id = core.generate_ssh_key("key".into(), "u".into()).unwrap();
+            let result = core.with_ssh_key_snapshot(id.parse().unwrap(), |_, _, _| {
+                if lock {
+                    core.lock();
+                } else {
+                    core.delete_credential(id.clone()).unwrap();
+                }
+                Ok("stale public key")
+            });
+            assert!(result.is_err(), "must not return a stale public key");
+        }
     }
 
     #[test]

@@ -94,6 +94,15 @@ impl client::Handler for ClientHandler {
 pub struct Connection {
     handle: client::Handle<ClientHandler>,
     timeout: Duration,
+    transport: Option<Transport>,
+}
+
+/// Owns the socket pump even when russh has detached its session task.
+pub(crate) struct Transport(tokio::task::JoinHandle<()>);
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// One keyboard-interactive question.
@@ -185,6 +194,11 @@ async fn handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let (stream_end, mut session_end) = tokio::io::duplex(64 * 1024);
+    let mut stream = stream;
+    let transport = Transport(tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut session_end).await;
+    }));
     let config = Arc::new(client::Config {
         keepalive_interval: params.keepalive,
         keepalive_max: 3,
@@ -198,17 +212,23 @@ where
     };
     // The session must keep reading while it writes, or a server that does the
     // same can deadlock it (see `read_ahead`).
-    let handshake = client::connect_stream(config, ReadAhead::new(stream), handler);
+    let handshake = client::connect_stream(config, ReadAhead::new(stream_end), handler);
     tokio::pin!(handshake);
     let timer = sleep_until(deadline);
     tokio::pin!(timer);
+    let mut checking = true;
     loop {
         tokio::select! {
             biased;
-            r = &mut handshake => return r.map(|handle| Connection { handle, timeout: params.timeout }).map_err(SshError::from),
+            r = &mut handshake => return r.map(|handle| Connection { handle, timeout: params.timeout, transport: Some(transport) }).map_err(SshError::from),
             // Once the host-key check starts, the user may take their time.
-            changed = reached_rx.changed() => {
-                if changed.is_err() { return Err(SshError::Lost); }
+            changed = reached_rx.changed(), if checking => {
+                if changed.is_err() {
+                    // Handler teardown can beat the join result. Keep polling
+                    // the handshake for its concrete failure, not generic Lost.
+                    checking = false;
+                    continue;
+                }
                 if let Some(resumed) = *reached_rx.borrow_and_update() {
                     timer.as_mut().reset(resumed + params.timeout);
                 }
@@ -220,7 +240,8 @@ where
 
 impl Connection {
     pub async fn auth_password(&mut self, user: &str, password: &str) -> Result<bool, SshError> {
-        tokio::time::timeout(self.timeout, async {
+        let transport = self.transport.take().ok_or(SshError::Lost)?;
+        let result = tokio::time::timeout(self.timeout, async {
             Ok(self
                 .handle
                 .authenticate_password(user, password)
@@ -228,11 +249,16 @@ impl Connection {
                 .success())
         })
         .await
-        .map_err(|_| SshError::Timeout)?
+        .map_err(|_| SshError::Timeout)?;
+        if result.is_ok() {
+            self.transport = Some(transport);
+        }
+        result
     }
 
     pub async fn auth_key(&mut self, user: &str, key: PrivateKey) -> Result<bool, SshError> {
-        tokio::time::timeout(self.timeout, async {
+        let transport = self.transport.take().ok_or(SshError::Lost)?;
+        let result = tokio::time::timeout(self.timeout, async {
             // No server-sig-algs extension: assume a modern server (rsa-sha2-256).
             let hash = self
                 .handle
@@ -247,11 +273,16 @@ impl Connection {
                 .success())
         })
         .await
-        .map_err(|_| SshError::Timeout)?
+        .map_err(|_| SshError::Timeout)?;
+        if result.is_ok() {
+            self.transport = Some(transport);
+        }
+        result
     }
 
     pub async fn kbd_start(&mut self, user: &str) -> Result<KbdStep, SshError> {
-        tokio::time::timeout(self.timeout, async {
+        let transport = self.transport.take().ok_or(SshError::Lost)?;
+        let result = tokio::time::timeout(self.timeout, async {
             Ok(self
                 .handle
                 .authenticate_keyboard_interactive_start(user, None)
@@ -259,11 +290,16 @@ impl Connection {
                 .into())
         })
         .await
-        .map_err(|_| SshError::Timeout)?
+        .map_err(|_| SshError::Timeout)?;
+        if result.is_ok() {
+            self.transport = Some(transport);
+        }
+        result
     }
 
     pub async fn kbd_respond(&mut self, answers: Vec<String>) -> Result<KbdStep, SshError> {
-        tokio::time::timeout(self.timeout, async {
+        let transport = self.transport.take().ok_or(SshError::Lost)?;
+        let result = tokio::time::timeout(self.timeout, async {
             Ok(self
                 .handle
                 .authenticate_keyboard_interactive_respond(answers)
@@ -271,17 +307,22 @@ impl Connection {
                 .into())
         })
         .await
-        .map_err(|_| SshError::Timeout)?
+        .map_err(|_| SshError::Timeout)?;
+        if result.is_ok() {
+            self.transport = Some(transport);
+        }
+        result
     }
 
     /// Requests a PTY and a shell. Call only after signing in.
     pub async fn open_shell(
-        self,
+        mut self,
         term: &str,
         cols: u32,
         rows: u32,
     ) -> Result<(ShellReader, ShellWriter), SshError> {
-        tokio::time::timeout(self.timeout, async {
+        let transport = self.transport.take().ok_or(SshError::Lost)?;
+        tokio::time::timeout(self.timeout, async move {
             let mut channel = self.handle.channel_open_session().await?;
             let mut pending = VecDeque::new();
             channel
@@ -293,7 +334,7 @@ impl Connection {
             let (read, write) = channel.split();
             Ok((
                 ShellReader::new(read, pending),
-                ShellWriter::new(write, self.handle),
+                ShellWriter::new(write, self.handle, transport),
             ))
         })
         .await
@@ -346,6 +387,31 @@ mod tests {
         }
     }
 
+    struct Reject;
+    impl HostKeyCheck for Reject {
+        fn check(&self, _: HostKeyInfo) -> BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_preserves_rejection_when_handler_channel_closes() {
+        let server = TestServer::start(vec![]).await;
+        for _ in 0..20 {
+            let (client, peer) = tokio::io::duplex(65536);
+            server.serve(peer);
+            let params = ConnectParams::new("localhost", 22);
+            let result = handshake(
+                client,
+                &params,
+                Arc::new(Reject),
+                Instant::now() + params.timeout,
+            )
+            .await;
+            assert!(matches!(result, Err(SshError::HostKeyRejected)));
+        }
+    }
+
     struct SlowTrust;
     impl HostKeyCheck for SlowTrust {
         fn check(&self, _: HostKeyInfo) -> BoxFuture<'_, bool> {
@@ -391,10 +457,17 @@ mod tests {
             server.serve(peer);
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let (ready, paused) = tokio::sync::oneshot::channel();
+            let (closed, closure) = tokio::sync::oneshot::channel();
             let proxy = tokio::spawn(async move {
                 tokio::select! {
                     _ = tokio::io::copy_bidirectional(&mut proxy_client, &mut proxy_server) => {},
-                    _ = stopped => { let _ = ready.send(()); std::future::pending::<()>().await; }
+                    _ = stopped => {
+                        let _ = ready.send(());
+                        let mut discarded = Vec::new();
+                        use tokio::io::AsyncReadExt;
+                        let _ = proxy_client.read_to_end(&mut discarded).await;
+                        let _ = closed.send(());
+                    }
                 }
             });
             let mut params = ConnectParams::new("localhost", 22);
@@ -419,7 +492,10 @@ mod tests {
             stop.send(()).unwrap();
             paused.await.unwrap();
             let error = tokio::time::timeout(Duration::from_secs(2), async {
-                match step {
+                if step == 3 {
+                    return conn.open_shell("xterm", 80, 24).await.err();
+                }
+                let error = match step {
                     0 => conn.auth_password("alice", "pw").await.err(),
                     1 => conn
                         .auth_key("alice", halo_ssh_testserver::random_key())
@@ -427,12 +503,44 @@ mod tests {
                         .err(),
                     2 => conn.kbd_start("alice").await.err(),
                     4 => conn.kbd_respond(vec!["pw".into()]).await.err(),
-                    _ => conn.open_shell("xterm", 80, 24).await.err(),
-                }
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    conn.auth_password("alice", "pw").await,
+                    Err(SshError::Lost),
+                    "timed-out transport must never be reused"
+                );
+                error
             })
             .await
             .expect("network operation hung");
-            proxy.abort();
+            tokio::time::timeout(Duration::from_secs(2), closure)
+                .await
+                .expect("timed-out transport leaked its socket")
+                .unwrap();
+            proxy.await.unwrap();
+            let (client, peer) = tokio::io::duplex(65536);
+            server.serve(peer);
+            let mut fresh = handshake(
+                client,
+                &params,
+                Arc::new(TrustAll),
+                Instant::now() + params.timeout,
+            )
+            .await
+            .unwrap();
+            if step == 4 {
+                assert!(matches!(
+                    fresh.kbd_start("alice").await.unwrap(),
+                    KbdStep::Questions { .. }
+                ));
+                assert_eq!(
+                    fresh.kbd_respond(vec!["pw".into()]).await.unwrap(),
+                    KbdStep::Success
+                );
+            } else {
+                assert!(fresh.auth_password("alice", "pw").await.unwrap());
+            }
             assert_eq!(error, Some(SshError::Timeout), "step {step}");
         }
     }

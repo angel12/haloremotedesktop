@@ -11,11 +11,18 @@ struct PublicKeySection: View {
     @Environment(LibraryStore.self) private var library
     let credentialId: String
     @State private var copied = false
+    @State private var result: Result<SshPublicKeyInfo, Error>?
+    @State private var loadedRequest: Request?
+    private struct Request: Equatable {
+        let id: String
+        let revision: Int
+    }
+    private var request: Request { Request(id: credentialId, revision: library.revision) }
 
     var body: some View {
         Section("Public key") {
-            switch library.sshPublicKey(credentialId) {
-            case .success(let info):
+            switch loadedRequest == request ? result : nil {
+            case .some(.success(let info)):
                 Text(info.line)
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
@@ -34,8 +41,27 @@ struct PublicKeySection: View {
                     Spacer()
                     ShareLink(item: info.line) { Label("Share", systemImage: "square.and.arrow.up") }
                 }
-            case .failure(let error):
+            case .some(.failure(let error)):
                 Text(presentableMessage(error)).foregroundStyle(.secondary)
+            case nil:
+                ProgressView("Loading public key…")
+            }
+        }
+        .task(id: request) {
+            let started = request
+            result = nil
+            copied = false
+            do {
+                let info = try await library.sshPublicKey(started.id)
+                guard !Task.isCancelled, request == started else { return }
+                result = .success(info)
+                loadedRequest = started
+            } catch is CancellationError {
+                // Disappearing views and superseded requests publish nothing.
+            } catch {
+                guard !Task.isCancelled, request == started else { return }
+                result = .failure(error)
+                loadedRequest = started
             }
         }
     }

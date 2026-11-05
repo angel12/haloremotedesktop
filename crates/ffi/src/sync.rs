@@ -627,7 +627,7 @@ impl SyncEngine {
         f: impl FnOnce(&mut Inner, &Path) -> Result<(R, Effects), HaloError>,
     ) -> Result<R, HaloError> {
         let (result, fx) = {
-            let mut inner = self.core.lock_inner();
+            let mut inner = self.core.lock_inner()?;
             f(&mut inner, &self.core.data_dir)?
         };
         if let Some(change) = fx.change {
@@ -1423,11 +1423,11 @@ mod tests {
     use crate::halo_core::unlocked_test_core;
 
     fn phase(core: &Arc<HaloCore>) -> SyncPhase {
-        phase_of(store_of(&mut core.lock_inner().phase).unwrap()).unwrap()
+        phase_of(store_of(&mut core.lock_inner().unwrap().phase).unwrap()).unwrap()
     }
 
     fn inbox_len(core: &Arc<HaloCore>) -> usize {
-        store_of(&mut core.lock_inner().phase)
+        store_of(&mut core.lock_inner().unwrap().phase)
             .unwrap()
             .inbox()
             .unwrap()
@@ -1435,7 +1435,9 @@ mod tests {
     }
 
     fn header_of(core: &Arc<HaloCore>) -> VaultHeader {
-        local_header(&core.lock_inner().phase).unwrap().clone()
+        local_header(&core.lock_inner().unwrap().phase)
+            .unwrap()
+            .clone()
     }
 
     #[test]
@@ -1543,7 +1545,7 @@ mod tests {
     }
 
     fn has_row(core: &Arc<HaloCore>, id: &str) -> bool {
-        store_of(&mut core.lock_inner().phase)
+        store_of(&mut core.lock_inner().unwrap().phase)
             .unwrap()
             .get(Uuid::parse_str(id).unwrap())
             .unwrap()
@@ -1588,7 +1590,7 @@ mod tests {
         let id = folder(&core);
         sync.remote_deleted(vec![id.clone()]).unwrap();
         assert!(!has_row(&core, &id));
-        let quarantined = store_of(&mut core.lock_inner().phase)
+        let quarantined = store_of(&mut core.lock_inner().unwrap().phase)
             .unwrap()
             .quarantined()
             .unwrap();
@@ -1638,7 +1640,7 @@ mod tests {
     #[test]
     fn a_failed_cleanup_on_unlock_becomes_a_notice() {
         let (_dir, core) = unlocked_test_core();
-        let mut inner = core.lock_inner();
+        let mut inner = core.lock_inner().unwrap();
         let store = store_of(&mut inner.phase).unwrap();
         best_effort(store, Ok(()));
         assert_eq!(store.meta_get(META_NOTICE).unwrap(), None);

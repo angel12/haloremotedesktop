@@ -67,11 +67,20 @@ impl ShellReader {
 pub struct ShellWriter {
     write: ChannelWriteHalf<Msg>,
     handle: client::Handle<ClientHandler>,
+    _transport: crate::client::Transport,
 }
 
 impl ShellWriter {
-    pub(crate) fn new(write: ChannelWriteHalf<Msg>, handle: client::Handle<ClientHandler>) -> Self {
-        Self { write, handle }
+    pub(crate) fn new(
+        write: ChannelWriteHalf<Msg>,
+        handle: client::Handle<ClientHandler>,
+        transport: crate::client::Transport,
+    ) -> Self {
+        Self {
+            write,
+            handle,
+            _transport: transport,
+        }
     }
 
     pub async fn write(&self, data: &[u8]) -> Result<(), SshError> {
