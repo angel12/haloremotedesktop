@@ -262,6 +262,9 @@ final class SessionTab: Identifiable {
             graphics?.remoteClipboard(text, isFront: isFront())
         case .bell:
             onBell?()
+        case .videoSignal:
+            // Plan H2 shows the no-signal overlay.
+            break
         case .closed(let reason):
             prompt = nil
             session = nil

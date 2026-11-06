@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::error::HaloError;
 use crate::halo_core::{ChangeSet, HaloCore};
+use crate::pikvm::{resolve_pikvm, PiKvmEnv};
 use crate::proxmox::{resolve_proxmox, PowerActionRecord, ProxmoxEnv};
 use crate::rdp::{resolve_rdp, RdpEnv};
 use crate::session::{
@@ -100,11 +101,47 @@ pub struct AudioChunk {
     pub pcm: Vec<u8>,
 }
 
-/// One open RDP, VNC, Screen Sharing or Proxmox Console session. Dropping it closes the connection.
+/// What a graphical session's remote end can do, for the app to read once
+/// when the session opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct GraphicalCapabilities {
+    /// The remote end sends its pointer, so the app draws it over the picture.
+    pub cursor_overlay: bool,
+    /// `request_size` changes the remote desktop's size.
+    pub remote_resize: bool,
+    /// `send_clipboard` and `SessionEvent::Clipboard` share the clipboard.
+    pub clipboard_sync: bool,
+    /// Pasting types the text as key presses, which can skip characters
+    /// (`pikvm_untypable_characters`), so the app confirms it first.
+    pub type_text: bool,
+}
+
+impl GraphicalCapabilities {
+    /// RDP, VNC, Screen Sharing and Proxmox Console.
+    const DESKTOP: Self = Self {
+        cursor_overlay: true,
+        remote_resize: true,
+        clipboard_sync: true,
+        type_text: false,
+    };
+
+    /// GL.iNet / PiKVM: the KVM draws its own pointer into the picture, keeps
+    /// the target's size, and can only type text.
+    const KVM: Self = Self {
+        cursor_overlay: false,
+        remote_resize: false,
+        clipboard_sync: false,
+        type_text: true,
+    };
+}
+
+/// One open RDP, VNC, Screen Sharing, Proxmox Console or GL.iNet / PiKVM
+/// session. Dropping it closes the connection.
 #[derive(uniffi::Object)]
 pub struct GraphicalSession {
     handle: hs::SessionHandle,
     fb: Arc<Framebuffer>,
+    capabilities: GraphicalCapabilities,
     /// RDP only: sound waiting for the app.
     audio: Option<Arc<hs::AudioQueue>>,
 }
@@ -119,6 +156,11 @@ impl Drop for GraphicalSession {
 
 #[uniffi::export]
 impl GraphicalSession {
+    /// What the remote end supports; fixed for the session's life.
+    pub fn capabilities(&self) -> GraphicalCapabilities {
+        self.capabilities
+    }
+
     /// The next event. After `Closed`, returns `Closed` again forever.
     pub async fn next_event(&self) -> SessionEvent {
         let event = self.handle.next_event().await;
@@ -201,7 +243,7 @@ impl GraphicalSession {
     }
 }
 
-fn vnc_credential(c: &Credential) -> Option<VncCredential> {
+pub(crate) fn vnc_credential(c: &Credential) -> Option<VncCredential> {
     match &c.secret {
         CredentialSecret::Password { password } => Some(VncCredential {
             username: c.username.clone(),
@@ -353,13 +395,27 @@ impl VncEnvironment for GraphicalEnv {
 
 #[uniffi::export]
 impl HaloCore {
-    /// Opens an RDP, VNC or Screen Sharing connection by its endpoint id.
-    /// The first event is `State { Connecting }`; `DesktopResized` follows
-    /// sign-in. `view` sets RDP's first desktop size, scale and keyboard.
+    /// Opens an RDP, VNC, Screen Sharing, Proxmox or GL.iNet / PiKVM
+    /// connection by its endpoint id. The first event is
+    /// `State { Connecting }`; `DesktopResized` follows sign-in. `view` sets
+    /// RDP's first desktop size, scale and keyboard.
     pub fn open_graphical(
         self: Arc<Self>,
         endpoint_id: String,
         view: GraphicalOpen,
+    ) -> Result<Arc<GraphicalSession>, HaloError> {
+        self.open_graphical_with(endpoint_id, view, halo_h264::platform_decoder)
+    }
+}
+
+impl HaloCore {
+    /// [`open_graphical`](Self::open_graphical), where a GL.iNet / PiKVM
+    /// session decodes its video with `decoder`. Tests pass a stand-in.
+    fn open_graphical_with(
+        self: Arc<Self>,
+        endpoint_id: String,
+        view: GraphicalOpen,
+        decoder: hs::DecoderFactory,
     ) -> Result<Arc<GraphicalSession>, HaloError> {
         let endpoint = parse_id(&endpoint_id)?;
         let (host, protocol) = self.read(|tree, creds| {
@@ -373,11 +429,9 @@ impl HaloCore {
                     resolve_proxmox(tree, creds, host, endpoint)?;
                     return Ok((host, Protocol::Proxmox));
                 }
-                // Until the PiKVM driver is wired in.
                 EffectiveSettings::PiKvm(_) => {
-                    return Err(HaloError::invalid(
-                        "GL.iNet / PiKVM sessions aren't available yet.",
-                    ));
+                    resolve_pikvm(tree, creds, host, endpoint)?;
+                    return Ok((host, Protocol::PiKvm));
                 }
                 _ => {}
             }
@@ -408,6 +462,7 @@ impl HaloCore {
             return Ok(Arc::new(GraphicalSession {
                 handle,
                 fb,
+                capabilities: GraphicalCapabilities::DESKTOP,
                 audio: Some(audio),
             }));
         }
@@ -428,6 +483,22 @@ impl HaloCore {
             return Ok(Arc::new(GraphicalSession {
                 handle,
                 fb,
+                capabilities: GraphicalCapabilities::DESKTOP,
+                audio: None,
+            }));
+        }
+        if protocol == Protocol::PiKvm {
+            let env = Arc::new(PiKvmEnv {
+                core: Arc::downgrade(&self),
+                host,
+                endpoint,
+            });
+            let driver = hs::PiKvmDriver::new(env, fb.clone()).with_decoder(decoder);
+            let handle = manager.open(driver, hs::TermSize::DEFAULT);
+            return Ok(Arc::new(GraphicalSession {
+                handle,
+                fb,
+                capabilities: GraphicalCapabilities::KVM,
                 audio: None,
             }));
         }
@@ -441,6 +512,7 @@ impl HaloCore {
         Ok(Arc::new(GraphicalSession {
             handle,
             fb,
+            capabilities: GraphicalCapabilities::DESKTOP,
             audio: None,
         }))
     }
@@ -511,20 +583,166 @@ mod tests {
         }
     }
 
+    fn stub_decoder() -> Box<dyn halo_h264::H264Decoder> {
+        Box::new(halo_h264::StubDecoder::new())
+    }
+
     #[test]
-    fn open_graphical_refuses_pikvm_until_its_driver_exists() {
-        let (_d, core) = unlocked_test_core();
-        let (_, kvm) = add_host(&core, 443, Protocol::PiKvm, None);
-        let err = core
-            .clone()
-            .open_graphical(kvm.to_string(), view())
-            .err()
-            .unwrap();
-        assert_eq!(err.kind(), ErrorKind::Invalid);
+    fn each_protocol_reports_its_capabilities() {
         assert_eq!(
-            err.to_string(),
-            "GL.iNet / PiKVM sessions aren't available yet."
+            GraphicalCapabilities::DESKTOP,
+            GraphicalCapabilities {
+                cursor_overlay: true,
+                remote_resize: true,
+                clipboard_sync: true,
+                type_text: false,
+            }
         );
+        assert_eq!(
+            GraphicalCapabilities::KVM,
+            GraphicalCapabilities {
+                cursor_overlay: false,
+                remote_resize: false,
+                clipboard_sync: false,
+                type_text: true,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pikvm_end_to_end_pins_the_certificate_and_shows_the_picture() {
+        use halo_pikvm_testserver::{HidEvent, Script, TestKvmd, PASSWORD, USER};
+        let server = TestKvmd::start(Script::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let saved = Credential {
+            id: Uuid::new_v4(),
+            name: "kvm".into(),
+            username: USER.into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new(PASSWORD),
+            },
+        };
+        let (_, endpoint) = add_host(&core, server.port(), Protocol::PiKvm, Some(saved));
+        let s = core
+            .clone()
+            .open_graphical_with(endpoint.to_string(), view(), stub_decoder)
+            .unwrap();
+        assert_eq!(s.capabilities(), GraphicalCapabilities::KVM);
+
+        let SessionEvent::CertificatePrompt {
+            prompt_id, kind, ..
+        } = next(&s).await
+        else {
+            panic!("expected the certificate prompt");
+        };
+        assert_eq!(kind, crate::session::CertificateKind::New);
+        s.answer_trust(prompt_id, true);
+        assert_eq!(
+            next(&s).await,
+            SessionEvent::State {
+                state: SessionState::Connected
+            }
+        );
+        loop {
+            if let SessionEvent::DesktopResized { width, height } = next(&s).await {
+                assert_eq!((width, height), (320, 240));
+                break;
+            }
+        }
+        let pin = core
+            .with_repo(|repo, now| {
+                repo.find_pinned_cert("127.0.0.1", server.port(), Protocol::PiKvm, now)
+                    .map_err(HaloError::from_repo)
+            })
+            .unwrap()
+            .expect("the certificate is pinned");
+        assert_eq!(pin.protocol, Protocol::PiKvm);
+        assert_eq!(pin.sha256, server.certificate_fingerprint());
+
+        // Paste types the text through the KVM's print endpoint.
+        s.input(InputEvent::Text {
+            text: "hello\r\n".into(),
+        });
+        for _ in 0..200 {
+            if !server.printed().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.printed(), ["hello\n"]);
+        s.input(InputEvent::Key {
+            usage: 0x04,
+            down: true,
+        });
+        for _ in 0..200 {
+            if !server.hid_events().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            server.hid_events(),
+            [HidEvent::Key {
+                name: "KeyA".into(),
+                down: true
+            }]
+        );
+        s.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_typed_pikvm_login_is_saved_as_a_credential() {
+        use halo_pikvm_testserver::{Script, TestKvmd, PASSWORD, USER};
+        let server = TestKvmd::start(Script::default()).await;
+        let (_d, core) = unlocked_test_core();
+        let (host, endpoint) = add_host(&core, server.port(), Protocol::PiKvm, None);
+        let s = core
+            .clone()
+            .open_graphical_with(endpoint.to_string(), view(), stub_decoder)
+            .unwrap();
+        let SessionEvent::CertificatePrompt { prompt_id, .. } = next(&s).await else {
+            panic!("expected the certificate prompt");
+        };
+        s.answer_trust(prompt_id, true);
+        let SessionEvent::CredentialPrompt { prompt_id, .. } = next(&s).await else {
+            panic!("expected a login prompt");
+        };
+        s.answer_credential(
+            prompt_id,
+            Some(CredentialAnswer {
+                username: USER.into(),
+                secret: PASSWORD.into(),
+                save: true,
+            }),
+        );
+        assert_eq!(
+            next(&s).await,
+            SessionEvent::State {
+                state: SessionState::Connected
+            }
+        );
+        let (name, user, pw) = core
+            .read(|tree, creds| {
+                let h = tree.get(host).unwrap().as_host().unwrap();
+                assert_eq!(h.credential, CredRef::Inherit);
+                let CredRef::Saved(id) = h.endpoints[&endpoint].credential else {
+                    panic!("no credential set on the connection");
+                };
+                let c = &creds[&id];
+                let CredentialSecret::Password { password } = &c.secret else {
+                    panic!("not a password");
+                };
+                Ok((
+                    c.name.clone(),
+                    c.username.clone(),
+                    password.expose().to_owned(),
+                ))
+            })
+            .unwrap();
+        assert_eq!(name, format!("{USER}@127.0.0.1"));
+        assert_eq!((user.as_str(), pw.as_str()), (USER, PASSWORD));
+        s.close();
     }
 
     #[test]

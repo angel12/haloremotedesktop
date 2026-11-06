@@ -1,0 +1,19 @@
+881:    func capabilities()  -> GraphicalCapabilities
+1010:open func capabilities() -> GraphicalCapabilities  {
+3986:public struct GraphicalCapabilities: Equatable, Hashable {
+3990:    public var cursorOverlay: Bool
+3994:    public var remoteResize: Bool
+3998:    public var clipboardSync: Bool
+4003:    public var typeText: Bool
+4007:    public init(
+4033:extension GraphicalCapabilities: Sendable {}
+7561:    case piKvm
+7593:        case 6: return .piKvm
+7623:        case .piKvm:
+7959:    case videoSignal(online: Bool
+8152:        case let .videoSignal(online):
+9350:public func pikvmUntypableCharacters(text: String) -> [String]  {
+# Not generated Swift: values the inspector model carries (crates/ffi/src/inspector.rs).
+# Protocol title in the inspector: GL.iNet / PiKVM (the app's ProtocolTag.title says the same).
+# Field ids: pikvm.view_only (Toggle), pikvm.scaling (Choice, as the other protocols' scaling).
+# Credential and port are the endpoint's own fields; the default port is 443.

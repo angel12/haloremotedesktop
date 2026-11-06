@@ -13,6 +13,7 @@ mod graphical;
 mod halo_core;
 mod inspector;
 mod keys;
+mod pikvm;
 mod proxmox;
 mod rdp;
 mod session;
@@ -25,7 +26,9 @@ pub use backup::{recover_backup, SnapshotInfo};
 pub use credentials::{CredKindTag, CredentialInput, CredentialRow, CredentialUpdate, SecretInput};
 pub use error::{ErrorKind, HaloError};
 pub use fb::{halo_fb_ack_epoch, halo_fb_lock, halo_fb_release, halo_fb_unlock, HaloFb, HaloRect};
-pub use graphical::{AudioChunk, GraphicalOpen, GraphicalSession, InputEvent, MouseButton};
+pub use graphical::{
+    AudioChunk, GraphicalCapabilities, GraphicalOpen, GraphicalSession, InputEvent, MouseButton,
+};
 pub use halo_core::{
     ChangeSet, CoreListener, CoreStatus, HaloCore, KeyHandoff, NewVaultInfo, VaultState,
 };
@@ -34,6 +37,7 @@ pub use inspector::{
     InspectorModel, InspectorSection, OriginModel, Target,
 };
 pub use keys::SshPublicKeyInfo;
+pub use pikvm::pikvm_untypable_characters;
 pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, ServerCertificate};
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
