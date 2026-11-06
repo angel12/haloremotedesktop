@@ -24,7 +24,7 @@ use tokio_rustls::rustls::{
 };
 use tokio_rustls::TlsConnector;
 
-pub use crate::cert::{fingerprint, server_name, system_trust, CertInfo};
+pub use crate::cert::{fingerprint, server_name, system_trust, system_trust_for_host, CertInfo};
 
 /// Why a TLS connection failed. Messages contain no secrets or addresses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

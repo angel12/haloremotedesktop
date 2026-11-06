@@ -80,12 +80,16 @@ impl SecretInput {
                 mut private_key,
                 passphrase,
             } => {
-                if !(private_key.contains("-----BEGIN") && private_key.contains("PRIVATE KEY")) {
-                    return Err(HaloError::invalid("That doesn't look like a private key."));
-                }
+                let private_key = SecretText::new(std::mem::take(&mut private_key));
+                let passphrase = passphrase.filter(|p| !p.is_empty()).map(SecretText::new);
+                halo_proto_ssh::parse_private_key(
+                    private_key.expose(),
+                    passphrase.as_ref().map(SecretText::expose),
+                )
+                .map_err(HaloError::from_key)?;
                 Ok(CredentialSecret::SshKey {
-                    private_key: SecretText::new(std::mem::take(&mut private_key)),
-                    passphrase: passphrase.filter(|p| !p.is_empty()).map(SecretText::new),
+                    private_key,
+                    passphrase,
                 })
             }
         }
@@ -388,7 +392,7 @@ mod tests {
                 passphrase: None,
             },
         };
-        assert_eq!(kind(c.create_credential(bad_key)), ErrorKind::Invalid);
+        assert_eq!(kind(c.create_credential(bad_key)), ErrorKind::InvalidKey);
         let empty = CredentialInput {
             secret: SecretInput::Password {
                 password: String::new(),
@@ -401,9 +405,7 @@ mod tests {
             username: "root".into(),
             domain: None,
             secret: SecretInput::SshKey {
-                private_key:
-                    "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
-                        .into(),
+                private_key: halo_proto_ssh::generate_ed25519("test").to_string(),
                 passphrase: Some("pp".into()),
             },
         };
@@ -421,5 +423,31 @@ mod tests {
             password: "hunter2".into(),
         };
         assert!(!format!("{s:?}").contains("hunter2"));
+    }
+    #[test]
+    fn create_validates_encrypted_keys_and_passphrases() {
+        let (_d, c) = unlocked_test_core();
+        let key = include_str!("../../proto-ssh/tests/fixtures/ed25519_enc");
+        for (text, pass, expected) in [
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
+                None,
+                Some(ErrorKind::InvalidKey),
+            ),
+            (key, None, Some(ErrorKind::WrongKeyPassphrase)),
+            (key, Some("wrong"), Some(ErrorKind::WrongKeyPassphrase)),
+            (key, Some("fixture-pass"), None),
+        ] {
+            let result = c.create_credential(CredentialInput {
+                name: "key".into(),
+                username: "root".into(),
+                domain: None,
+                secret: SecretInput::SshKey {
+                    private_key: text.into(),
+                    passphrase: pass.map(str::to_owned),
+                },
+            });
+            assert_eq!(result.err().map(|e| e.kind()), expected);
+        }
     }
 }
