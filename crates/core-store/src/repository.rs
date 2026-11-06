@@ -461,6 +461,12 @@ impl Repository {
                     _ => BASE_SCHEMA_VERSION,
                 })
             }
+            // A record naming a protocol an older app doesn't know is stamped
+            // past that app, which then leaves it alone instead of quarantining it.
+            RTYPE_PINNED_CERT => PinnedCert::deserialize(&payload.r)
+                .map_or(SCHEMA_VERSION, |c| protocol_schema(c.protocol)),
+            RTYPE_INSECURE_ACK => InsecureAck::deserialize(&payload.r)
+                .map_or(SCHEMA_VERSION, |a| protocol_schema(a.protocol)),
             _ => BASE_SCHEMA_VERSION,
         }
     }
@@ -514,6 +520,17 @@ impl Repository {
         Ok(T::deserialize(&payload.r)?)
     }
 }
+/// The schema an app must have to know `protocol`.
+fn protocol_schema(protocol: Protocol) -> u32 {
+    match protocol {
+        Protocol::PiKvm => halo_core_model::PIKVM_SCHEMA_VERSION,
+        Protocol::Proxmox => halo_core_model::PROXMOX_SCHEMA_VERSION,
+        Protocol::Rdp | Protocol::Ssh | Protocol::Vnc | Protocol::ScreenSharing => {
+            BASE_SCHEMA_VERSION
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1312,6 +1329,42 @@ mod pinned_cert_tests {
         assert_eq!(row.rtype, RTYPE_PINNED_CERT);
         assert!(!row.envelope.windows(4).any(|w| w == b"pc01"));
     }
+    #[test]
+    fn pins_and_acks_are_stamped_with_the_schema_their_protocol_needs() {
+        use halo_core_model::{PIKVM_SCHEMA_VERSION, PROXMOX_SCHEMA_VERSION};
+        let mut r = repo();
+        let schema_of = |r: &Repository, id| r.store().get(id).unwrap().unwrap().schema;
+        let rdp = r
+            .pin_cert(PinnedCert::new("a", 3389, Protocol::Rdp, "AA", "", 1, 1), 1)
+            .unwrap();
+        assert_eq!(schema_of(&r, rdp.id), BASE_SCHEMA_VERSION);
+        // An app that doesn't know the protocol leaves the row alone instead
+        // of quarantining it.
+        let kvm = r
+            .pin_cert(
+                PinnedCert::new("b", 443, Protocol::PiKvm, "BB", "", 1, 1),
+                1,
+            )
+            .unwrap();
+        assert_eq!(schema_of(&r, kvm.id), PIKVM_SCHEMA_VERSION);
+        let pve = r
+            .pin_cert(
+                PinnedCert::new("c", 8006, Protocol::Proxmox, "CC", "", 1, 1),
+                1,
+            )
+            .unwrap();
+        assert_eq!(schema_of(&r, pve.id), PROXMOX_SCHEMA_VERSION);
+        let vnc = r
+            .ack_insecure("d", 5900, Protocol::Vnc, InsecureKind::NoPassword, 1)
+            .unwrap();
+        assert_eq!(schema_of(&r, vnc.id), BASE_SCHEMA_VERSION);
+        let kvm_ack = r
+            .ack_insecure("e", 443, Protocol::PiKvm, InsecureKind::Unencrypted, 1)
+            .unwrap();
+        assert_eq!(schema_of(&r, kvm_ack.id), PIKVM_SCHEMA_VERSION);
+        assert_eq!(r.load_pinned_certs(2).unwrap().len(), 3);
+    }
+
     #[test]
     fn pins_are_separate_by_protocol_and_normalize_old_hosts() {
         let mut r = repo();
