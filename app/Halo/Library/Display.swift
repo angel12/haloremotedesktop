@@ -1,7 +1,7 @@
 import Foundation
 
 extension ProtocolTag {
-    static let all: [ProtocolTag] = [.rdp, .ssh, .vnc, .screenSharing, .proxmox]
+    static let all: [ProtocolTag] = [.rdp, .ssh, .vnc, .screenSharing, .proxmox, .piKvm]
 
     var title: String {
         switch self {

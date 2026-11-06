@@ -438,6 +438,31 @@ final class GraphicalControllerTests: XCTestCase {
         XCTAssertEqual(board.text, "one", "not an echo: the remote copied it again")
     }
 
+    func testAKvmDrawsNoCursorAsksForNoSizeAndSendsNoClipboard() async throws {
+        let (c, board) = connected()
+        c.capabilities = .kvm
+        let shape = try XCTUnwrap(RemoteCursor(width: 1, height: 1, hotspotX: 0, hotspotY: 0, rgba: Data(count: 4)))
+        c.setCursor(shape)
+        c.pointerMoved(to: CGPoint(x: 10, y: 20), at: 1)
+        XCTAssertNil(c.cursorPlacement, "the KVM's pointer is in the video")
+        #if os(macOS)
+        XCTAssertFalse(c.view.hidesSystemCursor, "the Mac keeps its own pointer")
+        #endif
+        requests = []
+        c.viewResized(pixels: CGSize(width: 900, height: 700))
+        await settle()
+        XCTAssertTrue(requests.isEmpty, "a KVM's size is the computer's")
+        var sent: [String] = []
+        c.onClipboard = { sent.append($0); return true }
+        board.text = "copied"
+        XCTAssertFalse(c.pasteToRemote("copied"))
+        c.focusChanged(true)
+        c.tick(now: 10)
+        XCTAssertTrue(sent.isEmpty, "a KVM has no shared clipboard")
+        c.capabilities = .desktop
+        XCTAssertTrue(c.pasteToRemote("copied"), "a desktop session's capabilities turn it back on")
+    }
+
     func testCommandVPastesThenSendsTheShortcut() {
         let (c, board) = connected()
         c.focusChanged(true)
