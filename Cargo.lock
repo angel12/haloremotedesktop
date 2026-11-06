@@ -1532,6 +1532,7 @@ dependencies = [
  "halo-session",
  "halo-ssh-testserver",
  "halo-vnc-testserver",
+ "rusqlite",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

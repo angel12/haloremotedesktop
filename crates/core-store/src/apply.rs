@@ -316,9 +316,11 @@ impl Repository {
     /// device's items into another vault and after a restore (§5, §7).
     ///
     /// Records this build can't read are never dropped: with no `target`,
-    /// newer-schema rows are carried over unchanged (version cleared); every
-    /// other unreadable row is copied to quarantine first. All of them are
-    /// counted in the return value (the rows not re-sealed).
+    /// unknown-type and newer-schema rows are carried over unchanged (version
+    /// cleared); every other unreadable row is copied to quarantine. All of
+    /// them are counted in the return value (the rows not re-sealed).
+    /// Quarantine, replacement, clocks and metadata commit together. Quarantined
+    /// ciphertext still requires the source vault key after a cross-vault copy.
     pub fn reseal_all(
         &mut self,
         target: Option<(&VaultKey, u32)>,
@@ -326,7 +328,9 @@ impl Repository {
         meta: &[(&str, Option<&[u8]>)],
     ) -> Result<usize, RepoError> {
         let rows = self.store().all_records()?;
-        let at = self.tick(now_ms)?;
+        let mut clock = self.clock;
+        let at = clock.tick(now_ms);
+        let clock_bytes = serde_json::to_vec(&at)?;
         let sealer = match target {
             Some((key, key_id)) => Some(Repository::new_verified(
                 crate::Store::open_in_memory()?,
@@ -337,11 +341,12 @@ impl Repository {
         };
         let mut fresh = Vec::new();
         let mut skipped = 0;
+        let mut quarantine = Vec::new();
         for row in rows {
-            if row.deleted || !is_vault_record(&row.rtype) {
+            if row.deleted {
                 continue;
             }
-            if row.schema > SCHEMA_VERSION {
+            if row.schema > SCHEMA_VERSION || !is_vault_record(&row.rtype) {
                 skipped += 1;
                 if target.is_none() {
                     fresh.push(RecordRow {
@@ -349,11 +354,11 @@ impl Repository {
                         ..row
                     });
                 } else {
-                    self.store_mut().quarantine(
+                    quarantine.push((
                         row.id,
-                        "newer schema; can't move to another vault",
-                        now_ms,
-                    )?;
+                        "unsupported type or schema; encrypted under the source vault key"
+                            .to_owned(),
+                    ));
                 }
                 continue;
             }
@@ -362,7 +367,7 @@ impl Repository {
                 Err(e) => {
                     skipped += 1;
                     let reason = quarantine_reason(&e);
-                    self.store_mut().quarantine(row.id, &reason, now_ms)?;
+                    quarantine.push((row.id, reason));
                     continue;
                 }
             };
@@ -378,7 +383,11 @@ impl Repository {
                 .seal_payload(row.id, &row.rtype, &payload)?;
             fresh.push(sealed);
         }
-        self.store_mut().replace_all_records(&fresh, now_ms, meta)?;
+        let mut meta = meta.to_vec();
+        meta.push((crate::repository::META_HLC_LAST, Some(&clock_bytes)));
+        self.store_mut()
+            .replace_records_and_quarantine(&fresh, &quarantine, now_ms, &meta)?;
+        self.clock = clock;
         Ok(skipped)
     }
 }

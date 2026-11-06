@@ -19,5 +19,7 @@ pub use snapshot::{
     check_backup, list_snapshots, prune_daily_snapshots, prune_snapshots, restore_snapshot,
     snapshot_stamp, SNAPSHOT_PREFIX,
 };
-pub use store::Store;
-pub use sync::{keys as sync_keys, InboxRow, OutboxEntry, MAX_CONFLICTS, RTYPE_DELETED_MARKER};
+pub use store::{Store, META_HEADER};
+pub use sync::{
+    keys as sync_keys, HeaderUpload, InboxRow, OutboxEntry, MAX_CONFLICTS, RTYPE_DELETED_MARKER,
+};
