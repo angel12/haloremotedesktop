@@ -143,11 +143,26 @@ impl Api {
         form: Option<String>,
     ) -> Result<Vec<u8>, ProxmoxError> {
         let tls = self.connect().await?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        self.exchange(tls, method, path, form).await
+    }
+
+    async fn exchange<S>(
+        &self,
+        stream: S,
+        method: Method,
+        path: &str,
+        form: Option<String>,
+    ) -> Result<Vec<u8>, ProxmoxError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(protocol)?;
-        // Ends with the exchange: the request below says `Connection: close`.
-        tokio::spawn(conn);
+        // Dropping a request (timeout or cancellation) must also close its socket.
+        let _connection = AbortOnDrop(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
 
         let mut auth = HeaderValue::from_str(self.token.header_value().as_str())
             .map_err(|_| ProxmoxError::Protocol("the API token isn't valid in a header".into()))?;
@@ -334,5 +349,54 @@ mod tests {
         let text = format!("{api:?}");
         assert!(!text.contains("s3cret"), "{text}");
         assert!(text.contains("halo@pve!t"));
+    }
+}
+
+/// Owns the HTTP driver for exactly the lifetime of one request.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn stalled_http_driver_closes_on_timeout_and_cancellation() {
+        for cancel in [false, true] {
+            let api = Api::new(
+                "localhost",
+                443,
+                ApiToken::new("test", "secret"),
+                String::new(),
+            );
+            let (client, mut server) = tokio::io::duplex(4096);
+            let task = tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    api.exchange(client, Method::GET, "/", None),
+                )
+                .await
+            });
+            let mut buf = [0; 4096];
+            assert!(server.read(&mut buf).await.unwrap() > 0);
+            // The peer accepts the request but never sends HTTP headers.
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(task.await.unwrap().is_err());
+            }
+            let n = tokio::time::timeout(Duration::from_secs(1), server.read(&mut buf))
+                .await
+                .expect("HTTP driver retained the socket")
+                .unwrap();
+            assert_eq!(n, 0);
+        }
     }
 }

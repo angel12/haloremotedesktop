@@ -95,11 +95,16 @@ impl Store {
 
     /// Queued ids, oldest first. Flagged records are left out.
     pub fn outbox(&self, limit: u32) -> Result<Vec<Uuid>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM outbox WHERE flagged = 0 ORDER BY queued_at, id LIMIT ?1")?;
+        self.outbox_page(limit, 0)
+    }
+
+    /// A page of queued IDs, in stable queue order while the caller holds its lock.
+    pub fn outbox_page(&self, limit: u32, offset: u64) -> Result<Vec<Uuid>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM outbox WHERE flagged = 0 ORDER BY queued_at, id LIMIT ?1 OFFSET ?2",
+        )?;
         let ids = stmt
-            .query_map([limit], |r| r.get(0))?
+            .query_map(rusqlite::params![limit, offset], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<Uuid>>>()?;
         Ok(ids)
     }

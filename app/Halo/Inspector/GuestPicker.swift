@@ -26,6 +26,10 @@ extension ProxmoxListError {
     /// cases are shown as a certificate instead.
     func explanation(host: String) -> String {
         switch self {
+        case .Locked:
+            "Unlock the vault to choose a guest."
+        case .NotFound:
+            "That connection no longer exists."
         case .NoGuestToken:
             "Choose a credential with an API token for this connection, its computer or its folder first."
         case .Untrusted, .CertificateChanged:
@@ -45,7 +49,7 @@ extension ProxmoxListError {
     var offersHelp: Bool {
         switch self {
         case .NoGuestToken, .TokenRejected, .Forbidden: true
-        case .Untrusted, .CertificateChanged, .Network, .Other: false
+        case .Locked, .NotFound, .Untrusted, .CertificateChanged, .Network, .Other: false
         }
     }
 
@@ -116,6 +120,7 @@ final class GuestPickerModel {
 /// The searchable list of a server's guests; picking one saves it.
 struct GuestPickerSheet: View {
     @Environment(LibraryStore.self) private var library
+    @Environment(CoreStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let host: String
     let endpoint: String
@@ -182,8 +187,15 @@ struct GuestPickerSheet: View {
                     Section {
                         Label(error.explanation(host: hostName), systemImage: "exclamationmark.triangle")
                             .accessibilityIdentifier("guestPickerError")
-                        Button("Try Again") { Task { await model.load(library) } }
-                            .accessibilityIdentifier("guestPickerRetry")
+                        if case .Locked = error {
+                            Button("Unlock Vault") { dismiss(); store.lock() }
+                                .accessibilityIdentifier("guestPickerUnlock")
+                        } else if case .NotFound = error {
+                            Button("Close") { dismiss() }
+                        } else {
+                            Button("Try Again") { Task { await model.load(library) } }
+                                .accessibilityIdentifier("guestPickerRetry")
+                        }
                         if error.offersHelp { ProxmoxHelpButton() }
                     }
                 }

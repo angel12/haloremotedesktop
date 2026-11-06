@@ -86,3 +86,18 @@ async fn nothing_listening_is_refused() {
     let err = connect(&ConnectParams::new("127.0.0.1", port)).await.err();
     assert_eq!(err, Some(RdpError::Refused));
 }
+
+#[tokio::test]
+async fn requested_nla_rejects_tls_only_before_sign_in() {
+    let server = TestRdpServer::start(TestRdpConfig {
+        security: Security::Tls,
+        ..TestRdpConfig::default()
+    })
+    .await;
+    let hs = connect(&params(&server)).await.unwrap();
+    assert!(!hs.uses_nla());
+    assert!(matches!(
+        hs.sign_in(Some(&credential(PASSWORD))).await,
+        Err(RdpError::Unsupported(_))
+    ));
+}

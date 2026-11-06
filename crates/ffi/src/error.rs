@@ -117,6 +117,7 @@ impl HaloError {
             ),
             VaultError::EmptyPassphrase => (K::WeakPassphrase, "Enter a passphrase.", true),
             VaultError::WeakKdf => (K::WeakKdf, "Key derivation settings are too weak.", false),
+            VaultError::RecordTypeTooLong => (K::Invalid, "Record type is too long.", false),
             VaultError::Malformed
             | VaultError::Decrypt
             | VaultError::UnsupportedVersion(_)
@@ -160,6 +161,7 @@ impl HaloError {
 
     pub(crate) fn from_repo(e: RepoError) -> Self {
         match e {
+            RepoError::Clock(_) => Self::unexpected("The vault clock is exhausted."),
             RepoError::WrongVaultKey => Self::from_vault(VaultError::WrongVaultKey),
             RepoError::Store(s) => Self::from_store(s),
             RepoError::Vault(v) => Self::from_vault(v),

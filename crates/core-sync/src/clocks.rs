@@ -12,11 +12,20 @@ pub type Clocks = BTreeMap<String, Hlc>;
 ///
 /// The record may hold secrets (a credential's password), so every string in
 /// it is zeroized when the payload is dropped.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Payload {
     pub r: Value,
     #[serde(default)]
     pub c: Clocks,
+}
+
+impl std::fmt::Debug for Payload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Payload")
+            .field("r", &"<redacted>")
+            .field("c", &self.c)
+            .finish()
+    }
 }
 
 impl Drop for Payload {
@@ -207,6 +216,27 @@ fn children(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn payload_debug_redacts_nested_secrets_but_serialization_roundtrips() {
+        let marker = "HALO_SYNTHETIC_PAYLOAD_SECRET";
+        let payload = Payload {
+            r: json!({"secret": {"password": marker, "nested": [{"private_key": marker}]} }),
+            c: Clocks::new(),
+        };
+        let encoded = zeroize::Zeroizing::new(serde_json::to_string(&payload).unwrap());
+        assert!(encoded.contains(marker));
+        let decoded: Payload = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(payload, decoded);
+        let diagnostics = [format!("{payload:?}"), format!("{payload:#?}")];
+        drop(payload);
+        for diagnostic in diagnostics {
+            assert!(!diagnostic.contains(marker));
+            assert!(!diagnostic.contains("password"));
+            assert!(!diagnostic.contains("private_key"));
+            assert!(diagnostic.contains("<redacted>"));
+        }
+    }
 
     fn at(n: u64) -> Hlc {
         Hlc::from((n, 0, 1))

@@ -163,30 +163,62 @@ pub fn system_trust(
     host: &str,
     extra_roots: Vec<CertificateDer<'static>>,
 ) -> bool {
+    matches!(
+        verify_system(leaf, intermediates, host, extra_roots),
+        Ok(())
+            | Err(TlsError::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+            ))
+    )
+}
+
+/// Automatic authorization requires SAN identity and successful platform validation.
+/// Unlike [`system_trust`], name errors are never treated as authorization.
+pub fn system_trust_for_host(
+    leaf: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    host: &str,
+    extra_roots: Vec<CertificateDer<'static>>,
+) -> bool {
+    let Ok(cert) = Certificate::from_der(leaf.as_ref()) else {
+        return false;
+    };
+    let (dns, ips) = alt_names(&cert);
+    let matches = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => ips.contains(&ip),
+        Err(_) => dns.iter().any(|d| name_matches(d, host)),
+    };
+    matches && verify_system(leaf, intermediates, host, extra_roots).is_ok()
+}
+
+fn verify_system(
+    leaf: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    host: &str,
+    extra_roots: Vec<CertificateDer<'static>>,
+) -> Result<(), TlsError> {
     use tokio_rustls::rustls::client::danger::ServerCertVerifier;
     let provider = Arc::new(ring::default_provider());
     let verifier = if extra_roots.is_empty() {
         rustls_platform_verifier::Verifier::new(provider)
     } else {
         rustls_platform_verifier::Verifier::new_with_extra_roots(extra_roots, provider)
-    };
-    let Ok(verifier) = verifier else {
-        return false;
-    };
-    let name = server_name(host);
-    match verifier.verify_server_cert(leaf, intermediates, &name, &[], UnixTime::now()) {
-        Ok(_) => true,
-        Err(TlsError::InvalidCertificate(
-            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
-        )) => true,
-        Err(_) => false,
-    }
+    }?;
+    verifier
+        .verify_server_cert(
+            leaf,
+            intermediates,
+            &server_name(host),
+            &[],
+            UnixTime::now(),
+        )
+        .map(|_| ())
 }
 
 /// The name rustls checks and sends: the host itself, or a placeholder when
 /// it isn't a valid DNS name or IP address.
 pub fn server_name(host: &str) -> ServerName<'static> {
-    let host = host.trim_matches(['[', ']']);
+    let host = host.trim().trim_end_matches('.').trim_matches(['[', ']']);
     ServerName::try_from(host.to_owned())
         .unwrap_or_else(|_| ServerName::try_from("halo.invalid").expect("valid name"))
 }
@@ -282,5 +314,78 @@ mod tests {
         );
         let own = CertificateDer::from(self_signed(Vec::new(), "PC01"));
         assert!(!system_trust(&own, &[], "pc01", Vec::new()));
+    }
+    #[test]
+    fn automatic_authorization_requires_san_and_platform_trust() {
+        use rcgen::{CustomExtension, ExtendedKeyUsagePurpose};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut cp = CertificateParams::new(Vec::<String>::new()).unwrap();
+        cp.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = cp.self_signed(&ca_key).unwrap();
+        let host = "pc01.example.com";
+        for case in [
+            "email-only",
+            "no-san",
+            "dns-mismatch",
+            "dns-match",
+            "malformed-san",
+        ] {
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.distinguished_name.push(DnType::CommonName, host);
+            p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            p.subject_alt_names = match case {
+                "email-only" => vec![SanType::Rfc822Name(
+                    "user@elsewhere.test".try_into().unwrap(),
+                )],
+                "dns-mismatch" => vec![SanType::DnsName("elsewhere.test".try_into().unwrap())],
+                "dns-match" => vec![SanType::DnsName(host.try_into().unwrap())],
+                _ => vec![],
+            };
+            if case == "malformed-san" {
+                p.custom_extensions.push(CustomExtension::from_oid_content(
+                    &[2, 5, 29, 17],
+                    vec![0x30, 0x01, 0xff],
+                ));
+            }
+            let key = KeyPair::generate().unwrap();
+            let leaf = p.clone().signed_by(&key, &ca, &ca_key).unwrap();
+            let roots = vec![ca.der().clone()];
+            assert_eq!(
+                system_trust_for_host(leaf.der(), &[], host, roots.clone()),
+                case == "dns-match",
+                "{case}"
+            );
+            assert!(
+                !system_trust_for_host(leaf.der(), &[], host, vec![]),
+                "untrusted root: {case}"
+            );
+            if case == "malformed-san" {
+                assert!(!system_trust(leaf.der(), &[], host, roots.clone()));
+            }
+            if case == "no-san" || case == "email-only" {
+                assert!(
+                    CertInfo::parse(leaf.der(), host).unwrap().name_matches,
+                    "legacy display: {case}"
+                );
+            }
+            if case == "dns-match" {
+                // CA-authorized renewal remains valid even when the old manual fingerprint differs.
+                let renewed_key = KeyPair::generate().unwrap();
+                let renewed = p.signed_by(&renewed_key, &ca, &ca_key).unwrap();
+                assert_ne!(fingerprint(leaf.der()), fingerprint(renewed.der()));
+                assert!(system_trust_for_host(
+                    renewed.der(),
+                    &[],
+                    host,
+                    roots.clone()
+                ));
+                assert!(system_trust_for_host(
+                    leaf.der(),
+                    &[],
+                    "PC01.example.com.",
+                    roots
+                ));
+            }
+        }
     }
 }

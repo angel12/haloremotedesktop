@@ -8,7 +8,7 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio::time::{timeout_at, Instant};
 
-use halo_tls::{system_trust, within, CertInfo, Presented, SYSTEM_TRUST_LIMIT};
+use halo_tls::{system_trust_for_host, within, CertInfo, Presented, SYSTEM_TRUST_LIMIT};
 
 use crate::ProxmoxError;
 
@@ -86,8 +86,9 @@ pub async fn open_presented(
     Ok((tls, info, presented))
 }
 
-/// Whether this device's trust store vouches for the chain the server sent
-/// for `host`. The OS gets `SYSTEM_TRUST_LIMIT`; no answer is false.
+/// Whether this device authorizes the server for `host`: SAN identity and
+/// successful platform verification. The OS gets `SYSTEM_TRUST_LIMIT`; no answer
+/// is false. A CA-authorized renewal may supersede a previous manual pin.
 pub fn check_system_trust(
     presented: &Presented,
     host: &str,
@@ -96,6 +97,6 @@ pub fn check_system_trust(
     let chain = presented.chain.clone();
     let host = host.to_owned();
     within(SYSTEM_TRUST_LIMIT, move || {
-        system_trust(&leaf, &chain, &host, Vec::new())
+        system_trust_for_host(&leaf, &chain, &host, Vec::new())
     })
 }

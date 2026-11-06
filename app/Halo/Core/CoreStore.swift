@@ -105,6 +105,7 @@ final class CoreStore {
         guard let core, phase == .loading else { return }
         Task { await sync?.start() }
         switch core.state() {
+        case .failed: phase = .failed("Halo core failed. Restart Halo to reopen the vault.")
         case .noVault: phase = .welcome
         case .unlocked: phase = .unlocked
         case .locked:
@@ -139,6 +140,7 @@ final class CoreStore {
     func confirmRecoveryKeySaved() {
         guard case .recoveryKey = phase, let core else { return }
         switch core.state() {
+        case .failed: phase = .failed("Halo core failed. Restart Halo to reopen the vault.")
         case .unlocked:
             phase = .unlocked
             refreshStatus()
@@ -179,7 +181,9 @@ final class CoreStore {
 
     func lock() {
         core?.lock()
-        if phase == .unlocked { phase = .locked }
+        if core?.state() == .failed {
+            phase = .failed("Halo core failed. Restart Halo to reopen the vault.")
+        } else if phase == .unlocked { phase = .locked }
     }
 
     func scenePhaseChanged(_ scenePhase: ScenePhase) {
@@ -425,6 +429,7 @@ final class CoreStore {
         guard let core else { return }
         let joined = phase == .welcome
         switch core.state() {
+        case .failed: phase = .failed("Halo core failed. Restart Halo to reopen the vault.")
         case .noVault: phase = .welcome
         case .locked:
             phase = .locked
@@ -446,12 +451,16 @@ final class CoreStore {
                 sessions?.restoreIfNeeded(library: library)
             }
         } else {
+            library?.invalidatePublicKeyLoads()
             library = nil
             recoveryKeyGateShown = false
         }
     }
 
     private func refreshStatus() {
-        if let core { status = core.status() }
+        if let core {
+            do { status = try core.status() }
+            catch { phase = .failed(presentableMessage(error)) }
+        }
     }
 }

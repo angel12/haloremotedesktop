@@ -404,6 +404,13 @@ pub(crate) fn on_unlock(
                 }
                 adopt_header(repo.store_mut(), &remote, &version).map_err(st)?;
                 *header = remote;
+                if phase_of(repo.store()).map_err(st)?
+                    == (SyncPhase::Paused {
+                        reason: PauseReason::HeaderUnverified,
+                    })
+                {
+                    set_phase(repo.store_mut(), SyncPhase::Active).map_err(st)?;
+                }
             } else {
                 set_phase(
                     repo.store_mut(),
@@ -542,7 +549,11 @@ fn take_remote_header(
     let known = store_of(&mut inner.phase)?
         .meta_get(META_HEADER_VERSION)
         .map_err(st)?;
-    if known.as_deref() == Some(version) {
+    let header_unverified = phase_of(store_of(&mut inner.phase)?).map_err(st)?
+        == (SyncPhase::Paused {
+            reason: PauseReason::HeaderUnverified,
+        });
+    if known.as_deref() == Some(version) && !header_unverified {
         // Our own save coming back in a fetch: nothing new, and a local
         // change still waiting to upload must not be undone.
         return Ok(());
@@ -590,7 +601,7 @@ fn take_remote_header(
             }
         }
         Phase::Locked { store, header } => {
-            if remote == *header {
+            if remote == *header && !header_unverified {
                 adopt_header(store, &remote, version).map_err(st)?;
             } else {
                 // Verified on unlock, when the key is available.
@@ -604,7 +615,12 @@ fn take_remote_header(
         }
         _ => {}
     }
-    if uploading {
+    let recovered = matches!(inner.phase, Phase::Unlocked { .. })
+        && phase_of(store_of(&mut inner.phase)?).map_err(st)?
+            == (SyncPhase::Paused {
+                reason: PauseReason::HeaderUnverified,
+            });
+    if uploading || recovered {
         // The zone already holds this vault (set up before): sync normally.
         let store = store_of(&mut inner.phase)?;
         set_phase(store, SyncPhase::Active).map_err(st)?;
@@ -627,7 +643,7 @@ impl SyncEngine {
         f: impl FnOnce(&mut Inner, &Path) -> Result<(R, Effects), HaloError>,
     ) -> Result<R, HaloError> {
         let (result, fx) = {
-            let mut inner = self.core.lock_inner();
+            let mut inner = self.core.lock_inner()?;
             f(&mut inner, &self.core.data_dir)?
         };
         if let Some(change) = fx.change {
@@ -707,6 +723,8 @@ impl SyncEngine {
         })
     }
 
+    /// Retains the listener on the core. Use weak owner captures (as Swift
+    /// SyncBridge does), or clear with None before tearing down the owner.
     pub fn set_listener(&self, listener: Option<Arc<dyn SyncListener>>) {
         *self
             .core
@@ -811,6 +829,16 @@ impl SyncEngine {
 
     /// Changes to register with the engine as pending saves or deletes.
     pub fn pending_changes(&self, limit: u32) -> Result<Vec<PendingChange>, HaloError> {
+        self.pending_changes_excluding(limit, Vec::new())
+    }
+
+    /// Finds sendable changes beyond suppressed entries without retrying permanent failures.
+    pub fn pending_changes_excluding(
+        &self,
+        limit: u32,
+        excluded: Vec<String>,
+    ) -> Result<Vec<PendingChange>, HaloError> {
+        let excluded: std::collections::HashSet<_> = excluded.into_iter().collect();
         self.with(|inner, _| {
             let store = store_of(&mut inner.phase)?;
             let mut ids = Vec::new();
@@ -820,6 +848,7 @@ impl SyncEngine {
             }
             let phase = phase_of(store).map_err(st)?;
             if matches!(phase, SyncPhase::UploadingHeader | SyncPhase::Active)
+                && !excluded.contains(HEADER_RECORD_ID)
                 && header_dirty(store).map_err(st)?
             {
                 ids.push(PendingChange {
@@ -828,15 +857,31 @@ impl SyncEngine {
                 });
             }
             if phase == SyncPhase::Active {
-                for id in store.outbox(limit).map_err(st)? {
-                    if store.in_inbox(id).map_err(st)? {
-                        continue;
+                let mut offset = 0;
+                let mut selected = 0;
+                while selected < limit {
+                    let page = store.outbox_page(5000, offset).map_err(st)?;
+                    if page.is_empty() {
+                        break;
                     }
-                    if let Some(row) = store.get(id).map_err(st)? {
-                        ids.push(PendingChange {
-                            id: id.to_string(),
-                            delete: row.deleted,
-                        });
+                    offset += page.len() as u64;
+                    for id in page {
+                        if excluded.contains(&id.to_string()) {
+                            continue;
+                        }
+                        if store.in_inbox(id).map_err(st)? {
+                            continue;
+                        }
+                        if let Some(row) = store.get(id).map_err(st)? {
+                            ids.push(PendingChange {
+                                id: id.to_string(),
+                                delete: row.deleted,
+                            });
+                            selected += 1;
+                            if selected == limit {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -941,12 +986,13 @@ impl SyncEngine {
             // Before the zone is confirmed as this vault's, a deletion waits
             // in the inbox as a marker (the engine won't send it again).
             let hold = !may_merge(store)?;
+            let unlocked = matches!(inner.phase, Phase::Unlocked { .. });
             let now = now_ms();
             let mut removed = Vec::new();
             for id in ids.iter().filter(|id| id.as_str() != HEADER_RECORD_ID) {
-                let uuid = parse_id(id)?;
+                let Ok(uuid) = parse_id(id) else { continue };
                 let store = store_of(&mut inner.phase)?;
-                if hold {
+                if hold || unlocked {
                     store
                         .inbox_put(&InboxRow {
                             id: uuid,
@@ -964,6 +1010,16 @@ impl SyncEngine {
                 }
             }
             let mut fx = Effects::status();
+            if unlocked && !hold {
+                let (queued, change) = drain(&mut inner.phase, now)?;
+                let report = ApplyReport {
+                    requeued: queued.iter().map(Uuid::to_string).collect(),
+                    changed: change.is_some(),
+                };
+                fx.outbox = !queued.is_empty();
+                fx.change = change;
+                return Ok((report, fx));
+            }
             if !removed.is_empty() {
                 if let Phase::Unlocked {
                     repo,
@@ -1421,11 +1477,11 @@ mod tests {
     use crate::halo_core::unlocked_test_core;
 
     fn phase(core: &Arc<HaloCore>) -> SyncPhase {
-        phase_of(store_of(&mut core.lock_inner().phase).unwrap()).unwrap()
+        phase_of(store_of(&mut core.lock_inner().unwrap().phase).unwrap()).unwrap()
     }
 
     fn inbox_len(core: &Arc<HaloCore>) -> usize {
-        store_of(&mut core.lock_inner().phase)
+        store_of(&mut core.lock_inner().unwrap().phase)
             .unwrap()
             .inbox()
             .unwrap()
@@ -1433,7 +1489,155 @@ mod tests {
     }
 
     fn header_of(core: &Arc<HaloCore>) -> VaultHeader {
-        local_header(&core.lock_inner().phase).unwrap().clone()
+        local_header(&core.lock_inner().unwrap().phase)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn registration_pages_past_5000_suppressed_rows() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = core.clone().sync();
+        let mut suppressed = Vec::new();
+        let last = {
+            let mut inner = core.lock_inner().unwrap();
+            let store = store_of(&mut inner.phase).unwrap();
+            set_phase(store, SyncPhase::Active).unwrap();
+            for n in 0..5001 {
+                let id = Uuid::from_u128(n + 1);
+                store
+                    .put_local(
+                        &halo_core_store::RecordRow {
+                            id,
+                            rtype: halo_core_store::RTYPE_NODE.into(),
+                            schema: 1,
+                            envelope: vec![],
+                            deleted: false,
+                            version: None,
+                        },
+                        n as i64,
+                    )
+                    .unwrap();
+                if n < 5000 {
+                    suppressed.push(id.to_string());
+                }
+            }
+            Uuid::from_u128(5001).to_string()
+        };
+        let pending = sync
+            .pending_changes_excluding(5000, suppressed.clone())
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, last);
+        // A new edit clears suppression; ordinary enumeration still sees old rows.
+        assert_eq!(sync.pending_changes(5000).unwrap().len(), 5000);
+        sync.push_succeeded(suppressed[0].clone(), vec![1], 1)
+            .unwrap();
+        assert!(sync
+            .pending_changes_excluding(5000, suppressed)
+            .unwrap()
+            .iter()
+            .any(|p| p.id == last));
+    }
+
+    #[test]
+    fn malformed_delete_ids_do_not_skip_cache_reload() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = core.clone().sync();
+        let id = core
+            .create_folder(None, "F".into(), crate::Position::End)
+            .unwrap();
+        {
+            let mut inner = core.lock_inner().unwrap();
+            set_phase(store_of(&mut inner.phase).unwrap(), SyncPhase::Active).unwrap();
+        }
+        let report = sync
+            .remote_deleted(vec![id.clone(), "malformed".into()])
+            .unwrap();
+        assert!(report.changed);
+        let inner = core.lock_inner().unwrap();
+        if let Phase::Unlocked { tree, .. } = &inner.phase {
+            assert!(tree.get(parse_id(&id).unwrap()).is_none());
+        } else {
+            panic!("expected unlocked vault");
+        }
+    }
+
+    #[test]
+    fn verified_header_recovers_only_header_unverified() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = core.clone().sync();
+        let header = header_of(&core);
+        for reason in [
+            PauseReason::HeaderUnverified,
+            PauseReason::ZoneDeleted,
+            PauseReason::DifferentVault,
+        ] {
+            {
+                let mut inner = core.lock_inner().unwrap();
+                set_phase(
+                    store_of(&mut inner.phase).unwrap(),
+                    SyncPhase::Paused { reason },
+                )
+                .unwrap();
+                store_of(&mut inner.phase)
+                    .unwrap()
+                    .meta_remove(META_HEADER_VERSION)
+                    .unwrap();
+            }
+            sync.apply_remote(vec![RemoteRecord {
+                id: HEADER_RECORD_ID.into(),
+                record_type: RTYPE_VAULT_HEADER.into(),
+                schema: 1,
+                version: vec![1],
+                envelope: header.to_json(),
+            }])
+            .unwrap();
+            assert_eq!(
+                phase(&core),
+                if reason == PauseReason::HeaderUnverified {
+                    SyncPhase::Active
+                } else {
+                    SyncPhase::Paused { reason }
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unlock_verifies_stashed_header_and_resumes_draining() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = core.clone().sync();
+        sync.enable("acct".into()).unwrap();
+        let header = header_of(&core);
+        core.lock();
+        {
+            let mut inner = core.lock_inner().unwrap();
+            set_phase(
+                store_of(&mut inner.phase).unwrap(),
+                SyncPhase::Paused {
+                    reason: PauseReason::HeaderUnverified,
+                },
+            )
+            .unwrap();
+        }
+        sync.apply_remote(vec![RemoteRecord {
+            id: HEADER_RECORD_ID.into(),
+            record_type: RTYPE_VAULT_HEADER.into(),
+            schema: 1,
+            version: vec![1],
+            envelope: header.to_json(),
+        }])
+        .unwrap();
+        assert_eq!(
+            phase(&core),
+            SyncPhase::Paused {
+                reason: PauseReason::HeaderUnverified
+            }
+        );
+        core.unlock_with_passphrase("pw".into()).unwrap();
+        assert_eq!(phase(&core), SyncPhase::Active);
+        assert_eq!(inbox_len(&core), 0);
     }
 
     #[test]
@@ -1541,7 +1745,7 @@ mod tests {
     }
 
     fn has_row(core: &Arc<HaloCore>, id: &str) -> bool {
-        store_of(&mut core.lock_inner().phase)
+        store_of(&mut core.lock_inner().unwrap().phase)
             .unwrap()
             .get(Uuid::parse_str(id).unwrap())
             .unwrap()
@@ -1586,7 +1790,7 @@ mod tests {
         let id = folder(&core);
         sync.remote_deleted(vec![id.clone()]).unwrap();
         assert!(!has_row(&core, &id));
-        let quarantined = store_of(&mut core.lock_inner().phase)
+        let quarantined = store_of(&mut core.lock_inner().unwrap().phase)
             .unwrap()
             .quarantined()
             .unwrap();
@@ -1636,7 +1840,7 @@ mod tests {
     #[test]
     fn a_failed_cleanup_on_unlock_becomes_a_notice() {
         let (_dir, core) = unlocked_test_core();
-        let mut inner = core.lock_inner();
+        let mut inner = core.lock_inner().unwrap();
         let store = store_of(&mut inner.phase).unwrap();
         best_effort(store, Ok(()));
         assert_eq!(store.meta_get(META_NOTICE).unwrap(), None);

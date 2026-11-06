@@ -721,7 +721,7 @@ mod tests {
         );
         let pin = core
             .with_repo(|repo, now| {
-                repo.find_pinned_cert("127.0.0.1", server.port(), now)
+                repo.find_pinned_cert("127.0.0.1", server.port(), Protocol::Rdp, now)
                     .map_err(HaloError::from_repo)
             })
             .unwrap()

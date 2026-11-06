@@ -12,6 +12,8 @@ pub enum VaultError {
     WrongKeyId { found: u32, expected: u32 },
     #[error("malformed data")]
     Malformed,
+    #[error("record type exceeds 65535 UTF-8 bytes")]
+    RecordTypeTooLong,
     #[error("wrong passphrase or recovery key")]
     BadSecret,
     #[error("invalid recovery key format")]

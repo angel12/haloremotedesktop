@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, DatabaseName, OpenFlags, OptionalExtension};
 
 use crate::store::{migrate, MIGRATIONS};
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, META_HEADER};
 
 pub const SNAPSHOT_PREFIX: &str = "halo-snapshot-";
 const SNAPSHOT_SUFFIX: &str = ".sqlite";
@@ -206,8 +206,8 @@ fn validate_backup(conn: &Connection, migrations: &[&str]) -> Result<Vec<u8>, St
 
     let header: Option<Vec<u8>> = conn
         .query_row(
-            "SELECT value FROM meta WHERE key = 'vault_header'",
-            [],
+            "SELECT value FROM meta WHERE key = ?1",
+            [META_HEADER],
             |r| r.get(0),
         )
         .optional()
@@ -324,7 +324,7 @@ mod tests {
 
     fn header_store() -> Store {
         let mut s = Store::open_in_memory().unwrap();
-        s.meta_set("vault_header", b"hdr").unwrap();
+        s.meta_set(META_HEADER, b"hdr").unwrap();
         s
     }
 
@@ -332,21 +332,21 @@ mod tests {
     fn copy_to_includes_wal_rows_and_header() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(&dir.path().join("a.sqlite")).unwrap();
-        s.meta_set("vault_header", b"hdr").unwrap();
+        s.meta_set(META_HEADER, b"hdr").unwrap();
         let r = row();
         s.put_local(&r, 1).unwrap();
         let out = dir.path().join("copy.sqlite");
         s.copy_to(&out).unwrap();
         let c = Store::open(&out).unwrap();
         assert_eq!(c.get(r.id).unwrap(), Some(r));
-        assert_eq!(c.meta_get("vault_header").unwrap(), Some(b"hdr".to_vec()));
+        assert_eq!(c.meta_get(META_HEADER).unwrap(), Some(b"hdr".to_vec()));
     }
 
     #[test]
     fn restore_from_replaces_rows() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = Store::open(&dir.path().join("a.sqlite")).unwrap();
-        a.meta_set("vault_header", b"hdr").unwrap();
+        a.meta_set(META_HEADER, b"hdr").unwrap();
         let r1 = row();
         a.put_local(&r1, 1).unwrap();
         let out = dir.path().join("copy.sqlite");
@@ -387,7 +387,7 @@ mod tests {
         let new = dir.path().join("new.sqlite");
         {
             let mut n = Store::open(&new).unwrap();
-            n.meta_set("vault_header", b"h").unwrap();
+            n.meta_set(META_HEADER, b"h").unwrap();
         }
         Connection::open(&new)
             .unwrap()
@@ -399,7 +399,7 @@ mod tests {
         ));
 
         assert_eq!(s.get(r.id).unwrap(), Some(r));
-        assert_eq!(s.meta_get("vault_header").unwrap(), Some(b"hdr".to_vec()));
+        assert_eq!(s.meta_get(META_HEADER).unwrap(), Some(b"hdr".to_vec()));
     }
 
     #[test]
@@ -505,7 +505,7 @@ mod tests {
         let good = dir.path().join("good.sqlite");
         {
             let mut s = Store::open(&good).unwrap();
-            s.meta_set("vault_header", b"h").unwrap();
+            s.meta_set(META_HEADER, b"h").unwrap();
             for i in 0..200 {
                 let mut r = row();
                 r.envelope = vec![i as u8; 2000];
@@ -540,7 +540,7 @@ mod tests {
     fn check_backup_leaves_no_sidecars() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(&dir.path().join("a.sqlite")).unwrap();
-        s.meta_set("vault_header", b"h").unwrap();
+        s.meta_set(META_HEADER, b"h").unwrap();
         let out = dir.path().join("out.sqlite");
         s.copy_to(&out).unwrap();
         let before = std::fs::read_dir(dir.path()).unwrap().count();
@@ -556,7 +556,7 @@ mod tests {
         let src = dir.path().join("v1.sqlite");
         {
             let mut s = Store::open(&src).unwrap();
-            s.meta_set("vault_header", b"h").unwrap();
+            s.meta_set(META_HEADER, b"h").unwrap();
         }
         // The restore hook needs the sync tables, so the extra migration comes after them.
         let newer = [
@@ -570,7 +570,7 @@ mod tests {
         live.conn
             .execute("INSERT INTO extra VALUES (1)", [])
             .unwrap();
-        assert_eq!(live.meta_get("vault_header").unwrap(), Some(b"h".to_vec()));
+        assert_eq!(live.meta_get(META_HEADER).unwrap(), Some(b"h".to_vec()));
     }
 
     #[test]
@@ -598,7 +598,7 @@ mod tests {
         let backup = dir.path().join("backup.sqlite");
         {
             let mut s = Store::open(&db).unwrap();
-            s.meta_set("vault_header", b"h").unwrap();
+            s.meta_set(META_HEADER, b"h").unwrap();
             s.meta_set(crate::sync_keys::PHASE, b"active").unwrap();
             s.snapshot_to(dir.path(), "x").unwrap();
             std::fs::rename(dir.path().join("halo-snapshot-x.sqlite"), &backup).unwrap();
