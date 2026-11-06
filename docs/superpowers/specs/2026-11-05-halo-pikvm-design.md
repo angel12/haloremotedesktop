@@ -274,3 +274,14 @@ Text over 1,024 characters asks first, in the app.
 - **The key-frame request `[0x01]` has no visible effect on this unit.** kvmd-media neither answers it nor sends an early key frame, and it doesn't harm the stream. The encoder sends a key frame about once a second anyway, and kvmd asks for one when the streamer starts, so the driver's requests only shorten the wait on a PiKVM that honours them.
 - **The video is High profile.** The media event advertises `profile_level_id` `42E01F` (Baseline 3.1), but the SPS in the stream says High (`profile_idc` 100). VideoToolbox decodes it; nothing should trust the advertised profile.
 
+
+## 14. Changes made while planning and building H2
+
+- **The Mac keeps its own pointer** over a KVM tab, and iOS draws none: Halo's overlay is off, because the target's pointer is in the video (Task 2).
+- **Tabs follow `capabilities()`.** A tab starts with its protocol's expected set and takes the session's when one opens; without clipboard sync there's no Paste to Remote and the pasteboard is never sent, and without remote resize the view's size is never asked for (Task 2).
+- **"Unsupported" closes show the KVM's sentence alone,** such as "This KVM doesn't offer H.264 video." or "This device can't decode the KVM's video.", through `CloseReason.message(…, explainsUnsupported:)` (Task 2).
+- **The certificate prompt says "KVM":** "Trust This KVM?", with port 443 left out and its own renewal and name hints (Task 2).
+- **Type Clipboard refuses text over 1 MiB** with Paste to Remote's notice. On iOS it's a system paste button, so the pasteboard is read only on that tap and iOS shows no paste prompt; on the Mac it reads the pasteboard when clicked. Long text and skipped characters ask in one alert, whose title names the length when both apply (Task 4).
+- **The sign-in help lives in the credential prompt** for KVM tabs, as Proxmox's does, and both use one `SetupHelpView` (Task 5).
+- **`test-kvmd` has a log port (8444) and a signal port (8445)** for the iPhone UI test; CI waits for the log port (Tasks 1, 6).
+- **The manual checklist** is `docs/superpowers/2026-11-06-pikvm-manual-checklist.md` (Task 7).
