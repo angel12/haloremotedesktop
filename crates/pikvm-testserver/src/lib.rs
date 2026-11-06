@@ -17,6 +17,7 @@
 
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -401,6 +402,47 @@ impl TestKvmd {
     /// Every text `POST /api/hid/print` took, oldest first.
     pub fn printed(&self) -> Vec<String> {
         lock(&self.state.record).printed.clone()
+    }
+
+    /// One line per thing clients have done so far, for `test-kvmd`'s log
+    /// port: `login <user> <ok|refused>`, `print <text>` (backslashes,
+    /// line feeds and carriage returns escaped as `\\`, `\n` and `\r`),
+    /// `key|button <name> <1|0>`, `move <x> <y>`, `wheel <dx> <dy>` and
+    /// `unknown <hex>`, then `streams <n>` (control sockets asking for video).
+    pub fn log_report(&self) -> String {
+        let mut out = String::new();
+        {
+            let record = lock(&self.state.record);
+            for login in &record.logins {
+                let verdict = if login.ok { "ok" } else { "refused" };
+                let _ = writeln!(out, "login {} {verdict}", login.user);
+            }
+            for text in &record.printed {
+                let escaped = text
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
+                let _ = writeln!(out, "print {escaped}");
+            }
+            for event in &record.hid {
+                let _ = match event {
+                    HidEvent::Key { name, down } => {
+                        writeln!(out, "key {name} {}", u8::from(*down))
+                    }
+                    HidEvent::Button { name, down } => {
+                        writeln!(out, "button {name} {}", u8::from(*down))
+                    }
+                    HidEvent::Move { x, y } => writeln!(out, "move {x} {y}"),
+                    HidEvent::Wheel { dx, dy } => writeln!(out, "wheel {dx} {dy}"),
+                    HidEvent::Unknown(bytes) => {
+                        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                        writeln!(out, "unknown {hex}")
+                    }
+                };
+            }
+        }
+        let _ = writeln!(out, "streams {}", self.stream_clients());
+        out
     }
 
     /// Every sign-in attempt, oldest first.
