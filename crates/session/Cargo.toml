@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+halo-bounded-queue.workspace = true
 halo-proto-ssh.workspace = true
 halo-proto-vnc.workspace = true
 halo-proto-rdp.workspace = true

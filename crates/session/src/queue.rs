@@ -37,7 +37,7 @@ impl EventQueue {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Queues an event. A `Cursor` or `Clipboard` event replaces one of the
+    /// Queues an event. Cursor, clipboard, bell and desktop-size events replace one of the
     /// same kind that the UI hasn't taken yet (in place), so a server that
     /// sends them faster than the UI pulls can't grow the queue.
     pub fn push(&self, event: SessionEvent) {
@@ -54,6 +54,14 @@ impl EventQueue {
                 .events
                 .iter_mut()
                 .find(|e| matches!(e, SessionEvent::Clipboard { .. })),
+            SessionEvent::Bell => inner
+                .events
+                .iter_mut()
+                .find(|e| matches!(e, SessionEvent::Bell)),
+            SessionEvent::DesktopResized { .. } => inner
+                .events
+                .iter_mut()
+                .find(|e| matches!(e, SessionEvent::DesktopResized { .. })),
             _ => None,
         };
         match pending {
@@ -119,6 +127,7 @@ impl EventQueue {
                         inner.backlog -= bytes.len();
                         self.drained.notify_one();
                     }
+                    self.drained.notify_one();
                     return event;
                 }
                 if let Some(reason) = &inner.closed {
@@ -130,7 +139,10 @@ impl EventQueue {
     }
 
     pub fn has_room(&self) -> bool {
-        self.lock().backlog <= MAX_BACKLOG
+        {
+            let inner = self.lock();
+            inner.backlog <= MAX_BACKLOG && inner.events.len() < 256
+        }
     }
 
     /// Returns once the output backlog is at or below [`MAX_BACKLOG`].
@@ -271,5 +283,31 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         q.push_output(b"x");
         assert_eq!(output(reader.await.unwrap()), b"x");
+    }
+}
+
+#[cfg(test)]
+mod flood_tests {
+    use super::*;
+    #[tokio::test]
+    async fn bell_and_resize_flood_preserves_close() {
+        let q = EventQueue::new();
+        for width in 1..20_000 {
+            q.push(SessionEvent::Bell);
+            q.push(SessionEvent::DesktopResized { width, height: 1 });
+        }
+        q.close(CloseReason::UserClosed);
+        assert_eq!(q.next().await, SessionEvent::Bell);
+        assert_eq!(
+            q.next().await,
+            SessionEvent::DesktopResized {
+                width: 19_999,
+                height: 1
+            }
+        );
+        assert_eq!(
+            q.next().await,
+            SessionEvent::Closed(CloseReason::UserClosed)
+        );
     }
 }

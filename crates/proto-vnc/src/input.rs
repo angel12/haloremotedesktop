@@ -109,7 +109,7 @@ pub fn needs_shift(c: char) -> bool {
 /// characters with no key are skipped.
 pub fn text_keys(text: &str) -> Vec<(bool, u32)> {
     let mut keys = Vec::with_capacity(text.len() * 2);
-    for c in text.chars() {
+    for c in text.replace("\r\n", "\n").chars() {
         let Some(sym) = char_to_keysym(c) else {
             continue;
         };
@@ -489,5 +489,15 @@ mod tests {
     fn mouse_buttons_have_rfb_bits() {
         assert_eq!(MouseButton::Left.mask() | MouseButton::Right.mask(), 0b101);
         assert_eq!(MouseButton::Back.mask(), 128);
+    }
+}
+
+#[cfg(test)]
+mod newline_tests {
+    use super::*;
+    #[test]
+    fn crlf_is_one_enter() {
+        assert_eq!(text_keys("a\r\n\r\nb"), text_keys("a\n\nb"));
+        assert_eq!(text_keys("\r"), text_keys("\n"));
     }
 }

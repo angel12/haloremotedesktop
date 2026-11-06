@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::driver::Driver;
 use crate::events::{
@@ -53,7 +53,7 @@ impl SessionManager {
         let events = Arc::new(EventQueue::new());
         let prompts = Arc::new(Prompts::new(events.clone()));
         let shared = Arc::new(Shared { events, prompts });
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = halo_bounded_queue::channel(Command::cost);
         let task = self.handle.spawn(run(
             driver,
             shared.clone(),
@@ -90,51 +90,71 @@ impl Drop for SessionManager {
 
 /// The UI's handle to one session. Dropping it closes the session.
 pub struct SessionHandle {
-    cmds: mpsc::UnboundedSender<Command>,
+    cmds: halo_bounded_queue::Sender<Command>,
     shared: Arc<Shared>,
 }
 
 impl SessionHandle {
+    fn submit(&self, command: Command) -> bool {
+        if self.cmds.send(command).is_err() {
+            self.shared.events.close(CloseReason::Internal(
+                "The session input backlog exceeded its limit.".into(),
+            ));
+            return false;
+        }
+        true
+    }
+
     /// The next event. After `Closed`, returns `Closed` again forever.
     pub async fn next_event(&self) -> SessionEvent {
         self.shared.events.next().await
     }
 
     pub fn send(&self, bytes: Vec<u8>) {
-        let _ = self.cmds.send(Command::Send(bytes));
+        self.submit(Command::Send(bytes));
     }
 
     pub fn resize(&self, size: TermSize) {
-        let _ = self.cmds.send(Command::Resize(size));
+        self.submit(Command::Resize(size));
     }
 
     pub fn input(&self, event: InputEvent) {
-        let _ = self.cmds.send(Command::Input(event));
+        self.submit(Command::Input(event));
     }
 
-    pub fn send_clipboard(&self, text: String) {
-        let _ = self.cmds.send(Command::Clipboard(text));
+    /// Returns admission, not remote delivery. Rejected text must not be followed
+    /// by a paste chord. A single oversized clipboard leaves the session alive.
+    pub fn send_clipboard(&self, text: String) -> bool {
+        // Reserve ample headroom in the 8 MiB downstream queues for UTF-16,
+        // line-ending expansion, framing, and owned encoding capacities.
+        if text.capacity() > 1024 * 1024 {
+            self.shared.events.push(SessionEvent::Notice {
+                message: "Clipboard text is too large. Copy at most 1 MiB and try again.".into(),
+            });
+            return false;
+        }
+        self.submit(Command::Clipboard(text))
     }
 
     /// Asks the remote desktop for this size in pixels (and scale, for RDP);
     /// asked again after a reconnect.
     pub fn request_size(&self, size: RemoteSize) {
-        let _ = self.cmds.send(Command::RequestSize(size));
+        self.submit(Command::RequestSize(size));
     }
 
     /// Powers the remote machine on, off or around (Proxmox). From the off
     /// state, `Start` starts it and reconnects.
     pub fn power(&self, action: PowerAction) {
-        let _ = self.cmds.send(Command::Power(action));
+        self.submit(Command::Power(action));
     }
 
     /// Skips the current wait between reconnect attempts.
     pub fn reconnect(&self) {
-        let _ = self.cmds.send(Command::Reconnect);
+        self.submit(Command::Reconnect);
     }
 
     pub fn close(&self) {
-        let _ = self.cmds.send(Command::Close);
+        self.submit(Command::Close);
     }
 
     pub fn answer_trust(&self, prompt_id: u64, trust: bool) {

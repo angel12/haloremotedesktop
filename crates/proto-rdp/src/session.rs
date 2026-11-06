@@ -3,7 +3,6 @@
 //! task, and copying changed rectangles into the shared framebuffer.
 
 use std::fmt;
-use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 
 use halo_framebuffer::{Framebuffer, Rect};
@@ -25,7 +24,6 @@ use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
 };
 use ironrdp_tokio::{split_tokio_framed, FramedWrite as _};
-use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::clipboard::ClipEvent;
@@ -186,16 +184,27 @@ enum Msg {
     Close,
 }
 
+// The socket writer must not survive worker shutdown, even during a stalled
+// write or an unwinding worker. The reader also owns cancellation for UI teardown.
+struct AbortOnDrop(AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Events from the session. Dropping it stops reading the connection.
 pub struct RdpReader {
-    events: mpsc::UnboundedReceiver<RdpEvent>,
+    events: halo_bounded_queue::Receiver<RdpEvent>,
     cookie: Arc<std::sync::Mutex<Option<ReconnectCookie>>>,
     reader: AbortHandle,
+    writer: AbortHandle,
 }
 
 impl Drop for RdpReader {
     fn drop(&mut self) {
         self.reader.abort();
+        self.writer.abort();
     }
 }
 
@@ -220,30 +229,30 @@ impl RdpReader {
 /// Commands to the session. Cheap to clone.
 #[derive(Clone)]
 pub struct RdpWriter {
-    inbox: mpsc::Sender<Msg>,
+    inbox: halo_bounded_queue::Sender<Msg>,
 }
 
 impl RdpWriter {
     /// Sends input, in fast-path batches of at most [`MAX_BATCH`] events.
     pub async fn input(&self, events: Vec<FastPathInputEvent>) {
         if !events.is_empty() {
-            let _ = self.inbox.send(Msg::Input(events)).await;
+            let _ = self.inbox.send(Msg::Input(events));
         }
     }
 
     /// Offers `text` as the local clipboard.
     pub async fn clipboard(&self, text: String) {
-        let _ = self.inbox.send(Msg::Clipboard(text)).await;
+        let _ = self.inbox.send(Msg::Clipboard(text));
     }
 
     /// Asks for a new desktop size and scale, once Display Control is ready.
     pub async fn resize(&self, request: DisplayRequest) {
-        let _ = self.inbox.send(Msg::Resize(request)).await;
+        let _ = self.inbox.send(Msg::Resize(request));
     }
 
     /// Ends the session politely.
     pub async fn close(&self) {
-        let _ = self.inbox.send(Msg::Close).await;
+        let _ = self.inbox.send(Msg::Close);
     }
 }
 
@@ -264,9 +273,13 @@ impl Connected {
             ..
         } = self;
         let (mut read, mut write) = split_tokio_framed(framed);
-        let (inbox, mut messages) = mpsc::channel::<Msg>(64);
-        let (out, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (events, event_rx) = mpsc::unbounded_channel();
+        let (inbox, mut messages) = halo_bounded_queue::channel(Msg::cost);
+        let (out, mut outgoing) = halo_bounded_queue::channel(Vec::<u8>::capacity);
+        let (events, event_rx) = halo_bounded_queue::channel(|event| match event {
+            RdpEvent::Cursor { rgba, .. } => rgba.capacity(),
+            RdpEvent::Clipboard(text) => text.capacity(),
+            _ => 0,
+        });
         let cookie = Arc::new(std::sync::Mutex::new(None));
 
         let frames = inbox.clone();
@@ -274,32 +287,46 @@ impl Connected {
             loop {
                 match read.read_pdu().await {
                     Ok((action, frame)) => {
-                        if frames
-                            .send(Msg::Frame(action, frame.to_vec()))
-                            .await
-                            .is_err()
-                        {
+                        if frames.send(Msg::Frame(action, frame.to_vec())).is_err() {
                             return;
                         }
                     }
                     Err(e) => {
-                        let _ = frames.send(Msg::ReadFailed(RdpError::from(e))).await;
+                        let _ = frames.send(Msg::ReadFailed(RdpError::from(e)));
                         return;
                     }
                 }
             }
         })
         .abort_handle();
-        tokio::spawn(async move {
-            while let Some(bytes) = outgoing.recv().await {
-                if write.write_all(&bytes).await.is_err() {
-                    return;
-                }
+        let mut cancel = out.cancellation();
+        let writer = tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = async {
+                    while let Some(bytes) = outgoing.recv().await {
+                        if write.write_all(&bytes).await.is_err() { return; }
+                    }
+                } => {}
             }
-        });
+        })
+        .abort_handle();
 
         let (width, height) = (result.desktop_size.width, result.desktop_size.height);
-        fb.resize(u32::from(width), u32::from(height));
+        if !fb.try_resize(u32::from(width), u32::from(height)) {
+            let _ = events.send(RdpEvent::Lost(RdpError::Protocol(
+                "framebuffer storage budget exhausted".into(),
+            )));
+            return (
+                RdpReader {
+                    events: event_rx,
+                    cookie,
+                    reader,
+                    writer,
+                },
+                RdpWriter { inbox },
+            );
+        }
         let _ = events.send(RdpEvent::Resized {
             width: u32::from(width),
             height: u32::from(height),
@@ -341,10 +368,13 @@ impl Connected {
             audio: audio.clone(),
         };
         worker.send(vec![crate::input::locks_off()]);
+        let runtime = tokio::runtime::Handle::current();
+        let writer_guard = AbortOnDrop(writer.clone());
         let thread = std::thread::Builder::new()
             .name("halo-rdp-session".into())
             .spawn(move || {
-                while let Some(msg) = messages.blocking_recv() {
+                let _writer_guard = writer_guard;
+                while let Some(msg) = runtime.block_on(messages.recv()) {
                     if !worker.handle(msg) {
                         break;
                     }
@@ -363,6 +393,7 @@ impl Connected {
                 events: event_rx,
                 cookie,
                 reader,
+                writer,
             },
             RdpWriter { inbox },
         )
@@ -382,9 +413,9 @@ struct Worker {
     local_text: Option<String>,
     /// The server sent Monitor Ready, so the client's format lists may go out.
     clip_ready: bool,
-    clip_events: Option<std_mpsc::Receiver<ClipEvent>>,
-    out: mpsc::UnboundedSender<Vec<u8>>,
-    events: mpsc::UnboundedSender<RdpEvent>,
+    clip_events: Option<halo_bounded_queue::Receiver<ClipEvent>>,
+    out: halo_bounded_queue::Sender<Vec<u8>>,
+    events: halo_bounded_queue::Sender<RdpEvent>,
     cookie: Arc<std::sync::Mutex<Option<ReconnectCookie>>>,
     audio: Option<Arc<AudioQueue>>,
 }
@@ -403,24 +434,29 @@ impl Worker {
                 self.offer_text(text);
                 Ok(true)
             }
-            Msg::Resize(request) => {
-                self.pending_resize = Some(request);
-                self.try_resize();
-                Ok(true)
-            }
             Msg::Close => {
                 if let Ok(outputs) = self.stage.graceful_shutdown() {
-                    for o in outputs {
-                        if let ActiveStageOutput::ResponseFrame(f) = o {
-                            let _ = self.out.send(f);
+                    for output in outputs {
+                        if let ActiveStageOutput::ResponseFrame(frame) = output {
+                            self.write(frame);
                         }
                     }
                 }
                 Ok(false)
             }
+            Msg::Resize(request) => {
+                self.pending_resize = Some(request);
+                self.try_resize();
+                Ok(true)
+            }
         };
         match result {
-            Ok(go_on) => go_on,
+            Ok(go_on) => {
+                go_on
+                    && !self.out.is_failed()
+                    && !self.events.is_failed()
+                    && !self.clip_events.as_ref().is_some_and(|rx| rx.is_failed())
+            }
             Err(e) => {
                 let _ = self.events.send(RdpEvent::Lost(e));
                 false
@@ -565,8 +601,13 @@ impl Worker {
                 if crate::display::too_big(w, h) {
                     return Err(RdpError::Protocol("the desktop is too big".into()));
                 }
+                self.image = DecodedImage::new(PixelFormat::BgrA32, 1, 1);
                 self.image = DecodedImage::new(PixelFormat::BgrA32, w, h);
-                self.fb.resize(u32::from(w), u32::from(h));
+                if !self.fb.try_resize(u32::from(w), u32::from(h)) {
+                    return Err(RdpError::Protocol(
+                        "framebuffer storage budget exhausted".into(),
+                    ));
+                }
                 self.emit(RdpEvent::Resized {
                     width: u32::from(w),
                     height: u32::from(h),
@@ -632,10 +673,10 @@ impl Worker {
     }
 
     fn clipboard_events(&mut self) {
-        let Some(rx) = &self.clip_events else {
+        let Some(rx) = &mut self.clip_events else {
             return;
         };
-        let pending: Vec<ClipEvent> = rx.try_iter().collect();
+        let pending: Vec<ClipEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         for event in pending {
             match event {
                 ClipEvent::FormatListRequested => {
@@ -673,9 +714,48 @@ impl Worker {
     }
 }
 
+impl Msg {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Frame(_, bytes) => bytes.capacity(),
+            Self::Input(events) => events
+                .len()
+                .saturating_mul(std::mem::size_of::<FastPathInputEvent>()),
+            Self::Clipboard(text) => text.capacity(),
+            _ => 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_reader_cancels_a_stalled_socket_writer() {
+        use tokio::io::AsyncWriteExt;
+        let (mut socket, _peer) = tokio::io::duplex(1);
+        let owner = Arc::new(());
+        let retained = owner.clone();
+        let writer = tokio::spawn(async move {
+            let _retained = retained;
+            socket.write_all(&[0; 1024]).await.unwrap();
+        });
+        tokio::task::yield_now().await;
+        assert!(!writer.is_finished());
+        let idle = tokio::spawn(std::future::pending::<()>());
+        let (_events, event_rx) = halo_bounded_queue::channel(|_: &RdpEvent| 0);
+        let reader = RdpReader {
+            events: event_rx,
+            cookie: Arc::new(std::sync::Mutex::new(None)),
+            reader: idle.abort_handle(),
+            writer: writer.abort_handle(),
+        };
+        drop(reader);
+        assert!(writer.await.unwrap_err().is_cancelled());
+        assert_eq!(Arc::strong_count(&owner), 1);
+        assert!(idle.await.unwrap_err().is_cancelled());
+    }
 
     #[test]
     fn windows_endings_have_messages() {

@@ -5,7 +5,6 @@
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -146,7 +145,7 @@ pub struct Handshake {
     certificate: CertInfo,
     presented: Presented,
     params: ConnectParams,
-    clip_events: Option<std_mpsc::Receiver<ClipEvent>>,
+    clip_events: Option<halo_bounded_queue::Receiver<ClipEvent>>,
     audio: Option<Arc<AudioQueue>>,
 }
 
@@ -154,7 +153,7 @@ pub struct Handshake {
 pub struct Connected {
     pub(crate) framed: Framed,
     pub(crate) result: ConnectionResult,
-    pub(crate) clip_events: Option<std_mpsc::Receiver<ClipEvent>>,
+    pub(crate) clip_events: Option<halo_bounded_queue::Receiver<ClipEvent>>,
     pub(crate) audio: Option<Arc<AudioQueue>>,
 }
 
@@ -244,7 +243,7 @@ fn config(params: &ConnectParams) -> Result<ironrdp_connector::Config, RdpError>
 /// A connector, with what its clipboard and sound channels hand back.
 type Channels = (
     ClientConnector,
-    Option<std_mpsc::Receiver<ClipEvent>>,
+    Option<halo_bounded_queue::Receiver<ClipEvent>>,
     Option<Arc<AudioQueue>>,
 );
 
@@ -257,7 +256,7 @@ fn connector(params: &ConnectParams, client_addr: SocketAddr) -> Result<Channels
         ClientConnector::new(config(params)?, client_addr).with_static_channel(display);
     let mut clip_events = None;
     if params.clipboard {
-        let (tx, rx) = std_mpsc::channel();
+        let (tx, rx) = halo_bounded_queue::channel(ClipEvent::cost);
         connector =
             connector.with_static_channel(CliprdrClient::new(Box::new(ClipBackend { events: tx })));
         clip_events = Some(rx);

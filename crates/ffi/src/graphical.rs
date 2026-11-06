@@ -180,8 +180,8 @@ impl GraphicalSession {
         self.handle.input(event.into());
     }
 
-    pub fn send_clipboard(&self, text: String) {
-        self.handle.send_clipboard(text);
+    pub fn send_clipboard(&self, text: String) -> bool {
+        self.handle.send_clipboard(text)
     }
 
     /// Asks the remote desktop for this size in pixels (if it supports it),
