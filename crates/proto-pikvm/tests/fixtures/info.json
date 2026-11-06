@@ -1,0 +1,143 @@
+{
+  "ok": true,
+  "result": {
+    "<redacted-1>": {
+      "<redacted-1>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": true,
+        "<redacted-3>": "<redacted>",
+        "<redacted-4>": "<redacted>",
+        "<redacted-5>": "<redacted>",
+        "<redacted-6>": true,
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-2>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": true,
+        "<redacted-3>": "<redacted>",
+        "<redacted-4>": "<redacted>",
+        "<redacted-5>": "<redacted>",
+        "<redacted-6>": true,
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-3>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": true,
+        "<redacted-3>": "<redacted>",
+        "<redacted-4>": "<redacted>",
+        "<redacted-5>": "<redacted>",
+        "<redacted-6>": true,
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-4>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": true,
+        "<redacted-3>": "<redacted>",
+        "<redacted-4>": "<redacted>",
+        "<redacted-5>": "<redacted>",
+        "<redacted-6>": true,
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-5>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": false,
+        "<redacted-3>": "<redacted>",
+        "<redacted-4>": "<redacted>",
+        "<redacted-5>": "<redacted>",
+        "<redacted-6>": "<redacted>",
+        "<redacted-7>": "<redacted>",
+        "<redacted-8>": false,
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-6>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": true,
+        "<redacted-3>": "<redacted>",
+        "<redacted-4>": "<redacted>",
+        "<redacted-5>": "<redacted>",
+        "<redacted-6>": true,
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-7>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": true,
+        "<redacted-3>": "<redacted>",
+        "<redacted-4>": "<redacted>",
+        "<redacted-5>": "<redacted>",
+        "<redacted-6>": "<redacted>",
+        "<redacted-7>": true,
+        "<redacted>": "<redacted>"
+      },
+      "<redacted>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": false,
+        "<redacted-3>": "<redacted>",
+        "<redacted-4>": "<redacted>",
+        "<redacted-5>": "<redacted>",
+        "<redacted-6>": "<redacted>",
+        "<redacted-7>": "<redacted>",
+        "<redacted-8>": false,
+        "<redacted>": "<redacted>"
+      }
+    },
+    "<redacted-2>": {
+      "<redacted-1>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": "<redacted>",
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-2>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": "<redacted>",
+        "<redacted-3>": "<redacted>",
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-3>": {
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-4>": null,
+      "<redacted>": {
+        "<redacted>": "<redacted>"
+      }
+    },
+    "<redacted-3>": {
+      "<redacted-1>": {
+        "<redacted>": "<redacted>"
+      },
+      "<redacted>": {}
+    },
+    "<redacted>": {
+      "<redacted>": true
+    },
+    "system": {
+      "<redacted>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted-2>": "<redacted>",
+        "<redacted-3>": "<redacted>",
+        "<redacted-4>": "<redacted>",
+        "<redacted-5>": "<redacted>",
+        "<redacted>": "<redacted>"
+      },
+      "kernel": {
+        "machine": "aarch64",
+        "release": "6.1.141",
+        "system": "Linux",
+        "version": "#2 SMP Wed Oct 21 09:39:04 CST 2026"
+      },
+      "kvmd": {
+        "version": "4.82"
+      },
+      "streamer": {
+        "app": "ustreamer",
+        "features": {
+          "HAS_PDEATHSIG": true,
+          "WITH_GPIO": false,
+          "WITH_PTHREAD_NP": false,
+          "WITH_SETPROCTITLE": true,
+          "WITH_SYSTEMD": false
+        },
+        "version": "6.13"
+      }
+    }
+  }
+}

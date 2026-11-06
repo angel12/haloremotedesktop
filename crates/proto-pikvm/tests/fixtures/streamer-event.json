@@ -1,0 +1,40 @@
+{
+  "event": {
+    "<redacted-1>": {
+      "<redacted-1>": "<redacted>",
+      "<redacted-2>": "<redacted>",
+      "<redacted-3>": "<redacted>",
+      "<redacted-4>": "<redacted>",
+      "<redacted-5>": "<redacted>",
+      "<redacted-6>": false,
+      "<redacted>": "<redacted>"
+    },
+    "<redacted-2>": {
+      "<redacted>": null
+    },
+    "<redacted>": {
+      "<redacted-1>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted>": "<redacted>"
+      },
+      "<redacted-2>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted>": "<redacted>"
+      },
+      "<redacted>": {
+        "<redacted-1>": "<redacted>",
+        "<redacted>": "<redacted>"
+      }
+    },
+    "features": {
+      "h264": true,
+      "h265": true,
+      "quality": true,
+      "resolution": false,
+      "venc_mode": true,
+      "zero_delay": true
+    },
+    "streamer": null
+  },
+  "event_type": "streamer"
+}

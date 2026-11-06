@@ -231,7 +231,7 @@ pub struct RawSocket {
 }
 
 impl RawSocket {
-    /// Opens `path` (for example `/api/ws?stream=0`) with the token.
+    /// Opens `path` (for example `/api/ws?stream=1`) with the token.
     pub async fn open(
         kvm: &Kvm,
         token: &AuthToken,
@@ -394,8 +394,10 @@ async fn record_signed_in(
     let info = redact_info(&body).ok_or("/api/info: the reply isn't JSON")?;
     write("info.json", info.as_bytes())?;
 
-    // The control socket's first `streamer` event.
-    let mut control = RawSocket::open(kvm, token, "/api/ws?stream=0")
+    // The control socket's first `streamer` event. It asks for the stream and
+    // stays open until the recording ends: kvmd runs the streamer only while
+    // a control socket that asked for it is open.
+    let mut control = RawSocket::open(kvm, token, "/api/ws?stream=1")
         .await
         .map_err(|e| format!("control socket: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -413,7 +415,6 @@ async fn record_signed_in(
     let streamer =
         redact_streamer_event(streamer.as_bytes()).ok_or("the streamer event isn't JSON")?;
     write("streamer-event.json", streamer.as_bytes())?;
-    control.close().await;
 
     // The media socket: the offer, then H.264 from the first key frame.
     let mut media = RawSocket::open(kvm, token, "/api/media/ws")
@@ -490,6 +491,7 @@ async fn record_signed_in(
         }
     }
     media.close().await;
+    control.close().await;
     let Some((_, first)) = first_key else {
         return Err("no key frame within 10 s".into());
     };

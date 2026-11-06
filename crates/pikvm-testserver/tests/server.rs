@@ -152,11 +152,38 @@ async fn control(server: &TestKvmd) -> Ws {
         .expect("the control socket")
 }
 
-async fn media(server: &TestKvmd) -> Ws {
+/// A media socket, with a control socket beside it that asked for the
+/// stream: kvmd sends video only while there is one.
+struct Media {
+    ws: Ws,
+    _viewer: Ws,
+}
+
+impl std::ops::Deref for Media {
+    type Target = Ws;
+    fn deref(&self) -> &Ws {
+        &self.ws
+    }
+}
+
+impl std::ops::DerefMut for Media {
+    fn deref_mut(&mut self) -> &mut Ws {
+        &mut self.ws
+    }
+}
+
+async fn media(server: &TestKvmd) -> Media {
     let cookie = login(server).await;
-    upgrade(server, "/api/media/ws", Some(&cookie))
+    let viewer = upgrade(server, "/api/ws?stream=1", Some(&cookie))
         .await
-        .expect("the media socket")
+        .expect("the control socket");
+    let ws = upgrade(server, "/api/media/ws", Some(&cookie))
+        .await
+        .expect("the media socket");
+    Media {
+        ws,
+        _viewer: viewer,
+    }
 }
 
 /// A script that streams quickly.
@@ -615,6 +642,38 @@ async fn without_h264_the_media_socket_offers_jpeg_and_streams_nothing() {
 }
 
 #[tokio::test]
+async fn video_flows_only_while_a_control_socket_asks_for_the_stream() {
+    let server = TestKvmd::start(fast()).await;
+    let cookie = login(&server).await;
+    let mut ws = upgrade(&server, "/api/media/ws", Some(&cookie))
+        .await
+        .unwrap();
+    start_video(&mut ws).await;
+    // Nobody asked for the stream, so kvmd keeps the streamer off.
+    assert!(quiet(&mut ws).await);
+    // A control socket opened with `stream=0` doesn't start it either.
+    let _input_only = upgrade(&server, "/api/ws?stream=0", Some(&cookie))
+        .await
+        .unwrap();
+    assert!(quiet(&mut ws).await);
+    assert_eq!(server.stream_clients(), 0);
+    // One that asks for it does, and the video starts from a key frame.
+    let viewer = upgrade(&server, "/api/ws?stream=1", Some(&cookie))
+        .await
+        .unwrap();
+    assert_eq!(next_binary(&mut ws).await[..2], [1, 1]);
+    // When it leaves, the video stops.
+    drop(viewer);
+    eventually("the viewer is gone", || server.stream_clients() == 0).await;
+    drain(&mut ws).await;
+    assert!(quiet(&mut ws).await);
+    // kvmd's default for `stream` is yes.
+    let _default = upgrade(&server, "/api/ws", Some(&cookie)).await.unwrap();
+    eventually("the default asks", || server.stream_clients() == 1).await;
+    assert_eq!(next_binary(&mut ws).await[..2], [1, 1]);
+}
+
+#[tokio::test]
 async fn no_frames_come_before_start() {
     let server = TestKvmd::start(fast()).await;
     let mut ws = media(&server).await;
@@ -765,7 +824,8 @@ async fn silent_sockets_send_nothing_at_all() {
         !server.hid_events().is_empty()
     })
     .await;
-    assert_eq!(server.control_sockets(), 1);
+    // Two control sockets: this one and the media socket's viewer.
+    assert_eq!(server.control_sockets(), 2);
     assert_eq!(server.media_sockets(), 1);
     server.set_silent(false);
     media.send(Message::binary(vec![0])).await.unwrap();
@@ -779,7 +839,8 @@ async fn drop_connections_closes_every_socket() {
     let mut control = control(&server).await;
     start_video(&mut media).await;
     next(&mut control).await;
-    assert_eq!((server.control_sockets(), server.media_sockets()), (1, 1));
+    // Two control sockets: this one and the media socket's viewer.
+    assert_eq!((server.control_sockets(), server.media_sockets()), (2, 1));
     server.drop_connections();
     assert!(ends(&mut media).await);
     assert!(ends(&mut control).await);
