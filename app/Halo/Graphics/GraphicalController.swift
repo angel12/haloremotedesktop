@@ -506,6 +506,12 @@ final class GraphicalController {
         for event in combo.events { onInput?(event) }
     }
 
+    /// Type Clipboard (KVM): the remote end types the text as key presses.
+    /// Not wrapped in sticky modifiers: ⌘ held around a paste would turn it into shortcuts.
+    func typeText(_ text: String) {
+        onInput?(.text(text: text))
+    }
+
     func toggleKeyboard() {
         view.toggleKeyboard()
     }

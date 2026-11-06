@@ -4,7 +4,7 @@ import AppKit
 #endif
 
 /// The graphical session's controls: Proxmox's power menu, display mode
-/// (with Save as Connection Default), RDP's display scaling, Send Keys, Paste to Remote, the keyboard
+/// (with Save as Connection Default), RDP's display scaling, Send Keys, Paste to Remote or Type Clipboard, the keyboard
 /// and trackpad/touch buttons (iOS), full screen and the view-only lock. A
 /// view-only session gets no input controls.
 struct SessionToolbarItems: View {
@@ -17,6 +17,7 @@ struct SessionToolbarItems: View {
         if !tab.viewOnly {
             SendKeysMenu(tab: tab)
             if tab.sendsClipboard && tab.capabilities.clipboardSync { PasteToRemoteButton(tab: tab) }
+            if tab.capabilities.typeText { TypeClipboardButton(tab: tab) }
             #if os(iOS)
             KeyboardButton(tab: tab)
             TouchModeButton(tab: tab)
@@ -117,6 +118,42 @@ struct PasteToRemoteButton: View {
         }
         .help("Paste to Remote")
         .accessibilityIdentifier("pasteToRemote")
+    }
+}
+
+/// GL.iNet / PiKVM: types the pasteboard's text into the computer as key
+/// presses, asking first when it's long or has characters the KVM can't type.
+/// iOS: a system paste button, so the pasteboard is read only on this tap,
+/// without the paste prompt.
+struct TypeClipboardButton: View {
+    let tab: SessionTab
+
+    var body: some View {
+        button
+            .help("Type Clipboard")
+            .accessibilityIdentifier("typeClipboard")
+            .alert(tab.pendingType?.question.title ?? "", isPresented: Binding(
+                get: { tab.pendingType != nil }, set: { if !$0 { tab.pendingType = nil } }
+            ), presenting: tab.pendingType) { pending in
+                Button("Cancel", role: .cancel) { tab.pendingType = nil }
+                    .keyboardShortcut(.defaultAction)
+                Button("Type") { tab.type(pending) }
+            } message: { pending in
+                Text(pending.question.message)
+            }
+    }
+
+    @ViewBuilder private var button: some View {
+        #if os(iOS)
+        PasteButton(payloadType: String.self) { strings in
+            let text = strings.joined(separator: "\n")
+            Task { @MainActor in tab.typeClipboard(text) }
+        }
+        #else
+        Button("Type Clipboard", systemImage: "keyboard.badge.ellipsis") {
+            tab.typeClipboard(tab.graphics?.pasteboard.string ?? "")
+        }
+        #endif
     }
 }
 

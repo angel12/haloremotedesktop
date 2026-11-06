@@ -43,6 +43,17 @@ final class SessionTab: Identifiable {
     var capabilities: GraphicalCapabilities = .desktop {
         didSet { graphics?.capabilities = capabilities }
     }
+    /// GL.iNet / PiKVM: the computer behind the KVM is sending video. False
+    /// shows "No video from the computer" over the last frame.
+    var videoSignal = true
+    /// Type Clipboard's question and the text it is about (the toolbar's alert).
+    struct PendingType: Equatable {
+        var text: String
+        var question: TypeClipboard.Question
+    }
+
+    /// GL.iNet / PiKVM: text Type Clipboard asks about before typing it.
+    var pendingType: PendingType?
     /// RDP tabs: Windows' display scaling (the toolbar changes it; with
     /// FitWindow it applies at once, otherwise on the next connection).
     var displayScaling: DisplayScaling = .auto {
@@ -182,6 +193,7 @@ final class SessionTab: Identifiable {
             startAudio(s)
         }
         guestStatus = nil
+        videoSignal = true
         phase = .connecting
         prompt = nil
         pump = Task { [weak self] in
@@ -275,11 +287,11 @@ final class SessionTab: Identifiable {
             graphics?.remoteClipboard(text, isFront: isFront())
         case .bell:
             onBell?()
-        case .videoSignal:
-            // Plan H2 shows the no-signal overlay.
-            break
+        case .videoSignal(let online):
+            videoSignal = online
         case .closed(let reason):
             prompt = nil
+            videoSignal = true
             session = nil
             stopAudio()
             graphics?.detach()
@@ -324,5 +336,23 @@ final class SessionTab: Identifiable {
     /// Skips the wait before the next automatic reconnect attempt.
     func retryNow() {
         session?.reconnect()
+    }
+
+    /// Type Clipboard: types `text` at once, or asks first when it's long or
+    /// has characters the KVM can't type. Empty text does nothing; text over
+    /// 1 MiB is refused with a notice.
+    func typeClipboard(_ text: String) {
+        switch TypeClipboard.check(text) {
+        case .nothing: break
+        case .tooLarge: notice = TypeClipboard.tooLargeNotice
+        case .ready: graphics?.typeText(text)
+        case .confirm(let question): pendingType = PendingType(text: text, question: question)
+        }
+    }
+
+    /// The alert's Type: types the text it asked about.
+    func type(_ pending: PendingType) {
+        pendingType = nil
+        graphics?.typeText(pending.text)
     }
 }

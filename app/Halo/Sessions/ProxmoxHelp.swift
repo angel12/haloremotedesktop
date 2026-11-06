@@ -19,35 +19,9 @@ enum ProxmoxHelp {
 }
 
 struct ProxmoxHelpView: View {
-    @Environment(\.dismiss) private var dismiss
-
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    ForEach(Array(ProxmoxHelp.steps.enumerated()), id: \.offset) { index, step in
-                        Label {
-                            Text(step)
-                        } icon: {
-                            Text("\(index + 1).").monospacedDigit()
-                        }
-                    }
-                } footer: {
-                    Text(ProxmoxHelp.footnote)
-                }
-            }
-            .formStyle(.grouped)
-            .navigationTitle(ProxmoxHelp.title)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                        .accessibilityIdentifier("proxmoxHelpDone")
-                }
-            }
-        }
-        #if os(macOS)
-        .frame(minWidth: 420, minHeight: 360)
-        #endif
+        SetupHelpView(title: ProxmoxHelp.title, steps: ProxmoxHelp.steps, footnote: ProxmoxHelp.footnote,
+                      doneIdentifier: "proxmoxHelpDone")
     }
 }
 

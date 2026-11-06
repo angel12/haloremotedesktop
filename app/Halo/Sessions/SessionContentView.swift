@@ -18,6 +18,9 @@ struct SessionContentView: View {
                     Text("This device can't draw remote screens (no Metal).")
                         .foregroundStyle(.secondary)
                 }
+                if tab.phase == .connected && !tab.videoSignal {
+                    NoSignalOverlay()
+                }
             }
             if tab.phase != .connected {
                 SessionStatusOverlay(tab: tab)
@@ -168,5 +171,19 @@ struct NoticeBanner: View {
         .padding(8)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("sessionNotice")
+    }
+}
+
+/// GL.iNet / PiKVM: the computer behind the KVM sends no video (it's off,
+/// asleep or unplugged). Shown over the last frame; input still goes through.
+struct NoSignalOverlay: View {
+    var body: some View {
+        Label("No video from the computer", systemImage: "video.slash")
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: Capsule())
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("noSignal")
     }
 }
