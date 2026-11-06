@@ -26,8 +26,9 @@ pub struct Node {
     pub kind: NodeKind,
 }
 
-/// The record schema a node needs. 3 for a computer with a Proxmox endpoint,
-/// and for a folder whose Proxmox defaults are set; otherwise 2.
+/// The record schema a node needs. 5 for a computer with a GL.iNet / PiKVM
+/// endpoint, and for a folder whose PiKVM defaults are set; 3 likewise for
+/// Proxmox; otherwise 2. A node needing several takes the highest.
 ///
 /// A folder with Proxmox defaults needs 3 because an older app doesn't know
 /// the `proxmox` key in `Defaults`: it drops the key when it re-saves the
@@ -36,19 +37,28 @@ pub struct Node {
 /// also show an unreadable folder's children at the top level, so the
 /// folder is kept out of their reach rather than read without its defaults.
 /// A folder whose Proxmox defaults are empty stays at 2, as it always was.
+/// The same reasoning gives PiKVM defaults, and the `pikvm` key, schema 5.
 pub fn node_schema(node: &Node) -> u32 {
     match &node.kind {
-        NodeKind::Host(h)
-            if h.endpoints
-                .values()
-                .any(|e| matches!(e.settings, ProtocolSettings::Proxmox(_))) =>
-        {
-            crate::PROXMOX_SCHEMA_VERSION
+        NodeKind::Host(h) => h
+            .endpoints
+            .values()
+            .map(|e| match e.settings {
+                ProtocolSettings::PiKvm(_) => crate::PIKVM_SCHEMA_VERSION,
+                ProtocolSettings::Proxmox(_) => crate::PROXMOX_SCHEMA_VERSION,
+                _ => crate::BASE_SCHEMA_VERSION,
+            })
+            .fold(crate::BASE_SCHEMA_VERSION, u32::max),
+        NodeKind::Folder(f) => {
+            let mut schema = crate::BASE_SCHEMA_VERSION;
+            if f.defaults.proxmox != ProtocolDefaults::default() {
+                schema = schema.max(crate::PROXMOX_SCHEMA_VERSION);
+            }
+            if f.defaults.pikvm != ProtocolDefaults::default() {
+                schema = schema.max(crate::PIKVM_SCHEMA_VERSION);
+            }
+            schema
         }
-        NodeKind::Folder(f) if f.defaults.proxmox != ProtocolDefaults::default() => {
-            crate::PROXMOX_SCHEMA_VERSION
-        }
-        _ => crate::BASE_SCHEMA_VERSION,
     }
 }
 
@@ -275,5 +285,36 @@ mod tests {
                 Protocol::Proxmox,
             )));
         assert_eq!(super::node_schema(&host), PROXMOX_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn node_schema_follows_pikvm_endpoints_and_folder_pikvm_defaults() {
+        use crate::{BASE_SCHEMA_VERSION, PIKVM_SCHEMA_VERSION, PROXMOX_SCHEMA_VERSION};
+        let mut folder = Node::new_folder("Prod", None, "V");
+        folder.as_folder_mut().unwrap().defaults.pikvm.port = crate::Inheritable::Value(8443);
+        assert_eq!(super::node_schema(&folder), PIKVM_SCHEMA_VERSION);
+        // A folder with both takes the higher.
+        folder.as_folder_mut().unwrap().defaults.proxmox.port = crate::Inheritable::Value(8007);
+        assert_eq!(super::node_schema(&folder), PIKVM_SCHEMA_VERSION);
+        folder.as_folder_mut().unwrap().defaults.pikvm = ProtocolDefaults::default();
+        assert_eq!(super::node_schema(&folder), PROXMOX_SCHEMA_VERSION);
+
+        let mut host = Node::new_host("kvm", None, "V", "10.0.0.6");
+        host.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Vnc)));
+        assert_eq!(super::node_schema(&host), BASE_SCHEMA_VERSION);
+        host.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(
+                Protocol::Proxmox,
+            )));
+        assert_eq!(super::node_schema(&host), PROXMOX_SCHEMA_VERSION);
+        host.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(
+                Protocol::PiKvm,
+            )));
+        assert_eq!(super::node_schema(&host), PIKVM_SCHEMA_VERSION);
     }
 }

@@ -373,6 +373,12 @@ impl HaloCore {
                     resolve_proxmox(tree, creds, host, endpoint)?;
                     return Ok((host, Protocol::Proxmox));
                 }
+                // Until the PiKVM driver is wired in.
+                EffectiveSettings::PiKvm(_) => {
+                    return Err(HaloError::invalid(
+                        "GL.iNet / PiKVM sessions aren't available yet.",
+                    ));
+                }
                 _ => {}
             }
             let (_, protocol) = resolve_target(tree, creds, host, endpoint)?;
@@ -503,6 +509,22 @@ mod tests {
                 e => return e,
             }
         }
+    }
+
+    #[test]
+    fn open_graphical_refuses_pikvm_until_its_driver_exists() {
+        let (_d, core) = unlocked_test_core();
+        let (_, kvm) = add_host(&core, 443, Protocol::PiKvm, None);
+        let err = core
+            .clone()
+            .open_graphical(kvm.to_string(), view())
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+        assert_eq!(
+            err.to_string(),
+            "GL.iNet / PiKVM sessions aren't available yet."
+        );
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub enum ProtocolTag {
     Vnc,
     ScreenSharing,
     Proxmox,
+    PiKvm,
 }
 
 impl From<Protocol> for ProtocolTag {
@@ -30,6 +31,7 @@ impl From<Protocol> for ProtocolTag {
             Protocol::Vnc => Self::Vnc,
             Protocol::ScreenSharing => Self::ScreenSharing,
             Protocol::Proxmox => Self::Proxmox,
+            Protocol::PiKvm => Self::PiKvm,
         }
     }
 }
@@ -42,6 +44,7 @@ impl From<ProtocolTag> for Protocol {
             ProtocolTag::Vnc => Self::Vnc,
             ProtocolTag::ScreenSharing => Self::ScreenSharing,
             ProtocolTag::Proxmox => Self::Proxmox,
+            ProtocolTag::PiKvm => Self::PiKvm,
         }
     }
 }

@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use halo_core_model::{
-    ArdAuthMode, AudioMode, ColorDepth, CredRef, Credential, Defaults, DpiScale, EffectiveProxmox,
-    EffectiveRdp, EffectiveScreenSharing, EffectiveSettings, EffectiveSsh, EffectiveVnc, GuestKind,
-    Inheritable, Node, NodeKind, Origin, PhoneResolution, Protocol, ProtocolSettings, ProxmoxGuest,
-    ProxmoxSettings, RdpSettings, Resolution, Resolved, Scaling, ScreenSharingSettings,
-    SshSettings, Tree, VncQuality, VncSettings,
+    ArdAuthMode, AudioMode, ColorDepth, CredRef, Credential, Defaults, DpiScale, EffectivePiKvm,
+    EffectiveProxmox, EffectiveRdp, EffectiveScreenSharing, EffectiveSettings, EffectiveSsh,
+    EffectiveVnc, GuestKind, Inheritable, Node, NodeKind, Origin, PhoneResolution, PiKvmSettings,
+    Protocol, ProtocolSettings, ProxmoxGuest, ProxmoxSettings, RdpSettings, Resolution, Resolved,
+    Scaling, ScreenSharingSettings, SshSettings, Tree, VncQuality, VncSettings,
 };
 use uuid::Uuid;
 
@@ -620,6 +620,14 @@ fn proxmox_fields() -> Fields<ProxmoxSettings, EffectiveProxmox> {
     ]
 }
 
+/// A GL.iNet / PiKVM's display settings: the two VNC's kvmd honours.
+fn pikvm_fields() -> Fields<PiKvmSettings, EffectivePiKvm> {
+    vec![
+        field!("pikvm.view_only", "View only", FieldKind::Toggle, any, PiKvmSettings, EffectivePiKvm, view_only; view_only),
+        field!("pikvm.scaling", "Scaling", choice_kind(scaling_options()), any, PiKvmSettings, EffectivePiKvm, scaling; scaling),
+    ]
+}
+
 fn screen_sharing_fields() -> Fields<ScreenSharingSettings, EffectiveScreenSharing> {
     vec![
         field!("screen_sharing.auth_mode", "Sign in with", choice_kind(ard_options()), any, ScreenSharingSettings, EffectiveScreenSharing, auth_mode; auth_mode),
@@ -648,6 +656,9 @@ fn protocol_fields(
         (ProtocolSettings::Proxmox(s), EffectiveSettings::Proxmox(e)) => {
             models(proxmox_fields(), s, e, tree)
         }
+        (ProtocolSettings::PiKvm(s), EffectiveSettings::PiKvm(e)) => {
+            models(pikvm_fields(), s, e, tree)
+        }
         _ => Vec::new(),
     }
 }
@@ -675,6 +686,7 @@ fn set_protocol_field(
         ProtocolSettings::Vnc(s) => set_in(vnc_fields(), s, key, input),
         ProtocolSettings::ScreenSharing(s) => set_in(screen_sharing_fields(), s, key, input),
         ProtocolSettings::Proxmox(s) => set_in(proxmox_fields(), s, key, input),
+        ProtocolSettings::PiKvm(s) => set_in(pikvm_fields(), s, key, input),
     }
 }
 
@@ -685,6 +697,7 @@ fn protocol_title(p: Protocol) -> &'static str {
         Protocol::Vnc => "VNC",
         Protocol::ScreenSharing => "Screen Sharing",
         Protocol::Proxmox => "Proxmox Console",
+        Protocol::PiKvm => "GL.iNet / PiKVM",
     }
 }
 
@@ -701,6 +714,7 @@ fn folder_settings(d: &Defaults, p: Protocol) -> ProtocolSettings {
             guest: None,
             console: d.proxmox.settings.clone(),
         }),
+        Protocol::PiKvm => ProtocolSettings::PiKvm(d.pikvm.settings.clone()),
     }
 }
 
@@ -711,6 +725,7 @@ fn store_folder_settings(d: &mut Defaults, s: ProtocolSettings) {
         ProtocolSettings::Vnc(s) => d.vnc.settings = s,
         ProtocolSettings::ScreenSharing(s) => d.screen_sharing.settings = s,
         ProtocolSettings::Proxmox(s) => d.proxmox.settings = s.console,
+        ProtocolSettings::PiKvm(s) => d.pikvm.settings = s,
     }
 }
 
@@ -721,6 +736,7 @@ fn folder_port_mut(d: &mut Defaults, p: Protocol) -> &mut Inheritable<u16> {
         Protocol::Vnc => &mut d.vnc.port,
         Protocol::ScreenSharing => &mut d.screen_sharing.port,
         Protocol::Proxmox => &mut d.proxmox.port,
+        Protocol::PiKvm => &mut d.pikvm.port,
     }
 }
 
@@ -731,6 +747,7 @@ fn folder_credential_mut(d: &mut Defaults, p: Protocol) -> &mut CredRef {
         Protocol::Vnc => &mut d.vnc.credential,
         Protocol::ScreenSharing => &mut d.screen_sharing.credential,
         Protocol::Proxmox => &mut d.proxmox.credential,
+        Protocol::PiKvm => &mut d.pikvm.credential,
     }
 }
 
@@ -895,6 +912,7 @@ fn node_model(
                 Protocol::Vnc,
                 Protocol::ScreenSharing,
                 Protocol::Proxmox,
+                Protocol::PiKvm,
             ] {
                 links.push(InspectorLink {
                     title: format!("{} defaults", protocol_title(p)),
@@ -1753,7 +1771,7 @@ mod tests {
                 id: f.folder.clone(),
             })
             .unwrap();
-        assert_eq!(folder.links.len(), 5, "one link per protocol's defaults");
+        assert_eq!(folder.links.len(), 6, "one link per protocol's defaults");
     }
 
     fn proxmox_host(f: &Fx) -> (String, Target) {
@@ -1857,6 +1875,105 @@ mod tests {
             FieldValue::Bool { value: false }
         );
         assert!(!field(&m, "proxmox.clipboard").overridden);
+    }
+
+    fn pikvm_host(f: &Fx) -> Target {
+        let host =
+            f.c.create_host(
+                Some(f.folder.clone()),
+                "kvm".into(),
+                "10.0.0.6".into(),
+                vec![ProtocolTag::PiKvm],
+                Position::End,
+            )
+            .unwrap();
+        let ep =
+            f.c.children(Some(f.folder.clone()))
+                .unwrap()
+                .iter()
+                .find(|r| r.id == host)
+                .unwrap()
+                .endpoints[0]
+                .id
+                .clone();
+        Target::Endpoint { host, endpoint: ep }
+    }
+
+    #[test]
+    fn a_pikvm_endpoint_shows_port_443_and_its_two_settings() {
+        let f = fx();
+        let target = pikvm_host(&f);
+        let m = f.c.inspector(target.clone()).unwrap();
+        assert!(m.title.ends_with("GL.iNet / PiKVM"));
+        assert_eq!(field(&m, "port").value, FieldValue::Integer { value: 443 });
+        assert_eq!(field(&m, "port").origin, OriginModel::BuiltIn);
+        let keys: Vec<&str> = m
+            .sections
+            .iter()
+            .flat_map(|s| &s.fields)
+            .map(|x| x.key.as_str())
+            .filter(|k| k.starts_with("pikvm."))
+            .collect();
+        assert_eq!(keys, ["pikvm.view_only", "pikvm.scaling"]);
+        assert_eq!(
+            field(&m, "pikvm.view_only").value,
+            FieldValue::Bool { value: false }
+        );
+
+        f.c.set_field(
+            target.clone(),
+            "pikvm.view_only".into(),
+            FieldInput::Set {
+                value: FieldValue::Bool { value: true },
+            },
+        )
+        .unwrap();
+        let m = f.c.inspector(target.clone()).unwrap();
+        assert_eq!(
+            field(&m, "pikvm.view_only").value,
+            FieldValue::Bool { value: true }
+        );
+        assert!(field(&m, "pikvm.view_only").overridden);
+        assert_eq!(
+            kind(f.c.set_field(target, "vnc.view_only".into(), FieldInput::Inherit)),
+            ErrorKind::Invalid,
+            "VNC's keys don't apply to a PiKVM endpoint"
+        );
+    }
+
+    #[test]
+    fn folder_defaults_for_pikvm_hand_down_port_and_settings() {
+        let f = fx();
+        let target = pikvm_host(&f);
+        let fp = Target::FolderProtocol {
+            id: f.folder.clone(),
+            protocol: ProtocolTag::PiKvm,
+        };
+        let m = f.c.inspector(fp.clone()).unwrap();
+        assert!(m.title.ends_with("GL.iNet / PiKVM defaults"));
+        f.c.set_field(
+            fp.clone(),
+            "port".into(),
+            FieldInput::Set {
+                value: FieldValue::Integer { value: 8443 },
+            },
+        )
+        .unwrap();
+        f.c.set_field(
+            fp,
+            "pikvm.view_only".into(),
+            FieldInput::Set {
+                value: FieldValue::Bool { value: true },
+            },
+        )
+        .unwrap();
+        let m = f.c.inspector(target).unwrap();
+        assert_eq!(field(&m, "port").value, FieldValue::Integer { value: 8443 });
+        assert_eq!(
+            field(&m, "pikvm.view_only").value,
+            FieldValue::Bool { value: true }
+        );
+        assert!(!field(&m, "pikvm.view_only").overridden);
     }
 
     #[test]
