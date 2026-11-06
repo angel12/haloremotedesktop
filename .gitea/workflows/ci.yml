@@ -129,11 +129,14 @@ jobs:
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
           rustup show active-toolchain || rustup default stable
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin
+          rustup component add clippy
       - name: Test (Rust, Apple-only decoder)
-        # The VideoToolbox decoder and everything that runs it (the PiKVM driver, the FFI) only
-        # build and test on Apple targets, so the Linux job never sees them.
+        # Only the VideoToolbox decoder (crates/h264/src/vt.rs) is Apple-only. The Linux job
+        # builds and tests the PiKVM driver and the FFI too, with the stand-in decoder; here
+        # they run again over VideoToolbox, and vt.rs is linted, which Linux can't do.
         run: |
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+          cargo clippy --locked -p halo-h264 --all-targets -- -D warnings
           cargo test --locked -p halo-h264 -p halo-session -p halo-ffi -p halo-proto-pikvm
       - name: XcodeGen
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
