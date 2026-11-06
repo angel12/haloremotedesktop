@@ -23,7 +23,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.94"
 publish = false
 
 [workspace.dependencies]
@@ -68,3 +68,14 @@ md-5 = "0.10"
 aes = { version = "0.8", features = ["zeroize"] }
 des = { version = "0.8", features = ["zeroize"] }
 socket2 = { version = "0.6", features = ["all"] }
+
+# Start with focused safety checks; expand documentation lints as APIs are documented.
+# Keep warnings-as-errors in CI, so compiler updates do not break downstream users.
+[workspace.lints.rust]
+unused_must_use = "warn"
+
+[workspace.lints.clippy]
+missing_safety_doc = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"

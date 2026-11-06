@@ -16,6 +16,11 @@ pub enum SortKeyError {
 /// Valid existing keys have no length cap: even oversized synced keys remain
 /// editable. Generation uses linear space and constant stack, so callers need
 /// not reject or rebalance compatible keys merely because they are long.
+///
+/// # Errors
+/// Returns [`SortKeyError::Invalid`] for empty keys, keys ending in `0`, or
+/// characters outside ASCII `0-9`, `A-Z`, and `a-z`. Returns
+/// [`SortKeyError::OutOfOrder`] if both neighbours exist and `before >= after`.
 pub fn key_between(before: Option<&str>, after: Option<&str>) -> Result<String, SortKeyError> {
     if let Some(b) = before {
         validate(b)?;

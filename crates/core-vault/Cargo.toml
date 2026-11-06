@@ -21,3 +21,6 @@ sha2.workspace = true
 [features]
 # Exposes KdfParams::INSECURE_FOR_TESTS to dependent crates' tests. Never enable in app builds.
 test-support = []
+
+[lints]
+workspace = true

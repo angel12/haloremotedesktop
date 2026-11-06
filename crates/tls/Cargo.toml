@@ -16,3 +16,6 @@ x509-cert = "0.2"
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[lints]
+workspace = true

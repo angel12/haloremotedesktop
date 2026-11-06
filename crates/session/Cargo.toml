@@ -22,3 +22,6 @@ halo-vnc-testserver.workspace = true
 halo-rdp-testserver.workspace = true
 halo-proxmox-testserver.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

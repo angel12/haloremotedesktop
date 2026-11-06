@@ -39,3 +39,6 @@ halo-rdp-testserver.workspace = true
 [[example]]
 name = "record"
 required-features = ["capture"]
+
+[lints]
+workspace = true
