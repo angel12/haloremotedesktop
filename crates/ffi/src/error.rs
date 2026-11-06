@@ -156,6 +156,7 @@ impl HaloError {
 
     pub(crate) fn from_repo(e: RepoError) -> Self {
         match e {
+            RepoError::Clock(_) => Self::unexpected("The vault clock is exhausted."),
             RepoError::WrongVaultKey => Self::from_vault(VaultError::WrongVaultKey),
             RepoError::Store(s) => Self::from_store(s),
             RepoError::Vault(v) => Self::from_vault(v),

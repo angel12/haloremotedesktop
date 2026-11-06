@@ -48,6 +48,8 @@ fn load_clock(store: &mut Store) -> Result<Clock, StoreError> {
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
     #[error(transparent)]
+    Clock(#[from] halo_core_sync::ClockExhausted),
+    #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
     Vault(#[from] VaultError),
@@ -93,6 +95,7 @@ pub(crate) fn quarantine_reason(e: &RepoError) -> String {
             j.line(),
             j.column()
         ),
+        RepoError::Clock(_) => "clock exhausted".to_owned(),
         RepoError::Store(_) => "store".to_owned(),
         RepoError::WrongVaultKey => "wrong vault key".to_owned(),
     }
@@ -144,7 +147,7 @@ impl Repository {
 
     /// A clock reading for a local edit, persisted so it never repeats.
     pub fn tick(&mut self, now_ms: i64) -> Result<Hlc, RepoError> {
-        let at = self.clock.tick(now_ms);
+        let at = self.clock.tick(now_ms)?;
         self.store
             .meta_set(META_HLC_LAST, &serde_json::to_vec(&at)?)?;
         Ok(at)
