@@ -1568,6 +1568,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-pikvm-testserver"
+version = "0.1.0"
+dependencies = [
+ "form_urlencoded",
+ "futures-util",
+ "halo-proto-pikvm",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rand 0.8.8",
+ "rcgen",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "halo-proto-pikvm"
 version = "0.1.0"
 dependencies = [

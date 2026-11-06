@@ -18,6 +18,7 @@ members = [
     "crates/vnc-testserver",
     "crates/rdp-testserver",
     "crates/proxmox-testserver",
+    "crates/pikvm-testserver",
     "crates/session",
     "crates/ffi",
 ]
@@ -46,6 +47,7 @@ halo-ssh-testserver = { path = "crates/ssh-testserver" }
 halo-vnc-testserver = { path = "crates/vnc-testserver" }
 halo-rdp-testserver = { path = "crates/rdp-testserver" }
 halo-proxmox-testserver = { path = "crates/proxmox-testserver" }
+halo-pikvm-testserver = { path = "crates/pikvm-testserver" }
 halo-session = { path = "crates/session" }
 uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }
