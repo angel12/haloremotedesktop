@@ -354,8 +354,7 @@ async fn handshake(
             let len = config.ard_key_len;
             let prime = vec![0xffu8; len];
             let p = BigUint::from_bytes_be(&prime);
-            let b = rand::rngs::OsRng.gen_biguint_below(&p);
-            let server_pub = BigUint::from(2u8).modpow(&b, &p).to_bytes_be();
+            let (b, server_pub) = ard_server_keys(&p);
             let mut padded = vec![0u8; len - server_pub.len()];
             padded.extend_from_slice(&server_pub);
             let mut msg = 2u16.to_be_bytes().to_vec();
@@ -657,5 +656,43 @@ mod tests {
             log.report(),
             "key 1 ffe1\nkey 0 41\nptr 1 30 40\ncut two\\nlines\n"
         );
+    }
+}
+
+/// A private key and its public key `2^b mod p` that a client will accept.
+///
+/// The test prime is all ones, `2^n - 1`, so `2^b mod p` is `2^(b mod n)`: it
+/// is 1 whenever `b` is a multiple of `n` (about one draw in 1024), which a
+/// client rightly rejects. Draw again until the public key is in `[2, p - 2]`.
+fn ard_server_keys(p: &BigUint) -> (BigUint, Vec<u8>) {
+    loop {
+        let b = rand::rngs::OsRng.gen_biguint_below(p);
+        if let Some(public) = ard_public_key(p, &b) {
+            return (b, public);
+        }
+    }
+}
+
+fn ard_public_key(p: &BigUint, b: &BigUint) -> Option<Vec<u8>> {
+    let public = BigUint::from(2u8).modpow(b, p);
+    let two = BigUint::from(2u8);
+    (public >= two && public <= p - two).then(|| public.to_bytes_be())
+}
+
+#[cfg(test)]
+mod ard_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_degenerate_private_key_is_never_used() {
+        let p = BigUint::from_bytes_be(&[0xff; 128]);
+        // 2^1024 = 1 (mod 2^1024 - 1): the key a client rejects.
+        assert_eq!(ard_public_key(&p, &BigUint::from(1024u32)), None);
+        assert_eq!(ard_public_key(&p, &BigUint::from(0u32)), None);
+        assert!(ard_public_key(&p, &BigUint::from(1u32)).is_some());
+        for _ in 0..200 {
+            let (_, public) = ard_server_keys(&p);
+            assert!(BigUint::from_bytes_be(&public) >= BigUint::from(2u8));
+        }
     }
 }
