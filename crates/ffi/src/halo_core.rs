@@ -14,7 +14,7 @@ use crate::backup::{format_stamp, PRE_RESTORE, SNAPSHOT_SUFFIX};
 use crate::error::HaloError;
 
 const DB_FILE: &str = "halo.sqlite";
-pub(crate) const META_HEADER: &str = "vault_header";
+pub(crate) use halo_core_store::META_HEADER;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum VaultState {
