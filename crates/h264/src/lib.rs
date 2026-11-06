@@ -1,14 +1,19 @@
 //! H.264 decoding for Halo's KVM connections: Annex-B parsing, the picture size an SPS
 //! announces, and the decoder interface a session drives one access unit at a time.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod annexb;
 mod sps;
 mod stub;
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+mod vt;
 
 pub use annexb::{nal_type, nal_units, to_length_prefixed, ParameterSets};
 pub use sps::{parse_sps, SpsInfo};
 pub use stub::StubDecoder;
+#[cfg(target_vendor = "apple")]
+pub use vt::VtDecoder;
 
 /// One decoded picture, borrowed from the decoder for the duration of the callback.
 pub struct DecodedFrame<'a> {
@@ -49,7 +54,10 @@ pub trait H264Decoder: Send {
     fn reset(&mut self);
 }
 
-/// The best decoder this build has. For now that is the stand-in on every platform.
+/// The best decoder this build has: VideoToolbox on Apple devices, the stand-in elsewhere.
 pub fn platform_decoder() -> Box<dyn H264Decoder> {
+    #[cfg(target_vendor = "apple")]
+    return Box::new(VtDecoder::new());
+    #[cfg(not(target_vendor = "apple"))]
     Box::new(StubDecoder::new())
 }

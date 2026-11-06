@@ -4,8 +4,8 @@ mod common;
 
 use common::{access_units, fixture};
 use halo_h264::{
-    nal_type, nal_units, parse_sps, platform_decoder, DecodeError, DecodedFrame, H264Decoder,
-    ParameterSets, SpsInfo, StubDecoder,
+    nal_type, nal_units, parse_sps, DecodeError, DecodedFrame, H264Decoder, ParameterSets, SpsInfo,
+    StubDecoder,
 };
 
 const STUB_PIXEL: [u8; 4] = [0x40, 0x80, 0xC0, 0xFF];
@@ -161,8 +161,11 @@ fn parameter_sets_notice_the_resize() {
     );
 }
 
+/// Where the platform decoder is the stand-in; Apple's real decoder is in `tests/vt.rs`.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn platform_decoder_decodes_the_fixture() {
+    use halo_h264::platform_decoder;
     let units = access_units(&fixture("solid-320x240.h264"));
     let results = run(&mut *platform_decoder(), &units);
     assert!(results.iter().all(|r| r.is_ok()));
