@@ -35,6 +35,13 @@ pub const BACKOFF_SECS: [u32; 6] = [1, 2, 4, 8, 16, 30];
 /// No retry starts later than this after the connection was lost.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(300);
 
+/// Waits before quietly retrying a first connect the network called
+/// unreachable. macOS can refuse a connect to a LAN host at once ("no route
+/// to host") for a moment, e.g. just after another connection to it closed;
+/// a retry a moment later gets through. A host that stays unreachable still
+/// fails within a few seconds.
+pub const FIRST_CONNECT_RETRY_MS: [u64; 3] = [250, 750, 1500];
+
 /// How long a polite close may take before the connection is just dropped.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -165,7 +172,7 @@ pub(crate) async fn run<D: Driver>(
     };
     let events = &shared.events;
     events.push(SessionEvent::State(SessionState::Connecting));
-    let (mut reader, mut writer) = match connect_once(&mut driver, &mut ctl, false, false).await {
+    let (mut reader, mut writer) = match first_connect(&mut driver, &mut ctl).await {
         Step::Ready(r, w) => (r, w),
         Step::Failed(e) => {
             events.close(e.close_reason());
@@ -230,6 +237,31 @@ pub(crate) async fn run<D: Driver>(
             Step::UserClosed => {
                 events.close(CloseReason::UserClosed);
                 return;
+            }
+        }
+    }
+}
+
+/// The first attempt, retried quietly after [`FIRST_CONNECT_RETRY_MS`] while
+/// the network calls the host unreachable. Any other failure ends it at once.
+async fn first_connect<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>) -> Step<D> {
+    let mut waits = FIRST_CONNECT_RETRY_MS.iter();
+    loop {
+        let step = connect_once(driver, ctl, false, false).await;
+        let wait = match (&step, waits.next()) {
+            (Step::Failed(ConnectError::Network(NetworkKind::Unreachable)), Some(&ms)) => ms,
+            _ => return step,
+        };
+        let sleep = tokio::time::sleep(Duration::from_millis(wait));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                cmd = ctl.cmds.recv() => match cmd {
+                    None | Some(Command::Close) => return Step::UserClosed,
+                    Some(Command::Reconnect) => break,
+                    Some(cmd) => ctl.remember(cmd),
+                },
             }
         }
     }
