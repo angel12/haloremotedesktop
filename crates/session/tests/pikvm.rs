@@ -119,12 +119,19 @@ fn answer(user: &str, password: &str, save: bool) -> Option<CredentialAnswer> {
     })
 }
 
-/// Short limits, so a silent KVM is noticed in a moment.
+/// Short limits, so tests run quickly. The silence limit stays generous: a
+/// loaded machine mustn't lose a connection that only looks quiet.
 const QUICK: PiKvmLimits = PiKvmLimits {
-    silence: Duration::from_millis(300),
+    silence: Duration::from_secs(5),
     ping: Duration::from_millis(50),
     connect: Duration::from_secs(2),
     queue: 4,
+};
+
+/// For the tests of silence itself, so a silent KVM is noticed in a moment.
+const SHORT_SILENCE: PiKvmLimits = PiKvmLimits {
+    silence: Duration::from_millis(500),
+    ..QUICK
 };
 
 fn stub() -> Box<dyn H264Decoder> {
@@ -190,10 +197,18 @@ struct Open {
 }
 
 fn open_with(env: &Arc<Env>, decoder: fn() -> Box<dyn H264Decoder>) -> Open {
+    open_with_limits(env, decoder, QUICK)
+}
+
+fn open_with_limits(
+    env: &Arc<Env>,
+    decoder: fn() -> Box<dyn H264Decoder>,
+    limits: PiKvmLimits,
+) -> Open {
     let m = SessionManager::with_handle(tokio::runtime::Handle::current());
     let fb = Arc::new(Framebuffer::new(1, 1));
     let driver = PiKvmDriver::new(env.clone(), fb.clone())
-        .with_limits(QUICK)
+        .with_limits(limits)
         .with_decoder(decoder);
     let h = m.open(driver, TermSize::DEFAULT);
     Open { h, fb, _m: m }
@@ -621,7 +636,7 @@ async fn text_that_cant_be_typed_is_a_notice() {
 #[tokio::test]
 async fn the_video_signal_is_reported_when_it_changes() {
     let (server, env) = signed_in().await;
-    let s = open(&env);
+    let s = open_with_limits(&env, stub, SHORT_SILENCE);
     connected(&s.h).await;
     server.set_signal(false);
     wait_for(&s.h, "no signal", |e| {
@@ -634,7 +649,7 @@ async fn the_video_signal_is_reported_when_it_changes() {
     })
     .await;
     // Quiet video is not a lost connection: the pings keep it alive.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(SHORT_SILENCE.silence * 2).await;
     server.set_signal(false);
     wait_for(&s.h, "no signal again", |e| {
         matches!(e, SessionEvent::VideoSignal { online: false }).then_some(())
@@ -645,7 +660,7 @@ async fn the_video_signal_is_reported_when_it_changes() {
 #[tokio::test]
 async fn a_silent_kvm_is_lost_and_the_session_recovers() {
     let (server, env) = signed_in().await;
-    let s = open(&env);
+    let s = open_with_limits(&env, stub, SHORT_SILENCE);
     connected(&s.h).await;
     server.set_silent(true);
     wait_for_state(
@@ -661,6 +676,70 @@ async fn a_silent_kvm_is_lost_and_the_session_recovers() {
     wait_for_state(&s.h, SessionState::Connected).await;
     assert_eq!(server.logins().len(), 1, "the token was reused");
     frames_keep_landing(&s.fb).await;
+}
+
+#[tokio::test]
+async fn a_silent_media_socket_is_lost_while_the_control_socket_talks() {
+    let (server, env) = signed_in().await;
+    let s = open_with_limits(&env, stub, SHORT_SILENCE);
+    connected(&s.h).await;
+    server.set_media_silent(true);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_state(
+            &s.h,
+            SessionState::Reconnecting {
+                attempt: 1,
+                next_retry_secs: 1,
+            },
+        ),
+    )
+    .await
+    .expect("the silent media socket ends the connection");
+    server.set_media_silent(false);
+    s.h.reconnect();
+    wait_for_state(&s.h, SessionState::Connected).await;
+    frames_keep_landing(&s.fb).await;
+}
+
+#[tokio::test]
+async fn a_connect_that_fails_after_sign_in_keeps_the_token() {
+    let (server, env) = signed_in().await;
+    let s = open(&env);
+    connected(&s.h).await;
+    server.set_refuse_sockets(true);
+    server.drop_connections();
+    reconnecting_then_connected_or_not(&s.h).await;
+    server.set_refuse_sockets(false);
+    s.h.reconnect();
+    wait_for_state(&s.h, SessionState::Connected).await;
+    assert_eq!(
+        server.logins().len(),
+        1,
+        "a network failure doesn't throw the token away"
+    );
+    frames_keep_landing(&s.fb).await;
+}
+
+/// Lets a reconnect go ahead at once and waits for it to fail too.
+async fn reconnecting_then_connected_or_not(h: &SessionHandle) {
+    wait_for_state(
+        h,
+        SessionState::Reconnecting {
+            attempt: 1,
+            next_retry_secs: 1,
+        },
+    )
+    .await;
+    h.reconnect();
+    wait_for(h, "the second attempt to fail", |e| {
+        matches!(
+            e,
+            SessionEvent::State(SessionState::Reconnecting { attempt: 2, .. })
+        )
+        .then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]

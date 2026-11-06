@@ -268,6 +268,10 @@ struct State {
     /// Whether the video source has a signal.
     online: AtomicBool,
     silent: AtomicBool,
+    /// Only the media sockets are silent.
+    media_silent: AtomicBool,
+    /// WebSocket upgrades cut the connection instead of answering.
+    refuse_sockets: AtomicBool,
     /// Signal changes, for the control sockets to announce.
     signal: broadcast::Sender<bool>,
     controls: AtomicUsize,
@@ -328,6 +332,8 @@ impl TestKvmd {
             record: Mutex::new(Record::default()),
             online: AtomicBool::new(true),
             silent: AtomicBool::new(false),
+            media_silent: AtomicBool::new(false),
+            refuse_sockets: AtomicBool::new(false),
             signal: broadcast::channel(16).0,
             controls: AtomicUsize::new(0),
             medias: AtomicUsize::new(0),
@@ -429,6 +435,18 @@ impl TestKvmd {
         self.state.silent.store(silent, Ordering::SeqCst);
     }
 
+    /// While media-silent, the media sockets send nothing, pongs included;
+    /// the control sockets carry on.
+    pub fn set_media_silent(&self, silent: bool) {
+        self.state.media_silent.store(silent, Ordering::SeqCst);
+    }
+
+    /// While refusing, a WebSocket upgrade cuts every connection, like a
+    /// network drop in the middle of a connect. Sign-in still works.
+    pub fn set_refuse_sockets(&self, refuse: bool) {
+        self.state.refuse_sockets.store(refuse, Ordering::SeqCst);
+    }
+
     /// Makes every token stale: the next request with one gets 401. Open
     /// WebSockets stay open.
     pub fn expire_tokens(&self) {
@@ -437,12 +455,16 @@ impl TestKvmd {
 
     /// Cuts every live connection and WebSocket, like a network drop.
     pub fn drop_connections(&self) {
-        for conn in lock(&self.state.connections).drain(..) {
-            conn.abort();
-        }
-        for socket in lock(&self.state.sockets).drain(..) {
-            socket.abort();
-        }
+        drop_all(&self.state);
+    }
+}
+
+fn drop_all(state: &State) {
+    for conn in lock(&state.connections).drain(..) {
+        conn.abort();
+    }
+    for socket in lock(&state.sockets).drain(..) {
+        socket.abort();
     }
 }
 
@@ -527,6 +549,12 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>) -> Reply {
     let Some(token) = session_token(&state, &req) else {
         return unauthorized();
     };
+    let socket = matches!(path.as_str(), "/api/ws" | "/api/media/ws");
+    if socket && state.refuse_sockets.load(Ordering::SeqCst) {
+        // This connection's task is among those aborted.
+        drop_all(&state);
+        std::future::pending::<()>().await;
+    }
     match path.as_str() {
         "/api/auth/logout" => {
             lock(&state.tokens).remove(&token);
@@ -692,9 +720,15 @@ fn websocket(state: &Arc<State>, req: &mut Request<Incoming>, kind: Kind) -> Rep
 
 type Ws = WebSocketStream<TokioIo<Upgraded>>;
 
+/// Whether a socket of this kind sends nothing now.
+fn quiet(state: &State, kind: Kind) -> bool {
+    state.silent.load(Ordering::SeqCst)
+        || (matches!(kind, Kind::Media) && state.media_silent.load(Ordering::SeqCst))
+}
+
 /// Sends unless the fake is silent. `Err` means the socket is gone.
-async fn say(state: &State, ws: &mut Ws, message: Message) -> Result<(), ()> {
-    if state.silent.load(Ordering::SeqCst) {
+async fn say(state: &State, kind: Kind, ws: &mut Ws, message: Message) -> Result<(), ()> {
+    if quiet(state, kind) {
         return Ok(());
     }
     ws.send(message).await.map_err(|_| ())
@@ -715,9 +749,14 @@ fn streamer_event(state: &State, online: bool) -> Message {
 async fn control_socket(state: Arc<State>, mut ws: Ws) {
     let mut signal = state.signal.subscribe();
     let online = state.online.load(Ordering::SeqCst);
-    if say(&state, &mut ws, streamer_event(&state, online))
-        .await
-        .is_err()
+    if say(
+        &state,
+        Kind::Control,
+        &mut ws,
+        streamer_event(&state, online),
+    )
+    .await
+    .is_err()
     {
         return;
     }
@@ -727,7 +766,7 @@ async fn control_socket(state: Arc<State>, mut ws: Ws) {
                 let Some(Ok(message)) = incoming else { return };
                 match message {
                     Message::Binary(data) if data[..] == [0] => {
-                        if say(&state, &mut ws, Message::binary(vec![0xff])).await.is_err() {
+                        if say(&state, Kind::Control, &mut ws, Message::binary(vec![0xff])).await.is_err() {
                             return;
                         }
                     }
@@ -740,7 +779,7 @@ async fn control_socket(state: Arc<State>, mut ws: Ws) {
             }
             changed = signal.recv() => match changed {
                 Ok(online) => {
-                    if say(&state, &mut ws, streamer_event(&state, online)).await.is_err() {
+                    if say(&state, Kind::Control, &mut ws, streamer_event(&state, online)).await.is_err() {
                         return;
                     }
                 }
@@ -795,9 +834,14 @@ async fn media_socket(state: Arc<State>, mut ws: Ws) {
     } else {
         json!({ "event_type": "media", "event": { "video": { "jpeg": {} } } })
     };
-    if say(&state, &mut ws, Message::text(offer.to_string()))
-        .await
-        .is_err()
+    if say(
+        &state,
+        Kind::Media,
+        &mut ws,
+        Message::text(offer.to_string()),
+    )
+    .await
+    .is_err()
     {
         return;
     }
@@ -828,7 +872,7 @@ async fn media_socket(state: Arc<State>, mut ws: Ws) {
                         }
                     }
                     Message::Binary(data) if data[..] == [0] => {
-                        if say(&state, &mut ws, Message::binary(vec![0xff])).await.is_err() {
+                        if say(&state, Kind::Media, &mut ws, Message::binary(vec![0xff])).await.is_err() {
                             return;
                         }
                     }
@@ -844,7 +888,7 @@ async fn media_socket(state: Arc<State>, mut ws: Ws) {
             }
             _ = ticker.tick() => {
                 let Some(playing) = playback.as_mut() else { continue };
-                if !state.online.load(Ordering::SeqCst) || state.silent.load(Ordering::SeqCst) {
+                if !state.online.load(Ordering::SeqCst) || quiet(&state, Kind::Media) {
                     playing.paused = true;
                     continue;
                 }
@@ -852,7 +896,7 @@ async fn media_socket(state: Arc<State>, mut ws: Ws) {
                     playing.want_key = true;
                 }
                 if let Some(frame) = playing.frame() {
-                    if say(&state, &mut ws, frame).await.is_err() {
+                    if say(&state, Kind::Media, &mut ws, frame).await.is_err() {
                         return;
                     }
                 }

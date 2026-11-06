@@ -92,7 +92,8 @@ pub trait PiKvmEnvironment: Send + Sync + 'static {
 /// shorten them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PiKvmLimits {
-    /// Without anything from either socket, the connection counts as lost.
+    /// Without anything from one of the sockets for this long, the
+    /// connection counts as lost.
     pub silence: Duration,
     /// Between keep-alive pings on each socket.
     pub ping: Duration,
@@ -268,7 +269,8 @@ impl<E: PiKvmEnvironment> PiKvmDriver<E> {
 
     /// Opens both WebSockets, with the token kept from the last attempt if
     /// there is one. A token the KVM refuses is replaced by a new sign-in,
-    /// once; a second refusal fails the attempt.
+    /// once; a second refusal fails the attempt. Any other failure keeps the
+    /// token for the next attempt.
     async fn open_sockets(
         &mut self,
         ctx: &ConnectCtx<'_>,
@@ -296,7 +298,10 @@ impl<E: PiKvmEnvironment> PiKvmDriver<E> {
                 Err(PiKvmError::BadCredentials) => {
                     return Err(ConnectError::AuthFailed(Some(REFUSED.into())))
                 }
-                Err(e) => return Err(from_kvm(&e)),
+                Err(e) => {
+                    self.token = Some((server, token_now));
+                    return Err(from_kvm(&e));
+                }
             }
         }
     }
@@ -411,7 +416,7 @@ impl Ends {
     }
 }
 
-/// When either socket last delivered anything.
+/// When one socket last delivered anything.
 struct Seen {
     base: Instant,
     last_ms: AtomicU64,
@@ -520,12 +525,17 @@ impl Frames {
 
     /// After a decode error: forgets frames up to the next key frame, which
     /// may already be waiting; otherwise drops what arrives until one does.
-    fn skip_to_key(&self) {
+    /// Returns whether no key frame is waiting, so one must be asked for.
+    /// A wait for a key frame that an overflow started is kept: the frame it
+    /// lost came after any key frame still queued.
+    fn skip_to_key(&self) -> bool {
         let mut q = self.lock();
         while q.frames.front().is_some_and(|f| !f.key) {
             q.frames.pop_front();
         }
-        q.waiting_for_key = q.frames.is_empty();
+        let none_queued = q.frames.is_empty();
+        q.waiting_for_key |= none_queued;
+        none_queued
     }
 
     /// Waits up to `limit`, or until the queue is closed.
@@ -603,8 +613,12 @@ impl<E: PiKvmEnvironment> PiKvmDriver<E> {
         let (size_tx, size_rx) = watch::channel(None);
         let (notes_tx, notes_rx) = mpsc::channel(PRINT_BACKLOG * 2);
         let (keys_tx, keys_rx) = mpsc::channel(1);
-        let seen = Seen::new();
-        seen.touch();
+        // Each socket must keep talking (spec §6.2): the media socket's pongs
+        // keep it alive while there is no video.
+        let media_seen = Seen::new();
+        media_seen.touch();
+        let control_seen = Seen::new();
+        control_seen.touch();
         let link = Arc::new(Link {
             frames: frames.clone(),
             stop,
@@ -632,7 +646,7 @@ impl<E: PiKvmEnvironment> PiKvmDriver<E> {
             keys: keys_rx,
             stopped,
             ping: limits.ping,
-            seen: seen.clone(),
+            seen: media_seen.clone(),
             ends: ends.clone(),
         }));
         *link.media.lock().unwrap_or_else(|e| e.into_inner()) = Some(media);
@@ -659,7 +673,8 @@ impl<E: PiKvmEnvironment> PiKvmDriver<E> {
                 notes: notes_rx,
                 sizes: size_rx,
                 end: end_rx,
-                seen,
+                media_seen,
+                control_seen,
                 silence: limits.silence,
                 signal: self.signal.clone(),
                 link: link.clone(),
@@ -817,8 +832,9 @@ impl DecoderThread {
                 Err(DecodeError::SessionLost) => {
                     errors = 0;
                     decoder.reset();
-                    self.frames.skip_to_key();
-                    self.ask_for_key(&mut last_request);
+                    if self.frames.skip_to_key() {
+                        self.ask_for_key(&mut last_request);
+                    }
                 }
                 Err(DecodeError::NeedKeyframe | DecodeError::Corrupt(_)) => {
                     errors += 1;
@@ -826,8 +842,9 @@ impl DecoderThread {
                         errors = 0;
                         decoder.reset();
                     }
-                    self.frames.skip_to_key();
-                    self.ask_for_key(&mut last_request);
+                    if self.frames.skip_to_key() {
+                        self.ask_for_key(&mut last_request);
+                    }
                 }
             }
         }
@@ -853,13 +870,21 @@ pub struct PiKvmReader {
     notes: mpsc::Receiver<String>,
     sizes: watch::Receiver<Option<(u32, u32)>>,
     end: watch::Receiver<Option<End>>,
-    seen: Arc<Seen>,
+    /// The media task touches this one.
+    media_seen: Arc<Seen>,
+    control_seen: Arc<Seen>,
+    /// Silence this long on either socket loses the connection.
     silence: Duration,
     signal: Arc<AtomicBool>,
     link: Arc<Link>,
 }
 
 impl PiKvmReader {
+    /// How long the quieter socket has said nothing.
+    fn idle(&self) -> Duration {
+        self.media_seen.idle().max(self.control_seen.idle())
+    }
+
     /// The connection is over: everything stops now.
     fn over(&self, event: ReadEvent) -> ReadEvent {
         self.link.finish();
@@ -870,7 +895,7 @@ impl PiKvmReader {
 impl Reader for PiKvmReader {
     async fn next(&mut self) -> ReadEvent {
         loop {
-            let wait = self.silence.saturating_sub(self.seen.idle());
+            let wait = self.silence.saturating_sub(self.idle());
             tokio::select! {
                 biased;
                 Ok(()) = self.end.changed() => {
@@ -891,7 +916,7 @@ impl Reader for PiKvmReader {
                     return ReadEvent::Event(SessionEvent::Notice { message });
                 }
                 event = self.control.next() => {
-                    self.seen.touch();
+                    self.control_seen.touch();
                     match event {
                         Ok(ControlIn::Streamer { online: Some(online) }) => {
                             if self.signal.swap(online, Ordering::Relaxed) != online {
@@ -910,7 +935,7 @@ impl Reader for PiKvmReader {
                     }
                 }
                 _ = tokio::time::sleep(wait) => {
-                    if self.seen.idle() >= self.silence {
+                    if self.idle() >= self.silence {
                         return self.over(ReadEvent::Lost);
                     }
                 }
@@ -1005,6 +1030,17 @@ pub struct PiKvmWriter {
     link: Arc<Link>,
 }
 
+/// Aborts a task when dropped.
+struct AbortOnDrop(Option<AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
 fn button_of(button: MouseButton) -> Option<Button> {
     match button {
         MouseButton::Left => Some(Button::Left),
@@ -1029,6 +1065,8 @@ impl Writer for PiKvmWriter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        // The media task is aborted when this ends, timed out or dropped.
+        let _abort_media = AbortOnDrop(media.as_ref().map(JoinHandle::abort_handle));
         let polite = async {
             self.link.stop.send_replace(true);
             let control = async { self.shared.control.lock().await.close().await };
@@ -1165,6 +1203,102 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_lost_to_overflow_keeps_refusing_p_frames_after_a_skip_finds_a_key() {
+        let frames = Frames::new(2);
+        frames.admit(frame(false));
+        frames.admit(frame(true));
+        // Full: this P frame is lost, so later P frames can't be decoded.
+        assert_eq!(frames.admit(frame(false)), Admit::NeedKey);
+        // A decode error: the queued key frame is kept and no request is needed.
+        assert!(!frames.skip_to_key());
+        assert_eq!(frames.admit(frame(false)), Admit::Dropped);
+        assert_eq!(frames.admit(frame(true)), Admit::Queued);
+        assert_eq!(keys(&frames), vec![true]);
+    }
+
+    #[test]
+    fn a_skip_says_whether_a_key_frame_must_be_asked_for() {
+        let frames = Frames::new(4);
+        frames.admit(frame(false));
+        frames.admit(frame(true));
+        assert!(!frames.skip_to_key());
+        let frames = Frames::new(4);
+        frames.admit(frame(false));
+        assert!(frames.skip_to_key());
+    }
+
+    /// Fails P frames (data `[0]`) and paints a 2x2 picture for key frames.
+    struct FailsP;
+
+    impl H264Decoder for FailsP {
+        fn decode(
+            &mut self,
+            au: &[u8],
+            f: &mut dyn FnMut(DecodedFrame<'_>),
+        ) -> Result<bool, DecodeError> {
+            if au == [0] {
+                return Err(DecodeError::Corrupt("test"));
+            }
+            f(DecodedFrame {
+                width: 2,
+                height: 2,
+                stride: 8,
+                bgra: &[0; 16],
+            });
+            Ok(true)
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    fn fails_p() -> Box<dyn H264Decoder> {
+        Box::new(FailsP)
+    }
+
+    /// Runs the decoder thread over `queued`, waits for the key frame's
+    /// picture, and returns whether a key frame was asked for.
+    fn asks_for_a_key(queued: &[bool]) -> bool {
+        let frames = Frames::new(4);
+        for key in queued {
+            frames.admit(frame(*key));
+        }
+        let (sizes, mut sized) = watch::channel(None);
+        let (keys, mut asked) = mpsc::channel(1);
+        let (end_tx, _end_rx) = watch::channel(None);
+        let thread = DecoderThread {
+            frames: frames.clone(),
+            fb: Arc::new(Framebuffer::new(2, 2)),
+            decoder: fails_p,
+            sizes,
+            keys,
+            ends: Ends(Arc::new(end_tx)),
+        };
+        let running = std::thread::spawn(move || thread.run());
+        let started = Instant::now();
+        let mut result = false;
+        while started.elapsed() < Duration::from_secs(5) {
+            if asked.try_recv().is_ok() {
+                result = true;
+                break;
+            }
+            if sized.has_changed().unwrap_or(false) {
+                sized.mark_unchanged();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frames.close();
+        running.join().unwrap();
+        result || asked.try_recv().is_ok()
+    }
+
+    #[test]
+    fn a_decode_error_asks_for_a_key_frame_only_when_none_is_queued() {
+        assert!(!asks_for_a_key(&[false, true]));
+        assert!(asks_for_a_key(&[false]));
+    }
+
+    #[test]
     fn closing_wakes_the_decoder_and_refuses_frames() {
         let frames = Frames::new(2);
         let waiting = {
@@ -1191,6 +1325,22 @@ mod tests {
         frames.pause(Duration::from_secs(10));
         assert!(started.elapsed() < Duration::from_secs(5));
         closer.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_close_that_ends_early_still_aborts_the_media_task() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let guard = AbortOnDrop(Some(task.abort_handle()));
+        // Like the close future being dropped, or timing out, mid-way.
+        let close = async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(10), close).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task ends");
+        assert!(ended.unwrap_err().is_cancelled());
     }
 
     #[test]
