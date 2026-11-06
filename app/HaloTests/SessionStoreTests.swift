@@ -69,6 +69,37 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(f.sessions.selectedId, f.sessions.tabs[1].id)
     }
 
+    func testConnectingAComputerSwitchesToItsRunningTab() async throws {
+        let f = try await fixture()
+        let id = try XCTUnwrap(f.library.newComputer(name: "m", address: "127.0.0.1", protocols: [.ssh, .rdp],
+                                                     parent: nil))
+        let host = try XCTUnwrap(f.library.row(id))
+        let (other, _) = try computer("o", port: 9, in: f)
+        let rdp = try XCTUnwrap(host.endpoints.first { $0.protocol == .rdp })
+        XCTAssertNotEqual(SessionStore.defaultEndpoint(of: host)?.id, rdp.id, "SSH is the default")
+
+        // A tab on the computer's non-default connection, then another computer's tab in front.
+        f.sessions.open(host: host, endpoint: rdp, library: f.library)
+        let running = try XCTUnwrap(f.sessions.selected)
+        running.phase = .connected
+        f.sessions.open(host: other, library: f.library)
+        XCTAssertEqual(f.sessions.tabs.count, 2)
+        XCTAssertTrue(f.sessions.isConnected(host: host.id))
+        XCTAssertTrue(f.sessions.isConnected(host: host.id, endpoint: rdp.id))
+        XCTAssertFalse(f.sessions.isConnected(host: host.id, endpoint: try XCTUnwrap(host.endpoints.first).id))
+
+        f.sessions.connect(.node(host.id), library: f.library)
+        XCTAssertEqual(f.sessions.tabs.count, 2, "no new tab")
+        XCTAssertEqual(f.sessions.selectedId, running.id, "the running tab is in front")
+
+        // Once it has ended, connecting opens the default connection again.
+        running.phase = .closed(.userClosed)
+        XCTAssertFalse(f.sessions.isConnected(host: host.id))
+        f.sessions.connect(.node(host.id), library: f.library)
+        XCTAssertEqual(f.sessions.tabs.count, 3)
+        XCTAssertEqual(f.sessions.selected?.endpointId, SessionStore.defaultEndpoint(of: host)?.id)
+    }
+
     func testARemoteDesktopTabConnectsWithItsSettings() async throws {
         let f = try await fixture()
         let (host, endpoint) = try computer("pc01", port: 9, protocol: .rdp, in: f)

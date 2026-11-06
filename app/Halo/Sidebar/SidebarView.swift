@@ -41,11 +41,11 @@ struct SidebarView: View {
         .safeAreaBar(edge: .top) { SidebarSearchRow() }
         #if os(macOS)
         .onDeleteCommand { library.trashSelection() }
-        // Double-click connects. Rows keep their own context menus, so this one is empty.
+        // Double-click connects, or switches to the computer's running tab.
+        // Rows keep their own context menus, so this one is empty.
         .contextMenu(forSelectionType: SidebarItem.self) { _ in } primaryAction: { items in
-            guard items.count == 1, let (host, endpoint) = sessions.target(for: items.first, library: library)
-            else { return }
-            sessions.open(host: host, endpoint: endpoint, library: library)
+            guard items.count == 1 else { return }
+            sessions.connect(items.first, library: library)
         }
         #endif
         .navigationTitle("Halo")
@@ -138,7 +138,7 @@ struct NodeTreeRow: View {
         } else if !row.isFolder && row.endpoints.count > 1 {
             DisclosureGroup(isExpanded: $expanded) {
                 ForEach(row.endpoints, id: \.id) { endpoint in
-                    EndpointLabel(endpoint: endpoint)
+                    EndpointLabel(endpoint: endpoint, host: row.id)
                         .tag(SidebarItem.endpoint(host: row.id, endpoint: endpoint.id))
                         .connectOnDoubleClick(.endpoint(host: row.id, endpoint: endpoint.id))
                 }

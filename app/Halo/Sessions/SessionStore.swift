@@ -103,6 +103,33 @@ final class SessionStore {
         #endif
     }
 
+    /// A computer's running tab, to switch to instead of connecting again: the
+    /// selected one if it's for this computer, else its default connection's,
+    /// else the first. Nil when none of the computer's tabs is live.
+    func liveTab(host: String, defaultEndpoint: String? = nil) -> SessionTab? {
+        let live = tabs.filter { $0.hostId == host && $0.phase.isLive }
+        return live.first { $0.id == selectedId }
+            ?? live.first { $0.endpointId == defaultEndpoint }
+            ?? live.first
+    }
+
+    /// Connect on a computer (double-click, ⌘↩, a tap): switches to its running
+    /// tab if it has one, whichever connection it uses; else opens its default connection.
+    func open(host: NodeRow, library: LibraryStore) {
+        let endpoint = Self.defaultEndpoint(of: host)
+        if let tab = liveTab(host: host.id, defaultEndpoint: endpoint?.id) {
+            select(tab)
+            return
+        }
+        guard let endpoint else { return }
+        open(host: host, endpoint: endpoint, library: library)
+    }
+
+    /// The sidebar's green dot: a computer, or one of its connections, has a connected tab.
+    func isConnected(host: String, endpoint: String? = nil) -> Bool {
+        tabs.contains { $0.hostId == host && (endpoint == nil || $0.endpointId == endpoint) && $0.phase == .connected }
+    }
+
     /// Starts a new session for the tab (Connect, Reconnect). Its scrollback or last frame stays.
     /// An RDP or Proxmox tab whose view hasn't been laid out yet (it has just
     /// opened) waits for its size, at most `layoutWait`, so the desktop starts at it.
