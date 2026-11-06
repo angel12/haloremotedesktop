@@ -1500,7 +1500,7 @@ mod tests {
         let sync = core.clone().sync();
         let mut suppressed = Vec::new();
         let last = {
-            let mut inner = core.lock_inner();
+            let mut inner = core.lock_inner().unwrap();
             let store = store_of(&mut inner.phase).unwrap();
             set_phase(store, SyncPhase::Active).unwrap();
             for n in 0..5001 {
@@ -1548,14 +1548,14 @@ mod tests {
             .create_folder(None, "F".into(), crate::Position::End)
             .unwrap();
         {
-            let mut inner = core.lock_inner();
+            let mut inner = core.lock_inner().unwrap();
             set_phase(store_of(&mut inner.phase).unwrap(), SyncPhase::Active).unwrap();
         }
         let report = sync
             .remote_deleted(vec![id.clone(), "malformed".into()])
             .unwrap();
         assert!(report.changed);
-        let inner = core.lock_inner();
+        let inner = core.lock_inner().unwrap();
         if let Phase::Unlocked { tree, .. } = &inner.phase {
             assert!(tree.get(parse_id(&id).unwrap()).is_none());
         } else {
@@ -1574,7 +1574,7 @@ mod tests {
             PauseReason::DifferentVault,
         ] {
             {
-                let mut inner = core.lock_inner();
+                let mut inner = core.lock_inner().unwrap();
                 set_phase(
                     store_of(&mut inner.phase).unwrap(),
                     SyncPhase::Paused { reason },
@@ -1612,7 +1612,7 @@ mod tests {
         let header = header_of(&core);
         core.lock();
         {
-            let mut inner = core.lock_inner();
+            let mut inner = core.lock_inner().unwrap();
             set_phase(
                 store_of(&mut inner.phase).unwrap(),
                 SyncPhase::Paused {
