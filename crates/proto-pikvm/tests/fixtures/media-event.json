@@ -1,0 +1,10 @@
+{
+  "event": {
+    "video": {
+      "h264": {
+        "profile_level_id": "42E01F"
+      }
+    }
+  },
+  "event_type": "media"
+}

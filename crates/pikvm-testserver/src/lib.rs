@@ -5,7 +5,9 @@
 //! certificate, ring): `POST /api/auth/login` hands out an `auth_token`
 //! cookie, which every other call needs; `/api/ws` is the control WebSocket
 //! (binary HID frames in, `streamer` events out); `/api/media/ws` streams the
-//! clip as `[0x01, key, annex-b]` messages; `POST /api/hid/print` records the
+//! clip as `[0x01, key, annex-b]` messages, but only while a control socket
+//! that asked for the stream (`stream=1`, kvmd's default) is open, as kvmd
+//! runs the streamer only then; `POST /api/hid/print` records the
 //! text it is given. It does not depend on Halo's client: it is the other
 //! side of that wire, and decodes the HID frames with its own reader.
 //!
@@ -275,6 +277,9 @@ struct State {
     /// Signal changes, for the control sockets to announce.
     signal: broadcast::Sender<bool>,
     controls: AtomicUsize,
+    /// Control sockets that asked for the stream: kvmd runs the streamer,
+    /// and so sends video, only while there is at least one.
+    stream_clients: AtomicUsize,
     medias: AtomicUsize,
     connections: Mutex<Vec<AbortHandle>>,
     sockets: Mutex<Vec<AbortHandle>>,
@@ -336,6 +341,7 @@ impl TestKvmd {
             refuse_sockets: AtomicBool::new(false),
             signal: broadcast::channel(16).0,
             controls: AtomicUsize::new(0),
+            stream_clients: AtomicUsize::new(0),
             medias: AtomicUsize::new(0),
             connections: Mutex::new(Vec::new()),
             sockets: Mutex::new(Vec::new()),
@@ -410,6 +416,13 @@ impl TestKvmd {
     /// How many binary `[0x01]` messages the media sockets got.
     pub fn keyframe_requests(&self) -> usize {
         lock(&self.state.record).keyframe_requests
+    }
+
+    /// Control WebSockets open now that asked for the stream (`stream=1`, or
+    /// no `stream` parameter). The media sockets send video only while there
+    /// is one, as kvmd only runs the streamer then.
+    pub fn stream_clients(&self) -> usize {
+        self.state.stream_clients.load(Ordering::SeqCst)
     }
 
     /// Media WebSockets open now.
@@ -688,10 +701,13 @@ fn websocket(state: &Arc<State>, req: &mut Request<Incoming>, kind: Kind) -> Rep
         Kind::Control => Open::new(state, |s| &s.controls),
         Kind::Media => Open::new(state, |s| &s.medias),
     };
+    let viewer = (matches!(kind, Kind::Control) && asks_for_stream(req))
+        .then(|| Open::new(state, |s| &s.stream_clients));
     let upgraded = hyper::upgrade::on(req);
     let socket_state = state.clone();
     let task = tokio::spawn(async move {
         let _open = open;
+        let _viewer = viewer;
         let Ok(upgraded) = upgraded.await else {
             return;
         };
@@ -716,6 +732,20 @@ fn websocket(state: &Arc<State>, req: &mut Request<Incoming>, kind: Kind) -> Rep
         HeaderValue::from_str(&derive_accept_key(&key)).expect("a header value"),
     );
     reply
+}
+
+/// Whether a control socket's `stream` query parameter asks for the video.
+/// kvmd's default is yes; it reads `0`, `false`, `no` and `off` as no.
+fn asks_for_stream(req: &Request<Incoming>) -> bool {
+    let query = req.uri().query().unwrap_or("");
+    form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| key == "stream")
+        .last()
+        .is_none_or(|(_, value)| {
+            !["0", "false", "no", "off"]
+                .iter()
+                .any(|no| value.eq_ignore_ascii_case(no))
+        })
 }
 
 type Ws = WebSocketStream<TokioIo<Upgraded>>;
@@ -888,7 +918,8 @@ async fn media_socket(state: Arc<State>, mut ws: Ws) {
             }
             _ = ticker.tick() => {
                 let Some(playing) = playback.as_mut() else { continue };
-                if !state.online.load(Ordering::SeqCst) || quiet(&state, Kind::Media) {
+                let streaming = state.stream_clients.load(Ordering::SeqCst) > 0;
+                if !streaming || !state.online.load(Ordering::SeqCst) || quiet(&state, Kind::Media) {
                     playing.paused = true;
                     continue;
                 }

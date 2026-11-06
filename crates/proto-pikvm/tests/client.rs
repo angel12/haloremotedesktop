@@ -126,6 +126,18 @@ async fn debug_never_shows_the_token() {
 }
 
 #[tokio::test]
+async fn the_control_socket_asks_for_the_stream() {
+    // kvmd runs the streamer, and so sends video, only while a control socket
+    // that asked for it is open. With `stream=0` a session got no picture
+    // unless the KVM's web page happened to be open somewhere.
+    let server = TestKvmd::start(Script::default()).await;
+    let (kvm, token) = signed_in(&server).await;
+    let (mut tx, _rx) = open_control(&kvm, &token).await.unwrap();
+    assert_eq!(server.stream_clients(), 1);
+    tx.close().await;
+}
+
+#[tokio::test]
 async fn control_reports_the_signal_and_answers_pings() {
     let server = TestKvmd::start(Script::default()).await;
     let (kvm, token) = signed_in(&server).await;
@@ -202,6 +214,8 @@ async fn dropped_connections_end_the_control_socket() {
 async fn media_offers_h264_and_starts_with_a_key_frame() {
     let server = TestKvmd::start(Script::default()).await;
     let (kvm, token) = signed_in(&server).await;
+    // kvmd sends video only while a control socket that asked for it is open.
+    let _viewer = open_control(&kvm, &token).await.unwrap();
     let (info, mut tx, mut rx) = open_media(&kvm, &token).await.unwrap();
     assert!(info.h264);
     assert_eq!(info.profile_level_id.as_deref(), Some("42E01F"));
@@ -251,6 +265,7 @@ async fn a_jpeg_only_kvm_is_no_h264() {
 async fn dropped_connections_end_the_media_socket() {
     let server = TestKvmd::start(Script::default()).await;
     let (kvm, token) = signed_in(&server).await;
+    let _viewer = open_control(&kvm, &token).await.unwrap();
     let (_info, _tx, mut rx) = open_media(&kvm, &token).await.unwrap();
     rx.next().await.unwrap();
     server.drop_connections();
@@ -277,6 +292,7 @@ async fn next_is_cancel_safe() {
     })
     .await;
     let (kvm, token) = signed_in(&server).await;
+    let _viewer = open_control(&kvm, &token).await.unwrap();
     let (_info, _tx, mut rx) = open_media(&kvm, &token).await.unwrap();
     let mut frames = 0;
     let mut cancelled = 0;

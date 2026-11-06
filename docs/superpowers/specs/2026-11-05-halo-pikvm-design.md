@@ -93,7 +93,7 @@ As `proto-proxmox::tls`: the first connection records the presented certificate 
 - `print(&AuthToken, text)`: `POST /api/hid/print?limit=0`, raw UTF-8 body.
 - Every request sends `Cookie: auth_token=…`.
 
-### 3.3 Control WebSocket (`/api/ws?stream=0`)
+### 3.3 Control WebSocket (`/api/ws?stream=1`; see §13)
 - **Outgoing:** `{"event_type": …, "event": …}` text frames:
   - `key` `{key, state}`;
   - `mouse_button` `{button: "left"|"middle"|"right", state}`;
@@ -267,3 +267,10 @@ Text over 1,024 characters asks first, in the app.
 - **Pins and insecure acknowledgements are stamped by protocol.** A `PinnedCert` or `InsecureAck` for `Protocol::PiKvm` is stamped with schema 5 and one for `Protocol::Proxmox` with schema 3, so an app that doesn't know the protocol leaves the row alone instead of quarantining it; the other protocols keep the base stamp (2). Unlike §5's "everything else keeps its current stamp" (final review).
 - **Liveness is per socket.** Each WebSocket has its own last-heard time and either one silent for 15 s loses the connection, as §6.2 says; the media socket's pongs keep it alive while there is no video. A connect that fails for any reason but a refused token keeps the token for the next attempt (final review).
 - **No log and no kvmd version in errors.** `session` has no logging, so §8's "Logs the OSStatus" becomes: the OSStatus stays in `DecodeError::Unsupported`'s text and the user sees only "This device can't decode the KVM's video." The driver doesn't fetch `/api/info`, so protocol errors name the endpoint (and, for HTTP, the status) but not the kvmd version; the `capture` example records the version instead (final review).
+
+## 13. Changes made while recording from the Comet (Task 10)
+
+- **The control socket asks for the stream.** kvmd runs the streamer only while a control socket opened with `stream=1` (its default) is connected, and stops it 10 s after the last one leaves. With `stream=0` the media socket stayed silent unless the KVM's web page was open somewhere, so a Halo session would have shown no picture. `open_control` now opens `/api/ws?stream=1` and the driver keeps it open for the whole session; the capture tool keeps its control socket open until the recording ends. The test server sends video only while such a socket is open, so the old behaviour fails its tests.
+- **The key-frame request `[0x01]` has no visible effect on this unit.** kvmd-media neither answers it nor sends an early key frame, and it doesn't harm the stream. The encoder sends a key frame about once a second anyway, and kvmd asks for one when the streamer starts, so the driver's requests only shorten the wait on a PiKVM that honours them.
+- **The video is High profile.** The media event advertises `profile_level_id` `42E01F` (Baseline 3.1), but the SPS in the stream says High (`profile_idc` 100). VideoToolbox decodes it; nothing should trust the advertised profile.
+

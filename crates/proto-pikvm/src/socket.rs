@@ -156,13 +156,18 @@ impl ControlReceiver {
     }
 }
 
-/// Opens `/api/ws?stream=0`. `BadCredentials` when the token is refused.
+/// Opens `/api/ws?stream=1`. `BadCredentials` when the token is refused.
+///
+/// `stream=1` matters: kvmd runs the streamer only while a control socket
+/// that asked for it is open, so keep this one open for as long as the media
+/// socket should carry video. With `stream=0` the media socket gets no
+/// frames unless something else, such as the KVM's web page, is watching.
 pub async fn open_control(
     kvm: &Kvm,
     token: &AuthToken,
 ) -> Result<(ControlSender, ControlReceiver), PiKvmError> {
     let deadline = Instant::now() + kvm.timeout();
-    let ws = upgrade(kvm, token, "/api/ws?stream=0", deadline).await?;
+    let ws = upgrade(kvm, token, "/api/ws?stream=1", deadline).await?;
     let (sink, stream) = ws.split();
     Ok((ControlSender { sink }, ControlReceiver { stream }))
 }
