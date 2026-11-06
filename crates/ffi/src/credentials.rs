@@ -13,6 +13,8 @@ use crate::tree::{clean, parse_id, row, NodeRow};
 pub enum CredKindTag {
     Password,
     SshKey,
+    /// A Proxmox API token; the row's user name is the token id.
+    ApiToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -35,6 +37,9 @@ pub enum SecretInput {
         private_key: String,
         passphrase: Option<String>,
     },
+    ApiToken {
+        secret: String,
+    },
 }
 
 impl fmt::Debug for SecretInput {
@@ -42,6 +47,7 @@ impl fmt::Debug for SecretInput {
         match self {
             SecretInput::Password { .. } => f.write_str("SecretInput::Password(***)"),
             SecretInput::SshKey { .. } => f.write_str("SecretInput::SshKey(***)"),
+            SecretInput::ApiToken { .. } => f.write_str("SecretInput::ApiToken(***)"),
         }
     }
 }
@@ -63,6 +69,10 @@ pub struct CredentialUpdate {
     pub clear_domain: bool,
     /// `None` keeps the existing secret.
     pub secret: Option<SecretInput>,
+    /// With no new secret, switches between password and API token, keeping
+    /// the stored secret. `None` (or the current type) changes nothing.
+    #[uniffi(default = None)]
+    pub kind: Option<CredKindTag>,
 }
 
 impl SecretInput {
@@ -80,12 +90,24 @@ impl SecretInput {
                 mut private_key,
                 passphrase,
             } => {
-                if !(private_key.contains("-----BEGIN") && private_key.contains("PRIVATE KEY")) {
-                    return Err(HaloError::invalid("That doesn't look like a private key."));
-                }
+                let private_key = SecretText::new(std::mem::take(&mut private_key));
+                let passphrase = passphrase.filter(|p| !p.is_empty()).map(SecretText::new);
+                halo_proto_ssh::parse_private_key(
+                    private_key.expose(),
+                    passphrase.as_ref().map(SecretText::expose),
+                )
+                .map_err(HaloError::from_key)?;
                 Ok(CredentialSecret::SshKey {
-                    private_key: SecretText::new(std::mem::take(&mut private_key)),
-                    passphrase: passphrase.filter(|p| !p.is_empty()).map(SecretText::new),
+                    private_key,
+                    passphrase,
+                })
+            }
+            SecretInput::ApiToken { mut secret } => {
+                if secret.is_empty() {
+                    return Err(HaloError::invalid("Enter the token secret."));
+                }
+                Ok(CredentialSecret::ApiToken {
+                    secret: SecretText::new(std::mem::take(&mut secret)),
                 })
             }
         }
@@ -96,6 +118,45 @@ fn clean_domain(domain: Option<String>) -> Option<String> {
     domain
         .map(|d| d.trim().to_owned())
         .filter(|d| !d.is_empty())
+}
+
+/// Reuse requires one explicit slot and no other resolved connection, including
+/// connections in Trash. Counting nodes alone misses sibling endpoints.
+pub(crate) fn exclusive_to(tree: &Tree, id: Uuid, host: Uuid, endpoint: Uuid) -> bool {
+    let wanted = CredRef::Saved(id);
+    let mut slots = 0;
+    for node in tree.iter() {
+        match &node.kind {
+            NodeKind::Folder(f) => {
+                let d = &f.defaults;
+                slots += [
+                    d.credential,
+                    d.rdp.credential,
+                    d.ssh.credential,
+                    d.vnc.credential,
+                    d.screen_sharing.credential,
+                    d.proxmox.credential,
+                ]
+                .iter()
+                .filter(|&&c| c == wanted)
+                .count();
+            }
+            NodeKind::Host(h) => {
+                slots += usize::from(h.credential == wanted);
+                for ep in h.endpoints.values() {
+                    slots += usize::from(ep.credential == wanted);
+                    if (node.id, ep.id) != (host, endpoint) {
+                        match tree.resolve(node.id, ep.id) {
+                            Ok(eff) if eff.credential.value != wanted => {}
+                            // Be conservative if a connection cannot be resolved.
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    slots == 1
 }
 
 /// Ids of nodes that reference `id` from any credential slot. Nodes in the
@@ -113,6 +174,7 @@ fn users(tree: &Tree, id: Uuid) -> Vec<Uuid> {
                     d.ssh.credential,
                     d.vnc.credential,
                     d.screen_sharing.credential,
+                    d.proxmox.credential,
                 ]
                 .contains(&wanted)
             }
@@ -132,11 +194,37 @@ fn credential_row(tree: &Tree, c: &Credential) -> CredentialRow {
         name: c.name.clone(),
         username: c.username.clone(),
         domain: c.domain.clone(),
-        kind: match c.secret {
-            CredentialSecret::Password { .. } => CredKindTag::Password,
-            CredentialSecret::SshKey { .. } => CredKindTag::SshKey,
-        },
+        kind: kind_of(&c.secret),
         used_by: users(tree, c.id).len() as u32,
+    }
+}
+
+fn kind_of(secret: &CredentialSecret) -> CredKindTag {
+    match secret {
+        CredentialSecret::Password { .. } => CredKindTag::Password,
+        CredentialSecret::SshKey { .. } => CredKindTag::SshKey,
+        CredentialSecret::ApiToken { .. } => CredKindTag::ApiToken,
+    }
+}
+
+/// The stored secret under a new type, when it carries over: a password and
+/// an API token are both one secret string.
+fn retyped(secret: &CredentialSecret, kind: CredKindTag) -> Result<CredentialSecret, HaloError> {
+    match (secret, kind) {
+        (s, k) if kind_of(s) == k => Ok(s.clone()),
+        (CredentialSecret::Password { password }, CredKindTag::ApiToken) => {
+            Ok(CredentialSecret::ApiToken {
+                secret: password.clone(),
+            })
+        }
+        (CredentialSecret::ApiToken { secret }, CredKindTag::Password) => {
+            Ok(CredentialSecret::Password {
+                password: secret.clone(),
+            })
+        }
+        _ => Err(HaloError::invalid(
+            "Enter a new password or key to change the type.",
+        )),
     }
 }
 
@@ -173,13 +261,16 @@ impl HaloCore {
     }
 
     pub fn create_credential(&self, input: CredentialInput) -> Result<String, HaloError> {
-        let credential = Credential {
+        let mut credential = Credential {
             id: Uuid::new_v4(),
             name: clean(&input.name, "Enter a name.")?,
             username: input.username.trim().to_owned(),
             domain: clean_domain(input.domain),
             secret: input.secret.into_secret()?,
         };
+        if matches!(credential.secret, CredentialSecret::ApiToken { .. }) {
+            credential.domain = None;
+        }
         self.write(move |repo, _, credentials, now| {
             repo.save_credential(&credential, now)
                 .map_err(HaloError::from_repo)?;
@@ -212,6 +303,11 @@ impl HaloCore {
             }
             if let Some(secret) = secret {
                 c.secret = secret;
+            } else if let Some(kind) = update.kind {
+                c.secret = retyped(&c.secret, kind)?;
+            }
+            if matches!(c.secret, CredentialSecret::ApiToken { .. }) {
+                c.domain = None;
             }
             repo.save_credential(&c, now)
                 .map_err(HaloError::from_repo)?;
@@ -306,6 +402,7 @@ mod tests {
                 domain: None,
                 clear_domain: true,
                 secret: None,
+                kind: None,
             },
         )
         .unwrap();
@@ -313,6 +410,122 @@ mod tests {
         assert_eq!(row.name, "admin");
         assert_eq!(row.domain, None);
         assert_eq!(row.username, "admin");
+    }
+
+    fn retype(c: &HaloCore, id: &str, kind: CredKindTag) -> Result<(), HaloError> {
+        c.update_credential(
+            id.to_owned(),
+            CredentialUpdate {
+                name: None,
+                username: None,
+                domain: None,
+                clear_domain: false,
+                secret: None,
+                kind: Some(kind),
+            },
+        )
+    }
+
+    fn stored(c: &HaloCore, id: &str) -> CredentialSecret {
+        let id: Uuid = id.parse().unwrap();
+        c.read(|_, creds| Ok(creds[&id].secret.clone())).unwrap()
+    }
+
+    #[test]
+    fn an_api_token_is_created_listed_and_its_secret_hidden() {
+        let (_d, c) = unlocked_test_core();
+        let id = c
+            .create_credential(CredentialInput {
+                name: "pve".into(),
+                username: "halo@pve!console".into(),
+                domain: Some("CORP".into()),
+                secret: SecretInput::ApiToken {
+                    secret: "token-secret".into(),
+                },
+            })
+            .unwrap();
+        let rows = c.credentials().unwrap();
+        assert_eq!(rows[0].kind, CredKindTag::ApiToken);
+        assert_eq!(rows[0].domain, None);
+        assert_eq!(rows[0].username, "halo@pve!console");
+        assert!(!format!("{rows:?}").contains("token-secret"));
+        assert!(matches!(stored(&c, &id),
+            CredentialSecret::ApiToken { secret } if secret.expose() == "token-secret"));
+
+        let empty = c.create_credential(CredentialInput {
+            name: "pve".into(),
+            username: "halo@pve!console".into(),
+            domain: None,
+            secret: SecretInput::ApiToken {
+                secret: String::new(),
+            },
+        });
+        assert_eq!(kind(empty), ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn a_password_becomes_an_api_token_and_back_keeping_its_secret() {
+        let (_d, c) = unlocked_test_core();
+        let id = c.create_credential(password("pve")).unwrap();
+        retype(&c, &id, CredKindTag::ApiToken).unwrap();
+        assert_eq!(c.credentials().unwrap()[0].kind, CredKindTag::ApiToken);
+        assert!(matches!(stored(&c, &id),
+            CredentialSecret::ApiToken { secret } if secret.expose() == "hunter2"));
+
+        assert_eq!(c.credentials().unwrap()[0].domain, None);
+        retype(&c, &id, CredKindTag::Password).unwrap();
+        assert!(matches!(stored(&c, &id),
+            CredentialSecret::Password { password } if password.expose() == "hunter2"));
+    }
+
+    #[test]
+    fn token_edits_cannot_restore_an_irrelevant_domain() {
+        let (_d, c) = unlocked_test_core();
+        let id = c.create_credential(password("pve")).unwrap();
+        retype(&c, &id, CredKindTag::ApiToken).unwrap();
+        c.update_credential(
+            id,
+            CredentialUpdate {
+                name: None,
+                username: None,
+                domain: Some("CORP".into()),
+                clear_domain: false,
+                secret: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.credentials().unwrap()[0].domain, None);
+    }
+
+    #[test]
+    fn a_key_needs_a_new_secret_to_change_type() {
+        let (_d, c) = unlocked_test_core();
+        let id = c.create_credential(password("p")).unwrap();
+        assert_eq!(
+            kind(retype(&c, &id, CredKindTag::SshKey)),
+            ErrorKind::Invalid
+        );
+        // A new secret wins over the type: the secret sets the type.
+        c.update_credential(
+            id.clone(),
+            CredentialUpdate {
+                name: None,
+                username: None,
+                domain: None,
+                clear_domain: false,
+                secret: Some(SecretInput::ApiToken {
+                    secret: "new".into(),
+                }),
+                kind: Some(CredKindTag::Password),
+            },
+        )
+        .unwrap();
+        assert!(matches!(stored(&c, &id), CredentialSecret::ApiToken { .. }));
+        assert_eq!(
+            kind(retype(&c, &id, CredKindTag::SshKey)),
+            ErrorKind::Invalid
+        );
     }
 
     #[test]
@@ -388,7 +601,7 @@ mod tests {
                 passphrase: None,
             },
         };
-        assert_eq!(kind(c.create_credential(bad_key)), ErrorKind::Invalid);
+        assert_eq!(kind(c.create_credential(bad_key)), ErrorKind::InvalidKey);
         let empty = CredentialInput {
             secret: SecretInput::Password {
                 password: String::new(),
@@ -401,9 +614,7 @@ mod tests {
             username: "root".into(),
             domain: None,
             secret: SecretInput::SshKey {
-                private_key:
-                    "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
-                        .into(),
+                private_key: halo_proto_ssh::generate_ed25519("test").to_string(),
                 passphrase: Some("pp".into()),
             },
         };
@@ -421,5 +632,31 @@ mod tests {
             password: "hunter2".into(),
         };
         assert!(!format!("{s:?}").contains("hunter2"));
+    }
+    #[test]
+    fn create_validates_encrypted_keys_and_passphrases() {
+        let (_d, c) = unlocked_test_core();
+        let key = include_str!("../../proto-ssh/tests/fixtures/ed25519_enc");
+        for (text, pass, expected) in [
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
+                None,
+                Some(ErrorKind::InvalidKey),
+            ),
+            (key, None, Some(ErrorKind::WrongKeyPassphrase)),
+            (key, Some("wrong"), Some(ErrorKind::WrongKeyPassphrase)),
+            (key, Some("fixture-pass"), None),
+        ] {
+            let result = c.create_credential(CredentialInput {
+                name: "key".into(),
+                username: "root".into(),
+                domain: None,
+                secret: SecretInput::SshKey {
+                    private_key: text.into(),
+                    passphrase: pass.map(str::to_owned),
+                },
+            });
+            assert_eq!(result.err().map(|e| e.kind()), expected);
+        }
     }
 }

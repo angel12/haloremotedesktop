@@ -22,6 +22,11 @@ pub enum CredentialSecret {
         private_key: SecretText,
         passphrase: Option<SecretText>,
     },
+    /// A Proxmox API token: the credential's user name is the token id
+    /// (`user@realm!name`), this is its secret.
+    ApiToken {
+        secret: SecretText,
+    },
 }
 
 #[cfg(test)]
@@ -57,6 +62,23 @@ mod tests {
             },
         };
         let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<Credential>(&json).unwrap(), c);
+    }
+
+    #[test]
+    fn api_token_roundtrips_and_hides_its_secret() {
+        let c = Credential {
+            id: Uuid::new_v4(),
+            name: "pve".into(),
+            username: "halo@pve!console".into(),
+            domain: None,
+            secret: CredentialSecret::ApiToken {
+                secret: SecretText::new("token-secret-value"),
+            },
+        };
+        assert!(!format!("{c:?}").contains("token-secret-value"));
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"kind\":\"api_token\""));
         assert_eq!(serde_json::from_str::<Credential>(&json).unwrap(), c);
     }
 }

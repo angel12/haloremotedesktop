@@ -138,11 +138,11 @@ fn derive_kek(secret: &[u8], salt: &[u8; 16], kdf: KdfParams) -> Result<VaultKey
     kdf.validate()?;
     let params = Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
         .map_err(|e| VaultError::Kdf(e.to_string()))?;
-    let mut out = Zeroizing::new([0u8; 32]);
+    let mut out = VaultKey::empty();
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(secret, salt, &mut out[..])
+        .hash_password_into(secret, salt, out.as_mut_bytes())
         .map_err(|e| VaultError::Kdf(e.to_string()))?;
-    Ok(VaultKey::from_bytes(*out))
+    Ok(out)
 }
 
 fn wrap_aad(vault_id: Uuid, rtype: &str) -> RecordAad<'_> {
@@ -168,11 +168,7 @@ fn unwrap(
         VaultError::Decrypt => VaultError::BadSecret,
         other => other,
     })?;
-    let bytes: [u8; 32] = plain
-        .as_slice()
-        .try_into()
-        .map_err(|_| VaultError::Malformed)?;
-    Ok(VaultKey::from_bytes(bytes))
+    VaultKey::from_slice(&plain)
 }
 
 pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultError> {
@@ -371,7 +367,7 @@ impl VaultHeader {
     pub fn from_json(bytes: &[u8]) -> Result<Self, VaultError> {
         let header: Self = serde_json::from_slice(bytes).map_err(|_| VaultError::Malformed)?;
         if header.version != HEADER_VERSION {
-            return Err(VaultError::Malformed);
+            return Err(VaultError::UnsupportedHeaderVersion(header.version));
         }
         header.passphrase_kdf.validate()?;
         header.recovery_kdf.validate()?;
@@ -683,7 +679,7 @@ mod tests {
         h.version = 2;
         assert_eq!(
             VaultHeader::from_json(&h.to_json()).unwrap_err(),
-            VaultError::Malformed
+            VaultError::UnsupportedHeaderVersion(2)
         );
     }
 

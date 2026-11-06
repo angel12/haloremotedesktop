@@ -28,7 +28,9 @@ typedef struct {
 bool halo_fb_lock(HaloFbHandle *h, HaloFb *out, HaloRect *rects, uint32_t max, uint32_t *n);
 // Ends a lock; callable from any thread.
 void halo_fb_unlock(HaloFbHandle *h);
-// The UI now draws from `epoch`; older memory can go.
+// The UI now draws from `epoch`; all GPU reads of older epochs must be finished.
 void halo_fb_ack_epoch(HaloFbHandle *h, uint64_t epoch);
-// Frees the handle from framebuffer_handle(); call exactly once.
+// Frees the handle from framebuffer_handle(); call exactly once, after the final
+// unlock and epoch acknowledgment and after ALL GPU reads of its pointers finish.
+// Serialize release with every callback: no later call may use this handle.
 void halo_fb_release(HaloFbHandle *h);

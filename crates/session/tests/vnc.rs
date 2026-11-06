@@ -396,16 +396,101 @@ async fn input_becomes_keysyms_and_pointer_events() {
     );
 }
 
+/// A connected Screen Sharing session with saved credentials, against a
+/// server announcing Apple's revision.
+async fn connected_mac(
+    server: &TestVncServer,
+    sign_in: VncSignIn,
+    credential: VncCredential,
+) -> (SessionManager, Arc<Env>, SessionHandle) {
+    let mut t = target(server.port(), VncKind::ScreenSharing, sign_in);
+    t.credential = Some(credential);
+    let env = Env::new(t);
+    env.ack(server.port(), InsecureKind::Unencrypted);
+    let m = manager();
+    let h = open(&m, &env, &Arc::new(Framebuffer::new(1, 1)));
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::State(SessionState::Connected)
+    );
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::DesktopResized {
+            width: 320,
+            height: 200
+        }
+    );
+    (m, env, h)
+}
+
+fn apple_server() -> TestVncConfig {
+    TestVncConfig {
+        apple_version: true,
+        ..TestVncConfig::default()
+    }
+}
+
 #[tokio::test]
-async fn shift_and_caps_lock_send_capital_letters() {
+async fn a_mac_user_session_speaks_apples_revision_and_syncs_the_clipboard() {
+    let server = TestVncServer::start(apple_server()).await;
+    let (_m, _env, h) = connected_mac(&server, VncSignIn::MacUser, cred("halo", "halo-test")).await;
+    assert_eq!(server.log().versions, vec!["RFB 003.889"]);
+
+    h.input(InputEvent::Key {
+        usage: 0xE2,
+        down: true,
+    }); // ⌥ → Meta_L, the Mac's Option
+    h.input(InputEvent::PointerMove { x: 30, y: 40 });
+    h.input(InputEvent::Button {
+        button: MouseButton::Right,
+        down: true,
+    });
+    h.input(InputEvent::Scroll { dx: 0.0, dy: 25.0 });
+    h.send_clipboard("from Halo ☕".into());
+    until("the paste", || server.log().cut_text.len() == 1).await;
+    until("the scroll", || server.log().scrolls.len() == 1).await;
+    let log = server.log();
+    assert_eq!(log.keys, vec![(true, 0xffe7)]);
+    assert_eq!(log.pointer, vec![(0, 30, 40), (0b010, 30, 40)]);
+    assert_eq!(log.scrolls, vec![(0, -25, 30, 40)]);
+    assert_eq!(log.cut_text, vec!["from Halo ☕".to_owned()]);
+    // The Mac's report of Halo's own paste is fetched and dropped.
+    until("the echo's fetch", || server.log().fetches == 1).await;
+
+    server.send_clipboard("from the Mac 🍎");
+    assert_eq!(
+        next_interesting(&h).await,
+        SessionEvent::Clipboard {
+            text: "from the Mac 🍎".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_screen_sharing_vnc_password_stays_on_3_8() {
+    let server = TestVncServer::start(apple_server()).await;
+    let (_m, _env, h) = connected_mac(&server, VncSignIn::VncPassword, cred("", "halotest")).await;
+    h.send_clipboard("from Halo".into());
+    until("the clipboard", || server.log().cut_text.len() == 1).await;
+    let log = server.log();
+    assert_eq!(log.versions, vec!["RFB 003.008"]);
+    assert_eq!(log.chosen_security, vec![SEC_VNC]);
+    assert_eq!(log.fetches, 0);
+}
+
+#[tokio::test]
+async fn shift_and_caps_lock_send_capitals_and_symbols() {
     // QEMU (Proxmox's console) turns the guest's Caps Lock on when a lowercase
-    // letter arrives with Shift held, so Shift+A has to send "A".
+    // letter arrives with Shift held, so Shift+A has to send "A"; Apple's
+    // server types the keysym's character, so Shift+1 has to send "!".
     let server = TestVncServer::start(TestVncConfig::default()).await;
     let (_m, _env, _fb, h) = connected_vnc(&server, false).await;
     for (usage, down) in [
         (0xE1, true), // Shift
         (0x04, true), // a
         (0x04, false),
+        (0x1E, true), // 1
+        (0x1E, false),
         (0xE1, false),
         (0x39, true), // Caps Lock
         (0x39, false),
@@ -414,13 +499,15 @@ async fn shift_and_caps_lock_send_capital_letters() {
     ] {
         h.input(InputEvent::Key { usage, down });
     }
-    until("the keys", || server.log().keys.len() == 8).await;
+    until("the keys", || server.log().keys.len() == 10).await;
     assert_eq!(
         server.log().keys,
         vec![
             (true, 0xffe1),
             (true, 0x41),
             (false, 0x41),
+            (true, 0x21),
+            (false, 0x21),
             (false, 0xffe1),
             (true, 0xffe5),
             (false, 0xffe5),

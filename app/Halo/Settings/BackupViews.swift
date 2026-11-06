@@ -17,6 +17,17 @@ struct BackupDocument: FileDocument {
     }
 }
 
+/// Pending replacement consent, shared by the file restore flow and its tests.
+struct BackupRestoreConfirmation {
+    static let warning = "This REPLACES the current vault. You need the passphrase or Recovery Key for the BACKUP, which may differ from your current password. Halo has not checked those credentials. If a current vault exists, Halo saves it as a snapshot first."
+    var source: URL?
+    mutating func cancel() { source = nil }
+    mutating func confirm() -> URL? {
+        defer { source = nil }
+        return source
+    }
+}
+
 /// Settings ▸ Backups: export, restore from a file, and the daily snapshots.
 struct BackupSection: View {
     @Environment(CoreStore.self) private var store
@@ -56,6 +67,7 @@ struct BackupSection: View {
             "Restore this snapshot?", isPresented: .init(get: { pending != nil }, set: { if !$0 { pending = nil } }),
             presenting: pending
         ) { snapshot in
+            Button("Cancel", role: .cancel) { pending = nil }
             Button("Replace Vault", role: .destructive) {
                 Task {
                     do { try await store.restoreBackup(from: URL(filePath: snapshot.path)) }
@@ -63,7 +75,7 @@ struct BackupSection: View {
                 }
             }
         } message: { snapshot in
-            Text("The vault goes back to \(snapshotLabel(snapshot)). Halo saves the current vault as a snapshot first.")
+            Text("The vault goes back to \(snapshotLabel(snapshot)). " + BackupRestoreConfirmation.warning)
         }
     }
 
@@ -79,29 +91,31 @@ struct RestoreBackupButton: View {
     @Environment(CoreStore.self) private var store
     @Binding var error: String?
     @State private var picking = false
-    @State private var chosen: URL?
+    @State private var confirmation = BackupRestoreConfirmation()
 
     var body: some View {
         Button("Restore from Backup…") { picking = true }
             .accessibilityIdentifier("restoreBackup")
             .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
                 switch result {
-                case .success(let url): chosen = url
+                case .success(let url): confirmation.source = url
                 case .failure(let failure): error = presentableMessage(failure)
                 }
             }
             .confirmationDialog(
-                "Restore this backup?", isPresented: .init(get: { chosen != nil }, set: { if !$0 { chosen = nil } }),
-                presenting: chosen
-            ) { url in
+                "Restore this backup?", isPresented: .init(get: { confirmation.source != nil }, set: { if !$0 { confirmation.cancel() } }),
+                presenting: confirmation.source
+            ) { _ in
+                Button("Cancel", role: .cancel) { confirmation.cancel() }
                 Button("Replace Vault", role: .destructive) {
+                    guard let url = confirmation.confirm() else { return }
                     Task {
                         do { try await store.restoreBackup(from: url) }
                         catch { self.error = presentableMessage(error) }
                     }
                 }
             } message: { url in
-                Text("\(url.lastPathComponent) replaces this device's vault. If there is one, Halo saves it as a snapshot first.")
+                Text("\(url.lastPathComponent): " + BackupRestoreConfirmation.warning)
             }
     }
 }

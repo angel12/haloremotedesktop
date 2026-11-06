@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use halo_framebuffer::Framebuffer;
 use halo_proto_vnc::client::MAX_DIMENSION;
-use halo_proto_vnc::input::{text_keys, KeyCase, ScrollAccumulator};
+use halo_proto_vnc::input::{text_keys, KeyCase};
 use halo_proto_vnc::messages::{SEC_ARD, SEC_NONE, SEC_VNC};
 use halo_proto_vnc::{connect, Authed, ConnectParams, Handshake, VncError, VncEvent};
 use zeroize::Zeroizing;
@@ -263,7 +263,10 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
         self.approve(&ctx, &target, InsecureKind::Unencrypted)
             .await?;
 
-        let params = ConnectParams::new(target.host.clone(), target.port);
+        let mut params = ConnectParams::new(target.host.clone(), target.port);
+        // A Mac signed in as a user speaks Apple's revision, which carries
+        // the pasteboard; anything else stays on RFB 3.8.
+        params.apple = target.uses_ard();
         let mut hs = connect(&params).await.map_err(from_vnc)?;
         let ty = choose(&target, hs.offered())?;
         if !ctx.reconnect {
@@ -384,7 +387,6 @@ pub(crate) fn start_session(
             view_only,
             buttons: 0,
             at: (0, 0),
-            scroll: ScrollAccumulator::default(),
             case: KeyCase::default(),
         },
     )
@@ -438,7 +440,6 @@ pub struct VncSessionWriter {
     view_only: bool,
     buttons: u8,
     at: (u16, u16),
-    scroll: ScrollAccumulator,
     case: KeyCase,
 }
 
@@ -493,10 +494,7 @@ impl Writer for VncSessionWriter {
                 w.pointer(self.buttons, self.at.0, self.at.1);
             }
             InputEvent::Scroll { dx, dy } => {
-                for wheel in self.scroll.add(dx, dy) {
-                    w.pointer(self.buttons | wheel, self.at.0, self.at.1);
-                    w.pointer(self.buttons, self.at.0, self.at.1);
-                }
+                w.scroll(self.buttons, self.at.0, self.at.1, dx, dy);
             }
         }
     }

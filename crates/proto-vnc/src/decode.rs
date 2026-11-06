@@ -70,27 +70,47 @@ impl ZrleDecoder {
     /// subencoding byte, a 127-entry palette and 4 bytes per pixel (plain RLE
     /// with run length 1 is the worst case).
     fn max_inflated(w: usize, h: usize) -> usize {
-        let mut total = 0usize;
-        for ty in (0..h).step_by(TILE) {
-            for tx in (0..w).step_by(TILE) {
-                let n = TILE.min(w - tx).saturating_mul(TILE.min(h - ty));
-                let tile = n.saturating_mul(4).saturating_add(1 + 127 * 3);
-                total = total.saturating_add(tile);
-            }
+        w.saturating_mul(h).saturating_mul(4).saturating_add(
+            w.div_ceil(TILE)
+                .saturating_mul(h.div_ceil(TILE))
+                .saturating_mul(382),
+        )
+    }
+
+    /// Compressed input, inflated storage (including the overflow sentinel), and output.
+    pub(crate) fn working_bytes(
+        w: usize,
+        h: usize,
+        compressed: usize,
+    ) -> Result<usize, DecodeError> {
+        let output = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(DecodeError::Corrupt("ZRLE dimensions overflow"))?;
+        let cost = Self::max_inflated(w, h)
+            .checked_add(1)
+            .and_then(|n| n.checked_add(output))
+            .and_then(|n| n.checked_add(compressed))
+            .ok_or(DecodeError::Corrupt("ZRLE dimensions overflow"))?;
+        if cost > crate::pixels::QUEUE_BYTES {
+            return Err(DecodeError::Corrupt("ZRLE working set too large"));
         }
-        total
+        Ok(cost)
     }
 
     fn inflate(&mut self, compressed: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
         let cap = (compressed.len().saturating_mul(4).saturating_add(1024)).min(limit + 1);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = Vec::new();
+        out.try_reserve_exact(cap)
+            .map_err(|_| DecodeError::Corrupt("pixel allocation failed"))?;
         let mut used = 0usize;
         loop {
             if out.len() > limit {
                 return Err(DecodeError::Corrupt("ZRLE data too large"));
             }
             if out.len() == out.capacity() {
-                out.reserve_exact((64 * 1024).min(limit + 1 - out.len()));
+                out.try_reserve_exact((64 * 1024).min(limit + 1 - out.len()))
+                    .map_err(|_| DecodeError::Corrupt("pixel allocation failed"))?;
             }
             let (in_before, out_before) = (self.inflater.total_in(), out.len());
             let status = self
@@ -122,9 +142,17 @@ impl ZrleDecoder {
         h: usize,
         compressed: &[u8],
     ) -> Result<Vec<u8>, DecodeError> {
+        Self::working_bytes(w, h, compressed.len())?;
         let data = self.inflate(compressed, Self::max_inflated(w, h))?;
         let mut cur = Cursor { data: &data, at: 0 };
-        let mut out = vec![0u8; w * h * 4];
+        let len = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(DecodeError::Corrupt("ZRLE dimensions overflow"))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| DecodeError::Corrupt("pixel allocation failed"))?;
+        out.resize(len, 0);
         for ty in (0..h).step_by(TILE) {
             for tx in (0..w).step_by(TILE) {
                 let (tw, th) = (TILE.min(w - tx), TILE.min(h - ty));
@@ -460,5 +488,20 @@ mod tests {
         let rgba = cursor_rgba(2, 1, &pixels, &[0b1000_0000]).unwrap();
         assert_eq!(rgba, vec![0, 0, 255, 255, 0, 255, 0, 0]);
         assert_eq!(cursor_len(9, 2), 9 * 2 * 4 + 2 * 2);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[test]
+    fn cost_includes_all_three_live_payloads_and_rejects_overflow() {
+        for (w, h) in [(5120, 2880), (6016, 3384), (7680, 2160)] {
+            assert!(ZrleDecoder::working_bytes(w, h, w * h * 4 + 65536).is_ok());
+        }
+        let cost = ZrleDecoder::working_bytes(1024, 1024, 30_411).unwrap();
+        assert!(cost >= 30_411 + 3_145_984 + 4_194_304);
+        assert!(ZrleDecoder::default().decode(usize::MAX, 2, &[]).is_err());
+        assert!(ZrleDecoder::working_bytes(16384, 16384, 1).is_err());
     }
 }

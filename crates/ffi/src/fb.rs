@@ -109,7 +109,7 @@ pub unsafe extern "C" fn halo_fb_unlock(h: *mut HaloFbHandle) {
 /// The UI now draws from `epoch`: memory from older sizes can go.
 ///
 /// # Safety
-/// `h` is a live handle.
+/// `h` is a live handle. All GPU reads of older epochs must have completed.
 #[no_mangle]
 pub unsafe extern "C" fn halo_fb_ack_epoch(h: *mut HaloFbHandle, epoch: u64) {
     if let Some(h) = h.as_ref() {
@@ -121,6 +121,10 @@ pub unsafe extern "C" fn halo_fb_ack_epoch(h: *mut HaloFbHandle, epoch: u64) {
 ///
 /// # Safety
 /// `h` came from `framebuffer_handle` and is released exactly once.
+/// Release must be serialized after the final unlock, epoch acknowledgment,
+/// and completion of every GPU command using any pointer obtained from this
+/// handle. No callback may subsequently access the handle or its pixels.
+/// The Swift upload completion retains FramebufferSource to enforce this lifetime.
 #[no_mangle]
 pub unsafe extern "C" fn halo_fb_release(h: *mut HaloFbHandle) {
     if !h.is_null() {
@@ -135,6 +139,27 @@ mod tests {
     use halo_framebuffer::Rect;
 
     use super::*;
+
+    #[test]
+    fn handle_owns_pixels_after_session_drops_until_final_unlock_and_release() {
+        let fb = Arc::new(Framebuffer::new(2, 2));
+        let weak = Arc::downgrade(&fb);
+        let handle = new_handle(fb) as usize as *mut HaloFbHandle;
+        let mut out = HaloFb::default();
+        let mut rect = HaloRect::default();
+        let mut count = 0;
+        // SAFETY: the sole handle stays live through the simulated GPU read and
+        // final unlock; no access occurs after its serialized release.
+        unsafe {
+            assert!(halo_fb_lock(handle, &mut out, &mut rect, 1, &mut count));
+            assert!(weak.upgrade().is_some());
+            assert_eq!(*out.ptr.add(3), 255);
+            halo_fb_unlock(handle);
+            halo_fb_ack_epoch(handle, out.epoch);
+            halo_fb_release(handle);
+        }
+        assert!(weak.upgrade().is_none());
+    }
 
     /// Calls the C functions as Swift does, with a handle that went through `u64`.
     #[test]

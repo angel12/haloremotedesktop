@@ -5,8 +5,8 @@
 //! Queued pixel data is bounded by bytes: the reader takes permits from a
 //! shared budget before it allocates a rectangle's buffer, and the pixel thread
 //! returns them once the piece is drawn. So the memory held for a connection is
-//! at most `QUEUE_BYTES` plus one piece bigger than the budget (which waits
-//! for an empty queue), however fast the server sends.
+//! at most `QUEUE_BYTES`, including decode scratch and output. Oversized
+//! work is rejected before allocating, however fast the server sends.
 
 use std::sync::Arc;
 use std::thread;
@@ -50,14 +50,12 @@ pub(crate) enum Work {
 /// size; this bounds their number, including the small ones that cost nothing).
 pub(crate) const QUEUE: usize = 4;
 
-/// The byte budget for queued and in-flight pixel data. A piece bigger than
-/// this takes the whole budget, so it waits until the queue is empty.
-pub(crate) const QUEUE_BYTES: usize = 64 * 1024 * 1024;
-
-/// What a piece of `len` bytes costs against the budget.
-pub(crate) fn cost(len: usize) -> u32 {
-    len.min(QUEUE_BYTES) as u32
-}
+/// Strict queued + in-flight scratch ceiling, separate from framebuffer epochs.
+/// 6K fits compressed input (~78 MiB), worst-case inflation (~80 MiB), and
+/// BGRX output (~78 MiB). One sequential decoder retains the charge until draw.
+/// Together with 288 MiB of epochs this bounds CPU pixel storage at 608 MiB;
+/// GPU, allocator, and library overhead are additional.
+pub(crate) const QUEUE_BYTES: usize = 320 * 1024 * 1024;
 
 /// Takes the budget for a piece of `len` bytes. Call it before allocating the
 /// piece's buffer.
@@ -65,9 +63,12 @@ pub(crate) async fn acquire(
     budget: &Arc<Semaphore>,
     len: usize,
 ) -> Result<OwnedSemaphorePermit, VncError> {
+    if len > QUEUE_BYTES {
+        return Err(VncError::Protocol("pixel working set too large".into()));
+    }
     budget
         .clone()
-        .acquire_many_owned(cost(len))
+        .acquire_many_owned(len as u32)
         .await
         .map_err(|_| stopped())
 }
@@ -113,7 +114,13 @@ impl Pixels {
                 let _ = reply.send(self.failed.take().map_or(Ok(()), Err));
             }
             _ if self.failed.is_some() => {}
-            Work::Resize { width, height } => self.fb.resize(width, height),
+            Work::Resize { width, height } => {
+                if !self.fb.try_resize(width, height) {
+                    self.failed = Some(VncError::Protocol(
+                        "framebuffer storage budget exhausted".into(),
+                    ));
+                }
+            }
             // The permit is dropped with the piece, returning its budget.
             Work::Raw { rect, pixels, .. } => self.fb.write(|p| p.put_bgrx(rect, &pixels)),
             Work::Copy { src_x, src_y, rect } => self.fb.write(|p| p.copy_rect(src_x, src_y, rect)),
@@ -133,7 +140,7 @@ mod tests {
     use crate::decode::ZrleEncoder;
 
     fn permit(budget: &Arc<Semaphore>, len: usize) -> OwnedSemaphorePermit {
-        budget.clone().try_acquire_many_owned(cost(len)).unwrap()
+        budget.clone().try_acquire_many_owned(len as u32).unwrap()
     }
 
     fn flush(tx: &mpsc::Sender<Work>) -> Result<(), VncError> {
@@ -221,13 +228,12 @@ mod tests {
         panic!("the pixel thread didn't end");
     }
 
-    #[test]
-    fn the_cost_clamps_at_the_budget() {
-        assert_eq!(cost(0), 0);
-        assert_eq!(cost(10), 10);
-        assert_eq!(cost(QUEUE_BYTES), QUEUE_BYTES as u32);
-        assert_eq!(cost(QUEUE_BYTES + 1), QUEUE_BYTES as u32);
-        assert_eq!(cost(usize::MAX), QUEUE_BYTES as u32);
+    #[tokio::test]
+    async fn oversized_work_is_rejected_without_waiting_or_allocating() {
+        let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
+        assert!(acquire(&budget, QUEUE_BYTES + 1).await.is_err());
+        assert!(acquire(&budget, usize::MAX).await.is_err());
+        assert_eq!(budget.available_permits(), QUEUE_BYTES);
     }
 
     #[test]
@@ -248,8 +254,8 @@ mod tests {
     fn a_full_budget_blocks_until_the_held_work_is_applied() {
         let fb = Arc::new(Framebuffer::new(2, 2));
         let (tx, budget) = spawn(fb);
-        // A piece bigger than the budget takes all of it.
-        let held = permit(&budget, QUEUE_BYTES * 2);
+        // A piece equal to the budget takes all of it.
+        let held = permit(&budget, QUEUE_BYTES);
         assert!(budget.clone().try_acquire_many_owned(1).is_err());
         tx.blocking_send(Work::Raw {
             rect: Rect::new(0, 0, 1, 1),

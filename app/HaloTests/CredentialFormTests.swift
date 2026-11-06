@@ -2,7 +2,7 @@ import XCTest
 @testable import Halo
 
 final class CredentialFormTests: XCTestCase {
-    /// A credential a Proxmox connection uses holds an API token, and its editor says so.
+    /// A password a Proxmox connection uses is an old token, and its editor suggests the token type.
     func testACredentialUsedByProxmoxHoldsAToken() {
         func row(_ tags: [ProtocolTag]) -> NodeRow {
             NodeRow(id: "n", parentId: nil, kind: .host, name: "pve", icon: nil, color: nil, address: "pve",
@@ -45,6 +45,32 @@ final class CredentialFormTests: XCTestCase {
                        .invalid("Enter a new password or key to change the type."))
         XCTAssertEqual(CredentialSecretForm(kind: .password, password: "pw", existingKind: .sshKey).validate(),
                        .ok(.password(password: "pw")))
+    }
+
+    func testAnApiTokenNeedsItsSecret() {
+        XCTAssertEqual(CredentialSecretForm(kind: .apiToken).validate(), .invalid("Enter the token secret."))
+        XCTAssertEqual(CredentialSecretForm(kind: .apiToken, password: "s").validate(),
+                       .ok(.apiToken(secret: "s")))
+        XCTAssertEqual(CredentialSecretForm(kind: .apiToken, existingKind: .apiToken).validate(), .ok(nil))
+    }
+
+    /// A password becomes a token (and back) keeping its secret; a key can't.
+    func testAPasswordAndATokenSwitchKeepingTheSecret() {
+        XCTAssertEqual(CredentialSecretForm(kind: .apiToken, existingKind: .password).validate(), .ok(nil))
+        XCTAssertTrue(CredentialSecretForm(kind: .apiToken, existingKind: .password).keepsStoredSecret)
+        XCTAssertEqual(CredentialSecretForm(kind: .password, existingKind: .apiToken).validate(), .ok(nil))
+        XCTAssertEqual(CredentialSecretForm(kind: .apiToken, existingKind: .sshKey).validate(),
+                       .invalid("Enter a new password or key to change the type."))
+    }
+
+    /// Proxmox connections list only tokens; the others never list one.
+    func testThePickerOffersTheTypesAProtocolTakes() {
+        XCTAssertTrue(CredentialPicker.fits(.apiToken, protocol: .proxmox))
+        XCTAssertFalse(CredentialPicker.fits(.password, protocol: .proxmox))
+        XCTAssertFalse(CredentialPicker.fits(.apiToken, protocol: .ssh))
+        XCTAssertTrue(CredentialPicker.fits(.sshKey, protocol: .ssh))
+        XCTAssertTrue(CredentialPicker.fits(.password, protocol: .rdp))
+        XCTAssertTrue(CredentialPicker.fits(.apiToken, protocol: nil))
     }
 
     func testNewKeyPassphraseNeedsTheKey() {

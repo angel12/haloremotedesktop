@@ -29,6 +29,10 @@ enum SaveFailurePlan: Equatable {
     case permanent
 }
 
+enum DeleteFailurePlan: Equatable {
+    case acknowledge, retry, permanent
+}
+
 /// The generation of each record handed to CloudKit, until its save is
 /// acknowledged. Written from the batch's record provider, which may run off
 /// the driver actor.
@@ -45,6 +49,42 @@ final class SentGenerations: @unchecked Sendable {
     }
 }
 
+/// Holds fetched deliveries until both record persistence and checkpoint persistence succeed.
+/// The callbacks make storage failure/recovery testable without a CloudKit account.
+struct FetchPersistenceQueue {
+    var batches: [([RemoteRecord], [String])] = []
+    var state: Data?
+
+    mutating func retry(
+        apply: ([RemoteRecord]) throws -> Void,
+        delete: ([String]) throws -> Void,
+        checkpoint: (Data) throws -> Void
+    ) throws {
+        while let batch = batches.first {
+            if !batch.0.isEmpty { try apply(batch.0) }
+            if !batch.1.isEmpty { try delete(batch.1) }
+            batches.removeFirst()
+        }
+        if let state {
+            try checkpoint(state)
+            self.state = nil
+        }
+    }
+}
+
+/// Serializes off-actor record providers with invalidation. Invalidation waits for
+/// an already-running provider, so it cannot read the replacement vault.
+final class RestoreCallbackGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var valid = true
+
+    func invalidate() { lock.withLock { valid = false } }
+
+    func withValid<T>(_ body: () -> T?) -> T? {
+        lock.withLock { valid ? body() : nil }
+    }
+}
+
 /// Drives Rust's passive sync engine with `CKSyncEngine` (spec §6). It only
 /// maps records and calls Rust synchronously; all decisions live in Rust.
 /// It never awaits the engine inside a delegate callback.
@@ -53,10 +93,34 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     private let sync: SyncEngine
     private let events: @Sendable (DriverEvent) -> Void
     private let generations = SentGenerations()
+    private let callbackGate = RestoreCallbackGate()
+    private var stopped = false
     private var engine: CKSyncEngine?
     /// Saves that failed for good: not re-registered after a send, only after a new local edit.
     private var failedPermanently: Set<String> = []
     private var sendHadFailures = false
+    // Preserve delivery order across storage failures. Until replay succeeds,
+    // the last durable checkpoint remains the restart point and sends are blocked.
+    private var fetchPersistence = FetchPersistenceQueue()
+
+    private func persistFetched() throws {
+        try fetchPersistence.retry(
+            apply: { _ = try sync.applyRemote(records: $0) },
+            delete: { _ = try sync.remoteDeleted(ids: $0) },
+            checkpoint: { try sync.saveEngineState(bytes: $0) }
+        )
+    }
+
+    @discardableResult
+    private func retryFetched() -> Bool {
+        do {
+            try persistFetched()
+            return true
+        } catch {
+            events(.failed(presentableMessage(error)))
+            return false
+        }
+    }
 
     init(container: CKContainer, sync: SyncEngine, events: @escaping @Sendable (DriverEvent) -> Void) {
         self.container = container
@@ -66,7 +130,7 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
 
     /// Creates the engine from the state Rust saved, and registers Rust's outbox.
     func start() {
-        guard engine == nil else { return }
+        guard !stopped, engine == nil else { return }
         var saved: CKSyncEngine.State.Serialization?
         if let bytes = (try? sync.loadEngineState()) ?? nil {
             saved = try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: bytes)
@@ -85,8 +149,11 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     }
 
     func stop() async {
-        await engine?.cancelOperations()
+        self.stopped = true
+        callbackGate.invalidate()
+        let stopped = engine
         engine = nil
+        await stopped?.cancelOperations()
     }
 
     var isRunning: Bool { engine != nil }
@@ -97,7 +164,7 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     /// for records that failed for good), false after a send (no retry loop).
     func registerPending(includingFailed: Bool = true) {
         if includingFailed { failedPermanently.removeAll() }
-        guard let engine, let changes = try? sync.pendingChanges(limit: 5000) else { return }
+        guard let engine, let changes = try? sync.pendingChangesExcluding(limit: 5000, excluded: Array(failedPermanently)) else { return }
         let wanted = changes.filter { includingFailed || !failedPermanently.contains($0.id) }
         guard !wanted.isEmpty else { return }
         engine.state.add(pendingRecordZoneChanges: wanted.map { change in
@@ -107,10 +174,12 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     }
 
     func fetch() async throws {
+        try persistFetched()
         try await engine?.fetchChanges()
     }
 
     func send() async throws {
+        try persistFetched()
         try await engine?.sendChanges()
     }
 
@@ -122,7 +191,8 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         switch event {
         case .stateUpdate(let update):
             do {
-                try sync.saveEngineState(bytes: JSONEncoder().encode(update.stateSerialization))
+                fetchPersistence.state = try JSONEncoder().encode(update.stateSerialization)
+                retryFetched()
             } catch {
                 syncLog.error("saving engine state failed: \(String(describing: error), privacy: .public)")
             }
@@ -167,7 +237,7 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
     func nextRecordZoneChangeBatch(
         _ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
-        guard syncEngine === engine else { return nil }
+        guard syncEngine === engine, retryFetched() else { return nil }
         var changes = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
         // Deletes only leave while Active; `registerPending` adds them again once it is.
         if (try? sync.status().phase) != .active {
@@ -179,19 +249,22 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         }
         let sync = self.sync
         let generations = self.generations
+        let callbackGate = self.callbackGate
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: changes) { recordID in
-            // May run off the actor: Rust is synchronous and internally locked.
-            guard let out = (try? sync.outgoing(id: recordID.recordName)) ?? nil else {
-                syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-                return nil
+            callbackGate.withValid {
+                // May run off the actor: Rust is synchronous and internally locked.
+                guard let out = (try? sync.outgoing(id: recordID.recordName)) ?? nil else {
+                    syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+                    return nil
+                }
+                if out.deleted {
+                    syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+                    syncEngine.state.add(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+                    return nil
+                }
+                generations.set(out.id, out.generation)
+                return CloudRecords.record(for: out)
             }
-            if out.deleted {
-                syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-                syncEngine.state.add(pendingRecordZoneChanges: [.deleteRecord(recordID)])
-                return nil
-            }
-            generations.set(out.id, out.generation)
-            return CloudRecords.record(for: out)
         }
     }
 
@@ -229,6 +302,11 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         }
     }
 
+    static func deletePlan(for code: CKError.Code) -> DeleteFailurePlan {
+        if code == .unknownItem { return .acknowledge }
+        return isTransient(code) ? .retry : .permanent
+    }
+
     // MARK: Private
 
     private func applyFetched(_ changes: CKSyncEngine.Event.FetchedRecordZoneChanges) {
@@ -247,16 +325,8 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
             .filter { $0.recordType == CloudRecords.recordType }
             .map(\.recordID.recordName)
             .filter { UUID(uuidString: $0) != nil }
-        if !records.isEmpty {
-            do { _ = try sync.applyRemote(records: records) } catch {
-                events(.failed(presentableMessage(error)))
-            }
-        }
-        if !deleted.isEmpty {
-            do { _ = try sync.remoteDeleted(ids: deleted) } catch {
-                events(.failed(presentableMessage(error)))
-            }
-        }
+        fetchPersistence.batches.append((records, deleted))
+        retryFetched()
     }
 
     private func handleSent(_ sent: CKSyncEngine.Event.SentRecordZoneChanges, engine: CKSyncEngine) {
@@ -308,9 +378,15 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
             }
         }
         for (recordID, error) in sent.failedRecordDeletes {
-            if error.code == .unknownItem {
-                _ = try? sync.deleteSucceeded(id: recordID.recordName)
-            } else if !Self.isTransient(error.code) {
+            switch Self.deletePlan(for: error.code) {
+            case .acknowledge:
+                if (try? sync.deleteSucceeded(id: recordID.recordName)) == true {
+                    again.append(.saveRecord(recordID))
+                }
+            case .retry:
+                again.append(.deleteRecord(recordID))
+            case .permanent:
+                failedPermanently.insert(recordID.recordName)
                 sendHadFailures = true
                 events(.failed(error.localizedDescription))
             }

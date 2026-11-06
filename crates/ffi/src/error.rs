@@ -4,6 +4,8 @@ use halo_proto_ssh::KeyError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ErrorKind {
+    /// Malformed vault header at open; backup recovery is available.
+    CorruptHeader,
     WrongPassphrase,
     RecoveryKeyTypo,
     RecoveryKeyFormat,
@@ -23,6 +25,8 @@ pub enum ErrorKind {
     /// The key needs a passphrase, or the one given is wrong.
     WrongKeyPassphrase,
     UnsupportedKeyType,
+    /// Replacement was attempted; restore a recovery snapshot before resuming sync.
+    RestoreIncomplete,
 }
 
 /// The only error type that crosses into Swift. `message` is user-presentable.
@@ -113,9 +117,11 @@ impl HaloError {
             ),
             VaultError::EmptyPassphrase => (K::WeakPassphrase, "Enter a passphrase.", true),
             VaultError::WeakKdf => (K::WeakKdf, "Key derivation settings are too weak.", false),
+            VaultError::RecordTypeTooLong => (K::Invalid, "Record type is too long.", false),
             VaultError::Malformed
             | VaultError::Decrypt
             | VaultError::UnsupportedVersion(_)
+            | VaultError::UnsupportedHeaderVersion(_)
             | VaultError::WrongKeyId { .. } => (
                 K::Corrupt,
                 "The vault data is damaged or from a newer version of Halo.",
@@ -155,6 +161,7 @@ impl HaloError {
 
     pub(crate) fn from_repo(e: RepoError) -> Self {
         match e {
+            RepoError::Clock(_) => Self::unexpected("The vault clock is exhausted."),
             RepoError::WrongVaultKey => Self::from_vault(VaultError::WrongVaultKey),
             RepoError::Store(s) => Self::from_store(s),
             RepoError::Vault(v) => Self::from_vault(v),

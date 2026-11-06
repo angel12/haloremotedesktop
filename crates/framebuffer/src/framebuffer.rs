@@ -41,6 +41,13 @@ struct State {
     acked: u64,
 }
 
+fn storage_fits(sizes: impl IntoIterator<Item = usize>) -> bool {
+    sizes
+        .into_iter()
+        .try_fold(0usize, |total, len| total.checked_add(len))
+        .is_some_and(|total| total <= crate::MAX_STORAGE_BYTES)
+}
+
 /// A BGRA8 framebuffer written by a protocol decoder and read zero-copy by the GPU.
 ///
 /// The lock is a flag guarded by a mutex and a condition variable, not a
@@ -294,13 +301,38 @@ impl Framebuffer {
 
     /// A new size: new memory, a new epoch, everything damaged. If `lock` handed
     /// the old memory to the UI and the UI hasn't acknowledged a newer epoch,
-    /// it stays valid until it does; otherwise it is freed now.
+    /// it stays valid until it does; otherwise it is freed now. Invalid or over-budget
+    /// requests leave the buffer unchanged; use [`Self::try_resize`] to observe rejection.
     pub fn resize(&self, width: u32, height: u32) {
+        let _ = self.try_resize(width, height);
+    }
+
+    /// Resizes only when aligned current, retained, and replacement storage fits
+    /// the 288 MiB CPU budget. Existing snapshots remain valid on rejection.
+    pub fn try_resize(&self, width: u32, height: u32) -> bool {
+        if !crate::desktop_fits(width, height) {
+            return false;
+        }
         let _hold = self.writer_hold();
+        {
+            let state = self.state();
+            // Reserve a full frame before allocation; the UI may still own old epochs.
+            if !storage_fits(
+                state
+                    .retired
+                    .iter()
+                    .map(Buffer::len)
+                    .chain([state.current.len(), crate::MAX_FRAME_BYTES]),
+            ) {
+                return false;
+            }
+        }
         // As the Writer holder no one else can resize, so the epoch can't
         // change while the new buffer is allocated outside the mutex.
         let epoch = self.state().current.epoch + 1;
-        let new = Buffer::new(width, height, epoch);
+        let Some(new) = Buffer::try_new(width, height, epoch) else {
+            return false;
+        };
         let mut state = self.state();
         let old = std::mem::replace(&mut state.current, new);
         state.damage = vec![Rect::new(0, 0, state.current.width, state.current.height)];
@@ -313,6 +345,7 @@ impl Framebuffer {
         };
         drop(state);
         drop(freed);
+        true
     }
 
     /// The UI's lock: waits for any writer, then returns the pixels and the
@@ -490,6 +523,28 @@ mod tests {
         fb.unlock();
         assert_eq!(damage, vec![Rect::new(8, 8, 2, 2)]);
         fb.write(|px| assert_eq!(px.pixel(9, 9), [9, 9, 9, 255]));
+    }
+
+    #[test]
+    fn epoch_admission_is_bounded_without_large_allocations() {
+        let frame = 6016usize * 4 * 3384;
+        assert!(storage_fits([frame, frame, crate::MAX_FRAME_BYTES]));
+        assert!(!storage_fits([frame, frame, frame, crate::MAX_FRAME_BYTES]));
+        assert!(storage_fits([crate::MAX_FRAME_BYTES; 3]));
+        assert!(!storage_fits([crate::MAX_STORAGE_BYTES, 1]));
+        assert!(!storage_fits([usize::MAX, 1]));
+        let fb = Framebuffer::new(2, 2);
+        let (old, _) = fb.lock(1);
+        fb.unlock();
+        assert!(fb.try_resize(3, 3));
+        assert!(!fb.try_resize(16384, 16384));
+        assert_eq!(fb.retired_count(), 1);
+        // SAFETY: old remains retained until a newer epoch is acknowledged.
+        assert_eq!(unsafe { *old.ptr.add(3) }, 255);
+        let (new, _) = fb.lock(1);
+        fb.unlock();
+        fb.ack_epoch(new.epoch);
+        assert_eq!(fb.retired_count(), 0);
     }
 
     #[test]

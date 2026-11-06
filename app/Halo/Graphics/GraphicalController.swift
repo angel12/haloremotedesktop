@@ -69,7 +69,7 @@ final class GraphicalController {
     /// Where the view is: its size, its screen's and pixels per point. Tests swap in their own.
     var space: @MainActor () -> DisplaySpace = { DisplaySpace(view: .zero, screen: .zero, pointScale: 1) }
     /// Text for the remote clipboard.
-    var onClipboard: ((String) -> Void)?
+    var onClipboard: ((String) -> Bool)?
     /// Keys started going to the remote (the Mac shows how to get them back).
     var onCaptureStarted: (() -> Void)?
     /// The view gained or lost the keyboard (iOS: the keyboard button shows it).
@@ -442,7 +442,14 @@ final class GraphicalController {
     func macKey(code: UInt16, kind: MacKeyKind, flags: UInt) {
         guard let usage = MacKeyCodes.usage(code) else { return }
         switch kind {
-        case .down: key(usage, down: true)
+        case .down:
+            // The Mac monitor forwards shortcuts directly. Synchronize before
+            // the first V press; a rejected copy must not paste stale text.
+            if usage == HIDUsage.v, !keys.isHeld(usage), clipboard.enabled,
+               [HIDUsage.leftGUI, HIDUsage.rightGUI, HIDUsage.leftControl, HIDUsage.rightControl]
+                .contains(where: { keys.isHeld($0) }),
+               let text = pasteboard.string, !pasteToRemote(text) { return }
+            key(usage, down: true)
         case .up: key(usage, down: false)
         case .flagsChanged:
             if usage == HIDUsage.capsLock {
@@ -497,22 +504,24 @@ final class GraphicalController {
         // Another tab wrote this change from its remote: not ours to send.
         if count == pasteboard.remoteChangeCount { return }
         guard let text = pasteboard.string else { return }
-        lastSentText = text
-        onClipboard?(text)
+        if onClipboard?(text) == true { lastSentText = text }
     }
 
     /// Paste to Remote: the text goes to the remote clipboard.
-    func pasteToRemote(_ text: String) {
-        guard clipboard.enabled else { return }
+    @discardableResult
+    func pasteToRemote(_ text: String) -> Bool {
+        guard clipboard.enabled, onClipboard?(text) == true else { return false }
         lastSentText = text
-        onClipboard?(text)
+        return true
     }
 
     /// iOS ⌘V: the pasteboard goes to the remote clipboard, then the remote
     /// gets ⌘V. ⌘ is usually held already (its press came through).
     func pasteFromKeyboard() {
         guard capturing else { return }
-        if clipboard.enabled, let text = pasteboard.string { pasteToRemote(text) }
+        if clipboard.enabled, let text = pasteboard.string {
+            guard pasteToRemote(text) else { return }
+        }
         let v: [InputEvent] = [.key(usage: HIDUsage.v, down: true), .key(usage: HIDUsage.v, down: false)]
         if keys.isHeld(HIDUsage.leftGUI) || keys.isHeld(HIDUsage.rightGUI) {
             for event in v { onInput?(event) }

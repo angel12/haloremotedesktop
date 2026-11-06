@@ -4,13 +4,22 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, DatabaseName, OpenFlags, OptionalExtension};
 
 use crate::store::{migrate, MIGRATIONS};
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, META_HEADER};
 
 pub const SNAPSHOT_PREFIX: &str = "halo-snapshot-";
 const SNAPSHOT_SUFFIX: &str = ".sqlite";
 
 /// Tables each migration creates, indexed by schema version - 1.
-const SCHEMA_TABLES: &[&[&str]] = &[&["records", "outbox", "quarantine", "meta"]];
+const SCHEMA_TABLES: &[&[&str]] = &[&["records", "outbox", "quarantine", "meta"], &["inbox"]];
+
+#[derive(PartialEq)]
+struct BackupColumn {
+    name: String,
+    declared_type: String,
+    required: bool,
+    default: Option<String>,
+    primary_key: i64,
+}
 
 impl Store {
     /// Copies the whole database (already-encrypted records, including what is
@@ -58,14 +67,38 @@ impl Store {
         source: &Path,
         migrations: &[&str],
     ) -> Result<(), StoreError> {
+        let staged = Self::prepare_restore_with(source, migrations)?;
+        self.replace_from_prepared(&staged)
+    }
+
+    /// Validates, migrates and resets a private copy before touching the live store.
+    pub fn prepare_restore(source: &Path) -> Result<Self, StoreError> {
+        Self::prepare_restore_with(source, MIGRATIONS)
+    }
+
+    fn prepare_restore_with(source: &Path, migrations: &[&str]) -> Result<Self, StoreError> {
         check_backup_with(source, migrations)?;
-        self.conn.restore(
+        let mut staged = Self {
+            conn: Connection::open_in_memory()?,
+        };
+        staged.conn.restore(
             DatabaseName::Main,
             source,
             None::<fn(rusqlite::backup::Progress)>,
         )?;
-        migrate(&mut self.conn, migrations, None)?;
-        self.after_restore()
+        // Validate the copied bytes too, rather than trusting a previous path read.
+        validate_backup(&staged.conn, migrations)?;
+        migrate(&mut staged.conn, migrations, None)?;
+        staged.after_restore()?;
+        Ok(staged)
+    }
+
+    /// Replaces the live database with a prepared copy. Callers must discard caches
+    /// even on failure: an I/O error here is not a pre-mutation rejection.
+    pub fn replace_from_prepared(&mut self, staged: &Self) -> Result<(), StoreError> {
+        let backup = rusqlite::backup::Backup::new(&staged.conn, &mut self.conn)?;
+        backup.run_to_completion(128, std::time::Duration::from_millis(10), None)?;
+        Ok(())
     }
 
     /// Runs after a restore, once the schema is current. Sync extends this:
@@ -109,6 +142,11 @@ fn check_backup_with(source: &Path, migrations: &[&str]) -> Result<Vec<u8>, Stor
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(not_a_backup)?;
+    validate_backup(&conn, migrations)
+}
+
+fn validate_backup(conn: &Connection, migrations: &[&str]) -> Result<Vec<u8>, StoreError> {
+    let not_a_backup = |_| StoreError::NotABackup;
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(not_a_backup)?;
@@ -128,6 +166,8 @@ fn check_backup_with(source: &Path, migrations: &[&str]) -> Result<Vec<u8>, Stor
     if quick != "ok" {
         return Err(StoreError::NotABackup);
     }
+    let mut expected = Connection::open_in_memory()?;
+    migrate(&mut expected, &migrations[..version as usize], None)?;
     for table in SCHEMA_TABLES
         .iter()
         .take(version as usize)
@@ -143,11 +183,31 @@ fn check_backup_with(source: &Path, migrations: &[&str]) -> Result<Vec<u8>, Stor
         if !found {
             return Err(StoreError::NotABackup);
         }
+        let columns = |db: &Connection| -> rusqlite::Result<Vec<BackupColumn>> {
+            db.prepare(&format!("PRAGMA table_info({table})"))?
+                .query_map([], |row| {
+                    Ok(BackupColumn {
+                        name: row.get(1)?,
+                        declared_type: row.get(2)?,
+                        required: row.get(3)?,
+                        default: row.get(4)?,
+                        primary_key: row.get(5)?,
+                    })
+                })?
+                .collect()
+        };
+        let actual = columns(conn).map_err(not_a_backup)?;
+        for required in columns(&expected).map_err(not_a_backup)? {
+            if !actual.contains(&required) {
+                return Err(StoreError::NotABackup);
+            }
+        }
     }
+
     let header: Option<Vec<u8>> = conn
         .query_row(
-            "SELECT value FROM meta WHERE key = 'vault_header'",
-            [],
+            "SELECT value FROM meta WHERE key = ?1",
+            [META_HEADER],
             |r| r.get(0),
         )
         .optional()
@@ -229,6 +289,28 @@ mod tests {
     }
 
     #[test]
+    fn damaged_schema_and_reset_failure_preserve_live_data() {
+        for damage in [
+            "DROP TABLE inbox",
+            "ALTER TABLE inbox RENAME COLUMN seq TO missing",
+            "ALTER TABLE records RENAME COLUMN envelope TO missing",
+            "ALTER TABLE outbox RENAME COLUMN generation TO missing",
+            "CREATE TRIGGER reject_reset BEFORE DELETE ON inbox BEGIN SELECT RAISE(ABORT, 'injected'); END; INSERT INTO inbox VALUES (x'00','x',1,x'00',x'00',1)",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("backup.sqlite");
+            let mut source = Store::open(&path).unwrap();
+            source.meta_set("vault_header", b"header").unwrap();
+            source.conn.execute_batch(damage).unwrap();
+            drop(source);
+            let mut live = Store::open_in_memory().unwrap();
+            live.meta_set("marker", b"original").unwrap();
+            assert!(live.restore_from(&path).is_err(), "{damage}");
+            assert_eq!(live.meta_get("marker").unwrap(), Some(b"original".to_vec()), "{damage}");
+        }
+    }
+
+    #[test]
     fn snapshot_contains_records() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open_in_memory().unwrap();
@@ -242,7 +324,7 @@ mod tests {
 
     fn header_store() -> Store {
         let mut s = Store::open_in_memory().unwrap();
-        s.meta_set("vault_header", b"hdr").unwrap();
+        s.meta_set(META_HEADER, b"hdr").unwrap();
         s
     }
 
@@ -250,21 +332,21 @@ mod tests {
     fn copy_to_includes_wal_rows_and_header() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(&dir.path().join("a.sqlite")).unwrap();
-        s.meta_set("vault_header", b"hdr").unwrap();
+        s.meta_set(META_HEADER, b"hdr").unwrap();
         let r = row();
         s.put_local(&r, 1).unwrap();
         let out = dir.path().join("copy.sqlite");
         s.copy_to(&out).unwrap();
         let c = Store::open(&out).unwrap();
         assert_eq!(c.get(r.id).unwrap(), Some(r));
-        assert_eq!(c.meta_get("vault_header").unwrap(), Some(b"hdr".to_vec()));
+        assert_eq!(c.meta_get(META_HEADER).unwrap(), Some(b"hdr".to_vec()));
     }
 
     #[test]
     fn restore_from_replaces_rows() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = Store::open(&dir.path().join("a.sqlite")).unwrap();
-        a.meta_set("vault_header", b"hdr").unwrap();
+        a.meta_set(META_HEADER, b"hdr").unwrap();
         let r1 = row();
         a.put_local(&r1, 1).unwrap();
         let out = dir.path().join("copy.sqlite");
@@ -305,7 +387,7 @@ mod tests {
         let new = dir.path().join("new.sqlite");
         {
             let mut n = Store::open(&new).unwrap();
-            n.meta_set("vault_header", b"h").unwrap();
+            n.meta_set(META_HEADER, b"h").unwrap();
         }
         Connection::open(&new)
             .unwrap()
@@ -317,7 +399,7 @@ mod tests {
         ));
 
         assert_eq!(s.get(r.id).unwrap(), Some(r));
-        assert_eq!(s.meta_get("vault_header").unwrap(), Some(b"hdr".to_vec()));
+        assert_eq!(s.meta_get(META_HEADER).unwrap(), Some(b"hdr".to_vec()));
     }
 
     #[test]
@@ -423,7 +505,7 @@ mod tests {
         let good = dir.path().join("good.sqlite");
         {
             let mut s = Store::open(&good).unwrap();
-            s.meta_set("vault_header", b"h").unwrap();
+            s.meta_set(META_HEADER, b"h").unwrap();
             for i in 0..200 {
                 let mut r = row();
                 r.envelope = vec![i as u8; 2000];
@@ -458,7 +540,7 @@ mod tests {
     fn check_backup_leaves_no_sidecars() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(&dir.path().join("a.sqlite")).unwrap();
-        s.meta_set("vault_header", b"h").unwrap();
+        s.meta_set(META_HEADER, b"h").unwrap();
         let out = dir.path().join("out.sqlite");
         s.copy_to(&out).unwrap();
         let before = std::fs::read_dir(dir.path()).unwrap().count();
@@ -474,7 +556,7 @@ mod tests {
         let src = dir.path().join("v1.sqlite");
         {
             let mut s = Store::open(&src).unwrap();
-            s.meta_set("vault_header", b"h").unwrap();
+            s.meta_set(META_HEADER, b"h").unwrap();
         }
         // The restore hook needs the sync tables, so the extra migration comes after them.
         let newer = [
@@ -488,7 +570,7 @@ mod tests {
         live.conn
             .execute("INSERT INTO extra VALUES (1)", [])
             .unwrap();
-        assert_eq!(live.meta_get("vault_header").unwrap(), Some(b"h".to_vec()));
+        assert_eq!(live.meta_get(META_HEADER).unwrap(), Some(b"h".to_vec()));
     }
 
     #[test]
@@ -516,7 +598,7 @@ mod tests {
         let backup = dir.path().join("backup.sqlite");
         {
             let mut s = Store::open(&db).unwrap();
-            s.meta_set("vault_header", b"h").unwrap();
+            s.meta_set(META_HEADER, b"h").unwrap();
             s.meta_set(crate::sync_keys::PHASE, b"active").unwrap();
             s.snapshot_to(dir.path(), "x").unwrap();
             std::fs::rename(dir.path().join("halo-snapshot-x.sqlite"), &backup).unwrap();

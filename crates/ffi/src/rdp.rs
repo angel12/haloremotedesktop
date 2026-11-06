@@ -24,7 +24,7 @@ fn rdp_credential(c: &Credential) -> Option<hs::RdpCredential> {
             c.domain.as_deref().unwrap_or_default(),
             Zeroizing::new(password.expose().to_owned()),
         )),
-        CredentialSecret::SshKey { .. } => None,
+        CredentialSecret::SshKey { .. } | CredentialSecret::ApiToken { .. } => None,
     }
 }
 
@@ -93,14 +93,15 @@ fn vault_username(c: &hs::RdpCredential) -> String {
     }
 }
 
-/// The certificate pinned for `host:port`, if any (RDP and Proxmox share pins).
+/// The certificate pinned for `host:port`, if any (pins are scoped to the protocol).
 pub(crate) fn find_pin(
     core: &HaloCore,
     host: &str,
     port: u16,
+    protocol: Protocol,
 ) -> Result<Option<hs::PinnedCertInfo>, HaloError> {
     core.with_repo(|repo, now| {
-        repo.find_pinned_cert(host, port, now)
+        repo.find_pinned_cert(host, port, protocol, now)
             .map_err(HaloError::from_repo)
     })
     .map(|pin| {
@@ -153,7 +154,7 @@ impl hs::RdpEnvironment for RdpEnv {
     }
 
     fn pinned_cert(&self, host: &str, port: u16) -> Result<Option<hs::PinnedCertInfo>, EnvError> {
-        find_pin(&*self.core()?, host, port).map_err(env_error)
+        find_pin(&*self.core()?, host, port, Protocol::Rdp).map_err(env_error)
     }
 
     fn pin_cert(&self, host: &str, port: u16, cert: &hs::CertInfo) -> Result<(), EnvError> {

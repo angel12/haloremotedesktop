@@ -86,7 +86,7 @@ struct DraftCommit<Value: Equatable>: ViewModifier {
             .onAppear { draft = value }
             .onChange(of: value) { _, new in if !focused { draft = new } }
             .onChange(of: focused) { _, isFocused in if !isFocused { save() } }
-            .onSubmit(save)
+            .onSubmit { focused = false }
     }
 }
 

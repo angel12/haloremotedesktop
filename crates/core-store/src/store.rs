@@ -4,6 +4,9 @@ use rusqlite::{Connection, DatabaseName};
 
 use crate::StoreError;
 
+/// SQLite `meta` key for the serialized vault header; part of the persisted database format.
+pub const META_HEADER: &str = "vault_header";
+
 pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_sync.sql"),
@@ -28,8 +31,8 @@ impl Store {
     /// Fails with [`StoreError::TooNew`] if the database was written by a newer build.
     pub(crate) fn open_with(path: &Path, migrations: &[&str]) -> Result<Self, StoreError> {
         let mut conn = Connection::open(path)?;
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         let current = user_version(&conn)? as usize;
         let backup = if current > 0 && current < migrations.len() {
             let backup_path = path.with_extension(format!("pre-v{}.bak", migrations.len()));

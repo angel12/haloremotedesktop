@@ -297,6 +297,7 @@ fn offline_edits_on_both_devices_converge() {
                 secret: Some(SecretInput::Password {
                     password: "correct horse".into(),
                 }),
+                kind: None,
             },
         )
         .unwrap();
@@ -612,6 +613,11 @@ fn a_restored_backup_wins_over_newer_edits_and_waits_for_unlock() {
         .unwrap();
     std::fs::rename(mac.dir().join("halo-snapshot-backup.sqlite"), &backup).unwrap();
 
+    mac.sync.save_engine_state(b"old-cursor".to_vec()).unwrap();
+    phone
+        .core
+        .create_folder(None, "Cloud only".into(), Position::End)
+        .unwrap();
     // Later, the phone renames the folder and the Mac syncs it.
     phone
         .core
@@ -627,6 +633,15 @@ fn a_restored_backup_wins_over_newer_edits_and_waits_for_unlock() {
     mac.seen = 0;
 
     assert_eq!(mac.phase(), SyncPhase::AwaitingFirstFetch);
+    assert_eq!(mac.sync.load_engine_state().unwrap(), None);
+    assert_eq!(
+        mac.sync
+            .account_changed(Some("different-account".into()))
+            .unwrap(),
+        AccountCheck::Different
+    );
+    assert!(mac.sync.pending_changes(100).unwrap().is_empty());
+    mac.sync.account_changed(Some("acct-1".into())).unwrap();
     mac.fetch(&server);
     mac.sync.initial_fetch_done().unwrap();
     assert!(
@@ -637,6 +652,59 @@ fn a_restored_backup_wins_over_newer_edits_and_waits_for_unlock() {
     mac.sync_with(&mut server);
     phone.sync_with(&mut server);
     let id = Uuid::parse_str(&prod).unwrap();
+    assert!(mac.nodes().values().any(|node| node.name == "Cloud only"));
     assert_eq!(mac.nodes()[&id].name, "Prod", "the restored name wins");
     assert_eq!(phone.nodes(), mac.nodes());
+}
+
+#[test]
+fn token_schema_survives_sync_and_concurrent_edits() {
+    let mut server = Server::default();
+    let (mut mac, mut phone) = mac_and_phone(&mut server);
+    let id = mac
+        .core
+        .create_credential(CredentialInput {
+            name: "token".into(),
+            username: "halo@pve!test".into(),
+            domain: None,
+            secret: SecretInput::ApiToken {
+                secret: "secret".into(),
+            },
+        })
+        .unwrap();
+    mac.sync_with(&mut server);
+    phone.sync_with(&mut server);
+    assert_eq!(server.records[&id].0.schema, 4);
+    assert_eq!(mac.credentials(), phone.credentials());
+    for (device, name, username) in [
+        (&mac, Some("renamed".to_owned()), None),
+        (&phone, None, Some("other@pve!test".to_owned())),
+    ] {
+        device
+            .core
+            .update_credential(
+                id.clone(),
+                CredentialUpdate {
+                    name,
+                    username,
+                    domain: None,
+                    clear_domain: false,
+                    secret: None,
+                    kind: None,
+                },
+            )
+            .unwrap();
+    }
+    phone.sync_with(&mut server);
+    mac.sync_with(&mut server);
+    phone.sync_with(&mut server);
+    mac.sync_with(&mut server);
+    assert_eq!(server.records[&id].0.schema, 4);
+    assert_eq!(mac.credentials(), phone.credentials());
+    let credentials = mac.credentials();
+    let token = &credentials[&Uuid::parse_str(&id).unwrap()];
+    assert_eq!(token.name, "renamed");
+    assert_eq!(token.username, "other@pve!test");
+    assert!(matches!(&token.secret,
+        halo_core_model::CredentialSecret::ApiToken { secret } if secret.expose() == "secret"));
 }

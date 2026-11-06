@@ -27,6 +27,7 @@ zeroize.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 halo-core-vault = { workspace = true, features = ["test-support"] }
 halo-ssh-testserver.workspace = true
 halo-vnc-testserver.workspace = true

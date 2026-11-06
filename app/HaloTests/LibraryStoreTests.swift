@@ -9,6 +9,50 @@ final class LibraryStoreTests: XCTestCase {
         return (store, library)
     }
 
+    func testPublicKeyLoadingYieldsMainActorAndRejectsStaleResults() async throws {
+        for invalidation in 0..<3 {
+            let (store, library) = try await unlockedLibrary()
+            let started = expectation(description: "background derivation started")
+            let release = DispatchSemaphore(value: 0)
+            let task = Task {
+                try await library.sshPublicKey("test", load: {
+                    XCTAssertFalse(Thread.isMainThread)
+                    started.fulfill()
+                    XCTAssertEqual(release.wait(timeout: .now() + 5), .success,
+                                   "main actor could not invalidate a running derivation")
+                    return SshPublicKeyInfo(line: "public", fingerprint: "fingerprint", keyType: "ssh-ed25519")
+                })
+            }
+            await fulfillment(of: [started], timeout: 3)
+            // This main-actor code executes while derivation remains blocked.
+            switch invalidation {
+            case 0: library.apply(ChangeSet(nodes: [], structure: false, credentials: true, vault: false))
+            case 1: store.lock()
+            default: task.cancel()
+            }
+            release.signal()
+            do {
+                _ = try await task.value
+                XCTFail("stale/cancelled public key was published")
+            } catch is CancellationError {
+                // Expected: no stale value reaches PublicKeySection.
+            }
+        }
+    }
+
+    func testPublicKeyAsyncCallerLoadsRealKeyAndPropagatesErrors() async throws {
+        let (_, library) = try await unlockedLibrary()
+        let id = try XCTUnwrap(library.generateSshKey(name: "test", username: "user"))
+        let info = try await library.sshPublicKey(id)
+        XCTAssertTrue(info.line.hasPrefix("ssh-ed25519 "))
+        do {
+            _ = try await library.sshPublicKey("invalid")
+            XCTFail("expected invalid credential error")
+        } catch {
+            XCTAssertFalse(error is CancellationError)
+        }
+    }
+
     /// A Proxmox connection's guest is chosen and cleared through the library;
     /// without a token the picker is told so before anything is sent.
     func testAProxmoxGuestIsChosenAndListingNeedsAToken() async throws {

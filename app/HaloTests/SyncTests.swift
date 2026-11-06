@@ -4,6 +4,53 @@ import XCTest
 
 @MainActor
 final class SyncTests: XCTestCase {
+    func testFetchFailureRetainsBatchAndEveryLaterCheckpointUntilRecovery() throws {
+        enum Failure: Error { case storage }
+        let remote = CloudRecords.remote(from: CloudRecords.record(for: outgoing()))
+        for failDelete in [false, true] {
+            var queue = FetchPersistenceQueue(batches: [([remote], ["deleted"])], state: Data([1]))
+            var applied = 0
+            var deleted = 0
+            var checkpoints: [Data] = []
+            for checkpoint in [Data([2]), Data([3])] {
+                queue.state = checkpoint
+                XCTAssertThrowsError(try queue.retry(
+                    apply: { _ in if !failDelete { throw Failure.storage }; applied += 1 },
+                    delete: { _ in throw Failure.storage },
+                    checkpoint: { checkpoints.append($0) }
+                ))
+                XCTAssertEqual(queue.batches.count, 1)
+                XCTAssertTrue(checkpoints.isEmpty)
+            }
+            try queue.retry(
+                apply: { _ in applied += 1 }, delete: { _ in deleted += 1 },
+                checkpoint: { checkpoints.append($0) }
+            )
+            XCTAssertTrue(queue.batches.isEmpty)
+            XCTAssertNil(queue.state)
+            XCTAssertEqual(deleted, 1)
+            XCTAssertEqual(checkpoints, [Data([3])])
+            XCTAssertEqual(applied, failDelete ? 3 : 1)
+        }
+    }
+
+    func testDeleteFailurePolicyPreservesTransientRetryAndUnknownItemSuccess() {
+        XCTAssertEqual(CloudSyncDriver.deletePlan(for: .permissionFailure), .permanent)
+        XCTAssertEqual(CloudSyncDriver.deletePlan(for: .serverRejectedRequest), .permanent)
+        XCTAssertEqual(CloudSyncDriver.deletePlan(for: .networkFailure), .retry)
+        XCTAssertEqual(CloudSyncDriver.deletePlan(for: .operationCancelled), .retry)
+        XCTAssertEqual(CloudSyncDriver.deletePlan(for: .unknownItem), .acknowledge)
+    }
+
+    func testInvalidatedRestoreCallbacksCannotReadReplacementVault() {
+        let gate = RestoreCallbackGate()
+        var reads = 0
+        XCTAssertEqual(gate.withValid { reads += 1; return reads }, 1)
+        gate.invalidate()
+        XCTAssertNil(gate.withValid { reads += 1; return reads })
+        XCTAssertEqual(reads, 1)
+    }
+
     private func outgoing(version: Data? = nil) -> OutgoingRecord {
         OutgoingRecord(
             id: "0b7f0c3e-34b1-4a39-9a3e-1b1f6f0b2c11", recordType: "node", schema: 2,

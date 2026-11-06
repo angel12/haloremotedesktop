@@ -21,7 +21,7 @@ pub const RTYPE_KNOWN_HOST: &str = "known_host";
 pub const RTYPE_INSECURE_ACK: &str = "insecure_ack";
 pub const RTYPE_PINNED_CERT: &str = "pinned_cert";
 
-const META_HLC_LAST: &str = "hlc_last";
+pub(crate) const META_HLC_LAST: &str = "hlc_last";
 
 /// How a record type splits into merge units.
 pub fn rules_for(rtype: &str) -> &'static Rules {
@@ -47,6 +47,8 @@ fn load_clock(store: &mut Store) -> Result<Clock, StoreError> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
+    #[error(transparent)]
+    Clock(#[from] halo_core_sync::ClockExhausted),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -93,6 +95,7 @@ pub(crate) fn quarantine_reason(e: &RepoError) -> String {
             j.line(),
             j.column()
         ),
+        RepoError::Clock(_) => "clock exhausted".to_owned(),
         RepoError::Store(_) => "store".to_owned(),
         RepoError::WrongVaultKey => "wrong vault key".to_owned(),
     }
@@ -105,7 +108,7 @@ pub struct Repository {
     key_id: u32,
     /// True when the key was proven against the vault header (`VaultHeader::verify_key`).
     key_verified: bool,
-    clock: Clock,
+    pub(crate) clock: Clock,
 }
 
 impl Repository {
@@ -144,7 +147,7 @@ impl Repository {
 
     /// A clock reading for a local edit, persisted so it never repeats.
     pub fn tick(&mut self, now_ms: i64) -> Result<Hlc, RepoError> {
-        let at = self.clock.tick(now_ms);
+        let at = self.clock.tick(now_ms)?;
         self.store
             .meta_set(META_HLC_LAST, &serde_json::to_vec(&at)?)?;
         Ok(at)
@@ -312,25 +315,28 @@ impl Repository {
         Ok(certs)
     }
 
-    /// The certificate pinned for `(host, port)`, if any. `host` is normalized first.
+    /// The certificate pinned for `(host, port, protocol)`, if any. `host` is normalized first.
     pub fn find_pinned_cert(
         &mut self,
         host: &str,
         port: u16,
+        protocol: Protocol,
         now_ms: i64,
     ) -> Result<Option<PinnedCert>, RepoError> {
         Ok(self
             .load_pinned_certs(now_ms)?
             .into_iter()
-            .find(|c| c.matches(host, port)))
+            .find(|c| c.matches(host, port, protocol)))
     }
 
-    /// Pins a certificate for `(host, port)`, replacing any pinned there (the
+    /// Pins a certificate for `(host, port, protocol)`, replacing any pinned there (the
     /// record keeps its id, so sync sees an update, not a new record).
     pub fn pin_cert(&mut self, cert: PinnedCert, now_ms: i64) -> Result<PinnedCert, RepoError> {
         let mut record = cert;
         record.host = KnownHost::normalize_host(&record.host);
-        if let Some(existing) = self.find_pinned_cert(&record.host, record.port, now_ms)? {
+        if let Some(existing) =
+            self.find_pinned_cert(&record.host, record.port, record.protocol, now_ms)?
+        {
             record.id = existing.id;
         }
         self.put(record.id, RTYPE_PINNED_CERT, &record, now_ms)?;
@@ -359,6 +365,16 @@ impl Repository {
         now_ms: i64,
         id_of: fn(&T) -> Uuid,
     ) -> Result<(Vec<T>, LoadCounts), RepoError> {
+        self.load_rows_at_schema(rtype, now_ms, id_of, SCHEMA_VERSION)
+    }
+
+    fn load_rows_at_schema<T: DeserializeOwned>(
+        &mut self,
+        rtype: &str,
+        now_ms: i64,
+        id_of: fn(&T) -> Uuid,
+        max_schema: u32,
+    ) -> Result<(Vec<T>, LoadCounts), RepoError> {
         let mut counts = LoadCounts::default();
         let mut items = Vec::new();
         // Pass 1: classify every row without mutating the store.
@@ -369,7 +385,7 @@ impl Repository {
             if row.deleted {
                 continue;
             }
-            if row.schema > SCHEMA_VERSION {
+            if row.schema > max_schema {
                 counts.newer_schema += 1;
                 continue;
             }
@@ -433,14 +449,20 @@ impl Repository {
         Ok(())
     }
 
-    /// The schema a record needs: a computer with a Proxmox endpoint is 3 so
-    /// older apps keep it untouched; everything else is 2. A node this build
-    /// can't parse gets the newest, the safe side.
+    /// Select the schema before sealing: it is authenticated as part of the AAD.
     fn schema_for(rtype: &str, payload: &Payload) -> u32 {
-        if rtype != RTYPE_NODE {
-            return BASE_SCHEMA_VERSION;
+        match rtype {
+            RTYPE_NODE => Node::deserialize(&payload.r).map_or(SCHEMA_VERSION, |n| node_schema(&n)),
+            RTYPE_CREDENTIAL => {
+                Credential::deserialize(&payload.r).map_or(SCHEMA_VERSION, |c| match c.secret {
+                    halo_core_model::CredentialSecret::ApiToken { .. } => {
+                        halo_core_model::API_TOKEN_SCHEMA_VERSION
+                    }
+                    _ => BASE_SCHEMA_VERSION,
+                })
+            }
+            _ => BASE_SCHEMA_VERSION,
         }
-        Node::deserialize(&payload.r).map_or(SCHEMA_VERSION, |n| node_schema(&n))
     }
 
     /// Seals a payload as a row at the schema it needs (no version; the store keeps the old one).
@@ -742,7 +764,7 @@ mod tests {
         // A folder with Proxmox defaults is 3: an older app would drop the key on re-save.
         assert_eq!(schema(&r, folder.id), 3);
         assert_eq!(schema(&r, vnc.id), BASE_SCHEMA_VERSION);
-        assert_eq!(schema(&r, pve.id), SCHEMA_VERSION);
+        assert_eq!(schema(&r, pve.id), halo_core_model::PROXMOX_SCHEMA_VERSION);
     }
 
     #[test]
@@ -1021,6 +1043,59 @@ mod delete_and_credential_tests {
     }
 
     #[test]
+    fn token_schema_survives_edits_resealing_snapshots_and_old_readers() {
+        let mut r =
+            Repository::new_verified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
+        let mut c = cred("token");
+        c.secret = CredentialSecret::ApiToken {
+            secret: SecretText::new("secret"),
+        };
+        r.save_credential(&c, 1).unwrap();
+        c.name = "edited".into();
+        r.save_credential(&c, 2).unwrap();
+        let row = r.store().get(c.id).unwrap().unwrap();
+        assert_eq!(row.schema, 4);
+        assert_eq!(r.load_credentials(3).unwrap().credentials, vec![c.clone()]);
+        let payload = r.payload(&row).unwrap();
+        // Sync merges use the same sealing path.
+        let resealed = r.seal_payload(c.id, RTYPE_CREDENTIAL, &payload).unwrap();
+        assert_eq!(resealed.schema, 4);
+        assert_eq!(r.payload(&resealed).unwrap().r, payload.r);
+        let dir = tempfile::tempdir().unwrap();
+        let path = r
+            .store()
+            .snapshot_to(dir.path(), "20261105T000000Z")
+            .unwrap();
+        let backup = Store::open(&path).unwrap();
+        let restored = backup.get(c.id).unwrap().unwrap();
+        assert_eq!(restored.schema, row.schema);
+        assert_eq!(restored.envelope, row.envelope);
+        for old_schema in [2, 3] {
+            let (items, counts) = r
+                .load_rows_at_schema::<Credential>(RTYPE_CREDENTIAL, 4, |c| c.id, old_schema)
+                .unwrap();
+            assert!(items.is_empty());
+            assert_eq!(counts.newer_schema, 1);
+            assert_eq!(counts.quarantined, 0);
+            let preserved = r.store().get(c.id).unwrap().unwrap();
+            assert_eq!(preserved.schema, row.schema);
+            assert_eq!(preserved.envelope, row.envelope);
+        }
+        let mut wrong_aad = row;
+        wrong_aad.schema = 3;
+        assert!(matches!(
+            r.payload(&wrong_aad),
+            Err(RepoError::Vault(VaultError::Decrypt))
+        ));
+        // An explicit conversion back to password may use the old schema.
+        c.secret = CredentialSecret::Password {
+            password: SecretText::new("secret"),
+        };
+        r.save_credential(&c, 5).unwrap();
+        assert_eq!(r.store().get(c.id).unwrap().unwrap().schema, 2);
+    }
+
+    #[test]
     fn load_credentials_returns_live_credentials() {
         let mut r =
             Repository::new_verified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
@@ -1143,7 +1218,10 @@ mod pinned_cert_tests {
     #[test]
     fn pins_are_found_and_replaced_in_place() {
         let mut r = repo();
-        assert_eq!(r.find_pinned_cert("pc01", 3389, 1).unwrap(), None);
+        assert_eq!(
+            r.find_pinned_cert("pc01", 3389, Protocol::Rdp, 1).unwrap(),
+            None
+        );
         let first = r
             .pin_cert(
                 PinnedCert::new("PC01", 3389, Protocol::Rdp, "AA:01", "CN=pc01", 100, 1),
@@ -1151,10 +1229,13 @@ mod pinned_cert_tests {
             )
             .unwrap();
         assert_eq!(
-            r.find_pinned_cert("pc01", 3389, 2).unwrap(),
+            r.find_pinned_cert("pc01", 3389, Protocol::Rdp, 2).unwrap(),
             Some(first.clone())
         );
-        assert_eq!(r.find_pinned_cert("pc01", 3390, 2).unwrap(), None);
+        assert_eq!(
+            r.find_pinned_cert("pc01", 3390, Protocol::Rdp, 2).unwrap(),
+            None
+        );
         let renewed = r
             .pin_cert(
                 PinnedCert::new("pc01", 3389, Protocol::Rdp, "BB:02", "CN=pc01", 200, 3),
@@ -1166,5 +1247,34 @@ mod pinned_cert_tests {
         let row = r.store().get(first.id).unwrap().unwrap();
         assert_eq!(row.rtype, RTYPE_PINNED_CERT);
         assert!(!row.envelope.windows(4).any(|w| w == b"pc01"));
+    }
+    #[test]
+    fn pins_are_separate_by_protocol_and_normalize_old_hosts() {
+        let mut r = repo();
+        let mut old = PinnedCert::new("pc01", 8006, Protocol::Rdp, "AA", "", 100, 1);
+        old.host = "PC01.".into();
+        r.put(old.id, RTYPE_PINNED_CERT, &old, 1).unwrap();
+        let other = r
+            .pin_cert(
+                PinnedCert::new("pc01.", 8006, Protocol::Proxmox, "BB", "", 100, 2),
+                2,
+            )
+            .unwrap();
+        assert_ne!(old.id, other.id);
+        r.dedupe_trust(3).unwrap();
+        assert_eq!(
+            r.find_pinned_cert("pc01", 8006, Protocol::Rdp, 4)
+                .unwrap()
+                .unwrap()
+                .id,
+            old.id
+        );
+        assert_eq!(
+            r.find_pinned_cert("PC01.", 8006, Protocol::Proxmox, 4)
+                .unwrap()
+                .unwrap()
+                .id,
+            other.id
+        );
     }
 }

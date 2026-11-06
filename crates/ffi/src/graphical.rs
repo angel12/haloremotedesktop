@@ -180,8 +180,8 @@ impl GraphicalSession {
         self.handle.input(event.into());
     }
 
-    pub fn send_clipboard(&self, text: String) {
-        self.handle.send_clipboard(text);
+    pub fn send_clipboard(&self, text: String) -> bool {
+        self.handle.send_clipboard(text)
     }
 
     /// Asks the remote desktop for this size in pixels (if it supports it),
@@ -207,7 +207,7 @@ fn vnc_credential(c: &Credential) -> Option<VncCredential> {
             username: c.username.clone(),
             password: Zeroizing::new(password.expose().to_owned()),
         }),
-        CredentialSecret::SshKey { .. } => None,
+        CredentialSecret::SshKey { .. } | CredentialSecret::ApiToken { .. } => None,
     }
 }
 
@@ -721,7 +721,7 @@ mod tests {
         );
         let pin = core
             .with_repo(|repo, now| {
-                repo.find_pinned_cert("127.0.0.1", server.port(), now)
+                repo.find_pinned_cert("127.0.0.1", server.port(), Protocol::Rdp, now)
                     .map_err(HaloError::from_repo)
             })
             .unwrap()
