@@ -35,18 +35,18 @@ impl KnownHost {
         }
     }
 
-    /// Trims, lower-cases, and drops the brackets around an IPv6 literal.
+    /// Trims whitespace and a DNS trailing dot, lower-cases, and unbrackets IPv6.
     pub fn normalize_host(host: &str) -> String {
         let h = host.trim();
         let h = h
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(h);
-        h.to_ascii_lowercase()
+        h.trim_end_matches('.').to_ascii_lowercase()
     }
 
     pub fn matches(&self, host: &str, port: u16) -> bool {
-        self.port == port && self.host == Self::normalize_host(host)
+        self.port == port && Self::normalize_host(&self.host) == Self::normalize_host(host)
     }
 }
 
@@ -92,11 +92,13 @@ impl InsecureAck {
     }
 
     pub fn matches(&self, host: &str, port: u16, kind: InsecureKind) -> bool {
-        self.port == port && self.kind == kind && self.host == KnownHost::normalize_host(host)
+        self.port == port
+            && self.kind == kind
+            && KnownHost::normalize_host(&self.host) == KnownHost::normalize_host(host)
     }
 }
 
-/// A server's TLS certificate the user has trusted (RDP), keyed by `(host, port)`.
+/// A server's TLS certificate the user has trusted, keyed by `(host, port, protocol)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedCert {
     pub id: Uuid,
@@ -135,8 +137,10 @@ impl PinnedCert {
         }
     }
 
-    pub fn matches(&self, host: &str, port: u16) -> bool {
-        self.port == port && self.host == KnownHost::normalize_host(host)
+    pub fn matches(&self, host: &str, port: u16, protocol: Protocol) -> bool {
+        self.protocol == protocol
+            && self.port == port
+            && KnownHost::normalize_host(&self.host) == KnownHost::normalize_host(host)
     }
 }
 
@@ -193,8 +197,8 @@ mod tests {
     fn pinned_certs_match_on_normalized_host_and_port() {
         let c = PinnedCert::new(" PC01 ", 3389, Protocol::Rdp, "AB:CD", "CN=pc01", 9, 1);
         assert_eq!(c.host, "pc01");
-        assert!(c.matches("pc01", 3389));
-        assert!(!c.matches("pc01", 3390));
+        assert!(c.matches("pc01", 3389, Protocol::Rdp));
+        assert!(!c.matches("pc01", 3390, Protocol::Rdp));
         let json = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<PinnedCert>(&json).unwrap(), c);
     }

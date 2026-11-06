@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
 use crate::records::{to_record, RECORD_COLUMNS};
-use crate::{RecordRow, Store, StoreError};
+use crate::{RecordRow, Store, StoreError, META_HEADER};
 
 /// Whether a local header edit must be uploaded to the sync backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,7 +482,7 @@ impl Store {
         upload: HeaderUpload,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        apply_meta(&tx, &[("vault_header", Some(header))])?;
+        apply_meta(&tx, &[(META_HEADER, Some(header))])?;
         if upload == HeaderUpload::Queue {
             let generation = next_seq(&tx)?;
             apply_meta(

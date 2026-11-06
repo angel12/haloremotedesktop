@@ -1,5 +1,5 @@
 use halo_core_model::Node;
-use halo_core_store::{Repository, Store};
+use halo_core_store::{Repository, Store, META_HEADER};
 use halo_core_vault::VaultKey;
 use rusqlite::Connection;
 
@@ -24,7 +24,7 @@ fn reseal_replacement_failure_rolls_back_and_retry_counts_skipped() {
         }
         repo.store_mut().put_local(&unreadable, 1000).unwrap();
         repo.store_mut()
-            .meta_set("vault_header", b"old-header")
+            .meta_set(META_HEADER, b"old-header")
             .unwrap();
         repo.store_mut()
             .meta_set(halo_core_store::sync_keys::RESTAMP_PENDING, b"1")
@@ -40,7 +40,7 @@ fn reseal_replacement_failure_rolls_back_and_retry_counts_skipped() {
         let db = Connection::open(&path).unwrap();
         db.execute_batch("CREATE TRIGGER fail_replacement BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT, 'injected replacement failure'); END;").unwrap();
         let meta: &[(&str, Option<&[u8]>)] = if copy {
-            &[("vault_header", Some(b"new-header"))]
+            &[(META_HEADER, Some(b"new-header"))]
         } else {
             &[(halo_core_store::sync_keys::RESTAMP_PENDING, None)]
         };
@@ -54,7 +54,7 @@ fn reseal_replacement_failure_rolls_back_and_retry_counts_skipped() {
         assert!(repo.store().outbox_entry(bad.id).unwrap().is_some());
         assert_eq!(repo.store().quarantine_count().unwrap(), 0);
         assert_eq!(
-            repo.store().meta_get("vault_header").unwrap().unwrap(),
+            repo.store().meta_get(META_HEADER).unwrap().unwrap(),
             b"old-header"
         );
         drop(repo);
@@ -161,7 +161,7 @@ fn reset_and_header_edit_rollback_all_tables() {
         keys::ENGINE_STATE,
         keys::REMOTE_HEADER,
         keys::HEADER_VERSION,
-        "vault_header",
+        META_HEADER,
     ] {
         store.meta_set(key, b"original").unwrap();
     }
@@ -194,7 +194,7 @@ fn reset_and_header_edit_rollback_all_tables() {
     store
         .replace_vault_header(b"new", halo_core_store::HeaderUpload::Queue)
         .unwrap();
-    assert_eq!(store.meta_get("vault_header").unwrap().unwrap(), b"new");
+    assert_eq!(store.meta_get(META_HEADER).unwrap().unwrap(), b"new");
     assert_eq!(
         store.meta_get(keys::HEADER_DIRTY).unwrap().unwrap().len(),
         8

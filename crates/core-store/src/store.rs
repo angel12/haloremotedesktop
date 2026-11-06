@@ -4,6 +4,9 @@ use rusqlite::{Connection, DatabaseName};
 
 use crate::StoreError;
 
+/// SQLite `meta` key for the serialized vault header; part of the persisted database format.
+pub const META_HEADER: &str = "vault_header";
+
 pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_sync.sql"),

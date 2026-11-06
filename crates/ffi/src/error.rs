@@ -113,6 +113,7 @@ impl HaloError {
             ),
             VaultError::EmptyPassphrase => (K::WeakPassphrase, "Enter a passphrase.", true),
             VaultError::WeakKdf => (K::WeakKdf, "Key derivation settings are too weak.", false),
+            VaultError::RecordTypeTooLong => (K::Invalid, "Record type is too long.", false),
             VaultError::Malformed
             | VaultError::Decrypt
             | VaultError::UnsupportedVersion(_)

@@ -394,6 +394,11 @@ impl Handshake {
         mut self,
         credential: Option<&RdpCredential>,
     ) -> Result<Connected, RdpError> {
+        if self.params.nla && !self.uses_nla() {
+            return Err(RdpError::Unsupported(
+                "This computer did not offer Network Level Authentication.".into(),
+            ));
+        }
         if let Some(c) = credential {
             self.connector.config.credentials = Credentials::UsernamePassword {
                 username: c.username.clone(),

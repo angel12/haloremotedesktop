@@ -184,6 +184,8 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
             Ok(()) => return Ok(cert.sha256),
             Err(kind) => kind,
         };
+        // A CA-authorized renewal supersedes an old manual pin for this attempt.
+        // Keep the manual pin unchanged; subsequent requests bind to the new fingerprint.
         let trusted_by_system = tls::check_system_trust(&presented, &target.host).await;
         if trusted_by_system && cert.name_matches {
             self.accepted = Some((server_of(target), cert.clone()));

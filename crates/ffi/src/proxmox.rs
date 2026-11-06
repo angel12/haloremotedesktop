@@ -19,7 +19,7 @@ use halo_session as hs;
 use halo_session::{EnvError, SaveOffer};
 use uuid::Uuid;
 
-use crate::error::HaloError;
+use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{ChangeSet, HaloCore};
 use crate::inspector::GuestKindRecord;
 use crate::rdp::{find_pin, store_pin};
@@ -81,6 +81,10 @@ pub struct ServerCertificate {
 /// the app answers each case itself and calls again.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum ProxmoxListError {
+    #[error("The vault is locked.")]
+    Locked,
+    #[error("That item no longer exists.")]
+    NotFound,
     /// The connection has no API token to list with.
     #[error("There is no API token for this server.")]
     NoGuestToken,
@@ -113,7 +117,11 @@ fn other(message: impl Into<String>) -> ProxmoxListError {
 
 impl From<HaloError> for ProxmoxListError {
     fn from(e: HaloError) -> Self {
-        other(e.to_string())
+        match e.kind() {
+            ErrorKind::Locked => Self::Locked,
+            ErrorKind::NotFound => Self::NotFound,
+            _ => other(e.to_string()),
+        }
     }
 }
 
@@ -194,7 +202,7 @@ impl hs::ProxmoxEnvironment for ProxmoxEnv {
     }
 
     fn pinned_cert(&self, host: &str, port: u16) -> Result<Option<hs::PinnedCertInfo>, EnvError> {
-        find_pin(&*self.core()?, host, port).map_err(env_error)
+        find_pin(&*self.core()?, host, port, Protocol::Proxmox).map_err(env_error)
     }
 
     fn pin_cert(&self, host: &str, port: u16, cert: &hs::CertInfo) -> Result<(), EnvError> {
@@ -307,8 +315,10 @@ async fn list_guests(
     // The session's order: a pin match goes ahead; so does a certificate the
     // system trusts for this name; otherwise a different pin is a change, and
     // no pin is an untrusted certificate.
-    let pin = find_pin(&core, &host, port)?;
+    let pin = find_pin(&core, &host, port, Protocol::Proxmox)?;
     if !matches!(&pin, Some(pin) if pin.sha256 == cert.sha256) {
+        // A CA-authorized renewal supersedes an old manual pin for this attempt.
+        // Keep the manual pin unchanged; subsequent requests bind to the new fingerprint.
         let trusted_by_system = tls::check_system_trust(&presented, &host).await;
         if !(trusted_by_system && cert.name_matches) {
             let mut certificate = details(&host, port, &cert);
@@ -354,6 +364,8 @@ impl HaloCore {
         sha256: String,
     ) -> Result<(), HaloError> {
         let target = resolve_server(self, &endpoint_id).map_err(|e| match e {
+            ProxmoxListError::Locked => HaloError::locked(),
+            ProxmoxListError::NotFound => HaloError::not_found(),
             ProxmoxListError::Other { message } => HaloError::invalid(&message),
             e => HaloError::invalid(&e.to_string()),
         })?;
@@ -495,7 +507,7 @@ mod tests {
         assert_eq!(err.kind(), crate::error::ErrorKind::Invalid);
         assert!(core
             .with_repo(|repo, now| repo
-                .find_pinned_cert("127.0.0.1", server.port(), now)
+                .find_pinned_cert("127.0.0.1", server.port(), Protocol::Proxmox, now)
                 .map_err(HaloError::from_repo))
             .unwrap()
             .is_none());
@@ -674,7 +686,7 @@ mod tests {
             .then_some(())
         })
         .await;
-        let pin = find_pin(&core, "127.0.0.1", server.port())
+        let pin = find_pin(&core, "127.0.0.1", server.port(), Protocol::Proxmox)
             .unwrap()
             .unwrap();
         assert_eq!(pin.sha256, server.certificate_fingerprint());
@@ -753,5 +765,37 @@ mod tests {
         })
         .unwrap();
         s.close();
+    }
+    #[tokio::test]
+    async fn locked_and_missing_endpoints_keep_actionable_errors() {
+        let (_d, core) = unlocked_test_core();
+        let missing = Uuid::new_v4().to_string();
+        assert_eq!(
+            core.clone()
+                .list_proxmox_guests(missing.clone())
+                .await
+                .unwrap_err(),
+            ProxmoxListError::NotFound
+        );
+        assert_eq!(
+            core.trust_proxmox_certificate(missing.clone(), "AA".into())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        core.lock();
+        assert_eq!(
+            core.clone()
+                .list_proxmox_guests(missing.clone())
+                .await
+                .unwrap_err(),
+            ProxmoxListError::Locked
+        );
+        assert_eq!(
+            core.trust_proxmox_certificate(missing, "AA".into())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Locked
+        );
     }
 }
