@@ -79,6 +79,14 @@ async fn a_recording_of_the_test_server_passes_the_fixture_checks() {
         assert!(!info.contains(secret), "{secret} is still in info.json");
     }
     assert!(info.contains("\"4.82\""));
+    // The kernel's release is kept; the other files keep what the parsers read.
+    assert!(info.contains("5.10.160"));
+    assert!(!info.contains("Test KVM"));
+    let media = std::fs::read_to_string(dir.0.join("media-event.json")).unwrap();
+    assert!(media.contains("42E01F"));
+    let streamer = std::fs::read_to_string(dir.0.join("streamer-event.json")).unwrap();
+    assert!(streamer.contains("\"online\": true"));
+    assert!(streamer.contains("320") && streamer.contains("240"));
 
     common::check_all(&dir.0);
 }

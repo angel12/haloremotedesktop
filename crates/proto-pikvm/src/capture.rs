@@ -1,7 +1,9 @@
 //! Recording helpers (feature `capture`): raw WebSocket frames, the redaction
-//! of `/api/info`, and the video file with its index. The fixtures keep kvmd's
-//! keys, types and structure but no host name, serial number, address or user
-//! name.
+//! of the captured JSON, and the video file with its index. The JSON fixtures
+//! are redacted by an allowlist: only the paths listed in `INFO`, `MEDIA` and
+//! `STREAMER` keep their values, and every other string, number and object key
+//! becomes `<redacted>`, so nothing that names the device, its network or its
+//! users can get through by being unexpected.
 
 use std::path::Path;
 use std::time::Duration;
@@ -17,64 +19,196 @@ use crate::media::{self, parse_media_info, MediaIn};
 use crate::socket::{to_error, upgrade, Ws};
 use crate::{AuthToken, Kvm, PiKvmError};
 
-/// What a secret is replaced with.
+/// What a redacted string, number or object key is replaced with.
 pub const REDACTED: &str = "<redacted>";
 
-/// Words in a key name (split at `_`, `-` and `.`) that make its values secret.
-const SECRET_WORDS: [&str; 12] = [
-    "host", "hostname", "serial", "mac", "ip", "ipv4", "ipv6", "addr", "address", "user", "users",
-    "username",
-];
+/// How a path in a JSON document is treated. Paths are dotted object keys;
+/// arrays don't appear in them (an array's items share its path).
+#[derive(Debug, Clone, Copy)]
+struct Allowlist {
+    /// Strings and numbers kept as they are.
+    values: &'static [&'static str],
+    /// Objects whose direct children are all kept (keys and scalar values):
+    /// for fixed feature flags, never for anything a device names itself.
+    flags: &'static [&'static str],
+    /// Keys kept to show that they are there; everything inside is redacted.
+    present: &'static [&'static str],
+}
+
+/// `GET /api/info` (kvmd 4.82): the version numbers the driver and the
+/// fixtures care about, and nothing that names the device or its network.
+/// The kernel's `node` (its host name) is deliberately not listed.
+const INFO: Allowlist = Allowlist {
+    values: &[
+        "ok",
+        "result.system.kvmd.version",
+        "result.system.kernel.system",
+        "result.system.kernel.release",
+        "result.system.kernel.version",
+        "result.system.kernel.machine",
+        "result.system.streamer.app",
+        "result.system.streamer.version",
+        "result.system.streamer.resolution.width",
+        "result.system.streamer.resolution.height",
+    ],
+    flags: &["result.system.streamer.features"],
+    present: &[],
+};
+
+/// The first message of `/api/media/ws`: whether H.264 and JPEG are offered
+/// and the H.264 profile.
+const MEDIA: Allowlist = Allowlist {
+    values: &["event_type", "event.video.h264.profile_level_id"],
+    flags: &[],
+    present: &["event.video.h264", "event.video.jpeg"],
+};
+
+/// The first `streamer` event of `/api/ws`: whether the source is online, its
+/// size and the encoder's and frame rates' numbers; not the instance id.
+const STREAMER: Allowlist = Allowlist {
+    values: &[
+        "event_type",
+        "event.streamer.source.online",
+        "event.streamer.source.resolution.width",
+        "event.streamer.source.resolution.height",
+        "event.streamer.source.captured_fps",
+        "event.streamer.source.desired_fps",
+        "event.streamer.encoder.type",
+        "event.streamer.encoder.quality",
+        "event.streamer.h264.bitrate",
+        "event.streamer.h264.gop",
+        "event.streamer.h264.fps",
+    ],
+    flags: &["event.features"],
+    present: &[],
+};
 
 /// Redacts a `/api/info` reply and pretty-prints it. `None` if the body isn't
 /// JSON. Applying it to its own output changes nothing.
 pub fn redact_info(body: &[u8]) -> Option<String> {
-    let mut value: Value = serde_json::from_slice(body).ok()?;
-    walk(&mut value, false);
-    serde_json::to_string_pretty(&value).ok().map(|t| t + "\n")
+    INFO.redact(body)
 }
 
-fn secret_key(key: &str) -> bool {
-    key.to_ascii_lowercase()
-        .split(['_', '-', '.'])
-        .any(|word| SECRET_WORDS.contains(&word))
+/// Redacts the first message of `/api/media/ws`; see [`redact_info`].
+pub fn redact_media_event(body: &[u8]) -> Option<String> {
+    MEDIA.redact(body)
 }
 
-fn walk(value: &mut Value, secret: bool) {
-    match value {
-        Value::Object(map) => {
-            for (key, v) in map.iter_mut() {
-                walk(v, secret || secret_key(key));
-            }
+/// Redacts a `streamer` event of `/api/ws`; see [`redact_info`].
+pub fn redact_streamer_event(body: &[u8]) -> Option<String> {
+    STREAMER.redact(body)
+}
+
+/// Whether `key` is a name an earlier redaction made.
+fn is_placeholder(key: &str) -> bool {
+    key == REDACTED
+        || key
+            .strip_prefix("<redacted-")
+            .and_then(|rest| rest.strip_suffix('>'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The name a hidden key gets: `<redacted>`, then `<redacted-1>` and so on,
+/// in the order the keys come. A key an earlier redaction renamed keeps its name.
+fn hidden_name(map: &serde_json::Map<String, Value>, key: String, count: &mut usize) -> String {
+    if is_placeholder(&key) {
+        return key;
+    }
+    loop {
+        let name = if *count == 0 {
+            REDACTED.to_owned()
+        } else {
+            format!("<redacted-{count}>")
+        };
+        *count += 1;
+        if !map.contains_key(&name) {
+            return name;
         }
-        Value::Array(items) => items.iter_mut().for_each(|v| walk(v, secret)),
-        Value::String(s) if secret || looks_like_address(s) => *s = REDACTED.into(),
-        _ => {}
     }
 }
 
-/// Whether any word of `s` is a MAC address or an IPv4 address.
-fn looks_like_address(s: &str) -> bool {
-    s.split_whitespace().any(|word| {
-        let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        is_mac(word) || is_ipv4(word)
-    })
+impl Allowlist {
+    fn redact(&self, body: &[u8]) -> Option<String> {
+        let mut value: Value = serde_json::from_slice(body).ok()?;
+        self.walk(&mut value, &mut Vec::new());
+        serde_json::to_string_pretty(&value).ok().map(|t| t + "\n")
+    }
+
+    fn is(list: &[&str], path: &[String]) -> bool {
+        list.iter()
+            .any(|p| p.split('.').eq(path.iter().map(String::as_str)))
+    }
+
+    /// Whether a scalar at `path` may stay.
+    fn keeps_value(&self, path: &[String]) -> bool {
+        Self::is(self.values, path)
+            || path
+                .split_last()
+                .is_some_and(|(_, parent)| Self::is(self.flags, parent))
+    }
+
+    /// Whether a key at `path` is part of the structure that is kept.
+    fn keeps_key(&self, path: &[String]) -> bool {
+        let prefix_of = |p: &&str| {
+            let mut parts = p.split('.');
+            path.iter().all(|k| parts.next() == Some(k.as_str()))
+        };
+        self.keeps_value(path)
+            || Self::is(self.flags, path)
+            || Self::is(self.present, path)
+            || self
+                .values
+                .iter()
+                .chain(self.flags)
+                .chain(self.present)
+                .any(prefix_of)
+    }
+
+    fn walk(&self, value: &mut Value, path: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                let old = std::mem::take(map);
+                let mut hidden = 0;
+                for (key, mut child) in old {
+                    path.push(key.clone());
+                    let kept = self.keeps_key(path);
+                    if kept {
+                        self.walk(&mut child, path);
+                        map.insert(key, child);
+                    } else {
+                        scrub(&mut child);
+                        let name = hidden_name(map, key, &mut hidden);
+                        map.insert(name, child);
+                    }
+                    path.pop();
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| self.walk(v, path)),
+            Value::String(_) | Value::Number(_) if !self.keeps_value(path) => {
+                *value = Value::String(REDACTED.into());
+            }
+            _ => {}
+        }
+    }
 }
 
-fn is_mac(word: &str) -> bool {
-    let groups: Vec<&str> = word.split([':', '-']).collect();
-    groups.len() == 6
-        && groups
-            .iter()
-            .all(|g| g.len() == 2 && g.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
-fn is_ipv4(word: &str) -> bool {
-    let parts: Vec<&str> = word.split('.').collect();
-    parts.len() == 4
-        && parts
-            .iter()
-            .all(|p| (1..=3).contains(&p.len()) && p.chars().all(|c| c.is_ascii_digit()))
+/// Replaces everything in `value` but booleans, nulls and the shape of arrays
+/// and objects; object keys become `<redacted>`, `<redacted-1>` and so on.
+fn scrub(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            let mut hidden = 0;
+            for (key, mut child) in old {
+                scrub(&mut child);
+                let name = hidden_name(map, key, &mut hidden);
+                map.insert(name, child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub),
+        Value::String(_) | Value::Number(_) => *value = Value::String(REDACTED.into()),
+        _ => {}
+    }
 }
 
 /// A message of a raw socket.
@@ -270,6 +404,8 @@ async fn record_signed_in(
             None => return Err("no streamer event within 10 s".into()),
         }
     };
+    let streamer =
+        redact_streamer_event(streamer.as_bytes()).ok_or("the streamer event isn't JSON")?;
     write("streamer-event.json", streamer.as_bytes())?;
     control.close().await;
 
@@ -297,6 +433,7 @@ async fn record_signed_in(
         "profile_level_id: {}",
         info.profile_level_id.as_deref().unwrap_or("none")
     );
+    let offer = redact_media_event(offer.as_bytes()).ok_or("the media event isn't JSON")?;
     write("media-event.json", offer.as_bytes())?;
 
     media
@@ -390,55 +527,171 @@ fn is_streamer_event(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn redacted(json: &str) -> Value {
         serde_json::from_str(&redact_info(json.as_bytes()).unwrap()).unwrap()
     }
 
+    /// The whole text of `value`, to look for something that must not be there.
+    fn text(value: &Value) -> String {
+        value.to_string()
+    }
+
     #[test]
-    fn names_serials_addresses_and_users_are_replaced() {
+    fn the_version_and_kernel_survive_and_the_host_name_does_not() {
         let out = redacted(
             r#"{"ok":true,"result":{
                 "meta":{"server":{"host":"glkvm-1234"}},
-                "hw":{"platform":{"serial":"ABC123","type":"v2"}},
-                "network":{"mac_address":"aa:bb:cc:dd:ee:ff","ipv4":["10.99.1.149"],"dns":"gateway 192.168.1.1"},
-                "auth":{"users":["root","me"]},
-                "system":{"kvmd":{"version":"4.82"},"kernel":{"release":"5.10.160"}}}}"#,
+                "system":{"kvmd":{"version":"4.82"},
+                  "kernel":{"system":"Linux","node":"glkvm-1234","release":"5.10.160","machine":"armv7l"},
+                  "streamer":{"app":"ustreamer","features":{"h264":true},"instance":"abc"}}}}"#,
         );
         let r = &out["result"];
-        assert_eq!(r["meta"]["server"]["host"], REDACTED);
-        assert_eq!(r["hw"]["platform"]["serial"], REDACTED);
-        assert_eq!(r["hw"]["platform"]["type"], "v2");
-        assert_eq!(r["network"]["mac_address"], REDACTED);
-        assert_eq!(r["network"]["ipv4"][0], REDACTED);
-        assert_eq!(r["network"]["dns"], REDACTED);
-        assert_eq!(r["auth"]["users"], serde_json::json!([REDACTED, REDACTED]));
-        // What the fixture is for stays.
+        assert_eq!(out["ok"], true);
         assert_eq!(r["system"]["kvmd"]["version"], "4.82");
         assert_eq!(r["system"]["kernel"]["release"], "5.10.160");
-        assert_eq!(out["ok"], true);
+        assert_eq!(r["system"]["kernel"]["machine"], "armv7l");
+        assert_eq!(r["system"]["streamer"]["features"]["h264"], true);
+        assert!(!text(&out).contains("glkvm-1234"));
+        assert!(!text(&out).contains("abc"));
+        assert_eq!(r["system"]["kernel"]["node"], Value::Null);
     }
 
     #[test]
-    fn a_secret_key_keeps_non_strings_and_redaction_repeats_safely() {
-        let once = redact_info(br#"{"host":{"port":443,"name":"x"},"ip":null}"#).unwrap();
-        let value: Value = serde_json::from_str(&once).unwrap();
-        assert_eq!(value["host"]["port"], 443);
-        assert_eq!(value["host"]["name"], REDACTED);
-        assert_eq!(redact_info(once.as_bytes()).unwrap(), once);
+    fn every_kind_of_identifier_is_redacted_wherever_it_sits() {
+        let out = redacted(
+            r#"{"ok":true,"result":{
+                "dns":"fe80::1",
+                "upstream":"10.99.1.1:8080",
+                "link":"https://glkvm.home.arpa/path",
+                "name":"glkvm-1234.example.com",
+                "macAddress":"aa:bb:cc:dd:ee:ff",
+                "sn":"S1","uuid":"123e4567-e89b","device_id":"D-9","cpu_id":"C",
+                "login":"root","owner":"me",
+                "serial_number":123456789,
+                "users":{"root":{"uid":0},"bob":true},
+                "10.99.1.149":{"role":"gateway"},
+                "list":[{"hostname":"x"},"y",7]}}"#,
+        );
+        let all = text(&out);
+        for leak in [
+            "fe80",
+            "10.99.1",
+            "8080",
+            "glkvm",
+            "example.com",
+            "aa:bb",
+            "S1",
+            "123e4567",
+            "D-9",
+            "root",
+            "bob",
+            "me\"",
+            "123456789",
+            "gateway",
+            "hostname",
+            "\"y\"",
+        ] {
+            assert!(!all.contains(leak), "{leak} leaked: {all}");
+        }
+        // Booleans, nulls and the shape stay.
+        assert!(out["result"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| k.starts_with("<redacted")));
+        let users = out["result"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|v| v.is_object())
+            .count();
+        assert_eq!(users, 2);
+        assert!(all.contains("true"));
     }
 
     #[test]
-    fn words_that_only_contain_a_secret_word_are_kept() {
-        let out = redacted(r#"{"description":"x","pipeline":"y","machine":"z"}"#);
-        assert_eq!(out["description"], "x");
-        assert_eq!(out["pipeline"], "y");
-        assert_eq!(out["machine"], "z");
+    fn hidden_keys_are_numbered_in_order_and_kept_apart() {
+        let out = redacted(r#"{"result":{"a":"1","b":"2","c":"3"}}"#);
+        let keys: Vec<&String> = out["result"].as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.contains(&&"<redacted>".to_owned()));
+        assert!(keys.contains(&&"<redacted-1>".to_owned()));
+        assert!(keys.contains(&&"<redacted-2>".to_owned()));
+    }
+
+    #[test]
+    fn redaction_repeats_safely() {
+        let first = redact_info(
+            br#"{"ok":true,"result":{"system":{"kvmd":{"version":"4.82"}},
+               "a":{"x":1,"y":[{"z":"q"}]},"b":"1.2.3.4","c":null,"d":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(redact_info(first.as_bytes()).unwrap(), first);
+        let media = redact_media_event(br#"{"event_type":"media","event":{"video":{"h264":{"profile_level_id":"42E01F","x":"y"},"jpeg":{"a":1}}}}"#).unwrap();
+        assert_eq!(redact_media_event(media.as_bytes()).unwrap(), media);
+        let streamer = redact_streamer_event(br#"{"event_type":"streamer","event":{"streamer":{"instance_id":"i","source":{"online":true}}}}"#).unwrap();
+        assert_eq!(
+            redact_streamer_event(streamer.as_bytes()).unwrap(),
+            streamer
+        );
     }
 
     #[test]
     fn a_body_that_isnt_json_is_refused() {
         assert_eq!(redact_info(b"<html>"), None);
+        assert_eq!(redact_media_event(b""), None);
+        assert_eq!(redact_streamer_event(b"x"), None);
+    }
+
+    #[test]
+    fn the_media_event_keeps_exactly_its_fields() {
+        let out = redact_media_event(
+            br#"{"event_type":"media","event":{"video":{
+                "h264":{"profile_level_id":"42E01F","host":"kvm.home.arpa"},
+                "jpeg":{"quality":80,"origin":"10.0.0.2"}},"server":"kvm.home.arpa"}}"#,
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["event_type"], "media");
+        assert_eq!(out["event"]["video"]["h264"]["profile_level_id"], "42E01F");
+        assert!(out["event"]["video"]["jpeg"].is_object());
+        assert!(!text(&out).contains("kvm.home.arpa"));
+        assert!(!text(&out).contains("10.0.0.2"));
+        assert!(!text(&out).contains("80"));
+        assert_eq!(out["event"]["video"]["h264"].as_object().unwrap().len(), 2);
+        assert_eq!(out["event"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_streamer_event_keeps_exactly_its_fields() {
+        let out = redact_streamer_event(
+            br#"{"event_type":"streamer","event":{
+                "features":{"h264":true},
+                "streamer":{"instance_id":"abc-123","encoder":{"type":"M2M-VIDEO","quality":80},
+                  "h264":{"bitrate":5000,"gop":30,"fps":60},
+                  "source":{"online":true,"captured_fps":59,"desired_fps":60,
+                    "resolution":{"width":1920,"height":1080}},
+                  "stream":{"clients":2,"clients_stat":{"203.0.113.9":{"fps":1}}}}}}"#,
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&out).unwrap();
+        let s = &out["event"]["streamer"];
+        assert_eq!(out["event_type"], "streamer");
+        assert_eq!(s["source"]["online"], true);
+        assert_eq!(s["source"]["resolution"]["width"], 1920);
+        assert_eq!(s["source"]["resolution"]["height"], 1080);
+        assert_eq!(s["source"]["captured_fps"], 59);
+        assert_eq!(s["encoder"]["type"], "M2M-VIDEO");
+        assert_eq!(s["h264"]["gop"], 30);
+        assert_eq!(out["event"]["features"]["h264"], true);
+        let all = text(&out);
+        for leak in ["abc-123", "203.0.113.9", "clients_stat"] {
+            assert!(!all.contains(leak), "{leak} leaked");
+        }
+        assert!(s.get("stream").is_none());
+        assert!(s["<redacted>"].is_object() || s["<redacted>"] == REDACTED);
     }
 
     #[test]
@@ -451,7 +704,7 @@ mod tests {
         let index: Value = serde_json::from_str(&recording.index_json()).unwrap();
         assert_eq!(
             index,
-            serde_json::json!([
+            json!([
                 {"offset": 0, "len": 3, "key": true},
                 {"offset": 3, "len": 2, "key": false}
             ])

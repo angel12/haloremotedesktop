@@ -37,15 +37,25 @@ fn info_is_a_kvmd_reply_with_a_version(dir: &Path) {
         .is_some_and(Value::is_string));
 }
 
+/// Redacting a recorded JSON file again changes nothing: it went through the allowlist.
 #[cfg(feature = "capture")]
-fn info_is_already_redacted(dir: &Path) {
-    let Some(body) = text(dir, "info.json") else {
-        return;
-    };
-    assert_eq!(
-        halo_proto_pikvm::capture::redact_info(body.as_bytes()).unwrap(),
-        body
-    );
+fn json_is_already_redacted(dir: &Path) {
+    use halo_proto_pikvm::capture::{redact_info, redact_media_event, redact_streamer_event};
+    type Redact = fn(&[u8]) -> Option<String>;
+    let files: [(&str, Redact); 3] = [
+        ("info.json", redact_info),
+        ("media-event.json", redact_media_event),
+        ("streamer-event.json", redact_streamer_event),
+    ];
+    for (name, redact) in files {
+        if let Some(body) = text(dir, name) {
+            assert_eq!(
+                redact(body.as_bytes()).unwrap(),
+                body,
+                "{name} isn't redacted"
+            );
+        }
+    }
 }
 
 fn the_media_event_offers_h264(dir: &Path) {
@@ -145,7 +155,7 @@ fn the_video_matches_its_index_and_decodes(dir: &Path) {
 pub fn check_all(dir: &Path) {
     info_is_a_kvmd_reply_with_a_version(dir);
     #[cfg(feature = "capture")]
-    info_is_already_redacted(dir);
+    json_is_already_redacted(dir);
     the_media_event_offers_h264(dir);
     the_streamer_event_is_read(dir);
     the_video_matches_its_index_and_decodes(dir);

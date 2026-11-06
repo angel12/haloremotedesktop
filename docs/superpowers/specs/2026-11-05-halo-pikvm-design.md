@@ -67,7 +67,7 @@ crates/h264/                 NEW halo-h264
   src/vt.rs                  VideoToolbox decoder (cfg(target_vendor = "apple"))
   src/stub.rs                test stand-in: solid frames at the SPS size (cfg(test) or non-Apple)
 crates/proto-pikvm/          NEW halo-proto-pikvm
-  src/tls.rs                 TLS to host:port; first open yields CertInfo; later opens must match
+  src/tls.rs                 a thin wrapper over halo-tls's open (first open yields CertInfo; later opens must match)
   src/api.rs                 login, logout, keymaps, hid/print
   src/input.rs               HID usage → kvmd key names; pointer remap; event JSON
   src/control.rs             /api/ws: send input, ping, read streamer state
@@ -262,3 +262,5 @@ Text over 1,024 characters asks first, in the app.
 - **The test server forces a key frame when video resumes** and reports one resolution per clip (Task 4).
 - **The macOS CI job runs the Apple-only Rust tests** (`halo-h264`, `halo-session`, `halo-ffi`, `halo-proto-pikvm`), and builds and starts `test-kvmd` on 127.0.0.1:8443 (Task 9).
 - **Fixtures come from a `capture` feature** on `proto-pikvm` (as on `proto-proxmox`): `Kvm::get_raw`, a raw WebSocket reader, `redact_info` and the video recording helper. The example is a thin wrapper over `capture::record`, which `tests/capture.rs` runs against the test server (which answers `GET /api/info` with made-up identifying values). CI builds and tests it. `tests/fixtures.rs` checks whatever the example has recorded and passes when nothing is (Task 9).
+- **The TLS open moved into `halo-tls`.** DNS, connect, keepalive, handshake and the fingerprint check are one function shared by `proto-proxmox` and `proto-pikvm`; `proto-pikvm/src/tls.rs` is a thin wrapper. Made during execution (Task 5 review).
+- **Captured JSON is redacted by an allowlist.** `info.json`, `media-event.json` and `streamer-event.json` keep only the values at listed paths (versions, the H.264 profile, the picture size, encoder numbers); every other string, number and object key becomes `<redacted>`, so a field nobody listed can't leak. The user still reads all three files before committing (Task 9 review).

@@ -17,15 +17,20 @@
 //!
 //! It signs in, then writes to `tests/fixtures/`:
 //!
-//! - `info.json`: `GET /api/info`, with host names, serial numbers, MAC and IP
-//!   addresses and user names replaced;
+//! - `info.json`: `GET /api/info`;
 //! - `media-event.json`: the first message of `/api/media/ws`;
-//! - `streamer-event.json`: the first `streamer` event of `/api/ws`;
+//! - `streamer-event.json`: the first `streamer` event of `/api/ws`.
+//!
+//!   All three are redacted by an allowlist: only the version numbers, the
+//!   H.264 profile, the picture size and a few encoder numbers are kept, and
+//!   every other string, number and object key is replaced;
 //! - `video.h264` and `video-index.json`: `PIKVM_SECONDS` of video from the
 //!   first key frame on, and each access unit's offset, length and key flag.
 //!
 //! **The video is a picture of the target's screen.** Put something harmless
-//! on it first. Nothing secret is printed, and the tool signs out at the end.
+//! on it first. **Read all three JSON files as well as watching the video
+//! before you commit anything.** Nothing secret is printed, and the tool
+//! signs out at the end.
 //!
 //! Run: `cargo run -p halo-proto-pikvm --features capture --example capture`
 
@@ -111,5 +116,10 @@ async fn run() -> Result<(), String> {
     };
     record(config, &out).await?;
     println!("wrote {}", out.display());
+    println!(
+        "Before committing, read info.json, media-event.json and streamer-event.json \
+         and look at what video.h264 shows: the JSON is redacted by an allowlist, the \
+         video is a picture of the screen."
+    );
     Ok(())
 }
