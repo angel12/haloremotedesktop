@@ -62,6 +62,63 @@ final class BackupTests: XCTestCase {
         XCTAssertEqual(try rootNames(core), ["Kept"])
     }
 
+    func testRestoreWithoutAnInitializedCoreReopensTheStore() async throws {
+        let (_, original) = try await unlocked(passphrase: "pw")
+        let backup = try await original.exportBackup()
+        let dir = URL(filePath: TestVault.freshDir())
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let failed = CoreStore(
+            failure: "Damaged vault header",
+            recoveryConfig: LaunchConfig(dataDir: dir, keyStore: EphemeralKeyStore()))
+        try await failed.restoreBackup(from: backup)
+        XCTAssertEqual(failed.phase, .locked)
+        let unlocked = await failed.unlockWithPassphrase("pw")
+        XCTAssertTrue(unlocked)
+        XCTAssertNotNil(failed.library)
+        XCTAssertNotNil(failed.sync)
+    }
+
+    func testConfirmationCancelPreservesSameAndDifferentVaults() async throws {
+        let (core, store) = try await unlocked(passphrase: "current")
+        _ = try core.createFolder(parent: nil, name: "Current", position: .end)
+        let (_, other) = try await unlocked(passphrase: "different")
+        for source in [try await store.exportBackup(), try await other.exportBackup()] {
+            var confirmation = BackupRestoreConfirmation(source: source)
+            confirmation.cancel()
+            if let confirmed = confirmation.confirm() {
+                try await store.restoreBackup(from: confirmed)
+                XCTFail("cancel must not restore")
+            }
+            XCTAssertEqual(store.phase, .unlocked)
+            XCTAssertEqual(try rootNames(core), ["Current"])
+            confirmation.source = source
+            XCTAssertEqual(confirmation.confirm(), source)
+            XCTAssertNil(confirmation.confirm(), "confirmation can be consumed only once")
+        }
+        XCTAssertTrue(BackupRestoreConfirmation.warning.contains("BACKUP"))
+        XCTAssertTrue(BackupRestoreConfirmation.warning.contains("has not checked"))
+    }
+
+    func testConfirmedDifferentVaultRequiresBackupCredentials() async throws {
+        let (_, current) = try await unlocked(passphrase: "current")
+        let (_, other) = try await unlocked(passphrase: "backup")
+        var confirmation = BackupRestoreConfirmation(source: try await other.exportBackup())
+        let source = try XCTUnwrap(confirmation.confirm())
+        try await current.restoreBackup(from: source)
+        XCTAssertEqual(current.phase, .locked)
+        let wrong = await current.unlockWithPassphrase("current")
+        XCTAssertFalse(wrong)
+        let correct = await current.unlockWithPassphrase("backup")
+        XCTAssertTrue(correct)
+    }
+
+    func testRecoveryEligibilityUsesTypedHeaderFailureOnly() {
+        for kind: ErrorKind in [.storage, .corrupt, .unexpected, .inUse, .invalid, .corruptHeader] {
+            let error = HaloError.Failed(kind: kind, message: "same message", retryable: false)
+            XCTAssertEqual(CoreStore.recoveryIsAvailable(for: error), kind == .corruptHeader)
+        }
+    }
+
     func testUnlockTakesTodaysSnapshot() async throws {
         let (_, store) = try await unlocked(passphrase: "pw")
         store.lock()

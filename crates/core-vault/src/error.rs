@@ -6,6 +6,8 @@ pub enum VaultError {
     Decrypt,
     #[error("unsupported envelope version {0}")]
     UnsupportedVersion(u8),
+    #[error("unsupported vault header version {0}")]
+    UnsupportedHeaderVersion(u32),
     #[error("envelope uses key {found}, expected {expected}")]
     WrongKeyId { found: u32, expected: u32 },
     #[error("malformed data")]

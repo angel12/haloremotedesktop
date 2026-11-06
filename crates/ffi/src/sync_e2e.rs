@@ -612,6 +612,11 @@ fn a_restored_backup_wins_over_newer_edits_and_waits_for_unlock() {
         .unwrap();
     std::fs::rename(mac.dir().join("halo-snapshot-backup.sqlite"), &backup).unwrap();
 
+    mac.sync.save_engine_state(b"old-cursor".to_vec()).unwrap();
+    phone
+        .core
+        .create_folder(None, "Cloud only".into(), Position::End)
+        .unwrap();
     // Later, the phone renames the folder and the Mac syncs it.
     phone
         .core
@@ -627,6 +632,15 @@ fn a_restored_backup_wins_over_newer_edits_and_waits_for_unlock() {
     mac.seen = 0;
 
     assert_eq!(mac.phase(), SyncPhase::AwaitingFirstFetch);
+    assert_eq!(mac.sync.load_engine_state().unwrap(), None);
+    assert_eq!(
+        mac.sync
+            .account_changed(Some("different-account".into()))
+            .unwrap(),
+        AccountCheck::Different
+    );
+    assert!(mac.sync.pending_changes(100).unwrap().is_empty());
+    mac.sync.account_changed(Some("acct-1".into())).unwrap();
     mac.fetch(&server);
     mac.sync.initial_fetch_done().unwrap();
     assert!(
@@ -637,6 +651,7 @@ fn a_restored_backup_wins_over_newer_edits_and_waits_for_unlock() {
     mac.sync_with(&mut server);
     phone.sync_with(&mut server);
     let id = Uuid::parse_str(&prod).unwrap();
+    assert!(mac.nodes().values().any(|node| node.name == "Cloud only"));
     assert_eq!(mac.nodes()[&id].name, "Prod", "the restored name wins");
     assert_eq!(phone.nodes(), mac.nodes());
 }

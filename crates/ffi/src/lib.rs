@@ -21,7 +21,7 @@ mod sync;
 mod sync_e2e;
 mod tree;
 
-pub use backup::SnapshotInfo;
+pub use backup::{recover_backup, SnapshotInfo};
 pub use credentials::{CredKindTag, CredentialInput, CredentialRow, CredentialUpdate, SecretInput};
 pub use error::{ErrorKind, HaloError};
 pub use fb::{halo_fb_ack_epoch, halo_fb_lock, halo_fb_release, halo_fb_unlock, HaloFb, HaloRect};

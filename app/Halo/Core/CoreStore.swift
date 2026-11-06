@@ -41,8 +41,9 @@ final class CoreStore {
     /// setup screen, it suppresses auto-lock. Cleared whenever the vault leaves `.unlocked`.
     var recoveryKeyGateShown = false
 
-    @ObservationIgnored private let core: HaloCore?
-    @ObservationIgnored private let keyStore: VaultKeyStore
+    @ObservationIgnored private var recoveryConfig: LaunchConfig?
+    @ObservationIgnored private var core: HaloCore?
+    @ObservationIgnored private var keyStore: VaultKeyStore
     @ObservationIgnored let autoLock: AutoLock
     @ObservationIgnored private var bridge: CoreBridge?
     /// True while `createVault` runs, so a listener-driven `.unlocked` can't flash
@@ -69,11 +70,18 @@ final class CoreStore {
     }
 
     /// A store that could not open its data folder.
-    init(failure: String) {
+    init(failure: String, recoveryConfig: LaunchConfig? = nil) {
+        self.recoveryConfig = recoveryConfig
         core = nil
         keyStore = NullKeyStore()
         autoLock = AutoLock()
         phase = .failed(failure)
+    }
+
+    var canRecoverFromBackup: Bool { recoveryConfig != nil }
+
+    static func recoveryIsAvailable(for error: Error) -> Bool {
+        (error as? HaloError)?.kind == .corruptHeader
     }
 
     static func makeDefault() -> CoreStore {
@@ -87,7 +95,7 @@ final class CoreStore {
             store.sessions?.startMemoryWarnings()
             return store
         } catch {
-            return CoreStore(failure: presentableMessage(error))
+            return CoreStore(failure: presentableMessage(error), recoveryConfig: recoveryIsAvailable(for: error) ? config : nil)
         }
     }
 
@@ -297,14 +305,50 @@ final class CoreStore {
     /// snapshot first, and the vault is locked afterwards: it opens with the backup's
     /// passphrase or Recovery Key.
     func restoreBackup(from url: URL) async throws {
-        guard let core else { throw Self.noCore }
+        guard !busy else { throw Self.noCore }
+        busy = true
+        defer { busy = false }
         // A file from the open panel is readable only inside this scope; Rust reads a copy.
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let copy = FileManager.default.temporaryDirectory.appending(path: "halo-restore-\(UUID().uuidString).sqlite")
         try FileManager.default.copyItem(at: url, to: copy)
         defer { try? FileManager.default.removeItem(at: copy) }
-        try await Task.detached { try core.restoreBackup(path: copy.path(percentEncoded: false)) }.value
+        if let core {
+            try await sync?.beginRestore()
+            do {
+                try await Task.detached { try core.restoreBackup(path: copy.path(percentEncoded: false)) }.value
+            } catch {
+                syncPhaseWithCore()
+                let incomplete = (error as? HaloError)?.kind == .restoreIncomplete
+                if incomplete { keyStore.delete() }
+                await sync?.finishRestore(resume: !incomplete)
+                throw error
+            }
+            keyStore.delete()
+            syncPhaseWithCore()
+            await sync?.finishRestore()
+        } else {
+            guard let config = recoveryConfig else { throw Self.noCore }
+            let dataPath = config.dataDir.path(percentEncoded: false)
+            try await Task.detached {
+                try recoverBackup(dataDir: dataPath, path: copy.path(percentEncoded: false))
+            }.value
+            let recovered = try HaloCore.open(dataDir: config.dataDir.path(percentEncoded: false))
+            core = recovered
+            keyStore = config.keyStore
+            keyStore.delete()
+            sessions = SessionStore(core: recovered, dataDir: config.dataDir)
+            sync = SyncController(core: recovered, containerID: SyncController.containerFromBundle(), keyStore: keyStore)
+            let bridge = CoreBridge { [weak self] change in
+                Task { @MainActor in self?.apply(change) }
+            }
+            self.bridge = bridge
+            recovered.setListener(listener: bridge)
+            sessions?.startNetworkMonitor()
+            sessions?.startMemoryWarnings()
+            await sync?.finishRestore()
+        }
         syncPhaseWithCore()
         if phase == .locked {
             message = "Backup restored. Unlock it with the passphrase it was made with."
