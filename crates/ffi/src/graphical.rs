@@ -207,7 +207,7 @@ fn vnc_credential(c: &Credential) -> Option<VncCredential> {
             username: c.username.clone(),
             password: Zeroizing::new(password.expose().to_owned()),
         }),
-        CredentialSecret::SshKey { .. } => None,
+        CredentialSecret::SshKey { .. } | CredentialSecret::ApiToken { .. } => None,
     }
 }
 

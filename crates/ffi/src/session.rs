@@ -518,8 +518,9 @@ pub(crate) fn host_of(tree: &Tree, endpoint: Uuid) -> Option<Uuid> {
         .map(|n| n.id)
 }
 
-fn saved_credential(c: &Credential) -> hs::SavedCredential {
-    hs::SavedCredential {
+/// None for an API token, which can't sign in to SSH.
+fn saved_credential(c: &Credential) -> Option<hs::SavedCredential> {
+    Some(hs::SavedCredential {
         name: c.name.clone(),
         username: c.username.clone(),
         secret: match &c.secret {
@@ -535,8 +536,9 @@ fn saved_credential(c: &Credential) -> hs::SavedCredential {
                     .as_ref()
                     .map(|p| Zeroizing::new(p.expose().to_owned())),
             },
+            CredentialSecret::ApiToken { .. } => return None,
         },
-    }
+    })
 }
 
 /// A credential a prompt may update in place: one set on this host or
@@ -552,6 +554,13 @@ pub(crate) fn is_password(c: Option<&Credential>) -> bool {
     matches!(
         c.map(|c| &c.secret),
         Some(CredentialSecret::Password { .. })
+    )
+}
+
+pub(crate) fn is_token(c: Option<&Credential>) -> bool {
+    matches!(
+        c.map(|c| &c.secret),
+        Some(CredentialSecret::ApiToken { .. })
     )
 }
 
@@ -605,7 +614,7 @@ fn resolve_target(
         term: ssh.term_type.value.clone(),
         keepalive_secs: ssh.keepalive_secs.value,
         initial_command: ssh.initial_command.value.clone(),
-        credential: cred.map(saved_credential),
+        credential: cred.and_then(saved_credential),
         save_password: SaveOffer {
             can_save: true,
             replaces: is_password(own),
@@ -706,19 +715,60 @@ pub(crate) fn save_typed(
     typed: Typed,
     now: i64,
 ) -> Result<(), HaloError> {
+    save_typed_as(
+        repo,
+        tree,
+        credentials,
+        host,
+        endpoint,
+        endpoint_only,
+        typed,
+        false,
+        now,
+    )
+}
+
+/// [`save_typed`], where `token` saves a typed password as an API token (the
+/// user name is its id). An own credential is reused only when exclusive to
+/// this connection; otherwise a new token is bound only to this endpoint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_typed_as(
+    repo: &mut halo_core_store::Repository,
+    tree: &mut Tree,
+    credentials: &mut std::collections::BTreeMap<Uuid, Credential>,
+    host: Uuid,
+    endpoint: Uuid,
+    endpoint_only: bool,
+    typed: Typed,
+    token: bool,
+    now: i64,
+) -> Result<(), HaloError> {
     let eff = tree
         .resolve(host, endpoint)
         .map_err(|_| HaloError::not_found())?;
     let own = own_credential(eff.credential.origin, eff.credential.value)
-        .filter(|_| !endpoint_only || eff.credential.origin == Origin::Own);
-    let mut existing = own.and_then(|id| credentials.get(&id).cloned());
+        .filter(|_| token || !endpoint_only || eff.credential.origin == Origin::Own);
+    let mut existing = own
+        .filter(|&id| !token || crate::credentials::exclusive_to(tree, id, host, endpoint))
+        .and_then(|id| credentials.get(&id).cloned());
     match typed {
         Typed::Password { username, password } => {
-            if let Some(c) = existing.as_mut().filter(|c| is_password(Some(c))) {
+            let secret = || {
+                let text = SecretText::new(password.to_string());
+                if token {
+                    CredentialSecret::ApiToken { secret: text }
+                } else {
+                    CredentialSecret::Password { password: text }
+                }
+            };
+            let reusable =
+                |c: &&mut Credential| is_password(Some(c)) || (token && is_token(Some(c)));
+            if let Some(c) = existing.as_mut().filter(reusable) {
                 c.username = username;
-                c.secret = CredentialSecret::Password {
-                    password: SecretText::new(password.to_string()),
-                };
+                c.secret = secret();
+                if token {
+                    c.domain = None;
+                }
                 repo.save_credential(c, now).map_err(HaloError::from_repo)?;
                 credentials.insert(c.id, c.clone());
                 return Ok(());
@@ -732,15 +782,13 @@ pub(crate) fn save_typed(
                 },
                 username,
                 domain: None,
-                secret: CredentialSecret::Password {
-                    password: SecretText::new(password.to_string()),
-                },
+                secret: secret(),
             };
             repo.save_credential(&credential, now)
                 .map_err(HaloError::from_repo)?;
             let id = credential.id;
             credentials.insert(id, credential);
-            let on_endpoint = endpoint_only || eff.credential.origin == Origin::Own;
+            let on_endpoint = token || endpoint_only || eff.credential.origin == Origin::Own;
             update_node(repo, tree, host, now, |n: &mut Node| {
                 let h = n
                     .as_host_mut()

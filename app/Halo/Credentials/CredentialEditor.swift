@@ -22,9 +22,11 @@ struct CredentialEditor: View {
 
     private var isEditing: Bool { existing != nil }
 
-    /// A computer with a Proxmox connection uses it: it holds an API token.
-    private var isToken: Bool {
-        guard let existing else { return false }
+    private var isToken: Bool { kind == .apiToken }
+
+    /// A password a Proxmox connection uses: a token saved before the API token type.
+    private var looksLikeToken: Bool {
+        guard let existing, kind == .password else { return false }
         return Self.holdsToken(usedBy: library.credentialUsers(existing.id))
     }
 
@@ -42,22 +44,29 @@ struct CredentialEditor: View {
         NavigationStack {
             Form {
                 Section {
+                    Picker("Type", selection: $kind) {
+                        Text("Username & password").tag(CredKindTag.password)
+                        Text("SSH key").tag(CredKindTag.sshKey)
+                        Text("Proxmox API token").tag(CredKindTag.apiToken)
+                    }
+                    .accessibilityIdentifier("credKind")
                     TextField("Name", text: $name).accessibilityIdentifier("credName")
                     TextField(isToken ? "Token ID (user@realm!name)" : "User name", text: $username)
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("credUser")
-                    TextField("Domain (optional)", text: $domain)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("credDomain")
+                    if !isToken {
+                        TextField("Domain (optional)", text: $domain)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("credDomain")
+                    }
+                } footer: {
+                    if looksLikeToken {
+                        Text("A Proxmox connection uses this. Choose Proxmox API token to keep it as a token; its secret is kept.")
+                    }
                 }
                 Section {
-                    Picker("Type", selection: $kind) {
-                        Text("Password").tag(CredKindTag.password)
-                        Text("SSH key").tag(CredKindTag.sshKey)
-                    }
-                    .accessibilityIdentifier("credKind")
                     let keep = form.keepsStoredSecret
-                    if kind == .password {
+                    if kind != .sshKey {
                         let noun = isToken ? "secret" : "password"
                         SecureField(keep ? "New \(noun) (leave blank to keep)" : noun.capitalized, text: $password)
                             .accessibilityIdentifier("credPassword")
@@ -160,12 +169,14 @@ struct CredentialEditor: View {
             error = message
             return
         }
+        // A token has no domain.
+        let domain = isToken ? "" : self.domain
         let ok: Bool
         if let existing {
             ok = library.updateCredential(id: existing.id, update: CredentialUpdate(
                 name: name, username: username,
                 domain: domain.isEmpty ? nil : domain, clearDomain: domain.isEmpty,
-                secret: secret))
+                secret: secret, kind: kind))
         } else if case .sshKey(let key, let passphrase)? = secret {
             // New keys go through the key importer, which checks the key and its passphrase.
             ok = library.importSshKey(name: name, username: username, key: key, passphrase: passphrase,

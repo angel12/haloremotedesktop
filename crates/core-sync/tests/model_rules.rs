@@ -85,6 +85,9 @@ fn credentials_follow_the_rules() {
             private_key: SecretText::new("k"),
             passphrase: Some(SecretText::new("p")),
         },
+        CredentialSecret::ApiToken {
+            secret: SecretText::new("s"),
+        },
     ] {
         let c = Credential {
             id: Uuid::new_v4(),
