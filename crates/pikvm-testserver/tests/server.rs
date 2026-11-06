@@ -655,8 +655,9 @@ async fn the_rate_is_the_scripts() {
 
 #[tokio::test]
 async fn a_keyframe_request_skips_to_the_next_idr_and_is_counted() {
-    // Slow enough to place the request between two frames.
-    let server = TestKvmd::start(custom(10)).await;
+    // One frame a second: the request is processed (polled for below) a whole
+    // tick before the next frame is due, however loaded the machine is.
+    let server = TestKvmd::start(custom(1)).await;
     let mut ws = media(&server).await;
     start_video(&mut ws).await;
     let first = next_binary(&mut ws).await;
@@ -664,6 +665,7 @@ async fn a_keyframe_request_skips_to_the_next_idr_and_is_counted() {
     assert_eq!(*first.last().unwrap(), 0);
     assert_eq!(*next_binary(&mut ws).await.last().unwrap(), 1);
     ws.send(Message::binary(vec![1])).await.unwrap();
+    eventually("the request is counted", || server.keyframe_requests() == 1).await;
     // Unit 2 was due next, but the request makes it unit 3, the next IDR.
     let frame = next_binary(&mut ws).await;
     assert_eq!(frame[..2], [1, 1]);
@@ -674,13 +676,15 @@ async fn a_keyframe_request_skips_to_the_next_idr_and_is_counted() {
 
 #[tokio::test]
 async fn a_keyframe_request_after_the_last_idr_wraps_round() {
-    let server = TestKvmd::start(custom(10)).await;
+    // One frame a second, as above.
+    let server = TestKvmd::start(custom(1)).await;
     let mut ws = media(&server).await;
     start_video(&mut ws).await;
     for tag in 0..5 {
         assert_eq!(*next_binary(&mut ws).await.last().unwrap(), tag);
     }
     ws.send(Message::binary(vec![1])).await.unwrap();
+    eventually("the request is counted", || server.keyframe_requests() == 1).await;
     // Unit 5 was due, but the next IDR from there is unit 0 of the next loop.
     let frame = next_binary(&mut ws).await;
     assert_eq!(frame[..2], [1, 1]);
