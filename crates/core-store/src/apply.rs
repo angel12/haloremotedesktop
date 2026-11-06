@@ -298,12 +298,18 @@ impl Repository {
     pub fn dedupe_trust(&mut self, now_ms: i64) -> Result<Vec<Uuid>, RepoError> {
         let mut gone = Vec::new();
         gone.extend(self.dedupe::<KnownHost, _>(RTYPE_KNOWN_HOST, now_ms, |k| {
-            (k.host.clone(), k.port, String::new(), k.added_at_ms, k.id)
+            (
+                KnownHost::normalize_host(&k.host),
+                k.port,
+                String::new(),
+                k.added_at_ms,
+                k.id,
+            )
         })?);
         gone.extend(
             self.dedupe::<InsecureAck, _>(RTYPE_INSECURE_ACK, now_ms, |a| {
                 (
-                    a.host.clone(),
+                    KnownHost::normalize_host(&a.host),
                     a.port,
                     match a.kind {
                         halo_core_model::InsecureKind::Unencrypted => "unencrypted",
@@ -317,7 +323,13 @@ impl Repository {
         );
         gone.extend(
             self.dedupe::<PinnedCert, _>(RTYPE_PINNED_CERT, now_ms, |c| {
-                (c.host.clone(), c.port, String::new(), c.added_at_ms, c.id)
+                (
+                    KnownHost::normalize_host(&c.host),
+                    c.port,
+                    serde_json::to_string(&c.protocol).expect("protocol serializes"),
+                    c.added_at_ms,
+                    c.id,
+                )
             })?,
         );
         Ok(gone)

@@ -295,15 +295,31 @@ final class LibraryStore {
     }
 
     /// The public half of an SSH key credential, for `authorized_keys`.
-    func sshPublicKey(_ id: String) -> Result<SshPublicKeyInfo, Error> {
-        _ = revision
-        return Result { try core.sshPublicKey(credentialId: id) }
+    func sshPublicKey(_ id: String,
+                      load: (@Sendable () throws -> SshPublicKeyInfo)? = nil) async throws -> SshPublicKeyInfo {
+        let started = revision
+        let core = core
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try load?() ?? core.sshPublicKey(credentialId: id)
+        }
+        let result = try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        try Task.checkCancellation()
+        guard revision == started, core.state() == .unlocked else { throw CancellationError() }
+        return result
     }
 
     /// Nodes using a credential, including trashed ones (`deleted == true`).
     func credentialUsers(_ id: String) -> [NodeRow] {
         query { try core.credentialUsers(id: id) } ?? []
     }
+
+    /// Invalidates in-flight work when this library leaves the unlocked UI.
+    func invalidatePublicKeyLoads() { revision &+= 1 }
 
     // MARK: Changes
 

@@ -397,15 +397,18 @@ async fn input_becomes_keysyms_and_pointer_events() {
 }
 
 #[tokio::test]
-async fn shift_and_caps_lock_send_capital_letters() {
+async fn shift_and_caps_lock_send_capitals_and_symbols() {
     // QEMU (Proxmox's console) turns the guest's Caps Lock on when a lowercase
-    // letter arrives with Shift held, so Shift+A has to send "A".
+    // letter arrives with Shift held, so Shift+A has to send "A"; Apple's
+    // server types the keysym's character, so Shift+1 has to send "!".
     let server = TestVncServer::start(TestVncConfig::default()).await;
     let (_m, _env, _fb, h) = connected_vnc(&server, false).await;
     for (usage, down) in [
         (0xE1, true), // Shift
         (0x04, true), // a
         (0x04, false),
+        (0x1E, true), // 1
+        (0x1E, false),
         (0xE1, false),
         (0x39, true), // Caps Lock
         (0x39, false),
@@ -414,13 +417,15 @@ async fn shift_and_caps_lock_send_capital_letters() {
     ] {
         h.input(InputEvent::Key { usage, down });
     }
-    until("the keys", || server.log().keys.len() == 8).await;
+    until("the keys", || server.log().keys.len() == 10).await;
     assert_eq!(
         server.log().keys,
         vec![
             (true, 0xffe1),
             (true, 0x41),
             (false, 0x41),
+            (true, 0x21),
+            (false, 0x21),
             (false, 0xffe1),
             (true, 0xffe5),
             (false, 0xffe5),

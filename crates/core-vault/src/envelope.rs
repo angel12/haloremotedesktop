@@ -25,15 +25,17 @@ pub struct RecordAad<'a> {
     pub schema_version: u32,
 }
 
-fn aad_bytes(version: u8, key_id: u32, aad: &RecordAad<'_>) -> Vec<u8> {
+fn aad_bytes(version: u8, key_id: u32, aad: &RecordAad<'_>) -> Result<Vec<u8>, VaultError> {
+    let type_len =
+        u16::try_from(aad.record_type.len()).map_err(|_| VaultError::RecordTypeTooLong)?;
     let mut out = Vec::with_capacity(1 + 4 + 16 + 2 + aad.record_type.len() + 4);
     out.push(version);
     out.extend_from_slice(&key_id.to_be_bytes());
     out.extend_from_slice(aad.record_id.as_bytes());
-    out.extend_from_slice(&(aad.record_type.len() as u16).to_be_bytes());
+    out.extend_from_slice(&type_len.to_be_bytes());
     out.extend_from_slice(aad.record_type.as_bytes());
     out.extend_from_slice(&aad.schema_version.to_be_bytes());
-    out
+    Ok(out)
 }
 
 fn cipher(key: &VaultKey) -> XChaCha20Poly1305 {
@@ -47,7 +49,7 @@ pub fn seal(
     plaintext: &[u8],
 ) -> Result<Envelope, VaultError> {
     let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let ad = aad_bytes(ENVELOPE_VERSION, key_id, aad);
+    let ad = aad_bytes(ENVELOPE_VERSION, key_id, aad)?;
     let ciphertext = cipher(key)
         .encrypt(
             &nonce,
@@ -82,7 +84,7 @@ pub fn open(
             expected: expected_key_id,
         });
     }
-    let ad = aad_bytes(env.version, env.key_id, aad);
+    let ad = aad_bytes(env.version, env.key_id, aad)?;
     cipher(key)
         .decrypt(
             XNonce::from_slice(&env.nonce),
@@ -132,6 +134,66 @@ mod tests {
             record_type: "node",
             schema_version: 1,
         }
+    }
+
+    #[test]
+    fn record_type_length_is_checked_in_utf8_bytes() {
+        let key = VaultKey::generate();
+        for record_type in [String::new(), "x".repeat(65535), "é".repeat(32767) + "x"] {
+            let aad = RecordAad {
+                record_type: &record_type,
+                ..aad(Uuid::nil())
+            };
+            let env = seal(&key, 1, &aad, b"synthetic").unwrap();
+            assert_eq!(open(&key, 1, &aad, &env).unwrap().as_slice(), b"synthetic");
+        }
+        let env = seal(&key, 1, &aad(Uuid::nil()), b"synthetic").unwrap();
+        for record_type in ["x".repeat(65536), "é".repeat(32768)] {
+            let aad = RecordAad {
+                record_type: &record_type,
+                ..aad(Uuid::nil())
+            };
+            assert_eq!(
+                seal(&key, 1, &aad, b"synthetic").unwrap_err(),
+                VaultError::RecordTypeTooLong
+            );
+            assert_eq!(
+                open(&key, 1, &aad, &env).unwrap_err(),
+                VaultError::RecordTypeTooLong
+            );
+        }
+        assert_eq!(
+            VaultError::RecordTypeTooLong.to_string(),
+            "record type exceeds 65535 UTF-8 bytes"
+        );
+    }
+
+    #[test]
+    fn legacy_aad_encoding_is_unchanged() {
+        let aad = aad(Uuid::nil());
+        let expected = [
+            1, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, b'n', b'o', b'd',
+            b'e', 0, 0, 0, 1,
+        ];
+        assert_eq!(aad_bytes(1, 7, &aad).unwrap(), expected);
+        let key = VaultKey::from_bytes([42; 32]);
+        let nonce = [24; 24];
+        // Fixed synthetic ciphertext using the pre-check AAD representation.
+        let ciphertext = vec![
+            6, 240, 247, 63, 169, 120, 237, 142, 189, 238, 206, 39, 40, 105, 255, 132, 70, 18, 105,
+            112, 16, 37, 94, 26, 252, 170, 85, 158, 227, 207, 88, 104, 151, 40, 237, 119, 103, 205,
+            126,
+        ];
+        let env = Envelope {
+            version: 1,
+            key_id: 7,
+            nonce,
+            ciphertext,
+        };
+        assert_eq!(
+            open(&key, 7, &aad, &env).unwrap().as_slice(),
+            b"synthetic legacy record"
+        );
     }
 
     #[test]

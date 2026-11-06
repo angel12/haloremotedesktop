@@ -3,6 +3,14 @@
 //! The database holds only encrypted envelopes plus the vault header, so a copy
 //! of it is an encrypted backup: opening it still needs the passphrase or the
 //! Recovery Key.
+//!
+//! These synchronous APIs perform blocking filesystem/SQLite work: callers must
+//! run them on a blocking executor, never the UI thread or a session worker.
+//! The Swift CoreStore uses Task.detached. The core lock intentionally spans the
+//! copy/replacement: releasing it without a separate operation gate could race
+//! restore or a vault switch. with_vault_store checks the current phase under
+//! that lock when the queued operation actually starts. Do not snapshot a store
+//! pointer or authorize against an earlier UI phase before dispatching work.
 
 use std::path::{Path, PathBuf};
 
