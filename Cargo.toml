@@ -13,6 +13,7 @@ members = [
     "crates/proto-vnc",
     "crates/proto-rdp",
     "crates/proto-proxmox",
+    "crates/proto-pikvm",
     "crates/ssh-testserver",
     "crates/vnc-testserver",
     "crates/rdp-testserver",
@@ -40,6 +41,7 @@ halo-proto-ssh = { path = "crates/proto-ssh" }
 halo-proto-vnc = { path = "crates/proto-vnc" }
 halo-proto-rdp = { path = "crates/proto-rdp" }
 halo-proto-proxmox = { path = "crates/proto-proxmox" }
+halo-proto-pikvm = { path = "crates/proto-pikvm" }
 halo-ssh-testserver = { path = "crates/ssh-testserver" }
 halo-vnc-testserver = { path = "crates/vnc-testserver" }
 halo-rdp-testserver = { path = "crates/rdp-testserver" }
