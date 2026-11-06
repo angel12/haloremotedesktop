@@ -11,7 +11,8 @@ use objc2_core_media::{
 use objc2_core_video::{
     kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA, kCVReturnSuccess, CVImageBuffer,
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
+    CVPixelBufferGetDataSize, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth, CVPixelBufferIsPlanar, CVPixelBufferLockBaseAddress,
     CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
 };
 use objc2_video_toolbox::{
@@ -35,8 +36,8 @@ struct Output {
 ///
 /// # Safety
 ///
-/// `refcon` must point to a live `Mutex<Output>`; the decoder guarantees that by owning
-/// the mutex for longer than the session.
+/// `refcon` must point to a live `Mutex<Output>`; the decoder guarantees that by freeing
+/// the mutex only after the session is invalidated.
 unsafe extern "C-unwind" fn on_picture(
     refcon: *mut c_void,
     _source_frame_refcon: *mut c_void,
@@ -68,13 +69,16 @@ pub struct VtDecoder {
     session: Option<CFRetained<VTDecompressionSession>>,
     format: Option<CFRetained<CMFormatDescription>>,
     seen_idr: bool,
-    /// Boxed so the session's callback can hold its address across moves of the decoder.
-    output: Box<Mutex<Output>>,
+    /// The session callback's refcon: a heap allocation from `Box::leak`, so its
+    /// address never changes, and no `Box` is moved while the callback holds it. Only
+    /// shared references are made from it; [`Drop`] frees it after the session is gone.
+    output: NonNull<Mutex<Output>>,
 }
 
 // SAFETY: A VTDecompressionSession may be used from any thread as long as only one thread
 // uses it at a time, and `&mut self` guarantees that. The format description and the
 // retained pixel buffer are immutable CoreFoundation objects, which are thread-safe.
+// `output` is owned by the decoder alone and only reached through its `Mutex`.
 unsafe impl Send for VtDecoder {}
 
 impl Default for VtDecoder {
@@ -90,8 +94,15 @@ impl VtDecoder {
             session: None,
             format: None,
             seen_idr: false,
-            output: Box::default(),
+            output: NonNull::from(Box::leak(Box::<Mutex<Output>>::default())),
         }
+    }
+
+    /// The callback's output slot.
+    fn output(&self) -> &Mutex<Output> {
+        // SAFETY: `output` came from a leaked `Box` and is only freed in `Drop`; the
+        // callback makes shared references only, so this one aliases nothing mutable.
+        unsafe { self.output.as_ref() }
     }
 
     /// Tears the session down and forgets its format.
@@ -141,11 +152,11 @@ impl VtDecoder {
 
         let callback = VTDecompressionOutputCallbackRecord {
             decompressionOutputCallback: Some(on_picture),
-            decompressionOutputRefCon: (&*self.output as *const Mutex<Output>).cast_mut().cast(),
+            decompressionOutputRefCon: self.output.as_ptr().cast(),
         };
         let mut session = std::ptr::null_mut();
         // SAFETY: `format` and `attributes` are valid; `callback` is copied by the call and
-        // its refcon outlives the session (`self.output` is only dropped after
+        // its refcon outlives the session (`self.output` is only freed in `Drop`, after
         // `drop_session`); `session` is a valid out-pointer.
         let status = unsafe {
             VTDecompressionSession::create(
@@ -232,7 +243,7 @@ impl VtDecoder {
         // SAFETY: The create function returned a +1 reference, which this takes over.
         let sample = unsafe { CFRetained::from_raw(sample) };
 
-        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = Output::default();
+        *self.output().lock().unwrap_or_else(|e| e.into_inner()) = Output::default();
         // SAFETY: The session and sample are valid; there is no per-frame refcon and the
         // info flags out-pointer may be null.
         let status = unsafe {
@@ -246,7 +257,7 @@ impl VtDecoder {
         // The callback may run on another thread; wait so its result is in place.
         // SAFETY: The session is valid.
         let waited = unsafe { session.wait_for_asynchronous_frames() };
-        let output = std::mem::take(&mut *self.output.lock().unwrap_or_else(|e| e.into_inner()));
+        let output = std::mem::take(&mut *self.output().lock().unwrap_or_else(|e| e.into_inner()));
         if [status, waited, output.status].contains(&kVTInvalidSessionErr) {
             self.drop_session();
             return Err(DecodeError::SessionLost);
@@ -258,39 +269,77 @@ impl VtDecoder {
     }
 }
 
+/// A pixel buffer's base address, locked for reading until this is dropped, so a panic
+/// in the caller's closure still unlocks it.
+struct Locked<'a>(&'a CVPixelBuffer);
+
+impl<'a> Locked<'a> {
+    fn new(picture: &'a CVPixelBuffer) -> Option<Self> {
+        // SAFETY: `picture` is a valid pixel buffer; a successful lock is balanced by the
+        // unlock in `Drop`.
+        let status =
+            unsafe { CVPixelBufferLockBaseAddress(picture, CVPixelBufferLockFlags::ReadOnly) };
+        (status == kCVReturnSuccess).then_some(Self(picture))
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Balances the successful lock made in `new`, with the same flags.
+        unsafe { CVPixelBufferUnlockBaseAddress(self.0, CVPixelBufferLockFlags::ReadOnly) };
+    }
+}
+
+/// How many bytes a packed BGRA picture of this shape spans, if they are consistent:
+/// rows of at least `width * 4` bytes, all within the buffer's `data_size`.
+fn bgra_len(width: usize, height: usize, stride: usize, data_size: usize) -> Option<usize> {
+    let row = width.checked_mul(4)?;
+    let len = stride.checked_mul(height)?;
+    (stride >= row && len <= data_size).then_some(len)
+}
+
 /// Lends the pixels of a BGRA pixel buffer to `f`.
 fn with_pixels(
     picture: &CVPixelBuffer,
     f: &mut dyn FnMut(DecodedFrame<'_>),
 ) -> Result<(), DecodeError> {
     let corrupt = DecodeError::Corrupt("VideoToolbox could not decode the frame");
-    // SAFETY: `picture` is a valid pixel buffer; the lock is paired with the unlock below.
-    if unsafe { CVPixelBufferLockBaseAddress(picture, CVPixelBufferLockFlags::ReadOnly) }
-        != kCVReturnSuccess
+    if CVPixelBufferGetPixelFormatType(picture) != kCVPixelFormatType_32BGRA
+        || CVPixelBufferIsPlanar(picture)
     {
-        return Err(corrupt);
+        return Err(DecodeError::Corrupt(
+            "VideoToolbox returned pixels that aren't BGRA",
+        ));
     }
+    let Some(locked) = Locked::new(picture) else {
+        return Err(corrupt);
+    };
     let width = CVPixelBufferGetWidth(picture);
     let height = CVPixelBufferGetHeight(picture);
     let stride = CVPixelBufferGetBytesPerRow(picture);
     let base = CVPixelBufferGetBaseAddress(picture).cast::<u8>();
-    let result = if base.is_null() || stride < width * 4 {
-        Err(corrupt)
-    } else {
-        // SAFETY: While the base address is locked it points to `stride * height` readable
-        // bytes of BGRA pixels, valid until the unlock below.
-        let bgra = unsafe { std::slice::from_raw_parts(base, stride * height) };
-        f(DecodedFrame {
-            width: width as u32,
-            height: height as u32,
-            stride,
-            bgra,
-        });
-        Ok(())
+    let len = bgra_len(width, height, stride, CVPixelBufferGetDataSize(picture));
+    let (Some(len), false, Ok(w), Ok(h)) = (
+        len,
+        base.is_null(),
+        u32::try_from(width),
+        u32::try_from(height),
+    ) else {
+        return Err(corrupt);
     };
-    // SAFETY: Balances the successful lock above.
-    unsafe { CVPixelBufferUnlockBaseAddress(picture, CVPixelBufferLockFlags::ReadOnly) };
-    result
+    // SAFETY: The buffer is a packed (not planar) 32BGRA one, checked above, whose base
+    // address stays locked while `locked` lives, which outlasts `bgra`. It then points to
+    // `CVPixelBufferGetDataSize` readable bytes, and `len` (`stride * height`, computed
+    // without overflow) is no more than that.
+    let bgra = unsafe { std::slice::from_raw_parts(base, len) };
+    f(DecodedFrame {
+        width: w,
+        height: h,
+        stride,
+        bgra,
+    });
+    drop(locked);
+    Ok(())
 }
 
 impl H264Decoder for VtDecoder {
@@ -338,5 +387,26 @@ impl H264Decoder for VtDecoder {
 impl Drop for VtDecoder {
     fn drop(&mut self) {
         self.drop_session();
+        // SAFETY: `output` came from `Box::leak` in `new` and is freed only here. The
+        // session that held it as its refcon was invalidated just above, so no callback
+        // can reach it any more, and no reference made by `output()` outlives `&self`.
+        drop(unsafe { Box::from_raw(self.output.as_ptr()) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bgra_len;
+
+    #[test]
+    fn a_picture_must_fit_its_buffer() {
+        assert_eq!(bgra_len(320, 240, 1280, 1280 * 240), Some(1280 * 240));
+        // Padded rows are fine.
+        assert_eq!(bgra_len(320, 240, 1344, 1344 * 240 + 64), Some(1344 * 240));
+        // Rows too short for the width, a buffer too small, and overflow are not.
+        assert_eq!(bgra_len(320, 240, 1279, usize::MAX), None);
+        assert_eq!(bgra_len(320, 240, 1280, 1280 * 240 - 1), None);
+        assert_eq!(bgra_len(usize::MAX, 1, usize::MAX, usize::MAX), None);
+        assert_eq!(bgra_len(1, usize::MAX, 8, usize::MAX), None);
     }
 }

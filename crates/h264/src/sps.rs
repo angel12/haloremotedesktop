@@ -257,7 +257,7 @@ mod tests {
                 height: 240
             }
         );
-        // Bottom crop counts in 2-line units for 4:2:0: 7 units trims 14 lines.
+        // Bottom crop counts in 2-line units for 4:2:0: 6 units trim 12 lines (112 - 12).
         let info = parse_sps(&baseline(11, 7, 6)).unwrap();
         assert_eq!(
             info,
@@ -270,8 +270,9 @@ mod tests {
 
     #[test]
     fn high_profile_with_scaling_lists() {
-        // profile 100, 4:2:0, 8-bit, scaling matrix: list 0 explicit (flat deltas that end
-        // early via next_scale == 0), list 1 explicit and full, the other six absent.
+        // profile 100, 4:2:0, 8-bit, scaling matrix: list 0 explicit and read in full (16
+        // flat deltas), list 1 explicit and ending early via next_scale == 0, the other six
+        // absent.
         let mut b = BitWriter(vec![]);
         b.bits(100, 8).bits(0, 8).bits(40, 8).ue(0);
         b.ue(1).ue(0).ue(0).bits(0, 1).bits(1, 1);
