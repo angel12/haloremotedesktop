@@ -49,12 +49,20 @@ struct H264 {
 /// isn't JSON, is a protocol error. A JPEG-only offer is `Ok` with `h264`
 /// false; the caller turns that into `NoH264`.
 pub fn parse_media_info(text: &str) -> Result<MediaInfo, PiKvmError> {
-    let offer: Offer = serde_json::from_str(text)
-        .map_err(|e| PiKvmError::Protocol(format!("/api/media/ws: unreadable offer ({e})")))?;
+    // What the server sent reaches a user-facing error only as a short, quoted
+    // excerpt; serde_json's own messages can quote the input, so only where
+    // it went wrong is kept.
+    let offer: Offer = serde_json::from_str(text).map_err(|e| {
+        PiKvmError::Protocol(format!(
+            "/api/media/ws: unreadable offer (line {}, column {})",
+            e.line(),
+            e.column()
+        ))
+    })?;
     if offer.event_type != "media" {
         return Err(PiKvmError::Protocol(format!(
-            "/api/media/ws: expected a media event, got {}",
-            offer.event_type
+            "/api/media/ws: expected a media event, got {:?}",
+            excerpt(&offer.event_type)
         )));
     }
     let h264 = offer.event.video.and_then(|v| v.h264);
@@ -62,6 +70,14 @@ pub fn parse_media_info(text: &str) -> Result<MediaInfo, PiKvmError> {
         h264: h264.is_some(),
         profile_level_id: h264.and_then(|h| h.profile_level_id),
     })
+}
+
+/// At most this many characters of a server's text go into an error.
+const EXCERPT: usize = 32;
+
+/// The start of `text`, for an error message.
+fn excerpt(text: &str) -> String {
+    text.chars().take(EXCERPT).collect()
 }
 
 /// A binary message from the media socket.
@@ -150,6 +166,23 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn what_the_server_sent_reaches_the_error_short_and_quoted() {
+        let long = "x".repeat(10_000);
+        let text = format!(r#"{{"event_type":"{long}\u0007","event":{{}}}}"#);
+        let Err(PiKvmError::Protocol(message)) = parse_media_info(&text) else {
+            panic!("expected a protocol error");
+        };
+        assert!(message.len() < 200, "{} bytes", message.len());
+        assert!(message.contains(r#""xxxx"#), "{message}");
+        assert!(!message.contains('\u{7}'), "{message}");
+        let garbage = format!("{{{long}");
+        let Err(PiKvmError::Protocol(message)) = parse_media_info(&garbage) else {
+            panic!("expected a protocol error");
+        };
+        assert!(message.len() < 200, "{} bytes", message.len());
     }
 
     #[test]

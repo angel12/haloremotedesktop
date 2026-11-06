@@ -28,8 +28,9 @@ pub const REDACTED: &str = "<redacted>";
 struct Allowlist {
     /// Strings and numbers kept as they are.
     values: &'static [&'static str],
-    /// Objects whose direct children are all kept (keys and scalar values):
-    /// for fixed feature flags, never for anything a device names itself.
+    /// Objects whose direct children keep their keys, and their values when
+    /// those are booleans or null (anything else is redacted): for fixed
+    /// feature flags, never for anything a device names itself.
     flags: &'static [&'static str],
     /// Keys kept to show that they are there; everything inside is redacted.
     present: &'static [&'static str],
@@ -139,12 +140,16 @@ impl Allowlist {
             .any(|p| p.split('.').eq(path.iter().map(String::as_str)))
     }
 
-    /// Whether a scalar at `path` may stay.
+    /// Whether a string or number at `path` may stay. (Booleans and nulls
+    /// always do.)
     fn keeps_value(&self, path: &[String]) -> bool {
         Self::is(self.values, path)
-            || path
-                .split_last()
-                .is_some_and(|(_, parent)| Self::is(self.flags, parent))
+    }
+
+    /// Whether `path` is a direct child of a flags object.
+    fn is_flag(&self, path: &[String]) -> bool {
+        path.split_last()
+            .is_some_and(|(_, parent)| Self::is(self.flags, parent))
     }
 
     /// Whether a key at `path` is part of the structure that is kept.
@@ -154,6 +159,7 @@ impl Allowlist {
             path.iter().all(|k| parts.next() == Some(k.as_str()))
         };
         self.keeps_value(path)
+            || self.is_flag(path)
             || Self::is(self.flags, path)
             || Self::is(self.present, path)
             || self
@@ -556,6 +562,21 @@ mod tests {
         assert!(!text(&out).contains("glkvm-1234"));
         assert!(!text(&out).contains("abc"));
         assert_eq!(r["system"]["kernel"]["node"], Value::Null);
+    }
+
+    #[test]
+    fn a_feature_flag_keeps_only_true_false_or_null() {
+        let out = redacted(
+            r#"{"result":{"system":{"streamer":{"features":{
+                "h264":true,"jpeg":null,"owner":"glkvm-1234","port":8443}}}}}"#,
+        );
+        let features = &out["result"]["system"]["streamer"]["features"];
+        assert_eq!(features["h264"], true);
+        assert_eq!(features["jpeg"], Value::Null);
+        assert_eq!(features["owner"], REDACTED);
+        assert_eq!(features["port"], REDACTED);
+        assert!(!text(&out).contains("glkvm"));
+        assert!(!text(&out).contains("8443"));
     }
 
     #[test]
