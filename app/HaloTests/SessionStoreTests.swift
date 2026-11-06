@@ -76,7 +76,8 @@ final class SessionStoreTests: XCTestCase {
         let host = try XCTUnwrap(f.library.row(id))
         let (other, _) = try computer("o", port: 9, in: f)
         let rdp = try XCTUnwrap(host.endpoints.first { $0.protocol == .rdp })
-        XCTAssertNotEqual(SessionStore.defaultEndpoint(of: host)?.id, rdp.id, "SSH is the default")
+        let ssh = try XCTUnwrap(SessionStore.defaultEndpoint(of: host))
+        XCTAssertNotEqual(ssh.id, rdp.id, "SSH is the default")
 
         // A tab on the computer's non-default connection, then another computer's tab in front.
         f.sessions.open(host: host, endpoint: rdp, library: f.library)
@@ -86,7 +87,7 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(f.sessions.tabs.count, 2)
         XCTAssertTrue(f.sessions.isConnected(host: host.id))
         XCTAssertTrue(f.sessions.isConnected(host: host.id, endpoint: rdp.id))
-        XCTAssertFalse(f.sessions.isConnected(host: host.id, endpoint: try XCTUnwrap(host.endpoints.first).id))
+        XCTAssertFalse(f.sessions.isConnected(host: host.id, endpoint: ssh.id))
 
         f.sessions.connect(.node(host.id), library: f.library)
         XCTAssertEqual(f.sessions.tabs.count, 2, "no new tab")
@@ -97,7 +98,7 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertFalse(f.sessions.isConnected(host: host.id))
         f.sessions.connect(.node(host.id), library: f.library)
         XCTAssertEqual(f.sessions.tabs.count, 3)
-        XCTAssertEqual(f.sessions.selected?.endpointId, SessionStore.defaultEndpoint(of: host)?.id)
+        XCTAssertEqual(f.sessions.selected?.endpointId, ssh.id)
     }
 
     func testARemoteDesktopTabConnectsWithItsSettings() async throws {
