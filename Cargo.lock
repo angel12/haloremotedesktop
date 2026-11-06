@@ -1557,6 +1557,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-h264"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "halo-proto-proxmox"
 version = "0.1.0"
 dependencies = [
