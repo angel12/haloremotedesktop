@@ -33,10 +33,10 @@ pub fn config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_MESSAGE))
 }
 
-type Ws = WebSocketStream<TlsStream>;
+pub(crate) type Ws = WebSocketStream<TlsStream>;
 
 /// A WebSocket error as ours; an orderly end is `Closed`.
-fn to_error(e: WsError) -> PiKvmError {
+pub(crate) fn to_error(e: WsError) -> PiKvmError {
     match e {
         WsError::ConnectionClosed | WsError::AlreadyClosed => PiKvmError::Closed,
         // kvmd drops the socket without a close frame when it restarts.
@@ -74,7 +74,7 @@ fn upgrade_error(e: WsError, endpoint: &'static str) -> PiKvmError {
 /// A new TLS connection (it must present the accepted certificate) upgraded
 /// to a WebSocket at `path`, signed in with `token`. The token goes in a
 /// header, never the URL, so the URL is safe to show.
-async fn upgrade(
+pub(crate) async fn upgrade(
     kvm: &Kvm,
     token: &AuthToken,
     path: &'static str,

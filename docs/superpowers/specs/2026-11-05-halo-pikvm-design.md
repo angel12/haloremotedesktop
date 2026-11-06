@@ -51,10 +51,10 @@ Probed read-only over SSH on the user's unit at `10.99.1.149`:
 | Decoding | Approach A: VideoToolbox called from Rust with BGRA output, copied into the existing `Framebuffer`. The display pipeline is unchanged. |
 | Trust | TLS throughout via `halo-tls`. An OS-trusted certificate is accepted silently; otherwise `PinnedCert` and the certificate prompt. |
 | Sign-in | An ordinary user name and password credential. `POST /api/auth/login` gives an `auth_token` cookie, used on both WebSockets and `POST /api/auth/logout`'d on close. |
-| Input | `/api/ws` JSON events. Absolute pointer only. Halo's own cursor overlay is hidden, because the target's cursor is in the video. |
+| Input | `/api/ws` binary messages (§12). Absolute pointer only. Halo's own cursor overlay is hidden, because the target's cursor is in the video. |
 | Size | Fixed by the target's HDMI output. No "Resize remote to window". |
 | Paste | A toolbar action, **Type clipboard** → `POST /api/hid/print`. Only on demand, never automatically. |
-| Tests | A fake kvmd over TLS replaying a fixture recorded from the user's Comet; VideoToolbox decode tests on the macOS runner. |
+| Tests | A fake kvmd over TLS replaying a synthetic clip; VideoToolbox decode tests on the macOS runner; a recording from the user's Comet is checked in by the `capture` example (§12). |
 | Delivery | Plans **H1** (Rust) and **H2** (Swift). See §10. |
 
 ## 2. Repository layout
@@ -243,3 +243,22 @@ Text over 1,024 characters asks first, in the app.
 - **Full-frame copy** of about 8 MB per frame at 1080p60. Expected to be fine on Apple Silicon. If profiling disagrees, the fallback is a zero-copy path that hands `CVPixelBuffer`s to Metal (a second display path in `MetalSessionView`).
 - **Key-frame latency.** Connect time includes waiting for the first IDR (the GOP is 30 frames, about 0.5 s at 60 fps). The keyframe request should shorten it, and the fixture capture checks that kvmd honours it on GL.iNet firmware.
 - **H.264 profile.** This unit sends Baseline 3.1. VideoToolbox also handles Main and High if another PiKVM sends them.
+
+## 12. Changes made while planning H1
+
+- **Input is binary.** HID input goes to `/api/ws` as the binary messages of kvmd 4.82 (key `[1, state, name]`, button `[2, state, name]`, move `[3, x i16 BE, y i16 BE]`, wheel `[5, 0, dx i8, dy i8]`), and pings are binary `[0]` answered by `[255]`. That is what the Comet's own web UI sends, not the JSON events §3.3 describes (Tasks 3, 5).
+- **One wheel message per scroll.** Scrolling sends one wheel message per input with the summed steps. Down is negative, as in kvmd's web UI (Task 3).
+- **Paste reuses `InputEvent::Text`.** It goes to `/api/hid/print`; there is no `type_text` writer method. The untypable-character check is local, from kvmd's default en-us keymap (printable ASCII, newline and tab), through `pikvm_untypable_characters`, not a `/api/hid/keymaps` fetch (Tasks 3, 7, 8).
+- **Pasted text has a backlog of 8.** Beyond that the notice is "Halo is still typing the previous text." (Task 7).
+- **The video queue is the driver's own.** It drops until the next key frame, because `bounded-queue` ends a session on overflow (Task 7).
+- **Pointer moves are throttled in the writer.** The PiKVM writer sends at most 120 a second and keeps the last one (Task 7).
+- **Key-frame requests are spaced by waiting.** They go out 500 ms apart; a request is delayed, never dropped (Task 7).
+- **A picture too large ends the session.** One beyond the framebuffer budget closes it with "This KVM's picture is too large for this device." (Task 7).
+- **Certificate trust is shared with Proxmox** in `session/src/trust.rs` (Task 7).
+- **`PiKvmCredential` is `VncCredential`,** and `EffectivePiKvm` holds `Resolved` values (Tasks 6, 7).
+- **The serde key is `pikvm`.** The schema stamp is per record: a computer with a PiKVM endpoint or a folder with non-default PiKVM defaults is stamped 5, and `node_schema` takes the highest a node needs (Task 6).
+- **`GraphicalSession::capabilities()`** tells the app which features a tab has: cursor overlay, remote resize, clipboard sync, type text (Task 8).
+- **The decoder tests use synthetic clips,** made with ffmpeg (Baseline 3.1; libx264 writes `42C01F`), not a recording of the user's screen. Task 10 records from the real device (Tasks 1, 9).
+- **The test server forces a key frame when video resumes** and reports one resolution per clip (Task 4).
+- **The macOS CI job runs the Apple-only Rust tests** (`halo-h264`, `halo-session`, `halo-ffi`, `halo-proto-pikvm`), and builds and starts `test-kvmd` on 127.0.0.1:8443 (Task 9).
+- **Fixtures come from a `capture` feature** on `proto-pikvm` (as on `proto-proxmox`): `Kvm::get_raw`, a raw WebSocket reader, `redact_info` and the video recording helper. The example is a thin wrapper over `capture::record`, which `tests/capture.rs` runs against the test server (which answers `GET /api/info` with made-up identifying values). CI builds and tests it. `tests/fixtures.rs` checks whatever the example has recorded and passes when nothing is (Task 9).

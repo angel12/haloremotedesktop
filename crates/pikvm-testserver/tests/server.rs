@@ -336,11 +336,29 @@ async fn the_script_sets_the_account() {
 }
 
 #[tokio::test]
+async fn info_has_kvmds_shape_and_the_made_up_identity() {
+    let server = TestKvmd::start(Script::default()).await;
+    let cookie = login(&server).await;
+    let answer = call(&server, "GET", "/api/info", Some(&cookie), "").await;
+    assert_eq!(answer.status, 200);
+    let body = answer.body;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["result"]["system"]["kvmd"]["version"], "4.82");
+    assert_eq!(body["result"]["meta"]["server"]["host"], "test-kvmd.local");
+    assert_eq!(body["result"]["network"]["mac"], "02:00:5e:10:00:01");
+    assert_eq!(
+        body["result"]["system"]["streamer"]["resolution"]["width"],
+        320
+    );
+}
+
+#[tokio::test]
 async fn every_endpoint_but_login_needs_the_cookie() {
     let server = TestKvmd::start(Script::default()).await;
     for (method, path) in [
         ("POST", "/api/auth/logout"),
         ("GET", "/api/auth/check"),
+        ("GET", "/api/info"),
         ("POST", "/api/hid/print?limit=0"),
     ] {
         for cookie in [None, Some(STALE)] {
@@ -396,7 +414,7 @@ async fn unknown_paths_are_not_found() {
     for (method, path) in [
         ("GET", "/"),
         ("GET", "/api/hid/keymaps"),
-        ("GET", "/api/info"),
+        ("GET", "/api/streamer"),
         ("GET", "/api/auth/login"),
     ] {
         let answer = call(&server, method, path, Some(&cookie), "").await;

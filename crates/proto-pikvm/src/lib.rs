@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+#[cfg(feature = "capture")]
+pub mod capture;
 pub mod control;
 mod error;
 pub mod input;

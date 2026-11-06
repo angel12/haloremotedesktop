@@ -1595,6 +1595,7 @@ version = "0.1.0"
 dependencies = [
  "form_urlencoded",
  "futures-util",
+ "halo-h264",
  "halo-pikvm-testserver",
  "halo-tls",
  "http-body-util",

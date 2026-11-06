@@ -513,6 +513,7 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>) -> Reply {
         (req.method(), path.as_str()),
         (&Method::POST, "/api/auth/logout")
             | (&Method::GET, "/api/auth/check")
+            | (&Method::GET, "/api/info")
             | (&Method::POST, "/api/hid/print")
             | (&Method::GET, "/api/ws")
             | (&Method::GET, "/api/media/ws")
@@ -533,10 +534,38 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>) -> Reply {
             ok()
         }
         "/api/auth/check" => ok(),
+        "/api/info" => json_reply(200, &info(&state)),
         "/api/hid/print" => print(&state, req.into_body()).await,
         "/api/ws" => websocket(&state, &mut req, Kind::Control),
         _ => websocket(&state, &mut req, Kind::Media),
     }
+}
+
+/// `GET /api/info` in kvmd 4.82's shape. The host name, serial number, MAC and
+/// IP address are made up, so a redaction of the reply has something to do.
+fn info(state: &State) -> Value {
+    let (width, height) = lock(&state.script).clip.resolution();
+    json!({
+        "ok": true,
+        "result": {
+            "meta": { "server": { "host": "test-kvmd.local" } },
+            "hw": {
+                "platform": { "type": "v2-hdmi", "base": "Test KVM", "serial": "TESTSERIAL0001" },
+                "health": { "throttling": null },
+            },
+            "network": { "mac": "02:00:5e:10:00:01", "ipv4": "192.0.2.10" },
+            "system": {
+                "kvmd": { "version": "4.82" },
+                "streamer": {
+                    "app": "ustreamer",
+                    "version": "6.0",
+                    "features": { "h264": true },
+                    "resolution": { "width": width, "height": height },
+                },
+                "kernel": { "system": "Linux", "release": "5.10.160" },
+            },
+        },
+    })
 }
 
 /// The most a request body may be: more than any test sends.

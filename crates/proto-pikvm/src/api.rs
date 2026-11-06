@@ -52,6 +52,9 @@ impl fmt::Debug for Kvm {
 struct Reply {
     status: u16,
     headers: HeaderMap,
+    /// Read (bounded) for every call; only the capture feature looks at it.
+    #[cfg_attr(not(feature = "capture"), allow(dead_code))]
+    body: Bytes,
 }
 
 impl Kvm {
@@ -164,8 +167,21 @@ impl Kvm {
         expect_ok(&reply, PRINT)
     }
 
+    /// The status and body of `GET {path}`, whatever the status, for
+    /// recording fixtures.
+    #[cfg(feature = "capture")]
+    pub async fn get_raw(
+        &self,
+        token: &AuthToken,
+        path: &str,
+    ) -> Result<(u16, Vec<u8>), PiKvmError> {
+        let reply = self.call(Method::GET, path, Some(token), None).await?;
+        Ok((reply.status, reply.body.to_vec()))
+    }
+
     /// Sends one request on a new connection and returns the reply's status
-    /// and headers; the body is read (bounded) and dropped.
+    /// and headers (and body, which only the capture feature reads); the body
+    /// is read, bounded.
     async fn call(
         &self,
         method: Method,
@@ -223,13 +239,15 @@ impl Kvm {
 
         let reply = sender.send_request(request).await.map_err(protocol)?;
         let (parts, body) = reply.into_parts();
-        Limited::new(body, MAX_BODY)
+        let body = Limited::new(body, MAX_BODY)
             .collect()
             .await
-            .map_err(|_| PiKvmError::Protocol("the reply was too large or cut short".into()))?;
+            .map_err(|_| PiKvmError::Protocol("the reply was too large or cut short".into()))?
+            .to_bytes();
         Ok(Reply {
             status: parts.status.as_u16(),
             headers: parts.headers,
+            body,
         })
     }
 }
