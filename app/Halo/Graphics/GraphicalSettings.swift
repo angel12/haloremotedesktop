@@ -40,7 +40,7 @@ struct GraphicalSettings: Equatable {
         var phoneResolution: RdpResolution?
         for field in model.sections.flatMap(\.fields) {
             let key = field.key.split(separator: ".", maxSplits: 1).last.map(String.init) ?? ""
-            guard ["rdp.", "vnc.", "screen_sharing.", "proxmox."].contains(where: field.key.hasPrefix) else { continue }
+            guard ["rdp.", "vnc.", "screen_sharing.", "proxmox.", "pikvm."].contains(where: field.key.hasPrefix) else { continue }
             switch (key, field.value) {
             case ("scaling", .choice(let id)):
                 scaling = DisplayMode(rawValue: id) ?? .smartSizing
@@ -74,6 +74,7 @@ struct GraphicalSettings: Equatable {
         case .screenSharing: "screen_sharing.scaling"
         case .rdp: "rdp.scaling"
         case .proxmox: "proxmox.scaling"
+        case .piKvm: "pikvm.scaling"
         case .ssh: nil
         }
     }

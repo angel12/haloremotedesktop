@@ -461,6 +461,12 @@ impl Repository {
                     _ => BASE_SCHEMA_VERSION,
                 })
             }
+            // A record naming a protocol an older app doesn't know is stamped
+            // past that app, which then leaves it alone instead of quarantining it.
+            RTYPE_PINNED_CERT => PinnedCert::deserialize(&payload.r)
+                .map_or(SCHEMA_VERSION, |c| protocol_schema(c.protocol)),
+            RTYPE_INSECURE_ACK => InsecureAck::deserialize(&payload.r)
+                .map_or(SCHEMA_VERSION, |a| protocol_schema(a.protocol)),
             _ => BASE_SCHEMA_VERSION,
         }
     }
@@ -514,6 +520,17 @@ impl Repository {
         Ok(T::deserialize(&payload.r)?)
     }
 }
+/// The schema an app must have to know `protocol`.
+fn protocol_schema(protocol: Protocol) -> u32 {
+    match protocol {
+        Protocol::PiKvm => halo_core_model::PIKVM_SCHEMA_VERSION,
+        Protocol::Proxmox => halo_core_model::PROXMOX_SCHEMA_VERSION,
+        Protocol::Rdp | Protocol::Ssh | Protocol::Vnc | Protocol::ScreenSharing => {
+            BASE_SCHEMA_VERSION
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +782,70 @@ mod tests {
         assert_eq!(schema(&r, folder.id), 3);
         assert_eq!(schema(&r, vnc.id), BASE_SCHEMA_VERSION);
         assert_eq!(schema(&r, pve.id), halo_core_model::PROXMOX_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_pikvm_host_and_a_folder_with_pikvm_defaults_are_stamped_schema_5() {
+        let mut r = repo();
+        let vnc = host_with(Protocol::Vnc);
+        let pve = host_with(Protocol::Proxmox);
+        let kvm = host_with(Protocol::PiKvm);
+        let mut both = host_with(Protocol::Proxmox);
+        both.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(
+                Protocol::PiKvm,
+            )));
+        let mut folder = Node::new_folder("Prod", None, "V");
+        folder.as_folder_mut().unwrap().defaults.pikvm.port =
+            halo_core_model::Inheritable::Value(8443);
+        for n in [&vnc, &pve, &kvm, &both, &folder] {
+            r.save_node(n, 1).unwrap();
+        }
+        let schema = |r: &Repository, id| r.store().get(id).unwrap().unwrap().schema;
+        assert_eq!(schema(&r, vnc.id), 2);
+        assert_eq!(schema(&r, pve.id), 3, "Proxmox is unchanged");
+        assert_eq!(schema(&r, kvm.id), halo_core_model::PIKVM_SCHEMA_VERSION);
+        assert_eq!(schema(&r, kvm.id), 5);
+        assert_eq!(schema(&r, both.id), 5, "the highest an endpoint needs");
+        assert_eq!(schema(&r, folder.id), 5);
+    }
+
+    #[test]
+    fn a_pikvm_row_round_trips_and_is_above_what_an_app_reading_4_opens() {
+        let mut r = repo();
+        let host = host_with(Protocol::PiKvm);
+        r.save_node(&host, 1).unwrap();
+        let loaded = r.load_tree(2).unwrap();
+        assert_eq!(loaded.newer_schema, 0);
+        assert_eq!(loaded.tree.get(host.id), Some(&host));
+        let row = r.store().get(host.id).unwrap().unwrap();
+        // An app whose SCHEMA_VERSION is 4 takes the `row.schema > SCHEMA_VERSION`
+        // branch: the row is kept untouched and never opened.
+        assert!(row.schema > halo_core_model::API_TOKEN_SCHEMA_VERSION);
+        // The schema is in the AAD.
+        let mut forged = row;
+        forged.schema = 4;
+        assert!(matches!(
+            r.payload(&forged),
+            Err(RepoError::Vault(VaultError::Decrypt))
+        ));
+    }
+
+    #[test]
+    fn an_api_token_credential_stays_at_schema_4() {
+        let mut r = repo();
+        let c = Credential {
+            id: Uuid::new_v4(),
+            name: "t".into(),
+            username: "root@pam!halo".into(),
+            domain: None,
+            secret: halo_core_model::CredentialSecret::ApiToken {
+                secret: halo_core_model::SecretText::new("s"),
+            },
+        };
+        r.save_credential(&c, 1).unwrap();
+        assert_eq!(r.store().get(c.id).unwrap().unwrap().schema, 4);
     }
 
     #[test]
@@ -1248,6 +1329,42 @@ mod pinned_cert_tests {
         assert_eq!(row.rtype, RTYPE_PINNED_CERT);
         assert!(!row.envelope.windows(4).any(|w| w == b"pc01"));
     }
+    #[test]
+    fn pins_and_acks_are_stamped_with_the_schema_their_protocol_needs() {
+        use halo_core_model::{PIKVM_SCHEMA_VERSION, PROXMOX_SCHEMA_VERSION};
+        let mut r = repo();
+        let schema_of = |r: &Repository, id| r.store().get(id).unwrap().unwrap().schema;
+        let rdp = r
+            .pin_cert(PinnedCert::new("a", 3389, Protocol::Rdp, "AA", "", 1, 1), 1)
+            .unwrap();
+        assert_eq!(schema_of(&r, rdp.id), BASE_SCHEMA_VERSION);
+        // An app that doesn't know the protocol leaves the row alone instead
+        // of quarantining it.
+        let kvm = r
+            .pin_cert(
+                PinnedCert::new("b", 443, Protocol::PiKvm, "BB", "", 1, 1),
+                1,
+            )
+            .unwrap();
+        assert_eq!(schema_of(&r, kvm.id), PIKVM_SCHEMA_VERSION);
+        let pve = r
+            .pin_cert(
+                PinnedCert::new("c", 8006, Protocol::Proxmox, "CC", "", 1, 1),
+                1,
+            )
+            .unwrap();
+        assert_eq!(schema_of(&r, pve.id), PROXMOX_SCHEMA_VERSION);
+        let vnc = r
+            .ack_insecure("d", 5900, Protocol::Vnc, InsecureKind::NoPassword, 1)
+            .unwrap();
+        assert_eq!(schema_of(&r, vnc.id), BASE_SCHEMA_VERSION);
+        let kvm_ack = r
+            .ack_insecure("e", 443, Protocol::PiKvm, InsecureKind::Unencrypted, 1)
+            .unwrap();
+        assert_eq!(schema_of(&r, kvm_ack.id), PIKVM_SCHEMA_VERSION);
+        assert_eq!(r.load_pinned_certs(2).unwrap().len(), 3);
+    }
+
     #[test]
     fn pins_are_separate_by_protocol_and_normalize_old_hosts() {
         let mut r = repo();

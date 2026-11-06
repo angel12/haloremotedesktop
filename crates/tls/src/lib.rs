@@ -8,10 +8,13 @@
 
 pub mod cert;
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
+use tokio::time::{timeout_at, Instant};
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
@@ -165,6 +168,77 @@ pub async fn connect(
     Ok((tls, Presented { leaf, chain }))
 }
 
+/// Why [`open_presented`] failed. Callers map these onto their own errors.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OpenError {
+    #[error("the name did not resolve")]
+    Dns,
+    #[error("timed out")]
+    Timeout,
+    #[error("no address could be reached")]
+    Unreachable,
+    /// The certificate differs from the fingerprint accepted earlier.
+    #[error("the certificate changed")]
+    CertChanged,
+    /// A TCP failure; callers classify the kind as they do for any I/O error.
+    #[error("I/O error: {0:?}")]
+    Io(std::io::ErrorKind),
+    #[error(transparent)]
+    Tls(#[from] Error),
+}
+
+/// Connects to `host:port` and runs the TLS handshake, offering `alpn`.
+/// Nothing is sent. The whole open takes at most `timeout`. With `expect`
+/// (a fingerprint accepted earlier, in [`CertInfo::sha256`]'s form) a
+/// different certificate fails with `CertChanged`.
+pub async fn open_presented(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    expect: Option<&str>,
+    alpn: &[&[u8]],
+) -> Result<(TlsStream, CertInfo, Presented), OpenError> {
+    let deadline = Instant::now() + timeout;
+    let addrs: Vec<SocketAddr> =
+        match timeout_at(deadline, tokio::net::lookup_host((host, port))).await {
+            Err(_) => return Err(OpenError::Timeout),
+            Ok(Err(_)) => return Err(OpenError::Dns),
+            Ok(Ok(addrs)) => addrs.collect(),
+        };
+    if addrs.is_empty() {
+        return Err(OpenError::Dns);
+    }
+    let mut last = OpenError::Unreachable;
+    let mut tcp = None;
+    for addr in addrs {
+        match timeout_at(deadline, TcpStream::connect(addr)).await {
+            Err(_) => return Err(OpenError::Timeout),
+            Ok(Err(e)) => last = OpenError::Io(e.kind()),
+            Ok(Ok(s)) => {
+                tcp = Some(s);
+                break;
+            }
+        }
+    }
+    let tcp = tcp.ok_or(last)?;
+    let _ = tcp.set_nodelay(true);
+    // A dead peer shows up within about a minute even while nothing is sent.
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    let _ = SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
+
+    let (tls, presented) = timeout_at(deadline, connect(tcp, host, alpn))
+        .await
+        .map_err(|_| OpenError::Timeout)??;
+    let info = CertInfo::parse(presented.leaf.as_ref(), host)?;
+    if expect.is_some_and(|accepted| accepted != info.sha256) {
+        return Err(OpenError::CertChanged);
+    }
+    Ok((tls, info, presented))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +315,48 @@ mod tests {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let (tls, _) = connect(tcp, "pve.test", &[b"http/1.1"]).await.unwrap();
         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+    }
+
+    #[tokio::test]
+    async fn open_checks_the_accepted_fingerprint() {
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let der = cert.der().to_vec();
+        let server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(der.clone())],
+                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+        let wait = Duration::from_secs(5);
+        let host = "127.0.0.1";
+        let good = fingerprint(&der);
+        assert!(open_presented(host, port, wait, None, &[]).await.is_ok());
+        assert!(open_presented(host, port, wait, Some(&good), &[])
+            .await
+            .is_ok());
+        assert!(matches!(
+            open_presented(host, port, wait, Some("00:11:22"), &[])
+                .await
+                .err(),
+            Some(OpenError::CertChanged)
+        ));
     }
 
     #[tokio::test]

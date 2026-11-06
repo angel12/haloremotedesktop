@@ -47,6 +47,9 @@ jobs:
       # The Proxmox capture feature (raw fixtures, redaction) is off by default.
       - run: cargo test -p halo-proto-proxmox --features capture --locked
       - run: cargo clippy -p halo-proto-proxmox --all-targets --features capture --locked -- -D warnings
+      # The same for the GL.iNet / PiKVM capture feature (raw frames, redaction, recording).
+      - run: cargo test -p halo-proto-pikvm --features capture --locked
+      - run: cargo clippy -p halo-proto-pikvm --all-targets --features capture --locked -- -D warnings
 
   apple:
     # Runs alongside the rust job (a different machine) rather than after it.
@@ -126,33 +129,47 @@ jobs:
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
           rustup show active-toolchain || rustup default stable
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin
+          rustup component add clippy
+      - name: Test (Rust, Apple-only decoder)
+        # Only the VideoToolbox decoder (crates/h264/src/vt.rs) is Apple-only. The Linux job
+        # builds and tests the PiKVM driver and the FFI too, with the stand-in decoder; here
+        # they run again over VideoToolbox, and vt.rs is linted, which Linux can't do.
+        run: |
+          export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+          cargo clippy --locked -p halo-h264 --all-targets -- -D warnings
+          cargo test --locked -p halo-h264 -p halo-session -p halo-ffi -p halo-proto-pikvm
       - name: XcodeGen
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Build XCFramework
         run: scripts/build-xcframework.sh
-      - name: Build test-sshd, test-vncd, test-rdpd and test-pved
+      - name: Build test-sshd, test-vncd, test-rdpd, test-pved and test-kvmd
         run: |
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
           cargo build --locked -p halo-ssh-testserver --bin test-sshd -p halo-vnc-testserver --bin test-vncd \
-            -p halo-rdp-testserver --bin test-rdpd -p halo-proxmox-testserver --bin test-pved
-      - name: Start test-sshd, test-vncd, test-rdpd and test-pved
+            -p halo-rdp-testserver --bin test-rdpd -p halo-proxmox-testserver --bin test-pved \
+            -p halo-pikvm-testserver --bin test-kvmd
+      - name: Start test-sshd, test-vncd, test-rdpd, test-pved and test-kvmd
         # UI and session tests sign in to them (the simulator shares this network): test-sshd on
         # 127.0.0.1:2222, test-vncd on 127.0.0.1:5959 with the log the UI tests read on 5960, and
         # test-rdpd on 127.0.0.1:3390 with its log on 3391 (3392 rotates its certificate, so don't probe it),
-        # and test-pved on 127.0.0.1:8007 with its log on 8008 (8009 rotates its certificate, so don't probe it).
+        # test-pved on 127.0.0.1:8007 with its log on 8008 (8009 rotates its certificate, so don't probe it),
+        # and test-kvmd on 127.0.0.1:8443 (ready when it prints its "listening" line).
         run: |
           mkdir -p build
           nohup target/debug/test-sshd --port 2222 > build/test-sshd.log 2>&1 &
           nohup target/debug/test-vncd --port 5959 > build/test-vncd.log 2>&1 &
           nohup target/debug/test-rdpd --port 3390 > build/test-rdpd.log 2>&1 &
           nohup target/debug/test-pved --port 8007 > build/test-pved.log 2>&1 &
+          nohup target/debug/test-kvmd --port 8443 > build/test-kvmd.log 2>&1 &
           for i in $(seq 1 40); do
             nc -z 127.0.0.1 2222 && nc -z 127.0.0.1 5959 && nc -z 127.0.0.1 5960 \
               && nc -z 127.0.0.1 3390 && nc -z 127.0.0.1 3391 \
-              && nc -z 127.0.0.1 8007 && nc -z 127.0.0.1 8008 && exit 0
+              && nc -z 127.0.0.1 8007 && nc -z 127.0.0.1 8008 \
+              && grep -q "test-kvmd listening" build/test-kvmd.log && exit 0
             sleep 0.5
           done
-          cat build/test-sshd.log build/test-vncd.log build/test-rdpd.log build/test-pved.log; exit 1
+          cat build/test-sshd.log build/test-vncd.log build/test-rdpd.log build/test-pved.log \
+            build/test-kvmd.log; exit 1
       - name: Metal Toolchain
         # SwiftTerm compiles a Metal shader. Since Xcode 26 the Metal toolchain is a separate
         # download; install it once on this runner if it's missing.
@@ -207,6 +224,7 @@ jobs:
           pkill -f "test-vncd --port 5959" || true
           pkill -f "test-rdpd --port 3390" || true
           pkill -f "test-pved --port 8007" || true
+          pkill -f "test-kvmd --port 8443" || true
       - uses: actions/upload-artifact@v3
         if: failure()
         # Keep v3 pending deployment-specific validation; see docs/rust-ci.md.

@@ -296,6 +296,35 @@ mod tests {
     }
 
     #[test]
+    fn pikvm_settings_merge_field_by_field() {
+        let ep = |view_only: &str, scaling: &str| {
+            json!({"kind": {"type": "host", "endpoints": {"e1": {"settings": {
+                "protocol": "pikvm",
+                "view_only": {"mode": view_only},
+                "scaling": {"mode": scaling}
+            }}}}})
+        };
+        let mut c = Clocks::new();
+        let old = ep("inherit", "inherit");
+        stamp(&NODE_RULES, None, &old, &mut c, at(1));
+        assert_eq!(c["/kind/endpoints/e1/settings/view_only"], at(1));
+        assert_eq!(c["/kind/endpoints/e1/settings/scaling"], at(1));
+        stamp(
+            &NODE_RULES,
+            Some(&old),
+            &ep("value", "inherit"),
+            &mut c,
+            at(2),
+        );
+        assert_eq!(c["/kind/endpoints/e1/settings/view_only"], at(2));
+        assert_eq!(
+            c["/kind/endpoints/e1/settings/scaling"],
+            at(1),
+            "the untouched field keeps its clock"
+        );
+    }
+
+    #[test]
     fn inheritable_values_and_secrets_are_one_unit() {
         let old = json!({"port": {"mode": "inherit"}});
         let new = json!({"port": {"mode": "value", "value": 2222}});

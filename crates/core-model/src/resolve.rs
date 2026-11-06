@@ -3,8 +3,8 @@ use uuid::Uuid;
 use crate::inherit::{CredRef, Inheritable, Origin, Resolved};
 use crate::node::{Endpoint, Host};
 use crate::protocol::{
-    ArdAuthMode, AudioMode, ColorDepth, Defaults, DpiScale, PhoneResolution, Protocol,
-    ProtocolSettings, ProxmoxGuest, ProxmoxSettings, RdpSettings, Resolution, Scaling,
+    ArdAuthMode, AudioMode, ColorDepth, Defaults, DpiScale, PhoneResolution, PiKvmSettings,
+    Protocol, ProtocolSettings, ProxmoxGuest, ProxmoxSettings, RdpSettings, Resolution, Scaling,
     ScreenSharingSettings, SshSettings, VncQuality, VncSettings,
 };
 use crate::tree::{Tree, TreeError};
@@ -28,6 +28,7 @@ pub enum EffectiveSettings {
     Vnc(EffectiveVnc),
     ScreenSharing(EffectiveScreenSharing),
     Proxmox(EffectiveProxmox),
+    PiKvm(EffectivePiKvm),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +68,12 @@ pub struct EffectiveProxmox {
     /// The endpoint's own; never inherited.
     pub guest: Option<ProxmoxGuest>,
     pub console: EffectiveVnc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectivePiKvm {
+    pub view_only: Resolved<bool>,
+    pub scaling: Resolved<Scaling>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +264,19 @@ fn resolve_proxmox(own: &ProxmoxSettings, folders: &[(Origin, &Defaults)]) -> Ef
     }
 }
 
+fn resolve_pikvm(own: &PiKvmSettings, folders: &[(Origin, &Defaults)]) -> EffectivePiKvm {
+    let layers: Vec<(Origin, &PiKvmSettings)> = std::iter::once((Origin::Own, own))
+        .chain(folders.iter().map(|(o, d)| (*o, &d.pikvm.settings)))
+        .collect();
+    EffectivePiKvm {
+        view_only: first_set(layers.iter().map(|(o, s)| (*o, &s.view_only)), false),
+        scaling: first_set(
+            layers.iter().map(|(o, s)| (*o, &s.scaling)),
+            Scaling::SmartSizing,
+        ),
+    }
+}
+
 fn resolve_vnc_layers<'a>(
     own: &'a VncSettings,
     folders: impl Iterator<Item = (Origin, &'a VncSettings)>,
@@ -341,6 +361,7 @@ impl Tree {
             ProtocolSettings::Proxmox(s) => {
                 EffectiveSettings::Proxmox(resolve_proxmox(s, &folders))
             }
+            ProtocolSettings::PiKvm(s) => EffectiveSettings::PiKvm(resolve_pikvm(s, &folders)),
         }
     }
 
@@ -944,6 +965,80 @@ mod tests {
             fx.tree.resolve(fx.db01, missing).unwrap_err(),
             TreeError::EndpointNotFound(missing)
         );
+    }
+
+    #[test]
+    fn pikvm_inherits_view_only_scaling_credential_and_port() {
+        let mut fx = fixture();
+        let token = Uuid::new_v4();
+        let d = &mut fx
+            .tree
+            .get_mut(fx.prod)
+            .unwrap()
+            .as_folder_mut()
+            .unwrap()
+            .defaults;
+        d.pikvm.credential = CredRef::Saved(token);
+        d.pikvm.port = Inheritable::Value(8443);
+        d.pikvm.settings.view_only = Inheritable::Value(true);
+        d.pikvm.settings.scaling = Inheritable::Value(Scaling::ActualSize);
+        // VNC defaults on the same folder must not leak into PiKVM.
+        d.vnc.settings.view_only = Inheritable::Value(false);
+
+        let mut host = Node::new_host("kvm", Some(fx.prod), "k", "10.0.0.6");
+        let ep =
+            host.as_host_mut()
+                .unwrap()
+                .add_endpoint(Endpoint::new(ProtocolSettings::new_default(
+                    Protocol::PiKvm,
+                )));
+        let host_id = host.id;
+        fx.tree.upsert(host);
+
+        let e = fx.tree.resolve(host_id, ep).unwrap();
+        assert_eq!(e.protocol, Protocol::PiKvm);
+        assert_eq!(e.port.value, 8443);
+        assert_eq!(e.credential.value, CredRef::Saved(token));
+        let EffectiveSettings::PiKvm(p) = e.settings else {
+            panic!("not pikvm")
+        };
+        assert!(p.view_only.value);
+        assert_eq!(p.view_only.origin, Origin::Folder(fx.prod));
+        assert_eq!(p.scaling.value, Scaling::ActualSize);
+
+        // The endpoint's own value beats the folder's.
+        let host = fx.tree.get_mut(host_id).unwrap().as_host_mut().unwrap();
+        let ProtocolSettings::PiKvm(s) = &mut host.endpoints.get_mut(&ep).unwrap().settings else {
+            panic!("not pikvm")
+        };
+        s.view_only = Inheritable::Value(false);
+        let e = fx.tree.resolve(host_id, ep).unwrap();
+        let EffectiveSettings::PiKvm(p) = e.settings else {
+            panic!("not pikvm")
+        };
+        assert!(!p.view_only.value);
+        assert_eq!(p.view_only.origin, Origin::Own);
+    }
+
+    #[test]
+    fn pikvm_falls_back_to_the_built_in_defaults() {
+        let mut fx = fixture();
+        let mut host = Node::new_host("kvm", Some(fx.prod), "k", "10.0.0.6");
+        let ep =
+            host.as_host_mut()
+                .unwrap()
+                .add_endpoint(Endpoint::new(ProtocolSettings::new_default(
+                    Protocol::PiKvm,
+                )));
+        let host_id = host.id;
+        fx.tree.upsert(host);
+        let e = fx.tree.resolve(host_id, ep).unwrap();
+        assert_eq!(e.port.value, 443);
+        let EffectiveSettings::PiKvm(p) = e.settings else {
+            panic!("not pikvm")
+        };
+        assert!(!p.view_only.value);
+        assert_eq!(p.scaling.value, Scaling::SmartSizing);
     }
 
     #[test]

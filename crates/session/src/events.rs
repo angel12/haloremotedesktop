@@ -265,6 +265,12 @@ pub enum SessionEvent {
         text: String,
     },
     Bell,
+    /// Whether the computer behind a KVM is sending video (GL.iNet / PiKVM). The
+    /// app shows "No video from the computer" over the last picture while `online`
+    /// is false.
+    VideoSignal {
+        online: bool,
+    },
     Closed(CloseReason),
     /// A non-fatal message for the user, shown as a banner. Never contains secrets.
     Notice {

@@ -10,6 +10,9 @@ pub enum Protocol {
     Vnc,
     ScreenSharing,
     Proxmox,
+    /// A GL.iNet or PiKVM KVM. Stored as `pikvm`: `snake_case` alone would give `pi_kvm`.
+    #[serde(rename = "pikvm")]
+    PiKvm,
 }
 
 impl Protocol {
@@ -19,6 +22,7 @@ impl Protocol {
             Protocol::Ssh => 22,
             Protocol::Vnc | Protocol::ScreenSharing => 5900,
             Protocol::Proxmox => 8006,
+            Protocol::PiKvm => 443,
         }
     }
 }
@@ -184,6 +188,14 @@ pub struct ProxmoxSettings {
     pub console: VncSettings,
 }
 
+/// A GL.iNet / PiKVM endpoint's display settings. kvmd has no quality, clipboard
+/// or resize controls, so only these two are kept, inherited as VNC's are.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PiKvmSettings {
+    pub view_only: Inheritable<bool>,
+    pub scaling: Inheritable<Scaling>,
+}
+
 /// An endpoint's own settings. The variant decides the endpoint's protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "snake_case")]
@@ -193,6 +205,8 @@ pub enum ProtocolSettings {
     Vnc(VncSettings),
     ScreenSharing(ScreenSharingSettings),
     Proxmox(ProxmoxSettings),
+    #[serde(rename = "pikvm")]
+    PiKvm(PiKvmSettings),
 }
 
 impl ProtocolSettings {
@@ -205,6 +219,7 @@ impl ProtocolSettings {
                 ProtocolSettings::ScreenSharing(ScreenSharingSettings::default())
             }
             Protocol::Proxmox => ProtocolSettings::Proxmox(ProxmoxSettings::default()),
+            Protocol::PiKvm => ProtocolSettings::PiKvm(PiKvmSettings::default()),
         }
     }
 
@@ -215,6 +230,7 @@ impl ProtocolSettings {
             ProtocolSettings::Vnc(_) => Protocol::Vnc,
             ProtocolSettings::ScreenSharing(_) => Protocol::ScreenSharing,
             ProtocolSettings::Proxmox(_) => Protocol::Proxmox,
+            ProtocolSettings::PiKvm(_) => Protocol::PiKvm,
         }
     }
 }
@@ -239,6 +255,9 @@ pub struct Defaults {
     /// Added after v1 records were written, so it defaults when missing.
     #[serde(default)]
     pub proxmox: ProtocolDefaults<VncSettings>,
+    /// Added with schema 5, so it defaults when missing.
+    #[serde(default)]
+    pub pikvm: ProtocolDefaults<PiKvmSettings>,
 }
 
 impl Defaults {
@@ -249,6 +268,7 @@ impl Defaults {
             Protocol::Vnc => self.vnc.credential,
             Protocol::ScreenSharing => self.screen_sharing.credential,
             Protocol::Proxmox => self.proxmox.credential,
+            Protocol::PiKvm => self.pikvm.credential,
         }
     }
 
@@ -259,6 +279,7 @@ impl Defaults {
             Protocol::Vnc => &self.vnc.port,
             Protocol::ScreenSharing => &self.screen_sharing.port,
             Protocol::Proxmox => &self.proxmox.port,
+            Protocol::PiKvm => &self.pikvm.port,
         }
     }
 }
@@ -326,12 +347,40 @@ mod tests {
     }
 
     #[test]
+    fn a_pikvm_endpoint_round_trips_under_the_pikvm_key() {
+        let s = ProtocolSettings::PiKvm(PiKvmSettings {
+            view_only: Inheritable::Value(true),
+            scaling: Inheritable::Value(Scaling::ActualSize),
+        });
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""protocol":"pikvm""#));
+        assert_eq!(serde_json::from_str::<ProtocolSettings>(&json).unwrap(), s);
+        assert_eq!(
+            serde_json::to_string(&Protocol::PiKvm).unwrap(),
+            r#""pikvm""#
+        );
+        assert_eq!(
+            serde_json::from_str::<Protocol>(r#""pikvm""#).unwrap(),
+            Protocol::PiKvm
+        );
+    }
+
+    #[test]
+    fn defaults_written_before_pikvm_still_load() {
+        let mut v = serde_json::to_value(Defaults::default()).unwrap();
+        v.as_object_mut().unwrap().remove("pikvm").unwrap();
+        let d = serde_json::from_value::<Defaults>(v).unwrap();
+        assert_eq!(d.pikvm, ProtocolDefaults::default());
+    }
+
+    #[test]
     fn default_ports() {
         assert_eq!(Protocol::Rdp.default_port(), 3389);
         assert_eq!(Protocol::Ssh.default_port(), 22);
         assert_eq!(Protocol::Vnc.default_port(), 5900);
         assert_eq!(Protocol::ScreenSharing.default_port(), 5900);
         assert_eq!(Protocol::Proxmox.default_port(), 8006);
+        assert_eq!(Protocol::PiKvm.default_port(), 443);
     }
 
     #[test]
@@ -342,6 +391,7 @@ mod tests {
             Protocol::Vnc,
             Protocol::ScreenSharing,
             Protocol::Proxmox,
+            Protocol::PiKvm,
         ] {
             assert_eq!(ProtocolSettings::new_default(p).protocol(), p);
         }

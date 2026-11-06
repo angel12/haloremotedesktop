@@ -1005,6 +1005,58 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_5_pikvm_host_syncs_between_devices_and_merges() {
+        use halo_core_model::{Endpoint, ProtocolSettings};
+        let key = VaultKey::generate();
+        let (mut mac, mut phone) = (device(&key), device(&key));
+        let mut host = Node::new_host("kvm", None, "V", "10.0.0.6");
+        host.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(
+                Protocol::PiKvm,
+            )));
+        mac.save_node(&host, 1_000).unwrap();
+        assert_eq!(mac.store().get(host.id).unwrap().unwrap().schema, 5);
+        assert_eq!(
+            phone
+                .merge_remote(&sent(&mac, host.id, b"t1"), 2_000)
+                .unwrap(),
+            Merged::Changed
+        );
+        assert_eq!(node(&mut phone, host.id), host);
+
+        // Both edit: one sets view-only, the other the name; both survive.
+        let mut a = host.clone();
+        for ep in a.as_host_mut().unwrap().endpoints.values_mut() {
+            if let ProtocolSettings::PiKvm(s) = &mut ep.settings {
+                s.view_only = halo_core_model::Inheritable::Value(true);
+            }
+        }
+        mac.save_node(&a, 3_000).unwrap();
+        let mut b = host.clone();
+        b.name = "kvm-b".into();
+        phone.save_node(&b, 3_500).unwrap();
+        phone
+            .merge_remote(&sent(&mac, host.id, b"t2"), 4_000)
+            .unwrap();
+        assert_eq!(phone.store().get(host.id).unwrap().unwrap().schema, 5);
+        let merged = node(&mut phone, host.id);
+        assert_eq!(merged.name, "kvm-b");
+        let ProtocolSettings::PiKvm(s) = &merged
+            .as_host()
+            .unwrap()
+            .endpoints
+            .values()
+            .next()
+            .unwrap()
+            .settings
+        else {
+            panic!("not pikvm")
+        };
+        assert_eq!(s.view_only, halo_core_model::Inheritable::Value(true));
+    }
+
+    #[test]
     fn a_newer_schema_copy_keeps_an_unpushed_local_edit_in_quarantine() {
         let key = VaultKey::generate();
         let mut r = device(&key);

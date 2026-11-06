@@ -7,15 +7,18 @@ members = [
     "crates/core-store",
     "crates/core-sync",
     "crates/framebuffer",
+    "crates/h264",
     "crates/tls",
     "crates/proto-ssh",
     "crates/proto-vnc",
     "crates/proto-rdp",
     "crates/proto-proxmox",
+    "crates/proto-pikvm",
     "crates/ssh-testserver",
     "crates/vnc-testserver",
     "crates/rdp-testserver",
     "crates/proxmox-testserver",
+    "crates/pikvm-testserver",
     "crates/session",
     "crates/ffi",
 ]
@@ -33,15 +36,18 @@ halo-core-vault = { path = "crates/core-vault" }
 halo-core-store = { path = "crates/core-store" }
 halo-core-sync = { path = "crates/core-sync" }
 halo-framebuffer = { path = "crates/framebuffer" }
+halo-h264 = { path = "crates/h264" }
 halo-tls = { path = "crates/tls" }
 halo-proto-ssh = { path = "crates/proto-ssh" }
 halo-proto-vnc = { path = "crates/proto-vnc" }
 halo-proto-rdp = { path = "crates/proto-rdp" }
 halo-proto-proxmox = { path = "crates/proto-proxmox" }
+halo-proto-pikvm = { path = "crates/proto-pikvm" }
 halo-ssh-testserver = { path = "crates/ssh-testserver" }
 halo-vnc-testserver = { path = "crates/vnc-testserver" }
 halo-rdp-testserver = { path = "crates/rdp-testserver" }
 halo-proxmox-testserver = { path = "crates/proxmox-testserver" }
+halo-pikvm-testserver = { path = "crates/pikvm-testserver" }
 halo-session = { path = "crates/session" }
 uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }

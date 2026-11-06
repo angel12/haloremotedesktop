@@ -54,6 +54,7 @@ fn hosts_with_every_protocol_and_folders_follow_the_rules() {
         Protocol::Vnc,
         Protocol::ScreenSharing,
         Protocol::Proxmox,
+        Protocol::PiKvm,
     ] {
         host.as_host_mut()
             .unwrap()

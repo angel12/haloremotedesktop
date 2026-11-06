@@ -10,6 +10,7 @@ extension ProtocolTag {
         case .vnc: "VNC"
         case .screenSharing: "Screen Sharing"
         case .proxmox: "Proxmox Console"
+        case .piKvm: "GL.iNet / PiKVM"
         }
     }
 
@@ -20,6 +21,7 @@ extension ProtocolTag {
         case .vnc: "display"
         case .screenSharing: "macwindow"
         case .proxmox: "server.rack"
+        case .piKvm: "cpu"
         }
     }
 }

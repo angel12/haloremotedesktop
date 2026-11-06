@@ -19,6 +19,8 @@ halo-core-vault.workspace = true
 halo-core-store.workspace = true
 halo-proto-ssh.workspace = true
 halo-proto-proxmox.workspace = true
+halo-proto-pikvm.workspace = true
+halo-h264.workspace = true
 halo-session.workspace = true
 halo-framebuffer.workspace = true
 uniffi.workspace = true
@@ -33,6 +35,7 @@ halo-ssh-testserver.workspace = true
 halo-vnc-testserver.workspace = true
 halo-rdp-testserver.workspace = true
 halo-proxmox-testserver.workspace = true
+halo-pikvm-testserver.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 

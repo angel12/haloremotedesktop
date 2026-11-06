@@ -11,6 +11,8 @@ halo-proto-ssh.workspace = true
 halo-proto-vnc.workspace = true
 halo-proto-rdp.workspace = true
 halo-proto-proxmox.workspace = true
+halo-proto-pikvm.workspace = true
+halo-h264.workspace = true
 halo-framebuffer.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
@@ -21,6 +23,7 @@ halo-ssh-testserver.workspace = true
 halo-vnc-testserver.workspace = true
 halo-rdp-testserver.workspace = true
 halo-proxmox-testserver.workspace = true
+halo-pikvm-testserver.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

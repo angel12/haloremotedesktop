@@ -1533,6 +1533,9 @@ dependencies = [
  "halo-core-store",
  "halo-core-vault",
  "halo-framebuffer",
+ "halo-h264",
+ "halo-pikvm-testserver",
+ "halo-proto-pikvm",
  "halo-proto-proxmox",
  "halo-proto-ssh",
  "halo-proxmox-testserver",
@@ -1557,6 +1560,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-h264"
+version = "0.1.0"
+dependencies = [
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-video-toolbox",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "halo-pikvm-testserver"
+version = "0.1.0"
+dependencies = [
+ "form_urlencoded",
+ "futures-util",
+ "halo-proto-pikvm",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rand 0.8.8",
+ "rcgen",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "halo-proto-pikvm"
+version = "0.1.0"
+dependencies = [
+ "form_urlencoded",
+ "futures-util",
+ "halo-h264",
+ "halo-pikvm-testserver",
+ "halo-tls",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "zeroize",
+]
+
+[[package]]
 name = "halo-proto-proxmox"
 version = "0.1.0"
 dependencies = [
@@ -1572,7 +1625,6 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
- "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
@@ -1681,6 +1733,9 @@ version = "0.1.0"
 dependencies = [
  "halo-bounded-queue",
  "halo-framebuffer",
+ "halo-h264",
+ "halo-pikvm-testserver",
+ "halo-proto-pikvm",
  "halo-proto-proxmox",
  "halo-proto-rdp",
  "halo-proto-ssh",
@@ -1711,6 +1766,7 @@ dependencies = [
  "rcgen",
  "rustls-platform-verifier",
  "sha2 0.10.9",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -3007,6 +3063,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "objc2-core-foundation"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
+
+[[package]]
+name = "objc2-core-media"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05ec576860167a15dd9fce7fbee7512beb4e31f532159d3482d1f9c6caedf31d"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-core-video"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-video-toolbox"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05bf9a3c14831a7d9641b0d81d87dd913ee238a012b2fde27db5a84b56f5df3e"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-video",
 ]
 
 [[package]]

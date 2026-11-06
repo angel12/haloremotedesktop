@@ -21,12 +21,13 @@ pub use halo_proto_proxmox::ApiToken;
 
 use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 use crate::events::{
-    CertificateKind, CredentialPromptKind, GuestPower, InputEvent, NetworkKind, PowerAction,
-    PromptReason, RemoteSize, SessionEvent, SessionState, TermSize,
+    CredentialPromptKind, GuestPower, InputEvent, NetworkKind, PowerAction, PromptReason,
+    RemoteSize, SessionEvent, SessionState, TermSize,
 };
-use crate::prompts::{CertificateRequest, CredentialRequest};
+use crate::prompts::CredentialRequest;
 use crate::rdp::PinnedCertInfo;
 use crate::ssh::{notice_text, EnvError, SaveOffer};
+use crate::trust::CertTrust;
 use crate::vnc::{from_vnc, server_message, start_session, VncSessionReader, VncSessionWriter};
 use halo_proto_rdp::CertInfo;
 
@@ -116,7 +117,7 @@ pub struct ProxmoxDriver<E: ProxmoxEnvironment> {
     /// every attempt so edits apply).
     typed: Option<(Server, ApiToken)>,
     /// The certificate accepted in this session, whatever the vault says.
-    accepted: Option<(Server, CertInfo)>,
+    certs: CertTrust,
     cached: Option<ProxmoxTarget>,
     restarting: Restarting,
 }
@@ -130,7 +131,7 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
             open,
             limits: ProxmoxLimits::default(),
             typed: None,
-            accepted: None,
+            certs: CertTrust::default(),
             cached: None,
             restarting: Arc::new(Mutex::new(None)),
         }
@@ -139,32 +140,6 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
     pub fn with_limits(mut self, limits: ProxmoxLimits) -> Self {
         self.limits = limits;
         self
-    }
-
-    /// `Ok(())` when the certificate is already trusted; otherwise how to ask.
-    fn known(&mut self, target: &ProxmoxTarget, cert: &CertInfo) -> Result<(), CertificateKind> {
-        let server = server_of(target);
-        let earlier = self.accepted.as_ref().filter(|(s, _)| *s == server);
-        if earlier.is_some_and(|(_, c)| c.sha256 == cert.sha256) {
-            return Ok(());
-        }
-        // A certificate that differs from one accepted earlier in this session
-        // is a change, whatever the vault says (it may be locked).
-        let session_change = earlier.map(|(_, old)| CertificateKind::Changed {
-            old_sha256: old.sha256.clone(),
-            old_not_after_ms: old.not_after_ms,
-        });
-        match self.env.pinned_cert(&target.host, target.port) {
-            Ok(Some(pin)) if pin.sha256 == cert.sha256 => {
-                self.accepted = Some((server, cert.clone()));
-                Ok(())
-            }
-            Ok(Some(pin)) => Err(CertificateKind::Changed {
-                old_sha256: pin.sha256,
-                old_not_after_ms: pin.not_after_ms,
-            }),
-            Ok(None) | Err(_) => Err(session_change.unwrap_or(CertificateKind::New)),
-        }
     }
 
     /// Looks at the server's certificate and makes sure it is trusted, asking
@@ -180,48 +155,17 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
                 .await
                 .map_err(|e| from_proxmox(&e))?;
         drop(tls);
-        let kind = match self.known(target, &cert) {
-            Ok(()) => return Ok(cert.sha256),
-            Err(kind) => kind,
-        };
-        // A CA-authorized renewal supersedes an old manual pin for this attempt.
-        // Keep the manual pin unchanged; subsequent requests bind to the new fingerprint.
-        let trusted_by_system = tls::check_system_trust(&presented, &target.host).await;
-        if trusted_by_system && cert.name_matches {
-            self.accepted = Some((server_of(target), cert.clone()));
-            return Ok(cert.sha256);
-        }
-        // A reconnect never asks.
-        if ctx.reconnect {
-            return Err(match kind {
-                CertificateKind::New => ConnectError::TrustRejected,
-                CertificateKind::Changed { .. } => ConnectError::HostKeyChanged,
-            });
-        }
-        let trusted = ctx
-            .prompts
-            .certificate(CertificateRequest {
-                host: target.host.clone(),
-                port: target.port,
-                sha256: cert.sha256.clone(),
-                subject: cert.subject.clone(),
-                issuer: cert.issuer.clone(),
-                not_before_ms: cert.not_before_ms,
-                not_after_ms: cert.not_after_ms,
-                trusted_by_system,
-                name_matches: cert.name_matches,
-                kind,
-            })
-            .await;
-        if !trusted {
-            return Err(ConnectError::TrustRejected);
-        }
-        if let Err(e) = self.env.pin_cert(&target.host, target.port, &cert) {
-            ctx.events.push(SessionEvent::Notice {
-                message: notice_text("remember this certificate", &e),
-            });
-        }
-        self.accepted = Some((server_of(target), cert.clone()));
+        let (host, port) = (target.host.as_str(), target.port);
+        self.certs
+            .decide(
+                ctx,
+                (host, port),
+                &cert,
+                || self.env.pinned_cert(host, port),
+                || tls::check_system_trust(&presented, host),
+                |cert| self.env.pin_cert(host, port, cert),
+            )
+            .await?;
         Ok(cert.sha256)
     }
 

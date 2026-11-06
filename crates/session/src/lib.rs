@@ -1,17 +1,19 @@
 //! Halo's session layer: one task per open connection, a pulled event stream
 //! for the UI, prompts, reconnects. Protocol-agnostic behind [`Driver`]; SSH
-//! VNC / Screen Sharing, RDP and Proxmox drivers.
+//! VNC / Screen Sharing, RDP, Proxmox and GL.iNet / PiKVM drivers.
 #![forbid(unsafe_code)]
 
 mod driver;
 mod events;
 mod machine;
 mod manager;
+mod pikvm;
 mod prompts;
 mod proxmox;
 mod queue;
 mod rdp;
 mod ssh;
+mod trust;
 mod vnc;
 
 pub use driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
@@ -22,6 +24,10 @@ pub use events::{
 };
 pub use machine::{BACKOFF_SECS, GIVE_UP_AFTER};
 pub use manager::{SessionHandle, SessionManager};
+pub use pikvm::{
+    DecoderFactory, PiKvmCredential, PiKvmDriver, PiKvmEnvironment, PiKvmLimits, PiKvmReader,
+    PiKvmTarget, PiKvmWriter,
+};
 pub use prompts::{CertificateRequest, CredentialRequest, Prompts, TrustRequest};
 pub use proxmox::{
     ApiToken, GuestKind, GuestRef, ProxmoxDriver, ProxmoxEnvironment, ProxmoxGuestTarget,

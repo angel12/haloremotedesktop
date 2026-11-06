@@ -12,9 +12,11 @@ pub mod trust;
 
 /// The highest record schema this build reads. 1: the bare record JSON.
 /// 2: `{"r": record, "c": clocks}` (iCloud sync). 3: a computer holding a
-/// Proxmox endpoint, which older apps can't decode. 4: an API token credential. All four are read.
+/// Proxmox endpoint, which older apps can't decode. 4: an API token credential.
+/// 5: a computer holding a GL.iNet / PiKVM endpoint, or a folder with non-default
+/// PiKVM defaults. All five are read.
 /// Rows above this are kept untouched, never opened.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// The schema of every row that needs nothing newer than the sync format.
 pub const BASE_SCHEMA_VERSION: u32 = 2;
@@ -25,6 +27,10 @@ pub const PROXMOX_SCHEMA_VERSION: u32 = 3;
 
 /// API token credentials must be skipped by readers that only know passwords and keys.
 pub const API_TOKEN_SCHEMA_VERSION: u32 = 4;
+
+/// The schema of a computer with a GL.iNet / PiKVM endpoint, and of a folder
+/// whose PiKVM defaults are set.
+pub const PIKVM_SCHEMA_VERSION: u32 = 5;
 
 pub use credential::{Credential, CredentialSecret};
 pub use inherit::{CredRef, Inheritable, Origin, Resolved};
