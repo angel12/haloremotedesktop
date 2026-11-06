@@ -10,9 +10,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 
 use halo_framebuffer::Framebuffer;
+use halo_proto_vnc::apple;
 use halo_proto_vnc::client::{MAX_BODY, MAX_CUT_TEXT};
 use halo_proto_vnc::messages::{self as m, PixelFormat};
-use halo_proto_vnc::{connect, ConnectParams, VncError, VncEvent, VncReader, VncWriter};
+use halo_proto_vnc::{
+    connect, AppleFeatures, ConnectParams, VncError, VncEvent, VncReader, VncWriter,
+};
 use halo_vnc_testserver::{TestVncConfig, TestVncServer};
 
 fn params(server: &TestVncServer) -> ConnectParams {
@@ -110,6 +113,322 @@ async fn screen_sharing_signs_in_with_type_30_after_apples_version() {
     let authed = hs.auth_ard("halo", "halo-test").await.unwrap();
     assert_eq!(authed.width, 320);
     assert_eq!(server.log().chosen_security, vec![m::SEC_ARD]);
+}
+
+fn apple_server_config() -> TestVncConfig {
+    TestVncConfig {
+        apple_version: true,
+        ..TestVncConfig::default()
+    }
+}
+
+fn apple_params(server: &TestVncServer) -> ConnectParams {
+    let mut p = params(server);
+    p.apple = true;
+    p
+}
+
+/// Signs in with type 30, as Halo signs in to a Mac.
+async fn open_apple(server: &TestVncServer, fb: &Arc<Framebuffer>) -> (VncReader, VncWriter) {
+    let hs = connect(&apple_params(server)).await.unwrap();
+    let authed = hs.auth_ard("halo", "halo-test").await.unwrap();
+    assert!(authed.apple().is_some());
+    authed.start(fb.clone())
+}
+
+#[tokio::test]
+async fn apples_version_is_answered_only_when_asked_for_and_announced() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let authed = connect(&apple_params(&mac))
+        .await
+        .unwrap()
+        .auth_ard("halo", "halo-test")
+        .await
+        .unwrap();
+    assert_eq!(
+        authed.apple(),
+        Some(AppleFeatures {
+            clipboard: true,
+            scroll: true
+        })
+    );
+    // The name comes out of Apple's extended name field.
+    assert_eq!(authed.name, "Halo test");
+    assert_eq!((authed.width, authed.height), (320, 200));
+
+    // Not asked for: 3.8, as before.
+    let authed = connect(&params(&mac))
+        .await
+        .unwrap()
+        .auth_ard("halo", "halo-test")
+        .await
+        .unwrap();
+    assert_eq!((authed.apple(), authed.name.as_str()), (None, "Halo test"));
+    assert_eq!(mac.log().versions, vec!["RFB 003.889", "RFB 003.008"]);
+
+    // Asked for, but the server announces 3.8.
+    let plain = TestVncServer::start(TestVncConfig::default()).await;
+    let authed = connect(&apple_params(&plain))
+        .await
+        .unwrap()
+        .auth_ard("halo", "halo-test")
+        .await
+        .unwrap();
+    assert_eq!(authed.apple(), None);
+    assert_eq!(plain.log().versions, vec!["RFB 003.008"]);
+}
+
+#[tokio::test]
+async fn a_refusal_on_apples_version_has_no_reason() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let hs = connect(&apple_params(&mac)).await.unwrap();
+    assert_eq!(
+        hs.auth_ard("halo", "nope").await.err(),
+        Some(VncError::AuthFailed(String::new()))
+    );
+}
+
+#[tokio::test]
+async fn the_pasteboard_switch_on_goes_first_on_apples_version() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, _writer) = open_apple(&mac, &fb).await;
+    until("the first frame", || shows(&fb, &mac)).await;
+    let received = mac.log().received;
+    assert_eq!(
+        received[..6],
+        [
+            apple::VIEWER_INFO,
+            apple::SET_MODE,
+            apple::AUTO_PASTEBOARD,
+            m::C_SET_PIXEL_FORMAT,
+            m::C_SET_ENCODINGS,
+            m::C_UPDATE_REQUEST
+        ]
+    );
+
+    // A Mac that doesn't take them gets none, and the session still runs.
+    let quiet = TestVncServer::start(TestVncConfig {
+        apple_accepts: vec![m::C_SET_PIXEL_FORMAT, m::C_SET_ENCODINGS],
+        ..apple_server_config()
+    })
+    .await;
+    let hs = connect(&apple_params(&quiet)).await.unwrap();
+    let authed = hs.auth_ard("halo", "halo-test").await.unwrap();
+    assert_eq!(authed.apple(), Some(AppleFeatures::default()));
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, _writer) = authed.start(fb.clone());
+    until("the first frame", || shows(&fb, &quiet)).await;
+    assert_eq!(
+        quiet.log().received[..3],
+        [
+            m::C_SET_PIXEL_FORMAT,
+            m::C_SET_ENCODINGS,
+            m::C_UPDATE_REQUEST
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_clipboard_goes_both_ways_on_apples_version_without_echoes() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (mut reader, writer) = open_apple(&mac, &fb).await;
+    writer.cut_text("from Halo 🍐");
+    until("the paste", || mac.log().cut_text.len() == 1).await;
+    assert_eq!(mac.log().cut_text, vec!["from Halo 🍐".to_owned()]);
+    // The Mac reports Halo's paste as a change; that echo is fetched and dropped.
+    until("the echo's fetch", || mac.log().fetches == 1).await;
+
+    mac.send_clipboard("from Halo 🍎");
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::ClipboardText(_))).await;
+    assert_eq!(e, VncEvent::ClipboardText("from Halo 🍎".into()));
+
+    // The same text copied on the Mac later still comes through.
+    writer.cut_text("again");
+    until("the second echo's fetch", || mac.log().fetches == 3).await;
+    mac.send_clipboard("again");
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::ClipboardText(_))).await;
+    assert_eq!(e, VncEvent::ClipboardText("again".into()));
+
+    // Empty text clears the Mac's pasteboard.
+    writer.cut_text("");
+    until("the clear", || mac.log().cut_text.len() == 3).await;
+    assert_eq!(mac.log().cut_text[2], "");
+}
+
+/// A fake Mac: Apple's 003.889 with security type 1, an extended ServerInit
+/// that takes everything, then `after` on the socket.
+async fn fake_mac<F, Fut>(after: F) -> u16
+where
+    F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(apple::VERSION).await.unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, apple::VERSION);
+        s.write_all(&[1, m::SEC_NONE]).await.unwrap();
+        let mut ty = [0u8; 1];
+        s.read_exact(&mut ty).await.unwrap();
+        s.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let mut init = [0u8; 1];
+        s.read_exact(&mut init).await.unwrap();
+        assert_eq!(init[0], apple::CLIENT_INIT);
+        let all: Vec<u8> = (0..=127).collect();
+        let field = apple::name_field(2, &all, "fake Mac");
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&8u16.to_be_bytes());
+        msg.extend_from_slice(&8u16.to_be_bytes());
+        msg.extend_from_slice(&PixelFormat::BGRX.to_bytes());
+        msg.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        msg.extend_from_slice(&field);
+        s.write_all(&msg).await.unwrap();
+        after(s).await;
+    });
+    port
+}
+
+/// A pasteboard message with a hand-made header and body.
+fn raw_pasteboard(size: u32, body: &[u8]) -> Vec<u8> {
+    let mut msg = vec![apple::PASTEBOARD, 0, 0, 0, 0, 0, 0, 1];
+    msg.extend_from_slice(&size.to_be_bytes());
+    msg.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    msg.extend_from_slice(body);
+    msg
+}
+
+#[tokio::test]
+async fn unreadable_or_oversized_pasteboards_are_dropped_without_closing() {
+    let port = fake_mac(|mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        let mut u = apple::misc_status(apple::HEARTBEAT).to_vec();
+        // Declared past 100 MiB: skipped unread.
+        u.extend(raw_pasteboard(apple::MAX_ARCHIVE + 1, b"0123456789"));
+        // Under the protocol maximum but beyond the clipboard working budget.
+        u.extend(raw_pasteboard(24 * 1024 * 1024, b"tiny"));
+        // Not zlib.
+        u.extend(raw_pasteboard(64, b"garbage!"));
+        // Inflates past its declared size.
+        let good = apple::pasteboard(1, "a longer text than declared");
+        let clen = good.len() - apple::PASTEBOARD_HEADER;
+        u.extend(raw_pasteboard(4, &good[apple::PASTEBOARD_HEADER..][..clen]));
+        // No text: an item with no flavors.
+        u.extend(apple::pasteboard(1, ""));
+        u.extend(apple::pasteboard(2, "short"));
+        u.push(m::S_BELL);
+        s.write_all(&u).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    assert_eq!(authed.name, "fake Mac");
+    let (mut reader, _writer) = authed.start(fb);
+    let clips: Vec<_> = stays_up(&mut reader)
+        .await
+        .into_iter()
+        .filter(|e| matches!(e, VncEvent::ClipboardText(_)))
+        .collect();
+    assert_eq!(clips, vec![VncEvent::ClipboardText("short".into())]);
+}
+
+#[tokio::test]
+async fn apples_messages_are_errors_on_3_8() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        s.write_all(&apple::misc_status(apple::HEARTBEAT))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert_eq!(
+        e,
+        VncEvent::Lost(VncError::Protocol("message type 20".into()))
+    );
+}
+
+#[tokio::test]
+async fn a_pasteboard_message_is_an_error_on_3_8() {
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await;
+        s.write_all(&apple::pasteboard(1, "hi")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert_eq!(
+        e,
+        VncEvent::Lost(VncError::Protocol("message type 31".into()))
+    );
+}
+
+#[tokio::test]
+async fn input_is_converted_on_apples_version() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, writer) = open_apple(&mac, &fb).await;
+    writer.key(true, 0xffe9); // Alt_L
+    writer.key(true, 0xffeb); // Super_L
+    writer.pointer(0b100, 5, 6); // right
+    writer.pointer(0b010, 5, 6); // middle
+    writer.scroll(0, 7, 8, 40.0, 25.0);
+    until("the scroll", || mac.log().scrolls.len() == 1).await;
+    let log = mac.log();
+    assert_eq!(log.keys, vec![(true, 0xffe7), (true, 0xffeb)]);
+    assert_eq!(log.pointer, vec![(0b010, 5, 6), (0b100, 5, 6)]);
+    assert_eq!(log.scrolls, vec![(-40, -25, 7, 8)]);
+
+    // A Mac without Apple's scroll event gets wheel clicks.
+    let old = TestVncServer::start(TestVncConfig {
+        apple_accepts: vec![m::C_POINTER],
+        ..apple_server_config()
+    })
+    .await;
+    let (_reader, writer) = open_apple(&old, &fb).await;
+    writer.scroll(0, 7, 8, 0.0, 25.0);
+    until("the clicks", || old.log().pointer.len() == 4).await;
+    assert_eq!(
+        old.log().pointer,
+        vec![(16, 7, 8), (0, 7, 8), (16, 7, 8), (0, 7, 8)]
+    );
+}
+
+#[tokio::test]
+async fn scrolling_on_3_8_is_wheel_clicks_with_the_buttons_held() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, writer) = open(&server, &fb).await;
+    writer.scroll(1, 7, 8, 0.0, 6.0);
+    writer.scroll(1, 7, 8, -12.0, 6.0);
+    until("the clicks", || server.log().pointer.len() == 4).await;
+    // 12 points down make one click; 12 left, another.
+    assert_eq!(
+        server.log().pointer,
+        vec![(17, 7, 8), (1, 7, 8), (33, 7, 8), (1, 7, 8)]
+    );
+    assert!(server.log().scrolls.is_empty());
 }
 
 #[tokio::test]
@@ -645,4 +964,127 @@ async fn oversized_area_is_rejected_at_handshake_and_resize() {
         VncEvent::Lost(VncError::Protocol(_))
     ));
     assert_eq!(fb.size(), (8, 8));
+}
+
+#[tokio::test]
+async fn apple_stalled_clipboard_output_cancels_on_item_budget() {
+    let port = fake_mac(|_s| async move {
+        std::future::pending::<()>().await;
+    })
+    .await;
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (mut reader, writer) = authed.start(Arc::new(Framebuffer::new(1, 1)));
+    // No await: even highly compressible pastes must obey the item budget.
+    for _ in 0..=halo_bounded_queue::MAX_ITEMS {
+        writer.cut_text("small Apple paste");
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .unwrap(),
+        VncEvent::Lost(_)
+    ));
+    writer.close();
+}
+
+#[tokio::test]
+async fn oversized_apple_paste_keeps_connection_usable() {
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (mut reader, writer) = open_apple(&mac, &fb).await;
+    writer.cut_text(&"x".repeat(halo_proto_vnc::client::MAX_CUT_TEXT + 1));
+    writer.cut_text("after oversized paste");
+    until("accepted paste after oversize", || {
+        mac.log().cut_text.len() == 1
+    })
+    .await;
+    assert_eq!(mac.log().cut_text, vec!["after oversized paste".to_owned()]);
+    until("echo fetched", || mac.log().fetches == 1).await;
+    mac.send_clipboard("still receiving");
+    let event = next_matching(&mut reader, |e| matches!(e, VncEvent::ClipboardText(_))).await;
+    assert_eq!(event, VncEvent::ClipboardText("still receiving".into()));
+}
+
+#[tokio::test]
+async fn advertised_messages_have_reader_coverage_and_unknown_types_are_fatal() {
+    let info = apple::viewer_info();
+    let advertised: Vec<_> = (0..=255u8)
+        .filter(|kind| info[34 + usize::from(kind / 8)] & (0x80 >> (kind % 8)) != 0)
+        .collect();
+    assert_eq!(advertised, [0, 1, 2, 3, 20, 31]);
+    for kind in advertised.into_iter().chain([21, 30, 32, 35, 81]) {
+        let supported = matches!(kind, 0 | 1 | 2 | 3 | 20 | 31);
+        let port = fake_mac(move |mut s| async move {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            let mut msg = match kind {
+                0 => vec![0, 0, 0, 0],       // empty framebuffer update
+                1 => vec![1, 0, 0, 0, 0, 0], // empty colour map
+                2 => vec![2],
+                3 => vec![3, 0, 0, 0, 0, 0, 0, 0],
+                20 => apple::misc_status(apple::HEARTBEAT).to_vec(),
+                31 => apple::pasteboard(1, "coverage"),
+                _ => vec![kind], // no undocumented length is guessed
+            };
+            msg.push(m::S_BELL);
+            s.write_all(&msg).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        })
+        .await;
+        let mut p = ConnectParams::new("127.0.0.1", port);
+        p.apple = true;
+        let (mut reader, _writer) = connect(&p)
+            .await
+            .unwrap()
+            .auth_none()
+            .await
+            .unwrap()
+            .start(Arc::new(Framebuffer::new(1, 1)));
+        let event = next_matching(&mut reader, |e| {
+            matches!(e, VncEvent::Bell | VncEvent::Lost(_))
+        })
+        .await;
+        if supported {
+            assert_eq!(event, VncEvent::Bell, "type {kind}");
+        } else {
+            assert_eq!(
+                event,
+                VncEvent::Lost(VncError::Protocol(format!("message type {kind}")))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn truncated_pasteboard_network_frames_end_the_connection() {
+    let message = apple::pasteboard(1, "Unicode 🍎");
+    for end in [1, 8, 15, 16, message.len() - 1] {
+        let partial = message[..end].to_vec();
+        let port = fake_mac(move |mut s| async move {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            s.write_all(&partial).await.unwrap();
+            s.shutdown().await.unwrap();
+        })
+        .await;
+        let mut p = ConnectParams::new("127.0.0.1", port);
+        p.apple = true;
+        let (mut reader, _writer) = connect(&p)
+            .await
+            .unwrap()
+            .auth_none()
+            .await
+            .unwrap()
+            .start(Arc::new(Framebuffer::new(1, 1)));
+        let event = next_matching(&mut reader, |e| {
+            matches!(e, VncEvent::Lost(_) | VncEvent::ClipboardText(_))
+        })
+        .await;
+        assert!(
+            matches!(event, VncEvent::Lost(_)),
+            "truncated at {end}: {event:?}"
+        );
+    }
 }

@@ -1,6 +1,7 @@
 //! RFB (VNC) client for Halo, including Apple Screen Sharing's ARD sign-in.
 #![forbid(unsafe_code)]
 
+pub mod apple;
 pub mod auth;
 pub mod client;
 pub mod decode;
@@ -10,7 +11,7 @@ pub mod messages;
 mod pixels;
 
 pub use client::{
-    connect, connect_stream, Authed, ConnectParams, Handshake, VncEvent, VncReader, VncStream,
-    VncWriter,
+    connect, connect_stream, AppleFeatures, Authed, ConnectParams, Handshake, VncEvent, VncReader,
+    VncStream, VncWriter,
 };
 pub use error::VncError;

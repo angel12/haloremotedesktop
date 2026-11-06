@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use halo_proto_vnc::apple;
 use halo_proto_vnc::auth::{ard_server_open, vnc_response, ArdChallenge};
 use halo_proto_vnc::decode::ZrleEncoder;
 use halo_proto_vnc::messages::{self as m, PixelFormat};
@@ -17,8 +18,12 @@ use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone)]
 pub struct TestVncConfig {
-    /// Announce Apple's `RFB 003.889` instead of `RFB 003.008`.
+    /// Announce Apple's `RFB 003.889` instead of `RFB 003.008`. A client may
+    /// answer either; one answering 003.889 gets Apple's revision.
     pub apple_version: bool,
+    /// On Apple's revision, the client messages the extended ServerInit says
+    /// are accepted.
+    pub apple_accepts: Vec<u8>,
     /// Offered security types, in order.
     pub security: Vec<u8>,
     pub ard_user: String,
@@ -36,6 +41,7 @@ impl Default for TestVncConfig {
     fn default() -> Self {
         Self {
             apple_version: false,
+            apple_accepts: TestVncConfig::APPLE_ACCEPTS.to_vec(),
             security: vec![m::SEC_ARD, m::SEC_VNC],
             ard_user: "halo".into(),
             ard_password: "halo-test".into(),
@@ -49,11 +55,32 @@ impl Default for TestVncConfig {
     }
 }
 
+impl TestVncConfig {
+    /// What a Mac on macOS 26 accepts, of the messages Halo uses.
+    pub const APPLE_ACCEPTS: [u8; 11] = [
+        m::C_SET_PIXEL_FORMAT,
+        m::C_SET_ENCODINGS,
+        m::C_UPDATE_REQUEST,
+        m::C_KEY,
+        m::C_POINTER,
+        apple::SET_MODE,
+        apple::FETCH,
+        apple::AUTO_PASTEBOARD,
+        apple::SCROLL_WHEEL,
+        apple::PASTEBOARD,
+        apple::VIEWER_INFO,
+    ];
+}
+
 /// What clients sent, for assertions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VncLog {
     pub connections: u32,
+    /// Each client's version reply, such as `RFB 003.008`.
+    pub versions: Vec<String>,
     pub chosen_security: Vec<u8>,
+    /// Every client message type, in the order received.
+    pub received: Vec<u8>,
     pub signed_in: u32,
     pub pixel_format: Option<PixelFormat>,
     pub encodings: Vec<i32>,
@@ -62,6 +89,11 @@ pub struct VncLog {
     pub cut_text: Vec<String>,
     pub size_requests: Vec<(u16, u16)>,
     pub updates_sent: u32,
+    /// Pasteboard fetches (Apple's revision).
+    pub fetches: u32,
+    /// Apple's scroll-wheel events: the horizontal and vertical point deltas
+    /// (left and up positive) and the pointer's position.
+    pub scrolls: Vec<(i32, i32, u16, u16)>,
 }
 
 impl VncLog {
@@ -104,7 +136,11 @@ struct Frame {
 enum Push {
     Request(bool),
     Changed,
+    /// New text on the server's clipboard: from the test, or (on Apple's
+    /// revision) pasted by the client, which the Mac reports back too.
     Clipboard(String),
+    /// A pasteboard fetch, with its id.
+    Fetched(u32),
     /// ExtendedDesktopSize reply to a SetDesktopSize: reason 1, `status`.
     Resized(u32),
     /// A CopyRect: source x, y and the destination rectangle.
@@ -261,19 +297,27 @@ async fn serve(
     rx: mpsc::UnboundedReceiver<Push>,
 ) {
     let (mut rd, mut wr) = tokio::io::split(stream);
-    if handshake(&state, &mut rd, &mut wr).await.is_err() {
+    let Ok(apple) = handshake(&state, &mut rd, &mut wr).await else {
         return;
-    }
+    };
     let encodings = Arc::new(Mutex::new(Vec::new()));
-    tokio::spawn(writer(state.clone(), wr, rx, encodings.clone()));
-    let _ = reader(&state, &mut rd, &tx, &encodings).await;
+    let watching = Arc::new(AtomicBool::new(false));
+    tokio::spawn(writer(
+        state.clone(),
+        wr,
+        rx,
+        encodings.clone(),
+        apple.then(|| watching.clone()),
+    ));
+    let _ = reader(&state, &mut rd, &tx, &encodings, &watching).await;
 }
 
+/// Runs the handshake; true when the client answered Apple's revision.
 async fn handshake(
     state: &State,
     rd: &mut ReadHalf<DuplexStream>,
     wr: &mut WriteHalf<DuplexStream>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let config = &state.config;
     let version: &[u8] = if config.apple_version {
         b"RFB 003.889\n"
@@ -283,9 +327,14 @@ async fn handshake(
     wr.write_all(version).await?;
     let mut client_version = [0u8; 12];
     rd.read_exact(&mut client_version).await?;
-    if &client_version != b"RFB 003.008\n" {
-        return Err(std::io::ErrorKind::InvalidData.into());
-    }
+    let apple = match &client_version {
+        b"RFB 003.008\n" => false,
+        v if config.apple_version && v == apple::VERSION => true,
+        _ => return Err(std::io::ErrorKind::InvalidData.into()),
+    };
+    lock(&state.log)
+        .versions
+        .push(String::from_utf8_lossy(&client_version[..11]).into_owned());
     let mut offer = vec![config.security.len() as u8];
     offer.extend_from_slice(&config.security);
     wr.write_all(&offer).await?;
@@ -328,23 +377,38 @@ async fn handshake(
         _ => return Err(std::io::ErrorKind::InvalidData.into()),
     };
     if !ok {
-        let reason = b"Authentication failed";
         let mut msg = 1u32.to_be_bytes().to_vec();
-        msg.extend_from_slice(&(reason.len() as u32).to_be_bytes());
-        msg.extend_from_slice(reason);
+        // Apple's revision sends the result word alone.
+        if !apple {
+            let reason = b"Authentication failed";
+            msg.extend_from_slice(&(reason.len() as u32).to_be_bytes());
+            msg.extend_from_slice(reason);
+        }
         wr.write_all(&msg).await?;
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     wr.write_all(&0u32.to_be_bytes()).await?;
     lock(&state.log).signed_in += 1;
-    let _shared = rd.read_u8().await?;
+    let client_init = rd.read_u8().await?;
     let (w, h) = {
         let f = lock(&state.frame);
         (f.w, f.h)
     };
-    wr.write_all(&m::server_init(w, h, &PixelFormat::BGRX, &config.name))
-        .await?;
-    Ok(())
+    if apple && client_init & 0x80 != 0 {
+        // The extended ServerInit: flags (may control), the accepted
+        // messages, then the name.
+        let field = apple::name_field(0x02, &config.apple_accepts, &config.name);
+        let mut init = w.to_be_bytes().to_vec();
+        init.extend_from_slice(&h.to_be_bytes());
+        init.extend_from_slice(&PixelFormat::BGRX.to_bytes());
+        init.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        init.extend_from_slice(&field);
+        wr.write_all(&init).await?;
+    } else {
+        wr.write_all(&m::server_init(w, h, &PixelFormat::BGRX, &config.name))
+            .await?;
+    }
+    Ok(apple)
 }
 
 async fn reader(
@@ -352,9 +416,12 @@ async fn reader(
     rd: &mut ReadHalf<DuplexStream>,
     tx: &mpsc::UnboundedSender<Push>,
     encodings: &Mutex<Vec<i32>>,
+    watching: &AtomicBool,
 ) -> std::io::Result<()> {
     loop {
-        match rd.read_u8().await? {
+        let ty = rd.read_u8().await?;
+        lock(&state.log).received.push(ty);
+        match ty {
             m::C_SET_PIXEL_FORMAT => {
                 let mut b = [0u8; 19];
                 rd.read_exact(&mut b).await?;
@@ -417,6 +484,56 @@ async fn reader(
                 }
                 let _ = tx.send(Push::Resized(if ok { 0 } else { 1 }));
             }
+            apple::VIEWER_INFO => {
+                let mut b = [0u8; 65];
+                rd.read_exact(&mut b).await?;
+            }
+            apple::SET_MODE => {
+                let mut b = [0u8; 3];
+                rd.read_exact(&mut b).await?;
+            }
+            apple::AUTO_PASTEBOARD => {
+                let mut b = [0u8; 7];
+                rd.read_exact(&mut b).await?;
+                watching.store(b[2] == 1, Ordering::SeqCst);
+            }
+            apple::SCROLL_WHEEL => {
+                let mut b = [0u8; 57];
+                rd.read_exact(&mut b).await?;
+                // b is the message after its type byte.
+                let i32_at =
+                    |at: usize| i32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+                let u16_at = |at: usize| u16::from_be_bytes([b[at], b[at + 1]]);
+                lock(&state.log)
+                    .scrolls
+                    .push((i32_at(25), i32_at(29), u16_at(53), u16_at(55)));
+            }
+            apple::FETCH => {
+                let mut b = [0u8; 7];
+                rd.read_exact(&mut b).await?;
+                let id = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                let _ = tx.send(Push::Fetched(id));
+                // Counted once queued, so a test that waits for it runs after.
+                lock(&state.log).fetches += 1;
+            }
+            apple::PASTEBOARD => {
+                let mut head = [0u8; apple::PASTEBOARD_HEADER - 1];
+                rd.read_exact(&mut head).await?;
+                let size = u32::from_be_bytes([head[7], head[8], head[9], head[10]]);
+                let clen = u32::from_be_bytes([head[11], head[12], head[13], head[14]]);
+                if size > apple::MAX_ARCHIVE || clen > apple::MAX_ARCHIVE {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                let mut compressed = vec![0u8; clen as usize];
+                rd.read_exact(&mut compressed).await?;
+                let text = apple::inflate(&compressed, size as usize)
+                    .and_then(|a| apple::parse_archive(&a))
+                    .map(|items| apple::first_text(&items).unwrap_or_default())
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+                lock(&state.log).cut_text.push(text.clone());
+                // Like a Mac, report the change, the client's own paste included.
+                let _ = tx.send(Push::Clipboard(text));
+            }
             _ => return Err(std::io::ErrorKind::InvalidData.into()),
         }
     }
@@ -427,8 +544,11 @@ async fn writer(
     mut wr: WriteHalf<DuplexStream>,
     mut rx: mpsc::UnboundedReceiver<Push>,
     encodings: Arc<Mutex<Vec<i32>>>,
+    // On Apple's revision: whether the client started AutoPasteboard.
+    watching: Option<Arc<AtomicBool>>,
 ) -> std::io::Result<()> {
     let mut zrle = ZrleEncoder::default();
+    let mut pasteboard = String::new();
     let mut pending: Option<bool> = None;
     let mut dirty = false;
     let mut first = true;
@@ -441,7 +561,22 @@ async fn writer(
             Push::Resized(status) => ext_status = Some(status),
             Push::Copied(c) => copies.push(c),
             Push::Clipboard(text) => {
-                wr.write_all(&m::server_cut_text(&text)).await?;
+                match &watching {
+                    // A Mac says its pasteboard changed, after a heartbeat.
+                    Some(w) if w.load(Ordering::SeqCst) => {
+                        pasteboard = text;
+                        let mut msg = apple::misc_status(apple::HEARTBEAT).to_vec();
+                        msg.extend_from_slice(&apple::misc_status(apple::PASTEBOARD_CHANGED));
+                        wr.write_all(&msg).await?;
+                    }
+                    // A Mac without AutoPasteboard says nothing.
+                    Some(_) => {}
+                    None => wr.write_all(&m::server_cut_text(&text)).await?,
+                }
+                continue;
+            }
+            Push::Fetched(id) => {
+                wr.write_all(&apple::pasteboard(id, &pasteboard)).await?;
                 continue;
             }
         }

@@ -21,3 +21,8 @@ socket2.workspace = true
 
 [dev-dependencies]
 halo-vnc-testserver.workspace = true
+
+[[example]]
+name = "clipboard_probe"
+# Its tests run with the crate's, against the test server.
+test = true
