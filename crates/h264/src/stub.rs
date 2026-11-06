@@ -7,7 +7,7 @@ use crate::{DecodeError, DecodedFrame, H264Decoder};
 /// The BGRA pixel every stand-in frame is filled with.
 pub const STUB_PIXEL: [u8; 4] = [0x40, 0x80, 0xC0, 0xFF];
 
-/// Emits one solid [`STUB_PIXEL`] frame, at the latest SPS's size, per slice NAL unit.
+/// Emits one solid `STUB_PIXEL` frame, at the latest SPS's size, per slice NAL unit.
 ///
 /// A slice that arrives before an SPS, or before the first IDR since the start or the last
 /// [`reset`](H264Decoder::reset), fails with [`DecodeError::NeedKeyframe`]. An access unit

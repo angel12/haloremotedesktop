@@ -1056,7 +1056,7 @@ impl Writer for PiKvmWriter {
 
     async fn resize(&mut self, _size: TermSize) {}
 
-    /// Closes both sockets and signs out, within [`CLOSE_LIMIT`]; whatever is
+    /// Closes both sockets and signs out, within `CLOSE_LIMIT`; whatever is
     /// still running after that is dropped.
     async fn close(&mut self) {
         let media = self

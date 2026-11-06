@@ -111,7 +111,7 @@ pub struct ControlSender {
 }
 
 impl ControlSender {
-    /// Sends one binary frame built with [`control`](crate::control) and
+    /// Sends one binary frame built with [`control`] and
     /// flushes it.
     pub async fn send(&mut self, frame: Vec<u8>) -> Result<(), PiKvmError> {
         self.sink
