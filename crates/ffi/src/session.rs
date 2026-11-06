@@ -215,6 +215,11 @@ pub enum SessionEvent {
         text: String,
     },
     Bell,
+    /// Whether the computer behind a KVM is sending video; the tab shows
+    /// "No video from the computer" while `online` is false.
+    VideoSignal {
+        online: bool,
+    },
 }
 
 /// The user's answer to a credential prompt. For a key passphrase, `username` is ignored.
@@ -450,6 +455,7 @@ impl From<hs::SessionEvent> for SessionEvent {
             },
             hs::SessionEvent::Clipboard { text } => Self::Clipboard { text },
             hs::SessionEvent::Bell => Self::Bell,
+            hs::SessionEvent::VideoSignal { online } => Self::VideoSignal { online },
         }
     }
 }

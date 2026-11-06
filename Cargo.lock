@@ -1729,6 +1729,9 @@ version = "0.1.0"
 dependencies = [
  "halo-bounded-queue",
  "halo-framebuffer",
+ "halo-h264",
+ "halo-pikvm-testserver",
+ "halo-proto-pikvm",
  "halo-proto-proxmox",
  "halo-proto-rdp",
  "halo-proto-ssh",
