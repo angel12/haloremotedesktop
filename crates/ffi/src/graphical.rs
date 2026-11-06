@@ -588,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn each_protocol_reports_its_capabilities() {
+    fn the_capability_sets_say_what_desktop_and_kvm_tabs_support() {
         assert_eq!(
             GraphicalCapabilities::DESKTOP,
             GraphicalCapabilities {
@@ -782,6 +782,8 @@ mod tests {
             .clone()
             .open_graphical(endpoint.to_string(), view())
             .unwrap();
+        // The real open path gives a desktop tab the desktop's features.
+        assert_eq!(s.capabilities(), GraphicalCapabilities::DESKTOP);
 
         let SessionEvent::InsecurePrompt {
             prompt_id, kind, ..
