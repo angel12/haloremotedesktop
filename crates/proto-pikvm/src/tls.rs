@@ -1,18 +1,26 @@
 //! The TLS connection to a KVM: our own handshake (`halo-tls`), so the
 //! certificate is known before anything is sent.
 
-use std::net::SocketAddr;
 use std::time::Duration;
-
-use socket2::{SockRef, TcpKeepalive};
-use tokio::net::TcpStream;
-use tokio::time::{timeout_at, Instant};
 
 use halo_tls::{system_trust_for_host, within, CertInfo, Presented, SYSTEM_TRUST_LIMIT};
 
 use crate::PiKvmError;
 
 pub use halo_tls::TlsStream;
+
+impl From<halo_tls::OpenError> for PiKvmError {
+    fn from(e: halo_tls::OpenError) -> Self {
+        match e {
+            halo_tls::OpenError::Dns => PiKvmError::Dns,
+            halo_tls::OpenError::Timeout => PiKvmError::Timeout,
+            halo_tls::OpenError::Unreachable => PiKvmError::Unreachable,
+            halo_tls::OpenError::CertChanged => PiKvmError::CertChanged,
+            halo_tls::OpenError::Io(kind) => std::io::Error::from(kind).into(),
+            halo_tls::OpenError::Tls(e) => e.into(),
+        }
+    }
+}
 
 impl From<halo_tls::Error> for PiKvmError {
     fn from(e: halo_tls::Error) -> Self {
@@ -45,45 +53,7 @@ pub async fn open_presented(
     timeout: Duration,
     expect: Option<&str>,
 ) -> Result<(TlsStream, CertInfo, Presented), PiKvmError> {
-    let deadline = Instant::now() + timeout;
-    let addrs: Vec<SocketAddr> =
-        match timeout_at(deadline, tokio::net::lookup_host((host, port))).await {
-            Err(_) => return Err(PiKvmError::Timeout),
-            Ok(Err(_)) => return Err(PiKvmError::Dns),
-            Ok(Ok(addrs)) => addrs.collect(),
-        };
-    if addrs.is_empty() {
-        return Err(PiKvmError::Dns);
-    }
-    let mut last = PiKvmError::Unreachable;
-    let mut tcp = None;
-    for addr in addrs {
-        match timeout_at(deadline, TcpStream::connect(addr)).await {
-            Err(_) => return Err(PiKvmError::Timeout),
-            Ok(Err(e)) => last = e.into(),
-            Ok(Ok(s)) => {
-                tcp = Some(s);
-                break;
-            }
-        }
-    }
-    let tcp = tcp.ok_or(last)?;
-    let _ = tcp.set_nodelay(true);
-    // A dead peer shows up within about a minute even while nothing is sent.
-    let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10))
-        .with_retries(3);
-    let _ = SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
-
-    let (tls, presented) = timeout_at(deadline, halo_tls::connect(tcp, host, &[b"http/1.1"]))
-        .await
-        .map_err(|_| PiKvmError::Timeout)??;
-    let info = CertInfo::parse(presented.leaf.as_ref(), host)?;
-    if expect.is_some_and(|accepted| accepted != info.sha256) {
-        return Err(PiKvmError::CertChanged);
-    }
-    Ok((tls, info, presented))
+    Ok(halo_tls::open_presented(host, port, timeout, expect, &[b"http/1.1"]).await?)
 }
 
 /// Whether this device authorizes the server for `host`: SAN identity and
