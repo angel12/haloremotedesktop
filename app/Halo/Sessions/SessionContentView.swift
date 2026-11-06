@@ -79,7 +79,8 @@ struct SessionStatusOverlay: View {
                 }
             case .closed(let reason):
                 Text(reason.message(host: tab.hostName, certificates: tab.usesCertificates,
-                                    explained: tab.endpointProtocol == .proxmox))
+                                    explained: tab.endpointProtocol == .proxmox,
+                                    explainsUnsupported: tab.explainsUnsupported))
                     .multilineTextAlignment(.center)
                     .accessibilityIdentifier("overlayMessage")
                 HStack {

@@ -110,7 +110,10 @@ extension CloseReason {
     /// `certificates`: the server proves itself with a certificate (RDP,
     /// Proxmox), not a host key. `explained`: an internal error carries a
     /// sentence for the user (Proxmox: "No guest 104 on pve2.").
-    func message(host: String, certificates: Bool = false, explained: Bool = false) -> String {
+    /// `explainsUnsupported`: an "unsupported" reason is a whole sentence
+    /// (GL.iNet / PiKVM: "This KVM doesn't offer H.264 video.").
+    func message(host: String, certificates: Bool = false, explained: Bool = false,
+                 explainsUnsupported: Bool = false) -> String {
         switch self {
         case .network(let kind):
             switch kind {
@@ -130,7 +133,8 @@ extension CloseReason {
             if certificates { "The certificate changed. Reconnect to check the new one." } else {
                 "Not connected: the host key wasn't trusted."
             }
-        case .unsupported(let what): "\(host) needs something Halo doesn't support yet: \(what)"
+        case .unsupported(let what):
+            explainsUnsupported && !what.isEmpty ? what : "\(host) needs something Halo doesn't support yet: \(what)"
         case .remoteClosed(let status, let message):
             if let message {
                 message

@@ -28,6 +28,20 @@ final class GraphicalController {
 
     private(set) var geometry = DisplayGeometry(desktop: CGSize(width: 1, height: 1), view: .zero)
     private(set) var settings: GraphicalSettings
+    /// What the session's remote end can do (the tab sets it when a session
+    /// opens). Without `cursorOverlay` nothing is drawn at the pointer and
+    /// the Mac keeps its own; without `remoteResize` the remote is never
+    /// asked to match the view; without `clipboardSync` the pasteboard is
+    /// never sent.
+    var capabilities: GraphicalCapabilities {
+        didSet {
+            guard capabilities != oldValue else { return }
+            clipboard.enabled = sendsClipboard
+            cursorChanged()
+        }
+    }
+
+    private var sendsClipboard: Bool { settings.clipboard && !settings.viewOnly && capabilities.clipboardSync }
     /// The server's cursor; `nil` until it sends one (the default arrow shows).
     private(set) var cursor: RemoteCursor?
     /// The server hid its cursor.
@@ -97,8 +111,9 @@ final class GraphicalController {
 
     init(settings: GraphicalSettings, protocol tag: ProtocolTag = .vnc) {
         self.settings = settings
+        capabilities = .expected(for: tag)
         commandKey = CommandKeyLabel(for: tag)
-        clipboard.enabled = settings.clipboard && !settings.viewOnly
+        clipboard.enabled = settings.clipboard && !settings.viewOnly && capabilities.clipboardSync
         renderer = FrameRenderer()
         view = MetalSessionView(device: renderer?.device)
         geometry.mode = settings.scaling
@@ -179,7 +194,7 @@ final class GraphicalController {
     /// the user left it.
     func update(settings: GraphicalSettings) {
         self.settings = settings
-        clipboard.enabled = settings.clipboard && !settings.viewOnly
+        clipboard.enabled = sendsClipboard
         updateCapture()
     }
 
@@ -276,14 +291,14 @@ final class GraphicalController {
 
     /// The overlay: the server's shape (or the default arrow) at the pointer.
     var cursorPlacement: CursorPlacement? {
-        guard live, let pointer, !cursorHidden,
+        guard live, capabilities.cursorOverlay, let pointer, !cursorHidden,
               let shape = cursor ?? (Self.drawsDefaultArrow ? .arrow : nil) else { return nil }
         return CursorPlacement(shape: shape, x: CGFloat(pointer.x), y: CGFloat(pointer.y))
     }
 
     private func cursorChanged() {
         #if os(macOS)
-        view.hidesSystemCursor = live && (cursor != nil || cursorHidden)
+        view.hidesSystemCursor = live && capabilities.cursorOverlay && (cursor != nil || cursorHidden)
         #endif
         needsDraw = true
     }
@@ -324,9 +339,9 @@ final class GraphicalController {
     /// Asks the remote to match the view, with Smart sizing, when the settings
     /// say to and the size or scale is new. RDP: FitWindow, at the tab's
     /// display scaling. VNC: `resize_to_window` and not view-only, at 100%.
-    /// Actual size never resizes the remote.
+    /// Actual size never resizes the remote, and a KVM never does.
     private func requestFittingSize() {
-        guard source != nil, geometry.mode == .smartSizing, geometry.view.width >= 1, geometry.view.height >= 1
+        guard capabilities.remoteResize, source != nil, geometry.mode == .smartSizing, geometry.view.width >= 1, geometry.view.height >= 1
         else { return }
         let request: SizeRequest
         if let rdp = settings.rdp {

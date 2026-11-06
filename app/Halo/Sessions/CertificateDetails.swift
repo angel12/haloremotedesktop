@@ -1,18 +1,50 @@
 import Foundation
 
-/// Whose certificate a prompt shows: a Windows computer's (RDP) or a
-/// Proxmox VE server's. The wording differs a little.
+/// Whose certificate a prompt shows: a Windows computer's (RDP), a Proxmox
+/// VE server's or a KVM's (GL.iNet / PiKVM). The wording differs a little.
 enum CertificateServer: Equatable {
     case windows
     case proxmox
+    case kvm
 
-    var defaultPort: UInt16 { self == .windows ? 3389 : 8006 }
-    /// "computer" or "server".
-    var noun: String { self == .windows ? "computer" : "server" }
-    var renewer: String { self == .windows ? "Windows renews its own certificate" : "Proxmox VE renews its certificates" }
+    init(for tag: ProtocolTag) {
+        switch tag {
+        case .proxmox: self = .proxmox
+        case .piKvm: self = .kvm
+        default: self = .windows
+        }
+    }
+
+    var defaultPort: UInt16 {
+        switch self {
+        case .windows: 3389
+        case .proxmox: 8006
+        case .kvm: 443
+        }
+    }
+
+    /// "computer", "server" or "KVM".
+    var noun: String {
+        switch self {
+        case .windows: "computer"
+        case .proxmox: "server"
+        case .kvm: "KVM"
+        }
+    }
+
+    /// The title's word: "Computer", "Server" or "KVM".
+    var titleNoun: String { self == .kvm ? noun : noun.capitalized }
+
+    var renewer: String {
+        switch self {
+        case .windows: "Windows renews its own certificate"
+        case .proxmox: "Proxmox VE renews its certificates"
+        case .kvm: "A KVM can make a new certificate when it's reset or updated"
+        }
+    }
 }
 
-/// An RDP or Proxmox server's TLS certificate, as its prompt shows it (RDP spec §5).
+/// An RDP, Proxmox or KVM server's TLS certificate, as its prompt shows it (RDP spec §5).
 struct CertificateDetails: Equatable {
     var host: String
     var port: UInt16
@@ -84,7 +116,7 @@ struct CertificateDetails: Equatable {
             }
         }
         return CertificateWording(
-            title: isChanged ? "Certificate Changed" : "Trust This \(server.noun.capitalized)?",
+            title: isChanged ? "Certificate Changed" : "Trust This \(server.titleNoun)?",
             headline: isChanged
                 ? "The certificate for \(host) has changed."
                 : "Halo hasn't seen this \(server.noun)'s certificate before.",
@@ -107,6 +139,9 @@ struct CertificateDetails: Equatable {
         case .proxmox:
             "It's issued to \(commonName), not \(host). Proxmox VE names its own certificate after the node, "
                 + "so this is usual for an address it doesn't list."
+        case .kvm:
+            "It's issued to \(commonName), not \(host). A KVM names its own certificate after itself, "
+                + "so this is usual."
         }
     }
 }

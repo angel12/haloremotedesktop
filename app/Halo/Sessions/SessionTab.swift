@@ -38,6 +38,11 @@ final class SessionTab: Identifiable {
     var viewOnly = false
     /// Graphical tabs: the connection's clipboard setting (Paste to Remote shows when on).
     var sendsClipboard = true
+    /// Graphical tabs: what the remote end can do; the protocol's expected
+    /// set until a session opens, then the session's (the toolbar reads it).
+    var capabilities: GraphicalCapabilities = .desktop {
+        didSet { graphics?.capabilities = capabilities }
+    }
     /// RDP tabs: Windows' display scaling (the toolbar changes it; with
     /// FitWindow it applies at once, otherwise on the next connection).
     var displayScaling: DisplayScaling = .auto {
@@ -87,8 +92,11 @@ final class SessionTab: Identifiable {
     /// RDP: the session's sound is being read.
     var readsAudio: Bool { audioPump != nil }
 
-    /// RDP and Proxmox servers prove themselves with a certificate, not a host key.
-    var usesCertificates: Bool { endpointProtocol == .rdp || endpointProtocol == .proxmox }
+    /// RDP, Proxmox and KVM servers prove themselves with a certificate, not a host key.
+    var usesCertificates: Bool { [.rdp, .proxmox, .piKvm].contains(endpointProtocol) }
+
+    /// GL.iNet / PiKVM: an "unsupported" close is a sentence for the user.
+    var explainsUnsupported: Bool { endpointProtocol == .piKvm }
 
     /// Screen Sharing tabs say they aren't encrypted (in the tooltip and the iPhone menu).
     var isScreenSharing: Bool { endpointProtocol == .screenSharing }
@@ -131,6 +139,8 @@ final class SessionTab: Identifiable {
         displayScaling = settings.rdp?.scaling ?? .auto
         viewOnly = settings.viewOnly
         sendsClipboard = settings.clipboard
+        // The controller sets its own in its init; didSet doesn't run in an initializer.
+        capabilities = .expected(for: tag)
         terminal = nil
         let graphics = GraphicalController(settings: settings, protocol: tag)
         self.graphics = graphics
@@ -167,7 +177,10 @@ final class SessionTab: Identifiable {
            let framebuffer = HaloFramebuffer(handle: s.framebufferHandle()) {
             graphics.attach(framebuffer)
         }
-        if case .graphical(let s) = session { startAudio(s) }
+        if case .graphical(let s) = session {
+            capabilities = s.capabilities()
+            startAudio(s)
+        }
         guestStatus = nil
         phase = .connecting
         prompt = nil
@@ -246,7 +259,7 @@ final class SessionTab: Identifiable {
             var details = CertificateDetails(
                 host: host, port: port, sha256: sha256, subject: subject, issuer: issuer, notBeforeMs: notBeforeMs,
                 notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind)
-            details.server = endpointProtocol == .proxmox ? .proxmox : .windows
+            details.server = CertificateServer(for: endpointProtocol)
             prompt = .certificate(promptId: id, details: details)
         case .startGuestPrompt(let id, let name):
             prompt = .startGuest(promptId: id, name: name)

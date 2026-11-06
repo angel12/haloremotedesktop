@@ -16,7 +16,7 @@ struct SessionToolbarItems: View {
         if tab.endpointProtocol == .rdp { DisplayScalingMenu(tab: tab) }
         if !tab.viewOnly {
             SendKeysMenu(tab: tab)
-            if tab.sendsClipboard { PasteToRemoteButton(tab: tab) }
+            if tab.sendsClipboard && tab.capabilities.clipboardSync { PasteToRemoteButton(tab: tab) }
             #if os(iOS)
             KeyboardButton(tab: tab)
             TouchModeButton(tab: tab)
