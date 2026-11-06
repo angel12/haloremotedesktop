@@ -514,6 +514,7 @@ impl HaloCore {
 
     /// Slow (key derivation). Call from a background task.
     pub fn create_vault(&self, passphrase: String) -> Result<NewVaultInfo, HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
         let kdf = {
             let inner = self.lock_inner();
             match inner.phase {
@@ -521,9 +522,8 @@ impl HaloCore {
                 _ => return Err(HaloError::invalid("A vault already exists.")),
             }
         };
-        let mut passphrase = passphrase;
         let created = create_vault(&passphrase, kdf);
-        passphrase.zeroize();
+        drop(passphrase);
         let new = created.map_err(HaloError::from_vault)?;
         let mut info = NewVaultInfo {
             recovery_code: new.recovery_key.display(),
@@ -561,12 +561,10 @@ impl HaloCore {
 
     /// Unlocks with key bytes from the Keychain.
     pub fn unlock_with_key(&self, key: Vec<u8>) -> Result<(), HaloError> {
-        let mut key = key;
-        let bytes: Result<[u8; 32], _> = key.as_slice().try_into();
-        key.zeroize();
-        let key = VaultKey::from_bytes(
-            bytes.map_err(|_| HaloError::invalid("A vault key is 32 bytes."))?,
-        );
+        let key_bytes = Zeroizing::new(key);
+        let key = VaultKey::from_slice(&key_bytes)
+            .map_err(|_| HaloError::invalid("A vault key is 32 bytes."))?;
+        drop(key_bytes);
         let header = self.locked_header()?;
         header.verify_key(&key).map_err(HaloError::from_vault)?;
         self.install(&header, key)
@@ -574,20 +572,20 @@ impl HaloCore {
 
     /// Slow (key derivation). Returns the key so Swift can re-seed the Keychain.
     pub fn unlock_with_passphrase(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
         let header = self.locked_header()?;
-        let mut passphrase = passphrase;
         let result = header.unlock_with_passphrase(&passphrase);
-        passphrase.zeroize();
+        drop(passphrase);
         let key = result.map_err(from_header_unlock)?;
         self.handoff_and_install(&header, key)
     }
 
     /// Slow (key derivation). Returns the key so Swift can re-seed the Keychain.
     pub fn unlock_with_recovery(&self, code: String) -> Result<KeyHandoff, HaloError> {
+        let code = Zeroizing::new(code);
         let header = self.locked_header()?;
-        let mut code = code;
         let parsed = RecoveryKey::parse(&code);
-        code.zeroize();
+        drop(code);
         let recovery = parsed.map_err(HaloError::from_vault)?;
         let key = header
             .unlock_with_recovery(&recovery)
@@ -597,6 +595,8 @@ impl HaloCore {
 
     /// Slow (key derivation). The vault key, and so the Keychain item, is unchanged.
     pub fn change_passphrase(&self, old: String, new: String) -> Result<(), HaloError> {
+        let old = Zeroizing::new(old);
+        let new = Zeroizing::new(new);
         let (header, kdf) = {
             let inner = self.lock_inner();
             match &inner.phase {
@@ -604,10 +604,9 @@ impl HaloCore {
                 _ => return Err(HaloError::locked()),
             }
         };
-        let (mut old, mut new) = (old, new);
         let result = header.change_passphrase(&old, &new, kdf);
-        old.zeroize();
-        new.zeroize();
+        drop(old);
+        drop(new);
         let next = result.map_err(HaloError::from_vault)?;
         self.replace_header(&header, next)
     }
@@ -620,6 +619,8 @@ impl HaloCore {
         code: String,
         new: String,
     ) -> Result<(), HaloError> {
+        let code = Zeroizing::new(code);
+        let new = Zeroizing::new(new);
         let (header, kdf) = {
             let inner = self.lock_inner();
             match &inner.phase {
@@ -627,12 +628,11 @@ impl HaloCore {
                 _ => return Err(HaloError::locked()),
             }
         };
-        let (mut code, mut new) = (code, new);
         let parsed = RecoveryKey::parse(&code);
-        code.zeroize();
+        drop(code);
         let result =
             parsed.and_then(|recovery| header.reset_passphrase_with_recovery(&recovery, &new, kdf));
-        new.zeroize();
+        drop(new);
         let next = result.map_err(from_header_unlock)?;
         self.replace_header(&header, next)
     }
@@ -720,6 +720,43 @@ mod tests {
 
     fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
         r.err().expect("expected an error").kind()
+    }
+
+    #[test]
+    fn secret_entry_errors_do_not_disclose_inputs_or_change_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        let marker = "HALO_SYNTHETIC_ENTRY_SECRET";
+        let errors = [
+            c.unlock_with_passphrase(marker.into()).err().unwrap(),
+            c.unlock_with_recovery(marker.into()).err().unwrap(),
+            c.change_passphrase(marker.into(), marker.into())
+                .unwrap_err(),
+            c.reset_passphrase_with_recovery(marker.into(), marker.into())
+                .unwrap_err(),
+            c.regenerate_recovery_key(marker.into()).unwrap_err(),
+        ];
+        assert_eq!(c.state(), VaultState::NoVault);
+        c.create_vault("test password".into()).unwrap();
+        let exists = c.create_vault(marker.into()).err().unwrap();
+        c.lock();
+        let bad_passphrase = c.unlock_with_passphrase(marker.into()).err().unwrap();
+        let bad_recovery = c.unlock_with_recovery(marker.into()).err().unwrap();
+        let bad_key = c.unlock_with_key(vec![42; 31]).unwrap_err();
+        assert_eq!(c.state(), VaultState::Locked);
+        for error in errors
+            .into_iter()
+            .chain([exists, bad_passphrase, bad_recovery, bad_key])
+        {
+            for diagnostic in [
+                format!("{error}"),
+                format!("{error:?}"),
+                format!("{error:#?}"),
+            ] {
+                assert!(!diagnostic.contains(marker));
+            }
+        }
+        c.unlock_with_passphrase("test password".into()).unwrap();
     }
 
     #[test]
