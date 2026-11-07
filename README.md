@@ -1,0 +1,175 @@
+# Halo
+
+Halo is a remote desktop and terminal manager for macOS, iPad and iPhone. It keeps
+your computers, folders and credentials in an encrypted vault and opens each
+connection in its own tab.
+
+The core is written in Rust: the data model, the encrypted vault, a SQLite store,
+sync logic, session state machines and the protocol clients. The SwiftUI app talks to
+the core through [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings.
+
+## Connection types
+
+| Type | Crate | Notes |
+|---|---|---|
+| SSH | `proto-ssh` | Host-key check, password and key sign-in, PTY shell. The terminal is [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm). |
+| VNC / Apple Screen Sharing | `proto-vnc` | RFB, including Apple Screen Sharing's ARD sign-in. |
+| RDP | `proto-rdp` | Built on IronRDP: TLS with certificate pinning, NLA sign-in. |
+| Proxmox VE console | `proto-proxmox` | API token sign-in; a guest's VNC console over Proxmox's WebSocket. |
+| GL.iNet / PiKVM | `proto-pikvm` | kvmd's control and media WebSockets, as on a GL.iNet Comet (kvmd 4.82); H.264 video. |
+
+## Repository layout
+
+```
+crates/            Rust workspace (see Cargo.toml for the member list)
+  core-model       Nodes, credentials, inheritance, schema versions
+  core-vault       Vault header, key derivation (Argon2), sealed records, Recovery Key
+  core-store       SQLite store, repository, snapshots and backups
+  core-sync        Sync logic without I/O: hybrid logical clocks, per-field merge
+  session          One task per open connection, event stream, prompts, reconnects
+  proto-*          Protocol clients: ssh, vnc, rdp, proxmox, pikvm
+  tls              TLS for the RDP and Proxmox clients
+  framebuffer      Shared BGRA8 framebuffer between decoder and GPU
+  h264             H.264 parsing and decoding (VideoToolbox on Apple platforms)
+  bounded-queue    Nonblocking admission queue for duplex protocols
+  *-testserver     Test-only servers for each protocol (never shipped)
+  ffi              UniFFI bindings (halo-ffi) and the uniffi-bindgen binary
+app/               SwiftUI app for macOS, iOS and iPadOS
+  project.yml      XcodeGen spec (targets Halo, HaloTests, HaloUITests)
+  Halo/            App sources
+  HaloTests/       Unit tests
+  HaloUITests/     UI tests
+scripts/           Build, archive and CI helper scripts
+docs/              CI notes, beta release and readiness, specs, plans, manual checklists
+design/            App icon source
+```
+
+## Requirements
+
+- Rust: the minimum supported version is 1.94 (`rust-version` in `Cargo.toml`);
+  `rust-toolchain.toml` selects stable with rustfmt and clippy.
+- The app: macOS with Xcode 26 (deployment target macOS 26.0 / iOS 26.0),
+  [XcodeGen](https://github.com/yonaskolb/XcodeGen), and the Rust targets
+  `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-apple-darwin` and
+  `x86_64-apple-darwin`.
+
+```bash
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin x86_64-apple-darwin
+```
+
+## Rust: build and test
+
+These are the commands the `rust` CI job runs:
+
+```bash
+cargo fmt --all --check
+```
+
+```bash
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+```
+
+```bash
+cargo test --workspace --locked
+```
+
+```bash
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+```
+
+The `msrv` job checks the workspace on Rust 1.94.0 and runs a policy script that
+confirms every member inherits the workspace lints and MSRV (Python 3.11+):
+
+```bash
+python3 scripts/check-rust-policy.py
+```
+
+```bash
+cargo +1.94.0 check --workspace --all-targets --all-features --locked
+```
+
+The RDP, Proxmox and PiKVM crates also have an optional `capture` feature
+(recording and replaying sessions against the test servers), which CI tests
+separately, for example:
+
+```bash
+cargo test -p halo-proto-rdp --features capture --test capture
+```
+
+See [docs/rust-ci.md](docs/rust-ci.md) for the toolchain and lint policy.
+
+## App: build and test
+
+1. Build `HaloCore.xcframework` and the generated Swift bindings
+   (`target/xcframework/` and `app/Generated/halo_ffi.swift`):
+
+   ```bash
+   scripts/build-xcframework.sh
+   ```
+
+2. Generate the Xcode project:
+
+   ```bash
+   xcodegen generate --spec app/project.yml
+   ```
+
+3. Start the local test servers (see below); the session and UI tests connect to them.
+
+4. Run the tests. macOS unit tests, signed ad hoc as in CI:
+
+   ```bash
+   xcodebuild test -project app/Halo.xcodeproj -scheme Halo -destination 'platform=macOS' -only-testing:HaloTests -skipPackagePluginValidation CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
+   ```
+
+   iOS Simulator unit and UI tests (pick a simulator you have installed):
+
+   ```bash
+   xcodebuild test -project app/Halo.xcodeproj -scheme Halo -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -only-testing:HaloTests -only-testing:HaloUITests -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO
+   ```
+
+SwiftTerm compiles a Metal shader; since Xcode 26 the Metal toolchain is a separate
+download (`xcodebuild -downloadComponent MetalToolchain`).
+
+Signed builds for daily use and TestFlight go through `scripts/archive.sh`; see
+[docs/beta-release.md](docs/beta-release.md).
+
+## Local test servers
+
+Each protocol has a test-only server crate. The `apple` CI job builds their binaries
+and starts them on localhost before the app tests (the iOS Simulator shares the Mac's
+network):
+
+```bash
+cargo build --locked -p halo-ssh-testserver --bin test-sshd -p halo-vnc-testserver --bin test-vncd -p halo-rdp-testserver --bin test-rdpd -p halo-proxmox-testserver --bin test-pved -p halo-pikvm-testserver --bin test-kvmd
+```
+
+| Binary | Serves | Port | Other ports |
+|---|---|---|---|
+| `test-sshd` | SSH | 2222 | |
+| `test-vncd` | VNC | 5959 | 5960: log the UI tests read |
+| `test-rdpd` | RDP | 3390 | 3391: log; 3392 rotates its certificate |
+| `test-pved` | Proxmox VE API | 8007 | 8008: log; 8009 rotates its certificate |
+| `test-kvmd` | GL.iNet / PiKVM kvmd | 8443 | 8444: log; 8445 switches its video signal |
+
+```bash
+mkdir -p build
+target/debug/test-sshd --port 2222 > build/test-sshd.log 2>&1 &
+target/debug/test-vncd --port 5959 > build/test-vncd.log 2>&1 &
+target/debug/test-rdpd --port 3390 > build/test-rdpd.log 2>&1 &
+target/debug/test-pved --port 8007 > build/test-pved.log 2>&1 &
+target/debug/test-kvmd --port 8443 > build/test-kvmd.log 2>&1 &
+```
+
+Don't probe the certificate-rotation or video-signal ports: connecting to them
+changes the server's state. The Rust tests don't need these binaries; they start the
+same servers in-process.
+
+## CI
+
+[.gitea/workflows/ci.yml](.gitea/workflows/ci.yml) runs on every pull request and on
+pushes to `main`, on the project's Gitea:
+
+- `msrv` (Linux): the policy script and `cargo check` on Rust 1.94.0.
+- `rust` (Linux): fmt, clippy, tests, rustdoc, and the `capture` feature tests.
+- `apple` (macOS): the Apple-only H.264 decoder tests, the xcframework, XcodeGen,
+  the test servers, then macOS unit tests and iOS Simulator unit and UI tests.
