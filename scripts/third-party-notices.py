@@ -4,8 +4,10 @@
     scripts/third-party-notices.py           rewrite app/Halo/Resources/ThirdPartyNotices.txt
     scripts/third-party-notices.py --check   fail if the file is out of date (CI)
 
-The Rust side is what halo-ffi links for the Apple targets (normal and build edges, so
-proc macros count too), read from the crates' own license files. A crate that ships no
+The Rust side is what halo-ffi links for the Apple targets: normal dependencies only.
+Build scripts and proc macros run at build time and aren't linked, and cargo resolves
+them for the build machine, so including them made the list differ between the Mac
+and the Linux runner. Texts come from the crates' own license files. A crate that ships no
 license file gets the canonical text from scripts/licenses/ for a license its
 expression allows. The Swift packages are listed below with their vendored texts.
 Python 3.11+.
@@ -37,7 +39,7 @@ def cargo(*args):
 def shipped():
     ids = set()
     for target in targets:
-        tree = cargo("tree", "--locked", "-p", "halo-ffi", "-e", "normal,build",
+        tree = cargo("tree", "--locked", "-p", "halo-ffi", "-e", "normal,no-proc-macro",
                      "--target", target, "--prefix", "none", "-f", "{p}")
         for line in tree.splitlines():
             name, version = line.split()[:2]
