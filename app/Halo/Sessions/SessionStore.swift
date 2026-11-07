@@ -75,7 +75,7 @@ final class SessionStore {
         row.endpoints.first(where: \.isDefault) ?? row.endpoints.first
     }
 
-    /// Every protocol connects: SSH, Remote Desktop, VNC, Screen Sharing and Proxmox Console.
+    /// Every protocol connects: SSH, Remote Desktop, VNC, Screen Sharing, Proxmox Console and GL.iNet / PiKVM.
     static func canConnect(_ endpoint: EndpointRow) -> Bool { true }
 
     static func isGraphical(_ tag: ProtocolTag) -> Bool { tag != .ssh }

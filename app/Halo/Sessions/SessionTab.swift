@@ -38,6 +38,22 @@ final class SessionTab: Identifiable {
     var viewOnly = false
     /// Graphical tabs: the connection's clipboard setting (Paste to Remote shows when on).
     var sendsClipboard = true
+    /// Graphical tabs: what the remote end can do; the protocol's expected
+    /// set until a session opens, then the session's (the toolbar reads it).
+    var capabilities: GraphicalCapabilities = .desktop {
+        didSet { graphics?.capabilities = capabilities }
+    }
+    /// GL.iNet / PiKVM: the computer behind the KVM is sending video. False
+    /// shows "No video from the computer" over the last frame.
+    var videoSignal = true
+    /// Type Clipboard's question and the text it is about (the toolbar's alert).
+    struct PendingType: Equatable {
+        var text: String
+        var question: TypeClipboard.Question
+    }
+
+    /// GL.iNet / PiKVM: text Type Clipboard asks about before typing it.
+    var pendingType: PendingType?
     /// RDP tabs: Windows' display scaling (the toolbar changes it; with
     /// FitWindow it applies at once, otherwise on the next connection).
     var displayScaling: DisplayScaling = .auto {
@@ -87,8 +103,11 @@ final class SessionTab: Identifiable {
     /// RDP: the session's sound is being read.
     var readsAudio: Bool { audioPump != nil }
 
-    /// RDP and Proxmox servers prove themselves with a certificate, not a host key.
-    var usesCertificates: Bool { endpointProtocol == .rdp || endpointProtocol == .proxmox }
+    /// RDP, Proxmox and KVM servers prove themselves with a certificate, not a host key.
+    var usesCertificates: Bool { [.rdp, .proxmox, .piKvm].contains(endpointProtocol) }
+
+    /// GL.iNet / PiKVM: an "unsupported" close is a sentence for the user.
+    var explainsUnsupported: Bool { endpointProtocol == .piKvm }
 
     /// Screen Sharing tabs say they aren't encrypted (in the tooltip and the iPhone menu).
     var isScreenSharing: Bool { endpointProtocol == .screenSharing }
@@ -131,6 +150,8 @@ final class SessionTab: Identifiable {
         displayScaling = settings.rdp?.scaling ?? .auto
         viewOnly = settings.viewOnly
         sendsClipboard = settings.clipboard
+        // The controller sets its own in its init; didSet doesn't run in an initializer.
+        capabilities = .expected(for: tag)
         terminal = nil
         let graphics = GraphicalController(settings: settings, protocol: tag)
         self.graphics = graphics
@@ -167,8 +188,12 @@ final class SessionTab: Identifiable {
            let framebuffer = HaloFramebuffer(handle: s.framebufferHandle()) {
             graphics.attach(framebuffer)
         }
-        if case .graphical(let s) = session { startAudio(s) }
+        if case .graphical(let s) = session {
+            capabilities = s.capabilities()
+            startAudio(s)
+        }
         guestStatus = nil
+        videoSignal = true
         phase = .connecting
         prompt = nil
         pump = Task { [weak self] in
@@ -246,7 +271,7 @@ final class SessionTab: Identifiable {
             var details = CertificateDetails(
                 host: host, port: port, sha256: sha256, subject: subject, issuer: issuer, notBeforeMs: notBeforeMs,
                 notAfterMs: notAfterMs, trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind)
-            details.server = endpointProtocol == .proxmox ? .proxmox : .windows
+            details.server = CertificateServer(for: endpointProtocol)
             prompt = .certificate(promptId: id, details: details)
         case .startGuestPrompt(let id, let name):
             prompt = .startGuest(promptId: id, name: name)
@@ -262,11 +287,11 @@ final class SessionTab: Identifiable {
             graphics?.remoteClipboard(text, isFront: isFront())
         case .bell:
             onBell?()
-        case .videoSignal:
-            // Plan H2 shows the no-signal overlay.
-            break
+        case .videoSignal(let online):
+            videoSignal = online
         case .closed(let reason):
             prompt = nil
+            videoSignal = true
             session = nil
             stopAudio()
             graphics?.detach()
@@ -311,5 +336,23 @@ final class SessionTab: Identifiable {
     /// Skips the wait before the next automatic reconnect attempt.
     func retryNow() {
         session?.reconnect()
+    }
+
+    /// Type Clipboard: types `text` at once, or asks first when it's long or
+    /// has characters the KVM can't type. Empty text does nothing; text over
+    /// 1 MiB is refused with a notice.
+    func typeClipboard(_ text: String) {
+        switch TypeClipboard.check(text) {
+        case .nothing: break
+        case .tooLarge: notice = TypeClipboard.tooLargeNotice
+        case .ready: graphics?.typeText(text)
+        case .confirm(let question): pendingType = PendingType(text: text, question: question)
+        }
+    }
+
+    /// The alert's Type: types the text it asked about.
+    func type(_ pending: PendingType) {
+        pendingType = nil
+        graphics?.typeText(pending.text)
     }
 }

@@ -903,3 +903,32 @@ async fn dropping_the_server_stops_it() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_log_report_lists_sign_ins_printed_text_and_input() {
+    let server = TestKvmd::start(Script::default()).await;
+    assert_eq!(sign_in(&server, USER, "wrong").await.status, 403);
+    let token = login(&server).await;
+    let answer = call(
+        &server,
+        "POST",
+        "/api/hid/print?limit=0",
+        Some(&token),
+        "a\\b\nc",
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    let mut ws = control(&server).await;
+    ws.send(Message::Binary(vec![1, 1, b'K', b'e', b'y', b'A'].into()))
+        .await
+        .unwrap();
+    eventually("the key is recorded", || !server.hid_events().is_empty()).await;
+    let report = server.log_report();
+    let lines: Vec<&str> = report.lines().collect();
+    assert!(lines.contains(&"login admin refused"), "{report}");
+    assert!(lines.contains(&"login admin ok"), "{report}");
+    assert!(lines.contains(&"print a\\\\b\\nc"), "{report}");
+    assert!(lines.contains(&"key KeyA 1"), "{report}");
+    // `control` asks for no video.
+    assert_eq!(lines.last(), Some(&"streams 0"), "{report}");
+}
