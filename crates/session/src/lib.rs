@@ -22,7 +22,7 @@ pub use events::{
     InsecureKind, KbdQuestion, MouseButton, NetworkKind, PowerAction, PromptReason, RemoteSize,
     SessionEvent, SessionState, TermSize, TrustKind,
 };
-pub use machine::{BACKOFF_SECS, GIVE_UP_AFTER};
+pub use machine::{BACKOFF_SECS, FIRST_CONNECT_RETRY_MS, GIVE_UP_AFTER};
 pub use manager::{SessionHandle, SessionManager};
 pub use pikvm::{
     DecoderFactory, PiKvmCredential, PiKvmDriver, PiKvmEnvironment, PiKvmLimits, PiKvmReader,

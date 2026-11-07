@@ -261,6 +261,47 @@ async fn a_first_failure_closes_without_retrying() {
     assert_eq!(world.connects(), 1);
 }
 
+/// macOS can refuse a connect to a LAN host at once ("no route to host")
+/// for a moment, e.g. just after closing another connection to it.
+#[tokio::test(start_paused = true)]
+async fn a_first_unreachable_is_retried_quietly_before_failing() {
+    let unreachable = || Attempt::Fail(ConnectError::Network(NetworkKind::Unreachable));
+    let m = manager();
+    let world = World::new(&[unreachable(), unreachable(), Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    assert_eq!(world.connects(), 3);
+    assert!(world.log().iter().all(|l| !l.contains("reconnect=true")));
+
+    // Still unreachable after the quick retries: fails as before, within seconds.
+    let world = World::new(&vec![unreachable(); 10]);
+    let started = Instant::now();
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::Network(NetworkKind::Unreachable))
+    );
+    assert_eq!(
+        world.connects(),
+        1 + halo_session::FIRST_CONNECT_RETRY_MS.len()
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // Close during the wait ends it at once.
+    let world = World::new(&vec![unreachable(); 10]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    settle().await;
+    h.close();
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::UserClosed)
+    );
+    assert_eq!(world.connects(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_remote_desktop_ending_the_session_closes_with_its_reason() {
     let m = manager();
