@@ -12,6 +12,7 @@ Python 3.11+.
 """
 from collections import defaultdict
 from pathlib import Path
+import difflib
 import json
 import re
 import subprocess
@@ -125,7 +126,11 @@ def render():
 def main():
     text = render()
     if "--check" in sys.argv[1:]:
-        if not out.exists() or out.read_text() != text:
+        current = out.read_text() if out.exists() else ""
+        if current != text:
+            diff = difflib.unified_diff(current.splitlines(), text.splitlines(),
+                                        "committed", "generated", lineterm="", n=1)
+            print("\n".join(list(diff)[:80]))
             sys.exit(f"{out.relative_to(root)} is out of date: run scripts/third-party-notices.py")
         print(f"{out.relative_to(root)} is up to date")
     else:
