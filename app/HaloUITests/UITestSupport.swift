@@ -119,12 +119,14 @@ extension XCUIElement {
 /// (from `crates/vnc-testserver`) on 127.0.0.1:5959 with its log on 5960, and
 /// `test-rdpd` (from `crates/rdp-testserver`) on 127.0.0.1:3390 with its log on
 /// 3391 and certificate rotation on 3392, and `test-pved` (from `crates/proxmox-testserver`)
-/// on 127.0.0.1:8007 with its log on 8008. The simulator shares the Mac's network.
+/// on 127.0.0.1:8007 with its log on 8008, and `test-kvmd` (from `crates/pikvm-testserver`) on
+/// 127.0.0.1:8443 with its log on 8444 and its signal switch on 8445. The simulator shares the Mac's network.
 enum TestServer {
     static var isRunning: Bool { portOpen(2222) }
     static var vncIsRunning: Bool { portOpen(5959) }
     static var rdpIsRunning: Bool { portOpen(3390) }
     static var pvedIsRunning: Bool { portOpen(8007) }
+    static var kvmdIsRunning: Bool { portOpen(8443) }
 
     private static func connected(to port: UInt16) -> Int32? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -162,6 +164,23 @@ enum TestServer {
     /// `<method> <path under /api2/json> <status> <token id>` lines, then
     /// `websockets <n>`. It covers the server's whole life, so tests compare counts.
     static func pvedLog() -> [String] { log(port: 8008) }
+
+    /// What `test-kvmd` has seen so far: `login <user> <ok|refused>`,
+    /// `print <text>`, `key <name> <1|0>`, … then `streams <n>`. It covers
+    /// the server's whole life, so tests compare counts.
+    static func kvmdLog() -> [String] { log(port: 8444) }
+
+    /// Waits until `test-kvmd`'s log passes `check`.
+    static func waitForKvmdLog(timeout: TimeInterval = 10, _ check: ([String]) -> Bool) -> Bool {
+        wait(timeout, for: kvmdLog, check)
+    }
+
+    /// Turns `test-kvmd`'s video signal on or off. Each connection to its
+    /// signal port flips it and answers the new state, so this flips at most twice.
+    static func setKvmdSignal(online: Bool) {
+        let wanted = online ? "online" : "offline"
+        for _ in 0..<2 where log(port: 8445).first == wanted { return }
+    }
 
     /// Gives `test-rdpd` a new certificate for later connections.
     static func rotateRdpCertificate() {
@@ -340,6 +359,44 @@ extension XCTestCase {
         // guest fields take focus, and lazily drops the Guest summary row the test then reads.
         let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
         other?.tap()
+    }
+
+    /// Adds a computer at 127.0.0.1 with one connection, GL.iNet / PiKVM on
+    /// port 8443 (`test-kvmd`), and goes back to the list.
+    @MainActor
+    func addKvmComputer(_ name: String, in app: XCUIApplication) {
+        app.element("addMenu").tap()
+        app.element("newComputer").tap()
+        let n = app.textFields["newComputerName"]
+        XCTAssertTrue(n.waitForExistence(timeout: 5))
+        n.tap(); n.typeText(name)
+        let a = app.textFields["newComputerAddress"]
+        a.tap(); a.typeText("127.0.0.1")
+        app.switches["protocol-ssh"].switches.firstMatch.tap()
+        let kvm = app.switches["protocol-piKvm"]
+        kvm.scrollIntoView(in: app)
+        kvm.switches.firstMatch.tap()
+        app.buttons["createComputer"].tap()
+        let row = app.buttons["node-\(name)"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.swipeLeft()
+        app.buttons["edit-\(name)"].tap()
+        let link = app.buttons["link-GL.iNet / PiKVM (default)"]
+        link.scrollIntoView(in: app)
+        link.tap()
+        let port = app.textFields["input-port"]
+        XCTAssertTrue(port.waitForExistence(timeout: 5), app.debugDescription)
+        port.tap()
+        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "8443")
+        // Number pad has no Return: move to a text field, submit, then leave the editor.
+        let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
+        other?.tap()
+        other?.typeText("\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5),
+                      "Dismiss the keyboard before popping the connection editor")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
     }
 
     /// Taps a Remote Desktop computer, trusts its certificate and signs in.

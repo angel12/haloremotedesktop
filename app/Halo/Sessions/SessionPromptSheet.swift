@@ -337,6 +337,10 @@ struct CredentialPromptView: View {
                 Section {
                     ProxmoxHelpButton()
                 }
+            } else if tab.endpointProtocol == .piKvm {
+                Section {
+                    PiKvmHelpButton()
+                }
             }
         }
         .navigationTitle(isPassphrase ? "Key Passphrase" : "Sign In to \(tab.hostName)")
