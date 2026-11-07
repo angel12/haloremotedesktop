@@ -18,10 +18,20 @@ extension SessionStore {
         }
     }
 
-    /// ⌘↩ and double-click: connects the selection (⌥ for a new tab).
+    /// ⌘↩: connects the selection (⌥ for a new tab).
     func connectSelection(library: LibraryStore, newTab: Bool = false) {
-        guard let (host, endpoint) = target(for: library.selection, library: library) else { return }
-        open(host: host, endpoint: endpoint, library: library, newTab: newTab)
+        connect(library.selection, library: library, newTab: newTab)
+    }
+
+    /// Connects a sidebar item. A computer switches to its running tab if it has
+    /// one (`open(host:library:)`); a connection focuses its own tab, else opens one.
+    func connect(_ item: SidebarItem?, library: LibraryStore, newTab: Bool = false) {
+        guard let (host, endpoint) = target(for: item, library: library) else { return }
+        if !newTab, case .node = item {
+            open(host: host, library: library)
+        } else {
+            open(host: host, endpoint: endpoint, library: library, newTab: newTab)
+        }
     }
 
     func canConnectSelection(library: LibraryStore) -> Bool {
@@ -41,7 +51,7 @@ struct CompactHostRow: View {
     var body: some View {
         if let endpoint = SessionStore.defaultEndpoint(of: row), SessionStore.canConnect(endpoint) {
             Button {
-                sessions.open(host: row, endpoint: endpoint, library: library)
+                sessions.open(host: row, library: library)
                 sessions.showingSessions = true
             } label: {
                 NodeLabel(row: row, identified: false).contentShape(Rectangle())
@@ -77,8 +87,7 @@ struct ConnectOnDoubleClick: ViewModifier {
         content
         #else
         content.simultaneousGesture(TapGesture(count: 2).onEnded {
-            guard let (host, endpoint) = sessions.target(for: item, library: library) else { return }
-            sessions.open(host: host, endpoint: endpoint, library: library)
+            sessions.connect(item, library: library)
         })
         #endif
     }

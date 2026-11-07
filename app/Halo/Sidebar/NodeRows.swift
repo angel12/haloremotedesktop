@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct NodeLabel: View {
+    /// Optional: rows drawn outside the main view (sheets) have no sessions.
+    @Environment(SessionStore.self) private var sessions: SessionStore?
     let row: NodeRow
     /// False when the enclosing link carries the `node-` id itself (avoids a doubled id).
     var identified = true
@@ -9,6 +11,7 @@ struct NodeLabel: View {
         Label {
             HStack {
                 Text(row.name)
+                if !row.isFolder, sessions?.isConnected(host: row.id) == true { ConnectedDot() }
                 if row.favorite { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
                 Spacer()
                 if let address = row.address {
@@ -23,11 +26,33 @@ struct NodeLabel: View {
 }
 
 struct EndpointLabel: View {
+    @Environment(SessionStore.self) private var sessions: SessionStore?
     let endpoint: EndpointRow
+    /// The computer, so the label can show whether this connection has a connected tab.
+    var host: String?
 
     var body: some View {
-        Label(endpoint.label ?? endpoint.protocol.title, systemImage: endpoint.protocol.symbol)
-            .badge(endpoint.isDefault ? Text("default") : nil)
+        Label {
+            HStack {
+                Text(endpoint.label ?? endpoint.protocol.title)
+                if let host, sessions?.isConnected(host: host, endpoint: endpoint.id) == true { ConnectedDot() }
+            }
+        } icon: {
+            Image(systemName: endpoint.protocol.symbol)
+        }
+        .badge(endpoint.isDefault ? Text("default") : nil)
+    }
+}
+
+/// The sidebar's mark for a computer or connection with a connected tab,
+/// the same green as the tab bar's dot.
+struct ConnectedDot: View {
+    var body: some View {
+        Circle()
+            .fill(.green)
+            .frame(width: 7, height: 7)
+            .accessibilityLabel("Connected")
+            .accessibilityIdentifier("connectedDot")
     }
 }
 
@@ -46,7 +71,7 @@ struct NodeActions: ViewModifier {
             } else {
                 if let endpoint = SessionStore.defaultEndpoint(of: row), SessionStore.canConnect(endpoint) {
                     Button("Connect", systemImage: "play.fill") {
-                        sessions.open(host: row, endpoint: endpoint, library: library)
+                        sessions.open(host: row, library: library)
                         sessions.showingSessions = true
                     }
                     Button("Open in New Tab", systemImage: "plus.rectangle.on.rectangle") {
