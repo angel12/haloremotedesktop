@@ -177,6 +177,17 @@ impl Store {
         Ok(rows)
     }
 
+    /// Whether any row could hold a vault's data: a record, a quarantined
+    /// record, or a sync outbox or inbox entry.
+    pub fn holds_rows(&self) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM records) OR EXISTS (SELECT 1 FROM quarantine)
+                 OR EXISTS (SELECT 1 FROM outbox) OR EXISTS (SELECT 1 FROM inbox)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn quarantine_count(&self) -> Result<u32, StoreError> {
         Ok(self
             .conn
@@ -225,6 +236,20 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holds_rows_sees_records_and_the_outbox() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert!(!s.holds_rows().unwrap());
+        let a = row("node", b"sealed-bytes");
+        s.put_local(&a, 1).unwrap();
+        assert!(s.holds_rows().unwrap());
+        let s = Store::open_in_memory().unwrap();
+        s.conn
+            .execute("INSERT INTO outbox (id, queued_at) VALUES (x'01', 7)", [])
+            .unwrap();
+        assert!(s.holds_rows().unwrap());
+    }
 
     #[test]
     fn export_quarantine_writes_encrypted_json_lines() {

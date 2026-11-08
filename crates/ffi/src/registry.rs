@@ -200,6 +200,14 @@ fn remove_if_exists(path: &Path) -> Result<(), HaloError> {
     }
 }
 
+/// Whether the root holds a vault's snapshots or pre-migration backups.
+fn has_other_vault_files(root: &Path) -> Result<bool, HaloError> {
+    Ok(fs::read_dir(root)
+        .map_err(HaloError::io)?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .any(|n| is_vault_file(&n) && !n.starts_with(DB_FILE)))
+}
+
 /// The only folder under `vaults/` holding a database: where an interrupted
 /// move was going. No registry exists yet, so no other vault can.
 fn interrupted_target(root: &Path) -> Option<(String, PathBuf)> {
@@ -232,20 +240,22 @@ fn upgrade_layout(root: &Path) -> Result<Option<Vec<VaultEntry>>, HaloError> {
         // that won't open (damaged, or from a newer Halo) is still moved, never
         // deleted: the vault then fails to open on its own and the app shows it
         // as "Can't open" while the others work.
-        let header = Store::open(&old_db)
-            .and_then(|store| store.meta_get(META_HEADER))
+        let opened = Store::open(&old_db)
+            .and_then(|store| Ok((store.meta_get(META_HEADER)?, store.holds_rows()?)))
             .ok();
-        let id = match header {
-            // Installed but never set up: nothing to keep.
-            Some(None) => {
+        let id = match opened {
+            // Installed but never set up: nothing to keep. A store without a
+            // header that still holds rows, or left snapshots or backups
+            // beside it, was set up once: it is moved like a damaged one.
+            Some((None, false)) if !has_other_vault_files(root)? => {
                 for name in ["halo.sqlite", "halo.sqlite-wal", "halo.sqlite-shm"] {
                     remove_if_exists(&root.join(name))?;
                 }
                 write_registry(root, &[])?;
                 return Ok(Some(Vec::new()));
             }
-            Some(Some(header)) => VaultHeader::from_json(&header).map(|h| h.vault_id).ok(),
-            None => None,
+            Some((Some(header), _)) => VaultHeader::from_json(&header).map(|h| h.vault_id).ok(),
+            _ => None,
         };
         // Without a readable header the id must not change between attempts, or a
         // crash part way would strand files in two folders: reuse the one folder
@@ -530,21 +540,34 @@ impl VaultRegistry {
     /// when the vault is unlocked (otherwise `set_cached_name` is all there is).
     pub fn rename(&self, id: String, name: String) -> Result<(), HaloError> {
         let name = clean_name(&name)?;
-        let mut state = self.state()?;
-        let core = self.core_in(&mut state, &id)?;
-        let mut next = state.entries.clone();
-        next.iter_mut()
-            .find(|e| e.id == id)
-            .ok_or_else(HaloError::not_found)?
-            .name = name.clone();
-        let previous = state.entries.clone();
-        // The registry first: if the encrypted record then fails, put it back,
-        // so a failure leaves both names as they were.
-        self.save(&mut state, next)?;
+        // The registry first: if the encrypted record then fails, put the old
+        // name back, so a failure leaves both names as they were. The core is
+        // called with the registry unlocked: its listeners may call back in.
+        let (core, previous) = {
+            let mut state = self.state()?;
+            let core = self.core_in(&mut state, &id)?;
+            let mut next = state.entries.clone();
+            let entry = next
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(HaloError::not_found)?;
+            let previous = std::mem::replace(&mut entry.name, name.clone());
+            self.save(&mut state, next)?;
+            (core, previous)
+        };
         if core.state() == VaultState::Unlocked {
-            if let Err(e) = core.set_vault_name(name) {
-                let _ = write_registry(&self.root, &previous);
-                state.entries = previous;
+            if let Err(e) = core.set_vault_name(name.clone()) {
+                // Only this entry's name, and only if nothing renamed it since:
+                // other changes made meanwhile stay.
+                let mut state = self.state()?;
+                if let Some(entry) = state
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.id == id && e.name == name)
+                {
+                    entry.name = previous;
+                    let _ = write_registry(&self.root, &state.entries);
+                }
                 return Err(e);
             }
         }
@@ -588,19 +611,21 @@ impl VaultRegistry {
     /// the core from the cache (a caller still holding the core keeps a locked
     /// one). With `delete_data` the folder is deleted too.
     pub fn remove(&self, id: String, delete_data: bool) -> Result<(), HaloError> {
-        let mut state = self.state()?;
-        if !state.entries.iter().any(|e| e.id == id) {
-            return Err(HaloError::not_found());
-        }
-        let next: Vec<VaultEntry> = state
-            .entries
-            .iter()
-            .filter(|e| e.id != id)
-            .cloned()
-            .collect();
-        let core = state.cores.get(&id).cloned();
-        self.save(&mut state, next)?;
-        state.cores.remove(&id);
+        // Locking the core calls its listeners: the registry is unlocked by then.
+        let core = {
+            let mut state = self.state()?;
+            if !state.entries.iter().any(|e| e.id == id) {
+                return Err(HaloError::not_found());
+            }
+            let next: Vec<VaultEntry> = state
+                .entries
+                .iter()
+                .filter(|e| e.id != id)
+                .cloned()
+                .collect();
+            self.save(&mut state, next)?;
+            state.cores.remove(&id)
+        };
         if let Some(core) = core {
             core.lock();
             core.close_sessions();
@@ -994,6 +1019,115 @@ mod tests {
         assert!(!dir.path().join("halo.sqlite").exists());
         assert!(!dir.path().join("vaults").exists());
         assert!(open(dir.path()).vaults().is_empty());
+    }
+
+    #[test]
+    fn a_root_store_with_records_but_no_header_is_moved_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        old_layout(dir.path(), None);
+        let conn = rusqlite::Connection::open(dir.path().join(DB_FILE)).unwrap();
+        conn.execute("DELETE FROM meta WHERE key = 'vault_header'", [])
+            .unwrap();
+        drop(conn);
+        let reg = open(dir.path());
+        let vaults = reg.vaults();
+        assert_eq!(vaults.len(), 1, "the store was deleted");
+        assert_eq!(vaults[0].id, LEGACY_VAULT_ID.to_string());
+        assert_eq!(vaults[0].kind, VaultKind::Local);
+        assert_eq!(vaults[0].name, "Halo");
+        let target = dir.path().join("vaults").join(&vaults[0].id);
+        assert!(target.join("halo.sqlite").exists());
+        assert!(target.join("snapshots").is_dir());
+        assert!(!dir.path().join("halo.sqlite").exists());
+        let conn = rusqlite::Connection::open(target.join(DB_FILE)).unwrap();
+        let records: i64 = conn
+            .query_row("SELECT count(*) FROM records", [], |r| r.get(0))
+            .unwrap();
+        assert!(records > 0, "the records came along");
+    }
+
+    #[test]
+    fn a_header_less_store_with_only_an_outbox_row_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(HaloCore::open_with_kdf(dir.path(), KDF).unwrap());
+        let conn = rusqlite::Connection::open(dir.path().join(DB_FILE)).unwrap();
+        conn.execute(
+            "INSERT INTO outbox (id, queued_at) VALUES (x'00000000000000000000000000000001', 7)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let reg = open(dir.path());
+        assert_eq!(reg.vaults().len(), 1);
+        assert!(!dir.path().join("halo.sqlite").exists());
+    }
+
+    /// A listener that records whether the registry's lock was free each time it was called.
+    struct ReentrantListener {
+        reg: std::sync::Weak<VaultRegistry>,
+        calls: Mutex<Vec<bool>>,
+    }
+
+    impl crate::halo_core::CoreListener for ReentrantListener {
+        fn changed(&self, _: ChangeSet) {
+            let free = self
+                .reg
+                .upgrade()
+                .is_some_and(|reg| reg.state.try_lock().is_ok());
+            self.calls.lock().unwrap().push(free);
+        }
+    }
+
+    #[test]
+    fn listeners_fire_with_the_registry_lock_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(dir.path());
+        let a = reg.create_local("Work".into()).unwrap();
+        let core = reg.core(a.id.clone()).unwrap();
+        core.create_vault("pw".into()).unwrap();
+        let listener = Arc::new(ReentrantListener {
+            reg: Arc::downgrade(&reg),
+            calls: Mutex::new(Vec::new()),
+        });
+        core.set_listener(Some(listener.clone()));
+        reg.rename(a.id.clone(), "Office".into()).unwrap();
+        assert_eq!(core.vault_name().unwrap().as_deref(), Some("Office"));
+        reg.remove(a.id.clone(), true).unwrap();
+        let calls = listener.calls.lock().unwrap().clone();
+        assert!(
+            calls.len() >= 2,
+            "rename and remove both notified: {calls:?}"
+        );
+        assert!(calls.iter().all(|free| *free), "lock held: {calls:?}");
+    }
+
+    #[test]
+    fn a_failed_encrypted_rename_puts_back_only_that_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(dir.path());
+        let a = reg.create_local("Work".into()).unwrap();
+        reg.create_local("Home".into()).unwrap();
+        let core = reg.core(a.id.clone()).unwrap();
+        core.create_vault("pw".into()).unwrap();
+        // The encrypted write fails.
+        let db = dir.path().join("vaults").join(&a.id).join("halo.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_settings BEFORE INSERT ON records
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;
+             CREATE TRIGGER no_settings_update BEFORE UPDATE ON records
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+        assert!(reg.rename(a.id.clone(), "Office".into()).is_err());
+        let names: Vec<_> = reg.vaults().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["Work", "Home"]);
+        let names: Vec<_> = open(dir.path())
+            .vaults()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["Work", "Home"]);
     }
 
     #[test]
