@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class LibraryStoreTests: XCTestCase {
-    private func unlockedLibrary() async throws -> (CoreStore, LibraryStore) {
+    private func unlockedLibrary() async throws -> (AppStore, LibraryStore) {
         let store = try await TestVault.unlockedStore()
         let library = try XCTUnwrap(store.library)
         return (store, library)

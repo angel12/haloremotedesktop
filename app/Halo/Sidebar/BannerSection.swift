@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct BannerSection: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Environment(LibraryStore.self) private var library
     @State private var choosingVault = false
 

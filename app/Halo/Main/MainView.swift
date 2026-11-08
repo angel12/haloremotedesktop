@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct MainView: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     let library: LibraryStore
     let sessions: SessionStore
     #if os(iOS)

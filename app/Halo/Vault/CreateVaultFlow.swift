@@ -1,7 +1,9 @@
 import SwiftUI
 
 struct CreateVaultFlow: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
+    /// `.icloud` when Join found no vault in iCloud: the new vault is the iCloud one.
+    var kind: VaultKind = .local
     var onCancel: () -> Void
     @State private var passphrase = ""
     @State private var confirmation = ""
@@ -33,7 +35,7 @@ struct CreateVaultFlow: View {
             }
             Section {
                 Button {
-                    Task { await store.createVault(passphrase: passphrase) }
+                    Task { await store.createVault(passphrase: passphrase, kind: kind) }
                 } label: {
                     if store.busy { ProgressView() } else { Text("Create vault") }
                 }

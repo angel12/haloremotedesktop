@@ -98,3 +98,18 @@ extension SyncSummary.Tone {
         }
     }
 }
+
+/// Settings → iCloud when this device has no iCloud vault: only the status.
+struct NoICloudVaultSection: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        let summary = SyncSummary(status: nil, available: store.cloudAvailable, working: false, lastError: nil)
+        Section("iCloud") {
+            LabeledContent("Status") {
+                Label(store.cloudAvailable ? "No iCloud vault on this device" : summary.title,
+                      systemImage: summary.symbol)
+            }
+        }
+    }
+}

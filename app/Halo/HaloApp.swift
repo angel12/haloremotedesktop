@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct HaloApp: App {
-    @State private var store = CoreStore.makeDefault()
+    @State private var store = AppStore.makeDefault()
     #if os(macOS)
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
     #endif
@@ -37,7 +37,7 @@ struct HaloApp: App {
 /// File menu: New Computer (⌘N) and New Folder (⇧⌘N) replace New Window, because every
 /// window would share the one library selection and sheet. Disabled while locked.
 struct LibraryCommands: Commands {
-    let store: CoreStore
+    let store: AppStore
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -60,7 +60,7 @@ struct LibraryCommands: Commands {
 /// ⌘W closes the selected tab (the window when there are none); the Session menu
 /// connects, switches tabs and sizes the terminal font.
 struct SessionCommands: Commands {
-    let store: CoreStore
+    let store: AppStore
 
     private var sessions: SessionStore? { store.sessions }
     private var unlocked: Bool { store.library != nil }
@@ -129,7 +129,7 @@ struct SessionCommands: Commands {
 
 /// Asks before quitting with connected sessions.
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    @MainActor weak var store: CoreStore?
+    @MainActor weak var store: AppStore?
 
     @MainActor
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

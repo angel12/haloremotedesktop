@@ -3,7 +3,7 @@ import SwiftUI
 /// Credentials, settings and lock, shared by both layouts. On iPhone it also holds
 /// Add; on Mac and iPad, Add sits beside the sidebar's search field instead.
 struct MainToolbar: ToolbarContent {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Environment(SessionStore.self) private var sessions
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -35,7 +35,7 @@ struct MainToolbar: ToolbarContent {
 
 /// New Computer and New Folder.
 struct AddMenu: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     let library: LibraryStore
 
     var body: some View {

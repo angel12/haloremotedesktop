@@ -8,7 +8,7 @@ import AppKit
 
 /// The setup flow's Recovery Key screen.
 struct RecoveryKeyView: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     let code: String
 
     var body: some View {

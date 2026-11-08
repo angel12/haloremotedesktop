@@ -1,18 +1,19 @@
 import Foundation
 @testable import Halo
 
-/// Shared fixtures for tests that need a real core in a fresh data folder.
+/// Shared fixtures for tests that need real vaults in a fresh root folder.
 @MainActor
 enum TestVault {
     static func freshDir() -> String {
         FileManager.default.temporaryDirectory.appending(path: UUID().uuidString).path(percentEncoded: false)
     }
 
-    /// A started store with a created vault and the Recovery Key screen confirmed (unlocked).
-    static func unlockedStore(passphrase: String = "pw", keyStore: VaultKeyStore = EphemeralKeyStore()) async throws -> CoreStore {
-        let store = CoreStore(core: try HaloCore.open(dataDir: freshDir()), keyStore: keyStore)
+    /// A started store with one created vault and its Recovery Key confirmed (unlocked).
+    static func unlockedStore(passphrase: String = "pw", keyStore: VaultKeyStore = EphemeralKeyStore(),
+                              kind: VaultKind = .local) async throws -> AppStore {
+        let store = AppStore(root: URL(filePath: freshDir()), keyStore: keyStore)
         await store.start()
-        await store.createVault(passphrase: passphrase)
+        await store.createVault(passphrase: passphrase, kind: kind)
         store.confirmRecoveryKeySaved()
         return store
     }

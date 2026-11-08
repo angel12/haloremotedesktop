@@ -1,16 +1,16 @@
+import SQLite3
 import XCTest
 @testable import Halo
 
 @MainActor
 final class BackupTests: XCTestCase {
-    private func unlocked(passphrase: String) async throws -> (HaloCore, CoreStore) {
-        let core = try HaloCore.open(dataDir: TestVault.freshDir())
-        let store = CoreStore(core: core, keyStore: EphemeralKeyStore())
+    private func unlocked(passphrase: String) async throws -> (HaloCore, AppStore) {
+        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: EphemeralKeyStore())
         await store.start()
         await store.createVault(passphrase: passphrase)
         store.confirmRecoveryKeySaved()
         XCTAssertEqual(store.phase, .unlocked)
-        return (core, store)
+        return (try XCTUnwrap(store.vaults.first?.core), store)
     }
 
     private func rootNames(_ core: HaloCore) throws -> [String] {
@@ -32,20 +32,20 @@ final class BackupTests: XCTestCase {
         XCTAssertTrue(store.snapshots().contains { $0.preRestore }, "the replaced vault is kept as a snapshot")
     }
 
-    func testRestoreOnTheWelcomeScreenOpensTheBackupsVault() async throws {
+    func testRestoreOnTheWelcomeScreenAddsTheBackupsVault() async throws {
         let (core, store) = try await unlocked(passphrase: "first")
         _ = try core.createFolder(parent: nil, name: "Servers", position: .end)
         let backup = try await store.exportBackup()
 
-        let freshCore = try HaloCore.open(dataDir: TestVault.freshDir())
-        let fresh = CoreStore(core: freshCore, keyStore: EphemeralKeyStore())
+        let fresh = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: EphemeralKeyStore())
         await fresh.start()
         XCTAssertEqual(fresh.phase, .welcome)
         try await fresh.restoreBackup(from: backup)
         XCTAssertEqual(fresh.phase, .locked)
+        XCTAssertEqual(fresh.vaults.map { $0.entry.kind }, [.local])
         let ok = await fresh.unlockWithPassphrase("first")
         XCTAssertTrue(ok)
-        XCTAssertEqual(try rootNames(freshCore), ["Servers"])
+        XCTAssertEqual(try rootNames(try XCTUnwrap(fresh.vaults.first?.core)), ["Servers"])
     }
 
     func testAFileThatIsNotABackupChangesNothing() async throws {
@@ -62,20 +62,33 @@ final class BackupTests: XCTestCase {
         XCTAssertEqual(try rootNames(core), ["Kept"])
     }
 
-    func testRestoreWithoutAnInitializedCoreReopensTheStore() async throws {
-        let (_, original) = try await unlocked(passphrase: "pw")
-        let backup = try await original.exportBackup()
-        let dir = URL(filePath: TestVault.freshDir())
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let failed = CoreStore(
-            failure: "Damaged vault header",
-            recoveryConfig: LaunchConfig(dataDir: dir, keyStore: EphemeralKeyStore()))
-        try await failed.restoreBackup(from: backup)
-        XCTAssertEqual(failed.phase, .locked)
-        let unlocked = await failed.unlockWithPassphrase("pw")
-        XCTAssertTrue(unlocked)
-        XCTAssertNotNil(failed.library)
-        XCTAssertNotNil(failed.sync)
+    /// Spec §5: a vault whose database can't open fails alone and can be recovered.
+    func testAVaultWithADamagedHeaderIsRecoveredFromABackup() async throws {
+        let root = URL(filePath: TestVault.freshDir())
+        let backup = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).sqlite")
+        do {
+            // An install from before multiple vaults, then its header damaged.
+            let old = try HaloCore.open(dataDir: root.path(percentEncoded: false))
+            _ = try old.createVault(passphrase: "pw")
+            _ = try old.createFolder(parent: nil, name: "Recovered", position: .end)
+            try old.exportBackup(path: backup.path(percentEncoded: false))
+            old.lock()
+        }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(root.appending(path: "halo.sqlite").path(percentEncoded: false), &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE meta SET value = X'636F7272757074' WHERE key = 'vault_header'",
+                                    nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        let store = AppStore(root: root, keyStore: EphemeralKeyStore())
+        await store.start()
+        guard case .failed = store.phase else { return XCTFail("expected failed, got \(store.phase)") }
+        XCTAssertTrue(store.canRecoverFromBackup)
+        try await store.restoreBackup(from: backup)
+        XCTAssertEqual(store.phase, .locked)
+        let ok = await store.unlockWithPassphrase("pw")
+        XCTAssertTrue(ok)
+        XCTAssertEqual(store.library?.children(of: nil).map(\.name), ["Recovered"])
     }
 
     func testConfirmationCancelPreservesSameAndDifferentVaults() async throws {
@@ -115,7 +128,7 @@ final class BackupTests: XCTestCase {
     func testRecoveryEligibilityUsesTypedHeaderFailureOnly() {
         for kind: ErrorKind in [.storage, .corrupt, .unexpected, .inUse, .invalid, .corruptHeader] {
             let error = HaloError.Failed(kind: kind, message: "same message", retryable: false)
-            XCTAssertEqual(CoreStore.recoveryIsAvailable(for: error), kind == .corruptHeader)
+            XCTAssertEqual(AppStore.recoveryIsAvailable(for: error), kind == .corruptHeader)
         }
     }
 

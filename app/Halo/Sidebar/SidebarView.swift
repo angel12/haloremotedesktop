@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(LibraryStore.self) private var library
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Environment(SessionStore.self) private var sessions
 
     var body: some View {

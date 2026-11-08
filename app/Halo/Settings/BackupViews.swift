@@ -30,7 +30,7 @@ struct BackupRestoreConfirmation {
 
 /// Settings ▸ Backups: export, restore from a file, and the daily snapshots.
 struct BackupSection: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @State private var exported: BackupDocument?
     @State private var exporting = false
     @State private var snapshots: [SnapshotInfo] = []
@@ -88,7 +88,7 @@ struct BackupSection: View {
 
 /// Picks a backup file, confirms, and replaces the vault with it.
 struct RestoreBackupButton: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Binding var error: String?
     @State private var picking = false
     @State private var confirmation = BackupRestoreConfirmation()

@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SettingsView: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var autoLock = 300
     @State private var quarantineURL: URL?
@@ -24,6 +24,8 @@ struct SettingsView: View {
                 }
                 if let sync = store.sync {
                     SyncSettingsSection(sync: sync)
+                } else {
+                    NoICloudVaultSection()
                 }
                 Section("Sessions") {
                     Toggle("Confirm before closing a connected tab", isOn: $confirmClose)
@@ -113,7 +115,7 @@ struct AsyncActionButton: View {
 }
 
 struct ChangePassphraseView: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var old = ""
     @State private var new = ""
@@ -161,7 +163,7 @@ struct ChangePassphraseView: View {
 }
 
 struct RegenerateRecoveryView: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var passphrase = ""
     @State private var code: String?

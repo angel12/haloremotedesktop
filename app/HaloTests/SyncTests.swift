@@ -134,7 +134,7 @@ final class SyncTests: XCTestCase {
     }
 
     func testWithoutAContainerSyncIsUnavailableAndNeverTurnsOn() async throws {
-        let store = try await TestVault.unlockedStore()
+        let store = try await TestVault.unlockedStore(kind: .icloud)
         let sync = try XCTUnwrap(store.sync)
         XCTAssertFalse(sync.available)
         XCTAssertEqual(sync.status?.phase, .off)
@@ -232,7 +232,7 @@ final class SyncTests: XCTestCase {
     }
 
     func testAbandoningAJoinLeavesAnArrivedVaultsSyncAlone() async throws {
-        let store = try await TestVault.unlockedStore()
+        let store = try await TestVault.unlockedStore(kind: .icloud)
         let sync = try XCTUnwrap(store.sync)
         XCTAssertTrue(sync.hasVault)
         // A vault is here: leaving Join never turns sync off on its behalf.

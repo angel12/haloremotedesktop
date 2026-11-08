@@ -12,8 +12,9 @@ struct EditRequest: Identifiable, Equatable {
     let endpoint: String
 }
 
-/// The open tabs. Lives as long as the core, so sessions keep running while the
-/// vault is locked; the lock screen covers them.
+/// The open tabs, across vaults. Lives as long as the app, so sessions keep running
+/// while vaults are locked; the lock screen covers them. Sessions open through the
+/// library (`library.core`) of the tab's vault.
 @MainActor
 @Observable
 final class SessionStore {
@@ -36,7 +37,6 @@ final class SessionStore {
     /// A connected tab waiting for the user to confirm closing it.
     var pendingClose: SessionTab?
 
-    @ObservationIgnored private let core: HaloCore
     @ObservationIgnored private let tabsURL: URL?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var restored = false
@@ -51,9 +51,11 @@ final class SessionStore {
     /// iOS: more graphical tabs than this get a memory warning (spec §7).
     static let graphicalTabWarning = 6
 
+    /// Every vault's open core, for network changes (AppStore sets it).
+    @ObservationIgnored var cores: () -> [HaloCore] = { [] }
+
     /// `dataDir` nil keeps tabs in memory only (tests).
-    init(core: HaloCore, dataDir: URL?, defaults: UserDefaults = .standard) {
-        self.core = core
+    init(dataDir: URL?, defaults: UserDefaults = .standard) {
         tabsURL = dataDir?.appending(path: TabsFile.fileName)
         self.defaults = defaults
     }
@@ -192,12 +194,12 @@ final class SessionStore {
                 tab.sendsClipboard = settings.clipboard
                 let view = Self.graphicalOpen(settings: settings, space: graphics.openSpace) { KeyboardLayout.hardware }
                 lastGraphicalOpen = view
-                tab.attach(.graphical(try core.openGraphical(endpointId: tab.endpointId, view: view)))
+                tab.attach(.graphical(try library.core.openGraphical(endpointId: tab.endpointId, view: view)))
             } else if let terminal = tab.terminal {
                 terminal.update(appearance: TerminalAppearance(model: model))
-                tab.attach(.ssh(try core.openSsh(endpointId: tab.endpointId,
-                                                 cols: UInt16(clamping: terminal.cols),
-                                                 rows: UInt16(clamping: terminal.rows))))
+                tab.attach(.ssh(try library.core.openSsh(endpointId: tab.endpointId,
+                                                         cols: UInt16(clamping: terminal.cols),
+                                                         rows: UInt16(clamping: terminal.rows))))
             }
         } catch {
             tab.detach()
@@ -328,7 +330,7 @@ final class SessionStore {
             if let row = library.row(entry.hostId),
                let endpoint = row.endpoints.first(where: { $0.id == entry.endpointId }) {
                 restoredTabs.append(makeTab(hostId: row.id, endpoint: endpoint, hostName: row.name, library: library))
-            } else if let node = try? core.node(id: entry.hostId),
+            } else if let node = try? library.core.node(id: entry.hostId),
                       let endpoint = node.endpoints.first(where: { $0.id == entry.endpointId }) {
                 let tab = makeTab(hostId: node.id, endpoint: endpoint, hostName: node.name, library: nil)
                 tab.phase = .unavailable("This connection is in the Trash.")
@@ -380,7 +382,7 @@ final class SessionStore {
     func networkChanged(_ available: Bool) {
         guard available != networkAvailable else { return }
         networkAvailable = available
-        core.networkChanged(available: available)
+        for core in cores() { core.networkChanged(available: available) }
     }
 
     /// iOS: asks for a little time so a quick app switch doesn't drop sessions.
@@ -399,7 +401,7 @@ final class SessionStore {
         endBackgroundTask()
         #endif
         if tabs.contains(where: { $0.phase.isLive }) {
-            core.networkChanged(available: true)
+            for core in cores() { core.networkChanged(available: true) }
         }
     }
 

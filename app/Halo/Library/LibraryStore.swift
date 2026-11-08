@@ -42,6 +42,8 @@ struct CredentialUser {
 @Observable
 final class LibraryStore {
     @ObservationIgnored let core: HaloCore
+    /// The vault this library shows (its `VaultEntry.id`).
+    @ObservationIgnored let vaultId: String
     private(set) var revision = 0
     var selection: SidebarItem?
     var searchText = ""
@@ -55,8 +57,9 @@ final class LibraryStore {
     /// must not replace it.
     var selectsNewItems = true
 
-    init(core: HaloCore) {
+    init(core: HaloCore, vaultId: String = "") {
         self.core = core
+        self.vaultId = vaultId
         refreshCredentials()
     }
 

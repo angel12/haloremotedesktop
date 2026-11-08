@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct LockView: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     private enum Mode { case biometric, passphrase, recovery }
     @State private var mode = Mode.biometric
     @State private var passphrase = ""
