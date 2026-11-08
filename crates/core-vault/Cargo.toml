@@ -17,6 +17,7 @@ rand.workspace = true
 data-encoding.workspace = true
 unicode-normalization.workspace = true
 sha2.workspace = true
+hkdf.workspace = true
 
 [features]
 # Exposes KdfParams::INSECURE_FOR_TESTS to dependent crates' tests. Never enable in app builds.

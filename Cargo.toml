@@ -61,6 +61,7 @@ rand = "0.8"
 data-encoding = "2"
 unicode-normalization = "0.1"
 sha2 = "0.10"
+hkdf = "0.12"
 rusqlite = { version = "0.32", features = ["bundled", "backup", "uuid"] }
 proptest = "1"
 tempfile = "3"
