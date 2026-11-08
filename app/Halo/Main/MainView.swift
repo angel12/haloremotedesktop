@@ -37,6 +37,7 @@ struct MainView: View {
 }
 
 struct RegularMainView: View {
+    @Environment(AppStore.self) private var store
     @Environment(LibraryStore.self) private var library
     @Environment(SessionStore.self) private var sessions
     @State private var showInspector = true
@@ -49,7 +50,7 @@ struct RegularMainView: View {
     }
 
     var body: some View {
-        @Bindable var library = library
+        @Bindable var workspace = store.workspace
         NavigationSplitView(columnVisibility: $columns) {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260)
@@ -78,11 +79,14 @@ struct RegularMainView: View {
             ToolbarItem { inspectorToggle }
             #endif
         }
-        .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
+        .sheet(item: $workspace.sheet) { sheet in
+            SheetHost(sheet: sheet.sheet).environment(store.vault(sheet.vault)?.library ?? library)
+        }
         .closeTabConfirmation()
         .onChange(of: sessions.editRequest) { _, request in
             guard let request else { return }
-            library.selection = .endpoint(host: request.host, endpoint: request.endpoint)
+            store.workspace.selection = VaultItem(
+                vault: request.vault, item: .endpoint(host: request.host, endpoint: request.endpoint))
             showInspector = true
             sessions.editRequest = nil
         }
@@ -108,22 +112,25 @@ final class CompactNavigation {
 }
 
 struct CompactMainView: View {
+    @Environment(AppStore.self) private var store
     @Environment(LibraryStore.self) private var library
     @Environment(SessionStore.self) private var sessions
     @State private var navigation = CompactNavigation()
 
     var body: some View {
-        @Bindable var library = library
+        @Bindable var workspace = store.workspace
         @Bindable var sessions = sessions
         @Bindable var navigation = navigation
         NavigationStack(path: $navigation.path) {
             CompactListView(parent: nil, title: "Halo")
                 .sessionsPill()
-                .navigationDestination(for: SidebarItem.self) { CompactDestination(item: $0).sessionsPill() }
+                .navigationDestination(for: VaultItem.self) { CompactDestination(item: $0).sessionsPill() }
                 .navigationDestination(for: Target.self) { InspectorView(target: $0).sessionsPill() }
         }
         .environment(navigation)
-        .sheet(item: $library.sheet) { SheetHost(sheet: $0) }
+        .sheet(item: $workspace.sheet) { sheet in
+            SheetHost(sheet: sheet.sheet).environment(store.vault(sheet.vault)?.library ?? library)
+        }
         #if os(iOS)
         .fullScreenCover(isPresented: $sessions.showingSessions) {
             CompactSessionsView()
@@ -134,7 +141,8 @@ struct CompactMainView: View {
         .onChange(of: sessions.editRequest) { _, request in
             guard let request else { return }
             sessions.showingSessions = false
-            navigation.path.append(Target.endpoint(host: request.host, endpoint: request.endpoint))
+            navigation.path.append(VaultItem(
+                vault: request.vault, item: .endpoint(host: request.host, endpoint: request.endpoint)))
             sessions.editRequest = nil
         }
         // The selection here means "the folder on screen", so new items don't take it.

@@ -1,0 +1,206 @@
+import SwiftUI
+
+/// One vault in the sidebar and on the iPhone's root list: its header, then its tree, or
+/// what to do while it's locked, failed or not set up.
+struct VaultSection: View {
+    @Environment(AppStore.self) private var store
+    let vault: VaultStore
+    let navigates: Bool
+
+    var body: some View {
+        Section(isExpanded: expanded) {
+            VaultBanners(vault: vault)
+            switch vault.phase {
+            case .unlocked:
+                if let library = vault.library {
+                    VaultContents(navigates: navigates).environment(library)
+                }
+            case .locked:
+                LockedVaultRow(vault: vault)
+            case .failed(let message):
+                FailedVaultRow(vault: vault, message: message)
+            case .noVault:
+                Label("Not set up", systemImage: "questionmark.folder")
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            VaultHeader(vault: vault)
+        }
+    }
+
+    private var expanded: Binding<Bool> {
+        Binding(
+            get: { !store.workspace.collapsed.contains(vault.id) },
+            set: { open in
+                if open { store.workspace.collapsed.remove(vault.id) } else { store.workspace.collapsed.insert(vault.id) }
+            }
+        )
+    }
+}
+
+/// An unlocked vault's rows: Favorites, the tree, Unfiled and Trash.
+struct VaultContents: View {
+    @Environment(LibraryStore.self) private var library
+    let navigates: Bool
+    @State private var favoritesOpen = true
+    @State private var unfiledOpen = true
+
+    var body: some View {
+        let favorites = library.favorites()
+        if !favorites.isEmpty {
+            DisclosureGroup(isExpanded: $favoritesOpen) {
+                FavoriteRows(rows: favorites, navigates: navigates)
+            } label: {
+                Label("Favorites", systemImage: "star")
+            }
+        }
+        if navigates {
+            CompactNodeRows(parent: nil)
+        } else {
+            NodeOutline(parent: nil)
+        }
+        let orphans = library.orphans()
+        if !orphans.isEmpty {
+            DisclosureGroup(isExpanded: $unfiledOpen) {
+                ForEach(orphans, id: \.id) { row in
+                    if navigates {
+                        CompactNodeLink(row: row)
+                    } else {
+                        NodeLabel(row: row).tag(library.item(.node(row.id))).nodeActions(row)
+                    }
+                }
+            } label: {
+                Label("Unfiled", systemImage: "tray")
+            }
+        }
+        TrashRow(navigates: navigates)
+    }
+}
+
+/// The section header: name, kind and, for iCloud, sync's status. Drag it onto another
+/// header to reorder vaults.
+struct VaultHeader: View {
+    @Environment(AppStore.self) private var store
+    let vault: VaultStore
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: vault.isICloud ? "icloud" : "internaldrive")
+                .accessibilityHidden(true)
+            Text(vault.name)
+            if let sync = vault.sync, sync.isOn {
+                let summary = SyncSummary(
+                    status: sync.status, available: sync.available, working: sync.working, lastError: sync.lastError)
+                Text(summary.title)
+                    .font(.caption2)
+                    .foregroundStyle(summary.tone.color)
+                    .lineLimit(1)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("vaultHeader-\(vault.name)")
+        .draggable("halo-vault:\(vault.id)")
+        .dropDestination(for: String.self) { items, _ in
+            guard let moved = items.first(where: { $0.hasPrefix("halo-vault:") }) else { return false }
+            store.moveVault(String(moved.dropFirst("halo-vault:".count)), before: vault.id)
+            return true
+        }
+    }
+}
+
+/// A locked vault's section: Unlock (Face ID / Touch ID for every vault) or its passphrase.
+struct LockedVaultRow: View {
+    @Environment(AppStore.self) private var store
+    let vault: VaultStore
+    @State private var unlocking = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Locked", systemImage: "lock.fill").foregroundStyle(.secondary)
+            HStack {
+                Button("Unlock") { Task { await store.unlockWithBiometrics() } }
+                    .disabled(store.busy)
+                Button("Unlock with Passphrase…") { unlocking = true }
+                    .accessibilityIdentifier("unlockVault-\(vault.name)")
+            }
+            .buttonStyle(.borderless)
+        }
+        .sheet(isPresented: $unlocking) { VaultUnlockSheet(vault: vault) }
+    }
+}
+
+/// A vault whose database can't be opened (spec §5). Its section says so; a damaged
+/// header can be recovered from a backup.
+struct FailedVaultRow: View {
+    let vault: VaultStore
+    let message: String
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Can't open \(vault.name)", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+                .accessibilityIdentifier("vaultFailed-\(vault.name)")
+            Text(message).font(.caption).foregroundStyle(.secondary)
+            if vault.recoverable {
+                RestoreBackupButton(error: $error, vault: vault.id, title: "Recover from Backup…")
+                    .buttonStyle(.borderless)
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+        }
+    }
+}
+
+/// Unlocks one vault with its passphrase or Recovery Key; its key is then saved for
+/// Face ID / Touch ID.
+struct VaultUnlockSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let vault: VaultStore
+    @State private var useRecovery = false
+    @State private var secret = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Toggle("Use Recovery Key", isOn: $useRecovery)
+                    .onChange(of: useRecovery) { secret = "" }
+                if useRecovery {
+                    TextField("XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXX", text: $secret)
+                        .font(.system(.body, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("vaultRecoveryInput")
+                } else {
+                    SecureField("Passphrase", text: $secret)
+                        .onSubmit(submit)
+                        .accessibilityIdentifier("vaultPassphrase")
+                }
+                if let message = vault.message {
+                    Text(message).foregroundStyle(.red)
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Unlock \(vault.name)")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Unlock", action: submit)
+                        .disabled(secret.isEmpty || store.busy)
+                        .accessibilityIdentifier("vaultUnlockSubmit")
+                }
+            }
+        }
+        .onAppear { vault.message = nil }
+    }
+
+    private func submit() {
+        guard !secret.isEmpty, !store.busy else { return }
+        let entered = secret
+        Task {
+            let ok = useRecovery
+                ? await store.unlockWithRecovery(entered, vault: vault.id)
+                : await store.unlockWithPassphrase(entered, vault: vault.id)
+            if ok { dismiss() }
+        }
+    }
+}

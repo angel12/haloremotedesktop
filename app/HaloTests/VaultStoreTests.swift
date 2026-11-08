@@ -146,4 +146,31 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(GraphicalSettings(model: library.inspector(target), protocol: .vnc).scaling, before)
         XCTAssertNotEqual(before, .actualSize)
     }
+
+    func testVaultOrderIsSavedForTheNextLaunch() async throws {
+        let root = URL(filePath: TestVault.freshDir())
+        do {
+            let store = AppStore(root: root, keyStore: EphemeralKeyStore())
+            await store.start()
+            await store.createVault(passphrase: "first")
+            store.confirmRecoveryKeySaved()
+            let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+            store.moveVault(work.id, before: try XCTUnwrap(store.vaults.first).id)
+            XCTAssertEqual(store.vaults.map(\.name), ["Work", "Halo"])
+        }
+        let again = AppStore(root: root, keyStore: EphemeralKeyStore())
+        XCTAssertEqual(again.vaults.map(\.name), ["Work", "Halo"])
+    }
+
+    func testTheLockScreenUnlocksTheChosenVault() async throws {
+        let store = try await TestVault.unlockedStore(passphrase: "first")
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        store.lock()
+        store.unlockTargetId = work.id
+        let ok = await store.unlockWithPassphrase("second")
+        XCTAssertTrue(ok)
+        XCTAssertEqual(work.phase, .unlocked)
+        XCTAssertEqual(store.vaults.first?.phase, .locked)
+        XCTAssertEqual(store.phase, .unlocked)
+    }
 }

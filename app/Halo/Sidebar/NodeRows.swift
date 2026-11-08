@@ -118,19 +118,20 @@ extension View {
     func nodeActions(_ row: NodeRow) -> some View { modifier(NodeActions(row: row)) }
 }
 
-/// Search results, shared by the sidebar (selection tags) and the iPhone list (links).
+/// One vault's search results, shared by the sidebar (selection tags) and the iPhone list (links).
 struct SearchResultsSection: View {
     @Environment(LibraryStore.self) private var library
+    var title = "Results"
     let navigates: Bool
 
     var body: some View {
-        Section("Results") {
+        Section(title) {
             ForEach(library.searchHits(), id: \.row.id) { hit in
                 Group {
                     if navigates {
-                        NavigationLink(value: SidebarItem.node(hit.row.id)) { content(hit) }
+                        NavigationLink(value: library.item(.node(hit.row.id))) { content(hit) }
                     } else {
-                        content(hit).tag(SidebarItem.node(hit.row.id))
+                        content(hit).tag(library.item(.node(hit.row.id)))
                     }
                 }
                 .accessibilityIdentifier("hit-\(hit.row.name)")
@@ -148,35 +149,53 @@ struct SearchResultsSection: View {
     }
 }
 
-/// Favorites, shared by the sidebar (selection tags) and the iPhone list (links).
-struct FavoritesSection: View {
+/// A vault's favorites, shared by the sidebar (selection tags) and the iPhone list (links).
+struct FavoriteRows: View {
     @Environment(LibraryStore.self) private var library
+    let rows: [NodeRow]
     let navigates: Bool
 
     var body: some View {
-        let favorites = library.favorites()
-        if !favorites.isEmpty {
-            Section("Favorites") {
-                ForEach(favorites, id: \.id) { row in
-                    if navigates && !row.isFolder {
-                        CompactHostRow(row: row)
-                    } else if navigates {
-                        NavigationLink(value: SidebarItem.folder(row.id)) {
-                            NodeLabel(row: row, identified: false)
-                        }
-                        .accessibilityIdentifier("node-\(row.name)")
-                        .nodeActions(row)
-                    } else {
-                        NodeLabel(row: row).tag(SidebarItem.node(row.id)).nodeActions(row)
-                            .connectOnDoubleClick(.node(row.id))
-                    }
+        ForEach(rows, id: \.id) { row in
+            if navigates && !row.isFolder {
+                CompactHostRow(row: row)
+            } else if navigates {
+                NavigationLink(value: library.item(.folder(row.id))) {
+                    NodeLabel(row: row, identified: false)
                 }
+                .accessibilityIdentifier("node-\(row.name)")
+                .nodeActions(row)
+            } else {
+                NodeLabel(row: row).tag(library.item(.node(row.id))).nodeActions(row)
+                    .connectOnDoubleClick(.node(row.id))
             }
         }
     }
 }
 
-/// Keeps only dropped strings that are node ids (UUIDs).
-func droppedIds(_ items: [String]) -> [String] {
-    items.filter { UUID(uuidString: $0) != nil }
+/// A vault's Trash row: a selection in the sidebar (drop nodes on it to trash them), a
+/// link on iPhone.
+struct TrashRow: View {
+    @Environment(LibraryStore.self) private var library
+    let navigates: Bool
+
+    var body: some View {
+        if navigates {
+            NavigationLink(value: library.item(.trash)) {
+                Label("Trash", systemImage: "trash").badge(library.trash().count)
+            }
+            .accessibilityIdentifier("trashRow")
+        } else {
+            Label("Trash", systemImage: "trash")
+                .badge(library.trash().count)
+                .tag(library.item(.trash))
+                .accessibilityIdentifier("trashRow")
+                .dropDestination(for: String.self) { items, _ in
+                    let ids = NodeDrag.parse(items).filter { $0.vault == library.vaultId }.map(\.node)
+                    guard !ids.isEmpty else { return false }
+                    library.trash(ids)
+                    return true
+                }
+        }
+    }
 }

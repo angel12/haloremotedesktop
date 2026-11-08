@@ -44,13 +44,15 @@ final class VaultStore: Identifiable {
     @ObservationIgnored var onPhaseChange: (() -> Void)?
     /// Called with each new library (the app restores tabs into it).
     @ObservationIgnored var onLibrary: ((LibraryStore) -> Void)?
+    @ObservationIgnored private let workspace: Workspace
 
     init(entry: VaultEntry, registry: VaultRegistry, keyStore: VaultKeyStore, dataDir: URL?,
-         cloudContainer: String?) {
+         cloudContainer: String?, workspace: Workspace) {
         id = entry.id
         self.entry = entry
         key = VaultKeyItem(store: keyStore, vaultId: entry.id)
         self.dataDir = dataDir
+        self.workspace = workspace
         let opened = Result(catching: { try registry.core(id: entry.id) })
         switch opened {
         case .success(let core):
@@ -243,7 +245,7 @@ final class VaultStore: Identifiable {
     private func syncLibrary() {
         if phase == .unlocked {
             if library == nil, let core {
-                let library = LibraryStore(core: core, vaultId: id)
+                let library = LibraryStore(core: core, vaultId: id, workspace: workspace)
                 self.library = library
                 onLibrary?(library)
             }

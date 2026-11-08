@@ -1,50 +1,51 @@
 import SwiftUI
 
-struct BannerSection: View {
-    @Environment(AppStore.self) private var store
-    @Environment(LibraryStore.self) private var library
+/// A vault's banners, as rows at the top of its section: sync paused (iCloud), items that
+/// couldn't be read or need a newer Halo, the last command error and the vault's notice.
+struct VaultBanners: View {
+    let vault: VaultStore
     @State private var choosingVault = false
 
     var body: some View {
-        let status = store.status
+        let status = vault.status
         let needsNewer = status.unreadable + status.newerSchema
-        let syncPaused: Bool = {
-            if case .paused = store.sync?.status?.phase { return true }
-            return false
-        }()
         Group {
-        if status.quarantined > 0 || needsNewer > 0 || library.message != nil || syncPaused {
-            Section {
-                if let sync = store.sync, syncPaused {
-                    SyncBanners(sync: sync) { choosingVault = true }
-                }
-                if status.quarantined > 0 {
-                    HStack {
-                        Label("\(status.quarantined) items couldn't be read", systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("Export…") { library.sheet = .settings }
-                    }
-                }
-                if needsNewer > 0 {
-                    Label("\(needsNewer) items need a newer version of Halo", systemImage: "arrow.up.circle")
-                        .foregroundStyle(.secondary)
-                }
-                if let message = library.message {
-                    HStack(alignment: .top) {
-                        Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.red)
-                        Spacer()
-                        Button("Dismiss", systemImage: "xmark") { library.message = nil }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
-                    }
-                    .accessibilityIdentifier("errorBanner")
+            if let sync = vault.sync, case .paused = sync.status?.phase {
+                SyncBanners(sync: sync) { choosingVault = true }
+            }
+            if status.quarantined > 0 {
+                HStack {
+                    Label("\(status.quarantined) items couldn't be read", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Export…") { vault.library?.sheet = .settings }
                 }
             }
-        }
+            if needsNewer > 0 {
+                Label("\(needsNewer) items need a newer version of Halo", systemImage: "arrow.up.circle")
+                    .foregroundStyle(.secondary)
+            }
+            if let library = vault.library, let message = library.message {
+                notice(message, color: .red) { library.message = nil }
+                    .accessibilityIdentifier("errorBanner")
+            }
+            if let message = vault.message {
+                notice(message, color: .secondary) { vault.message = nil }
+                    .accessibilityIdentifier("vaultNotice")
+            }
         }
         .sheet(isPresented: $choosingVault) {
-            if let sync = store.sync { TwoVaultsSheet(sync: sync) }
+            if let sync = vault.sync { TwoVaultsSheet(sync: sync) }
+        }
+    }
+
+    private func notice(_ text: String, color: Color, dismiss: @escaping () -> Void) -> some View {
+        HStack(alignment: .top) {
+            Label(text, systemImage: "exclamationmark.circle").foregroundStyle(color)
+            Spacer()
+            Button("Dismiss", systemImage: "xmark", action: dismiss)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
         }
     }
 }

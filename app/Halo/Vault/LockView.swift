@@ -15,6 +15,14 @@ struct LockView: View {
             Text("Halo is locked")
                 .font(.title.bold())
                 .accessibilityIdentifier("lockTitle")
+            let locked = store.vaults.filter { $0.phase == .locked }
+            if locked.count > 1, mode != .biometric {
+                Picker("Vault", selection: unlockTarget) {
+                    ForEach(locked) { Text($0.name).tag(Optional($0.id)) }
+                }
+                .frame(maxWidth: 320)
+                .accessibilityIdentifier("lockVaultPicker")
+            }
             switch mode {
             case .biometric:
                 Button("Unlock", systemImage: "faceid") {
@@ -64,6 +72,14 @@ struct LockView: View {
         }
         .padding(32)
         .frame(maxWidth: 520)
+    }
+
+    /// The vault the passphrase and Recovery Key fields unlock; the first locked one by default.
+    private var unlockTarget: Binding<String?> {
+        Binding(
+            get: { store.unlockTargetId ?? store.vaults.first { $0.phase == .locked }?.id },
+            set: { store.unlockTargetId = $0 }
+        )
     }
 
     private func submitPassphrase() {

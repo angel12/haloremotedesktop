@@ -267,4 +267,36 @@ final class LibraryStoreTests: XCTestCase {
         lib.searchText = "  10.99.4  "
         XCTAssertEqual(lib.searchHits().map(\.row.name), ["db01"])
     }
+
+    /// One selection, search and sheet for every vault's library.
+    func testLibrariesShareOneSelectionSearchAndSheet() async throws {
+        let store = try await TestVault.unlockedStore()
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        let halo = try XCTUnwrap(store.vaults.first?.library)
+        let other = try XCTUnwrap(work.library)
+        let a = try XCTUnwrap(halo.newFolder(name: "A", parent: nil))
+        let b = try XCTUnwrap(other.newFolder(name: "B", parent: nil))
+        halo.selection = .node(a)
+        XCTAssertNil(other.selection)
+        XCTAssertEqual(store.workspace.selection, VaultItem(vault: halo.vaultId, item: .node(a)))
+        XCTAssertTrue(store.library === halo)
+        other.selection = .node(b)
+        XCTAssertNil(halo.selection)
+        XCTAssertTrue(store.library === other, "the focused vault follows the selection")
+        halo.selection = nil
+        XCTAssertEqual(other.selection, .node(b), "clearing another vault's selection leaves this one")
+        halo.searchText = "x"
+        XCTAssertEqual(other.searchText, "x")
+        other.sheet = .credentials
+        XCTAssertNil(halo.sheet)
+        XCTAssertFalse(store.canCreateItems, "a sheet is up")
+        other.sheet = nil
+        XCTAssertTrue(store.canCreateItems)
+    }
+
+    func testDraggedNodesCarryTheirVault() {
+        let node = UUID().uuidString
+        let drag = NodeDrag(vault: "v1", node: node)
+        XCTAssertEqual(NodeDrag.parse([drag.payload, "plain text", "halo-node:v1:not-a-uuid"]), [drag])
+    }
 }

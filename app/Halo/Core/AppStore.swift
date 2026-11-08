@@ -53,6 +53,11 @@ final class AppStore {
     var recoveryKeyGateShown = false
     /// False when this build has no iCloud container (ad-hoc and test builds).
     let cloudAvailable: Bool
+    /// Selection, search, sheet and collapsed sections, shared by every vault's library.
+    let workspace = Workspace()
+    /// The vault the lock screen's passphrase and Recovery Key fields unlock; nil means
+    /// the first locked one.
+    var unlockTargetId: String?
 
     @ObservationIgnored let autoLock: AutoLock
     @ObservationIgnored private var registry: VaultRegistry?
@@ -112,9 +117,13 @@ final class AppStore {
         return vaults.first { $0.id == id }
     }
 
-    /// The vault menus, Settings and new items act on: the first unlocked one.
+    /// The vault menus, Settings and new items act on: the one whose sheet is open, else
+    /// the selection's, else the first unlocked one.
     var focusedVault: VaultStore? {
-        vaults.first { $0.phase == .unlocked }
+        let unlocked = vaults.filter { $0.phase == .unlocked }
+        return unlocked.first { $0.id == workspace.sheet?.vault }
+            ?? unlocked.first { $0.id == workspace.selection?.vault }
+            ?? unlocked.first
     }
 
     /// The focused vault's library; non-nil exactly while the app is unlocked.
@@ -461,8 +470,22 @@ final class AppStore {
     /// New Computer / New Folder are allowed only with a library, no sheet up (menu
     /// commands and iPad keyboard shortcuts stay live under one) and no Recovery Key gate.
     var canCreateItems: Bool {
-        guard let library else { return false }
-        return library.sheet == nil && !recoveryKeyGateShown
+        library != nil && workspace.sheet == nil && !recoveryKeyGateShown
+    }
+
+    /// Sidebar header drag: puts vault `id` where `target` is, and saves the order.
+    func moveVault(_ id: String, before target: String) {
+        guard id != target, let registry,
+              let from = vaults.firstIndex(where: { $0.id == id }),
+              let to = vaults.firstIndex(where: { $0.id == target }) else { return }
+        var next = vaults
+        next.insert(next.remove(at: from), at: to)
+        do {
+            try registry.reorder(ids: next.map { $0.id })
+            vaults = next
+        } catch {
+            message = presentableMessage(error)
+        }
     }
 
     // MARK: Private
@@ -482,7 +505,7 @@ final class AppStore {
         let vault = VaultStore(
             entry: entry, registry: registry, keyStore: keyStore,
             dataDir: root.appending(path: "vaults/\(entry.id)", directoryHint: .isDirectory),
-            cloudContainer: cloudContainer)
+            cloudContainer: cloudContainer, workspace: workspace)
         vault.onPhaseChange = { [weak self] in self?.derivePhase() }
         vault.onLibrary = { [weak self] library in self?.sessions?.restoreIfNeeded(library: library) }
         return vault
@@ -497,6 +520,8 @@ final class AppStore {
             return
         }
         sessions?.removeVault(vault.id)
+        if workspace.selection?.vault == vault.id { workspace.selection = nil }
+        if workspace.sheet?.vault == vault.id { workspace.sheet = nil }
         vaults.removeAll { $0.id == vault.id }
         if deleteData { vault.key.delete() }
         derivePhase()
@@ -510,7 +535,8 @@ final class AppStore {
     }
 
     private func unlock(_ id: String?, _ call: @escaping @Sendable (HaloCore) throws -> KeyHandoff) async -> Bool {
-        guard !busy, let vault = vault(id) ?? vaults.first(where: { $0.phase == .locked }),
+        let target = vault(unlockTargetId).flatMap { $0.phase == .locked ? $0 : nil }
+        guard !busy, let vault = vault(id) ?? target ?? vaults.first(where: { $0.phase == .locked }),
               vault.phase == .locked else { return false }
         busy = true
         defer { busy = false }

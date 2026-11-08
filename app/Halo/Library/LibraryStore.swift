@@ -44,10 +44,9 @@ final class LibraryStore {
     @ObservationIgnored let core: HaloCore
     /// The vault this library shows (its `VaultEntry.id`).
     @ObservationIgnored let vaultId: String
+    /// Shared with every other vault's library.
+    @ObservationIgnored let workspace: Workspace
     private(set) var revision = 0
-    var selection: SidebarItem?
-    var searchText = ""
-    var sheet: MainSheet?
     /// The last command error, shown as a dismissible banner (or inline in the open sheet).
     var message: String?
     private(set) var credentials: [CredentialRow] = []
@@ -57,11 +56,48 @@ final class LibraryStore {
     /// must not replace it.
     var selectsNewItems = true
 
-    init(core: HaloCore, vaultId: String = "") {
+    init(core: HaloCore, vaultId: String = "", workspace: Workspace = Workspace()) {
         self.core = core
         self.vaultId = vaultId
+        self.workspace = workspace
         refreshCredentials()
     }
+
+    // MARK: Shared UI state
+
+    /// This vault's part of the app-wide selection: nil while another vault's item is
+    /// selected. Clearing it leaves another vault's selection alone.
+    var selection: SidebarItem? {
+        get { workspace.selection?.vault == vaultId ? workspace.selection?.item : nil }
+        set {
+            if let newValue {
+                workspace.selection = VaultItem(vault: vaultId, item: newValue)
+            } else if workspace.selection?.vault == vaultId {
+                workspace.selection = nil
+            }
+        }
+    }
+
+    /// Search spans every vault.
+    var searchText: String {
+        get { workspace.searchText }
+        set { workspace.searchText = newValue }
+    }
+
+    /// The open sheet, when this vault opened it.
+    var sheet: MainSheet? {
+        get { workspace.sheet?.vault == vaultId ? workspace.sheet?.sheet : nil }
+        set {
+            if let newValue {
+                workspace.sheet = VaultSheet(vault: vaultId, sheet: newValue)
+            } else if workspace.sheet?.vault == vaultId {
+                workspace.sheet = nil
+            }
+        }
+    }
+
+    /// `item` in this vault, for selection tags and navigation values.
+    func item(_ item: SidebarItem) -> VaultItem { VaultItem(vault: vaultId, item: item) }
 
     // MARK: Queries
 

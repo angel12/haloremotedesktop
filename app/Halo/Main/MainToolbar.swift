@@ -57,6 +57,17 @@ struct AddMenu: View {
             #endif
             .disabled(!store.canCreateItems)
             .accessibilityIdentifier("newFolder")
+            let unlocked = store.vaults.filter { $0.phase == .unlocked }
+            if unlocked.count > 1 {
+                Menu("New Computer in", systemImage: "desktopcomputer") {
+                    ForEach(unlocked) { vault in
+                        Button(vault.name) { vault.library?.sheet = .newComputer(parent: nil) }
+                            .accessibilityIdentifier("newComputerIn-\(vault.name)")
+                    }
+                }
+                .disabled(!store.canCreateItems)
+                .accessibilityIdentifier("newComputerIn")
+            }
         } label: {
             Label("Add", systemImage: "plus")
         }

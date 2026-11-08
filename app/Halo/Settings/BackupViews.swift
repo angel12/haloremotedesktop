@@ -90,11 +90,14 @@ struct BackupSection: View {
 struct RestoreBackupButton: View {
     @Environment(AppStore.self) private var store
     @Binding var error: String?
+    /// The vault to replace; nil means the default (see `AppStore.restoreBackup`).
+    var vault: String?
+    var title = "Restore from Backup…"
     @State private var picking = false
     @State private var confirmation = BackupRestoreConfirmation()
 
     var body: some View {
-        Button("Restore from Backup…") { picking = true }
+        Button(title) { picking = true }
             .accessibilityIdentifier("restoreBackup")
             .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
                 switch result {
@@ -110,7 +113,7 @@ struct RestoreBackupButton: View {
                 Button("Replace Vault", role: .destructive) {
                     guard let url = confirmation.confirm() else { return }
                     Task {
-                        do { try await store.restoreBackup(from: url) }
+                        do { try await store.restoreBackup(from: url, into: vault) }
                         catch { self.error = presentableMessage(error) }
                     }
                 }
