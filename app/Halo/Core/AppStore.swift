@@ -58,6 +58,8 @@ final class AppStore {
     /// The vault the lock screen's passphrase and Recovery Key fields unlock; nil means
     /// the first locked one.
     var unlockTargetId: String?
+    /// The vault Settings opens on (Vault Settings… sets it).
+    var settingsVaultId: String?
 
     @ObservationIgnored let autoLock: AutoLock
     @ObservationIgnored private var registry: VaultRegistry?
@@ -268,6 +270,60 @@ final class AppStore {
         guard let vault = vault(id) else { return }
         await vault.sync?.shutDown()
         forget(vault, deleteData: true)
+    }
+
+    // MARK: Copy and move between vaults (spec §3.5, §4.3)
+
+    /// Copies or moves nodes (with their descendants) into vault `target` under `parent`
+    /// (nil: top level). Both vaults must be unlocked. A move trashes the originals only
+    /// after the copy committed (restorable from the source's Trash).
+    func transfer(_ nodes: [String], from source: String, to target: String, parent: String?, copy: Bool) async {
+        guard let registry, source != target, !nodes.isEmpty,
+              let from = vault(source), let to = vault(target) else { return }
+        guard to.phase == .unlocked else {
+            from.library?.message = "Unlock \(to.name) first."
+            return
+        }
+        guard from.phase == .unlocked else {
+            to.library?.message = "Unlock \(from.name) first."
+            return
+        }
+        do {
+            if copy {
+                _ = try await Task.detached {
+                    try registry.copyNodes(from: source, nodeIds: nodes, to: target, toParent: parent)
+                }.value
+            } else {
+                let outcome = try await Task.detached {
+                    try registry.moveNodes(from: source, nodeIds: nodes, to: target, toParent: parent)
+                }.value
+                if !outcome.sourceTrashed {
+                    from.library?.message = "Copied to \(to.name), but the originals couldn't be moved to Trash."
+                }
+            }
+        } catch {
+            from.library?.message = presentableMessage(error)
+        }
+        // Both trees changed; refresh even if a core's listener stayed quiet.
+        let changed = ChangeSet(nodes: [], structure: true, credentials: true, vault: false)
+        from.library?.apply(changed)
+        to.library?.apply(changed)
+        if let parent { to.library?.expandedFolders.insert(parent) }
+        workspace.collapsed.remove(target)
+    }
+
+    /// Sidebar nodes dropped onto `parent` in vault `target`: nodes of that vault move
+    /// within it; others move between vaults, or copy with `copy` (⌥ on the Mac).
+    func drop(_ drags: [NodeDrag], into target: String, parent: String?, copy: Bool) -> Bool {
+        guard !drags.isEmpty else { return false }
+        let here = drags.filter { $0.vault == target }.map(\.node)
+        if !here.isEmpty, let library = vault(target)?.library { library.move(here, into: parent) }
+        let away = Dictionary(grouping: drags.filter { $0.vault != target }, by: \.vault)
+        for (source, nodes) in away {
+            let ids = nodes.map(\.node)
+            Task { await transfer(ids, from: source, to: target, parent: parent, copy: copy) }
+        }
+        return true
     }
 
     // MARK: Unlocking and locking

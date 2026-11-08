@@ -288,4 +288,60 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(work.name, "Office")
         XCTAssertEqual(try work.core?.vaultName(), "Office")
     }
+
+    func testCopyingAFolderLeavesTheSourceAndAddsItToTheTarget() async throws {
+        let (store, halo, work) = try await twoVaults()
+        let source = try XCTUnwrap(halo.library)
+        let kit = try XCTUnwrap(source.newFolder(name: "Kit", parent: nil))
+        _ = try XCTUnwrap(source.newComputer(name: "beta", address: "192.0.2.2", protocols: [.ssh], parent: kit))
+        await store.transfer([kit], from: halo.id, to: work.id, parent: nil, copy: true)
+        XCTAssertEqual(source.children(of: nil).map(\.name), ["Kit"])
+        let target = try XCTUnwrap(work.library)
+        let copied = try XCTUnwrap(target.children(of: nil).first { $0.name == "Kit" })
+        XCTAssertNotEqual(copied.id, kit, "fresh ids")
+        XCTAssertEqual(target.children(of: copied.id).map(\.name), ["beta"])
+    }
+
+    func testMovingTrashesTheSource() async throws {
+        let (store, halo, work) = try await twoVaults()
+        let source = try XCTUnwrap(halo.library)
+        let kit = try XCTUnwrap(source.newFolder(name: "Kit", parent: nil))
+        await store.transfer([kit], from: halo.id, to: work.id, parent: nil, copy: false)
+        XCTAssertTrue(source.children(of: nil).isEmpty)
+        XCTAssertEqual(source.trash().map(\.name), ["Kit"], "restorable from the source's Trash")
+        XCTAssertEqual(work.library?.children(of: nil).map(\.name), ["Kit"])
+        XCTAssertNil(source.message)
+    }
+
+    func testALockedTargetIsRefused() async throws {
+        let (store, halo, work) = try await twoVaults()
+        let source = try XCTUnwrap(halo.library)
+        let kit = try XCTUnwrap(source.newFolder(name: "Kit", parent: nil))
+        work.lock()
+        await store.transfer([kit], from: halo.id, to: work.id, parent: nil, copy: false)
+        XCTAssertEqual(source.message, "Unlock Work first.")
+        XCTAssertEqual(source.children(of: nil).map(\.name), ["Kit"])
+    }
+
+    func testDroppingNodesFromAnotherVaultMovesThem() async throws {
+        let (store, halo, work) = try await twoVaults()
+        let kit = try XCTUnwrap(halo.library?.newFolder(name: "Kit", parent: nil))
+        XCTAssertTrue(store.drop([NodeDrag(vault: halo.id, node: kit)], into: work.id, parent: nil, copy: false))
+        for _ in 0..<50 where work.library?.children(of: nil).isEmpty ?? true {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(work.library?.children(of: nil).map(\.name), ["Kit"])
+    }
+
+    func testSettingsActOnTheChosenVault() async throws {
+        let (store, halo, work) = try await twoVaults()
+        try await store.changePassphrase(old: "second", new: "changed", vault: work.id)
+        store.lock()
+        let old = await store.unlockWithPassphrase("second", vault: work.id)
+        XCTAssertFalse(old)
+        let new = await store.unlockWithPassphrase("changed", vault: work.id)
+        XCTAssertTrue(new)
+        let untouched = await store.unlockWithPassphrase("first", vault: halo.id)
+        XCTAssertTrue(untouched)
+    }
 }

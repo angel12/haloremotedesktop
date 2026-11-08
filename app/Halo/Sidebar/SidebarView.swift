@@ -134,6 +134,7 @@ struct NodeOutline: View {
 
 struct NodeTreeRow: View {
     @Environment(LibraryStore.self) private var library
+    @Environment(AppStore.self) private var store
     let row: NodeRow
     @State private var expanded = false
 
@@ -171,11 +172,8 @@ struct NodeTreeRow: View {
             .draggable(NodeDrag(vault: library.vaultId, node: row.id).payload)
             .dropDestination(for: String.self) { items, _ in
                 guard row.isFolder else { return false }
-                // Other vaults' nodes are refused until Task 6 moves them across.
-                let ids = NodeDrag.parse(items).filter { $0.vault == library.vaultId && $0.node != row.id }.map(\.node)
-                guard !ids.isEmpty else { return false }
-                library.move(ids, into: row.id)
-                return true
+                let drags = NodeDrag.parse(items).filter { $0.node != row.id }
+                return store.drop(drags, into: library.vaultId, parent: row.id, copy: DropModifiers.optionHeld)
             }
     }
 }

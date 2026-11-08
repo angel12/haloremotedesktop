@@ -4,10 +4,15 @@ struct SettingsView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var autoLock = 300
+    /// The vault the passphrase, diagnostics and backup sections act on.
+    @State private var vaultId: String?
     @State private var quarantineURL: URL?
     @State private var diagnosticsURL: URL?
     @State private var error: String?
     @AppStorage(SessionStore.confirmCloseKey) private var confirmClose = true
+
+    private var vault: VaultStore? { store.vault(vaultId) }
+    private var vaultUnlocked: Bool { vault?.phase == .unlocked }
 
     var body: some View {
         NavigationStack {
@@ -17,9 +22,19 @@ struct SettingsView: View {
                         ForEach(AutoLock.choices.filter(isAvailable), id: \.self) { Text(label(for: $0)).tag($0) }
                     }
                     .accessibilityIdentifier("autoLockPicker")
-                    NavigationLink("Change Passphrase") { ChangePassphraseView() }
+                }
+                Section(store.vaults.count > 1 ? "Vault" : "Passphrase") {
+                    if store.vaults.count > 1 {
+                        Picker("Vault", selection: $vaultId) {
+                            ForEach(store.vaults.filter { $0.core != nil }) { Text($0.name).tag(Optional($0.id)) }
+                        }
+                        .accessibilityIdentifier("settingsVaultPicker")
+                    }
+                    NavigationLink("Change Passphrase") { ChangePassphraseView(vaultId: vaultId) }
+                        .disabled(!vaultUnlocked)
                         .accessibilityIdentifier("changePassphrase")
-                    NavigationLink("Regenerate Recovery Key") { RegenerateRecoveryView() }
+                    NavigationLink("Regenerate Recovery Key") { RegenerateRecoveryView(vaultId: vaultId) }
+                        .disabled(!vaultUnlocked)
                         .accessibilityIdentifier("regenerateRecovery")
                 }
                 if let sync = store.sync {
@@ -32,12 +47,14 @@ struct SettingsView: View {
                         .accessibilityIdentifier("confirmCloseToggle")
                 }
                 Section("Diagnostics") {
-                    LabeledContent("Unreadable items", value: "\(store.status.quarantined)")
+                    LabeledContent("Unreadable items", value: "\(vault?.status.quarantined ?? 0)")
                     if let quarantineURL {
                         ShareLink("Share unreadable items", item: quarantineURL)
                     } else {
-                        Button("Export Unreadable Items…") { run { quarantineURL = try store.exportQuarantine() } }
-                            .disabled(store.status.quarantined == 0)
+                        Button("Export Unreadable Items…") {
+                            run { quarantineURL = try store.exportQuarantine(vault: vaultId) }
+                        }
+                            .disabled((vault?.status.quarantined ?? 0) == 0)
                             .accessibilityIdentifier("exportQuarantine")
                     }
                     if let diagnosticsURL {
@@ -47,7 +64,7 @@ struct SettingsView: View {
                             .accessibilityIdentifier("exportDiagnostics")
                     }
                 }
-                BackupSection()
+                BackupSection(vaultId: vaultId)
                 if let error { Text(error).foregroundStyle(.red) }
             }
             .formStyle(.grouped)
@@ -60,7 +77,12 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settingsDone")
                 }
             }
-            .onAppear { autoLock = store.autoLock.timeoutSeconds }
+            .onAppear {
+                autoLock = store.autoLock.timeoutSeconds
+                vaultId = store.settingsVaultId ?? store.focusedVault?.id ?? store.vaults.first?.id
+                store.settingsVaultId = nil
+            }
+            .onChange(of: vaultId) { quarantineURL = nil }
             .onChange(of: autoLock) { _, new in store.autoLock.timeoutSeconds = new }
         }
     }
@@ -117,6 +139,7 @@ struct AsyncActionButton: View {
 struct ChangePassphraseView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    var vaultId: String?
     @State private var old = ""
     @State private var new = ""
     @State private var confirm = ""
@@ -150,9 +173,9 @@ struct ChangePassphraseView: View {
                 error: $error
             ) {
                 if useRecoveryKey {
-                    try await store.resetPassphrase(recoveryCode: old, new: new)
+                    try await store.resetPassphrase(recoveryCode: old, new: new, vault: vaultId)
                 } else {
-                    try await store.changePassphrase(old: old, new: new)
+                    try await store.changePassphrase(old: old, new: new, vault: vaultId)
                 }
                 dismiss()
             }
@@ -165,6 +188,7 @@ struct ChangePassphraseView: View {
 struct RegenerateRecoveryView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    var vaultId: String?
     @State private var passphrase = ""
     @State private var code: String?
     @State private var error: String?
@@ -206,7 +230,8 @@ struct RegenerateRecoveryView: View {
                 ) {
                     // The store holds the gate up for the whole call; nil means the vault
                     // locked meanwhile, so there is nothing to show.
-                    guard let newCode = try await store.regenerateRecoveryKeyBehindGate(passphrase: passphrase)
+                    guard let newCode = try await store.regenerateRecoveryKeyBehindGate(passphrase: passphrase,
+                                                                                         vault: vaultId)
                     else { return }
                     passphrase = ""
                     code = newCode

@@ -108,9 +108,11 @@ struct VaultHeader: View {
         .accessibilityIdentifier("vaultHeader-\(vault.name)")
         .draggable("halo-vault:\(vault.id)")
         .dropDestination(for: String.self) { items, _ in
-            guard let moved = items.first(where: { $0.hasPrefix("halo-vault:") }) else { return false }
-            store.moveVault(String(moved.dropFirst("halo-vault:".count)), before: vault.id)
-            return true
+            if let moved = items.first(where: { $0.hasPrefix("halo-vault:") }) {
+                store.moveVault(String(moved.dropFirst("halo-vault:".count)), before: vault.id)
+                return true
+            }
+            return store.drop(NodeDrag.parse(items), into: vault.id, parent: nil, copy: DropModifiers.optionHeld)
         }
         .contextMenu {
             // Only an unlocked vault's name can change: a locked one's would be undone on unlock.
@@ -120,6 +122,11 @@ struct VaultHeader: View {
                     renaming = true
                 }
                 .accessibilityIdentifier("renameVault")
+                Button("Vault Settings…", systemImage: "gearshape") {
+                    store.settingsVaultId = vault.id
+                    (vault.library ?? store.library)?.sheet = .settings
+                }
+                .accessibilityIdentifier("vaultSettings")
                 Divider()
             }
             Button("Remove from This Device…", systemImage: "trash", role: .destructive) { removing = true }

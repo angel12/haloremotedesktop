@@ -62,6 +62,7 @@ struct ConnectedDot: View {
 
 /// Context menu shared by the sidebar and iPhone lists.
 struct NodeActions: ViewModifier {
+    @Environment(AppStore.self) private var store
     @Environment(LibraryStore.self) private var library
     @Environment(SessionStore.self) private var sessions
     let row: NodeRow
@@ -104,6 +105,23 @@ struct NodeActions: ViewModifier {
             }
             Button("Rename…", systemImage: "pencil") { library.sheet = .rename(id: row.id, name: row.name) }
             Button("Move to…", systemImage: "folder") { library.sheet = .move(ids: [row.id]) }
+            let others = store.vaults.filter { $0.id != library.vaultId && $0.core != nil }
+            if !others.isEmpty {
+                Menu("Move to Vault", systemImage: "arrow.right.square") {
+                    ForEach(others) { vault in
+                        Button(vault.name) { transfer(to: vault, copy: false) }
+                            .disabled(vault.phase != .unlocked)
+                            .accessibilityIdentifier("moveToVault-\(vault.name)")
+                    }
+                }
+                Menu("Copy to Vault", systemImage: "doc.on.doc") {
+                    ForEach(others) { vault in
+                        Button(vault.name) { transfer(to: vault, copy: true) }
+                            .disabled(vault.phase != .unlocked)
+                            .accessibilityIdentifier("copyToVault-\(vault.name)")
+                    }
+                }
+            }
             Button(row.favorite ? "Remove from Favorites" : "Add to Favorites",
                    systemImage: row.favorite ? "star.slash" : "star") {
                 library.setFavorite([row.id], !row.favorite)
@@ -111,6 +129,26 @@ struct NodeActions: ViewModifier {
             Divider()
             Button("Move to Trash", systemImage: "trash", role: .destructive) { library.trash([row.id]) }
         }
+    }
+}
+
+extension NodeActions {
+    fileprivate func transfer(to vault: VaultStore, copy: Bool) {
+        let ids = [row.id]
+        let source = library.vaultId
+        Task { await store.transfer(ids, from: source, to: vault.id, parent: nil, copy: copy) }
+    }
+}
+
+/// Whether a drop copies instead of moving: ⌥ held as it lands, on the Mac. iPad and
+/// iPhone use Copy to Vault ▸.
+enum DropModifiers {
+    @MainActor static var optionHeld: Bool {
+        #if os(macOS)
+        NSEvent.modifierFlags.contains(.option)
+        #else
+        false
+        #endif
     }
 }
 
