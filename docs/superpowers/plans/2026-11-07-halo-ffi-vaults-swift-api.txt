@@ -1,0 +1,79 @@
+# Swift API added by the multiple-vaults FFI (I1 tasks 5 and 6).
+# Generated: `cargo run -p halo-ffi --bin uniffi-bindgen -- generate --library target/debug/libhalo_ffi.dylib
+#   --language swift --out-dir <dir>` (the command scripts/build-xcframework.sh runs, on a debug host build),
+#   then grepped for the new declarations. Line numbers are those of that generated halo_ffi.swift.
+#
+# Not generated Swift: semantics the app relies on.
+# - VaultEntry.id is the folder name and the app's key for the vault (Keychain account `vault-key.<id>`, tabs).
+#   It equals the header's vault id for upgraded installs, new local vaults and backups added as themselves;
+#   it differs for "keep both" restores and for the iCloud vault (its header comes from the remote on join).
+# - createLocal(name:) only registers the vault; then call core(id:).createVault(passphrase:).
+# - addIcloud() throws Invalid if an iCloud vault exists. After joining, call setCachedName with the synced name.
+# - addFromBackup returns .alreadyRegistered(existingId:) instead of throwing when a registered vault has the
+#   backup's vault id: offer Replace (HaloCore.restoreBackup on that vault) or Keep Both (addFromBackupKeepBoth).
+# - remove(id:deleteData:) locks the core and ends its sessions; the app also stops its sync driver and
+#   deletes the Keychain item.
+# - copyNodes / moveNodes: both vaults must be unlocked, else HaloError kind Locked naming the vault;
+#   from == to is Invalid. moveNodes returns MoveOutcome { newIds, sourceTrashed }: the originals are trashed only
+#   after the copy committed, and if trashing then fails the call still succeeds with sourceTrashed == false.
+#   Don't retry that move (it would duplicate the copies); tell the user to delete the originals. A saved
+#   credential missing in the source becomes "ask" (CredRef Prompt) on the copy.
+# - HaloCore.vaultName() / setVaultName(name:) need the vault unlocked (throw Locked otherwise).
+# - No new HaloError kinds.
+# HaloCore additions (existing class):
+1281:     func setVaultName(name: String) throws 
+1305:     func vaultName() throws  -> String?
+#
+# VaultRegistry (protocol, lines 3274-3359; class 3360):
+3274: public protocol VaultRegistryProtocol: AnyObject, Sendable {
+3281:     func addFromBackup(path: String) throws  -> BackupAdd
+3287:     func addFromBackupKeepBoth(path: String) throws  -> VaultEntry
+3295:     func addIcloud() throws  -> VaultEntry
+3308:     func copyNodes(from: String, nodeIds: [String], to: String, toParent: String?) throws  -> [String]
+3313:     func core(id: String) throws  -> HaloCore
+3320:     func createLocal(name: String) throws  -> VaultEntry
+3329:     func moveNodes(from: String, nodeIds: [String], to: String, toParent: String?) throws  -> MoveOutcome
+3336:     func remove(id: String, deleteData: Bool) throws 
+3342:     func rename(id: String, name: String) throws 
+3347:     func reorder(ids: [String]) throws 
+3352:     func setCachedName(id: String, name: String) throws 
+3357:     func vaults()  -> [VaultEntry]
+3415: public static func `open`(rootDir: String)throws  -> VaultRegistry  {
+3431: open func addFromBackup(path: String)throws  -> BackupAdd  {
+3445: open func addFromBackupKeepBoth(path: String)throws  -> VaultEntry  {
+3461: open func addIcloud()throws  -> VaultEntry  {
+3481: open func copyNodes(from: String, nodeIds: [String], to: String, toParent: String?)throws  -> [String]  {
+3497: open func core(id: String)throws  -> HaloCore  {
+3512: open func createLocal(name: String)throws  -> VaultEntry  {
+3529: open func moveNodes(from: String, nodeIds: [String], to: String, toParent: String?)throws  -> MoveOutcome  {
+3547: open func remove(id: String, deleteData: Bool)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+3561: open func rename(id: String, name: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+3574: open func reorder(ids: [String])throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+3586: open func setCachedName(id: String, name: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+3599: open func vaults() -> [VaultEntry]  {
+#
+# VaultEntry (record):
+5793: public struct VaultEntry: Equatable, Hashable {
+5797:     public var id: String
+5798:     public var kind: VaultKind
+5802:     public var name: String
+5806:     public var order: UInt32
+5832: extension VaultEntry: Sendable {}
+#
+# MoveOutcome (record):
+4913: public struct MoveOutcome: Equatable, Hashable {
+4917:     public var newIds: [String]
+4922:     public var sourceTrashed: Bool
+4944: extension MoveOutcome: Sendable {}
+#
+# BackupAdd (enum):
+5969: public enum BackupAdd: Equatable, Hashable {
+5971:     case added(entry: VaultEntry
+5978:     case alreadyRegistered(existingId: String
+5988: extension BackupAdd: Sendable {}
+#
+# VaultKind (enum):
+9164: public enum VaultKind: Equatable, Hashable {
+9166:     case icloud
+9167:     case local
+9176: extension VaultKind: Sendable {}
