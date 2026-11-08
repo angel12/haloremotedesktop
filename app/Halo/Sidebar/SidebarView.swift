@@ -44,8 +44,20 @@ struct SidebarFooter: View {
     @Environment(LibraryStore.self) private var library
 
     var body: some View {
-        if let sync = store.sync {
-            SyncFooter(sync: sync) { library.sheet = .settings }
+        VStack(spacing: 0) {
+            HStack {
+                AddVaultMenu()
+                    .labelStyle(.iconOnly)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.borderless)
+                    .fixedSize()
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            if let sync = store.sync {
+                SyncFooter(sync: sync) { library.sheet = .settings }
+            }
         }
     }
 }

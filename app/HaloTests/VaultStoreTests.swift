@@ -173,4 +173,92 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(store.vaults.first?.phase, .locked)
         XCTAssertEqual(store.phase, .unlocked)
     }
+
+    private func twoVaults() async throws -> (AppStore, VaultStore, VaultStore) {
+        let store = try await TestVault.unlockedStore(passphrase: "first")
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        return (store, try XCTUnwrap(store.vaults.first), work)
+    }
+
+    func testANewLocalVaultGetsItsNameAndRecoveryKey() async throws {
+        let store = try await TestVault.unlockedStore()
+        let code = await store.createAnotherVault(kind: .local, name: "Lab", passphrase: "lab")
+        XCTAssertEqual(code?.count, 34)
+        XCTAssertEqual(store.vaults.map(\.name), ["Halo", "Lab"])
+        XCTAssertEqual(store.vaults.last?.phase, .unlocked)
+        XCTAssertEqual(store.phase, .unlocked)
+    }
+
+    func testARenameIsKeptAndReachesTheVault() async throws {
+        let root = URL(filePath: TestVault.freshDir())
+        do {
+            let store = AppStore(root: root, keyStore: EphemeralKeyStore())
+            await store.start()
+            await store.createVault(passphrase: "pw")
+            store.confirmRecoveryKeySaved()
+            let halo = try XCTUnwrap(store.vaults.first)
+            store.renameVault(halo.id, to: "Home")
+            XCTAssertEqual(halo.name, "Home")
+            XCTAssertEqual(try halo.core?.vaultName(), "Home")
+        }
+        XCTAssertEqual(AppStore(root: root, keyStore: EphemeralKeyStore()).vaults.map(\.name), ["Home"])
+    }
+
+    func testUnlockPicksUpANameChangedElsewhere() async throws {
+        let (store, _, work) = try await twoVaults()
+        try work.core?.setVaultName(name: "Renamed elsewhere")
+        store.lock()
+        let ok = await store.unlockWithPassphrase("second", vault: work.id)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(work.name, "Renamed elsewhere")
+    }
+
+    func testRemovingALocalVaultDeletesItsDataKeyAndTabs() async throws {
+        let keys = EphemeralKeyStore()
+        let store = try await TestVault.unlockedStore(passphrase: "first", keyStore: keys)
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        let library = try XCTUnwrap(work.library)
+        let id = try XCTUnwrap(library.newComputer(name: "w", address: "192.0.2.1", protocols: [.ssh], parent: nil))
+        let row = try XCTUnwrap(library.row(id))
+        let sessions = try XCTUnwrap(store.sessions)
+        sessions.open(host: row, endpoint: try XCTUnwrap(row.endpoints.first), library: library)
+        let folder = try XCTUnwrap(work.dataDir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path(percentEncoded: false)))
+
+        await store.removeVault(work.id)
+        XCTAssertEqual(store.vaults.map(\.name), ["Halo"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path(percentEncoded: false)))
+        XCTAssertNil(keys.items[VaultKeyAccount.of(work.id)])
+        XCTAssertTrue(sessions.tabs.isEmpty)
+        XCTAssertEqual(store.phase, .unlocked)
+    }
+
+    func testRemovingTheICloudVaultLeavesTheOthers() async throws {
+        let store = try await TestVault.unlockedStore()
+        let (cloud, _, _) = try await store.addVault(kind: .icloud, name: "iCloud", passphrase: "cloud")
+        XCTAssertNotNil(store.sync)
+        await store.removeVault(cloud.id)
+        XCTAssertNil(store.sync)
+        XCTAssertEqual(store.vaults.map { $0.entry.kind }, [.local])
+        XCTAssertNotNil(store.beginICloudJoin(), "it can be joined again")
+    }
+
+    /// Spec §5: a backup of a registered vault asks Replace or Keep Both.
+    func testABackupOfARegisteredVaultClashesAndCanBeKeptBeside() async throws {
+        let store = try await TestVault.unlockedStore(passphrase: "first")
+        let halo = try XCTUnwrap(store.vaults.first)
+        let backup = try await store.exportBackup(vault: halo.id)
+        guard case .clash(let existing) = try await store.addBackup(from: backup) else {
+            return XCTFail("expected a clash")
+        }
+        XCTAssertTrue(existing === halo)
+        guard case .added(let copy) = try await store.addBackup(from: backup, keepBoth: true) else {
+            return XCTFail("expected an added vault")
+        }
+        XCTAssertNotEqual(copy.id, halo.id)
+        XCTAssertEqual(copy.entry.kind, .local)
+        XCTAssertEqual(copy.phase, .locked)
+        let ok = await store.unlockWithPassphrase("first", vault: copy.id)
+        XCTAssertTrue(ok)
+    }
 }

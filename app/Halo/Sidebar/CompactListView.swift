@@ -23,6 +23,7 @@ struct CompactListView: View {
                 ForEach(store.vaults) { vault in
                     VaultSection(vault: vault, navigates: true)
                 }
+                Section { AddVaultMenu() }
             }
         }
         .navigationTitle(title)

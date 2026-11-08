@@ -199,6 +199,17 @@ final class SyncController {
         refresh()
     }
 
+    /// The vault is leaving this device: the driver stops and nothing more is fetched or
+    /// sent. Nothing in iCloud changes.
+    func shutDown() async {
+        restoring = true
+        driverGeneration = UUID()
+        let old = driver
+        driver = nil
+        await old?.stop()
+        refresh()
+    }
+
     /// Whether this device has a vault (locked or not).
     var hasVault: Bool { core.state() != .noVault }
 

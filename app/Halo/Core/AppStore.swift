@@ -227,6 +227,48 @@ final class AppStore {
         forget(vault, deleteData: true)
     }
 
+    /// New Local Vault… or a new iCloud vault (Join found none) beside the others. Returns
+    /// its Recovery Key, or nil with `message` set. An iCloud vault then turns sync on.
+    func createAnotherVault(kind: VaultKind, name: String, passphrase: String) async -> String? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        do {
+            let (vault, code, saved) = try await addVault(kind: kind, name: name, passphrase: passphrase)
+            message = saved ? nil : Self.biometricsUnavailable
+            if let sync = vault.sync { Task { await sync.turnOn() } }
+            return code
+        } catch {
+            message = presentableMessage(error)
+            return nil
+        }
+    }
+
+    /// Restore Backup… beside other vaults: adds it as a new Local vault, or reports the
+    /// vault it shares an id with, so the person picks Replace or Keep Both.
+    func addBackup(from url: URL, keepBoth: Bool = false) async throws -> BackupAddition {
+        try await withLocalCopy(of: url) { path in try await self.addBackup(at: path, keepBoth: keepBoth) }
+    }
+
+    /// Renames a vault: the encrypted name when it's unlocked, and the sidebar's copy.
+    func renameVault(_ id: String, to name: String) {
+        guard let registry, let vault = vault(id) else { return }
+        do {
+            try registry.rename(id: id, name: name)
+            refreshEntries()
+        } catch {
+            vault.message = presentableMessage(error)
+        }
+    }
+
+    /// Removes a vault from this device: its tabs close, its sync stops, and its folder and
+    /// Keychain item go. An iCloud vault's data stays in iCloud and can be joined again.
+    func removeVault(_ id: String) async {
+        guard let vault = vault(id) else { return }
+        await vault.sync?.shutDown()
+        forget(vault, deleteData: true)
+    }
+
     // MARK: Unlocking and locking
 
     /// One Face ID / Touch ID prompt ("Unlock Halo") reads every locked vault's key; each
@@ -517,8 +559,27 @@ final class AppStore {
             dataDir: root.appending(path: "vaults/\(entry.id)", directoryHint: .isDirectory),
             cloudContainer: cloudContainer, workspace: workspace)
         vault.onPhaseChange = { [weak self] in self?.derivePhase() }
-        vault.onLibrary = { [weak self] library in self?.sessions?.restoreIfNeeded(library: library) }
+        vault.onLibrary = { [weak self, weak vault] library in
+            guard let self else { return }
+            if let vault { self.adoptName(of: vault) }
+            self.sessions?.restoreIfNeeded(library: library)
+        }
         return vault
+    }
+
+    /// Reads names and order back from the registry.
+    private func refreshEntries() {
+        guard let registry else { return }
+        for entry in registry.vaults() { vault(entry.id)?.updateEntry(entry) }
+    }
+
+    /// An unlocked vault's encrypted name wins over the sidebar's copy (a rename on another
+    /// device, or the iCloud vault just joined).
+    private func adoptName(of vault: VaultStore) {
+        guard let registry, let core = vault.core,
+              let name = (try? core.vaultName()) ?? nil, name != vault.name else { return }
+        try? registry.setCachedName(id: vault.id, name: name)
+        refreshEntries()
     }
 
     /// Unregisters a vault (with `deleteData`, its folder goes too).

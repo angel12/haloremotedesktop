@@ -20,8 +20,12 @@ struct VaultSection: View {
             case .failed(let message):
                 FailedVaultRow(vault: vault, message: message)
             case .noVault:
-                Label("Not set up", systemImage: "questionmark.folder")
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Label("Not set up", systemImage: "questionmark.folder").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Remove") { Task { await store.removeVault(vault.id) } }
+                        .buttonStyle(.borderless)
+                }
             }
         } header: {
             VaultHeader(vault: vault)
@@ -82,6 +86,9 @@ struct VaultContents: View {
 struct VaultHeader: View {
     @Environment(AppStore.self) private var store
     let vault: VaultStore
+    @State private var renaming = false
+    @State private var newName = ""
+    @State private var removing = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -105,6 +112,22 @@ struct VaultHeader: View {
             store.moveVault(String(moved.dropFirst("halo-vault:".count)), before: vault.id)
             return true
         }
+        .contextMenu {
+            Button("Rename…", systemImage: "pencil") {
+                newName = vault.name
+                renaming = true
+            }
+            .accessibilityIdentifier("renameVault")
+            Divider()
+            Button("Remove from This Device…", systemImage: "trash", role: .destructive) { removing = true }
+                .accessibilityIdentifier("removeVault")
+        }
+        .alert("Rename Vault", isPresented: $renaming) {
+            TextField("Name", text: $newName).accessibilityIdentifier("renameVaultField")
+            Button("Rename") { store.renameVault(vault.id, to: newName) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .sheet(isPresented: $removing) { RemoveVaultSheet(vault: vault) }
     }
 }
 
@@ -135,6 +158,7 @@ struct FailedVaultRow: View {
     let vault: VaultStore
     let message: String
     @State private var error: String?
+    @State private var removing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -146,8 +170,12 @@ struct FailedVaultRow: View {
                 RestoreBackupButton(error: $error, vault: vault.id, title: "Recover from Backup…")
                     .buttonStyle(.borderless)
             }
+            Button("Remove…") { removing = true }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("removeFailedVault-\(vault.name)")
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
         }
+        .sheet(isPresented: $removing) { RemoveVaultSheet(vault: vault) }
     }
 }
 
