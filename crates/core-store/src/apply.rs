@@ -419,16 +419,33 @@ impl Repository {
         now_ms: i64,
         meta: &[(&str, Option<&[u8]>)],
     ) -> Result<usize, RepoError> {
+        self.reseal_all_with_cak(target, None, now_ms, meta)
+    }
+
+    /// [`Self::reseal_all`] where records copied under `target` are sealed with
+    /// `target_cak` (that vault's Credentials-All Key), so its credentials come
+    /// out keyed. Without it they are written in the old format and left for
+    /// migration. Ignored when there is no `target`: this repository's own CAK applies.
+    pub fn reseal_all_with_cak(
+        &mut self,
+        target: Option<(&VaultKey, u32)>,
+        target_cak: Option<VaultKey>,
+        now_ms: i64,
+        meta: &[(&str, Option<&[u8]>)],
+    ) -> Result<usize, RepoError> {
         let rows = self.store().all_records()?;
         let mut clock = self.clock;
         let at = clock.tick(now_ms)?;
         let clock_bytes = serde_json::to_vec(&at)?;
         let sealer = match target {
-            Some((key, key_id)) => Some(Repository::new_verified(
-                crate::Store::open_in_memory()?,
-                key.clone(),
-                key_id,
-            )),
+            Some((key, key_id)) => {
+                let sealer =
+                    Repository::new_verified(crate::Store::open_in_memory()?, key.clone(), key_id);
+                Some(match target_cak {
+                    Some(cak) => sealer.with_cak(cak),
+                    None => sealer,
+                })
+            }
             None => None,
         };
         let mut fresh = Vec::new();
@@ -456,6 +473,24 @@ impl Repository {
             }
             let old = match self.payload(&row) {
                 Ok(p) => p,
+                Err(RepoError::Vault(VaultError::CredentialKeyUnavailable(_))) => {
+                    // Unreadable only for lack of a key we may get later: carry
+                    // it forward untouched like a newer-schema row.
+                    skipped += 1;
+                    if target.is_none() {
+                        fresh.push(RecordRow {
+                            version: None,
+                            ..row
+                        });
+                    } else {
+                        quarantine.push((
+                            row.id,
+                            "credential key unavailable; encrypted under the source vault key"
+                                .to_owned(),
+                        ));
+                    }
+                    continue;
+                }
                 Err(e) => {
                     skipped += 1;
                     let reason = quarantine_reason(&e);
@@ -495,6 +530,7 @@ fn is_vault_record(rtype: &str) -> bool {
         RTYPE_KNOWN_HOST,
         RTYPE_INSECURE_ACK,
         RTYPE_PINNED_CERT,
+        crate::RTYPE_VAULT_SETTINGS,
     ]
     .contains(&rtype)
 }
@@ -1221,5 +1257,155 @@ mod tests {
             plain.store().get(c.id).unwrap().unwrap().envelope,
             incoming.envelope
         );
+    }
+
+    #[test]
+    fn vault_settings_round_trip_and_queue() {
+        use halo_core_model::VaultSettings;
+        let vk = VaultKey::generate();
+        let mut r = device(&vk);
+        assert_eq!(r.load_vault_settings().unwrap(), None);
+        r.save_vault_settings(
+            &VaultSettings {
+                name: "Home".into(),
+            },
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(r.load_vault_settings().unwrap().unwrap().name, "Home");
+        let row = r
+            .store()
+            .get(crate::VAULT_SETTINGS_RECORD_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.rtype, crate::RTYPE_VAULT_SETTINGS);
+        assert_eq!(row.schema, halo_core_model::VAULT_SETTINGS_SCHEMA_VERSION);
+        assert!(r
+            .store()
+            .outbox_entry(crate::VAULT_SETTINGS_RECORD_ID)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn concurrent_vault_name_edits_merge_to_the_newest() {
+        use halo_core_model::VaultSettings;
+        let vk = VaultKey::generate();
+        let mut a = device(&vk);
+        let mut b = device(&vk);
+        a.save_vault_settings(
+            &VaultSettings {
+                name: "Base".into(),
+            },
+            1_000,
+        )
+        .unwrap();
+        let base = a
+            .store()
+            .get(crate::VAULT_SETTINGS_RECORD_ID)
+            .unwrap()
+            .unwrap();
+        b.store_mut().put_remote(&base).unwrap();
+        a.save_vault_settings(
+            &VaultSettings {
+                name: "From A".into(),
+            },
+            5_000,
+        )
+        .unwrap();
+        b.save_vault_settings(
+            &VaultSettings {
+                name: "From B".into(),
+            },
+            6_000,
+        )
+        .unwrap();
+        let from_a = sent(&a, crate::VAULT_SETTINGS_RECORD_ID, b"v2");
+        b.merge_remote(&from_a, 7_000).unwrap();
+        assert_eq!(b.load_vault_settings().unwrap().unwrap().name, "From B");
+        // And the other way: the older local edit loses to a newer remote one.
+        let mut c = device(&vk);
+        c.store_mut().put_remote(&base).unwrap();
+        c.save_vault_settings(
+            &VaultSettings {
+                name: "Old C".into(),
+            },
+            2_000,
+        )
+        .unwrap();
+        let from_b = sent(&b, crate::VAULT_SETTINGS_RECORD_ID, b"v3");
+        c.merge_remote(&from_b, 8_000).unwrap();
+        assert_eq!(c.load_vault_settings().unwrap().unwrap().name, "From B");
+    }
+
+    #[test]
+    fn vault_settings_arrive_through_the_inbox_and_survive_reseal() {
+        use halo_core_model::VaultSettings;
+        let vk = VaultKey::generate();
+        let mut a = device(&vk);
+        a.save_vault_settings(&VaultSettings { name: "Lab".into() }, 1_000)
+            .unwrap();
+        let mut b = device(&vk);
+        let incoming = sent(&a, crate::VAULT_SETTINGS_RECORD_ID, b"v1");
+        b.store_mut().inbox_put(&incoming).unwrap();
+        let report = b.drain_inbox(2_000).unwrap();
+        assert!(report.types.contains(crate::RTYPE_VAULT_SETTINGS));
+        assert_eq!(b.load_vault_settings().unwrap().unwrap().name, "Lab");
+        assert_eq!(b.reseal_all(None, 3_000, &[]).unwrap(), 0);
+        assert_eq!(b.load_vault_settings().unwrap().unwrap().name, "Lab");
+    }
+
+    #[test]
+    fn copying_into_another_vault_seals_credentials_keyed_when_given_its_cak() {
+        use halo_core_model::{Credential, CredentialSecret, SecretText};
+        let (src, dst) = (VaultKey::generate(), VaultKey::generate());
+        let dst_cak = halo_core_vault::derive_cak(&dst, Uuid::new_v4());
+        let mut r = device(&src);
+        let c = Credential {
+            id: Uuid::new_v4(),
+            name: "n".into(),
+            username: "u".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new("pw"),
+            },
+        };
+        r.save_credential(&c, 1).unwrap();
+        r.reseal_all_with_cak(Some((&dst, 1)), Some(dst_cak.clone()), 2_000, &[])
+            .unwrap();
+        let row = r.store().get(c.id).unwrap().unwrap();
+        assert_eq!(row.schema, halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION);
+        let mut copy = Repository::new_verified(r.into_store(), dst, 1).with_cak(dst_cak);
+        assert_eq!(copy.load_credentials(3_000).unwrap().credentials.len(), 1);
+    }
+
+    #[test]
+    fn reseal_carries_credentials_it_has_no_key_for_forward_untouched() {
+        use halo_core_model::{Credential, CredentialSecret, SecretText};
+        let key = VaultKey::generate();
+        let cak = halo_core_vault::derive_cak(&key, Uuid::new_v4());
+        let mut r = device(&key).with_cak(cak);
+        let c = Credential {
+            id: Uuid::new_v4(),
+            name: "n".into(),
+            username: "u".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new("pw"),
+            },
+        };
+        r.save_credential(&c, 1).unwrap();
+        let before = r.store().get(c.id).unwrap().unwrap();
+        assert_eq!(
+            before.schema,
+            halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION
+        );
+        // Reopen without the CAK.
+        let mut no_cak = Repository::new_verified(r.into_store(), key.clone(), 1);
+        assert_eq!(no_cak.reseal_all(None, 2_000, &[]).unwrap(), 1);
+        let after = no_cak.store().get(c.id).unwrap().unwrap();
+        assert_eq!(after.envelope, before.envelope);
+        assert_eq!(after.schema, before.schema);
+        assert_eq!(no_cak.store().quarantine_count().unwrap(), 0);
     }
 }

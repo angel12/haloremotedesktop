@@ -6,6 +6,7 @@ pub mod node;
 pub mod protocol;
 pub mod resolve;
 pub mod secret;
+pub mod settings;
 pub mod sort_key;
 pub mod tree;
 pub mod trust;
@@ -36,12 +37,19 @@ pub const PIKVM_SCHEMA_VERSION: u32 = 5;
 /// Credentials-All Key). Older apps leave such a row alone.
 pub const CREDENTIAL_KEYED_SCHEMA_VERSION: u32 = 6;
 
+/// The schema of the vault settings record. Stamped at the newest schema on
+/// purpose: an app that doesn't know the `vault_settings` type would drop a
+/// schema-2 row of an unknown type from its inbox, but keeps a row whose
+/// schema is above its own `SCHEMA_VERSION` untouched.
+pub const VAULT_SETTINGS_SCHEMA_VERSION: u32 = 6;
+
 pub use credential::{Credential, CredentialSecret};
 pub use inherit::{CredRef, Inheritable, Origin, Resolved};
 pub use node::{node_schema, Endpoint, Folder, Host, Node, NodeKind};
 pub use protocol::*;
 pub use resolve::*;
 pub use secret::SecretText;
+pub use settings::VaultSettings;
 pub use sort_key::{key_between, SortKeyError};
 pub use tree::{Tree, TreeError};
 pub use trust::{InsecureAck, InsecureKind, KnownHost, PinnedCert};

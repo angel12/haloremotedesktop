@@ -1532,6 +1532,7 @@ version = "0.1.0"
 dependencies = [
  "halo-core-model",
  "halo-core-store",
+ "halo-core-sync",
  "halo-core-vault",
  "halo-framebuffer",
  "halo-h264",
@@ -1545,6 +1546,7 @@ dependencies = [
  "halo-ssh-testserver",
  "halo-vnc-testserver",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

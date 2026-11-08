@@ -674,7 +674,11 @@ fn token_schema_survives_sync_and_concurrent_edits() {
         .unwrap();
     mac.sync_with(&mut server);
     phone.sync_with(&mut server);
-    assert_eq!(server.records[&id].0.schema, 4);
+    // Keyed credentials sit at the keyed schema, which older builds also skip.
+    assert_eq!(
+        server.records[&id].0.schema,
+        halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION
+    );
     assert_eq!(mac.credentials(), phone.credentials());
     for (device, name, username) in [
         (&mac, Some("renamed".to_owned()), None),
@@ -699,7 +703,11 @@ fn token_schema_survives_sync_and_concurrent_edits() {
     mac.sync_with(&mut server);
     phone.sync_with(&mut server);
     mac.sync_with(&mut server);
-    assert_eq!(server.records[&id].0.schema, 4);
+    // Keyed credentials sit at the keyed schema, which older builds also skip.
+    assert_eq!(
+        server.records[&id].0.schema,
+        halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION
+    );
     assert_eq!(mac.credentials(), phone.credentials());
     let credentials = mac.credentials();
     let token = &credentials[&Uuid::parse_str(&id).unwrap()];

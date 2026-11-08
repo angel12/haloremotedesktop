@@ -1,9 +1,10 @@
 use halo_core_model::{
     node_schema, Credential, InsecureAck, InsecureKind, KnownHost, Node, PinnedCert, Protocol,
-    Tree, BASE_SCHEMA_VERSION, CREDENTIAL_KEYED_SCHEMA_VERSION, SCHEMA_VERSION,
+    Tree, VaultSettings, BASE_SCHEMA_VERSION, CREDENTIAL_KEYED_SCHEMA_VERSION, SCHEMA_VERSION,
+    VAULT_SETTINGS_SCHEMA_VERSION,
 };
 use halo_core_sync::{
-    stamp, Clock, Hlc, Payload, Rules, CREDENTIAL_RULES, NODE_RULES, TRUST_RULES,
+    stamp, Clock, Hlc, Payload, Rules, CREDENTIAL_RULES, NODE_RULES, SETTINGS_RULES, TRUST_RULES,
 };
 use halo_core_vault::{
     open, seal, unwrap_credential_key, wrap_credential_key, Envelope, RecordAad, VaultError,
@@ -24,6 +25,13 @@ pub const RTYPE_CREDENTIAL: &str = "credential";
 pub const RTYPE_KNOWN_HOST: &str = "known_host";
 pub const RTYPE_INSECURE_ACK: &str = "insecure_ack";
 pub const RTYPE_PINNED_CERT: &str = "pinned_cert";
+pub const RTYPE_VAULT_SETTINGS: &str = "vault_settings";
+
+/// The one vault-settings record's fixed id. Every vault has its own store
+/// (and its own sync zone), so a constant is enough; it also makes two
+/// devices that both set a name before syncing edit the same record and
+/// merge instead of creating duplicates. Next to the header's `...0001`.
+pub const VAULT_SETTINGS_RECORD_ID: Uuid = Uuid::from_u128(0x4a1d0000_0000_4000_8000_000000000002);
 
 pub(crate) const META_HLC_LAST: &str = "hlc_last";
 
@@ -32,6 +40,7 @@ pub fn rules_for(rtype: &str) -> &'static Rules {
     match rtype {
         RTYPE_NODE => &NODE_RULES,
         RTYPE_CREDENTIAL => &CREDENTIAL_RULES,
+        RTYPE_VAULT_SETTINGS => &SETTINGS_RULES,
         _ => &TRUST_RULES,
     }
 }
@@ -221,6 +230,34 @@ impl Repository {
             }
             _ => Ok(None),
         }
+    }
+
+    /// The vault's settings record, if one was ever saved.
+    pub fn load_vault_settings(&self) -> Result<Option<VaultSettings>, RepoError> {
+        match self.store.get(VAULT_SETTINGS_RECORD_ID)? {
+            Some(row)
+                if row.rtype == RTYPE_VAULT_SETTINGS
+                    && !row.deleted
+                    && row.schema <= SCHEMA_VERSION =>
+            {
+                Ok(Some(self.decrypt(&row)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Saves the vault settings (field-wise clocks; unchanged saves write nothing).
+    pub fn save_vault_settings(
+        &mut self,
+        settings: &VaultSettings,
+        now_ms: i64,
+    ) -> Result<(), RepoError> {
+        self.put(
+            VAULT_SETTINGS_RECORD_ID,
+            RTYPE_VAULT_SETTINGS,
+            settings,
+            now_ms,
+        )
     }
 
     /// Decrypts every node. Unreadable rows are quarantined, newer-schema rows skipped.
@@ -501,6 +538,7 @@ impl Repository {
                 .map_or(SCHEMA_VERSION, |c| protocol_schema(c.protocol)),
             RTYPE_INSECURE_ACK => InsecureAck::deserialize(&payload.r)
                 .map_or(SCHEMA_VERSION, |a| protocol_schema(a.protocol)),
+            RTYPE_VAULT_SETTINGS => VAULT_SETTINGS_SCHEMA_VERSION,
             _ => BASE_SCHEMA_VERSION,
         }
     }

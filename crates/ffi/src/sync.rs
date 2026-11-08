@@ -823,6 +823,14 @@ impl SyncEngine {
             if outcome == FetchOutcome::Active {
                 drain_into(inner, &mut fx)?;
             }
+            if matches!(outcome, FetchOutcome::Active | FetchOutcome::Uploading) {
+                // The zone's copies are merged: now re-seal old-format credentials.
+                if let Phase::Unlocked { repo, .. } = &mut inner.phase {
+                    if crate::halo_core::migrate_credentials_best_effort(repo, now_ms()) > 0 {
+                        fx.outbox = true;
+                    }
+                }
+            }
             Ok((outcome, fx))
         })
     }
@@ -1385,8 +1393,11 @@ impl SyncEngine {
             let json = remote.to_json();
             // Re-encryption and the header switch are one transaction; on
             // failure nothing on disk changed and the old repository stays.
-            repo.reseal_all(
+            // The copy is sealed keyed under the remote vault's own CAK.
+            let remote_cak = halo_core_vault::derive_cak(&key, remote.vault_id);
+            repo.reseal_all_with_cak(
                 Some((&key, remote.key_id)),
+                Some(remote_cak.clone()),
                 now,
                 &switch_meta(&json, &version),
             )
@@ -1405,7 +1416,7 @@ impl SyncEngine {
                 bytes: key.as_bytes().to_vec(),
             };
             let store = repo.into_store();
-            let mut repo = Repository::new_verified(store, key, remote.key_id);
+            let mut repo = Repository::new_verified(store, key, remote.key_id).with_cak(remote_cak);
             let (mut tree, mut credentials, mut status) = (tree, credentials, status);
             let loaded = repo
                 .drain_inbox(now)
