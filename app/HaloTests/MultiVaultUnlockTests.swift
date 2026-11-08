@@ -84,4 +84,65 @@ final class MultiVaultUnlockTests: XCTestCase {
         XCTAssertTrue(keys.items.isEmpty)
         XCTAssertNotNil(second.message)
     }
+
+    /// A legacy item with two item-less locked vaults, the first not its owner.
+    private func legacyWithTwoVaults(_ keys: EphemeralKeyStore) async throws -> (AppStore, VaultStore, VaultStore, Data) {
+        let (store, halo, work) = try await twoLockedVaults(keys)
+        let workKey = try XCTUnwrap(keys.items[VaultKeyAccount.of(work.id)])
+        keys.items = [VaultKeyAccount.legacy: workKey]
+        return (store, halo, work, workKey)
+    }
+
+    func testALegacyKeyFindsItsOwnerAmongVaults() async throws {
+        let keys = EphemeralKeyStore()
+        let (store, halo, work, workKey) = try await legacyWithTwoVaults(keys)
+        await store.unlockWithBiometrics()
+        XCTAssertEqual(halo.phase, .locked)
+        XCTAssertEqual(work.phase, .unlocked)
+        XCTAssertEqual(keys.items, [VaultKeyAccount.of(work.id): workKey])
+        XCTAssertNil(halo.message)
+    }
+
+    func testAPassphraseUnlockOfANonOwnerKeepsTheLegacyItem() async throws {
+        let keys = EphemeralKeyStore()
+        let (store, halo, _, _) = try await legacyWithTwoVaults(keys)
+        let ok = await store.unlockWithPassphrase("first", vault: halo.id)
+        XCTAssertTrue(ok)
+        XCTAssertNotNil(keys.items[VaultKeyAccount.legacy])
+    }
+
+    func testAFailedSaveKeepsTheLegacyItem() async throws {
+        let keys = SaveFailingKeyStore()
+        let root = URL(filePath: TestVault.freshDir())
+        let first = AppStore(root: root, keyStore: keys)
+        await first.start()
+        await first.createVault(passphrase: "pw")
+        first.confirmRecoveryKeySaved()
+        let id = try XCTUnwrap(first.vaults.first?.id)
+        keys.inner.items = [:]
+        first.lock()
+        // Recover the real key through a working store, then present it as the legacy item.
+        let good = EphemeralKeyStore()
+        let helper = AppStore(root: root, keyStore: good)
+        await helper.start()
+        _ = await helper.unlockWithPassphrase("pw")
+        keys.inner.items = [VaultKeyAccount.legacy: try XCTUnwrap(good.items[VaultKeyAccount.of(id)])]
+        helper.lock()
+
+        let second = AppStore(root: root, keyStore: keys)
+        await second.start()
+        XCTAssertEqual(second.phase, .unlocked)
+        XCTAssertNotNil(keys.inner.items[VaultKeyAccount.legacy])
+        XCTAssertEqual(second.vaults.first?.message, AppStore.biometricsUnavailable)
+    }
+}
+
+/// Loads like `EphemeralKeyStore` but every save fails.
+private final class SaveFailingKeyStore: VaultKeyStore, @unchecked Sendable {
+    let inner = EphemeralKeyStore()
+    func save(key: Data, account: String) throws { throw KeychainError(status: -34018) }
+    func load(accounts: [String], reason: String) async throws -> [String: Data] {
+        try await inner.load(accounts: accounts, reason: reason)
+    }
+    func delete(account: String) { inner.delete(account: account) }
 }

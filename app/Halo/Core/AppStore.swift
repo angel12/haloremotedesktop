@@ -235,33 +235,41 @@ final class AppStore {
             message = presentableMessage(error)
             return
         }
+        // The pre-multi-vault item is offered to each vault without its own item until one
+        // accepts it; it goes only once saved under its owner, or when every vault refused it.
         var legacy = keys[VaultKeyAccount.legacy]
+        var legacyFailed = false
         var notices: [(VaultStore, String)] = []
         for vault in locked {
-            let own = keys[vault.key.account]
-            guard let key = own ?? legacy else { continue }
-            switch await vault.unlock(withKey: key) {
-            case .unlocked:
-                if own == nil {
-                    try? vault.key.save(key: key)
-                    keyStore.delete(account: VaultKeyAccount.legacy)
-                    legacy = nil
-                }
-            case .wrongKey:
-                if own == nil {
-                    keyStore.delete(account: VaultKeyAccount.legacy)
-                    legacy = nil
-                } else {
+            if let own = keys[vault.key.account] {
+                switch await vault.unlock(withKey: own) {
+                case .unlocked: break
+                case .wrongKey:
                     vault.key.delete()
+                    notices.append((vault, "Use your passphrase to unlock this vault."))
+                case .failed(let text): notices.append((vault, text))
                 }
-                notices.append((vault, "Use your passphrase to unlock this vault."))
-            case .failed(let text):
-                notices.append((vault, text))
+            } else if let candidate = legacy {
+                switch await vault.unlock(withKey: candidate) {
+                case .unlocked:
+                    legacy = nil
+                    if (try? vault.key.save(key: candidate)) != nil {
+                        keyStore.delete(account: VaultKeyAccount.legacy)
+                    } else {
+                        notices.append((vault, Self.biometricsUnavailable))
+                    }
+                case .wrongKey: break
+                case .failed(let text):
+                    legacyFailed = true
+                    notices.append((vault, text))
+                }
             }
         }
+        let legacyRefused = legacy != nil && !legacyFailed
+        if legacyRefused { keyStore.delete(account: VaultKeyAccount.legacy) }
         derivePhase()
         if phase == .locked {
-            message = notices.first?.1
+            message = notices.first?.1 ?? (legacyRefused ? "Use your passphrase to unlock this vault." : nil)
         } else {
             for (vault, text) in notices { vault.message = text }
         }
@@ -502,8 +510,6 @@ final class AppStore {
         defer { busy = false }
         do {
             let saved = try await vault.unlock(call)
-            // An upgraded install's old item is no longer needed once its vault has its own.
-            keyStore.delete(account: VaultKeyAccount.legacy)
             derivePhase()
             if !saved { message = Self.biometricsUnavailable }
             return true
