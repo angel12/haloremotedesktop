@@ -14,9 +14,9 @@ pub mod trust;
 /// 2: `{"r": record, "c": clocks}` (iCloud sync). 3: a computer holding a
 /// Proxmox endpoint, which older apps can't decode. 4: an API token credential.
 /// 5: a computer holding a GL.iNet / PiKVM endpoint, or a folder with non-default
-/// PiKVM defaults. All five are read.
+/// PiKVM defaults. 6: a credential sealed under its own Credential Key. All six are read.
 /// Rows above this are kept untouched, never opened.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// The schema of every row that needs nothing newer than the sync format.
 pub const BASE_SCHEMA_VERSION: u32 = 2;
@@ -31,6 +31,10 @@ pub const API_TOKEN_SCHEMA_VERSION: u32 = 4;
 /// The schema of a computer with a GL.iNet / PiKVM endpoint, and of a folder
 /// whose PiKVM defaults are set.
 pub const PIKVM_SCHEMA_VERSION: u32 = 5;
+
+/// The schema of a credential sealed under its own Credential Key (wrapped by the
+/// Credentials-All Key). Older apps leave such a row alone.
+pub const CREDENTIAL_KEYED_SCHEMA_VERSION: u32 = 6;
 
 pub use credential::{Credential, CredentialSecret};
 pub use inherit::{CredRef, Inheritable, Origin, Resolved};

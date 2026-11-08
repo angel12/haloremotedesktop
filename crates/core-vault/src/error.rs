@@ -26,6 +26,8 @@ pub enum VaultError {
     WeakKdf,
     #[error("this key does not belong to this vault")]
     WrongVaultKey,
+    #[error("credential key {0} is not available to this device")]
+    CredentialKeyUnavailable(u32),
     #[error("key derivation failed: {0}")]
     Kdf(String),
 }

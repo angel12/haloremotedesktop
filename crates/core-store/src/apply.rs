@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use halo_core_model::{InsecureAck, KnownHost, PinnedCert, SCHEMA_VERSION};
 use halo_core_sync::{cycle_breaks, merge, stamp, Payload};
-use halo_core_vault::VaultKey;
+use halo_core_vault::{VaultError, VaultKey};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
@@ -85,6 +85,19 @@ impl Repository {
         }
         let theirs = match self.payload(&remote_row) {
             Ok(p) => p,
+            Err(RepoError::Vault(VaultError::CredentialKeyUnavailable(_))) => {
+                // Sealed under a key this device lacks: keep it untouched, as
+                // for a newer schema, rather than quarantining it.
+                if local.is_some() && dirty.is_some() {
+                    self.store_mut().quarantine(
+                        remote.id,
+                        "superseded by a copy this device can't open yet",
+                        now_ms,
+                    )?;
+                }
+                self.store_mut().put_remote(&remote_row)?;
+                return Ok(Merged::Changed);
+            }
             Err(e) => {
                 let reason = quarantine_reason(&e);
                 self.store_mut()
@@ -1117,5 +1130,96 @@ mod tests {
             .unwrap()
             .iter()
             .any(|q| q.id == newer.id));
+    }
+
+    #[test]
+    fn an_old_format_dirty_credential_merges_with_a_keyed_remote_and_reseals_keyed() {
+        use crate::RTYPE_CREDENTIAL;
+        use halo_core_model::{Credential, CredentialSecret, SecretText};
+        let vk = VaultKey::generate();
+        let vid = Uuid::new_v4();
+        let cak = halo_core_vault::derive_cak(&vk, vid);
+        let mut remote_dev = device(&vk).with_cak(cak.clone());
+        let mut c = Credential {
+            id: Uuid::new_v4(),
+            name: "n".into(),
+            username: "u".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new("pw"),
+            },
+        };
+        // The local device saved the credential in the old format and has it queued.
+        let mut local = device(&vk);
+        local.save_credential(&c, 1).unwrap();
+        let mut local = Repository::new_verified(local.into_store(), vk.clone(), 1).with_cak(cak);
+        // The other device edits the username later and syncs keyed.
+        remote_dev
+            .store_mut()
+            .put_remote(&local.store().get(c.id).unwrap().unwrap())
+            .unwrap();
+        c.username = "remote-user".into();
+        remote_dev.save_credential(&c, 5_000).unwrap();
+        // Meanwhile the local device edits the name after migrating nothing.
+        let mut mine = c.clone();
+        mine.username = "u".into();
+        mine.name = "local-name".into();
+        local.save_credential(&mine, 6_000).unwrap();
+        let schema_before = local.store().get(c.id).unwrap().unwrap().schema;
+        assert_eq!(
+            schema_before,
+            halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION
+        );
+        // Force the dirty local row back to the old format to exercise the cross-format merge.
+        let old_payload = local
+            .payload(&local.store().get(c.id).unwrap().unwrap())
+            .unwrap();
+        let plain = Repository::new_verified(Store::open_in_memory().unwrap(), vk.clone(), 1);
+        let old_row = plain
+            .seal_payload(c.id, RTYPE_CREDENTIAL, &old_payload)
+            .unwrap();
+        local.store_mut().put_local(&old_row, 6_001).unwrap();
+        assert_eq!(local.store().get(c.id).unwrap().unwrap().schema, 2);
+
+        let incoming = sent(&remote_dev, c.id, b"v2");
+        assert_eq!(
+            incoming.schema,
+            halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION
+        );
+        local.merge_remote(&incoming, 7_000).unwrap();
+        let merged = local.store().get(c.id).unwrap().unwrap();
+        assert_eq!(
+            merged.schema,
+            halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION
+        );
+        let got = local.load_credential(c.id).unwrap().unwrap();
+        assert_eq!(got.name, "local-name");
+        assert_eq!(got.username, "remote-user");
+        assert!(local.store().outbox_entry(c.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_keyed_remote_without_a_cak_is_kept_untouched_not_quarantined() {
+        let vk = VaultKey::generate();
+        let vid = Uuid::new_v4();
+        let mut keyed = device(&vk).with_cak(halo_core_vault::derive_cak(&vk, vid));
+        let c = halo_core_model::Credential {
+            id: Uuid::new_v4(),
+            name: "n".into(),
+            username: "u".into(),
+            domain: None,
+            secret: halo_core_model::CredentialSecret::Password {
+                password: halo_core_model::SecretText::new("pw"),
+            },
+        };
+        keyed.save_credential(&c, 1).unwrap();
+        let mut plain = device(&vk);
+        let incoming = sent(&keyed, c.id, b"v1");
+        assert_eq!(plain.merge_remote(&incoming, 2).unwrap(), Merged::Changed);
+        assert!(plain.store().quarantined().unwrap().is_empty());
+        assert_eq!(
+            plain.store().get(c.id).unwrap().unwrap().envelope,
+            incoming.envelope
+        );
     }
 }
