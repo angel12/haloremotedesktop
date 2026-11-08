@@ -8,6 +8,8 @@ import Observation
 @Observable
 final class SessionTab: Identifiable {
     let id = UUID()
+    /// The vault the connection belongs to ("" in tests that build tabs by hand).
+    let vaultId: String
     let hostId: String
     let endpointId: String
     let endpointProtocol: ProtocolTag
@@ -112,15 +114,19 @@ final class SessionTab: Identifiable {
     /// Screen Sharing tabs say they aren't encrypted (in the tooltip and the iPhone menu).
     var isScreenSharing: Bool { endpointProtocol == .screenSharing }
 
+    /// The vault's name when more than one vault is registered (tooltips, the iPhone chip menu).
+    var vaultName: String?
     /// Mac and iPad tab tooltip: the remote title, and Screen Sharing's badge.
     var tooltip: String {
-        let base = remoteTitle ?? title
+        var base = remoteTitle ?? title
+        if let vaultName { base += " — \(vaultName)" }
         return isScreenSharing ? "\(base) — Not encrypted" : base
     }
 
     /// A terminal tab (SSH).
     init(hostId: String, endpointId: String, hostName: String, protocolTitle: String,
-         appearance: TerminalAppearance) {
+         appearance: TerminalAppearance, vaultId: String = "") {
+        self.vaultId = vaultId
         self.hostId = hostId
         self.endpointId = endpointId
         endpointProtocol = .ssh
@@ -140,7 +146,8 @@ final class SessionTab: Identifiable {
 
     /// A remote screen tab (Remote Desktop, VNC or Screen Sharing).
     init(hostId: String, endpointId: String, hostName: String, graphical tag: ProtocolTag,
-         settings: GraphicalSettings) {
+         settings: GraphicalSettings, vaultId: String = "") {
+        self.vaultId = vaultId
         self.hostId = hostId
         self.endpointId = endpointId
         endpointProtocol = tag

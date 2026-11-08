@@ -33,7 +33,7 @@ struct TabActions: View {
             .disabled({ if case .unavailable = tab.phase { return true } else { return false } }())
         Button("Duplicate", systemImage: "plus.square.on.square") { sessions.duplicate(tab, library: library) }
         Button("Edit Connection", systemImage: "slider.horizontal.3") {
-            sessions.editRequest = EditRequest(host: tab.hostId, endpoint: tab.endpointId)
+            sessions.editRequest = EditRequest(vault: tab.vaultId, host: tab.hostId, endpoint: tab.endpointId)
         }
     }
 }
@@ -89,7 +89,7 @@ private struct TabBarItem: View {
         .onTapGesture { sessions.select(tab) }
         .onHover { hovering = $0 }
         .help(tab.tooltip)
-        .contextMenu { TabActions(tab: tab) }
+        .contextMenu { TabActions(tab: tab).tabLibrary(tab) }
         .draggable(tab.id.uuidString)
         .dropDestination(for: String.self) { items, _ in
             guard let id = items.first.flatMap(UUID.init(uuidString:)),
@@ -115,7 +115,7 @@ struct SessionArea: View {
                 Divider()
             }
             if let tab = sessions.selected {
-                SessionContentView(tab: tab).id(tab.id)
+                SessionContentView(tab: tab).id(tab.id).tabLibrary(tab)
             } else {
                 Spacer()
             }
@@ -124,7 +124,7 @@ struct SessionArea: View {
         .toolbar {
             if let tab = sessions.selected, tab.graphics != nil {
                 ToolbarItemGroup {
-                    SessionToolbarItems(tab: tab)
+                    SessionToolbarItems(tab: tab).tabLibrary(tab)
                 }
             }
         }
@@ -188,4 +188,21 @@ struct CloseTabConfirmation: ViewModifier {
 
 extension View {
     func closeTabConfirmation() -> some View { modifier(CloseTabConfirmation()) }
+}
+
+/// Gives a tab's views its own vault's library, so Reconnect, Duplicate and Save as
+/// Connection Default act there. A locked vault's tab gets the main library, and
+/// `SessionStore.connect` answers "Unlock … first."
+struct TabLibrary: ViewModifier {
+    @Environment(SessionStore.self) private var sessions
+    @Environment(LibraryStore.self) private var library
+    let tab: SessionTab
+
+    func body(content: Content) -> some View {
+        content.environment(sessions.libraryFor(tab.vaultId) ?? library)
+    }
+}
+
+extension View {
+    func tabLibrary(_ tab: SessionTab) -> some View { modifier(TabLibrary(tab: tab)) }
 }

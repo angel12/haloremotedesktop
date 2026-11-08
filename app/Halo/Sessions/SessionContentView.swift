@@ -128,7 +128,7 @@ struct SessionStatusOverlay: View {
 
     private var editButton: some View {
         Button("Edit Connection") {
-            sessions.editRequest = EditRequest(host: tab.hostId, endpoint: tab.endpointId)
+            sessions.editRequest = EditRequest(vault: tab.vaultId, host: tab.hostId, endpoint: tab.endpointId)
         }
         .accessibilityIdentifier("overlayEdit")
     }

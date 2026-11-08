@@ -58,4 +58,68 @@ final class VaultStoreTests: XCTestCase {
         store.confirmRecoveryKeySaved()
         XCTAssertNotNil(store.sync)
     }
+
+    func testLaunchAddsTheVaultIdToAnOldTabsFile() async throws {
+        let root = URL(filePath: TestVault.freshDir())
+        do {
+            let old = try HaloCore.open(dataDir: root.path(percentEncoded: false))
+            _ = try old.createVault(passphrase: "pw")
+            old.lock()
+        }
+        let url = root.appending(path: TabsFile.fileName)
+        try Data(#"{"tabs":[{"hostId":"h","endpointId":"e"}]}"#.utf8).write(to: url)
+        let store = AppStore(root: root, keyStore: EphemeralKeyStore(), remembersTabs: true)
+        await store.start()
+        XCTAssertEqual(TabsFile.load(from: url)?.tabs.first?.vaultId, store.vaults.first?.id)
+    }
+
+    /// Spec §7: tabs restore into the right vaults, each as its vault unlocks, in their order.
+    func testTabsComeBackIntoTheirOwnVaults() async throws {
+        let root = URL(filePath: TestVault.freshDir())
+        var ids: (halo: String, work: String) = ("", "")
+        do {
+            let store = AppStore(root: root, keyStore: EphemeralKeyStore(), remembersTabs: true)
+            await store.start()
+            await store.createVault(passphrase: "first")
+            store.confirmRecoveryKeySaved()
+            let halo = try XCTUnwrap(store.vaults.first)
+            let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+            ids = (halo.id, work.id)
+            let sessions = try XCTUnwrap(store.sessions)
+            for (vault, name) in [(halo, "a"), (work, "b"), (halo, "c")] {
+                let library = try XCTUnwrap(vault.library)
+                let id = try XCTUnwrap(library.newComputer(name: name, address: "192.0.2.1", protocols: [.ssh], parent: nil))
+                let row = try XCTUnwrap(library.row(id))
+                sessions.open(host: row, endpoint: try XCTUnwrap(row.endpoints.first), library: library)
+            }
+            XCTAssertEqual(sessions.tabs.map(\.vaultName), ["Halo", "Work", "Halo"])
+            for tab in sessions.tabs { tab.shutDown() }
+        }
+        let store = AppStore(root: root, keyStore: EphemeralKeyStore(), remembersTabs: true)
+        await store.start()
+        let sessions = try XCTUnwrap(store.sessions)
+        _ = await store.unlockWithPassphrase("first", vault: ids.halo)
+        XCTAssertEqual(sessions.tabs.map(\.title), ["a · SSH", "c · SSH"])
+        _ = await store.unlockWithPassphrase("second", vault: ids.work)
+        XCTAssertEqual(sessions.tabs.map(\.title), ["a · SSH", "b · SSH", "c · SSH"])
+        XCTAssertEqual(sessions.tabs.map(\.vaultId), [ids.halo, ids.work, ids.halo])
+        XCTAssertEqual(sessions.tabs.map(\.phase), [.notConnected, .notConnected, .notConnected])
+    }
+
+    func testReconnectingATabOfALockedVaultAsksToUnlockIt() async throws {
+        let store = try await TestVault.unlockedStore()
+        let halo = try XCTUnwrap(store.vaults.first)
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        let sessions = try XCTUnwrap(store.sessions)
+        let workLibrary = try XCTUnwrap(work.library)
+        let id = try XCTUnwrap(workLibrary.newComputer(name: "w", address: "192.0.2.1", protocols: [.ssh], parent: nil))
+        let row = try XCTUnwrap(workLibrary.row(id))
+        sessions.open(host: row, endpoint: try XCTUnwrap(row.endpoints.first), library: workLibrary)
+        let tab = try XCTUnwrap(sessions.tabs.first)
+        tab.shutDown()
+        tab.phase = .notConnected
+        sessions.connect(tab, library: try XCTUnwrap(halo.library))
+        XCTAssertEqual(tab.phase, .notConnected)
+        XCTAssertEqual(tab.notice, "Unlock Work first.")
+    }
 }

@@ -3,6 +3,7 @@ import SwiftUI
 struct NodeLabel: View {
     /// Optional: rows drawn outside the main view (sheets) have no sessions.
     @Environment(SessionStore.self) private var sessions: SessionStore?
+    @Environment(LibraryStore.self) private var library: LibraryStore?
     let row: NodeRow
     /// False when the enclosing link carries the `node-` id itself (avoids a doubled id).
     var identified = true
@@ -11,7 +12,7 @@ struct NodeLabel: View {
         Label {
             HStack {
                 Text(row.name)
-                if !row.isFolder, sessions?.isConnected(host: row.id) == true { ConnectedDot() }
+                if !row.isFolder, sessions?.isConnected(host: row.id, vault: library?.vaultId) == true { ConnectedDot() }
                 if row.favorite { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
                 Spacer()
                 if let address = row.address {
@@ -27,6 +28,7 @@ struct NodeLabel: View {
 
 struct EndpointLabel: View {
     @Environment(SessionStore.self) private var sessions: SessionStore?
+    @Environment(LibraryStore.self) private var library: LibraryStore?
     let endpoint: EndpointRow
     /// The computer, so the label can show whether this connection has a connected tab.
     var host: String?
@@ -35,7 +37,9 @@ struct EndpointLabel: View {
         Label {
             HStack {
                 Text(endpoint.label ?? endpoint.protocol.title)
-                if let host, sessions?.isConnected(host: host, endpoint: endpoint.id) == true { ConnectedDot() }
+                if let host, sessions?.isConnected(host: host, endpoint: endpoint.id, vault: library?.vaultId) == true {
+                    ConnectedDot()
+                }
             }
         } icon: {
             Image(systemName: endpoint.protocol.symbol)

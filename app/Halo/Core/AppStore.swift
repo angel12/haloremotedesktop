@@ -84,6 +84,9 @@ final class AppStore {
             phase = .failed(presentableMessage(error))
         }
         sessions?.cores = { [weak self] in self?.vaults.compactMap { $0.core } ?? [] }
+        sessions?.libraryFor = { [weak self] id in self?.vault(id)?.library }
+        sessions?.vaultName = { [weak self] id in self?.vault(id)?.name }
+        sessions?.showsVaultNames = { [weak self] in (self?.vaults.count ?? 0) > 1 }
         if let registry {
             vaults = registry.vaults().map { makeVault($0, registry: registry) }
         }
@@ -139,6 +142,8 @@ final class AppStore {
         guard !started, registry != nil else { return }
         started = true
         if let sync { Task { await sync.start() } }
+        // Spec §6 step 1: an upgraded install's saved tabs belong to its one vault.
+        if let tabsURL, vaults.count == 1 { TabsFile.addVaultIds(at: tabsURL, vaultId: vaults[0].id) }
         derivePhase()
         if phase == .locked { await unlockWithBiometrics() }
     }
@@ -491,6 +496,7 @@ final class AppStore {
             message = presentableMessage(error)
             return
         }
+        sessions?.removeVault(vault.id)
         vaults.removeAll { $0.id == vault.id }
         if deleteData { vault.key.delete() }
         derivePhase()

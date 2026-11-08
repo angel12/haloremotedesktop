@@ -278,4 +278,15 @@ final class SessionModelTests: XCTestCase {
         tab.apply(.state(state: .connected))
         XCTAssertTrue(tab.isGuestOff)
     }
+
+    /// Spec §6 step 1: a file from before multiple vaults gains the vault id.
+    func testATabsFileFromBeforeVaultsGainsTheVaultId() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).json")
+        try Data(#"{"tabs":[{"hostId":"h1","endpointId":"e1"}],"selected":0}"#.utf8).write(to: url)
+        XCTAssertEqual(TabsFile.load(from: url)?.tabs.first?.vaultId, nil)
+        XCTAssertTrue(TabsFile.addVaultIds(at: url, vaultId: "v1"))
+        XCTAssertEqual(TabsFile.load(from: url),
+                       TabsFile(tabs: [.init(vaultId: "v1", hostId: "h1", endpointId: "e1")], selected: 0))
+        XCTAssertFalse(TabsFile.addVaultIds(at: url, vaultId: "v2"), "ids already there stay")
+    }
 }

@@ -18,7 +18,7 @@ struct CompactSessionsView: View {
             }
             ZStack(alignment: .topTrailing) {
                 if let tab = sessions.selected {
-                    SessionContentView(tab: tab).id(tab.id)
+                    SessionContentView(tab: tab).id(tab.id).tabLibrary(tab)
                 } else {
                     Color.clear
                 }
@@ -38,7 +38,7 @@ struct CompactSessionsView: View {
         }
         .overlay(alignment: .bottom) {
             if let tab = sessions.selected, tab.graphics != nil {
-                FloatingSessionToolbar(tab: tab)
+                FloatingSessionToolbar(tab: tab).tabLibrary(tab)
             }
         }
         #if os(iOS)
@@ -115,10 +115,13 @@ private struct TabChip: View {
         .background(selected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12), in: Capsule())
         .onTapGesture { sessions.select(tab) }
         .contextMenu {
-            if tab.isScreenSharing {
-                Section("Not encrypted") { TabActions(tab: tab) }
+            // With several vaults the menu's header names the tab's vault.
+            let header = [tab.vaultName, tab.isScreenSharing ? "Not encrypted" : nil]
+                .compactMap { $0 }.joined(separator: " · ")
+            if header.isEmpty {
+                TabActions(tab: tab).tabLibrary(tab)
             } else {
-                TabActions(tab: tab)
+                Section(header) { TabActions(tab: tab).tabLibrary(tab) }
             }
         }
         .accessibilityElement(children: .combine)
