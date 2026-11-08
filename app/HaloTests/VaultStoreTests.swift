@@ -261,4 +261,31 @@ final class VaultStoreTests: XCTestCase {
         let ok = await store.unlockWithPassphrase("first", vault: copy.id)
         XCTAssertTrue(ok)
     }
+
+    /// A locked vault's encrypted name would win back on unlock, so its rename is refused.
+    func testRenamingALockedVaultIsRefused() async throws {
+        let root = URL(filePath: TestVault.freshDir())
+        let store = AppStore(root: root, keyStore: EphemeralKeyStore())
+        await store.start()
+        await store.createVault(passphrase: "first")
+        store.confirmRecoveryKeySaved()
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        store.lock()
+        store.renameVault(work.id, to: "Lost")
+        XCTAssertEqual(work.name, "Work")
+        XCTAssertEqual(AppStore(root: root, keyStore: EphemeralKeyStore()).vaults.map(\.name), ["Halo", "Work"])
+        let ok = await store.unlockWithPassphrase("second", vault: work.id)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(work.name, "Work")
+    }
+
+    func testARenameWhileUnlockedSurvivesLockAndUnlock() async throws {
+        let (store, _, work) = try await twoVaults()
+        store.renameVault(work.id, to: "Office")
+        store.lock()
+        let ok = await store.unlockWithPassphrase("second", vault: work.id)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(work.name, "Office")
+        XCTAssertEqual(try work.core?.vaultName(), "Office")
+    }
 }

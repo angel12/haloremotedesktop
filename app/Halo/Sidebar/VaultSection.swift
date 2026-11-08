@@ -113,12 +113,15 @@ struct VaultHeader: View {
             return true
         }
         .contextMenu {
-            Button("Rename…", systemImage: "pencil") {
-                newName = vault.name
-                renaming = true
+            // Only an unlocked vault's name can change: a locked one's would be undone on unlock.
+            if vault.phase == .unlocked {
+                Button("Rename…", systemImage: "pencil") {
+                    newName = vault.name
+                    renaming = true
+                }
+                .accessibilityIdentifier("renameVault")
+                Divider()
             }
-            .accessibilityIdentifier("renameVault")
-            Divider()
             Button("Remove from This Device…", systemImage: "trash", role: .destructive) { removing = true }
                 .accessibilityIdentifier("removeVault")
         }

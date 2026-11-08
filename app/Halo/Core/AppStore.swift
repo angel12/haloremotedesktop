@@ -250,9 +250,10 @@ final class AppStore {
         try await withLocalCopy(of: url) { path in try await self.addBackup(at: path, keepBoth: keepBoth) }
     }
 
-    /// Renames a vault: the encrypted name when it's unlocked, and the sidebar's copy.
+    /// Renames an unlocked vault: its encrypted name and the sidebar's copy. A locked
+    /// vault is refused: its older encrypted name would win back on the next unlock.
     func renameVault(_ id: String, to name: String) {
-        guard let registry, let vault = vault(id) else { return }
+        guard let registry, let vault = vault(id), vault.phase == .unlocked else { return }
         do {
             try registry.rename(id: id, name: name)
             refreshEntries()
