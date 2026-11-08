@@ -298,7 +298,7 @@ final class AppStore {
                     try registry.moveNodes(from: source, nodeIds: nodes, to: target, toParent: parent)
                 }.value
                 if !outcome.sourceTrashed {
-                    from.library?.message = "Copied to \(to.name), but the originals couldn't be moved to Trash."
+                    from.message = "Copied to \(to.name), but the originals couldn't be moved to Trash."
                 }
             }
         } catch {
@@ -307,6 +307,7 @@ final class AppStore {
         // Both trees changed; refresh even if a core's listener stayed quiet.
         let changed = ChangeSet(nodes: [], structure: true, credentials: true, vault: false)
         from.library?.apply(changed)
+        if !copy { from.library?.clearSelectionIfGone() }
         to.library?.apply(changed)
         if let parent { to.library?.expandedFolders.insert(parent) }
         workspace.collapsed.remove(target)

@@ -220,6 +220,11 @@ final class LibraryStore {
 
     func trash(_ ids: [String]) {
         guard perform({ try core.trashNodes(ids: ids) }) != nil else { return }
+        clearSelectionIfGone()
+    }
+
+    /// Drops the selection when its node is no longer live (trashed or moved away).
+    func clearSelectionIfGone() {
         let selected: String?
         switch selection {
         case .node(let id), .folder(let id): selected = id

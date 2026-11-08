@@ -344,4 +344,16 @@ final class VaultStoreTests: XCTestCase {
         let untouched = await store.unlockWithPassphrase("first", vault: halo.id)
         XCTAssertTrue(untouched)
     }
+
+    func testMovingTheSelectedNodeClearsTheSelectionButCopyingKeepsIt() async throws {
+        let (store, halo, work) = try await twoVaults()
+        let source = try XCTUnwrap(halo.library)
+        let kit = try XCTUnwrap(source.newFolder(name: "Kit", parent: nil))
+        source.selection = .node(kit)
+        await store.transfer([kit], from: halo.id, to: work.id, parent: nil, copy: true)
+        XCTAssertEqual(source.selection, .node(kit))
+        await store.transfer([kit], from: halo.id, to: work.id, parent: nil, copy: false)
+        XCTAssertNil(source.selection)
+        XCTAssertNil(store.workspace.selection)
+    }
 }
