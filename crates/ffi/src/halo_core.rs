@@ -109,7 +109,7 @@ pub(crate) struct Inner {
 pub struct HaloCore {
     inner: Mutex<Inner>,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
-    /// Created on the first `open_ssh`; owns the session runtime.
+    /// Created on the first `open_ssh`; sessions run on the process-wide runtime.
     sessions: OnceLock<halo_session::SessionManager>,
     /// Halo's data folder (snapshots go in `snapshots/` inside it).
     pub(crate) data_dir: PathBuf,
