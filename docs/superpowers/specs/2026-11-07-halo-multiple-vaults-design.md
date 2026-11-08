@@ -115,7 +115,7 @@ Both have fixed record ids per vault, like the header.
 
 - Sidebar footer "+" and the Welcome screen: **New Local Vault…** (today's create flow: name, passphrase, Recovery Key), **Join iCloud Vault…** (only when none exists), **Restore Backup…** (adds the restored vault as a new Local entry; see §5 for id clashes).
 - **Remove a Local vault:** offers a backup export, then requires typing the vault's name; deletes its folder and Keychain item.
-- **Remove the iCloud vault:** removes it from this device only (disables sync, deletes the local folder and Keychain item); its data stays in iCloud and can be joined again.
+- **Remove the iCloud vault:** removes it from this device only (disables sync, deletes the local folder and Keychain item); its data stays in iCloud and can be joined again. While changes made on this device haven't reached iCloud (or sync is off, so Halo can't tell), it warns how many, offers a backup export and requires typing the vault's name, like a Local vault.
 
 ### 4.5 Settings
 
@@ -136,8 +136,10 @@ Backup, export and snapshots get a vault picker. The Sync section stays the iClo
 
 1. On launch, before any core opens: if `Halo/halo.sqlite` exists and `vaults.json` does not, read the header's `vault_id` (plaintext in the store's meta) and rename `halo.sqlite`, `-wal`, `-shm`, `snapshots/` and `*.pre-vN.bak` into `vaults/<vault_id>/`. Write `vaults.json` with one entry: `icloud` if the store's `sync_phase` meta key is not `off`, else `local`, named "Halo". Add `vault_id` to every entry in `session-tabs.json`.
 2. Each step is a rename and `vaults.json` is written last, so a crash mid-move is finished on the next launch.
-3. A store with no vault header yet (installed but never set up) is deleted and the app shows Welcome.
+3. A store with no vault header yet (installed but never set up) is deleted and the app shows Welcome, but only when it holds no records, quarantined records, outbox or inbox rows and has no snapshots or backups beside it. Otherwise it is moved and registered like a damaged one (§9).
 4. On the first unlock, the Keychain item is read from `vault-key`, saved under `vault-key.<vault_id>`, and the old item deleted. Then the credential migration (§3.4) runs.
+
+**Release note: no downgrades.** The move is one-way. A build from before multiple vaults, installed over the new layout (or run on a Mac from an older copy), looks for `Halo/halo.sqlite`, finds none and shows Welcome as if there were no vault; creating one there would start a second, unrelated vault at the root. The data in `vaults/` is untouched, and updating again shows it. Every device, Mac and iPhone, must stay on the updated build; the release notes say so.
 
 ## 7. Testing
 
@@ -190,4 +192,10 @@ Plan I2 (Swift):
 - **Rename… and Vault Settings… are offered only for unlocked vaults** (renaming a locked vault would be undone by the encrypted name on unlock).
 - **⌥-drag copies on the Mac only;** iPad and iPhone use Copy to Vault ▸. A move whose Trash step failed says "Copied to *vault*, but the originals couldn't be moved to Trash." as a notice, not an error; a selection on a moved node is cleared.
 - **Settings has a vault picker** for passphrase, Recovery Key, diagnostics and backups; Security and Sessions stay app-wide. Credentials show the focused vault's.
+- **A new vault's name goes into its encrypted record when it is created** (Local, Welcome's first vault "Halo", and the iCloud vault made after an empty Join, which keeps its entry's name). Before, only Rename wrote it, so a backup added back with Keep Both came back as "Halo". If the write fails the vault still exists and its Recovery Key is shown; only the sidebar's copy has the name.
+- **Removing the iCloud vault with unsent changes asks first:** with changes not yet in iCloud (the sync status's pending count) or sync off, the Remove sheet says how many, offers Export Backup… and needs the vault's name typed; it reads the count again when Remove is pressed. With nothing pending it removes as before.
+- **Backup file names are made safe:** `/`, `\`, `:` and control characters in a vault's name become `-` (a name of only dots becomes "Vault"), so a vault named "Home/Lab" exports, including from the Remove sheet.
+- **The registry never holds its lock while a core calls listeners:** `rename` and `remove` release it before `set_vault_name` and `lock`, as copy and move already did. A failed encrypted rename puts back only that entry's name, and only if nothing renamed it meanwhile.
+- **The upgrade move keeps a header-less store that holds data:** it is deleted only with no records, quarantine, outbox or inbox rows and no snapshots or backups beside it; otherwise it is moved under the legacy id and registered as Local "Halo", so `core(id)` reports the problem.
+- **No downgrades** (§6): an older build sees no vault on the new layout. Every device must stay updated.
 - **The UI test uses two Local vaults** (test builds have no iCloud container); the iCloud vault's part is in the unit tests and the manual checklist. One Face ID / Touch ID prompt unlocking several vaults' Keychain items (a shared `LAContext`) is verified only by the manual checklist.
