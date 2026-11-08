@@ -76,6 +76,58 @@ extension XCUIApplication {
         a.tap(); a.typeText(address)
         buttons["createComputer"].tap()
     }
+
+    /// The root list's New Local Vault…: name, passphrase, then its Recovery Key.
+    func addVault(_ name: String, passphrase: String) {
+        let menu = element("addVaultMenu")
+        menu.scrollIntoView(in: self)
+        // On iPhone the row is a wide button whose menu only answers over its label, at the left.
+        menu.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).tap()
+        let item = element("newLocalVault")
+        if item.waitForExistence(timeout: 2) { item.tap() } else { buttons["New Local Vault…"].firstMatch.tap() }
+        let field = textFields["vaultName"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap(); field.typeText(name)
+        let pass = secureTextFields["passphrase"]
+        pass.tap(); pass.typeText(passphrase)
+        let confirm = secureTextFields["confirmPassphrase"]
+        confirm.tap(); confirm.typeText(passphrase)
+        buttons["create"].tap()
+        let code = staticTexts["recoveryCode"]
+        XCTAssertTrue(code.waitForExistence(timeout: 20))
+        let lastGroup = String(code.text.split(separator: "-").last ?? "")
+        let typed = textFields["lastGroup"]
+        typed.tap(); typed.typeText(lastGroup)
+        buttons["continue"].tap()
+        XCTAssertTrue(code.waitForNonExistence(timeout: 5))
+    }
+
+    /// Add ▸ New Computer in ▸ `vault`.
+    func addComputer(_ name: String, address: String, in vault: String) {
+        element("addMenu").tap()
+        element("newComputerIn").tap()
+        let item = element("newComputerIn-\(vault)")
+        if item.waitForExistence(timeout: 2) { item.tap() } else { buttons[vault].firstMatch.tap() }
+        let n = textFields["newComputerName"]
+        XCTAssertTrue(n.waitForExistence(timeout: 5))
+        n.tap(); n.typeText(name)
+        let a = textFields["newComputerAddress"]
+        a.tap(); a.typeText(address)
+        buttons["createComputer"].tap()
+    }
+
+    /// A locked vault's section: Unlock with Passphrase….
+    func unlockVault(_ name: String, passphrase: String) {
+        let button = buttons["unlockVault-\(name)"]
+        button.scrollIntoView(in: self)
+        XCTAssertTrue(button.waitForExistence(timeout: 10))
+        button.tap()
+        let field = secureTextFields["vaultPassphrase"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap(); field.typeText(passphrase)
+        buttons["vaultUnlockSubmit"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 20))
+    }
 }
 
 extension XCUIElement {

@@ -156,3 +156,38 @@ Backup, export and snapshots get a vault picker. The Sync section stays the iClo
 
 - **I1 — Rust:** registry, upgrade move, shared runtime, `vault_settings` and `keyring` records, per-credential keys and migration, copy and move, FFI.
 - **I2 — the app:** `AppStore` / `VaultStore`, Keychain per vault and one-prompt unlock, sidebar sections, add / remove / restore flows, copy and move UI, settings, UI tests.
+
+## 9. Changes made while planning and building I1 and I2
+
+Plan I1 (Rust):
+
+- **No `keyring` record.** The first CAK (`cak_key_id` 1) is derived from the VK and the vault id, so devices migrating at the same time always agree on it and never upload credentials the other can't read. A random CAK stored in a keyring record arrives with rotation in the shared-vaults slice, which must rotate to it before a member with credential scope None or Selected joins.
+- **Keyed credentials are framed inside the row's envelope bytes** (`cak_key_id u32 LE ‖ wrapped CK length u16 LE ‖ wrapped CK ‖ inner envelope`) at schema 6, and the CK is kept across edits.
+- **Rows whose credential key is unavailable** (no CAK, unknown `cak_key_id`) count as unreadable: never quarantined, kept untouched by merge and reseal.
+- **`vault_settings` has the fixed id `…0002`**, next to the header's `…0001`, and is stamped at schema 6.
+- **Dropping a `SessionManager` ends its sessions** through its shutdown channel; `remove` calls `close_all`; a plain `lock` still leaves sessions alone, as today.
+- **Registry entry ids** equal the header's `vault_id` for new Local vaults (the core is told the id before `create_vault`), but not for iCloud joins or "Keep Both" restores, where the header comes from elsewhere. Clash checks compare header ids.
+- **A backup clash is a result, not an error:** `add_from_backup` returns `BackupAdd::AlreadyRegistered { existing_id }`, so Swift's exhaustive `HaloError` switches don't change.
+- **A damaged or unopenable legacy store is moved, never deleted,** under a single deterministic id (the one existing `vaults/<uuid>/` folder, else `LEGACY_VAULT_ID`) and registered as Local "Halo"; `core(id)` then reports the error so the app can show "Can't open".
+- **`move_nodes` returns `MoveOutcome { new_ids, source_trashed }`.** If the copy committed but the originals couldn't be trashed, the copy stands and the app says so, so a retry can't duplicate it.
+- **A copied node whose saved credential is missing in the source** gets `CredRef::Prompt`.
+- **Inherited values are pinned generically:** any inherited value that came from a folder outside the selection, or would differ under the new parent (ports, protocol settings, credentials), is written onto the copied top-level node.
+
+Plan I2 (Swift):
+
+- **`CoreStore` became `AppStore` and `VaultStore`,** with `AppStore` keeping the old surface for the focused vault (the one whose sheet is open, else the selection's, else the first unlocked one), so views changed type name only. The app phase is derived from the vaults; `.recoveryKey` stays the first vault's setup screen.
+- **A Local vault can't become the iCloud vault.** The Sync section belongs to the iCloud vault; with none, Settings shows iCloud's status only. An upgraded install with sync off is Local and loses "Turn on sync"; Join iCloud Vault… (creating it when iCloud has none, which turns sync on) and copying across replaces it.
+- **A new iCloud vault is made through Join:** when Join finds no vault in iCloud, Create Vault creates the iCloud vault on the entry the join registered and turns sync on.
+- **The Keychain read checks which items exist first** (attributes only, no prompt), then evaluates `.deviceOwnerAuthentication` once ("Unlock Halo") and reads each item with that context. The old `vault-key` item is read in the same prompt and moved to the vault it opens.
+- **Upgrading the Keychain item:** the old `vault-key` item is deleted only after it was saved under its owner vault's own item; a legacy key rejected by one vault is tried on the other item-less vaults; a passphrase unlock no longer deletes it (it's cleaned up on the next biometric unlock).
+- **`session-tabs.json` keeps camelCase keys** (`vaultId`, `hostId`, `endpointId`); entries of vaults still locked stay in the file after the open tabs, and restored tabs take their old places among other vaults' tabs. A locked vault's tab keeps running; Reconnect says "Unlock *vault* first."
+- **Duplicate and Save as Connection Default on a tab whose vault is locked do nothing** (Duplicate says "Unlock *vault* first."), like Reconnect.
+- **One selection, search and sheet for all vaults** (`Workspace`); drags carry `halo-node:<vault>:<node>`. Inside a vault's section, Favorites and Unfiled are disclosure rows (a list section can't hold sections). Search covers unlocked vaults only (a locked vault's names are encrypted).
+- **A sheet is presented only in its own vault's library;** locking a vault closes its sheet and clears its selection. `selectsNewItems` is one setting on the shared Workspace.
+- **The lock screen has a vault picker** when several vaults are locked and none is unlocked: its passphrase and Recovery Key fields unlock the chosen one; the rest unlock from their sections.
+- **"Recover from Snapshot…" is "Recover from Backup…"**, a file picker, offered for a damaged header only; other open failures offer Remove….
+- **Welcome names its first vault "Halo"**; New Local Vault… asks for a name.
+- **Rename… and Vault Settings… are offered only for unlocked vaults** (renaming a locked vault would be undone by the encrypted name on unlock).
+- **⌥-drag copies on the Mac only;** iPad and iPhone use Copy to Vault ▸. A move whose Trash step failed says "Copied to *vault*, but the originals couldn't be moved to Trash." as a notice, not an error; a selection on a moved node is cleared.
+- **Settings has a vault picker** for passphrase, Recovery Key, diagnostics and backups; Security and Sessions stay app-wide. Credentials show the focused vault's.
+- **The UI test uses two Local vaults** (test builds have no iCloud container); the iCloud vault's part is in the unit tests and the manual checklist. One Face ID / Touch ID prompt unlocking several vaults' Keychain items (a shared `LAContext`) is verified only by the manual checklist.
