@@ -81,3 +81,89 @@ fn dropping_a_manager_leaves_sessions_on_another_running() {
     });
     assert_eq!(got, SessionEvent::Output(b"still alive".to_vec()));
 }
+
+#[test]
+fn close_all_ends_this_managers_sessions_only() {
+    let a = SessionManager::new().unwrap();
+    let b = SessionManager::new().unwrap();
+    let (_tx_a, rx_a) = mpsc::unbounded_channel();
+    let (_tx_b, rx_b) = mpsc::unbounded_channel();
+    let ha = a.open(
+        Scripted(Arc::new(Mutex::new(Some(rx_a)))),
+        TermSize::DEFAULT,
+    );
+    let hb = b.open(
+        Scripted(Arc::new(Mutex::new(Some(rx_b)))),
+        TermSize::DEFAULT,
+    );
+    let rt = a.runtime().clone();
+    let connected = |h: &halo_session::SessionHandle| {
+        rt.block_on(async {
+            loop {
+                let e = timeout(Duration::from_secs(5), h.next_event())
+                    .await
+                    .expect("connects");
+                if e == SessionEvent::State(SessionState::Connected) {
+                    break;
+                }
+            }
+        })
+    };
+    connected(&ha);
+    connected(&hb);
+    a.close_all();
+    let closed = rt.block_on(async {
+        loop {
+            let e = timeout(Duration::from_secs(5), ha.next_event())
+                .await
+                .expect("closes");
+            if matches!(e, SessionEvent::Closed(_)) {
+                return e;
+            }
+        }
+    });
+    assert_eq!(
+        closed,
+        SessionEvent::Closed(halo_session::CloseReason::UserClosed)
+    );
+    // The other manager's session is still open.
+    let idle = rt.block_on(async {
+        timeout(Duration::from_millis(300), hb.next_event())
+            .await
+            .is_err()
+    });
+    assert!(idle);
+}
+
+#[test]
+fn dropping_a_manager_closes_its_sessions() {
+    let manager = SessionManager::new().unwrap();
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let handle = manager.open(Scripted(Arc::new(Mutex::new(Some(rx)))), TermSize::DEFAULT);
+    let rt = manager.runtime().clone();
+    rt.block_on(async {
+        loop {
+            let e = timeout(Duration::from_secs(5), handle.next_event())
+                .await
+                .expect("connects");
+            if e == SessionEvent::State(SessionState::Connected) {
+                break;
+            }
+        }
+    });
+    drop(manager);
+    let closed = rt.block_on(async {
+        loop {
+            let e = timeout(Duration::from_secs(5), handle.next_event())
+                .await
+                .expect("closes after the manager dropped");
+            if matches!(e, SessionEvent::Closed(_)) {
+                return e;
+            }
+        }
+    });
+    assert_eq!(
+        closed,
+        SessionEvent::Closed(halo_session::CloseReason::UserClosed)
+    );
+}

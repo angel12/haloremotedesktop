@@ -16,6 +16,7 @@ mod keys;
 mod pikvm;
 mod proxmox;
 mod rdp;
+mod registry;
 mod session;
 mod sync;
 #[cfg(test)]
@@ -39,6 +40,7 @@ pub use inspector::{
 pub use keys::SshPublicKeyInfo;
 pub use pikvm::pikvm_untypable_characters;
 pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, ServerCertificate};
+pub use registry::{BackupAdd, VaultEntry, VaultKind, VaultRegistry};
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,

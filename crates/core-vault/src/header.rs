@@ -172,11 +172,20 @@ fn unwrap(
 }
 
 pub fn create_vault(passphrase: &str, kdf: KdfParams) -> Result<NewVault, VaultError> {
+    create_vault_with_id(passphrase, kdf, Uuid::new_v4())
+}
+
+/// Like `create_vault`, for a vault whose id was chosen beforehand (the app's
+/// vault registry names the folder after it).
+pub fn create_vault_with_id(
+    passphrase: &str,
+    kdf: KdfParams,
+    vault_id: Uuid,
+) -> Result<NewVault, VaultError> {
     let passphrase = normalize_new(passphrase)?;
     kdf.check_create()?;
     let key = VaultKey::generate();
     let recovery_key = RecoveryKey::generate();
-    let vault_id = Uuid::new_v4();
     let passphrase_salt = random_salt();
     let recovery_salt = random_salt();
     let pkek = derive_kek(passphrase.as_bytes(), &passphrase_salt, kdf)?;
@@ -397,6 +406,15 @@ mod tests {
             create_vault("pw", low_t).err().unwrap(),
             VaultError::WeakKdf
         );
+    }
+
+    #[test]
+    fn create_with_id_uses_that_id_and_unlocks() {
+        let id = Uuid::new_v4();
+        let v = create_vault_with_id("pw", KDF, id).unwrap();
+        assert_eq!(v.header.vault_id, id);
+        assert!(v.header.unlock_with_passphrase("pw").is_ok());
+        assert_ne!(create_vault("pw", KDF).unwrap().header.vault_id, id);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use halo_core_model::{Credential, Tree, VaultSettings};
 use halo_core_store::{Repository, Store, SNAPSHOT_PREFIX};
 use halo_core_vault::{
-    create_vault, derive_cak, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey,
+    create_vault_with_id, derive_cak, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey,
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -111,6 +111,9 @@ pub struct HaloCore {
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
     /// Created on the first `open_ssh`; sessions run on the process-wide runtime.
     sessions: OnceLock<halo_session::SessionManager>,
+    /// The vault id `create_vault` gives a new vault, set by the registry so
+    /// the folder name and the header agree. Random when unset.
+    pub(crate) intended_vault_id: OnceLock<Uuid>,
     /// Halo's data folder (snapshots go in `snapshots/` inside it).
     pub(crate) data_dir: PathBuf,
     pub(crate) sync_listener: Mutex<Option<Arc<dyn crate::sync::SyncListener>>>,
@@ -196,6 +199,7 @@ impl HaloCore {
             inner: Mutex::new(Inner { phase, kdf }),
             listener: Mutex::new(None),
             sessions: OnceLock::new(),
+            intended_vault_id: OnceLock::new(),
             data_dir: data_dir.to_path_buf(),
             sync_listener: Mutex::new(None),
             proxmox_seen: Mutex::new(HashMap::new()),
@@ -519,6 +523,22 @@ impl HaloCore {
         self.sessions.get()
     }
 
+    /// Ends every session this core opened. Locking does not (sessions keep
+    /// running on their own connections); removing a vault does.
+    pub(crate) fn close_sessions(&self) {
+        if let Some(m) = self.sessions.get() {
+            m.close_all();
+        }
+    }
+
+    /// The vault id from the header (plaintext), if the vault exists.
+    pub(crate) fn header_vault_id(&self) -> Option<Uuid> {
+        match &self.lock_inner().ok()?.phase {
+            Phase::Locked { header, .. } | Phase::Unlocked { header, .. } => Some(header.vault_id),
+            _ => None,
+        }
+    }
+
     /// The session manager, created on first use.
     pub(crate) fn session_manager(&self) -> Result<&halo_session::SessionManager, HaloError> {
         if let Some(m) = self.sessions.get() {
@@ -621,7 +641,12 @@ impl HaloCore {
                 _ => return Err(HaloError::invalid("A vault already exists.")),
             }
         };
-        let created = create_vault(&passphrase, kdf);
+        let vault_id = self
+            .intended_vault_id
+            .get()
+            .copied()
+            .unwrap_or_else(Uuid::new_v4);
+        let created = create_vault_with_id(&passphrase, kdf, vault_id);
         drop(passphrase);
         let new = created.map_err(HaloError::from_vault)?;
         let mut info = NewVaultInfo {

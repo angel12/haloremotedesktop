@@ -12,8 +12,9 @@ use crate::prompts::Prompts;
 use crate::queue::EventQueue;
 
 /// The one runtime every `SessionManager::new()` in the process shares. It is
-/// never shut down: managers come and go with their vaults, sessions don't
-/// outlive their handles, and the worker threads idle when nothing runs.
+/// never shut down: managers come and go with their vaults, and the worker
+/// threads idle when nothing runs. Dropping a manager ends its sessions (they
+/// close with `UserClosed` through its shutdown channel); the runtime stays.
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 fn shared_runtime() -> std::io::Result<&'static Runtime> {
@@ -37,6 +38,8 @@ pub struct SessionManager {
     handle: Handle,
     /// Bumped each time the network becomes available.
     network: watch::Sender<u64>,
+    /// Bumped by `close_all`; every session this manager opened listens.
+    shutdown: watch::Sender<u64>,
 }
 
 impl SessionManager {
@@ -46,6 +49,7 @@ impl SessionManager {
         Ok(Self {
             handle: shared_runtime()?.handle().clone(),
             network: watch::channel(0).0,
+            shutdown: watch::channel(0).0,
         })
     }
 
@@ -54,6 +58,7 @@ impl SessionManager {
         Self {
             handle,
             network: watch::channel(0).0,
+            shutdown: watch::channel(0).0,
         }
     }
 
@@ -75,14 +80,30 @@ impl SessionManager {
             size,
         ));
         let watcher = shared.clone();
+        let mut shutdown = self.shutdown.subscribe();
         self.handle.spawn(async move {
-            if task.await.is_err() {
-                watcher.events.close(CloseReason::Internal(
-                    "The session stopped unexpectedly.".into(),
-                ));
+            let mut task = task;
+            tokio::select! {
+                result = &mut task => {
+                    if result.is_err() {
+                        watcher.events.close(CloseReason::Internal(
+                            "The session stopped unexpectedly.".into(),
+                        ));
+                    }
+                }
+                _ = shutdown.changed() => {
+                    task.abort();
+                    watcher.events.close(CloseReason::UserClosed);
+                }
             }
         });
         SessionHandle { cmds: tx, shared }
+    }
+
+    /// Ends every session this manager opened (a vault is being removed).
+    /// Sessions opened afterwards are unaffected.
+    pub fn close_all(&self) {
+        self.shutdown.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Reachability changed. When it comes back, waiting reconnects retry at once.
