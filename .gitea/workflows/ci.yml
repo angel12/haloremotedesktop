@@ -18,6 +18,9 @@ jobs:
           python-version: "3.13"
       - run: python3 scripts/check-rust-policy.py
       - run: cargo +1.94.0 check --workspace --all-targets --all-features --locked
+      # The app's license notices list every crate halo-ffi ships; a dependency change
+      # needs the file regenerated.
+      - run: python3 scripts/third-party-notices.py --check
 
   rust:
     runs-on: ubuntu-latest
