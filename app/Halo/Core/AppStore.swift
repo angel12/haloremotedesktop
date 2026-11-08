@@ -215,28 +215,55 @@ final class AppStore {
 
     // MARK: Unlocking and locking
 
+    /// One Face ID / Touch ID prompt ("Unlock Halo") reads every locked vault's key; each
+    /// vault whose key is there unlocks. The item from before multiple vaults is read too
+    /// and moves to the vault it opens (spec §6 step 4).
     func unlockWithBiometrics() async {
-        guard !busy, let vault = vaults.first(where: { $0.phase == .locked }) else { return }
+        let locked = vaults.filter { $0.phase == .locked }
+        guard !busy, !locked.isEmpty else { return }
         busy = true
         authenticating = true
         defer {
             busy = false
             authenticating = false
         }
+        let keys: [String: Data]
         do {
-            guard let key = try await keyStore.load(reason: "Unlock your Halo vault") else { return }
-            // Until Task 2 there is one Keychain item; it belongs to the first locked vault.
-            let result = await vault.unlock(withKey: key)
-            derivePhase()
-            switch result {
-            case .unlocked: break
-            case .wrongKey:
-                keyStore.delete()
-                message = "Use your passphrase to unlock this vault."
-            case .failed(let text): message = text
-            }
+            keys = try await keyStore.load(accounts: locked.map(\.key.account) + [VaultKeyAccount.legacy],
+                                           reason: "Unlock Halo")
         } catch {
             message = presentableMessage(error)
+            return
+        }
+        var legacy = keys[VaultKeyAccount.legacy]
+        var notices: [(VaultStore, String)] = []
+        for vault in locked {
+            let own = keys[vault.key.account]
+            guard let key = own ?? legacy else { continue }
+            switch await vault.unlock(withKey: key) {
+            case .unlocked:
+                if own == nil {
+                    try? vault.key.save(key: key)
+                    keyStore.delete(account: VaultKeyAccount.legacy)
+                    legacy = nil
+                }
+            case .wrongKey:
+                if own == nil {
+                    keyStore.delete(account: VaultKeyAccount.legacy)
+                    legacy = nil
+                } else {
+                    vault.key.delete()
+                }
+                notices.append((vault, "Use your passphrase to unlock this vault."))
+            case .failed(let text):
+                notices.append((vault, text))
+            }
+        }
+        derivePhase()
+        if phase == .locked {
+            message = notices.first?.1
+        } else {
+            for (vault, text) in notices { vault.message = text }
         }
     }
 
@@ -457,6 +484,7 @@ final class AppStore {
             return
         }
         vaults.removeAll { $0.id == vault.id }
+        if deleteData { vault.key.delete() }
         derivePhase()
     }
 
@@ -474,11 +502,13 @@ final class AppStore {
         defer { busy = false }
         do {
             let saved = try await vault.unlock(call)
+            // An upgraded install's old item is no longer needed once its vault has its own.
+            keyStore.delete(account: VaultKeyAccount.legacy)
             derivePhase()
             if !saved { message = Self.biometricsUnavailable }
             return true
         } catch {
-            message = presentableMessage(error)
+            if phase == .locked { message = presentableMessage(error) } else { vault.message = presentableMessage(error) }
             return false
         }
     }
@@ -501,7 +531,7 @@ final class AppStore {
         try await Task.detached { try recoverBackup(dataDir: dataPath, path: path) }.value
         let reopened = makeVault(vault.entry, registry: registry)
         if let index = vaults.firstIndex(where: { $0.id == vault.id }) { vaults[index] = reopened }
-        reopened.keyStore.delete()
+        reopened.key.delete()
         await reopened.sync?.finishRestore()
         return reopened
     }

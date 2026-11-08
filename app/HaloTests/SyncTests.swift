@@ -242,7 +242,8 @@ final class SyncTests: XCTestCase {
 
     func testAbandoningAJoinWithNoVaultTurnsSyncOff() async throws {
         let core = try HaloCore.open(dataDir: TestVault.freshDir())
-        let sync = SyncController(core: core, containerID: nil, keyStore: EphemeralKeyStore())
+        let sync = SyncController(core: core, containerID: nil,
+                                  key: VaultKeyItem(store: EphemeralKeyStore(), vaultId: "test"))
         XCTAssertFalse(sync.hasVault)
         // As `join()` leaves it while waiting for iCloud's header.
         try core.sync().enable(account: "_account")

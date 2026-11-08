@@ -37,7 +37,8 @@ final class VaultStore: Identifiable {
     @ObservationIgnored let dataDir: URL?
     /// The core failed to open because of its header, so a backup can replace it.
     @ObservationIgnored let recoverable: Bool
-    @ObservationIgnored let keyStore: VaultKeyStore
+    /// This vault's Keychain item, `vault-key.<id>`.
+    @ObservationIgnored let key: VaultKeyItem
     @ObservationIgnored private var bridge: CoreBridge?
     /// Called after `phase` changes, so the app can work out its own.
     @ObservationIgnored var onPhaseChange: (() -> Void)?
@@ -48,7 +49,7 @@ final class VaultStore: Identifiable {
          cloudContainer: String?) {
         id = entry.id
         self.entry = entry
-        self.keyStore = keyStore
+        key = VaultKeyItem(store: keyStore, vaultId: entry.id)
         self.dataDir = dataDir
         let opened = Result(catching: { try registry.core(id: entry.id) })
         switch opened {
@@ -62,7 +63,7 @@ final class VaultStore: Identifiable {
         guard case .success(let core) = opened else { return }
         self.core = core
         if entry.kind == .icloud {
-            sync = SyncController(core: core, containerID: cloudContainer, keyStore: keyStore)
+            sync = SyncController(core: core, containerID: cloudContainer, key: key)
         }
         let bridge = CoreBridge { [weak self] change in
             Task { @MainActor in self?.apply(change) }
@@ -99,7 +100,7 @@ final class VaultStore: Identifiable {
     func create(passphrase: String) async throws -> (code: String, keySaved: Bool) {
         guard let core else { throw Self.noCore }
         let info = try await Task.detached { try core.createVault(passphrase: passphrase) }.value
-        let saved = (try? keyStore.save(key: info.key.bytes)) != nil
+        let saved = (try? key.save(key: info.key.bytes)) != nil
         refreshPhase()
         return (info.recoveryCode, saved)
     }
@@ -130,7 +131,7 @@ final class VaultStore: Identifiable {
     func unlock(_ call: @escaping @Sendable (HaloCore) throws -> KeyHandoff) async throws -> Bool {
         guard let core else { throw Self.noCore }
         let handoff = try await Task.detached { try call(core) }.value
-        let saved = (try? keyStore.save(key: handoff.bytes)) != nil
+        let saved = (try? key.save(key: handoff.bytes)) != nil
         refreshPhase()
         snapshotIfDue()
         return saved
@@ -189,11 +190,11 @@ final class VaultStore: Identifiable {
         } catch {
             refreshPhase()
             let incomplete = (error as? HaloError)?.kind == .restoreIncomplete
-            if incomplete { keyStore.delete() }
+            if incomplete { key.delete() }
             await sync?.finishRestore(resume: !incomplete)
             throw error
         }
-        keyStore.delete()
+        key.delete()
         refreshPhase()
         await sync?.finishRestore()
     }

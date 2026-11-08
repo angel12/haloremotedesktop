@@ -268,7 +268,7 @@ final class AppStoreTests: XCTestCase {
 
 /// Every save fails, as on a Mac build without a keychain access group.
 private struct FailingKeyStore: VaultKeyStore {
-    func save(key: Data) throws { throw KeychainError(status: -34018) }
-    func load(reason: String) async throws -> Data? { nil }
-    func delete() {}
+    func save(key: Data, account: String) throws { throw KeychainError(status: -34018) }
+    func load(accounts: [String], reason: String) async throws -> [String: Data] { [:] }
+    func delete(account: String) {}
 }
