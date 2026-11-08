@@ -54,6 +54,16 @@ pub enum VaultKind {
     Local,
 }
 
+/// What `move_nodes` did once the copy was written.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MoveOutcome {
+    /// The new ids of the copied top-level nodes, in order.
+    pub new_ids: Vec<String>,
+    /// False when the copy succeeded but the originals are still in the
+    /// source and not in its Trash.
+    pub source_trashed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct VaultEntry {
     /// Folder name and the app's key for this vault (a UUID string).
@@ -370,6 +380,52 @@ impl VaultRegistry {
             .collect()
     }
 
+    fn transfer(
+        &self,
+        from: String,
+        node_ids: Vec<String>,
+        to: String,
+        to_parent: Option<String>,
+        trash_source: bool,
+    ) -> Result<(Vec<String>, bool), HaloError> {
+        if from == to {
+            return Err(HaloError::invalid("Choose a different vault."));
+        }
+        // Only the lookup holds the registry lock; the copy runs without it.
+        let (from_core, from_name, to_core, to_name) = {
+            let mut state = self.state()?;
+            let name = |state: &State, id: &str| {
+                state
+                    .entries
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| e.name.clone())
+            };
+            let (Some(from_name), Some(to_name)) = (name(&state, &from), name(&state, &to)) else {
+                return Err(HaloError::not_found());
+            };
+            (
+                self.core_in(&mut state, &from)?,
+                from_name,
+                self.core_in(&mut state, &to)?,
+                to_name,
+            )
+        };
+        crate::transfer::transfer(
+            crate::transfer::Side {
+                core: &from_core,
+                name: &from_name,
+            },
+            &node_ids,
+            crate::transfer::Side {
+                core: &to_core,
+                name: &to_name,
+            },
+            to_parent.as_deref(),
+            trash_source,
+        )
+    }
+
     fn add_restored(
         &self,
         state: &mut State,
@@ -557,6 +613,44 @@ impl VaultRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Copies nodes (and their descendants) from vault `from` into vault `to`,
+    /// under `to_parent` (`None` = top level), after its last child. Fresh ids
+    /// everywhere. Credentials they use, directly or by inheritance, are copied
+    /// once and re-linked; inherited credentials and protocol settings are
+    /// pinned onto each copied top-level node so it resolves the same; trusted
+    /// host keys, pinned certificates and insecure acknowledgements for the
+    /// copied endpoints come along where the target has none. The target write
+    /// is one transaction. Both vaults must be unlocked (`Locked`, naming the
+    /// vault). Returns the new ids of the copied top-level nodes, in order.
+    pub fn copy_nodes(
+        &self,
+        from: String,
+        node_ids: Vec<String>,
+        to: String,
+        to_parent: Option<String>,
+    ) -> Result<Vec<String>, HaloError> {
+        Ok(self.transfer(from, node_ids, to, to_parent, false)?.0)
+    }
+
+    /// `copy_nodes`, then the originals go to `from`'s Trash (restorable). The
+    /// Trash step comes only after the copy committed. If it then fails (the
+    /// source got locked, or trashing stopped part way) this is still `Ok`, with
+    /// `source_trashed` false: the copies exist, so the caller must not retry the
+    /// move (that would duplicate them) but tell the user to delete the originals.
+    pub fn move_nodes(
+        &self,
+        from: String,
+        node_ids: Vec<String>,
+        to: String,
+        to_parent: Option<String>,
+    ) -> Result<MoveOutcome, HaloError> {
+        let (new_ids, source_trashed) = self.transfer(from, node_ids, to, to_parent, true)?;
+        Ok(MoveOutcome {
+            new_ids,
+            source_trashed,
+        })
     }
 
     /// Adds the backup at `path` as a new Local vault under its own vault id,
@@ -1022,5 +1116,563 @@ mod tests {
         }
         assert_eq!(core.state(), VaultState::Locked);
         assert!(!dir.path().join("vaults").join(&a.id).exists());
+    }
+
+    // --- copy and move ---------------------------------------------------------
+
+    use crate::halo_core::ChangeSet;
+    use crate::Position;
+    use halo_core_model::{
+        ColorDepth, CredRef, Credential, Endpoint, Inheritable, InsecureAck, InsecureKind, Node,
+        PinnedCert, Protocol, ProtocolSettings, Tree,
+    };
+    use std::collections::BTreeMap;
+
+    struct Pair {
+        _dir: tempfile::TempDir,
+        reg: Arc<VaultRegistry>,
+        a: VaultEntry,
+        b: VaultEntry,
+        from: Arc<HaloCore>,
+        to: Arc<HaloCore>,
+    }
+
+    fn pair() -> Pair {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(dir.path());
+        let a = reg.create_local("Source".into()).unwrap();
+        let b = reg.create_local("Target".into()).unwrap();
+        let from = reg.core(a.id.clone()).unwrap();
+        let to = reg.core(b.id.clone()).unwrap();
+        from.create_vault("pw".into()).unwrap();
+        to.create_vault("pw".into()).unwrap();
+        Pair {
+            _dir: dir,
+            reg,
+            a,
+            b,
+            from,
+            to,
+        }
+    }
+
+    fn put_node(core: &HaloCore, node: Node) {
+        core.write(|repo, tree, _, now| {
+            repo.save_node(&node, now).map_err(HaloError::from_repo)?;
+            tree.upsert(node);
+            Ok(((), ChangeSet::default()))
+        })
+        .unwrap();
+    }
+
+    fn put_credential(core: &HaloCore, name: &str) -> Uuid {
+        add_credential(core, name);
+        let id = core
+            .credentials()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .id;
+        Uuid::parse_str(&id).unwrap()
+    }
+
+    struct Source {
+        prod: Uuid,
+        linux: Uuid,
+        db01: Uuid,
+        db02: Uuid,
+        prod_key: Uuid,
+        shared: Uuid,
+    }
+
+    /// Prod (generic cred, SSH port 2222, SSH font 15, RDP 16-bit)
+    ///   Linux (empty)
+    ///     db01 {SSH, RDP}                       inherits everything
+    ///     db02 {SSH}   endpoint cred `shared`
+    ///   web {RDP}      host cred `shared`
+    fn build_source(core: &HaloCore) -> Source {
+        let prod_key = put_credential(core, "prod-key");
+        let shared = put_credential(core, "shared");
+        let mut prod = Node::new_folder("Prod", None, "m");
+        let d = &mut prod.as_folder_mut().unwrap().defaults;
+        d.credential = CredRef::Saved(prod_key);
+        d.ssh.port = Inheritable::Value(2222);
+        d.ssh.settings.font_size = Inheritable::Value(15);
+        d.rdp.settings.color_depth = Inheritable::Value(ColorDepth::Bpp16);
+        let linux = Node::new_folder("Linux", Some(prod.id), "m");
+        let mut db01 = Node::new_host("db01", Some(linux.id), "a", "10.99.4.21");
+        let h = db01.as_host_mut().unwrap();
+        h.add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Ssh)));
+        h.add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Rdp)));
+        let mut db02 = Node::new_host("db02", Some(linux.id), "b", "10.99.4.22");
+        let mut ep = Endpoint::new(ProtocolSettings::new_default(Protocol::Ssh));
+        ep.credential = CredRef::Saved(shared);
+        db02.as_host_mut().unwrap().add_endpoint(ep);
+        let mut web = Node::new_host("web", Some(prod.id), "z", "10.99.1.12");
+        web.as_host_mut().unwrap().credential = CredRef::Saved(shared);
+        web.as_host_mut()
+            .unwrap()
+            .add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Rdp)));
+        let ids = Source {
+            prod: prod.id,
+            linux: linux.id,
+            db01: db01.id,
+            db02: db02.id,
+            prod_key,
+            shared,
+        };
+        for n in [prod, linux, db01, db02, web] {
+            put_node(core, n);
+        }
+        ids
+    }
+
+    fn snapshot(core: &HaloCore) -> (Tree, BTreeMap<Uuid, Credential>) {
+        core.read(|t, c| Ok((t.clone(), c.clone()))).unwrap()
+    }
+
+    /// The values a host's endpoints connect with: settings and the secret
+    /// behind the credential, by protocol. Where the values came from is not compared.
+    type Behaviour = (Protocol, u16, String, Option<(String, String)>, String);
+
+    fn behaviour(tree: &Tree, creds: &BTreeMap<Uuid, Credential>, host: Uuid) -> Vec<Behaviour> {
+        use halo_core_model::EffectiveSettings;
+        let h = tree.get(host).unwrap().as_host().unwrap();
+        let mut out: Vec<_> = h
+            .endpoints
+            .keys()
+            .map(|ep| {
+                let e = tree.resolve(host, *ep).unwrap();
+                let cred = match e.credential.value {
+                    CredRef::Saved(id) => {
+                        creds.get(&id).map(|c| (c.name.clone(), c.username.clone()))
+                    }
+                    _ => None,
+                };
+                let detail = match &e.settings {
+                    EffectiveSettings::Ssh(s) => {
+                        format!("{} {}", s.font_size.value, s.theme.value)
+                    }
+                    EffectiveSettings::Rdp(r) => {
+                        format!("{:?} {:?}", r.color_depth.value, r.resolution.value)
+                    }
+                    _ => String::new(),
+                };
+                (e.protocol, e.port.value, e.address.value, cred, detail)
+            })
+            .collect();
+        out.sort_by_key(|o| format!("{o:?}"));
+        out
+    }
+
+    fn find(tree: &Tree, name: &str) -> Uuid {
+        tree.iter().find(|n| n.name == name).unwrap().id
+    }
+
+    #[test]
+    fn copying_a_folder_keeps_structure_and_resolution() {
+        let p = pair();
+        let s = build_source(&p.from);
+        let existing =
+            p.to.create_folder(None, "Existing".into(), Position::End)
+                .unwrap();
+        let new = p
+            .reg
+            .copy_nodes(
+                p.a.id.clone(),
+                vec![s.linux.to_string()],
+                p.b.id.clone(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(new.len(), 1);
+        assert_ne!(new[0], s.linux.to_string());
+        let (src_tree, src_creds) = snapshot(&p.from);
+        let (dst_tree, dst_creds) = snapshot(&p.to);
+        // The source is untouched; the copy sits after the existing top-level folder.
+        assert_eq!(src_tree.len(), 5);
+        let top: Vec<_> =
+            p.to.children(None)
+                .unwrap()
+                .into_iter()
+                .map(|n| n.name)
+                .collect();
+        assert_eq!(top, ["Existing", "Linux"]);
+        assert_ne!(existing, new[0]);
+        // Descendants exist under fresh ids, in order.
+        let linux2 = Uuid::parse_str(&new[0]).unwrap();
+        let kids: Vec<_> = dst_tree
+            .children(Some(linux2))
+            .into_iter()
+            .map(|n| n.name.clone())
+            .collect();
+        assert_eq!(kids, ["db01", "db02"]);
+        assert!(src_tree.iter().all(|n| dst_tree.get(n.id).is_none()));
+        // Same effective connection settings and the same credential contents.
+        for host in ["db01", "db02"] {
+            assert_eq!(
+                behaviour(&src_tree, &src_creds, find(&src_tree, host)),
+                behaviour(&dst_tree, &dst_creds, find(&dst_tree, host)),
+                "{host}"
+            );
+        }
+        // The credential db01 inherits from Prod and the one db02 uses were
+        // copied, once each, under fresh ids.
+        let mut names: Vec<_> = dst_creds.values().map(|c| c.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["prod-key", "shared"]);
+        assert!(dst_creds
+            .keys()
+            .all(|id| *id != s.prod_key && *id != s.shared));
+        // Copies decrypt after a lock/unlock (they were sealed and stored).
+        p.to.lock();
+        p.to.unlock_with_passphrase("pw".into()).unwrap();
+        assert_eq!(p.to.credentials().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_credential_shared_by_two_copied_hosts_is_copied_once() {
+        let p = pair();
+        let s = build_source(&p.from);
+        p.reg
+            .copy_nodes(
+                p.a.id.clone(),
+                vec![s.db02.to_string(), s.db01.to_string()],
+                p.b.id.clone(),
+                None,
+            )
+            .unwrap();
+        // db02 uses `shared` directly: one copy. db01 pins prod-key.
+        let names: Vec<_> =
+            p.to.credentials()
+                .unwrap()
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+        assert_eq!(names.iter().filter(|n| *n == "shared").count(), 1);
+        // Copying `web` too (it also uses `shared`) in the same call adds no second copy.
+        let p2 = pair();
+        let s2 = build_source(&p2.from);
+        let web = find(&snapshot(&p2.from).0, "web");
+        p2.reg
+            .copy_nodes(
+                p2.a.id.clone(),
+                vec![s2.db02.to_string(), web.to_string()],
+                p2.b.id.clone(),
+                None,
+            )
+            .unwrap();
+        let names: Vec<_> = p2
+            .to
+            .credentials()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, ["shared"]);
+        // Order follows the selection.
+        let order: Vec<_> = p2
+            .to
+            .children(None)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(order, ["db02", "web"]);
+    }
+
+    #[test]
+    fn a_host_copied_under_another_folder_resolves_the_same() {
+        let p = pair();
+        let s = build_source(&p.from);
+        let mut other = Node::new_folder("Other", None, "m");
+        let d = &mut other.as_folder_mut().unwrap().defaults;
+        d.credential = CredRef::Saved(Uuid::new_v4());
+        d.ssh.port = Inheritable::Value(10022);
+        d.rdp.settings.color_depth = Inheritable::Value(ColorDepth::Bpp24);
+        d.ssh.settings.theme = Inheritable::Value("light".into());
+        let other_id = other.id;
+        put_node(&p.to, other);
+        p.reg
+            .copy_nodes(
+                p.a.id.clone(),
+                vec![s.db01.to_string()],
+                p.b.id.clone(),
+                Some(other_id.to_string()),
+            )
+            .unwrap();
+        let (src_tree, src_creds) = snapshot(&p.from);
+        let (dst_tree, dst_creds) = snapshot(&p.to);
+        assert_eq!(
+            behaviour(&src_tree, &src_creds, s.db01),
+            behaviour(&dst_tree, &dst_creds, find(&dst_tree, "db01"))
+        );
+        // Into a host, or a folder in the Trash, is refused.
+        assert_eq!(
+            kind(p.reg.copy_nodes(
+                p.a.id.clone(),
+                vec![s.db01.to_string()],
+                p.b.id.clone(),
+                Some(find(&dst_tree, "db01").to_string()),
+            )),
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn trust_records_come_along_when_the_target_lacks_them() {
+        let p = pair();
+        let s = build_source(&p.from);
+        p.from
+            .with_repo(|repo, now| {
+                repo.trust_host("10.99.4.21", 2222, "ssh-ed25519", "SHA256:one", now)
+                    .map_err(HaloError::from_repo)?;
+                repo.trust_host("10.99.4.22", 2222, "ssh-ed25519", "SHA256:two", now)
+                    .map_err(HaloError::from_repo)?;
+                repo.trust_host("10.9.9.9", 2222, "ssh-ed25519", "SHA256:other", now)
+                    .map_err(HaloError::from_repo)?;
+                let cert =
+                    PinnedCert::new("10.99.4.21", 3389, Protocol::Rdp, "AA:BB", "CN=x", 9, now);
+                repo.pin_cert(cert, now).map_err(HaloError::from_repo)?;
+                repo.ack_insecure(
+                    "10.99.4.21",
+                    2222,
+                    Protocol::Vnc,
+                    InsecureKind::NoPassword,
+                    now,
+                )
+                .map_err(HaloError::from_repo)?;
+                Ok(())
+            })
+            .unwrap();
+        // The target already trusts one of the two hosts.
+        p.to.with_repo(|repo, now| {
+            repo.trust_host("10.99.4.22", 2222, "ssh-ed25519", "SHA256:mine", now)
+                .map_err(HaloError::from_repo)?;
+            Ok(())
+        })
+        .unwrap();
+        p.reg
+            .copy_nodes(
+                p.a.id.clone(),
+                vec![s.linux.to_string()],
+                p.b.id.clone(),
+                None,
+            )
+            .unwrap();
+        p.to.with_repo(|repo, now| {
+            let known = repo.load_known_hosts(now).unwrap();
+            let mut got: Vec<_> = known
+                .iter()
+                .map(|k| (k.host.clone(), k.fingerprint.clone()))
+                .collect();
+            got.sort();
+            // db01's came over; db02's stayed the target's own; the unrelated one stayed behind.
+            assert_eq!(
+                got,
+                [
+                    ("10.99.4.21".to_string(), "SHA256:one".to_string()),
+                    ("10.99.4.22".to_string(), "SHA256:mine".to_string())
+                ]
+            );
+            let src_ids: Vec<_> = known.iter().map(|k| k.id).collect();
+            assert_eq!(src_ids.len(), 2);
+            let acks: Vec<InsecureAck> = repo.load_insecure_acks(now).unwrap();
+            assert_eq!(acks.len(), 1);
+            assert_eq!(repo.load_pinned_certs(now).unwrap().len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_move_trashes_the_source_and_can_be_restored() {
+        let p = pair();
+        let s = build_source(&p.from);
+        let new = p
+            .reg
+            .move_nodes(
+                p.a.id.clone(),
+                vec![s.linux.to_string(), s.db01.to_string()],
+                p.b.id.clone(),
+                None,
+            )
+            .unwrap();
+        assert!(new.source_trashed);
+        let new = new.new_ids;
+        // db01 is inside Linux: it travels with it, not separately.
+        assert_eq!(new.len(), 1);
+        assert_eq!(p.to.children(None).unwrap().len(), 1);
+        let trash: Vec<_> = p
+            .from
+            .trash()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(trash, ["Linux"]);
+        assert!(p
+            .from
+            .children(Some(s.prod.to_string()))
+            .unwrap()
+            .iter()
+            .all(|n| n.name != "Linux"));
+        p.from.restore_nodes(vec![s.linux.to_string()]).unwrap();
+        assert!(p.from.trash().unwrap().is_empty());
+        let kids = p.from.children(Some(s.linux.to_string())).unwrap();
+        assert_eq!(kids.len(), 2);
+        // The copy is independent: deleting in the source leaves it.
+        assert_eq!(p.to.children(Some(new[0].clone())).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_move_whose_source_cannot_be_trashed_reports_the_copy() {
+        let p = pair();
+        let s = build_source(&p.from);
+        // The source refuses updates from now on; the target is untouched.
+        let db = p
+            ._dir
+            .path()
+            .join("vaults")
+            .join(&p.a.id)
+            .join("halo.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_trash BEFORE UPDATE ON records WHEN new.rtype = 'node'
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+        let outcome = p
+            .reg
+            .move_nodes(
+                p.a.id.clone(),
+                vec![s.linux.to_string()],
+                p.b.id.clone(),
+                None,
+            )
+            .unwrap();
+        assert!(!outcome.source_trashed);
+        assert_eq!(outcome.new_ids.len(), 1);
+        assert_eq!(p.to.children(None).unwrap().len(), 1);
+        assert!(p.from.trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_source_credential_becomes_ask_not_a_dangling_id() {
+        let p = pair();
+        let mut host = Node::new_host("lost", None, "a", "10.99.9.9");
+        host.as_host_mut().unwrap().credential = CredRef::Saved(Uuid::new_v4());
+        let id = host.id;
+        put_node(&p.from, host);
+        let new = p
+            .reg
+            .copy_nodes(p.a.id.clone(), vec![id.to_string()], p.b.id.clone(), None)
+            .unwrap();
+        let copy = Uuid::parse_str(&new[0]).unwrap();
+        let (tree, creds) = snapshot(&p.to);
+        assert!(creds.is_empty());
+        assert_eq!(
+            tree.get(copy).unwrap().as_host().unwrap().credential,
+            CredRef::Prompt
+        );
+    }
+
+    #[test]
+    fn a_failed_write_leaves_both_vaults_unchanged() {
+        let p = pair();
+        let s = build_source(&p.from);
+        // Make the target's database refuse credentials, after the nodes went in.
+        let db = p
+            ._dir
+            .path()
+            .join("vaults")
+            .join(&p.b.id)
+            .join("halo.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_creds BEFORE INSERT ON records WHEN new.rtype = 'credential'
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+        let before_src = snapshot(&p.from);
+        let result = p.reg.move_nodes(
+            p.a.id.clone(),
+            vec![s.linux.to_string()],
+            p.b.id.clone(),
+            None,
+        );
+        assert_eq!(kind(result), ErrorKind::Storage);
+        let nodes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM records WHERE rtype = 'node'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nodes, 0, "the target kept no partial copy");
+        assert!(p.to.children(None).unwrap().is_empty());
+        assert!(p.to.credentials().unwrap().is_empty());
+        let after_src = snapshot(&p.from);
+        assert_eq!(before_src.0.len(), after_src.0.len());
+        assert!(p.from.trash().unwrap().is_empty());
+        // Once the fault clears the same move works.
+        conn.execute_batch("DROP TRIGGER no_creds").unwrap();
+        p.reg
+            .move_nodes(
+                p.a.id.clone(),
+                vec![s.linux.to_string()],
+                p.b.id.clone(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(p.to.children(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_locked_vault_or_the_same_vault_is_refused() {
+        let p = pair();
+        let s = build_source(&p.from);
+        let ids = vec![s.linux.to_string()];
+        p.to.lock();
+        let e = p
+            .reg
+            .copy_nodes(p.a.id.clone(), ids.clone(), p.b.id.clone(), None)
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), ErrorKind::Locked);
+        assert!(e.to_string().contains("Target"), "{e}");
+        p.to.unlock_with_passphrase("pw".into()).unwrap();
+        p.from.lock();
+        let e = p
+            .reg
+            .move_nodes(p.a.id.clone(), ids.clone(), p.b.id.clone(), None)
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), ErrorKind::Locked);
+        assert!(e.to_string().contains("Source"), "{e}");
+        p.from.unlock_with_passphrase("pw".into()).unwrap();
+        assert_eq!(
+            kind(
+                p.reg
+                    .copy_nodes(p.a.id.clone(), ids.clone(), p.a.id.clone(), None)
+            ),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            kind(
+                p.reg
+                    .copy_nodes(p.a.id.clone(), ids.clone(), "nope".into(), None)
+            ),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(
+                p.reg
+                    .copy_nodes(p.a.id.clone(), vec![], p.b.id.clone(), None)
+            ),
+            ErrorKind::Invalid
+        );
+        assert!(p.to.children(None).unwrap().is_empty());
     }
 }

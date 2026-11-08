@@ -49,7 +49,25 @@ impl Store {
     /// Local edit: write the record and queue it for sync with the next
     /// generation, atomically. Keeps the stored version.
     pub fn put_local(&mut self, row: &RecordRow, now_ms: i64) -> Result<(), StoreError> {
+        self.put_local_all(std::slice::from_ref(row), now_ms)
+    }
+
+    /// `put_local` for several records in one transaction: all are written
+    /// and queued, or none is.
+    pub fn put_local_all(&mut self, rows: &[RecordRow], now_ms: i64) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
+        for row in rows {
+            Self::put_local_in(&tx, row, now_ms)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn put_local_in(
+        tx: &rusqlite::Transaction<'_>,
+        row: &RecordRow,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
         tx.execute(
             "INSERT INTO records (id, rtype, schema, envelope, deleted, version)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -67,8 +85,7 @@ impl Store {
                 row.version
             ],
         )?;
-        crate::sync::enqueue(&tx, row.id, now_ms)?;
-        tx.commit()?;
+        crate::sync::enqueue(tx, row.id, now_ms)?;
         Ok(())
     }
 

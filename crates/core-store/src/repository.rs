@@ -123,6 +123,27 @@ pub(crate) fn quarantine_reason(e: &RepoError) -> String {
     }
 }
 
+/// A record to save with [`Repository::save_batch`].
+pub enum NewRecord<'a> {
+    Node(&'a Node),
+    Credential(&'a Credential),
+    KnownHost(&'a KnownHost),
+    PinnedCert(&'a PinnedCert),
+    InsecureAck(&'a InsecureAck),
+}
+
+impl NewRecord<'_> {
+    fn parts(&self) -> Result<(Uuid, &'static str, serde_json::Value), RepoError> {
+        Ok(match self {
+            Self::Node(v) => (v.id, RTYPE_NODE, serde_json::to_value(v)?),
+            Self::Credential(v) => (v.id, RTYPE_CREDENTIAL, serde_json::to_value(v)?),
+            Self::KnownHost(v) => (v.id, RTYPE_KNOWN_HOST, serde_json::to_value(v)?),
+            Self::PinnedCert(v) => (v.id, RTYPE_PINNED_CERT, serde_json::to_value(v)?),
+            Self::InsecureAck(v) => (v.id, RTYPE_INSECURE_ACK, serde_json::to_value(v)?),
+        })
+    }
+}
+
 /// Encrypted persistence for model types. Requires an unlocked Vault Key.
 pub struct Repository {
     store: Store,
@@ -495,6 +516,33 @@ impl Repository {
         value: &T,
         now_ms: i64,
     ) -> Result<(), RepoError> {
+        if let Some(row) = self.prepare_put(id, rtype, value, now_ms)? {
+            self.store.put_local(&row, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Saves new records in one transaction: every record is written and
+    /// queued for sync, or none is. For records that don't exist yet (fresh
+    /// ids); an existing id is saved like any local edit.
+    pub fn save_batch(&mut self, records: &[NewRecord<'_>], now_ms: i64) -> Result<(), RepoError> {
+        let mut rows = Vec::with_capacity(records.len());
+        for record in records {
+            let (id, rtype, value) = record.parts()?;
+            rows.extend(self.prepare_put(id, rtype, &value, now_ms)?);
+        }
+        self.store.put_local_all(&rows, now_ms)?;
+        Ok(())
+    }
+
+    /// The sealed row a local edit would write, or `None` if nothing changed.
+    fn prepare_put<T: Serialize>(
+        &mut self,
+        id: Uuid,
+        rtype: &str,
+        value: &T,
+        now_ms: i64,
+    ) -> Result<Option<RecordRow>, RepoError> {
         let old = match self.store.get(id)? {
             Some(row) if !row.deleted && row.schema <= SCHEMA_VERSION => {
                 match self.payload(&row) {
@@ -513,11 +561,9 @@ impl Repository {
         let at = self.tick(now_ms)?;
         let changed = stamp(rules_for(rtype), old.as_ref().map(|p| &p.r), &r, &mut c, at);
         if !changed && old.is_some() {
-            return Ok(());
+            return Ok(None);
         }
-        let row = self.seal_payload(id, rtype, &Payload { r, c })?;
-        self.store.put_local(&row, now_ms)?;
-        Ok(())
+        Ok(Some(self.seal_payload(id, rtype, &Payload { r, c })?))
     }
 
     /// Select the schema before sealing: it is authenticated as part of the AAD.
@@ -701,6 +747,51 @@ mod tests {
             .unwrap()
             .add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Ssh)));
         (folder, host)
+    }
+
+    #[test]
+    fn save_batch_writes_every_record_and_queues_them() {
+        let mut r = repo();
+        let (folder, host) = sample_tree();
+        let known = KnownHost::new("10.99.4.21", 22, "ssh-ed25519", "SHA256:x", 5);
+        r.save_batch(
+            &[
+                NewRecord::Node(&folder),
+                NewRecord::Node(&host),
+                NewRecord::KnownHost(&known),
+            ],
+            10,
+        )
+        .unwrap();
+        let loaded = r.load_tree(11).unwrap();
+        assert_eq!(loaded.tree.len(), 2);
+        assert_eq!(r.load_known_hosts(11).unwrap(), vec![known.clone()]);
+        for id in [folder.id, host.id, known.id] {
+            assert!(r.store().outbox_entry(id).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn save_batch_is_all_or_nothing() {
+        let mut r = repo();
+        let (folder, host) = sample_tree();
+        r.store()
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_second BEFORE INSERT ON records
+                 WHEN (SELECT count(*) FROM records) = 2
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        r.save_node(&Node::new_folder("Existing", None, "A"), 1)
+            .unwrap();
+        let outbox_before = r.store().outbox(100).unwrap();
+        assert!(r
+            .save_batch(&[NewRecord::Node(&folder), NewRecord::Node(&host)], 2)
+            .is_err());
+        assert!(r.store().get(folder.id).unwrap().is_none());
+        assert!(r.store().get(host.id).unwrap().is_none());
+        assert_eq!(r.store().outbox(100).unwrap(), outbox_before);
     }
 
     #[test]

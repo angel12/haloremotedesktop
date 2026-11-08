@@ -21,6 +21,7 @@ mod session;
 mod sync;
 #[cfg(test)]
 mod sync_e2e;
+mod transfer;
 mod tree;
 
 pub use backup::{recover_backup, SnapshotInfo};

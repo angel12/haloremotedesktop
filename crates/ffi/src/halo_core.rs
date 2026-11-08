@@ -407,6 +407,24 @@ impl HaloCore {
         }
     }
 
+    /// Runs `f` against the unlocked vault without notifying or queuing a sync
+    /// wake-up: for reading (and gathering records to copy elsewhere). Same
+    /// locking rules as `read`.
+    pub(crate) fn with_unlocked<R>(
+        &self,
+        f: impl FnOnce(&mut Repository, &Tree, &BTreeMap<Uuid, Credential>, i64) -> Result<R, HaloError>,
+    ) -> Result<R, HaloError> {
+        match &mut self.lock_inner()?.phase {
+            Phase::Unlocked {
+                repo,
+                tree,
+                credentials,
+                ..
+            } => f(repo, tree, credentials, now_ms()),
+            _ => Err(HaloError::locked()),
+        }
+    }
+
     /// Runs `f` against the unlocked repository without notifying: for records
     /// no list shows, such as trusted host keys. Same locking rules as `read`.
     pub(crate) fn with_repo<R>(

@@ -3,6 +3,7 @@
 pub mod credential;
 pub mod inherit;
 pub mod node;
+pub mod pin;
 pub mod protocol;
 pub mod resolve;
 pub mod secret;
@@ -46,6 +47,7 @@ pub const VAULT_SETTINGS_SCHEMA_VERSION: u32 = 6;
 pub use credential::{Credential, CredentialSecret};
 pub use inherit::{CredRef, Inheritable, Origin, Resolved};
 pub use node::{node_schema, Endpoint, Folder, Host, Node, NodeKind};
+pub use pin::pin_inherited;
 pub use protocol::*;
 pub use resolve::*;
 pub use secret::SecretText;
