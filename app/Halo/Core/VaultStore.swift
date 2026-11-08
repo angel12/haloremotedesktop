@@ -1,6 +1,35 @@
 import Foundation
 import Observation
 
+/// What Remove from This Device… must ask before it deletes a vault's folder.
+enum RemovalCheck: Equatable {
+    /// A Local vault: everything in it exists only here.
+    case local
+    /// The iCloud vault, with the changes made here that haven't reached iCloud yet
+    /// (nil when Halo can't tell). Its other data stays in iCloud.
+    case iCloud(unsent: Int?)
+
+    /// Removing deletes something only this device has: the sheet offers Export Backup…
+    /// and asks for the vault's name to be typed.
+    var needsConfirmation: Bool {
+        switch self {
+        case .local: true
+        case .iCloud(let unsent): unsent != 0
+        }
+    }
+
+    /// For the iCloud vault, what removing would lose.
+    var warning: String? {
+        switch self {
+        case .local, .iCloud(0): nil
+        case .iCloud(nil):
+            "Halo can't tell whether the changes made on this device reached iCloud. Removing deletes any that haven't."
+        case .iCloud(1): "1 change made on this device hasn't reached iCloud yet. Removing deletes it."
+        case .iCloud(let count?): "\(count) changes made on this device haven't reached iCloud yet. Removing deletes them."
+        }
+    }
+}
+
 enum VaultPhase: Equatable {
     /// Registered but not created yet (an iCloud join still looking).
     case noVault
@@ -101,7 +130,15 @@ final class VaultStore: Identifiable {
     /// Creates the vault. Returns its Recovery Key and whether its key reached the Keychain.
     func create(passphrase: String) async throws -> (code: String, keySaved: Bool) {
         guard let core else { throw Self.noCore }
-        let info = try await Task.detached { try core.createVault(passphrase: passphrase) }.value
+        let name = entry.name
+        let info = try await Task.detached {
+            let info = try core.createVault(passphrase: passphrase)
+            // The encrypted name, so a backup or another device gets it too. The vault
+            // exists by now: a failure here must not lose its Recovery Key, and only
+            // leaves the sidebar's copy of the name.
+            try? core.setVaultName(name: name)
+            return info
+        }.value
         let saved = (try? key.save(key: info.key.bytes)) != nil
         refreshPhase()
         return (info.recoveryCode, saved)
@@ -176,9 +213,30 @@ final class VaultStore: Identifiable {
     func exportBackup() async throws -> URL {
         guard let core else { throw Self.noCore }
         let day = Date.now.formatted(.iso8601.year().month().day())
-        let url = FileManager.default.temporaryDirectory.appending(path: "\(entry.name) Backup \(day).halobackup")
+        let url = FileManager.default.temporaryDirectory.appending(path: Self.backupFileName(vaultName: entry.name, day: day))
         try await Task.detached { try core.exportBackup(path: url.path(percentEncoded: false)) }.value
         return url
+    }
+
+    /// "<vault> Backup <day>.halobackup", with characters a file name can't hold (a path
+    /// separator, ":" or a control character) replaced by "-". A name of only dots, which
+    /// would read as a folder or hide the file, becomes "Vault".
+    static func backupFileName(vaultName: String, day: String) -> String {
+        let unsafe = CharacterSet(charactersIn: "/\\:").union(.controlCharacters)
+        var safe = String(String.UnicodeScalarView(vaultName.unicodeScalars.map {
+            unsafe.contains($0) ? "-" : $0
+        }))
+        if safe.allSatisfy({ $0 == "." }) { safe = "Vault" }
+        return "\(safe) Backup \(day).halobackup"
+    }
+
+    /// What removing this vault from the device would lose. Reads the sync status as last
+    /// refreshed (`sync?.refresh()` first for a fresh count). With sync off nothing is
+    /// queued, so what this device has may not be in iCloud: that counts as unknown.
+    var removalCheck: RemovalCheck {
+        guard isICloud else { return .local }
+        guard let status = sync?.status, status.phase != .off else { return .iCloud(unsent: nil) }
+        return .iCloud(unsent: Int(status.pending))
     }
 
     /// Replaces the vault with the backup or snapshot at `path` (a local copy). The current

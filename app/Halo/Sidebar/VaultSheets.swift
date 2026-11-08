@@ -143,7 +143,8 @@ struct JoinICloudVaultSheet: View {
 }
 
 /// Remove from This Device…: a Local vault offers a backup and needs its name typed;
-/// the iCloud vault only leaves this device.
+/// the iCloud vault only leaves this device, and asks the same while changes made here
+/// haven't reached iCloud yet.
 struct RemoveVaultSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -153,15 +154,23 @@ struct RemoveVaultSheet: View {
     @State private var exporting = false
     @State private var error: String?
 
-    private var confirmed: Bool { vault.isICloud || typed == vault.name }
+    private var check: RemovalCheck { vault.removalCheck }
+    private var confirmed: Bool { !check.needsConfirmation || typed == vault.name }
 
     var body: some View {
         NavigationStack {
             Form {
                 if vault.isICloud {
                     Text("\(vault.name) is removed from this device only. Its data stays in iCloud, and you can join it again.")
+                    if let warning = check.warning {
+                        Text(warning)
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("removeVaultUnsent")
+                    }
                 } else {
                     Text("This deletes \(vault.name) and everything in it from this device. Export a backup first if you might need it.")
+                }
+                if check.needsConfirmation {
                     AsyncActionButton(title: "Export Backup…", identifier: "removeExportBackup",
                                       disabled: vault.core == nil, error: $error) {
                         exported = BackupDocument(url: try await store.exportBackup(vault: vault.id))
@@ -179,6 +188,9 @@ struct RemoveVaultSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .destructiveAction) {
                     Button("Remove", role: .destructive) {
+                        // A change queued since the sheet opened: it asks first.
+                        vault.sync?.refresh()
+                        guard confirmed else { return }
                         Task {
                             await store.removeVault(vault.id)
                             dismiss()
@@ -195,5 +207,7 @@ struct RemoveVaultSheet: View {
                 if case .failure(let failure) = result { error = presentableMessage(failure) }
             }
         }
+        // A fresh count of what hasn't reached iCloud; it then follows the sync status.
+        .onAppear { vault.sync?.refresh() }
     }
 }

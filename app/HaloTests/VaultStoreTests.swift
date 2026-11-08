@@ -356,4 +356,85 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertNil(source.selection)
         XCTAssertNil(store.workspace.selection)
     }
+
+    // MARK: Final review fixes
+
+    /// The name is in the encrypted record from the start, so a backup comes back named.
+    func testAKeepBothCopyOfANewLocalVaultComesBackWithItsName() async throws {
+        let (store, _, work) = try await twoVaults()
+        XCTAssertEqual(try work.core?.vaultName(), "Work")
+        let backup = try await store.exportBackup(vault: work.id)
+        guard case .clash = try await store.addBackup(from: backup) else { return XCTFail("expected a clash") }
+        guard case .added(let copy) = try await store.addBackup(from: backup, keepBoth: true) else {
+            return XCTFail("expected an added vault")
+        }
+        let ok = await store.unlockWithPassphrase("second", vault: copy.id)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(copy.name, "Work")
+    }
+
+    func testWelcomesVaultAndANewICloudVaultHaveTheirNamesEncrypted() async throws {
+        let store = try await TestVault.unlockedStore()
+        XCTAssertEqual(try store.vaults.first?.core?.vaultName(), "Halo")
+        let (cloud, _, _) = try await store.addVault(kind: .icloud, name: "iCloud", passphrase: "cloud")
+        XCTAssertEqual(try cloud.core?.vaultName(), cloud.name)
+    }
+
+    /// A vault name may hold "/" (and ":" or NUL); the backup's file name may not.
+    func testABackupOfAVaultNamedWithASlashExports() async throws {
+        let store = try await TestVault.unlockedStore()
+        let (lab, _, _) = try await store.addVault(kind: .local, name: "Home/Lab", passphrase: "lab")
+        let url = try await store.exportBackup(vault: lab.id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path(percentEncoded: false)))
+        XCTAssertTrue(url.lastPathComponent.hasPrefix("Home-Lab Backup "), url.lastPathComponent)
+        XCTAssertEqual(url.deletingLastPathComponent().standardizedFileURL,
+                       FileManager.default.temporaryDirectory.standardizedFileURL)
+        XCTAssertEqual(VaultStore.backupFileName(vaultName: "a/b:c\u{0}d", day: "2026-11-07"),
+                       "a-b-c-d Backup 2026-11-07.halobackup")
+        XCTAssertEqual(VaultStore.backupFileName(vaultName: "..", day: "2026-11-07"),
+                       "Vault Backup 2026-11-07.halobackup")
+    }
+
+    /// Removing a Local vault always asks for its name; the iCloud vault only while
+    /// changes made here haven't reached iCloud.
+    func testRemovingTheICloudVaultAsksForConfirmationOnlyWithUnsentChanges() async throws {
+        let store = try await TestVault.unlockedStore()
+        let local = try XCTUnwrap(store.vaults.first)
+        XCTAssertEqual(local.removalCheck, .local)
+        XCTAssertTrue(local.removalCheck.needsConfirmation)
+        let (cloud, _, _) = try await store.addVault(kind: .icloud, name: "iCloud", passphrase: "cloud")
+        cloud.sync?.refresh()
+        // Sync off (test builds can't turn it on): what this device has may not be in iCloud.
+        XCTAssertEqual(cloud.removalCheck, .iCloud(unsent: nil))
+        XCTAssertTrue(cloud.removalCheck.needsConfirmation)
+
+        // Sync on and everything sent: removing loses nothing, as before.
+        let engine = try XCTUnwrap(cloud.core).sync()
+        try engine.enable(account: "_account")
+        _ = try engine.initialFetchDone()
+        for _ in 0..<5 {
+            for change in try engine.pendingChanges(limit: 1000) {
+                if let out = try engine.outgoing(id: change.id) {
+                    _ = try engine.pushSucceeded(id: change.id, version: Data("v".utf8), generation: out.generation)
+                }
+            }
+        }
+        cloud.sync?.refresh()
+        XCTAssertEqual(cloud.removalCheck, .iCloud(unsent: 0))
+        XCTAssertFalse(cloud.removalCheck.needsConfirmation)
+        XCTAssertNil(cloud.removalCheck.warning)
+
+        // A change that hasn't been sent.
+        _ = try XCTUnwrap(cloud.library?.newFolder(name: "Unsent", parent: nil))
+        cloud.sync?.refresh()
+        let check = cloud.removalCheck
+        guard case .iCloud(let unsent?) = check, unsent > 0 else { return XCTFail("expected unsent changes, got \(check)") }
+        XCTAssertTrue(check.needsConfirmation)
+        XCTAssertTrue(check.warning?.contains("reached iCloud yet") ?? false, check.warning ?? "")
+        XCTAssertEqual(RemovalCheck.iCloud(unsent: 1).warning,
+                       "1 change made on this device hasn't reached iCloud yet. Removing deletes it.")
+        XCTAssertEqual(RemovalCheck.iCloud(unsent: 3).warning,
+                       "3 changes made on this device haven't reached iCloud yet. Removing deletes them.")
+        XCTAssertTrue(RemovalCheck.iCloud(unsent: nil).needsConfirmation, "unknown counts as unsent")
+    }
 }

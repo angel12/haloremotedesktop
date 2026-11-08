@@ -179,8 +179,9 @@ final class AppStore {
         }
     }
 
-    /// Registers a vault and creates it. Returns its Recovery Key; a vault that fails to
-    /// create is unregistered again. An iCloud vault reuses an entry still being joined.
+    /// Registers a vault and creates it, with its name in the encrypted record too. Returns
+    /// its Recovery Key; a vault that fails to create is unregistered again. An iCloud vault
+    /// reuses an entry still being joined, and keeps that entry's name.
     func addVault(kind: VaultKind, name: String, passphrase: String) async throws
         -> (vault: VaultStore, code: String, keySaved: Bool) {
         guard let registry else { throw Self.noRegistry }
@@ -265,7 +266,8 @@ final class AppStore {
     }
 
     /// Removes a vault from this device: its tabs close, its sync stops, and its folder and
-    /// Keychain item go. An iCloud vault's data stays in iCloud and can be joined again.
+    /// Keychain item go. An iCloud vault's data stays in iCloud and can be joined again,
+    /// except changes not yet sent: the Remove sheet asks first (`VaultStore.removalCheck`).
     func removeVault(_ id: String) async {
         guard let vault = vault(id) else { return }
         await vault.sync?.shutDown()
