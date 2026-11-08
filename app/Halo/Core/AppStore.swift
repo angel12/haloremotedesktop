@@ -473,6 +473,16 @@ final class AppStore {
         library != nil && workspace.sheet == nil && !recoveryKeyGateShown
     }
 
+    /// The sheet to present: the workspace's, while its vault has a library. A sheet whose
+    /// vault locked is never shown in another vault's library.
+    var openSheet: VaultSheet? {
+        get {
+            guard let sheet = workspace.sheet, vault(sheet.vault)?.library != nil else { return nil }
+            return sheet
+        }
+        set { workspace.sheet = newValue }
+    }
+
     /// Sidebar header drag: puts vault `id` where `target` is, and saves the order.
     func moveVault(_ id: String, before target: String) {
         guard id != target, let registry,

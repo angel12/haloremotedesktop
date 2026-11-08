@@ -23,6 +23,9 @@ final class Workspace {
     var searchText = ""
     var sheet: VaultSheet?
     var collapsed: Set<String> = []
+    /// False on iPhone, where the selection means "the folder on screen" and new items
+    /// must not replace it. One setting for every vault's library.
+    var selectsNewItems = true
 }
 
 /// A sidebar node being dragged, with its vault: `halo-node:<vault>:<node>`.

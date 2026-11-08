@@ -52,9 +52,6 @@ final class LibraryStore {
     private(set) var credentials: [CredentialRow] = []
     /// Sidebar folders shown expanded.
     var expandedFolders: Set<String> = []
-    /// False on iPhone, where the selection means "the folder on screen" and new items
-    /// must not replace it.
-    var selectsNewItems = true
 
     init(core: HaloCore, vaultId: String = "", workspace: Workspace = Workspace()) {
         self.core = core
@@ -398,7 +395,7 @@ final class LibraryStore {
         }
         // Selected a turn later, once the sidebar has the row: selecting it in the same update
         // as an empty folder gains it left the Mac sidebar drawing it as selected for good.
-        if selectsNewItems { Task { self.selection = .node(id) } }
+        if workspace.selectsNewItems { Task { self.selection = .node(id) } }
         return id
     }
 

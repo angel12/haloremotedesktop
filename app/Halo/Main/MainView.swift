@@ -50,7 +50,7 @@ struct RegularMainView: View {
     }
 
     var body: some View {
-        @Bindable var workspace = store.workspace
+        @Bindable var store = store
         NavigationSplitView(columnVisibility: $columns) {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260)
@@ -79,8 +79,10 @@ struct RegularMainView: View {
             ToolbarItem { inspectorToggle }
             #endif
         }
-        .sheet(item: $workspace.sheet) { sheet in
-            SheetHost(sheet: sheet.sheet).environment(store.vault(sheet.vault)?.library ?? library)
+        .sheet(item: $store.openSheet) { sheet in
+            if let sheetLibrary = store.vault(sheet.vault)?.library {
+                SheetHost(sheet: sheet.sheet).environment(sheetLibrary)
+            }
         }
         .closeTabConfirmation()
         .onChange(of: sessions.editRequest) { _, request in
@@ -90,7 +92,7 @@ struct RegularMainView: View {
             showInspector = true
             sessions.editRequest = nil
         }
-        .onAppear { library.selectsNewItems = true }
+        .onAppear { store.workspace.selectsNewItems = true }
         // iPad full screen: only the remote screen.
         .onChange(of: sessions.fullScreen) { _, full in
             columns = full ? .detailOnly : .automatic
@@ -118,7 +120,7 @@ struct CompactMainView: View {
     @State private var navigation = CompactNavigation()
 
     var body: some View {
-        @Bindable var workspace = store.workspace
+        @Bindable var store = store
         @Bindable var sessions = sessions
         @Bindable var navigation = navigation
         NavigationStack(path: $navigation.path) {
@@ -128,8 +130,10 @@ struct CompactMainView: View {
                 .navigationDestination(for: Target.self) { InspectorView(target: $0).sessionsPill() }
         }
         .environment(navigation)
-        .sheet(item: $workspace.sheet) { sheet in
-            SheetHost(sheet: sheet.sheet).environment(store.vault(sheet.vault)?.library ?? library)
+        .sheet(item: $store.openSheet) { sheet in
+            if let sheetLibrary = store.vault(sheet.vault)?.library {
+                SheetHost(sheet: sheet.sheet).environment(sheetLibrary)
+            }
         }
         #if os(iOS)
         .fullScreenCover(isPresented: $sessions.showingSessions) {
@@ -146,6 +150,6 @@ struct CompactMainView: View {
             sessions.editRequest = nil
         }
         // The selection here means "the folder on screen", so new items don't take it.
-        .onAppear { library.selectsNewItems = false }
+        .onAppear { store.workspace.selectsNewItems = false }
     }
 }

@@ -252,6 +252,9 @@ final class VaultStore: Identifiable {
         } else {
             library?.invalidatePublicKeyLoads()
             library = nil
+            // Nothing may act on a locked vault, nor be hosted in another vault's library.
+            if workspace.sheet?.vault == id { workspace.sheet = nil }
+            if workspace.selection?.vault == id { workspace.selection = nil }
         }
     }
 }
