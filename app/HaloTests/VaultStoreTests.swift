@@ -122,4 +122,28 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(tab.phase, .notConnected)
         XCTAssertEqual(tab.notice, "Unlock Work first.")
     }
+
+    /// Keep Both copies share node ids across vaults: a locked vault's tab must never act on another vault's row.
+    func testDuplicateAndSaveDefaultOnATabOfALockedVaultDoNothing() async throws {
+        let store = try await TestVault.unlockedStore()
+        let halo = try XCTUnwrap(store.vaults.first)
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        let library = try XCTUnwrap(halo.library)
+        let sessions = try XCTUnwrap(store.sessions)
+        let id = try XCTUnwrap(library.newComputer(name: "h", address: "192.0.2.1", protocols: [.vnc], parent: nil))
+        let row = try XCTUnwrap(library.row(id))
+        let endpoint = try XCTUnwrap(row.endpoints.first)
+        // A tab of Work that happens to carry Halo's ids (what a Keep Both copy looks like).
+        let tab = SessionTab(hostId: id, endpointId: endpoint.id, hostName: "h", graphical: .vnc,
+                             settings: GraphicalSettings(model: nil, protocol: .vnc), vaultId: work.id)
+        tab.displayMode = .actualSize
+        sessions.duplicate(tab, library: library)
+        XCTAssertTrue(sessions.tabs.isEmpty)
+        XCTAssertEqual(tab.notice, "Unlock Work first.")
+        let target = Target.endpoint(host: id, endpoint: endpoint.id)
+        let before = GraphicalSettings(model: library.inspector(target), protocol: .vnc).scaling
+        sessions.saveDisplayModeAsDefault(tab, library: library)
+        XCTAssertEqual(GraphicalSettings(model: library.inspector(target), protocol: .vnc).scaling, before)
+        XCTAssertNotEqual(before, .actualSize)
+    }
 }

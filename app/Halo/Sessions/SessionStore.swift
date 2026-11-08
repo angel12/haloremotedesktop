@@ -157,11 +157,7 @@ final class SessionStore {
     /// opened) waits for its size, at most `layoutWait`, so the desktop starts at it.
     /// One laid out before starts at once, at its last size, even off screen.
     func connect(_ tab: SessionTab, library: LibraryStore) {
-        // A tab of a locked vault keeps its last screen until that vault unlocks.
-        guard tab.vaultId.isEmpty || tab.vaultId == library.vaultId else {
-            tab.notice = "Unlock \(vaultName(tab.vaultId) ?? "its vault") first."
-            return
-        }
+        guard owns(tab, library) else { return }
         if let row = library.row(tab.hostId) { tab.hostName = row.name }
         if tab.endpointProtocol == .proxmox {
             tab.guest = library.proxmoxGuest(host: tab.hostId, endpoint: tab.endpointId)
@@ -232,7 +228,16 @@ final class SessionStore {
         }
     }
 
+    /// Whether `library` is the tab's vault. A tab of a locked vault keeps its last screen
+    /// until that vault unlocks; `notify` says so on the tab.
+    private func owns(_ tab: SessionTab, _ library: LibraryStore, notify: Bool = true) -> Bool {
+        if tab.vaultId.isEmpty || tab.vaultId == library.vaultId { return true }
+        if notify { tab.notice = "Unlock \(vaultName(tab.vaultId) ?? "its vault") first." }
+        return false
+    }
+
     func duplicate(_ tab: SessionTab, library: LibraryStore) {
+        guard owns(tab, library) else { return }
         guard let host = library.row(tab.hostId),
               let endpoint = host.endpoints.first(where: { $0.id == tab.endpointId }) else { return }
         open(host: host, endpoint: endpoint, library: library, newTab: true)
@@ -270,7 +275,8 @@ final class SessionStore {
     /// The toolbar's Save as Connection Default: the tab's display mode
     /// becomes the connection's own scaling setting.
     func saveDisplayModeAsDefault(_ tab: SessionTab, library: LibraryStore) {
-        guard let key = GraphicalSettings.scalingKey(for: tab.endpointProtocol) else { return }
+        guard owns(tab, library, notify: false),
+              let key = GraphicalSettings.scalingKey(for: tab.endpointProtocol) else { return }
         library.setField(.endpoint(host: tab.hostId, endpoint: tab.endpointId), key: key,
                          input: .set(value: .choice(id: tab.displayMode.rawValue)))
     }
@@ -278,7 +284,7 @@ final class SessionStore {
     /// The Display Scaling menu's Save as Connection Default (RDP): the tab's
     /// scaling becomes the connection's own `rdp.dpi_scale`.
     func saveDisplayScalingAsDefault(_ tab: SessionTab, library: LibraryStore) {
-        guard tab.endpointProtocol == .rdp else { return }
+        guard owns(tab, library, notify: false), tab.endpointProtocol == .rdp else { return }
         library.setField(.endpoint(host: tab.hostId, endpoint: tab.endpointId), key: "rdp.dpi_scale",
                          input: .set(value: .choice(id: tab.displayScaling.id)))
     }
