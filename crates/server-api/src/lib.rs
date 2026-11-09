@@ -13,8 +13,8 @@ mod vaults;
 mod version;
 
 pub use auth::{
-    ChangePasswordRequest, DeviceInfo, InviteInfo, KeyPair, PassphraseUpdate, RefreshRequest,
-    RefreshResponse, SessionSettings, SignInRequest, SignInResponse,
+    ChangePasswordRequest, DeviceInfo, DeviceRename, InviteInfo, KeyPair, PassphraseUpdate,
+    RefreshRequest, RefreshResponse, SessionSettings, SignInRequest, SignInResponse,
 };
 pub use blob::Blob;
 pub use error::{ApiError, ErrorCode};

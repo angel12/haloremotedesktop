@@ -4,8 +4,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use halo_server_api::{
-    ChangePasswordRequest, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate, RefreshRequest,
-    RefreshResponse, SignInRequest, SignInResponse,
+    ChangePasswordRequest, DeviceRename, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate,
+    RefreshRequest, RefreshResponse, SignInRequest, SignInResponse,
 };
 use halo_server_auth::{
     check_password_strength, hash_token, invite_is_usable, new_token, AuthError, SIGN_IN_BACKOFF,
@@ -245,6 +245,20 @@ pub async fn signout(State(state): State<AppState>, auth: Authed) -> Result<Stat
         .run(move |conn| store::revoke_device(conn, auth.device_id, now))
         .await?;
     state.device_signed_out(auth.device_id, halo_server_api::SignOutReason::Revoked);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PATCH /me/device`: renames the calling device (same rules as at sign-in).
+pub async fn rename_device(
+    State(state): State<AppState>,
+    auth: Authed,
+    ApiJson(req): ApiJson<DeviceRename>,
+) -> Result<StatusCode, Failure> {
+    let name = clip(&req.name, MAX_DEVICE_NAME, "Unnamed device");
+    state
+        .db()
+        .run(move |conn| store::rename_device(conn, auth.device_id, &name))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

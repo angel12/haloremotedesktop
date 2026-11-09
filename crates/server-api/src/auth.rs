@@ -144,6 +144,14 @@ pub struct KeyPair {
     pub wrapped_by_recovery: Blob,
 }
 
+/// `PATCH /me/device`: renames the calling device (as shown in the web
+/// admin). Same rules as at sign-in: trimmed, at most 100 characters, empty
+/// becomes "Unnamed device".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRename {
+    pub name: String,
+}
+
 /// `POST /me/keypair/passphrase`: replaces `wrapped_by_passphrase` only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassphraseUpdate {
@@ -245,6 +253,8 @@ mod tests {
                 .unwrap();
         assert_eq!(change.new, "newer");
         assert!(!format!("{change:?}").contains("old"));
+        let rename: DeviceRename = serde_json::from_value(json!({ "name": "Desk Mac" })).unwrap();
+        assert_eq!(rename.name, "Desk Mac");
         let invite = InviteInfo {
             username: "ada".into(),
             server: "https://halo.example".into(),

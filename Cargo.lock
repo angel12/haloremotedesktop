@@ -1875,6 +1875,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-sync-http"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "halo-server",
+ "halo-server-api",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "halo-tls"
 version = "0.1.0"
 dependencies = [

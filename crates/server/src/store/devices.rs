@@ -76,6 +76,14 @@ pub fn create_device(
     })
 }
 
+/// Renames a device; false if it is unknown.
+pub fn rename_device(conn: &Connection, id: Uuid, name: &str) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE devices SET name = ?2 WHERE id = ?1",
+        params![id, name],
+    )? == 1)
+}
+
 pub fn get_device(conn: &Connection, id: Uuid) -> Result<Option<Device>, StoreError> {
     Ok(conn
         .query_row(

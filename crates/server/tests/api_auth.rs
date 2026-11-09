@@ -720,3 +720,52 @@ async fn trusted_proxies_supply_the_client_address() {
         .unwrap();
     assert_eq!(device.last_ip.as_deref(), Some("203.0.113.5"));
 }
+
+#[tokio::test]
+async fn a_device_renames_itself() {
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    let session = sign_in(&server, &ada).await;
+    let name = |server: &TestServer, id| {
+        server
+            .state
+            .db()
+            .run_blocking(move |conn| store::get_device(conn, id))
+            .unwrap()
+            .unwrap()
+            .name
+    };
+    let resp = client()
+        .patch(server.api("/me/device"))
+        .bearer_auth(&session.access)
+        .json(&json!({ "name": "  Desk Mac  " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(name(&server, session.device_id), "Desk Mac");
+    let long = "x".repeat(150);
+    client()
+        .patch(server.api("/me/device"))
+        .bearer_auth(&session.access)
+        .json(&json!({ "name": long }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(name(&server, session.device_id).chars().count(), 100);
+    client()
+        .patch(server.api("/me/device"))
+        .bearer_auth(&session.access)
+        .json(&json!({ "name": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(name(&server, session.device_id), "Unnamed device");
+    let resp = client()
+        .patch(server.api("/me/device"))
+        .json(&json!({ "name": "x" }))
+        .send()
+        .await
+        .unwrap();
+    expect_error(resp, 401, ErrorCode::Unauthorized).await;
+}

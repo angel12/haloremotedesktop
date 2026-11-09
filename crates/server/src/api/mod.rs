@@ -10,7 +10,7 @@ mod vaults;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use halo_server_api::{ErrorCode, API_VERSION, MAX_BODY_BYTES};
 
@@ -26,6 +26,7 @@ fn api_routes() -> Router<AppState> {
         .route("/auth/signout", post(auth::signout))
         .route("/invite/{token}", get(auth::invite))
         .route("/me/password", post(auth::change_password))
+        .route("/me/device", patch(auth::rename_device))
         .route("/me/keypair", get(auth::get_keypair).put(auth::put_keypair))
         .route("/me/keypair/passphrase", post(auth::update_passphrase))
         .route("/stream", get(stream::stream))

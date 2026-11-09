@@ -22,8 +22,8 @@ pub use admin_sessions::{
 pub use devices::{
     access_token_owner, create_access_token, create_device, device_by_refresh,
     device_by_retired_refresh, get_device, list_devices, purge_expired_access_tokens, purge_stale,
-    replace_current_refresh, revoke_device, revoke_user_devices, rotate_refresh, set_passphrase_at,
-    take_refresh_grace, Device, TokenOwner, REFRESH_GRACE_SECS,
+    rename_device, replace_current_refresh, revoke_device, revoke_user_devices, rotate_refresh,
+    set_passphrase_at, take_refresh_grace, Device, TokenOwner, REFRESH_GRACE_SECS,
 };
 pub use invites::{create_invite, delete_invites_for, find_invite, mark_invite_used, Invite};
 pub use keys::{get_key_pair, insert_key_pair, update_passphrase_wrap, StoredKeyPair};
