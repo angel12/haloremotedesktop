@@ -14,6 +14,16 @@ extension ProtocolTag {
         }
     }
 
+    /// The short form a session tab's title uses, where space is tight.
+    var shortTitle: String {
+        switch self {
+        case .rdp: "RDP"
+        case .proxmox: "PVC"
+        case .piKvm: "KVM"
+        case .ssh, .vnc, .screenSharing: title
+        }
+    }
+
     var symbol: String {
         switch self {
         case .rdp: "pc"

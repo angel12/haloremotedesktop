@@ -217,7 +217,7 @@ final class SessionStore {
             ? SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName, graphical: endpoint.protocol,
                          settings: GraphicalSettings(model: model, protocol: endpoint.protocol, phone: isPhone))
             : SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
-                         protocolTitle: endpoint.protocol.title, appearance: TerminalAppearance(model: model))
+                         protocolTitle: endpoint.protocol.shortTitle, appearance: TerminalAppearance(model: model))
         if endpoint.protocol == .proxmox {
             tab.guest = library?.proxmoxGuest(host: hostId, endpoint: endpoint.id)
         }
