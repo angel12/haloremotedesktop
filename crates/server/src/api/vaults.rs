@@ -1,0 +1,234 @@
+//! `/vaults`, `/vaults/{v}`, `/vaults/{v}/changes`, `/vaults/{v}/records`.
+
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use halo_server_api::{
+    ApiError, ChangesQuery, ChangesResponse, CreateVaultRequest, ErrorCode, Grant, PushRequest,
+    PushResponse, VaultList, VaultSummary, MAX_BATCH_RECORDS, MAX_CHANGES_LIMIT,
+};
+use rusqlite::TransactionBehavior;
+use uuid::Uuid;
+
+use super::auth::MAX_WRAPPED_KEY;
+use super::extract::{ApiJson, Authed};
+use super::Failure;
+use crate::store::{self, CreateVault, GrantRow, Vault};
+use crate::{AppState, StoreError};
+
+/// Longest record id and record type accepted.
+pub const MAX_RECORD_ID: usize = 200;
+pub const MAX_RECORD_TYPE: usize = 64;
+
+fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
+    VaultSummary {
+        id: vault.id,
+        owner_id: vault.owner_id,
+        created_at: vault.created_at,
+        grant: Grant {
+            role: grant.role,
+            scope: grant.scope,
+            wrapped_vk: grant.wrapped_vk.into(),
+        },
+    }
+}
+
+/// A vault id from the path; anything unparsable is simply not found.
+fn vault_id(raw: &str) -> Result<Uuid, Failure> {
+    Uuid::parse_str(raw).map_err(|_| Failure::not_found())
+}
+
+fn no_vault() -> Failure {
+    Failure::new(ErrorCode::NotFound, "no such vault")
+}
+
+/// `GET /vaults`: live vaults I hold a grant on, with that grant.
+pub async fn list(State(state): State<AppState>, auth: Authed) -> Result<Json<VaultList>, Failure> {
+    let rows = state
+        .db()
+        .run(move |conn| store::vaults_for_user(conn, auth.user_id))
+        .await?;
+    Ok(Json(VaultList {
+        vaults: rows.into_iter().map(|(v, g)| summary(v, g)).collect(),
+    }))
+}
+
+/// `POST /vaults`: creates the vault with my self-grant (Manager, All), or
+/// re-creates one of my deleted vaults under the same id. 409
+/// `vault_exists` (with my vault in the body) if I already have it live,
+/// 409 `vault_id_unavailable` if the id is someone else's.
+pub async fn create(
+    State(state): State<AppState>,
+    auth: Authed,
+    ApiJson(req): ApiJson<CreateVaultRequest>,
+) -> Result<(StatusCode, Json<VaultSummary>), Failure> {
+    if req.wrapped_vk.is_empty() || req.wrapped_vk.len() > MAX_WRAPPED_KEY {
+        return Err(Failure::bad_request(format!(
+            "wrapped_vk must be 1-{MAX_WRAPPED_KEY} bytes"
+        )));
+    }
+    let now = state.now();
+    let (outcome, existing) = state
+        .db()
+        .run(
+            move |conn| -> Result<(CreateVault, Option<VaultSummary>), StoreError> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let outcome =
+                    store::create_vault(&tx, req.id, auth.user_id, req.wrapped_vk.as_bytes(), now)?;
+                let vault = store::get_vault(&tx, req.id)?;
+                let grant = store::grant_for(&tx, req.id, auth.user_id)?;
+                tx.commit()?;
+                Ok((outcome, vault.zip(grant).map(|(v, g)| summary(v, g))))
+            },
+        )
+        .await?;
+    match (outcome, existing) {
+        (CreateVault::Created | CreateVault::Recreated, Some(created)) => {
+            Ok((StatusCode::CREATED, Json(created)))
+        }
+        (CreateVault::ExistsLive, Some(mine)) => Err(Failure(ApiError {
+            vault: Some(Box::new(mine)),
+            ..ApiError::new(ErrorCode::VaultExists, "you already have this vault")
+        })),
+        (CreateVault::Unavailable, _) => Err(Failure::new(
+            ErrorCode::VaultIdUnavailable,
+            "this vault id is taken; use a new one",
+        )),
+        _ => Err(Failure::internal()),
+    }
+}
+
+/// `DELETE /vaults/{v}`: owner only. Tombstones the vault, erases its
+/// records and tells every member's stream `vault_gone`.
+pub async fn delete(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(raw): Path<String>,
+) -> Result<StatusCode, Failure> {
+    let id = vault_id(&raw)?;
+    let now = state.now();
+    let members = state
+        .db()
+        .run(move |conn| -> Result<Vec<Uuid>, Failure> {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(StoreError::from)?;
+            let vault = store::get_vault(&tx, id)?
+                .filter(|v| v.deleted_at.is_none())
+                .ok_or_else(no_vault)?;
+            if store::grant_for(&tx, id, auth.user_id)?.is_none() {
+                return Err(no_vault());
+            }
+            if vault.owner_id != auth.user_id {
+                return Err(Failure::new(
+                    ErrorCode::Forbidden,
+                    "only the owner can delete a vault",
+                ));
+            }
+            let members = store::delete_vault(&tx, id, now)?.unwrap_or_default();
+            tx.commit().map_err(StoreError::from)?;
+            Ok(members)
+        })
+        .await?;
+    state.vault_gone(id, &members);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /vaults/{v}/changes?cursor=&limit=`.
+pub async fn changes(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(raw): Path<String>,
+    query: Result<Query<ChangesQuery>, QueryRejection>,
+) -> Result<Json<ChangesResponse>, Failure> {
+    let id = vault_id(&raw)?;
+    let Query(query) = query.map_err(|e| Failure::bad_request(e.body_text()))?;
+    let cursor = query.cursor.unwrap_or(0);
+    let limit = query
+        .limit
+        .unwrap_or(MAX_CHANGES_LIMIT)
+        .clamp(1, MAX_CHANGES_LIMIT);
+    let page = state
+        .db()
+        .run(move |conn| -> Result<ChangesResponse, Failure> {
+            // One read transaction: the grant check and the page see the same snapshot.
+            let tx = conn.transaction().map_err(StoreError::from)?;
+            if store::grant_for(&tx, id, auth.user_id)?.is_none() {
+                return Err(no_vault());
+            }
+            let page = store::changes(&tx, id, cursor, limit)?;
+            tx.commit().map_err(StoreError::from)?;
+            if cursor > page.head {
+                return Err(Failure(ApiError {
+                    head: Some(page.head),
+                    ..ApiError::new(
+                        ErrorCode::CursorAhead,
+                        "the server has fewer changes than this cursor; pull from 0",
+                    )
+                }));
+            }
+            Ok(page)
+        })
+        .await?;
+    Ok(Json(page))
+}
+
+fn check_batch(req: &PushRequest) -> Result<(), Failure> {
+    if req.records.len() > MAX_BATCH_RECORDS {
+        return Err(Failure::new(
+            ErrorCode::TooManyRecords,
+            format!("at most {MAX_BATCH_RECORDS} records per request"),
+        ));
+    }
+    for record in &req.records {
+        if record.id.is_empty() || record.id.len() > MAX_RECORD_ID {
+            return Err(Failure::bad_request(format!(
+                "record ids must be 1-{MAX_RECORD_ID} bytes"
+            )));
+        }
+        if record.rtype.is_empty() || record.rtype.len() > MAX_RECORD_TYPE {
+            return Err(Failure::bad_request(format!(
+                "record types must be 1-{MAX_RECORD_TYPE} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /vaults/{v}/records`: per record `ok(seq)` or `conflict(server copy)`.
+pub async fn push(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(raw): Path<String>,
+    ApiJson(req): ApiJson<PushRequest>,
+) -> Result<Json<PushResponse>, Failure> {
+    let id = vault_id(&raw)?;
+    check_batch(&req)?;
+    let now = state.now();
+    let (outcome, members) = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(StoreError::from)?;
+            let grant = store::grant_for(&tx, id, auth.user_id)?.ok_or_else(no_vault)?;
+            if !grant.role.can_write() {
+                return Err(Failure::new(
+                    ErrorCode::Forbidden,
+                    "your role can't change this vault",
+                ));
+            }
+            let outcome = store::apply_push(&tx, id, &req.records, now)?;
+            let members = store::vault_members(&tx, id)?;
+            tx.commit().map_err(StoreError::from)?;
+            Ok((outcome, members))
+        })
+        .await?;
+    if let Some(seq) = outcome.last_seq {
+        state.vault_changed(id, seq, &members);
+    }
+    Ok(Json(PushResponse {
+        results: outcome.results,
+    }))
+}

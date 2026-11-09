@@ -1,0 +1,18 @@
+{% extends "admin.html" %}
+{% block title %}Delete {{ username }}{% endblock %}
+{% block content %}
+<h1>Delete {{ username }}</h1>
+<section>
+<form method="post" action="/admin/users/{{ id }}/delete">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<p>{{ username }} is signed out everywhere and can no longer sign in. This can't be undone.</p>
+{% if owned_vaults > 0 %}
+<p>{{ username }} owns {{ owned_vaults }} {% if owned_vaults == 1 %}vault{% else %}vaults{% endif %}. What should happen to {% if owned_vaults == 1 %}it{% else %}them{% endif %}?</p>
+<label class="inline"><input type="radio" name="vaults" value="delete" required> Delete their vaults</label><br>
+<label class="inline"><input type="radio" name="vaults" value="keep" required> Keep them (unreachable until ownership can be transferred)</label><br>
+{% endif %}
+<button class="danger" type="submit">Delete {{ username }}</button>
+<a href="/admin/users">Cancel</a>
+</form>
+</section>
+{% endblock %}

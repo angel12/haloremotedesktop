@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Server settings · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/settings" class="active">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+<div class="error" role="alert">The re-check interval must be between 5 minutes and 24 hours.</div>
+
+<h1>Server settings</h1>
+<section>
+<h2>Sessions</h2>
+<form method="post" action="/admin/settings/sessions">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<label for="access_ttl_minutes">Re-check interval (minutes)</label>
+<input class="short" id="access_ttl_minutes" name="access_ttl_minutes" type="number" min="5" max="1440" value="4" required>
+<p class="muted">How often devices check that they are still allowed in: 5 minutes to 24 hours. Default 60.</p>
+<label for="idle_limit_days">Sign out devices idle for (days)</label>
+<input class="short" id="idle_limit_days" name="idle_limit_days" type="number" min="1" max="3650" value="">
+<p class="muted">Leave empty for never. Default 30.</p>
+<label for="passphrase_every_days">Ask for the Halo passphrase every (days)</label>
+<input class="short" id="passphrase_every_days" name="passphrase_every_days" type="number" min="1" max="365" value="14">
+<p class="muted">Leave empty for off (the default). The app asks for the passphrase again after this many days.</p>
+<button type="submit">Save</button>
+</form>
+</section>
+<section>
+<h2>Backups</h2>
+
+<p>No backup yet.</p>
+
+<p class="muted">A backup is written to <code>backups/</code> in the data folder every night at 03:00 server time; the newest 7 are kept.</p>
+<form method="post" action="/admin/settings/backup">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button type="submit">Back up now</button>
+</form>
+</section>
+
+</main>
+</body>
+</html>

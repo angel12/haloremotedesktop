@@ -71,6 +71,12 @@ impl Merger<'_> {
                 (Some(_), Some(_)) => Some(self.children(path, x, y, out)),
             };
         }
+        if self.rules.is_sticky(path) {
+            let (px, py) = (x.filter(|v| !v.is_null()), y.filter(|v| !v.is_null()));
+            if let (Some(v), None) | (None, Some(v)) = (px, py) {
+                return Some(v.clone());
+            }
+        }
         if self.rules.is_leaf(path, x, y) {
             let (cx, cy) = (clock(self.a, path), clock(self.b, path));
             return match cx.cmp(&cy) {
@@ -188,6 +194,50 @@ mod tests {
             m.r["secret"],
             json!({"kind": "ssh_key", "private_key": "k", "passphrase": null})
         );
+    }
+
+    #[test]
+    fn a_sticky_field_survives_a_newer_removal() {
+        use crate::clocks::SETTINGS_RULES;
+        let base = new_payload(&SETTINGS_RULES, json!({"name": "Home"}), at(1, 1));
+        let moved = edit(
+            &SETTINGS_RULES,
+            &base,
+            json!({"name": "Home", "moved_to": "https://h"}),
+            at(3, 1),
+        );
+        // An app that doesn't know the field renames later and drops it.
+        let old_app = edit(
+            &SETTINGS_RULES,
+            &moved,
+            json!({"name": "Renamed"}),
+            at(9, 2),
+        );
+        for m in [
+            merge(&SETTINGS_RULES, &moved, &old_app),
+            merge(&SETTINGS_RULES, &old_app, &moved),
+        ] {
+            assert_eq!(m.r, json!({"name": "Renamed", "moved_to": "https://h"}));
+        }
+        // Two values still merge by clock, in either order.
+        let other = edit(
+            &SETTINGS_RULES,
+            &base,
+            json!({"name": "Home", "moved_to": "https://other"}),
+            at(5, 2),
+        );
+        assert_eq!(
+            merge(&SETTINGS_RULES, &moved, &other).r["moved_to"],
+            "https://other"
+        );
+        assert_eq!(
+            merge(&SETTINGS_RULES, &other, &moved).r["moved_to"],
+            "https://other"
+        );
+        // Not sticky elsewhere: a newer removal of a node field still wins.
+        let n = new_payload(&NODE_RULES, json!({"name": "a", "notes": "x"}), at(1, 1));
+        let dropped = edit(&NODE_RULES, &n, json!({"name": "a"}), at(2, 1));
+        assert_eq!(merge(&NODE_RULES, &n, &dropped).r, json!({"name": "a"}));
     }
 
     #[test]

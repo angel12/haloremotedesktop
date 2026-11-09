@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The sidebar's "+" for vaults: New Local Vault…, Join iCloud Vault… (only while there is
-/// no iCloud vault) and Restore Backup… (Replace or Keep Both when it clashes).
+/// no iCloud vault), Server… and Restore Backup… (Replace or Keep Both when it clashes).
 struct AddVaultMenu: View {
     @Environment(AppStore.self) private var store
     @State private var creating = false
@@ -14,12 +14,21 @@ struct AddVaultMenu: View {
         Menu {
             Button("New Local Vault…", systemImage: "internaldrive") { creating = true }
                 .accessibilityIdentifier("newLocalVault")
-            if store.sync == nil, store.cloudAvailable {
+            // Not while a moved vault's iCloud copy remains: Delete iCloud Copy… comes first.
+            if store.sync == nil, store.cloudAvailable, !store.vaults.contains(where: \.hasICloudCopy) {
                 Button("Join iCloud Vault…", systemImage: "icloud.and.arrow.down") {
                     joining = store.beginICloudJoin()
                 }
                 .accessibilityIdentifier("joinICloudVault")
             }
+            ForEach(store.servers.filter { $0.resumed && !$0.needsSignIn }) { server in
+                Button("Vault from \(server.host)…", systemImage: "server.rack") {
+                    store.serverSignIn = ServerSignInRequest(purpose: .addVaultFrom(accountId: server.id))
+                }
+                .accessibilityIdentifier("addVaultFrom-\(server.host)")
+            }
+            Button("Server…", systemImage: "server.rack") { store.serverSignIn = ServerSignInRequest() }
+                .accessibilityIdentifier("addServerVault")
             Button("Restore Backup…", systemImage: "clock.arrow.circlepath") { picking = true }
                 .accessibilityIdentifier("restoreBackupAsVault")
         } label: {
@@ -150,8 +159,6 @@ struct RemoveVaultSheet: View {
     @Environment(\.dismiss) private var dismiss
     let vault: VaultStore
     @State private var typed = ""
-    @State private var exported: BackupDocument?
-    @State private var exporting = false
     @State private var error: String?
 
     private var check: RemovalCheck { vault.removalCheck }
@@ -160,7 +167,19 @@ struct RemoveVaultSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                if vault.isICloud {
+                if vault.isServer {
+                    let host = store.server(of: vault)?.host ?? "the server"
+                    if vault.gone {
+                        Text("This deletes \(vault.name) and everything in it from this device. \(host) no longer has it: export a backup first if you might need it.")
+                    } else {
+                        Text("\(vault.name) is removed from this device only. Its data stays on \(host), and you can add it again.")
+                        if let warning = check.warning {
+                            Text(warning)
+                                .foregroundStyle(.orange)
+                                .accessibilityIdentifier("removeVaultUnsent")
+                        }
+                    }
+                } else if vault.isICloud {
                     Text("\(vault.name) is removed from this device only. Its data stays in iCloud, and you can join it again.")
                     if let warning = check.warning {
                         Text(warning)
@@ -171,11 +190,8 @@ struct RemoveVaultSheet: View {
                     Text("This deletes \(vault.name) and everything in it from this device. Export a backup first if you might need it.")
                 }
                 if check.needsConfirmation {
-                    AsyncActionButton(title: "Export Backup…", identifier: "removeExportBackup",
-                                      disabled: vault.core == nil, error: $error) {
-                        exported = BackupDocument(url: try await store.exportBackup(vault: vault.id))
-                        exporting = true
-                    }
+                    ExportBackupButton(vault: vault.id, identifier: "removeExportBackup",
+                                       disabled: vault.core == nil, error: $error)
                     TextField("Type \(vault.name) to confirm", text: $typed)
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("removeVaultName")
@@ -199,12 +215,6 @@ struct RemoveVaultSheet: View {
                     .disabled(!confirmed)
                     .accessibilityIdentifier("removeVaultConfirm")
                 }
-            }
-            .fileExporter(
-                isPresented: $exporting, document: exported, contentType: .data,
-                defaultFilename: exported?.url.lastPathComponent
-            ) { result in
-                if case .failure(let failure) = result { error = presentableMessage(failure) }
             }
         }
         // A fresh count of what hasn't reached iCloud; it then follows the sync status.

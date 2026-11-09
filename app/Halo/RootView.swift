@@ -7,6 +7,7 @@ struct RootView: View {
     @State private var recoveryError: String?
 
     var body: some View {
+        @Bindable var store = store
         ZStack {
             switch store.phase {
             case .loading:
@@ -45,6 +46,9 @@ struct RootView: View {
             #endif
         }
         .task { await store.start() }
+        // Signing in may turn Welcome into the library underneath: the sheet stays up.
+        .sheet(item: $store.serverSignIn) { ServerSignInSheet(request: $0) }
+        .onOpenURL { store.open($0) }
         .onChange(of: scenePhase) { _, newPhase in store.scenePhaseChanged(newPhase) }
     }
 }

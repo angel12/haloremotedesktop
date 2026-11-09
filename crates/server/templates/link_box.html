@@ -1,0 +1,9 @@
+{% if let Some(link) = link %}
+<section class="notice">
+<p><strong>{{ link.title }}</strong> Send this link to {{ link.username }}. It works once{% if let Some(expires) = link.expires %} and expires {{ expires }}{% endif %}.</p>
+<div class="copy">
+<input type="text" readonly value="{{ link.url }}" aria-label="Invite link">
+<button type="button" class="secondary" data-copy="{{ link.url }}">Copy</button>
+</div>
+</section>
+{% endif %}

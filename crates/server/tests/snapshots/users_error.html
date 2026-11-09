@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Users · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users" class="active">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+<div class="error" role="alert">The server must keep at least one admin.</div>
+
+<h1>Users</h1>
+
+<section>
+<table>
+<thead><tr><th>Username</th><th>Status</th><th>Devices</th><th>Vaults</th><th>Created</th><th>Actions</th></tr></thead>
+<tbody>
+
+<tr id="user-00000001-0000-4000-8000-000000000001">
+<td>ada</td>
+<td>Invite pending</td>
+<td>0</td>
+<td>0</td>
+<td>2023-11-14 22:13 UTC</td>
+<td class="actions">
+
+<form method="post" action="/admin/users/00000001-0000-4000-8000-000000000001/invite" data-confirm="Clear ada&#39;s password and authenticator, sign out their devices and make a new invite link?"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Re-issue invite</button></form>
+
+<form method="post" action="/admin/users/00000001-0000-4000-8000-000000000001/disable" data-confirm="Disable ada? Their devices stop syncing at once."><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Disable</button></form>
+
+
+<form method="post" action="/admin/users/00000001-0000-4000-8000-000000000001/make-admin" data-confirm="Make ada an admin? Admins manage every user, device and vault."><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Make admin</button></form>
+
+<form method="post" action="/admin/users/00000001-0000-4000-8000-000000000001/sign-out" data-confirm="Sign ada out on all their devices?"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Sign out all devices</button></form>
+<a class="button small danger" href="/admin/users/00000001-0000-4000-8000-000000000001/delete">Delete</a>
+
+</td>
+</tr>
+
+<tr id="user-00000002-0000-4000-8000-000000000002">
+<td>bob&#34;&#60;script&#62;&#39;</td>
+<td>Disabled</td>
+<td>2</td>
+<td>1</td>
+<td>2023-11-15 08:00 UTC</td>
+<td class="actions">
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/invite" data-confirm="Clear bob&#34;&#60;script&#62;&#39;&#39;s password and authenticator, sign out their devices and make a new invite link?"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Re-issue invite</button></form>
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/enable"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Enable</button></form>
+
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/make-admin" data-confirm="Make bob&#34;&#60;script&#62;&#39; an admin? Admins manage every user, device and vault."><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Make admin</button></form>
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/sign-out" data-confirm="Sign bob&#34;&#60;script&#62;&#39; out on all their devices?"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Sign out all devices</button></form>
+<a class="button small danger" href="/admin/users/00000002-0000-4000-8000-000000000002/delete">Delete</a>
+
+</td>
+</tr>
+
+<tr id="user-00000003-0000-4000-8000-000000000003">
+<td>root <span class="badge">admin</span></td>
+<td>Active</td>
+<td>1</td>
+<td>3</td>
+<td>2023-11-14 22:00 UTC</td>
+<td class="actions">
+
+<form method="post" action="/admin/users/00000003-0000-4000-8000-000000000003/sign-out" data-confirm="Sign yourself out on all your devices? This admin session stays."><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Sign out all devices</button></form>
+<span class="muted">(you)</span>
+
+</td>
+</tr>
+
+</tbody>
+</table>
+</section>
+<section>
+<h2>Add a user</h2>
+<form method="post" action="/admin/users">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<label for="username">Username</label>
+<input id="username" name="username" type="text" value="has space" autocapitalize="none" required>
+<label class="inline"><input type="checkbox" name="admin" value="1"> Admin</label>
+<p class="muted">They get an invite link to choose their password and set up an authenticator.</p>
+<button type="submit">Add user</button>
+</form>
+</section>
+
+</main>
+</body>
+</html>

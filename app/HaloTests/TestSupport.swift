@@ -85,3 +85,60 @@ enum TestServer {
         return ok ? fd : -1
     }
 }
+
+/// `test-halo-server` (from `crates/server-testserver`) on 127.0.0.1:8787, with a TOTP code
+/// for its user on 8788. Each code works once: read the port again for every sign-in (it
+/// may wait up to 30 s for an unused code). Its data lives until it stops, so its user may
+/// already have a key pair: tests use one Halo passphrase throughout.
+enum TestHaloServer {
+    static let url = "http://127.0.0.1:8787"
+    static let username = "ada"
+    static let password = "halo-test-password"
+    static let passphrase = "halo server passphrase"
+
+    static var isRunning: Bool { TestServer.portOpen(8787) }
+
+    /// A code the server hasn't accepted yet.
+    static func code() -> String {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return "" }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(8788).bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard ok else { return "" }
+        var timeout = timeval(tv_sec: 40, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var out = Data()
+        var buffer = [UInt8](repeating: 0, count: 64)
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n <= 0 { break }
+            out.append(contentsOf: buffer[..<n])
+        }
+        return String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Signs `store` in and unlocks the key pair, setting it up when this server's user has
+    /// none yet (or unlocking it when another device finished first).
+    @MainActor
+    static func signIn(_ store: AppStore) async throws -> ServerStore {
+        let totp = await Task.detached { code() }.value
+        let (server, hasKeyPair) = try await store.signInToServer(
+            url: url, username: username, password: password, totp: totp)
+        if !hasKeyPair {
+            do {
+                _ = try await store.setUpKeyPair(server, passphrase: passphrase)
+                return server
+            } catch let error as HaloError where error.kind == .keyPairExists {}
+        }
+        try await store.unlockKeyPair(server, secret: passphrase, isRecoveryKey: false)
+        return server
+    }
+}

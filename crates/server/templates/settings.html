@@ -1,0 +1,34 @@
+{% extends "admin.html" %}
+{% block title %}Server settings{% endblock %}
+{% block content %}
+<h1>Server settings</h1>
+<section>
+<h2>Sessions</h2>
+<form method="post" action="/admin/settings/sessions">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<label for="access_ttl_minutes">Re-check interval (minutes)</label>
+<input class="short" id="access_ttl_minutes" name="access_ttl_minutes" type="number" min="5" max="1440" value="{{ access_ttl_minutes }}" required>
+<p class="muted">How often devices check that they are still allowed in: 5 minutes to 24 hours. Default 60.</p>
+<label for="idle_limit_days">Sign out devices idle for (days)</label>
+<input class="short" id="idle_limit_days" name="idle_limit_days" type="number" min="1" max="3650" value="{{ idle_limit_days }}">
+<p class="muted">Leave empty for never. Default 30.</p>
+<label for="passphrase_every_days">Ask for the Halo passphrase every (days)</label>
+<input class="short" id="passphrase_every_days" name="passphrase_every_days" type="number" min="1" max="365" value="{{ passphrase_every_days }}">
+<p class="muted">Leave empty for off (the default). The app asks for the passphrase again after this many days.</p>
+<button type="submit">Save</button>
+</form>
+</section>
+<section>
+<h2>Backups</h2>
+{% if let Some(backup) = backup %}
+<p>Last backup: <code>{{ backup.name }}</code>, {{ backup.size }}, {{ backup.when }}.</p>
+{% else %}
+<p>No backup yet.</p>
+{% endif %}
+<p class="muted">A backup is written to <code>backups/</code> in the data folder every night at {{ backup_hour }}:00 server time; the newest {{ backup_keep }} are kept.</p>
+<form method="post" action="/admin/settings/backup">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<button type="submit">Back up now</button>
+</form>
+</section>
+{% endblock %}

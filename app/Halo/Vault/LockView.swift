@@ -69,6 +69,16 @@ struct LockView: View {
                     .foregroundStyle(.red)
                     .multilineTextAlignment(.center)
             }
+            // A signed-out server's vaults stay locked until it's signed in to again.
+            ForEach(store.servers.filter(\.isSignedOut)) { server in
+                VStack(spacing: 4) {
+                    Text("Signed out of \(server.host)").font(.callout).foregroundStyle(.secondary)
+                    Button("Sign In Again…") {
+                        store.serverSignIn = ServerSignInRequest(purpose: .signInAgain(accountId: server.id))
+                    }
+                    .accessibilityIdentifier("lockSignInAgain-\(server.host)")
+                }
+            }
         }
         .padding(32)
         .frame(maxWidth: 520)

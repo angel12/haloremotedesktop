@@ -38,6 +38,8 @@ struct WelcomeView: View {
                 Button("Create vault") { creating = .local }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("createVault")
+                Button("Sign in to a server") { store.serverSignIn = ServerSignInRequest() }
+                    .accessibilityIdentifier("signInToServer")
                 RestoreBackupButton(error: $restoreError)
                 if let restoreError { Text(restoreError).foregroundStyle(.red) }
                 if let message = store.message { Text(message).foregroundStyle(.red) }

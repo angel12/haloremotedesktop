@@ -1,0 +1,11 @@
+{% extends "public.html" %}
+{% block title %}You're all set{% endblock %}
+{% block content %}
+<h1>You're all set</h1>
+<p>Sign in from the Halo app with these details and your authenticator. The code you just entered is used up, so sign in with the next one it shows.</p>
+<section>
+<p>Server: <code>{{ server }}</code></p>
+<p>Username: <code>{{ username }}</code></p>
+<p><a class="button" href="halo://server?url={{ server|urlencode_strict }}&amp;user={{ username|urlencode_strict }}">Open in Halo</a></p>
+</section>
+{% endblock %}

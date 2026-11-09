@@ -17,6 +17,13 @@ mod pikvm;
 mod proxmox;
 mod rdp;
 mod registry;
+mod server_account;
+#[cfg(test)]
+mod server_e2e;
+mod server_move;
+#[cfg(test)]
+mod server_testing;
+mod server_vault;
 mod session;
 mod sync;
 #[cfg(test)]
@@ -42,6 +49,11 @@ pub use keys::SshPublicKeyInfo;
 pub use pikvm::pikvm_untypable_characters;
 pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, ServerCertificate};
 pub use registry::{BackupAdd, VaultEntry, VaultKind, VaultRegistry};
+pub use server_account::{
+    server_invite_info, KeyPairSetup, ServerAccount, ServerAccountInfo, ServerAccountListener,
+    ServerInvite, ServerSignIn, ServerSignedIn, ServerStatus, ServerVaultInfo,
+};
+pub use server_move::ServerMoveProgress;
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,

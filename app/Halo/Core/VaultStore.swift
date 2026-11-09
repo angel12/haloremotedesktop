@@ -8,6 +8,9 @@ enum RemovalCheck: Equatable {
     /// The iCloud vault, with the changes made here that haven't reached iCloud yet
     /// (nil when Halo can't tell). Its other data stays in iCloud.
     case iCloud(unsent: Int?)
+    /// A server vault: the server keeps it, unless the server deleted it (`gone`), but not
+    /// the changes made here that haven't reached it yet (nil when Halo can't tell).
+    case server(host: String, gone: Bool, unsent: Int?)
 
     /// Removing deletes something only this device has: the sheet offers Export Backup…
     /// and asks for the vault's name to be typed.
@@ -15,17 +18,29 @@ enum RemovalCheck: Equatable {
         switch self {
         case .local: true
         case .iCloud(let unsent): unsent != 0
+        case .server(_, let gone, let unsent): gone || unsent != 0
         }
     }
 
-    /// For the iCloud vault, what removing would lose.
+    /// For the iCloud vault and server vaults, what removing would lose. A server vault the
+    /// server deleted says so itself.
     var warning: String? {
         switch self {
-        case .local, .iCloud(0): nil
-        case .iCloud(nil):
-            "Halo can't tell whether the changes made on this device reached iCloud. Removing deletes any that haven't."
-        case .iCloud(1): "1 change made on this device hasn't reached iCloud yet. Removing deletes it."
-        case .iCloud(let count?): "\(count) changes made on this device haven't reached iCloud yet. Removing deletes them."
+        case .local: nil
+        case .iCloud(let unsent): Self.unsentWarning(unsent, reaching: "iCloud")
+        case .server(_, true, _): nil
+        case .server(let host, false, let unsent): Self.unsentWarning(unsent, reaching: host)
+        }
+    }
+
+    /// "*n* changes made on this device haven't reached *place* yet…"; nil for none.
+    static func unsentWarning(_ unsent: Int?, reaching place: String) -> String? {
+        switch unsent {
+        case 0: nil
+        case nil:
+            "Halo can't tell whether the changes made on this device reached \(place). Removing deletes any that haven't."
+        case 1: "1 change made on this device hasn't reached \(place) yet. Removing deletes it."
+        case let count?: "\(count) changes made on this device haven't reached \(place) yet. Removing deletes them."
         }
     }
 }
@@ -39,7 +54,9 @@ enum VaultPhase: Equatable {
 }
 
 /// One vault: its core, its Keychain item, its library while unlocked and, for the
-/// iCloud vault, its sync. Owned by `AppStore`; slow Rust calls run in detached tasks.
+/// iCloud vault, its sync. A server vault syncs in Rust (its `ServerStore` reports the
+/// status) and opens from its grant with the account's key pair. Owned by `AppStore`;
+/// slow Rust calls run in detached tasks.
 @MainActor
 @Observable
 final class VaultStore: Identifiable {
@@ -59,6 +76,12 @@ final class VaultStore: Identifiable {
     private(set) var status = CoreStatus(quarantined: 0, unreadable: 0, newerSchema: 0)
     /// A notice for this vault's own section (a failed unlock, a restore).
     var message: String?
+    /// A server vault the server deleted, or whose access was removed: its sync stopped and
+    /// the local copy waits to be exported and removed (server spec §5.3).
+    var gone = false
+    /// A vault moved to a server from this device whose iCloud zone is still there
+    /// (Delete iCloud Copy… offers to remove it).
+    private(set) var hasICloudCopy = false
 
     /// Nil when the database couldn't be opened (`phase` is `.failed`).
     @ObservationIgnored private(set) var core: HaloCore?
@@ -73,6 +96,9 @@ final class VaultStore: Identifiable {
     @ObservationIgnored var onPhaseChange: (() -> Void)?
     /// Called with each new library (the app restores tabs into it).
     @ObservationIgnored var onLibrary: ((LibraryStore) -> Void)?
+    /// Called after the vault's own record changed (a server vault's name arrives with its
+    /// first pull).
+    @ObservationIgnored var onVaultChange: (() -> Void)?
     @ObservationIgnored private let workspace: Workspace
 
     init(entry: VaultEntry, registry: VaultRegistry, keyStore: VaultKeyStore, dataDir: URL?,
@@ -106,6 +132,9 @@ final class VaultStore: Identifiable {
 
     var name: String { entry.name }
     var isICloud: Bool { entry.kind == .icloud }
+    var isServer: Bool { entry.isServer }
+    /// A server vault's account.
+    var serverAccountId: String? { entry.serverAccountId }
 
     static func phase(of core: HaloCore) -> VaultPhase {
         switch core.state() {
@@ -124,6 +153,14 @@ final class VaultStore: Identifiable {
     }
 
     func updateEntry(_ entry: VaultEntry) { self.entry = entry }
+
+    /// A vault Rust handed over already unlocked (a new or attached server vault): `phase`
+    /// was set in `init`, which runs no observer, so its library is made here.
+    func openLibraryIfUnlocked() {
+        guard phase == .unlocked, library == nil else { return }
+        syncLibrary()
+        onPhaseChange?()
+    }
 
     // MARK: Creating, unlocking, locking
 
@@ -176,6 +213,16 @@ final class VaultStore: Identifiable {
         return saved
     }
 
+    /// A server vault: opens the grant cached in its database with the account's key
+    /// pair (works offline). Nothing is kept in the Keychain for the vault itself.
+    func unlock(fromGrantOf account: ServerAccount) async throws {
+        guard core != nil else { throw Self.noCore }
+        let id = id
+        _ = try await Task.detached { try account.unlockVault(entryId: id) }.value
+        refreshPhase()
+        snapshotIfDue()
+    }
+
     func lock() {
         core?.lock()
         refreshPhase()
@@ -218,6 +265,25 @@ final class VaultStore: Identifiable {
         return url
     }
 
+    /// A server vault has no passphrase or Recovery Key of its own: its backup needs a
+    /// passphrase chosen for it (`exportBackup(passphrase:)`), or it would open nowhere.
+    var backupNeedsPassphrase: Bool {
+        guard let core else { return false }
+        return (try? core.backupNeedsPassphrase()) ?? false
+    }
+
+    /// Exports a vault that `backupNeedsPassphrase` (unlocked): the copy also opens with
+    /// `passphrase` and the returned Recovery Key, shown once. This vault is unchanged.
+    func exportBackup(passphrase: String) async throws -> (url: URL, recoveryCode: String) {
+        guard let core else { throw Self.noCore }
+        let day = Date.now.formatted(.iso8601.year().month().day())
+        let url = FileManager.default.temporaryDirectory.appending(path: Self.backupFileName(vaultName: entry.name, day: day))
+        let code = try await Task.detached {
+            try core.exportBackupWithPassphrase(path: url.path(percentEncoded: false), passphrase: passphrase)
+        }.value
+        return (url, code)
+    }
+
     /// "<vault> Backup <day>.halobackup", with characters a file name can't hold (a path
     /// separator, ":" or a control character) replaced by "-". A name of only dots, which
     /// would read as a folder or hide the file, becomes "Vault".
@@ -233,7 +299,16 @@ final class VaultStore: Identifiable {
     /// What removing this vault from the device would lose. Reads the sync status as last
     /// refreshed (`sync?.refresh()` first for a fresh count). With sync off nothing is
     /// queued, so what this device has may not be in iCloud: that counts as unknown.
+    /// A server vault's changes not yet pushed (nil when Halo can't tell).
+    var unsentToServer: Int? {
+        guard isServer, let core, let status = try? core.sync().status() else { return nil }
+        return Int(status.pending)
+    }
+
     var removalCheck: RemovalCheck {
+        if case .server(let url, _) = entry.kind {
+            return .server(host: URL(string: url)?.host() ?? url, gone: gone, unsent: unsentToServer)
+        }
         guard isICloud else { return .local }
         guard let status = sync?.status, status.phase != .off else { return .iCloud(unsent: nil) }
         return .iCloud(unsent: Int(status.pending))
@@ -275,6 +350,7 @@ final class VaultStore: Identifiable {
         guard let core else { return }
         do { status = try core.status() }
         catch { phase = .failed(presentableMessage(error)) }
+        hasICloudCopy = isServer && ((try? core.hasIcloudCopy()) ?? false)
     }
 
     // MARK: Private
@@ -296,6 +372,7 @@ final class VaultStore: Identifiable {
         if change.vault {
             sync?.refresh()
             refreshPhase()
+            onVaultChange?()
         }
     }
 

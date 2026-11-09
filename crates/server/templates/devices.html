@@ -1,0 +1,33 @@
+{% extends "admin.html" %}
+{% block title %}Devices{% endblock %}
+{% block content %}
+<h1>Devices</h1>
+<section>
+{% if rows.is_empty() %}
+<p class="muted">No device has signed in yet.</p>
+{% else %}
+<table>
+<thead><tr><th>User</th><th>Name</th><th>Platform</th><th>Created</th><th>Last seen</th><th>Last IP</th><th>Actions</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr id="device-{{ row.id }}">
+<td>{{ row.username }}</td>
+<td>{{ row.name }}</td>
+<td>{{ row.platform }}</td>
+<td>{{ row.created }}</td>
+<td>{{ row.last_seen }}</td>
+<td>{{ row.last_ip }}</td>
+<td class="actions">
+{% if let Some(revoked) = row.revoked %}
+<span class="muted">Revoked {{ revoked }}</span>
+{% else %}
+<form method="post" action="/admin/devices/{{ row.id }}/revoke" data-confirm="Sign out {{ row.username }}&#39;s {{ row.name }}?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small danger" type="submit">Revoke</button></form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,570 @@
+//! Sync for one server (spec 2026-11-08 §5.2): one `/stream` WebSocket for
+//! all of the user's vaults, reconnecting with backoff (1 s doubling to
+//! 5 min) and polling every 60 s while it is down, and per vault a worker
+//! that pulls on pokes and pushes after 1 s without local edits.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use halo_server_api::{ApiVersion, ErrorCode, SignOutReason, StreamAuth, StreamEvent};
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep_until, timeout, Instant};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+
+use crate::loops::{pull, push, SyncError};
+use crate::transport::connect;
+use crate::{ClientError, Engine, Session};
+
+/// The waits the driver uses. [`Timing::default`] is the spec's; tests shorten them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// A local edit is pushed after this long without another one.
+    pub push_quiet: Duration,
+    /// While the stream is down, every vault pulls this often.
+    pub poll_interval: Duration,
+    /// First reconnect delay; doubles after each failure.
+    pub backoff_initial: Duration,
+    pub backoff_max: Duration,
+    /// How long the server gets to accept the stream's token.
+    pub ready_timeout: Duration,
+    /// A stream that delivers nothing (not even the server's 30 s pings) for
+    /// this long is dead: reconnect.
+    pub stream_idle: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            push_quiet: Duration::from_secs(1),
+            poll_interval: Duration::from_secs(60),
+            backoff_initial: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(300),
+            ready_timeout: Duration::from_secs(10),
+            stream_idle: Duration::from_secs(75),
+        }
+    }
+}
+
+/// What the app shows for a server or one of its vaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncState {
+    Synced,
+    Syncing,
+    /// "Can't reach `<host>`": edits queue and go out later.
+    Offline {
+        host: String,
+    },
+    /// "Sign in again": the session was refused; queued edits are kept.
+    SignedOut,
+    /// "Update Halo to keep syncing": the server speaks a newer major API.
+    UpdateRequired {
+        server: ApiVersion,
+    },
+    /// A local problem that keeps sync from working (the rotated sign-in
+    /// couldn't be saved to the Keychain); retried, `message` is for the user.
+    Error {
+        message: String,
+    },
+}
+
+/// Receives state changes, on the sync runtime. Implementations must not block.
+pub trait SyncObserver: Send + Sync {
+    /// The server-wide state (the stream, sign-in, the API version) changed.
+    fn server_state(&self, state: SyncState);
+    fn vault_state(&self, vault: Uuid, state: SyncState);
+    /// The vault was deleted on the server or access to it was removed. Its
+    /// worker has stopped; the local copy is untouched.
+    fn vault_gone(&self, vault: Uuid);
+}
+
+struct Worker {
+    engine: Arc<dyn Engine>,
+    pull: Arc<Notify>,
+    push: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+struct Shared {
+    session: Arc<Session>,
+    observer: Arc<dyn SyncObserver>,
+    timing: Timing,
+    runtime: Handle,
+    host: String,
+    workers: Mutex<HashMap<Uuid, Worker>>,
+    /// Signed out or update required: no more network calls.
+    halted: Mutex<Option<SyncState>>,
+    server_state: Mutex<SyncState>,
+    vault_states: Mutex<HashMap<Uuid, SyncState>>,
+    /// Vaults reported gone: later pokes for them are ignored.
+    gone: Mutex<Vec<Uuid>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    fn halted(&self) -> Option<SyncState> {
+        lock(&self.halted).clone()
+    }
+
+    fn set_server_state(&self, state: SyncState) {
+        let changed = {
+            let mut current = lock(&self.server_state);
+            let changed = *current != state;
+            *current = state.clone();
+            changed
+        };
+        if changed {
+            self.observer.server_state(state);
+        }
+    }
+
+    fn set_vault_state(&self, vault: Uuid, state: SyncState) {
+        let changed = lock(&self.vault_states).insert(vault, state.clone()) != Some(state.clone());
+        if changed {
+            self.observer.vault_state(vault, state);
+        }
+    }
+
+    /// Stops all network work: the session was refused or the API is too new.
+    fn halt(&self, state: SyncState) {
+        {
+            let mut halted = lock(&self.halted);
+            if halted.is_some() {
+                return;
+            }
+            *halted = Some(state.clone());
+        }
+        self.set_server_state(state.clone());
+        let vaults: Vec<Uuid> = lock(&self.workers).keys().copied().collect();
+        for vault in vaults {
+            self.set_vault_state(vault, state.clone());
+        }
+    }
+
+    fn pull_all(&self) {
+        for w in lock(&self.workers).values() {
+            w.pull.notify_one();
+        }
+    }
+
+    fn poke(&self, vault: Uuid) {
+        if lock(&self.gone).contains(&vault) {
+            return;
+        }
+        if let Some(w) = lock(&self.workers).get(&vault) {
+            w.pull.notify_one();
+        }
+    }
+
+    fn gone(&self, vault: Uuid) {
+        {
+            let mut gone = lock(&self.gone);
+            if gone.contains(&vault) {
+                return;
+            }
+            gone.push(vault);
+        }
+        if let Some(w) = lock(&self.workers).remove(&vault) {
+            w.task.abort();
+        }
+        lock(&self.vault_states).remove(&vault);
+        self.observer.vault_gone(vault);
+    }
+
+    /// Maps a failed pull or push onto the vault's (and server's) state.
+    fn failed(&self, vault: Uuid, e: SyncError) {
+        match e {
+            SyncError::VaultGone => self.gone(vault),
+            SyncError::Client(ClientError::SignedOut(_)) => self.halt(SyncState::SignedOut),
+            SyncError::Client(ClientError::UpdateRequired(server)) => {
+                self.halt(SyncState::UpdateRequired { server })
+            }
+            SyncError::Client(ClientError::Unreachable(_) | ClientError::Certificate(_)) => self
+                .set_vault_state(
+                    vault,
+                    SyncState::Offline {
+                        host: self.host.clone(),
+                    },
+                ),
+            SyncError::Client(ClientError::Persist(_)) => {
+                let state = SyncState::Error {
+                    message: "Halo couldn't save the server sign-in on this device.".into(),
+                };
+                self.set_server_state(state.clone());
+                self.set_vault_state(vault, state);
+            }
+            // A server error or a local storage problem: retried with backoff;
+            // the last state stands.
+            SyncError::Client(_) | SyncError::Engine(_) => {}
+        }
+    }
+
+    /// Pulls (optionally) and pushes; true when it worked or there is no
+    /// point retrying (halted, gone).
+    async fn sync_vault(&self, vault: Uuid, engine: &dyn Engine, pulling: bool) -> bool {
+        if self.halted().is_some() {
+            return true;
+        }
+        self.set_vault_state(vault, SyncState::Syncing);
+        let result = async {
+            if pulling {
+                pull(&self.session, vault, engine).await?;
+            }
+            push(&self.session, vault, engine).await?;
+            Ok::<(), SyncError>(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.set_vault_state(vault, SyncState::Synced);
+                true
+            }
+            Err(e) => {
+                self.failed(vault, e);
+                self.halted().is_some() || lock(&self.gone).contains(&vault)
+            }
+        }
+    }
+}
+
+/// Runs one vault: a pull (then push) on every poke, a push after edits
+/// settle, and after a failure another try with backoff (even while the
+/// stream is up and no poke comes).
+async fn vault_worker(
+    shared: Arc<Shared>,
+    vault: Uuid,
+    engine: Arc<dyn Engine>,
+    pull_signal: Arc<Notify>,
+    push_signal: Arc<Notify>,
+) {
+    let timing = shared.timing;
+    let mut retry: Option<Duration> = None;
+    loop {
+        let wait = retry.unwrap_or(Duration::from_secs(86_400));
+        let ok = tokio::select! {
+            // Pulls first: a push never goes out on a base older than a poke.
+            biased;
+            _ = pull_signal.notified() => {
+                shared.sync_vault(vault, engine.as_ref(), true).await
+            }
+            _ = push_signal.notified() => {
+                // Wait for a quiet period: each new edit restarts it.
+                while timeout(timing.push_quiet, push_signal.notified()).await.is_ok() {}
+                shared.sync_vault(vault, engine.as_ref(), false).await
+            }
+            _ = tokio::time::sleep(wait), if retry.is_some() => {
+                shared.sync_vault(vault, engine.as_ref(), true).await
+            }
+        };
+        retry = if ok {
+            None
+        } else {
+            Some(match retry {
+                None => timing.backoff_initial,
+                Some(d) => (d * 2).min(timing.backoff_max),
+            })
+        };
+    }
+}
+
+/// Why a stream session ended.
+enum StreamEnd {
+    /// Dropped or failed: reconnect after the backoff.
+    Lost,
+    /// The access token was refused: refresh and reconnect at once.
+    TokenRefused,
+    /// Signed out or update required: stop.
+    Halted,
+}
+
+async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
+    let access = match shared.session.access().await {
+        Ok(a) => a,
+        Err(ClientError::SignedOut(_)) => {
+            shared.halt(SyncState::SignedOut);
+            return StreamEnd::Halted;
+        }
+        Err(ClientError::UpdateRequired(server)) => {
+            shared.halt(SyncState::UpdateRequired { server });
+            return StreamEnd::Halted;
+        }
+        Err(_) => return StreamEnd::Lost,
+    };
+    let url = shared.session.api().url().clone();
+    let Ok(io) = connect(&url, shared.timing.ready_timeout).await else {
+        return StreamEnd::Lost;
+    };
+    let Ok(request) = url.stream_url().into_client_request() else {
+        return StreamEnd::Lost;
+    };
+    let handshake = timeout(
+        shared.timing.ready_timeout,
+        tokio_tungstenite::client_async(request, io),
+    )
+    .await;
+    let mut ws = match handshake {
+        Ok(Ok((ws, response))) => {
+            let server = response
+                .headers()
+                .get(halo_server_api::API_VERSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<ApiVersion>().ok());
+            if let Some(server) = server {
+                if !halo_server_api::API_VERSION.is_compatible_with(server) {
+                    shared.halt(SyncState::UpdateRequired { server });
+                    return StreamEnd::Halted;
+                }
+            }
+            ws
+        }
+        _ => return StreamEnd::Lost,
+    };
+    let auth = StreamAuth {
+        access: access.to_string(),
+    };
+    let Ok(text) = serde_json::to_string(&auth) else {
+        return StreamEnd::Lost;
+    };
+    if ws.send(Message::text(text)).await.is_err() {
+        return StreamEnd::Lost;
+    }
+    let mut ready = false;
+    let deadline = Instant::now() + shared.timing.ready_timeout;
+    loop {
+        // Even the server's pings count: silence this long means a dead socket.
+        let until = if ready {
+            Instant::now() + shared.timing.stream_idle
+        } else {
+            deadline
+        };
+        let next = match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(next) => next,
+            Err(_) => return StreamEnd::Lost,
+        };
+        let text = match next {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return StreamEnd::Lost,
+            Some(Ok(_)) => continue,
+        };
+        let Ok(event) = serde_json::from_str::<StreamEvent>(text.as_str()) else {
+            continue;
+        };
+        match event {
+            StreamEvent::Ready { .. } => {
+                ready = true;
+                *connected = true;
+                shared.set_server_state(SyncState::Synced);
+                // Catch up on anything missed while disconnected.
+                shared.pull_all();
+            }
+            StreamEvent::Changed { changed, .. } => shared.poke(changed),
+            StreamEvent::VaultGone { vault_gone } => shared.gone(vault_gone),
+            StreamEvent::SignedOut { signed_out } => {
+                if signed_out == SignOutReason::InvalidToken {
+                    // The access token expired (or was never accepted): renew it.
+                    return match shared.session.refresh_after(&access).await {
+                        Ok(_) => StreamEnd::TokenRefused,
+                        Err(ClientError::SignedOut(_)) => {
+                            shared.halt(SyncState::SignedOut);
+                            StreamEnd::Halted
+                        }
+                        Err(_) => StreamEnd::Lost,
+                    };
+                }
+                let code = match signed_out {
+                    SignOutReason::Disabled => ErrorCode::UserDisabled,
+                    _ => ErrorCode::DeviceRevoked,
+                };
+                shared.session.mark_signed_out(Some(code)).await;
+                shared.halt(SyncState::SignedOut);
+                return StreamEnd::Halted;
+            }
+        }
+    }
+}
+
+/// Keeps the stream up; while it is down, polls every vault and retries
+/// with exponential backoff.
+async fn stream_loop(shared: Arc<Shared>) {
+    let timing = shared.timing;
+    let mut backoff = timing.backoff_initial;
+    let mut refused_in_a_row = 0;
+    loop {
+        if shared.halted().is_some() {
+            return;
+        }
+        let mut connected = false;
+        let end = stream_session(&shared, &mut connected).await;
+        if connected {
+            // A session that got going resets both counters.
+            backoff = timing.backoff_initial;
+            refused_in_a_row = 0;
+        }
+        match end {
+            StreamEnd::Halted => return,
+            StreamEnd::TokenRefused if refused_in_a_row < 3 => {
+                refused_in_a_row += 1;
+                continue;
+            }
+            StreamEnd::TokenRefused | StreamEnd::Lost => {}
+        }
+        if shared.halted().is_some() {
+            return;
+        }
+        shared.set_server_state(SyncState::Offline {
+            host: shared.host.clone(),
+        });
+        // Down: poll on schedule until the next reconnect attempt.
+        let reconnect_at = Instant::now() + backoff;
+        let mut next_poll = Instant::now();
+        while next_poll < reconnect_at {
+            sleep_until(next_poll).await;
+            shared.pull_all();
+            next_poll += timing.poll_interval;
+        }
+        sleep_until(reconnect_at).await;
+        backoff = (backoff * 2).min(timing.backoff_max);
+    }
+}
+
+/// Sync for one server and the vaults added to it. Dropping it (or
+/// [`ServerSync::stop`]) stops every task.
+pub struct ServerSync {
+    shared: Arc<Shared>,
+    stream: JoinHandle<()>,
+}
+
+impl ServerSync {
+    /// Starts the stream on `runtime`. Vaults sync once added.
+    pub fn start(
+        runtime: &Handle,
+        session: Arc<Session>,
+        observer: Arc<dyn SyncObserver>,
+        timing: Timing,
+    ) -> ServerSync {
+        let host = session.api().url().host().to_owned();
+        let shared = Arc::new(Shared {
+            session,
+            observer,
+            timing,
+            runtime: runtime.clone(),
+            host,
+            workers: Mutex::new(HashMap::new()),
+            halted: Mutex::new(None),
+            server_state: Mutex::new(SyncState::Syncing),
+            vault_states: Mutex::new(HashMap::new()),
+            gone: Mutex::new(Vec::new()),
+        });
+        let stream = runtime.spawn(stream_loop(shared.clone()));
+        ServerSync { shared, stream }
+    }
+
+    pub fn session(&self) -> &Arc<Session> {
+        &self.shared.session
+    }
+
+    /// Starts syncing `vault` through `engine`: a pull and push right away.
+    /// Adding a vault again replaces its engine.
+    pub fn add_vault(&self, vault: Uuid, engine: Arc<dyn Engine>) {
+        lock(&self.shared.gone).retain(|v| *v != vault);
+        let pull = Arc::new(Notify::new());
+        let push = Arc::new(Notify::new());
+        let task = self.shared.runtime.spawn(vault_worker(
+            self.shared.clone(),
+            vault,
+            engine.clone(),
+            pull.clone(),
+            push.clone(),
+        ));
+        pull.notify_one();
+        if let Some(old) = lock(&self.shared.workers).insert(
+            vault,
+            Worker {
+                engine,
+                pull,
+                push,
+                task,
+            },
+        ) {
+            old.task.abort();
+        }
+    }
+
+    /// Stops syncing `vault` (the local copy and its sync state stay).
+    pub fn remove_vault(&self, vault: Uuid) {
+        if let Some(w) = lock(&self.shared.workers).remove(&vault) {
+            w.task.abort();
+        }
+        lock(&self.shared.vault_states).remove(&vault);
+    }
+
+    pub fn vaults(&self) -> Vec<Uuid> {
+        lock(&self.shared.workers).keys().copied().collect()
+    }
+
+    /// The engine syncing `vault`, if it is added.
+    pub fn engine(&self, vault: Uuid) -> Option<Arc<dyn Engine>> {
+        lock(&self.shared.workers)
+            .get(&vault)
+            .map(|w| w.engine.clone())
+    }
+
+    /// The vault's outbox changed: push once edits settle.
+    pub fn local_change(&self, vault: Uuid) {
+        if let Some(w) = lock(&self.shared.workers).get(&vault) {
+            w.push.notify_one();
+        }
+    }
+
+    /// Pull and push now (`None`: every vault).
+    pub fn sync_now(&self, vault: Option<Uuid>) {
+        match vault {
+            Some(v) => self.shared.poke(v),
+            None => self.shared.pull_all(),
+        }
+    }
+
+    pub fn state(&self) -> SyncState {
+        lock(&self.shared.server_state).clone()
+    }
+
+    /// The vault's state; `None` when it isn't added.
+    pub fn vault_state(&self, vault: Uuid) -> Option<SyncState> {
+        if !lock(&self.shared.workers).contains_key(&vault) {
+            return None;
+        }
+        Some(
+            lock(&self.shared.vault_states)
+                .get(&vault)
+                .cloned()
+                .unwrap_or(SyncState::Syncing),
+        )
+    }
+
+    /// Signed out or update required: nothing syncs until a new `ServerSync`.
+    pub fn halted(&self) -> Option<SyncState> {
+        self.shared.halted()
+    }
+
+    /// Stops the stream and every vault worker.
+    pub fn stop(&self) {
+        self.stream.abort();
+        for (_, w) in lock(&self.shared.workers).drain() {
+            w.task.abort();
+        }
+    }
+}
+
+impl Drop for ServerSync {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

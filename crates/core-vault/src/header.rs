@@ -58,7 +58,7 @@ impl KdfParams {
     }
 
     /// Rejects parameters that are invalid or weaker than [`Self::MIN_CREATE`].
-    fn check_create(&self) -> Result<(), VaultError> {
+    pub(crate) fn check_create(&self) -> Result<(), VaultError> {
         self.validate()?;
         let min = Self::MIN_CREATE;
         if self.is_test_params()
@@ -110,7 +110,7 @@ pub struct NewVault {
     pub recovery_key: RecoveryKey,
 }
 
-fn random_salt() -> [u8; 16] {
+pub(crate) fn random_salt() -> [u8; 16] {
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
     salt
@@ -118,14 +118,14 @@ fn random_salt() -> [u8; 16] {
 
 /// NFC-normalizes a passphrase so visually identical input from different
 /// keyboards or platforms derives the same key.
-fn normalize(passphrase: &str) -> Zeroizing<String> {
+pub(crate) fn normalize(passphrase: &str) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::with_capacity(passphrase.len()));
     out.extend(passphrase.nfc());
     out
 }
 
 /// Normalizes a passphrase that is about to be set, rejecting an empty one.
-fn normalize_new(passphrase: &str) -> Result<Zeroizing<String>, VaultError> {
+pub(crate) fn normalize_new(passphrase: &str) -> Result<Zeroizing<String>, VaultError> {
     let normalized = normalize(passphrase);
     if normalized.is_empty() {
         Err(VaultError::EmptyPassphrase)
@@ -134,7 +134,11 @@ fn normalize_new(passphrase: &str) -> Result<Zeroizing<String>, VaultError> {
     }
 }
 
-fn derive_kek(secret: &[u8], salt: &[u8; 16], kdf: KdfParams) -> Result<VaultKey, VaultError> {
+pub(crate) fn derive_kek(
+    secret: &[u8],
+    salt: &[u8; 16],
+    kdf: KdfParams,
+) -> Result<VaultKey, VaultError> {
     kdf.validate()?;
     let params = Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
         .map_err(|e| VaultError::Kdf(e.to_string()))?;
@@ -211,6 +215,60 @@ pub fn create_vault_with_id(
 }
 
 impl VaultHeader {
+    /// A device-local header for a server vault (spec 2026-11-08 §5.2): no
+    /// passphrase or Recovery Key wraps, because the vault key comes from the
+    /// user's grant. It keeps the key check, so a key opened from a grant is
+    /// verified like a saved one before the vault unlocks. Never synced.
+    pub fn for_server_vault(vault_id: Uuid, key: &VaultKey) -> Result<VaultHeader, VaultError> {
+        let mut header = VaultHeader {
+            version: HEADER_VERSION,
+            vault_id,
+            key_id: FIRST_KEY_ID,
+            passphrase_kdf: KdfParams::DEFAULT,
+            recovery_kdf: KdfParams::DEFAULT,
+            passphrase_salt: [0; 16],
+            recovery_salt: [0; 16],
+            wrapped_by_passphrase: Vec::new(),
+            wrapped_by_recovery: Vec::new(),
+            key_check: Vec::new(),
+        };
+        header.seal_check(key)?;
+        Ok(header)
+    }
+
+    /// False for [`Self::for_server_vault`] headers: no passphrase or Recovery
+    /// Key opens them.
+    pub fn has_secret_wraps(&self) -> bool {
+        !self.wrapped_by_passphrase.is_empty() || !self.wrapped_by_recovery.is_empty()
+    }
+
+    /// A copy of this header that `passphrase` and a new Recovery Key also
+    /// open, for exporting a server vault (whose header has neither) as a
+    /// backup that opens without the server. `key` must be this vault's key;
+    /// the vault id, key id and records are unchanged.
+    pub fn with_secret_wraps(
+        &self,
+        key: &VaultKey,
+        passphrase: &str,
+        kdf: KdfParams,
+    ) -> Result<(VaultHeader, RecoveryKey), VaultError> {
+        let passphrase = normalize_new(passphrase)?;
+        kdf.check_create()?;
+        self.verify_key(key)?;
+        let recovery_key = RecoveryKey::generate();
+        let mut next = self.clone();
+        next.passphrase_kdf = kdf;
+        next.recovery_kdf = kdf;
+        next.passphrase_salt = random_salt();
+        next.recovery_salt = random_salt();
+        let pkek = derive_kek(passphrase.as_bytes(), &next.passphrase_salt, kdf)?;
+        let rkek = derive_kek(recovery_key.as_bytes(), &next.recovery_salt, kdf)?;
+        next.wrapped_by_passphrase = wrap(&pkek, next.vault_id, RT_WRAP_PASSPHRASE, key)?;
+        next.wrapped_by_recovery = wrap(&rkek, next.vault_id, RT_WRAP_RECOVERY, key)?;
+        next.seal_check(key)?;
+        Ok((next, recovery_key))
+    }
+
     /// SHA-256 over every field except `key_check`, in a fixed order with length prefixes.
     fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -389,6 +447,47 @@ mod tests {
     use super::*;
 
     const KDF: KdfParams = KdfParams::INSECURE_FOR_TESTS;
+
+    #[test]
+    fn server_vault_headers_only_check_the_key() {
+        let id = Uuid::new_v4();
+        let key = VaultKey::generate();
+        let header = VaultHeader::for_server_vault(id, &key).unwrap();
+        assert!(!header.has_secret_wraps());
+        assert!(header.verify_key(&key).is_ok());
+        assert_eq!(
+            header.verify_key(&VaultKey::generate()).unwrap_err(),
+            VaultError::WrongVaultKey
+        );
+        assert!(header.unlock_with_passphrase("anything").is_err());
+        let back = VaultHeader::from_json(&header.to_json()).unwrap();
+        assert_eq!(back, header);
+        assert!(create_vault("pw", KDF).unwrap().header.has_secret_wraps());
+    }
+
+    #[test]
+    fn a_server_header_gains_both_wraps_for_a_backup() {
+        let id = Uuid::new_v4();
+        let key = VaultKey::generate();
+        let header = VaultHeader::for_server_vault(id, &key).unwrap();
+        let (backup, recovery) = header.with_secret_wraps(&key, "backup pw", KDF).unwrap();
+        assert!(backup.has_secret_wraps());
+        assert_eq!((backup.vault_id, backup.key_id), (id, header.key_id));
+        let by_pass = backup.unlock_with_passphrase("backup pw").unwrap();
+        let by_recovery = backup.unlock_with_recovery(&recovery).unwrap();
+        assert_eq!(by_pass.as_bytes(), key.as_bytes());
+        assert_eq!(by_recovery.as_bytes(), key.as_bytes());
+        assert_eq!(
+            header
+                .with_secret_wraps(&VaultKey::generate(), "pw", KDF)
+                .unwrap_err(),
+            VaultError::WrongVaultKey
+        );
+        assert_eq!(
+            header.with_secret_wraps(&key, "", KDF).unwrap_err(),
+            VaultError::EmptyPassphrase
+        );
+    }
 
     #[test]
     fn create_rejects_kdf_below_minimum() {

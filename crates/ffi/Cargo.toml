@@ -23,6 +23,9 @@ halo-proto-pikvm.workspace = true
 halo-h264.workspace = true
 halo-session.workspace = true
 halo-framebuffer.workspace = true
+halo-server-api.workspace = true
+halo-sync-http.workspace = true
+tokio.workspace = true
 uniffi.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
@@ -40,7 +43,7 @@ halo-rdp-testserver.workspace = true
 halo-proxmox-testserver.workspace = true
 halo-pikvm-testserver.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+halo-server = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

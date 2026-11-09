@@ -14,4 +14,7 @@ msrv = workspace["package"]["rust-version"]
 workflow = (root / ".gitea/workflows/ci.yml").read_text()
 versions = re.findall(r"(?:toolchain: |cargo \+)(\d+\.\d+\.\d+)", workflow)
 assert versions and all(v == msrv + ".0" for v in versions), "CI compiler must match workspace MSRV"
-print(f"All {len(workspace['members'])} members inherit lints and Rust {msrv}; CI agrees")
+# The server image's builder (FROM rust:<version>-...) is pinned to the MSRV too.
+images = re.findall(r"^FROM rust:(\d+\.\d+\.\d+)", (root / "Dockerfile").read_text(), re.M)
+assert images and all(v == msrv + ".0" for v in images), "Dockerfile's Rust must match workspace MSRV"
+print(f"All {len(workspace['members'])} members inherit lints and Rust {msrv}; CI and the Dockerfile agree")

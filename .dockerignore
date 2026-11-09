@@ -1,0 +1,8 @@
+# Only what the halo-server build needs: the workspace manifests and crates.
+# (rust-toolchain.toml stays out so the Dockerfile's pinned compiler is used.)
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/**/target/
+**/.DS_Store

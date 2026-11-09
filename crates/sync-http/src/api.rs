@@ -1,0 +1,329 @@
+//! Typed calls to `/api/v1` (one connection per request, like the app's
+//! other HTTP clients). Every reply's `Halo-Api` header is checked: a newer
+//! major version is [`ClientError::UpdateRequired`].
+
+use std::time::Duration;
+
+use halo_server_api::{
+    ApiError, ApiVersion, ChangePasswordRequest, ChangesResponse, CreateVaultRequest, DeviceRename,
+    ErrorCode, InviteInfo, KeyPair, PassphraseUpdate, PushRequest, PushResponse, RefreshRequest,
+    RefreshResponse, SignInRequest, SignInResponse, VaultList, VaultSummary, API_VERSION,
+    API_VERSION_HEADER,
+};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST};
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::transport::connect;
+use crate::{ClientError, ServerUrl};
+
+/// Default limit for one request, connect to last byte.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Largest reply accepted (a full `/changes` page is far smaller).
+const MAX_REPLY: usize = 64 * 1024 * 1024;
+
+/// Aborts the connection task when the request is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A server's `/api/v1`, without any token state (see [`crate::Session`]).
+#[derive(Debug, Clone)]
+pub struct ApiClient {
+    url: ServerUrl,
+    timeout: Duration,
+}
+
+/// A raw reply: status and body, after the version check.
+struct Reply {
+    status: u16,
+    body: Bytes,
+}
+
+impl ApiClient {
+    pub fn new(url: ServerUrl) -> Self {
+        ApiClient {
+            url,
+            timeout: REQUEST_TIMEOUT,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn url(&self) -> &ServerUrl {
+        &self.url
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        route: &str,
+        bearer: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Reply, ClientError> {
+        tokio::time::timeout(self.timeout, self.send_once(method, route, bearer, body))
+            .await
+            .map_err(|_| ClientError::Unreachable("timed out".into()))?
+    }
+
+    async fn send_once(
+        &self,
+        method: Method,
+        route: &str,
+        bearer: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Reply, ClientError> {
+        let io = connect(&self.url, self.timeout).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(|e| ClientError::Unreachable(e.to_string()))?;
+        let _connection = AbortOnDrop(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+        let mut request = Request::builder()
+            .method(method)
+            .uri(self.url.api_path(route))
+            .header(HOST, self.url.host_header())
+            .header(ACCEPT, "application/json")
+            .header(CONNECTION, "close");
+        if let Some(token) = bearer {
+            let header = Zeroizing::new(format!("Bearer {token}"));
+            let mut value = HeaderValue::from_str(&header)
+                .map_err(|_| ClientError::Protocol("token isn't valid in a header".into()))?;
+            value.set_sensitive(true);
+            request = request.header(AUTHORIZATION, value);
+        }
+        if body.is_some() {
+            request = request.header(CONTENT_TYPE, "application/json");
+        }
+        let request = request
+            .body(Full::new(Bytes::from(body.unwrap_or_default())))
+            .map_err(|_| ClientError::Protocol("bad request".into()))?;
+        let reply = sender
+            .send_request(request)
+            .await
+            .map_err(|e| ClientError::Unreachable(e.to_string()))?;
+        let status = reply.status().as_u16();
+        let version = reply
+            .headers()
+            .get(API_VERSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<ApiVersion>().ok());
+        if let Some(server) = version {
+            if !API_VERSION.is_compatible_with(server) {
+                return Err(ClientError::UpdateRequired(server));
+            }
+        }
+        let body = Limited::new(reply.into_body(), MAX_REPLY)
+            .collect()
+            .await
+            .map_err(|_| ClientError::Unreachable("the reply was cut short".into()))?
+            .to_bytes();
+        if (200..300).contains(&status) {
+            return Ok(Reply { status, body });
+        }
+        // Only a Halo error (JSON with the Halo-Api header) speaks for the
+        // server: a proxy's own 404 or 403 must never read as "vault gone".
+        let halo_error = version
+            .is_some()
+            .then(|| serde_json::from_slice::<ApiError>(&body).ok())
+            .flatten();
+        match halo_error {
+            Some(error) => Err(ClientError::Api { status, error }),
+            None if matches!(status, 502..=504) => {
+                Err(ClientError::Unreachable(format!("HTTP {status}")))
+            }
+            None => Err(ClientError::Protocol(format!(
+                "HTTP {status} without a Halo reply (a proxy in between?)"
+            ))),
+        }
+    }
+
+    async fn json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        route: &str,
+        bearer: Option<&str>,
+        body: Option<&impl Serialize>,
+    ) -> Result<T, ClientError> {
+        let body = body
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let reply = self.send(method, route, bearer, body).await?;
+        serde_json::from_slice(&reply.body)
+            .map_err(|e| ClientError::Protocol(format!("HTTP {}: {e}", reply.status)))
+    }
+
+    async fn empty(
+        &self,
+        method: Method,
+        route: &str,
+        bearer: Option<&str>,
+        body: Option<&impl Serialize>,
+    ) -> Result<(), ClientError> {
+        let body = body
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        self.send(method, route, bearer, body).await.map(|_| ())
+    }
+
+    /// `POST /auth/signin`.
+    pub async fn sign_in(&self, request: &SignInRequest) -> Result<SignInResponse, ClientError> {
+        self.json(Method::POST, "/auth/signin", None, Some(request))
+            .await
+    }
+
+    /// `POST /auth/refresh`. The presented token is spent on success.
+    pub async fn refresh(&self, refresh: &str) -> Result<RefreshResponse, ClientError> {
+        let body = RefreshRequest {
+            refresh: refresh.to_owned(),
+        };
+        self.json(Method::POST, "/auth/refresh", None, Some(&body))
+            .await
+    }
+
+    /// `POST /auth/signout`: revokes the calling device.
+    pub async fn sign_out(&self, access: &str) -> Result<(), ClientError> {
+        self.empty(Method::POST, "/auth/signout", Some(access), None::<&()>)
+            .await
+    }
+
+    /// `GET /invite/{token}`.
+    pub async fn invite(&self, token: &str) -> Result<InviteInfo, ClientError> {
+        if !token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(ClientError::Protocol("not an invite token".into()));
+        }
+        self.json(Method::GET, &format!("/invite/{token}"), None, None::<&()>)
+            .await
+    }
+
+    /// `POST /me/password`.
+    pub async fn change_password(
+        &self,
+        access: &str,
+        request: &ChangePasswordRequest,
+    ) -> Result<(), ClientError> {
+        self.empty(Method::POST, "/me/password", Some(access), Some(request))
+            .await
+    }
+
+    /// `PATCH /me/device`: renames this device.
+    pub async fn rename_device(&self, access: &str, name: &str) -> Result<(), ClientError> {
+        let body = DeviceRename {
+            name: name.to_owned(),
+        };
+        self.empty(Method::PATCH, "/me/device", Some(access), Some(&body))
+            .await
+    }
+
+    /// `GET /me/keypair`; `None` when the user has none yet.
+    pub async fn key_pair(&self, access: &str) -> Result<Option<KeyPair>, ClientError> {
+        match self
+            .json(Method::GET, "/me/keypair", Some(access), None::<&()>)
+            .await
+        {
+            Ok(pair) => Ok(Some(pair)),
+            Err(e) if e.code() == Some(ErrorCode::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `PUT /me/keypair`: 409 (`Conflict`) when another device set one up first.
+    pub async fn put_key_pair(&self, access: &str, pair: &KeyPair) -> Result<(), ClientError> {
+        self.empty(Method::PUT, "/me/keypair", Some(access), Some(pair))
+            .await
+    }
+
+    /// `POST /me/keypair/passphrase`.
+    pub async fn update_passphrase_wrap(
+        &self,
+        access: &str,
+        update: &PassphraseUpdate,
+    ) -> Result<(), ClientError> {
+        self.empty(
+            Method::POST,
+            "/me/keypair/passphrase",
+            Some(access),
+            Some(update),
+        )
+        .await
+    }
+
+    /// `GET /vaults`.
+    pub async fn vaults(&self, access: &str) -> Result<VaultList, ClientError> {
+        self.json(Method::GET, "/vaults", Some(access), None::<&()>)
+            .await
+    }
+
+    /// `POST /vaults`.
+    pub async fn create_vault(
+        &self,
+        access: &str,
+        request: &CreateVaultRequest,
+    ) -> Result<VaultSummary, ClientError> {
+        self.json(Method::POST, "/vaults", Some(access), Some(request))
+            .await
+    }
+
+    /// `DELETE /vaults/{v}`.
+    pub async fn delete_vault(&self, access: &str, vault: Uuid) -> Result<(), ClientError> {
+        self.empty(
+            Method::DELETE,
+            &format!("/vaults/{vault}"),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `GET /vaults/{v}/changes?cursor=&limit=`.
+    pub async fn changes(
+        &self,
+        access: &str,
+        vault: Uuid,
+        cursor: u64,
+        limit: u32,
+    ) -> Result<ChangesResponse, ClientError> {
+        self.json(
+            Method::GET,
+            &format!("/vaults/{vault}/changes?cursor={cursor}&limit={limit}"),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `POST /vaults/{v}/records`.
+    pub async fn push(
+        &self,
+        access: &str,
+        vault: Uuid,
+        request: &PushRequest,
+    ) -> Result<PushResponse, ClientError> {
+        self.json(
+            Method::POST,
+            &format!("/vaults/{vault}/records"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+}

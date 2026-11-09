@@ -1,0 +1,33 @@
+{% extends "admin.html" %}
+{% block title %}Vaults{% endblock %}
+{% block content %}
+<h1>Vaults</h1>
+<p class="muted">Vault names are encrypted on the devices; the server only knows ids.</p>
+<section>
+{% if rows.is_empty() %}
+<p class="muted">No vaults yet.</p>
+{% else %}
+<table>
+<thead><tr><th>Owner</th><th>Id</th><th>Records</th><th>Size</th><th>Last change</th><th>Delete</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr id="vault-{{ row.id }}">
+<td>{% if let Some(owner) = row.owner %}{{ owner }}{% else %}<span class="muted">deleted user</span>{% endif %}</td>
+<td><code>{{ row.short_id }}</code></td>
+<td>{{ row.records }}</td>
+<td>{{ row.size }}</td>
+<td>{{ row.last_change }}</td>
+<td class="actions">
+<form method="post" action="/admin/vaults/{{ row.id }}/delete">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<input class="short" type="text" name="confirm" placeholder="{{ row.short_id }}" aria-label="Type {{ row.short_id }} to delete" autocomplete="off" required>
+<button class="small danger" type="submit">Delete</button>
+</form>
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+{% endblock %}

@@ -173,3 +173,10 @@ pushes to `main`, on the project's Gitea:
 - `rust` (Linux): fmt, clippy, tests, rustdoc, and the `capture` feature tests.
 - `apple` (macOS): the Apple-only H.264 decoder tests, the xcframework, XcodeGen,
   the test servers, then macOS unit tests and iOS Simulator unit and UI tests.
+- `docker` (Linux, pushes to `main` only, after `msrv` and `rust`): builds the
+  `halo-server` image for `linux/amd64` and pushes it to
+  `ghcr.io/angel12/halo-server` as `latest`, `<version>` and `<version>-<short SHA>`,
+  logging in as `spencer` with the `REGISTRY_TOKEN` secret (a Gitea token that can write
+  packages). The runner must give this job's `ubuntu-latest` container the Docker CLI and the
+  host's Docker socket. Running the server:
+  [docs/server/README.md](docs/server/README.md).

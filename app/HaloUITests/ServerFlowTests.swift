@@ -1,0 +1,153 @@
+import XCTest
+
+/// Server spec §7, against `test-halo-server` (skipped without it): sign in, set up (or
+/// unlock) the key pair, create a server vault, add an item, sign out and sign in again.
+/// A second device is a second launch with a fresh data folder (one XCUITest run drives one
+/// simulator): it signs in to the same account, adds the vault and sees the item, adds its
+/// own, and the first device's folder, launched again, signs in and sees that one.
+final class ServerFlowTests: XCTestCase {
+    #if os(iOS)
+    @MainActor
+    func testSignInCreateAVaultSignOutSignInAgainAndSyncToASecondDevice() throws {
+        try XCTSkipUnless(TestServer.haloServerIsRunning, "test-halo-server isn't running")
+        let tag = Int.random(in: 1000...9999)
+        let vaultName = "Team \(tag)"
+        let first = "uitest-\(UUID().uuidString)"
+
+        // Device A: sign in from Welcome, key pair, a new server vault with one computer.
+        let a = XCUIApplication.launchedForServer(dataName: first, reset: true)
+        a.buttons["signInToServer"].tap()
+        a.signInToHaloServer()
+        a.setUpOrUnlockKeyPair()
+        let name = a.textFields["newServerVaultName"]
+        XCTAssertTrue(name.waitForExistence(timeout: 20), a.debugDescription)
+        name.tap(); name.typeText(vaultName)
+        a.buttons["createServerVault"].tap()
+        let header = a.element("vaultHeader-\(vaultName)")
+        XCTAssertTrue(header.waitForExistence(timeout: 20), a.debugDescription)
+        a.addComputer("srv-a\(tag)", address: "192.0.2.10")
+        XCTAssertTrue(a.buttons["node-srv-a\(tag)"].waitForExistence(timeout: 5))
+        XCTAssertTrue(header.waitForLabel(containing: "Synced", timeout: 30), header.label)
+
+        // Sign out of this device: the vault locks (Halo's only vault, so the lock screen),
+        // which offers Sign In Again; the Halo passphrase then reopens it.
+        // Settings ▸ Servers (the header's Server Account… is a context menu, which a section
+        // header on iPhone doesn't open for XCUITest).
+        a.buttons["settingsButton"].tap()
+        let account = a.buttons["serverAccount-127.0.0.1"]
+        account.scrollIntoView(in: a)
+        XCTAssertTrue(account.waitForExistence(timeout: 5), a.debugDescription)
+        account.tap()
+        let signOut = a.buttons["serverSignOut"]
+        XCTAssertTrue(a.buttons["renameDevice"].waitForExistence(timeout: 5), a.debugDescription)
+        signOut.scrollIntoView(in: a)
+        signOut.tap()
+        let confirm = a.buttons["confirmServerSignOut"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), a.debugDescription)
+        confirm.tap()
+        let again = a.buttons["lockSignInAgain-127.0.0.1"]
+        XCTAssertTrue(again.waitForExistence(timeout: 20), a.debugDescription)
+        again.tap()
+        a.signInToHaloServer()
+        a.setUpOrUnlockKeyPair()
+        XCTAssertTrue(a.buttons["node-srv-a\(tag)"].waitForExistence(timeout: 20), a.debugDescription)
+        a.terminate()
+
+        // Device B: a fresh folder signs in to the same account, adds the vault from the
+        // server (the newest one) and gets its name and computer; then adds its own.
+        let b = XCUIApplication.launchedForServer(dataName: "uitest-\(UUID().uuidString)", reset: true)
+        b.buttons["signInToServer"].tap()
+        b.signInToHaloServer()
+        b.setUpOrUnlockKeyPair()
+        let add = b.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'addServerVault-'")).firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 20), b.debugDescription)
+        add.tap()
+        b.buttons["serverVaultsDone"].tap()
+        XCTAssertTrue(b.element("vaultHeader-\(vaultName)").waitForExistence(timeout: 30), b.debugDescription)
+        XCTAssertTrue(b.buttons["node-srv-a\(tag)"].waitForExistence(timeout: 30), b.debugDescription)
+        b.addComputer("srv-b\(tag)", address: "192.0.2.11")
+        let bHeader = b.element("vaultHeader-\(vaultName)")
+        XCTAssertTrue(bHeader.waitForLabel(containing: "Synced", timeout: 30), bHeader.label)
+        b.terminate()
+
+        // Device A again: without a Keychain its sign-in didn't survive, so it asks to sign
+        // in again, and then has device B's computer.
+        let a2 = XCUIApplication.launchedForServer(dataName: first, reset: false)
+        let lockAgain = a2.buttons["lockSignInAgain-127.0.0.1"]
+        XCTAssertTrue(lockAgain.waitForExistence(timeout: 20), a2.debugDescription)
+        lockAgain.tap()
+        a2.signInToHaloServer()
+        a2.setUpOrUnlockKeyPair()
+        XCTAssertTrue(a2.buttons["node-srv-b\(tag)"].waitForExistence(timeout: 30), a2.debugDescription)
+        XCTAssertTrue(a2.buttons["node-srv-a\(tag)"].exists)
+    }
+    #endif
+}
+
+extension XCUIApplication {
+    /// Launches on a test data folder without a Keychain (`-HaloNoKeychain`: sign-ins don't
+    /// survive a relaunch).
+    static func launchedForServer(dataName: String, reset: Bool) -> XCUIApplication {
+        let app = XCUIApplication.forTesting()
+        app.launchArguments += ["-HaloTestDataName", dataName, "-HaloNoKeychain", "YES"]
+        if reset { app.launchArguments += ["-HaloResetData", "YES"] }
+        app.launch()
+        return app
+    }
+
+    /// The Server… sheet's sign-in form, filled for `test-halo-server` (links and Sign In
+    /// Again prefill the address and username).
+    func signInToHaloServer() {
+        let url = textFields["serverURL"]
+        XCTAssertTrue(url.waitForExistence(timeout: 10), debugDescription)
+        if (url.value as? String) != TestServer.haloServerURL {
+            url.tap(); url.typeText(TestServer.haloServerURL)
+        }
+        XCTAssertTrue(element("serverPlainHttpWarning").waitForExistence(timeout: 5), "http:// on 127.0.0.1 warns")
+        let user = textFields["serverUsername"]
+        if (user.value as? String) != TestServer.haloServerUser {
+            user.tap(); user.typeText(TestServer.haloServerUser)
+        }
+        let password = secureTextFields["serverPassword"]
+        password.tap(); password.typeText(TestServer.haloServerPassword)
+        let code = textFields["serverCode"]
+        code.tap(); code.typeText(TestServer.haloServerCode())
+        buttons["serverSignIn"].tap()
+    }
+
+    /// The first device sets the key pair up (passphrase, then its Recovery Key); a later
+    /// one, or a run after an earlier test set it up, unlocks it.
+    func setUpOrUnlockKeyPair() {
+        let setup = secureTextFields["passphrase"]
+        let unlock = secureTextFields["serverPassphrase"]
+        let deadline = Date().addingTimeInterval(30)
+        while !setup.exists && !unlock.exists && Date() < deadline { _ = setup.waitForExistence(timeout: 1) }
+        if setup.exists {
+            setup.tap(); setup.typeText(TestServer.haloServerPassphrase)
+            let confirm = secureTextFields["confirmPassphrase"]
+            confirm.tap(); confirm.typeText(TestServer.haloServerPassphrase)
+            buttons["create"].tap()
+            let code = staticTexts["recoveryCode"]
+            if code.waitForExistence(timeout: 30) {
+                let typed = textFields["lastGroup"]
+                typed.tap(); typed.typeText(String(code.text.split(separator: "-").last ?? ""))
+                buttons["continue"].tap()
+                return
+            }
+            // Another device finished first: the passphrase screen follows.
+        }
+        XCTAssertTrue(unlock.waitForExistence(timeout: 10), debugDescription)
+        unlock.tap(); unlock.typeText(TestServer.haloServerPassphrase)
+        buttons["serverUnlock"].tap()
+        XCTAssertTrue(unlock.waitForNonExistence(timeout: 30), debugDescription)
+    }
+}
+
+extension XCUIElement {
+    /// Waits until the element's label contains `text` (a status in a combined header).
+    func waitForLabel(containing text: String, timeout: TimeInterval) -> Bool {
+        let predicate = NSPredicate(format: "label CONTAINS %@", text)
+        return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: self)],
+                              timeout: timeout) == .completed
+    }
+}

@@ -1,0 +1,62 @@
+import XCTest
+@testable import Halo
+
+/// The Server Account sheet's actions against `test-halo-server` (skipped without it).
+@MainActor
+final class ServerAccountTests: XCTestCase {
+    /// Sign out locks the server's vaults and forgets its Keychain items but keeps the local
+    /// copy; the account can't go while a vault uses it; Remove Local Copies, then it can.
+    func testSignOutKeepsLocalCopiesUntilRemovedThenTheAccountGoes() async throws {
+        try XCTSkipUnless(TestHaloServer.isRunning, "test-halo-server isn't running")
+        let keys = EphemeralKeyStore()
+        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: keys)
+        await store.start()
+        let server = try await TestHaloServer.signIn(store)
+        try await store.renameDevice(server, to: "  Test Mac  ")
+        // A real change: the new passphrase opens the key pair, the old one doesn't. The
+        // server's user is shared with other tests, so it's changed back at once.
+        let changed = TestHaloServer.passphrase + " changed"
+        try await store.changeHaloPassphrase(server, old: TestHaloServer.passphrase, new: changed)
+        do {
+            server.lockKeyPair()
+            XCTAssertFalse(server.keyPairUnlocked)
+            do {
+                try await store.unlockKeyPair(server, secret: TestHaloServer.passphrase, isRecoveryKey: false)
+                XCTFail("the old passphrase still opened it")
+            } catch let error as HaloError {
+                XCTAssertEqual(error.kind, .wrongPassphrase)
+            }
+            try await store.unlockKeyPair(server, secret: changed, isRecoveryKey: false)
+            XCTAssertTrue(server.keyPairUnlocked)
+        } catch {
+            XCTFail("\(error)")
+        }
+        try await store.changeHaloPassphrase(server, old: changed, new: TestHaloServer.passphrase)
+        let vault = try await store.createServerVault(server, name: "Account test")
+        XCTAssertEqual(store.phase, .unlocked)
+
+        let revoked = await store.signOutOfServer(server)
+        XCTAssertTrue(revoked, "the server was reachable")
+        XCTAssertEqual(store.message, AppStore.signOutNotice(host: server.host, revoked: true))
+        XCTAssertTrue(server.isSignedOut)
+        XCTAssertFalse(server.keyPairUnlocked)
+        XCTAssertEqual(vault.phase, .locked)
+        XCTAssertEqual(store.phase, .locked)
+        XCTAssertNil(keys.items[VaultKeyAccount.refreshToken(server.id)])
+        XCTAssertNil(keys.items[VaultKeyAccount.serverKey(server.id)])
+        XCTAssertNotNil(store.vault(vault.id), "the local copy stays")
+        XCTAssertEqual(server.status(ofVault: vault.id), .signedOut)
+
+        do {
+            try await store.removeServerAccount(server)
+            XCTFail("a vault still uses the account")
+        } catch let error as HaloError {
+            XCTAssertEqual(error.kind, .inUse)
+        }
+        await store.removeLocalCopies(of: server)
+        XCTAssertNil(store.vault(vault.id))
+        try await store.removeServerAccount(server)
+        XCTAssertTrue(store.servers.isEmpty)
+        XCTAssertEqual(store.phase, .welcome)
+    }
+}

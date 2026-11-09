@@ -141,4 +141,53 @@ final class BackupTests: XCTestCase {
         for _ in 0..<50 where store.snapshots().isEmpty { try await Task.sleep(for: .milliseconds(100)) }
         XCTAssertEqual(store.snapshots().count, 1)
     }
+
+    // MARK: A server vault's backup (final review C1)
+
+    func testALocalVaultExportsWithItsOwnPassphrase() async throws {
+        let (_, store) = try await unlocked(passphrase: "pw")
+        XCTAssertFalse(store.backupNeedsPassphrase())
+        do {
+            _ = try await store.exportBackup(passphrase: "another")
+            XCTFail("a vault with its own passphrase gets no second one")
+        } catch {
+            XCTAssertEqual((error as? HaloError)?.kind, .invalid)
+        }
+        XCTAssertFalse(store.busy)
+    }
+
+    /// A server vault's backup opens as a Local vault with the passphrase chosen for it, and
+    /// with its new Recovery Key, without the server.
+    func testAServerVaultsBackupOpensWithoutTheServer() async throws {
+        try XCTSkipUnless(TestHaloServer.isRunning, "test-halo-server isn't running")
+        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: EphemeralKeyStore(),
+                             defaults: try ServerStoreTests.freshDefaults())
+        await store.start()
+        let server = try await TestHaloServer.signIn(store)
+        let vault = try await store.createServerVault(server, name: "Team")
+        let core = try XCTUnwrap(vault.core)
+        _ = try core.createFolder(parent: nil, name: "Racks", position: .end)
+        XCTAssertTrue(store.backupNeedsPassphrase(vault: vault.id))
+        do {
+            _ = try await store.exportBackup(vault: vault.id)
+            XCTFail("a plain copy would open nowhere")
+        } catch {
+            XCTAssertEqual((error as? HaloError)?.kind, .invalid)
+        }
+        let backup = try await store.exportBackup(vault: vault.id, passphrase: "backup passphrase")
+        XCTAssertTrue(store.backupNeedsPassphrase(vault: vault.id), "the vault itself is unchanged")
+
+        let fresh = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: EphemeralKeyStore())
+        await fresh.start()
+        try await fresh.restoreBackup(from: backup.url)
+        XCTAssertEqual(fresh.vaults.map { $0.entry.kind }, [.local])
+        let byPassphrase = await fresh.unlockWithPassphrase("backup passphrase")
+        XCTAssertTrue(byPassphrase)
+        let restored = try XCTUnwrap(fresh.vaults.first?.core)
+        XCTAssertEqual(try rootNames(restored), ["Racks"])
+        fresh.lock()
+        let byRecovery = await fresh.unlockWithRecovery(backup.recoveryCode)
+        XCTAssertTrue(byRecovery)
+        XCTAssertEqual(try rootNames(restored), ["Racks"])
+    }
 }

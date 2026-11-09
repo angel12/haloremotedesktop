@@ -1,0 +1,24 @@
+[package]
+name = "halo-server-testserver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The test-halo-server binary for Halo's UI tests: a seeded Halo server on a fixed port. Never shipped."
+
+[dependencies]
+halo-server.workspace = true
+halo-server-auth.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tempfile.workspace = true
+
+[dev-dependencies]
+halo-sync-http.workspace = true
+halo-server-api.workspace = true
+
+[[bin]]
+name = "test-halo-server"
+path = "src/bin/test-halo-server.rs"
+
+[lints]
+workspace = true

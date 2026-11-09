@@ -1,0 +1,23 @@
+[package]
+name = "halo-server-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+argon2.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+data-encoding.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[features]
+# Exposes PasswordParams::INSECURE_FOR_TESTS. Never enable in a shipped server.
+test-support = []
+
+[lints]
+workspace = true

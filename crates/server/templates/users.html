@@ -1,0 +1,53 @@
+{% extends "admin.html" %}
+{% block title %}Users{% endblock %}
+{% block content %}
+<h1>Users</h1>
+{% include "link_box.html" %}
+<section>
+<table>
+<thead><tr><th>Username</th><th>Status</th><th>Devices</th><th>Vaults</th><th>Created</th><th>Actions</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr id="user-{{ row.id }}">
+<td>{{ row.username }}{% if row.is_admin %} <span class="badge">admin</span>{% endif %}</td>
+<td>{{ row.status }}</td>
+<td>{{ row.devices }}</td>
+<td>{{ row.vaults }}</td>
+<td>{{ row.created }}</td>
+<td class="actions">
+{% if row.is_self %}
+<form method="post" action="/admin/users/{{ row.id }}/sign-out" data-confirm="Sign yourself out on all your devices? This admin session stays."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Sign out all devices</button></form>
+<span class="muted">(you)</span>
+{% else %}
+<form method="post" action="/admin/users/{{ row.id }}/invite" data-confirm="Clear {{ row.username }}&#39;s password and authenticator, sign out their devices and make a new invite link?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Re-issue invite</button></form>
+{% if row.disabled %}
+<form method="post" action="/admin/users/{{ row.id }}/enable"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Enable</button></form>
+{% else %}
+<form method="post" action="/admin/users/{{ row.id }}/disable" data-confirm="Disable {{ row.username }}? Their devices stop syncing at once."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Disable</button></form>
+{% endif %}
+{% if row.is_admin %}
+<form method="post" action="/admin/users/{{ row.id }}/remove-admin" data-confirm="Remove {{ row.username }}&#39;s admin rights?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Remove admin</button></form>
+{% else %}
+<form method="post" action="/admin/users/{{ row.id }}/make-admin" data-confirm="Make {{ row.username }} an admin? Admins manage every user, device and vault."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Make admin</button></form>
+{% endif %}
+<form method="post" action="/admin/users/{{ row.id }}/sign-out" data-confirm="Sign {{ row.username }} out on all their devices?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Sign out all devices</button></form>
+<a class="button small danger" href="/admin/users/{{ row.id }}/delete">Delete</a>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</section>
+<section>
+<h2>Add a user</h2>
+<form method="post" action="/admin/users">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<label for="username">Username</label>
+<input id="username" name="username" type="text" value="{{ new_username }}" autocapitalize="none" required>
+<label class="inline"><input type="checkbox" name="admin" value="1"> Admin</label>
+<p class="muted">They get an invite link to choose their password and set up an authenticator.</p>
+<button type="submit">Add user</button>
+</form>
+</section>
+{% endblock %}

@@ -172,9 +172,36 @@ extension XCUIElement {
 /// `test-rdpd` (from `crates/rdp-testserver`) on 127.0.0.1:3390 with its log on
 /// 3391 and certificate rotation on 3392, and `test-pved` (from `crates/proxmox-testserver`)
 /// on 127.0.0.1:8007 with its log on 8008, and `test-kvmd` (from `crates/pikvm-testserver`) on
-/// 127.0.0.1:8443 with its log on 8444 and its signal switch on 8445. The simulator shares the Mac's network.
+/// 127.0.0.1:8443 with its log on 8444 and its signal switch on 8445, and `test-halo-server`
+/// (from `crates/server-testserver`) on 127.0.0.1:8787 with a TOTP code on 8788. The simulator
+/// shares the Mac's network.
 enum TestServer {
     static var isRunning: Bool { portOpen(2222) }
+    static var haloServerIsRunning: Bool { portOpen(8787) }
+
+    /// `test-halo-server`'s user and the one Halo passphrase every test uses (the server's
+    /// data lives until it stops, so its key pair may come from an earlier test).
+    static let haloServerURL = "http://127.0.0.1:8787"
+    static let haloServerUser = "ada"
+    static let haloServerPassword = "halo-test-password"
+    static let haloServerPassphrase = "halo server passphrase"
+
+    /// A TOTP code `test-halo-server` hasn't accepted yet. Each works once; the port waits up
+    /// to 30 s for the next one, so this reads with a longer timeout than the logs.
+    static func haloServerCode() -> String {
+        guard let fd = connected(to: 8788) else { return "" }
+        defer { close(fd) }
+        var timeout = timeval(tv_sec: 40, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64)
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n <= 0 { break }
+            data.append(contentsOf: buffer[0..<n])
+        }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     static var vncIsRunning: Bool { portOpen(5959) }
     static var rdpIsRunning: Bool { portOpen(3390) }
     static var pvedIsRunning: Bool { portOpen(8007) }

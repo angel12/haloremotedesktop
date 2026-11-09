@@ -4,6 +4,17 @@
 <dict>
 	<key>HaloCloudContainer</key>
 	<string>$(HALO_ICLOUD_CONTAINER)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.spencermcguire.halord.server</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>halo</string>
+			</array>
+		</dict>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>

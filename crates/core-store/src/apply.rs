@@ -1268,6 +1268,7 @@ mod tests {
         r.save_vault_settings(
             &VaultSettings {
                 name: "Home".into(),
+                moved_to: None,
             },
             1_000,
         )
@@ -1296,6 +1297,7 @@ mod tests {
         a.save_vault_settings(
             &VaultSettings {
                 name: "Base".into(),
+                moved_to: None,
             },
             1_000,
         )
@@ -1309,6 +1311,7 @@ mod tests {
         a.save_vault_settings(
             &VaultSettings {
                 name: "From A".into(),
+                moved_to: None,
             },
             5_000,
         )
@@ -1316,6 +1319,7 @@ mod tests {
         b.save_vault_settings(
             &VaultSettings {
                 name: "From B".into(),
+                moved_to: None,
             },
             6_000,
         )
@@ -1329,6 +1333,7 @@ mod tests {
         c.save_vault_settings(
             &VaultSettings {
                 name: "Old C".into(),
+                moved_to: None,
             },
             2_000,
         )
@@ -1343,8 +1348,14 @@ mod tests {
         use halo_core_model::VaultSettings;
         let vk = VaultKey::generate();
         let mut a = device(&vk);
-        a.save_vault_settings(&VaultSettings { name: "Lab".into() }, 1_000)
-            .unwrap();
+        a.save_vault_settings(
+            &VaultSettings {
+                name: "Lab".into(),
+                moved_to: None,
+            },
+            1_000,
+        )
+        .unwrap();
         let mut b = device(&vk);
         let incoming = sent(&a, crate::VAULT_SETTINGS_RECORD_ID, b"v1");
         b.store_mut().inbox_put(&incoming).unwrap();

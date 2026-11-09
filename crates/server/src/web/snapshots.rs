@@ -1,0 +1,404 @@
+//! HTML snapshot tests: every page template rendered with fixed data and
+//! compared with its golden file in `tests/snapshots/<name>.html`.
+//!
+//! After an intended change to a page, regenerate the files with
+//! `HALO_UPDATE_SNAPSHOTS=1 cargo test -p halo-server --lib web::snapshots`
+//! and review the diff.
+
+use std::path::PathBuf;
+
+use askama::Template;
+use halo_server_auth::TotpSecret;
+
+use super::qr::TotpView;
+use uuid::Uuid;
+
+use super::devices::{DeviceRow, DevicesPage};
+use super::invite::{InviteDonePage, InvitePage};
+use super::settings::{BackupView, SettingsPage};
+use super::setup::{SetupPage, SignInPage, RESET_DONE, SETUP_DONE};
+use super::users::{DeletePage, LinkView, UserRow, UsersPage};
+use super::vaults::{VaultRow, VaultsPage};
+use super::{MessagePage, Nav};
+
+/// Set to `1` to rewrite the golden files instead of comparing.
+const UPDATE_ENV: &str = "HALO_UPDATE_SNAPSHOTS";
+
+fn snapshot_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/snapshots")
+        .join(format!("{name}.html"))
+}
+
+/// Renders `template` and compares it with `tests/snapshots/<name>.html`.
+pub(crate) fn assert_snapshot(name: &str, template: &impl Template) {
+    let html = template.render().expect("template renders");
+    let path = snapshot_path(name);
+    if std::env::var(UPDATE_ENV).is_ok_and(|v| v == "1") {
+        std::fs::write(&path, &html).expect("write snapshot");
+        return;
+    }
+    let golden = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!(
+            "no snapshot {}; run with {UPDATE_ENV}=1 to create it",
+            path.display()
+        )
+    });
+    if golden != html {
+        let line = golden
+            .lines()
+            .zip(html.lines())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| golden.lines().count().min(html.lines().count()));
+        panic!(
+            "{name}.html differs from the rendered page at line {}:\n  golden: {:?}\n  now:    {:?}\n\
+             If the change is intended, rerun with {UPDATE_ENV}=1 and review the diff.",
+            line + 1,
+            golden.lines().nth(line).unwrap_or(""),
+            html.lines().nth(line).unwrap_or(""),
+        );
+    }
+}
+
+/// A fixed TOTP secret, so the QR code and key are stable.
+pub(crate) fn fixed_totp(username: &str) -> TotpView {
+    let secret = TotpSecret::from_bytes((1..=20).collect()).expect("valid secret");
+    TotpView::new(username, &secret)
+}
+
+pub(crate) const CSRF: &str = "csrf-token-for-snapshots";
+
+/// A fixed id: `0000000n-0000-4000-8000-00000000000n`.
+pub(crate) fn id(n: u8) -> Uuid {
+    Uuid::parse_str(&format!("0000000{n}-0000-4000-8000-00000000000{n}")).expect("uuid")
+}
+
+pub(crate) fn nav(active: &'static str) -> Nav {
+    Nav {
+        active,
+        username: "root".into(),
+        csrf: CSRF.into(),
+        notice: None,
+        error: None,
+    }
+}
+
+#[test]
+fn signin() {
+    assert_snapshot(
+        "signin",
+        &SignInPage {
+            csrf: CSRF.into(),
+            username: String::new(),
+            error: None,
+        },
+    );
+    assert_snapshot(
+        "signin_error",
+        &SignInPage {
+            csrf: CSRF.into(),
+            username: "root<script>".into(),
+            error: Some("Wrong username, password or code.".into()),
+        },
+    );
+}
+
+#[test]
+fn setup_first_admin() {
+    assert_snapshot(
+        "setup_first_admin",
+        &SetupPage {
+            first_admin: true,
+            username: String::new(),
+            token: "setup-token".into(),
+            csrf: CSRF.into(),
+            totp: fixed_totp("admin"),
+            error: None,
+        },
+    );
+}
+
+#[test]
+fn setup_reset_admin() {
+    assert_snapshot(
+        "setup_reset_admin",
+        &SetupPage {
+            first_admin: false,
+            username: "root".into(),
+            token: "reset-token".into(),
+            csrf: CSRF.into(),
+            totp: fixed_totp("root"),
+            error: Some("That code is wrong; check the time on your phone.".into()),
+        },
+    );
+}
+
+#[test]
+fn setup_done() {
+    assert_snapshot(
+        "setup_done",
+        &MessagePage {
+            title: "Admin created",
+            message: SETUP_DONE,
+            link: Some(("/admin/signin", "Sign in")),
+        },
+    );
+    assert_snapshot(
+        "setup_done_reset",
+        &MessagePage {
+            title: "Admin reset",
+            message: RESET_DONE,
+            link: Some(("/admin/signin", "Sign in")),
+        },
+    );
+}
+
+#[test]
+fn message() {
+    assert_snapshot(
+        "message",
+        &MessagePage {
+            title: "Link not valid",
+            message: "This link is invalid, used or expired. Ask an admin for a new one.",
+            link: Some(("/admin", "Go to the admin")),
+        },
+    );
+}
+
+fn user_rows() -> Vec<UserRow> {
+    vec![
+        UserRow {
+            id: id(1),
+            username: "ada".into(),
+            is_admin: false,
+            disabled: false,
+            status: "Invite pending",
+            is_self: false,
+            devices: 0,
+            vaults: 0,
+            created: "2023-11-14 22:13 UTC".into(),
+        },
+        UserRow {
+            id: id(2),
+            username: "bob\"<script>'".into(),
+            is_admin: false,
+            disabled: true,
+            status: "Disabled",
+            is_self: false,
+            devices: 2,
+            vaults: 1,
+            created: "2023-11-15 08:00 UTC".into(),
+        },
+        UserRow {
+            id: id(3),
+            username: "root".into(),
+            is_admin: true,
+            disabled: false,
+            status: "Active",
+            is_self: true,
+            devices: 1,
+            vaults: 3,
+            created: "2023-11-14 22:00 UTC".into(),
+        },
+    ]
+}
+
+#[test]
+fn users() {
+    assert_snapshot(
+        "users",
+        &UsersPage {
+            nav: nav("users"),
+            rows: user_rows(),
+            link: None,
+            new_username: String::new(),
+        },
+    );
+    assert_snapshot(
+        "users_invite_link",
+        &UsersPage {
+            nav: nav("users"),
+            rows: user_rows(),
+            link: Some(LinkView {
+                title: "Added ada.".into(),
+                username: "ada".into(),
+                url: "https://halo.example.com/invite/invite-token".into(),
+                expires: Some("2023-11-21 22:13 UTC".into()),
+            }),
+            new_username: String::new(),
+        },
+    );
+    let mut error_nav = nav("users");
+    error_nav.error = Some("The server must keep at least one admin.".into());
+    assert_snapshot(
+        "users_error",
+        &UsersPage {
+            nav: error_nav,
+            rows: user_rows(),
+            link: None,
+            new_username: "has space".into(),
+        },
+    );
+}
+
+#[test]
+fn user_delete() {
+    assert_snapshot(
+        "user_delete",
+        &DeletePage {
+            nav: nav("users"),
+            id: id(2),
+            username: "bob".into(),
+            owned_vaults: 1,
+        },
+    );
+    assert_snapshot(
+        "user_delete_no_vaults",
+        &DeletePage {
+            nav: nav("users"),
+            id: id(1),
+            username: "ada".into(),
+            owned_vaults: 0,
+        },
+    );
+}
+
+#[test]
+fn invite() {
+    assert_snapshot(
+        "invite",
+        &InvitePage {
+            username: "ada".into(),
+            server: "https://halo.example.com".into(),
+            token: "invite-token".into(),
+            csrf: CSRF.into(),
+            totp: fixed_totp("ada"),
+            error: None,
+        },
+    );
+    assert_snapshot(
+        "invite_done",
+        &InviteDonePage {
+            username: "ada@home".into(),
+            server: "https://halo.example.com".into(),
+        },
+    );
+}
+
+#[test]
+fn hostile_names_are_escaped_in_text_and_attributes() {
+    let html = UsersPage {
+        nav: nav("users"),
+        rows: user_rows(),
+        link: None,
+        new_username: "x\" onfocus=\"alert(1)".into(),
+    }
+    .render()
+    .expect("renders");
+    assert!(!html.contains("bob\"<script>'"));
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("data-confirm=\"Make bob&#34;&#60;script&#62;&#39; an admin?"));
+    assert!(html.contains("value=\"x&#34; onfocus=&#34;alert(1)\""));
+}
+
+#[test]
+fn devices() {
+    let rows = vec![
+        DeviceRow {
+            id: id(4),
+            username: "ada".into(),
+            name: "Ada's MacBook".into(),
+            platform: "macOS".into(),
+            created: "2023-11-14 22:13 UTC".into(),
+            last_seen: "2023-11-15 09:30 UTC".into(),
+            last_ip: "198.51.100.7".into(),
+            revoked: None,
+        },
+        DeviceRow {
+            id: id(5),
+            username: "bob".into(),
+            name: "iPhone".into(),
+            platform: "iOS".into(),
+            created: "2023-11-14 22:20 UTC".into(),
+            last_seen: "2023-11-14 22:20 UTC".into(),
+            last_ip: "–".into(),
+            revoked: Some("2023-11-15 10:00 UTC".into()),
+        },
+    ];
+    let mut done = nav("devices");
+    done.notice = Some("Device revoked.".into());
+    assert_snapshot("devices", &DevicesPage { nav: done, rows });
+    assert_snapshot(
+        "devices_empty",
+        &DevicesPage {
+            nav: nav("devices"),
+            rows: Vec::new(),
+        },
+    );
+}
+
+#[test]
+fn vaults() {
+    let rows = vec![
+        VaultRow {
+            id: id(6),
+            owner: Some("ada".into()),
+            short_id: "00000006".into(),
+            records: 42,
+            size: "18.3 KiB".into(),
+            last_change: "2023-11-15 09:30 UTC".into(),
+        },
+        VaultRow {
+            id: id(7),
+            owner: None,
+            short_id: "00000007".into(),
+            records: 0,
+            size: "0 B".into(),
+            last_change: "never".into(),
+        },
+    ];
+    let mut error = nav("vaults");
+    error.error = Some("Type the vault's id, 00000006, to delete it.".into());
+    assert_snapshot("vaults", &VaultsPage { nav: error, rows });
+    assert_snapshot(
+        "vaults_empty",
+        &VaultsPage {
+            nav: nav("vaults"),
+            rows: Vec::new(),
+        },
+    );
+}
+
+#[test]
+fn settings() {
+    assert_snapshot(
+        "settings",
+        &SettingsPage {
+            nav: nav("settings"),
+            access_ttl_minutes: "60".into(),
+            idle_limit_days: "30".into(),
+            passphrase_every_days: String::new(),
+            backup: Some(BackupView {
+                name: "halo-20231115-030000.db".into(),
+                size: "96.0 KiB".into(),
+                when: "2023-11-15 03:00 UTC".into(),
+            }),
+            backup_hour: "03".into(),
+            backup_keep: 7,
+        },
+    );
+    let mut error = nav("settings");
+    error.error = Some("The re-check interval must be between 5 minutes and 24 hours.".into());
+    assert_snapshot(
+        "settings_error",
+        &SettingsPage {
+            nav: error,
+            access_ttl_minutes: "4".into(),
+            idle_limit_days: String::new(),
+            passphrase_every_days: "14".into(),
+            backup: None,
+            backup_hour: "03".into(),
+            backup_keep: 7,
+        },
+    );
+}

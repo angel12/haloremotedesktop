@@ -9,6 +9,13 @@ struct CreateVaultFlow: View {
     var onCancel: () -> Void
     /// Creates beside other vaults (name, passphrase); nil creates Welcome's first vault.
     var onCreate: ((String, String) async -> Void)?
+    /// A server account's key pair reuses this screen for its Halo passphrase.
+    var heading = "Choose a passphrase"
+    var explanation = "You'll need it on new devices and when Face ID or Touch ID isn't available."
+    var createTitle = "Create vault"
+    var busyTitle = "Creating your vault…"
+    /// The caller's own error, shown like `store.message`.
+    var error: String?
     @State private var name = ""
     @State private var passphrase = ""
     @State private var confirmation = ""
@@ -33,17 +40,17 @@ struct CreateVaultFlow: View {
                 SecureField("Confirm passphrase", text: $confirmation)
                     .accessibilityIdentifier("confirmPassphrase")
             } header: {
-                Text("Choose a passphrase")
+                Text(heading)
             } footer: {
                 if !passphrase.isEmpty && passphrase.count < 12 {
                     Text("Longer is stronger: use at least 12 characters or a few unrelated words.")
                 } else if !confirmation.isEmpty && passphrase != confirmation {
                     Text("The passphrases don't match.")
                 } else {
-                    Text("You'll need it on new devices and when Face ID or Touch ID isn't available.")
+                    Text(explanation)
                 }
             }
-            if let message = store.message {
+            if let message = error ?? store.message {
                 Text(message).foregroundStyle(.red)
             }
             Section {
@@ -56,7 +63,7 @@ struct CreateVaultFlow: View {
                         }
                     }
                 } label: {
-                    if store.busy { ProgressView() } else { Text("Create vault") }
+                    if store.busy { ProgressView() } else { Text(createTitle) }
                 }
                 .disabled(!canCreate)
                 .accessibilityIdentifier("create")
@@ -69,7 +76,7 @@ struct CreateVaultFlow: View {
             if store.busy {
                 ZStack {
                     Rectangle().fill(.regularMaterial).ignoresSafeArea()
-                    ProgressView("Creating your vault…")
+                    ProgressView(busyTitle)
                 }
             }
         }

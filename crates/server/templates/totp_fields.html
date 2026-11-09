@@ -1,0 +1,7 @@
+<h2>Authenticator</h2>
+<p>Scan this code with your authenticator app, or enter the key by hand.</p>
+<div class="qr">{{ totp.qr_svg|safe }}</div>
+<p>Key: <code>{{ totp.grouped }}</code></p>
+<input type="hidden" name="secret" value="{{ totp.secret }}">
+<label for="code">Code from the app</label>
+<input id="code" name="code" type="text" inputmode="numeric" pattern="[0-9 ]*" autocomplete="one-time-code" required>

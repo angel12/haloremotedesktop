@@ -1,0 +1,27 @@
+//! Wire types of the Halo server's `/api/v1`, shared by `halo-server` and the
+//! client (`sync-http`). serde only, no logic.
+//!
+//! Binary fields (public keys, wrapped keys, envelopes) travel as unpadded
+//! base64url strings through [`Blob`]. Times are Unix seconds.
+#![forbid(unsafe_code)]
+
+mod auth;
+mod blob;
+mod error;
+mod stream;
+mod vaults;
+mod version;
+
+pub use auth::{
+    ChangePasswordRequest, DeviceInfo, DeviceRename, InviteInfo, KeyPair, PassphraseUpdate,
+    RefreshRequest, RefreshResponse, SessionSettings, SignInRequest, SignInResponse,
+};
+pub use blob::Blob;
+pub use error::{ApiError, ErrorCode};
+pub use stream::{SignOutReason, StreamAuth, StreamEvent};
+pub use vaults::{
+    ChangesQuery, ChangesResponse, CreateVaultRequest, Grant, PushRequest, PushResponse,
+    PushResult, RecordIn, RecordOut, Role, Scope, VaultList, VaultSummary, MAX_BATCH_RECORDS,
+    MAX_BODY_BYTES, MAX_CHANGES_BYTES, MAX_CHANGES_LIMIT,
+};
+pub use version::{ApiVersion, API_VERSION, API_VERSION_HEADER};

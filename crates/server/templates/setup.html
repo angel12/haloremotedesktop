@@ -1,0 +1,26 @@
+{% extends "public.html" %}
+{% block title %}{% if first_admin %}Set up Halo{% else %}Reset admin{% endif %}{% endblock %}
+{% block content %}
+{% if first_admin %}
+<h1>Set up Halo</h1>
+<p>Create the first admin account. Admins can also sign in from the Halo app.</p>
+{% else %}
+<h1>Reset {{ username }}</h1>
+<p>Choose a new password and authenticator for this admin. Their admin sessions end, their devices are signed out, and the account is enabled again.</p>
+{% endif %}
+{% if let Some(error) = error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+<form method="post" action="/admin/setup" class="card">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="token" value="{{ token }}">
+{% if first_admin %}
+<label for="username">Username</label>
+<input id="username" name="username" type="text" value="{{ username }}" autocomplete="username" autocapitalize="none" required>
+{% endif %}
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+<label for="confirm">Password again</label>
+<input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="8" required>
+{% include "totp_fields.html" %}
+<button type="submit">{% if first_admin %}Create admin{% else %}Reset{% endif %}</button>
+</form>
+{% endblock %}

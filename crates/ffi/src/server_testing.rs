@@ -1,0 +1,130 @@
+//! Test harness for server accounts: an in-process server on its own
+//! runtime, and "devices" (a registry each) that sign in to it.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use halo_core_vault::KdfParams;
+use halo_server::testing::{TestServer, TestUser};
+use halo_sync_http::Timing;
+
+use crate::{ServerAccountListener, ServerSignIn, ServerSignedIn, VaultRegistry};
+
+pub(crate) struct Harness {
+    pub(crate) server: TestServer,
+    pub(crate) user: TestUser,
+    // Last: the server's tasks run here.
+    pub(crate) rt: tokio::runtime::Runtime,
+}
+
+impl Harness {
+    pub(crate) fn new() -> Harness {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(TestServer::start());
+        let user = rt.block_on(server.add_user("ada", "password-1"));
+        Harness { server, user, rt }
+    }
+
+    pub(crate) fn sign_in_form(&self, device: &str) -> ServerSignIn {
+        ServerSignIn {
+            url: self.server.url(),
+            username: "ada".into(),
+            password: "password-1".into(),
+            totp: self.server.totp(&self.user),
+            device_name: device.into(),
+            platform: "test".into(),
+        }
+    }
+
+    pub(crate) fn sign_in(&self, device: &Device) -> ServerSignedIn {
+        let signed = device
+            .registry
+            .clone()
+            .sign_in_to_server(self.sign_in_form(&device.name))
+            .unwrap();
+        signed.account.set_listener(Some(device.listener.clone()));
+        signed
+    }
+
+    pub(crate) fn admin<F: std::future::Future>(&self, f: F) -> F::Output {
+        self.rt.block_on(f)
+    }
+}
+
+/// Records what the account tells Swift.
+#[derive(Default)]
+pub(crate) struct Recorder {
+    pub(crate) tokens: Mutex<Vec<String>>,
+    pub(crate) status: Mutex<u32>,
+    pub(crate) vault_status: Mutex<Vec<String>>,
+    pub(crate) gone: Mutex<Vec<String>>,
+}
+
+impl ServerAccountListener for Recorder {
+    fn save_refresh_token(&self, _account_id: String, token: String) -> bool {
+        self.tokens.lock().unwrap().push(token);
+        true
+    }
+    fn status_changed(&self, _account_id: String) {
+        *self.status.lock().unwrap() += 1;
+    }
+    fn vault_status_changed(&self, entry_id: String) {
+        self.vault_status.lock().unwrap().push(entry_id);
+    }
+    fn vault_gone(&self, entry_id: String) {
+        self.gone.lock().unwrap().push(entry_id);
+    }
+}
+
+pub(crate) struct Device {
+    pub(crate) name: String,
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) registry: Arc<VaultRegistry>,
+    pub(crate) listener: Arc<Recorder>,
+}
+
+pub(crate) fn quick() -> Timing {
+    Timing {
+        push_quiet: Duration::from_millis(100),
+        poll_interval: Duration::from_millis(300),
+        backoff_initial: Duration::from_millis(100),
+        backoff_max: Duration::from_millis(400),
+        ready_timeout: Duration::from_secs(5),
+        stream_idle: Duration::from_secs(5),
+    }
+}
+
+impl Device {
+    pub(crate) fn new(name: &str) -> Device {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = open_registry(dir.path());
+        Device {
+            name: name.into(),
+            dir,
+            registry,
+            listener: Arc::default(),
+        }
+    }
+
+    /// The same folder opened again, as after a relaunch.
+    pub(crate) fn relaunch(&mut self) {
+        self.registry = open_registry(self.dir.path());
+        self.listener = Arc::default();
+    }
+}
+
+fn open_registry(root: &Path) -> Arc<VaultRegistry> {
+    let registry = VaultRegistry::open_with_kdf(root, KdfParams::INSECURE_FOR_TESTS).unwrap();
+    registry.set_server_timing(quick());
+    registry
+}
+
+/// Waits up to 10 s for `cond`.
+pub(crate) fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
