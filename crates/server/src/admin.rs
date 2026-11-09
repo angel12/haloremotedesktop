@@ -199,12 +199,18 @@ pub async fn create_user(
 }
 
 /// Clears the user's password and TOTP, signs out all their devices and
-/// admin sessions, and replaces any invite with a fresh one.
+/// admin sessions, and replaces any invite with a fresh one. Refused for the
+/// last enabled admin.
 pub async fn reissue_invite(state: &AppState, user_id: Uuid) -> Result<Link, AdminError> {
     let (now, url) = (state.now(), state.public_url().to_string());
     let link = db(state, move |conn| {
         let tx = write_tx(conn)?;
-        require_user(&tx, user_id)?;
+        let user = require_user(&tx, user_id)?;
+        // Clearing the last enabled admin's credentials would leave no one
+        // able to sign in to the admin.
+        if user.is_admin && !user.disabled && store::count_admins(&tx, true)? <= 1 {
+            return Err(AdminError::LastAdmin);
+        }
         store::set_credentials(&tx, user_id, None, None)?;
         store::revoke_user_devices(&tx, user_id, now)?;
         store::delete_admin_sessions_for(&tx, user_id)?;

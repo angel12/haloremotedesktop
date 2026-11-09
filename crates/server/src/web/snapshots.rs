@@ -11,8 +11,12 @@ use askama::Template;
 use halo_server_auth::TotpSecret;
 
 use super::qr::TotpView;
+use uuid::Uuid;
+
+use super::invite::{InviteDonePage, InvitePage};
 use super::setup::{SetupPage, SignInPage, RESET_DONE, SETUP_DONE};
-use super::MessagePage;
+use super::users::{DeletePage, LinkView, UserRow, UsersPage};
+use super::{MessagePage, Nav};
 
 /// Set to `1` to rewrite the golden files instead of comparing.
 const UPDATE_ENV: &str = "HALO_UPDATE_SNAPSHOTS";
@@ -60,6 +64,21 @@ pub(crate) fn fixed_totp(username: &str) -> TotpView {
 }
 
 pub(crate) const CSRF: &str = "csrf-token-for-snapshots";
+
+/// A fixed id: `0000000n-0000-4000-8000-00000000000n`.
+pub(crate) fn id(n: u8) -> Uuid {
+    Uuid::parse_str(&format!("0000000{n}-0000-4000-8000-00000000000{n}")).expect("uuid")
+}
+
+pub(crate) fn nav(active: &'static str) -> Nav {
+    Nav {
+        active,
+        username: "root".into(),
+        csrf: CSRF.into(),
+        notice: None,
+        error: None,
+    }
+}
 
 #[test]
 fn signin() {
@@ -141,4 +160,140 @@ fn message() {
             link: Some(("/admin", "Go to the admin")),
         },
     );
+}
+
+fn user_rows() -> Vec<UserRow> {
+    vec![
+        UserRow {
+            id: id(1),
+            username: "ada".into(),
+            is_admin: false,
+            disabled: false,
+            status: "Invite pending",
+            is_self: false,
+            devices: 0,
+            vaults: 0,
+            created: "2023-11-14 22:13 UTC".into(),
+        },
+        UserRow {
+            id: id(2),
+            username: "bob\"<script>'".into(),
+            is_admin: false,
+            disabled: true,
+            status: "Disabled",
+            is_self: false,
+            devices: 2,
+            vaults: 1,
+            created: "2023-11-15 08:00 UTC".into(),
+        },
+        UserRow {
+            id: id(3),
+            username: "root".into(),
+            is_admin: true,
+            disabled: false,
+            status: "Active",
+            is_self: true,
+            devices: 1,
+            vaults: 3,
+            created: "2023-11-14 22:00 UTC".into(),
+        },
+    ]
+}
+
+#[test]
+fn users() {
+    assert_snapshot(
+        "users",
+        &UsersPage {
+            nav: nav("users"),
+            rows: user_rows(),
+            link: None,
+            new_username: String::new(),
+        },
+    );
+    assert_snapshot(
+        "users_invite_link",
+        &UsersPage {
+            nav: nav("users"),
+            rows: user_rows(),
+            link: Some(LinkView {
+                title: "Added ada.".into(),
+                username: "ada".into(),
+                url: "https://halo.example.com/invite/invite-token".into(),
+                expires: Some("2023-11-21 22:13 UTC".into()),
+            }),
+            new_username: String::new(),
+        },
+    );
+    let mut error_nav = nav("users");
+    error_nav.error = Some("The server must keep at least one admin.".into());
+    assert_snapshot(
+        "users_error",
+        &UsersPage {
+            nav: error_nav,
+            rows: user_rows(),
+            link: None,
+            new_username: "has space".into(),
+        },
+    );
+}
+
+#[test]
+fn user_delete() {
+    assert_snapshot(
+        "user_delete",
+        &DeletePage {
+            nav: nav("users"),
+            id: id(2),
+            username: "bob".into(),
+            owned_vaults: 1,
+        },
+    );
+    assert_snapshot(
+        "user_delete_no_vaults",
+        &DeletePage {
+            nav: nav("users"),
+            id: id(1),
+            username: "ada".into(),
+            owned_vaults: 0,
+        },
+    );
+}
+
+#[test]
+fn invite() {
+    assert_snapshot(
+        "invite",
+        &InvitePage {
+            username: "ada".into(),
+            server: "https://halo.example.com".into(),
+            token: "invite-token".into(),
+            csrf: CSRF.into(),
+            totp: fixed_totp("ada"),
+            error: None,
+        },
+    );
+    assert_snapshot(
+        "invite_done",
+        &InviteDonePage {
+            username: "ada@home".into(),
+            server: "https://halo.example.com".into(),
+        },
+    );
+}
+
+#[test]
+fn hostile_names_are_escaped_in_text_and_attributes() {
+    let html = UsersPage {
+        nav: nav("users"),
+        rows: user_rows(),
+        link: None,
+        new_username: "x\" onfocus=\"alert(1)".into(),
+    }
+    .render()
+    .expect("renders");
+    assert!(!html.contains("bob\"<script>'"));
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("data-confirm=\"Make bob&#34;&#60;script&#62;&#39; an admin?"));
+    assert!(html.contains("value=\"x&#34; onfocus=&#34;alert(1)\""));
 }

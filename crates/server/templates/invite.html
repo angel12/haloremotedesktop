@@ -1,0 +1,16 @@
+{% extends "public.html" %}
+{% block title %}Join Halo{% endblock %}
+{% block content %}
+<h1>Welcome, {{ username }}</h1>
+<p>Choose a password and set up an authenticator for your Halo account on {{ server }}.</p>
+{% if let Some(error) = error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+<form method="post" action="/invite/{{ token }}" class="card">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+<label for="confirm">Password again</label>
+<input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="8" required>
+{% include "totp_fields.html" %}
+<button type="submit">Create account</button>
+</form>
+{% endblock %}

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{% block title %}{% endblock %} · Halo admin</title>
+<link rel="stylesheet" href="{{ crate::web::css_url() }}">
+<script src="{{ crate::web::js_url() }}" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users"{% if nav.active == "users" %} class="active"{% endif %}>Users</a>
+<a href="/admin/devices"{% if nav.active == "devices" %} class="active"{% endif %}>Devices</a>
+<a href="/admin/vaults"{% if nav.active == "vaults" %} class="active"{% endif %}>Vaults</a>
+<a href="/admin/settings"{% if nav.active == "settings" %} class="active"{% endif %}>Server settings</a>
+</nav>
+<span class="muted">{{ nav.username }}</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+{% if let Some(notice) = nav.notice %}<div class="notice" role="status">{{ notice }}</div>{% endif %}
+{% if let Some(error) = nav.error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

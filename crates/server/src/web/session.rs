@@ -203,6 +203,12 @@ impl std::fmt::Debug for AdminAuth {
 }
 
 impl AdminAuth {
+    /// The session's identity for server-side per-session data (flashes):
+    /// the hash of its cookie token.
+    pub(crate) fn session_key(&self) -> TokenHash {
+        self.hash
+    }
+
     /// Ends this session; returns the `Set-Cookie` value that clears the cookie.
     pub async fn end(&self, state: &AppState) -> Result<HeaderValue, StoreError> {
         let hash = self.hash;

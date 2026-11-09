@@ -7,12 +7,19 @@
 //! ([`session::AdminPost`] for signed-in forms, [`session::PublicPost`] for
 //! sign-in, setup and invite forms). The admin services in [`crate::admin`]
 //! do no authorisation of their own.
+//!
+//! Signed-in actions follow post/redirect/get: the POST stores a one-time
+//! flash for the session ([`Flashes`]) and redirects, so a refresh never repeats it.
 
+mod flash;
+mod format;
+mod invite;
 mod qr;
 pub mod session;
 mod setup;
 #[cfg(test)]
 mod snapshots;
+mod users;
 
 use std::sync::LazyLock;
 
@@ -26,6 +33,7 @@ use axum::Router;
 use crate::admin::AdminError;
 use crate::{AppState, StoreError};
 
+pub use flash::{Flashes, FLASH_TTL_SECS};
 pub use qr::qr_svg;
 pub use session::{
     AdminAuth, AdminPost, PublicPost, ADMIN_COOKIE, FORM_COOKIE, SESSION_IDLE_SECS,
@@ -33,6 +41,7 @@ pub use session::{
 };
 
 const ADMIN_CSS: &[u8] = include_bytes!("../../static/admin.css");
+const ADMIN_JS: &[u8] = include_bytes!("../../static/admin.js");
 
 /// FNV-1a, for versioning static file URLs by their contents at compile time.
 const fn fnv1a(bytes: &[u8]) -> u64 {
@@ -56,6 +65,16 @@ pub fn css_url() -> &'static str {
     &CSS_URL
 }
 
+const JS_HASH: u64 = fnv1a(ADMIN_JS);
+static JS_URL: LazyLock<String> =
+    LazyLock::new(|| format!("/admin/static/admin.js?v={JS_HASH:016x}"));
+
+/// Where signed-in pages load `admin.js` (copy and confirm buttons) from,
+/// versioned by its contents like [`css_url`].
+pub fn js_url() -> &'static str {
+    &JS_URL
+}
+
 /// Static files: a year, immutable (URLs change when the contents do).
 const STATIC_CACHE: &str = "public, max-age=31536000, immutable";
 
@@ -72,9 +91,36 @@ pub fn router() -> Router<AppState> {
         .route("/admin/signout", post(setup::signout))
         .route("/admin/setup", get(setup::setup_page).post(setup::setup))
         .route("/admin/setup/done", get(setup::setup_done))
+        .route("/admin/users", get(users::list).post(users::add))
+        .route("/admin/users/{id}/invite", post(users::reissue))
+        .route("/admin/users/{id}/disable", post(users::disable))
+        .route("/admin/users/{id}/enable", post(users::enable))
+        .route("/admin/users/{id}/make-admin", post(users::make_admin))
+        .route("/admin/users/{id}/remove-admin", post(users::remove_admin))
+        .route("/admin/users/{id}/sign-out", post(users::sign_out))
+        .route(
+            "/admin/users/{id}/delete",
+            get(users::confirm_delete).post(users::delete),
+        )
+        .route("/invite/done", get(invite::done))
+        .route("/invite/{token}", get(invite::page).post(invite::complete))
         .route("/admin/static/{file}", get(static_file))
         .route("/admin/{*rest}", get(not_found).post(not_found))
+        .layer(axum::Extension(Flashes::default()))
         .layer(axum::middleware::map_response(security_headers))
+}
+
+/// Post/redirect/get: stores `flash` for the admin's session and redirects
+/// to `to` (a page under `/admin`).
+pub(crate) fn redirect_with(
+    state: &AppState,
+    flashes: &Flashes,
+    auth: &AdminAuth,
+    to: &str,
+    flash: flash::Flash,
+) -> Response {
+    flashes.put(auth.session_key(), flash, state.now());
+    setup::see_other(to, None)
 }
 
 /// `GET /admin`: the Users page.
@@ -85,6 +131,7 @@ async fn home(_auth: AdminAuth) -> Redirect {
 async fn static_file(Path(file): Path<String>) -> Response {
     let (body, content_type) = match file.as_str() {
         "admin.css" => (ADMIN_CSS, "text/css; charset=utf-8"),
+        "admin.js" => (ADMIN_JS, "text/javascript; charset=utf-8"),
         _ => return not_found().await,
     };
     (
@@ -145,6 +192,54 @@ pub(crate) struct MessagePage<'a> {
     pub title: &'a str,
     pub message: &'a str,
     pub link: Option<(&'a str, &'a str)>,
+}
+
+/// What the signed-in layout (`admin.html`) needs: the active tab, the
+/// admin's name, the CSRF token for the sign-out form, and an optional
+/// notice or error for the top of the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Nav {
+    pub active: &'static str,
+    pub username: String,
+    pub csrf: String,
+    pub notice: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Nav {
+    pub fn new(auth: &AdminAuth, active: &'static str) -> Nav {
+        Nav {
+            active,
+            username: auth.user.username.clone(),
+            csrf: auth.csrf.clone(),
+            notice: None,
+            error: None,
+        }
+    }
+
+    /// The layout for a page, with the session's flash (if any) moved into
+    /// its notice and error; the rest of the flash is returned for the page.
+    pub fn with_flash(
+        state: &AppState,
+        flashes: &Flashes,
+        auth: &AdminAuth,
+        active: &'static str,
+    ) -> (Nav, flash::Flash) {
+        let mut flash = flashes
+            .take(&auth.session_key(), state.now())
+            .unwrap_or_default();
+        let nav = Nav {
+            notice: flash.notice.take(),
+            error: flash.error.take(),
+            ..Nav::new(auth, active)
+        };
+        (nav, flash)
+    }
+}
+
+/// A page for a service error that has no better place to show.
+pub(crate) fn service_error_page(err: &AdminError) -> Response {
+    message_page(error_status(err), "Error", &error_text(err), None)
 }
 
 /// A page with a title, a sentence and an optional link.

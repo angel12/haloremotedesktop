@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Delete bob · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users" class="active">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+
+
+<h1>Delete bob</h1>
+<section>
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/delete">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<p>bob is signed out everywhere and can no longer sign in. This can't be undone.</p>
+
+<p>bob owns 1 vault. What should happen to it?</p>
+<label class="inline"><input type="radio" name="vaults" value="delete" required> Delete their vaults</label><br>
+<label class="inline"><input type="radio" name="vaults" value="keep" required> Keep them (unreachable until ownership can be transferred)</label><br>
+
+<button class="danger" type="submit">Delete bob</button>
+<a href="/admin/users">Cancel</a>
+</form>
+</section>
+
+</main>
+</body>
+</html>

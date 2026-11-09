@@ -130,8 +130,10 @@ pub async fn signin(
 /// `POST /admin/signout`.
 pub async fn signout(
     State(state): State<AppState>,
+    axum::Extension(flashes): axum::Extension<super::Flashes>,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
+    flashes.forget(&auth.session_key());
     match auth.end(&state).await {
         Ok(cookie) => see_other(session::SIGN_IN_PATH, Some(cookie)),
         Err(err) => server_error(&err),

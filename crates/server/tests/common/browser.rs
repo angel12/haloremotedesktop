@@ -140,6 +140,16 @@ impl Browser {
         self.post(path, &refs).await
     }
 
+    /// Post/redirect/get: POSTs the form, expects a 303 and returns the page
+    /// it redirects to.
+    pub async fn submit(&mut self, path: &str, fields: &[(&str, &str)]) -> Page {
+        let page = self.post(path, fields).await;
+        assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+        let to = page.location().to_string();
+        assert!(to.starts_with('/'), "redirect to {to}");
+        self.get(&to).await
+    }
+
     /// Signs in through the sign-in page; panics unless it works.
     pub async fn sign_in(&mut self, server: &TestServer, user: &TestUser) -> Page {
         let page = self.get("/admin/signin").await;
