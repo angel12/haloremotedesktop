@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 
 use halo_core_store::{check_backup, list_snapshots, prune_daily_snapshots, snapshot_stamp};
 use halo_core_vault::VaultHeader;
+use zeroize::Zeroizing;
 
 use crate::error::{ErrorKind, HaloError};
-use crate::halo_core::{now_ms, HaloCore};
+use crate::halo_core::{now_ms, HaloCore, Phase, META_HEADER};
 
 const KEEP_SNAPSHOTS: usize = 7;
 pub(crate) const SNAPSHOT_SUFFIX: &str = ".sqlite";
@@ -118,6 +119,19 @@ fn canonical(path: &Path) -> Option<PathBuf> {
     Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
 }
 
+/// The vault header saved in `store`.
+fn stored_header(store: &halo_core_store::Store) -> Result<VaultHeader, HaloError> {
+    let bytes = store
+        .meta_get(META_HEADER)
+        .map_err(HaloError::from_store)?
+        .ok_or_else(|| HaloError::invalid("There is no vault to back up yet."))?;
+    VaultHeader::from_json(&bytes).map_err(HaloError::from_vault)
+}
+
+fn needs_passphrase() -> HaloError {
+    HaloError::invalid("Choose a passphrase for this backup: this vault has none of its own.")
+}
+
 fn not_a_backup() -> HaloError {
     HaloError::invalid("That file isn't a Halo backup.")
 }
@@ -215,15 +229,77 @@ pub fn recover_backup(data_dir: String, path: String) -> Result<(), HaloError> {
 #[uniffi::export]
 impl HaloCore {
     /// Writes a full, still-encrypted copy of the vault to `path`, replacing
-    /// any file there.
+    /// any file there. A vault that [`Self::backup_needs_passphrase`] is
+    /// refused: use [`Self::export_backup_with_passphrase`].
     pub fn export_backup(&self, path: String) -> Result<(), HaloError> {
         self.reject_live_path(Path::new(&path))?;
         self.with_vault_store(|store| {
+            if !stored_header(store)?.has_secret_wraps() {
+                return Err(needs_passphrase());
+            }
             store
                 .copy_to(Path::new(&path))
                 .map_err(HaloError::from_store)
         })?
         .ok_or_else(|| HaloError::invalid("There is no vault to back up yet."))
+    }
+
+    /// True when the vault's header has no passphrase or Recovery Key wraps
+    /// (a server vault, spec 2026-11-08 §5.2): a plain copy would open only
+    /// with the server account, so exporting it needs a backup passphrase.
+    pub fn backup_needs_passphrase(&self) -> Result<bool, HaloError> {
+        self.with_vault_store(|store| Ok(!stored_header(store)?.has_secret_wraps()))?
+            .ok_or_else(|| HaloError::invalid("There is no vault to back up yet."))
+    }
+
+    /// Exports a vault that [`Self::backup_needs_passphrase`]: the copy's
+    /// header also wraps the vault key under `passphrase` and a new Recovery
+    /// Key, which is returned (shown once). The vault must be unlocked; its
+    /// own header is unchanged. Slow (key derivation).
+    pub fn export_backup_with_passphrase(
+        &self,
+        path: String,
+        passphrase: String,
+    ) -> Result<String, HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
+        self.reject_live_path(Path::new(&path))?;
+        let (header, key, kdf) = {
+            let inner = self.lock_inner()?;
+            match &inner.phase {
+                Phase::Unlocked { repo, header, .. } => {
+                    (header.clone(), repo.key().clone(), inner.kdf)
+                }
+                Phase::Locked { .. } => {
+                    return Err(HaloError::invalid("Unlock the vault to export it."))
+                }
+                Phase::NoVault { .. } => {
+                    return Err(HaloError::invalid("There is no vault to back up yet."))
+                }
+                Phase::Swapping => {
+                    return Err(HaloError::unexpected("The vault is changing state."))
+                }
+            }
+        };
+        if header.has_secret_wraps() {
+            return Err(HaloError::invalid(
+                "This vault opens with its own passphrase: export it without one.",
+            ));
+        }
+        let (backup, recovery) = header
+            .with_secret_wraps(&key, &passphrase, kdf)
+            .map_err(HaloError::from_vault)?;
+        drop(key);
+        let json = backup.to_json();
+        self.with_vault_store(|store| {
+            if stored_header(store)? != header {
+                return Err(HaloError::invalid("The vault changed. Export it again."));
+            }
+            store
+                .copy_to_with_header(Path::new(&path), &json)
+                .map_err(HaloError::from_store)
+        })?
+        .ok_or_else(|| HaloError::invalid("There is no vault to back up yet."))?;
+        Ok(recovery.display())
     }
 
     /// Replaces the vault with the backup at `path` and leaves it locked.

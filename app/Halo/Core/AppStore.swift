@@ -551,10 +551,28 @@ final class AppStore {
 
     /// Writes a copy of a vault (still encrypted) to a temporary file for saving.
     func exportBackup(vault id: String? = nil) async throws -> URL {
-        guard let vault = vault(id) ?? focusedVault ?? vaults.first(where: { $0.core != nil }) else {
-            throw VaultStore.noCore
-        }
+        guard let vault = backupVault(id) else { throw VaultStore.noCore }
         return try await vault.exportBackup()
+    }
+
+    /// The vault Export Backup… means: the named one, else the focused one, else the first open.
+    private func backupVault(_ id: String?) -> VaultStore? {
+        vault(id) ?? focusedVault ?? vaults.first(where: { $0.core != nil })
+    }
+
+    /// Whether exporting this vault asks for a backup passphrase first (a server vault).
+    func backupNeedsPassphrase(vault id: String? = nil) -> Bool {
+        backupVault(id)?.backupNeedsPassphrase ?? false
+    }
+
+    /// Exports a server vault with a passphrase chosen for the backup; returns the file and
+    /// the backup's new Recovery Key.
+    func exportBackup(vault id: String? = nil, passphrase: String) async throws -> (url: URL, recoveryCode: String) {
+        guard let vault = backupVault(id) else { throw VaultStore.noCore }
+        guard !busy else { throw Self.busyError }
+        busy = true
+        defer { busy = false }
+        return try await vault.exportBackup(passphrase: passphrase)
     }
 
     /// Restores a backup or snapshot. Into a named vault, or by default the vault the

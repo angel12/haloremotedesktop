@@ -265,6 +265,25 @@ final class VaultStore: Identifiable {
         return url
     }
 
+    /// A server vault has no passphrase or Recovery Key of its own: its backup needs a
+    /// passphrase chosen for it (`exportBackup(passphrase:)`), or it would open nowhere.
+    var backupNeedsPassphrase: Bool {
+        guard let core else { return false }
+        return (try? core.backupNeedsPassphrase()) ?? false
+    }
+
+    /// Exports a vault that `backupNeedsPassphrase` (unlocked): the copy also opens with
+    /// `passphrase` and the returned Recovery Key, shown once. This vault is unchanged.
+    func exportBackup(passphrase: String) async throws -> (url: URL, recoveryCode: String) {
+        guard let core else { throw Self.noCore }
+        let day = Date.now.formatted(.iso8601.year().month().day())
+        let url = FileManager.default.temporaryDirectory.appending(path: Self.backupFileName(vaultName: entry.name, day: day))
+        let code = try await Task.detached {
+            try core.exportBackupWithPassphrase(path: url.path(percentEncoded: false), passphrase: passphrase)
+        }.value
+        return (url, code)
+    }
+
     /// "<vault> Backup <day>.halobackup", with characters a file name can't hold (a path
     /// separator, ":" or a control character) replaced by "-". A name of only dots, which
     /// would read as a folder or hide the file, becomes "Vault".

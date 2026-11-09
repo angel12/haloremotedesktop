@@ -242,6 +242,33 @@ impl VaultHeader {
         !self.wrapped_by_passphrase.is_empty() || !self.wrapped_by_recovery.is_empty()
     }
 
+    /// A copy of this header that `passphrase` and a new Recovery Key also
+    /// open, for exporting a server vault (whose header has neither) as a
+    /// backup that opens without the server. `key` must be this vault's key;
+    /// the vault id, key id and records are unchanged.
+    pub fn with_secret_wraps(
+        &self,
+        key: &VaultKey,
+        passphrase: &str,
+        kdf: KdfParams,
+    ) -> Result<(VaultHeader, RecoveryKey), VaultError> {
+        let passphrase = normalize_new(passphrase)?;
+        kdf.check_create()?;
+        self.verify_key(key)?;
+        let recovery_key = RecoveryKey::generate();
+        let mut next = self.clone();
+        next.passphrase_kdf = kdf;
+        next.recovery_kdf = kdf;
+        next.passphrase_salt = random_salt();
+        next.recovery_salt = random_salt();
+        let pkek = derive_kek(passphrase.as_bytes(), &next.passphrase_salt, kdf)?;
+        let rkek = derive_kek(recovery_key.as_bytes(), &next.recovery_salt, kdf)?;
+        next.wrapped_by_passphrase = wrap(&pkek, next.vault_id, RT_WRAP_PASSPHRASE, key)?;
+        next.wrapped_by_recovery = wrap(&rkek, next.vault_id, RT_WRAP_RECOVERY, key)?;
+        next.seal_check(key)?;
+        Ok((next, recovery_key))
+    }
+
     /// SHA-256 over every field except `key_check`, in a fixed order with length prefixes.
     fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -436,6 +463,30 @@ mod tests {
         let back = VaultHeader::from_json(&header.to_json()).unwrap();
         assert_eq!(back, header);
         assert!(create_vault("pw", KDF).unwrap().header.has_secret_wraps());
+    }
+
+    #[test]
+    fn a_server_header_gains_both_wraps_for_a_backup() {
+        let id = Uuid::new_v4();
+        let key = VaultKey::generate();
+        let header = VaultHeader::for_server_vault(id, &key).unwrap();
+        let (backup, recovery) = header.with_secret_wraps(&key, "backup pw", KDF).unwrap();
+        assert!(backup.has_secret_wraps());
+        assert_eq!((backup.vault_id, backup.key_id), (id, header.key_id));
+        let by_pass = backup.unlock_with_passphrase("backup pw").unwrap();
+        let by_recovery = backup.unlock_with_recovery(&recovery).unwrap();
+        assert_eq!(by_pass.as_bytes(), key.as_bytes());
+        assert_eq!(by_recovery.as_bytes(), key.as_bytes());
+        assert_eq!(
+            header
+                .with_secret_wraps(&VaultKey::generate(), "pw", KDF)
+                .unwrap_err(),
+            VaultError::WrongVaultKey
+        );
+        assert_eq!(
+            header.with_secret_wraps(&key, "", KDF).unwrap_err(),
+            VaultError::EmptyPassphrase
+        );
     }
 
     #[test]

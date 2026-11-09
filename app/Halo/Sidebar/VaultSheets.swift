@@ -159,8 +159,6 @@ struct RemoveVaultSheet: View {
     @Environment(\.dismiss) private var dismiss
     let vault: VaultStore
     @State private var typed = ""
-    @State private var exported: BackupDocument?
-    @State private var exporting = false
     @State private var error: String?
 
     private var check: RemovalCheck { vault.removalCheck }
@@ -192,11 +190,8 @@ struct RemoveVaultSheet: View {
                     Text("This deletes \(vault.name) and everything in it from this device. Export a backup first if you might need it.")
                 }
                 if check.needsConfirmation {
-                    AsyncActionButton(title: "Export Backup…", identifier: "removeExportBackup",
-                                      disabled: vault.core == nil, error: $error) {
-                        exported = BackupDocument(url: try await store.exportBackup(vault: vault.id))
-                        exporting = true
-                    }
+                    ExportBackupButton(vault: vault.id, identifier: "removeExportBackup",
+                                       disabled: vault.core == nil, error: $error)
                     TextField("Type \(vault.name) to confirm", text: $typed)
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("removeVaultName")
@@ -220,12 +215,6 @@ struct RemoveVaultSheet: View {
                     .disabled(!confirmed)
                     .accessibilityIdentifier("removeVaultConfirm")
                 }
-            }
-            .fileExporter(
-                isPresented: $exporting, document: exported, contentType: .data,
-                defaultFilename: exported?.url.lastPathComponent
-            ) { result in
-                if case .failure(let failure) = result { error = presentableMessage(failure) }
             }
         }
         // A fresh count of what hasn't reached iCloud; it then follows the sync status.

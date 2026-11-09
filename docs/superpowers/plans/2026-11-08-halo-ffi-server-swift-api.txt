@@ -1,5 +1,5 @@
 # Swift API added by the server client FFI (S3: client crypto and sync, tasks 5-8; after review, on the final S2;
-#   S4 task 1 adds ServerAccount.lockKeyPair()).
+#   S4 task 1 adds ServerAccount.lockKeyPair(); the final review adds the server-vault backup calls).
 # Generated: `cargo build --locked -p halo-ffi --lib` (debug host build), then
 #   `cargo run --locked -p halo-ffi --bin uniffi-bindgen -- generate --library target/debug/libhalo_ffi.dylib
 #   --language swift --out-dir <dir>` (the command scripts/build-xcframework.sh runs, on the release build),
@@ -74,6 +74,11 @@
 #   by Rust; queued edits stay and are sent after signing in again.
 # - vaultGone(entryId:): the vault was deleted on the server or access was removed. Sync for it stopped; the
 #   local copy is untouched: offer an export, then registry.remove(id:deleteData:true).
+# - Backups: a server vault has no passphrase of its own. HaloCore.backupNeedsPassphrase() is true for it and
+#   exportBackup(path:) throws .invalid; call exportBackupWithPassphrase(path:passphrase:) while it is
+#   unlocked (slow: key derivation). It returns the backup's new Recovery Key (show it once, with the
+#   new-vault confirmation). The file opens as a Local vault with that passphrase or Recovery Key; the live
+#   vault is unchanged. .invalid for a locked vault or one with its own passphrase.
 # - Sync runs in Rust: one WebSocket per server, polling every 60 s while it is down, reconnect backoff 1 s
 #   doubling to 5 min, a socket silent for 75 s counts as dropped, pushes 1 s after the last local edit, a
 #   failed sync is retried with backoff, and a server restored from an older backup gets everything sent
@@ -113,182 +118,186 @@
 # TOTP secret JBQWY3ZAORSXG5BAKRHVIUBANNSXSIJB.
 #
 # ServerAccount (protocol, then class):
-2277: public protocol ServerAccountProtocol: AnyObject, Sendable {
-2284:     func attachVault(vaultId: String) throws  -> VaultEntry
-2291:     func changePassphrase(old: String, new: String) throws
-2296:     func changePassword(current: String, new: String, totp: String) throws
-2301:     func createVault(name: String) throws  -> VaultEntry
-2303:     func info()  -> ServerAccountInfo
-2308:     func listVaults() throws  -> [ServerVaultInfo]
-2317:     func lockKeyPair()
-2323:     func renameDevice(name: String) throws
-2331:     func resume(refreshToken: String, privateKey: Data?) throws
-2337:     func setListener(listener: ServerAccountListener?)
-2344:     func setupKeyPair(passphrase: String) throws  -> KeyPairSetup
-2353:     func signOut()  -> Bool
-2355:     func status()  -> ServerStatus
-2360:     func syncNow()
-2366:     func unlockKeyPair(passphrase: String) throws  -> KeyHandoff
-2371:     func unlockKeyPairWithRecovery(code: String) throws  -> KeyHandoff
-2377:     func unlockVault(entryId: String) throws  -> KeyHandoff
-2383:     func vaultStatus(entryId: String)  -> ServerStatus?
-2391:     func convertMovedVault(entryId: String) throws  -> VaultEntry
-2403:     func finishMoveToServer(entryId: String) throws  -> VaultEntry
-2412:     func moveVaultToServer(entryId: String) throws  -> ServerMoveProgress
-2418:     func pendingMoves()  -> [String]
+2325: public protocol ServerAccountProtocol: AnyObject, Sendable {
+2332:     func attachVault(vaultId: String) throws  -> VaultEntry
+2339:     func changePassphrase(old: String, new: String) throws
+2344:     func changePassword(current: String, new: String, totp: String) throws
+2349:     func createVault(name: String) throws  -> VaultEntry
+2351:     func info()  -> ServerAccountInfo
+2356:     func listVaults() throws  -> [ServerVaultInfo]
+2365:     func lockKeyPair()
+2371:     func renameDevice(name: String) throws
+2379:     func resume(refreshToken: String, privateKey: Data?) throws
+2385:     func setListener(listener: ServerAccountListener?)
+2392:     func setupKeyPair(passphrase: String) throws  -> KeyPairSetup
+2401:     func signOut()  -> Bool
+2403:     func status()  -> ServerStatus
+2408:     func syncNow()
+2414:     func unlockKeyPair(passphrase: String) throws  -> KeyHandoff
+2419:     func unlockKeyPairWithRecovery(code: String) throws  -> KeyHandoff
+2425:     func unlockVault(entryId: String) throws  -> KeyHandoff
+2431:     func vaultStatus(entryId: String)  -> ServerStatus?
+2439:     func convertMovedVault(entryId: String) throws  -> VaultEntry
+2451:     func finishMoveToServer(entryId: String) throws  -> VaultEntry
+2460:     func moveVaultToServer(entryId: String) throws  -> ServerMoveProgress
+2466:     func pendingMoves()  -> [String]
 #
-2425: open class ServerAccount: ServerAccountProtocol, @unchecked Sendable {
-2483: open func attachVault(vaultId: String)throws  -> VaultEntry  {
-2498: open func changePassphrase(old: String, new: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
-2511: open func changePassword(current: String, new: String, totp: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
-2525: open func createVault(name: String)throws  -> VaultEntry  {
-2535: open func info() -> ServerAccountInfo  {
-2547: open func listVaults()throws  -> [ServerVaultInfo]  {
-2563: open func lockKeyPair()  {try! rustCall() {
-2575: open func renameDevice(name: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
-2590: open func resume(refreshToken: String, privateKey: Data?)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
-2604: open func setListener(listener: ServerAccountListener?)  {try! rustCall() {
-2618: open func setupKeyPair(passphrase: String)throws  -> KeyPairSetup  {
-2635: open func signOut() -> Bool  {
-2644: open func status() -> ServerStatus  {
-2656: open func syncNow()  {try! rustCall() {
-2668: open func unlockKeyPair(passphrase: String)throws  -> KeyHandoff  {
-2681: open func unlockKeyPairWithRecovery(code: String)throws  -> KeyHandoff  {
-2695: open func unlockVault(entryId: String)throws  -> KeyHandoff  {
-2709: open func vaultStatus(entryId: String) -> ServerStatus?  {
-2725: open func convertMovedVault(entryId: String)throws  -> VaultEntry  {
-2745: open func finishMoveToServer(entryId: String)throws  -> VaultEntry  {
-2762: open func moveVaultToServer(entryId: String)throws  -> ServerMoveProgress  {
-2776: open func pendingMoves() -> [String]  {
+2473: open class ServerAccount: ServerAccountProtocol, @unchecked Sendable {
+2531: open func attachVault(vaultId: String)throws  -> VaultEntry  {
+2546: open func changePassphrase(old: String, new: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+2559: open func changePassword(current: String, new: String, totp: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+2573: open func createVault(name: String)throws  -> VaultEntry  {
+2583: open func info() -> ServerAccountInfo  {
+2595: open func listVaults()throws  -> [ServerVaultInfo]  {
+2611: open func lockKeyPair()  {try! rustCall() {
+2623: open func renameDevice(name: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+2638: open func resume(refreshToken: String, privateKey: Data?)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+2652: open func setListener(listener: ServerAccountListener?)  {try! rustCall() {
+2666: open func setupKeyPair(passphrase: String)throws  -> KeyPairSetup  {
+2683: open func signOut() -> Bool  {
+2692: open func status() -> ServerStatus  {
+2704: open func syncNow()  {try! rustCall() {
+2716: open func unlockKeyPair(passphrase: String)throws  -> KeyHandoff  {
+2729: open func unlockKeyPairWithRecovery(code: String)throws  -> KeyHandoff  {
+2743: open func unlockVault(entryId: String)throws  -> KeyHandoff  {
+2757: open func vaultStatus(entryId: String) -> ServerStatus?  {
+2773: open func convertMovedVault(entryId: String)throws  -> VaultEntry  {
+2793: open func finishMoveToServer(entryId: String)throws  -> VaultEntry  {
+2810: open func moveVaultToServer(entryId: String)throws  -> ServerMoveProgress  {
+2824: open func pendingMoves() -> [String]  {
 #
 # ServerAccountListener (foreign protocol; implement in Swift):
-2839: public protocol ServerAccountListener: AnyObject, Sendable {
-2845:     func saveRefreshToken(accountId: String, token: String)  -> Bool
-2850:     func statusChanged(accountId: String)
-2855:     func vaultStatusChanged(entryId: String)
-2861:     func vaultGone(entryId: String)
+2887: public protocol ServerAccountListener: AnyObject, Sendable {
+2893:     func saveRefreshToken(accountId: String, token: String)  -> Bool
+2898:     func statusChanged(accountId: String)
+2903:     func vaultStatusChanged(entryId: String)
+2909:     func vaultGone(entryId: String)
 #
 # VaultRegistry additions (existing class):
-4329:     func removeServerAccount(accountId: String) throws
-4331:     func serverAccount(accountId: String) throws  -> ServerAccount
-4336:     func serverAccounts() throws  -> [ServerAccount]
-4345:     func signInToServer(request: ServerSignIn) throws  -> ServerSignedIn
-4601: open func removeServerAccount(accountId: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
-4610: open func serverAccount(accountId: String)throws  -> ServerAccount  {
-4623: open func serverAccounts()throws  -> [ServerAccount]  {
-4639: open func signInToServer(request: ServerSignIn)throws  -> ServerSignedIn  {
+4377:     func removeServerAccount(accountId: String) throws
+4379:     func serverAccount(accountId: String) throws  -> ServerAccount
+4384:     func serverAccounts() throws  -> [ServerAccount]
+4393:     func signInToServer(request: ServerSignIn) throws  -> ServerSignedIn
+4649: open func removeServerAccount(accountId: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+4658: open func serverAccount(accountId: String)throws  -> ServerAccount  {
+4671: open func serverAccounts()throws  -> [ServerAccount]  {
+4687: open func signInToServer(request: ServerSignIn)throws  -> ServerSignedIn  {
 #
-# HaloCore additions (existing class):
-1360:     func forgetIcloudCopy() throws
-1366:     func hasIcloudCopy() throws  -> Bool
-1954: open func forgetIcloudCopy()throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
-1966: open func hasIcloudCopy()throws  -> Bool  {
+# HaloCore additions (existing class; backupNeedsPassphrase / exportBackupWithPassphrase added by the final review):
+1196:     func backupNeedsPassphrase() throws  -> Bool
+1211:     func exportBackupWithPassphrase(path: String, passphrase: String) throws  -> String
+1376:     func forgetIcloudCopy() throws
+1382:     func hasIcloudCopy() throws  -> Bool
+1533: open func backupNeedsPassphrase()throws  -> Bool  {
+1562: open func exportBackupWithPassphrase(path: String, passphrase: String)throws  -> String  {
+2002: open func forgetIcloudCopy()throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+2014: open func hasIcloudCopy()throws  -> Bool  {
 #
 # SyncEngine additions (existing class):
-3479:     func movedTo() throws  -> String?
-3739: open func movedTo()throws  -> String?  {
+3527:     func movedTo() throws  -> String?
+3787: open func movedTo()throws  -> String?  {
 #
 # Free function:
-11992: public func serverInviteInfo(url: String, token: String)throws  -> ServerInvite  {
+12040: public func serverInviteInfo(url: String, token: String)throws  -> ServerInvite  {
 #
 # ServerAccountInfo (record):
-6594: public struct ServerAccountInfo: Equatable, Hashable {
-6598:     public var accountId: String
-6602:     public var url: String
-6603:     public var host: String
-6604:     public var username: String
-6605:     public var deviceId: String
-6609:     public var plainHttp: Bool
-6613:     public var keyPairUnlocked: Bool
-6617:     public var passphraseEveryDays: UInt32?
-6653: extension ServerAccountInfo: Sendable {}
+6642: public struct ServerAccountInfo: Equatable, Hashable {
+6646:     public var accountId: String
+6650:     public var url: String
+6651:     public var host: String
+6652:     public var username: String
+6653:     public var deviceId: String
+6657:     public var plainHttp: Bool
+6661:     public var keyPairUnlocked: Bool
+6665:     public var passphraseEveryDays: UInt32?
+6701: extension ServerAccountInfo: Sendable {}
 #
 # ServerSignIn (record):
-6926: public struct ServerSignIn: Equatable, Hashable {
-6930:     public var url: String
-6931:     public var username: String
-6932:     public var password: String
-6933:     public var totp: String
-6937:     public var deviceName: String
-6941:     public var platform: String
-6969: extension ServerSignIn: Sendable {}
+6974: public struct ServerSignIn: Equatable, Hashable {
+6978:     public var url: String
+6979:     public var username: String
+6980:     public var password: String
+6981:     public var totp: String
+6985:     public var deviceName: String
+6989:     public var platform: String
+7017: extension ServerSignIn: Sendable {}
 #
 # ServerSignedIn (record):
-7017: public struct ServerSignedIn {
-7018:     public var account: ServerAccount
-7022:     public var refreshToken: String
-7026:     public var hasKeyPair: Bool
-7048: extension ServerSignedIn: Sendable {}
+7065: public struct ServerSignedIn {
+7066:     public var account: ServerAccount
+7070:     public var refreshToken: String
+7074:     public var hasKeyPair: Bool
+7096: extension ServerSignedIn: Sendable {}
 #
 # KeyPairSetup (record):
-5954: public struct KeyPairSetup: Equatable, Hashable {
-5958:     public var recoveryCode: String
-5962:     public var privateKey: KeyHandoff
-5983: extension KeyPairSetup: Sendable {}
+6002: public struct KeyPairSetup: Equatable, Hashable {
+6006:     public var recoveryCode: String
+6010:     public var privateKey: KeyHandoff
+6031: extension KeyPairSetup: Sendable {}
 #
 # ServerVaultInfo (record):
-7090: public struct ServerVaultInfo: Equatable, Hashable {
-7091:     public var vaultId: String
-7092:     public var createdAt: Int64
-7096:     public var entryId: String?
-7115: extension ServerVaultInfo: Sendable {}
+7138: public struct ServerVaultInfo: Equatable, Hashable {
+7139:     public var vaultId: String
+7140:     public var createdAt: Int64
+7144:     public var entryId: String?
+7163: extension ServerVaultInfo: Sendable {}
 #
 # ServerInvite (record):
-6790: public struct ServerInvite: Equatable, Hashable {
-6791:     public var username: String
-6792:     public var server: String
-6807: extension ServerInvite: Sendable {}
+6838: public struct ServerInvite: Equatable, Hashable {
+6839:     public var username: String
+6840:     public var server: String
+6855: extension ServerInvite: Sendable {}
 #
 # ServerMoveProgress (record):
-6847: public struct ServerMoveProgress: Equatable, Hashable {
-6851:     public var uploaded: UInt32
-6855:     public var total: UInt32
-6859:     public var resumed: Bool
-6884: extension ServerMoveProgress: Sendable {}
+6895: public struct ServerMoveProgress: Equatable, Hashable {
+6899:     public var uploaded: UInt32
+6903:     public var total: UInt32
+6907:     public var resumed: Bool
+6932: extension ServerMoveProgress: Sendable {}
 #
 # ServerStatus (enum):
-10201: public enum ServerStatus: Equatable, Hashable {
-10203:     case synced
-10204:     case syncing
-10208:     case offline(host: String
-10213:     case signedOut
-10217:     case updateRequired
-10222:     case error(message: String
-10232: extension ServerStatus: Sendable {}
+10249: public enum ServerStatus: Equatable, Hashable {
+10251:     case synced
+10252:     case syncing
+10256:     case offline(host: String
+10261:     case signedOut
+10265:     case updateRequired
+10270:     case error(message: String
+10280: extension ServerStatus: Sendable {}
 #
 # VaultKind (enum, changed: .server is new):
-10942: public enum VaultKind: Equatable, Hashable {
-10944:     case icloud
-10945:     case local
-10950:     case server(url: String, accountId: String
-10960: extension VaultKind: Sendable {}
+10990: public enum VaultKind: Equatable, Hashable {
+10992:     case icloud
+10993:     case local
+10998:     case server(url: String, accountId: String
+11008: extension VaultKind: Sendable {}
 #
 # ErrorKind (enum, changed: the last seven cases are new):
-8095: public enum ErrorKind: Equatable, Hashable {
-8100:     case corruptHeader
-8101:     case wrongPassphrase
-8102:     case recoveryKeyTypo
-8103:     case recoveryKeyFormat
-8104:     case wrongVaultKey
-8105:     case weakPassphrase
-8106:     case weakKdf
-8107:     case locked
-8108:     case notFound
-8109:     case inUse
-8110:     case invalid
-8111:     case storage
-8112:     case corrupt
-8113:     case unexpected
-8117:     case noAddress
-8118:     case invalidKey
-8122:     case wrongKeyPassphrase
-8123:     case unsupportedKeyType
-8127:     case restoreIncomplete
-8131:     case signInFailed
-8135:     case throttled
-8139:     case serverUnreachable
-8143:     case signedOut
-8147:     case updateRequired
-8151:     case keyPairExists
-8155:     case noKeyPair
-8164: extension ErrorKind: Sendable {}
+8143: public enum ErrorKind: Equatable, Hashable {
+8148:     case corruptHeader
+8149:     case wrongPassphrase
+8150:     case recoveryKeyTypo
+8151:     case recoveryKeyFormat
+8152:     case wrongVaultKey
+8153:     case weakPassphrase
+8154:     case weakKdf
+8155:     case locked
+8156:     case notFound
+8157:     case inUse
+8158:     case invalid
+8159:     case storage
+8160:     case corrupt
+8161:     case unexpected
+8165:     case noAddress
+8166:     case invalidKey
+8170:     case wrongKeyPassphrase
+8171:     case unsupportedKeyType
+8175:     case restoreIncomplete
+8179:     case signInFailed
+8183:     case throttled
+8187:     case serverUnreachable
+8191:     case signedOut
+8195:     case updateRequired
+8199:     case keyPairExists
+8203:     case noKeyPair
+8212: extension ErrorKind: Sendable {}

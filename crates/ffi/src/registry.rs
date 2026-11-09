@@ -1354,6 +1354,67 @@ mod tests {
         assert_eq!(reg.vaults().len(), 1);
     }
 
+    /// Final review C1: a server vault has no passphrase header, so its
+    /// export carries one chosen for the backup and a new Recovery Key.
+    #[test]
+    fn a_server_vaults_backup_opens_as_a_local_vault() {
+        let src = tempfile::tempdir().unwrap();
+        let core = HaloCore::open_with_kdf(src.path(), KDF).unwrap();
+        let vault_id = Uuid::new_v4();
+        core.create_server_vault(
+            vault_id,
+            halo_core_vault::VaultKey::generate(),
+            b"sealed grant",
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        add_credential(&core, "On the server");
+        let backup = src.path().join("server.halobackup");
+        let path = backup.to_str().unwrap().to_string();
+
+        assert!(core.backup_needs_passphrase().unwrap());
+        assert_eq!(kind(core.export_backup(path.clone())), ErrorKind::Invalid);
+        assert!(!backup.exists());
+        let code = core
+            .export_backup_with_passphrase(path.clone(), "backup pw".into())
+            .unwrap();
+        // The live vault is still a server vault.
+        assert!(core.backup_needs_passphrase().unwrap());
+        core.lock();
+        assert_eq!(
+            kind(core.export_backup_with_passphrase(path.clone(), "pw".into())),
+            ErrorKind::Invalid
+        );
+        drop(core);
+
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(dir.path());
+        let BackupAdd::Added { entry } = reg.add_from_backup(path).unwrap() else {
+            panic!("expected Added");
+        };
+        assert_eq!(entry.kind, VaultKind::Local);
+        assert_eq!(entry.id, vault_id.to_string());
+        let restored = reg.core(entry.id).unwrap();
+        assert!(!restored.backup_needs_passphrase().unwrap());
+        restored.unlock_with_passphrase("backup pw".into()).unwrap();
+        assert_eq!(restored.credentials().unwrap()[0].name, "On the server");
+        restored.lock();
+        restored.unlock_with_recovery(code).unwrap();
+        assert_eq!(restored.credentials().unwrap()[0].name, "On the server");
+        // A vault with its own passphrase exports as before, not with a second one.
+        let again = dir.path().join("again.sqlite");
+        assert_eq!(
+            kind(
+                restored
+                    .export_backup_with_passphrase(again.to_str().unwrap().into(), "other".into())
+            ),
+            ErrorKind::Invalid
+        );
+        restored
+            .export_backup(again.to_str().unwrap().into())
+            .unwrap();
+    }
+
     #[test]
     fn remove_closes_sessions_and_deletes_data() {
         use halo_session::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};

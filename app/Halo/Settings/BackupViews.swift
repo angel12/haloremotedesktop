@@ -32,18 +32,13 @@ struct BackupRestoreConfirmation {
 struct BackupSection: View {
     @Environment(AppStore.self) private var store
     var vaultId: String?
-    @State private var exported: BackupDocument?
-    @State private var exporting = false
     @State private var snapshots: [SnapshotInfo] = []
     @State private var pending: SnapshotInfo?
     @State private var error: String?
 
     var body: some View {
         Section {
-            AsyncActionButton(title: "Export Backup…", identifier: "exportBackup", error: $error) {
-                exported = BackupDocument(url: try await store.exportBackup(vault: vaultId))
-                exporting = true
-            }
+            ExportBackupButton(vault: vaultId, error: $error)
             RestoreBackupButton(error: $error, vault: vaultId)
             ForEach(snapshots, id: \.path) { snapshot in
                 LabeledContent(snapshotLabel(snapshot)) {
@@ -55,16 +50,10 @@ struct BackupSection: View {
         } header: {
             Text("Backups")
         } footer: {
-            Text("A backup is encrypted: it opens with the passphrase or Recovery Key it was made with. Halo also keeps a snapshot of the vault each day you unlock it, for 7 days.")
+            Text(ExportBackupButton.footer + " Halo also keeps a snapshot of the vault each day you unlock it, for 7 days.")
         }
         .onAppear { snapshots = store.snapshots(vault: vaultId) }
         .onChange(of: vaultId) { snapshots = store.snapshots(vault: vaultId) }
-        .fileExporter(
-            isPresented: $exporting, document: exported, contentType: .data,
-            defaultFilename: exported?.url.lastPathComponent
-        ) { result in
-            if case .failure(let failure) = result { error = presentableMessage(failure) }
-        }
         .confirmationDialog(
             "Restore this snapshot?", isPresented: .init(get: { pending != nil }, set: { if !$0 { pending = nil } }),
             presenting: pending
@@ -85,6 +74,89 @@ struct BackupSection: View {
         let date = Date(timeIntervalSince1970: TimeInterval(snapshot.takenAtMs) / 1000)
         let text = date.formatted(date: .abbreviated, time: .shortened)
         return snapshot.preRestore ? "\(text) (before a restore)" : text
+    }
+}
+
+/// Export Backup…: saves an encrypted copy of a vault. A server vault has no passphrase or
+/// Recovery Key of its own, so its backup first gets a passphrase chosen for it and a new
+/// Recovery Key (the new-vault screens); otherwise the copy would open nowhere.
+struct ExportBackupButton: View {
+    static let footer = "A backup is encrypted: it opens with the vault's passphrase or Recovery Key when it was made, or, for a server vault, with the passphrase and Recovery Key chosen for the backup."
+    @Environment(AppStore.self) private var store
+    /// The vault to export; nil means the default (see `AppStore.exportBackup`).
+    var vault: String?
+    var identifier = "exportBackup"
+    var disabled = false
+    @Binding var error: String?
+    @State private var exported: BackupDocument?
+    @State private var exporting = false
+    @State private var choosingPassphrase = false
+
+    var body: some View {
+        AsyncActionButton(title: "Export Backup…", identifier: identifier, disabled: disabled, error: $error) {
+            if store.backupNeedsPassphrase(vault: vault) {
+                exported = nil
+                choosingPassphrase = true
+            } else {
+                exported = BackupDocument(url: try await store.exportBackup(vault: vault))
+                exporting = true
+            }
+        }
+        .sheet(isPresented: $choosingPassphrase, onDismiss: { exporting = exported != nil }) {
+            BackupPassphraseSheet(vault: vault) { exported = BackupDocument(url: $0) }
+        }
+        .fileExporter(
+            isPresented: $exporting, document: exported, contentType: .data,
+            defaultFilename: exported?.url.lastPathComponent
+        ) { result in
+            if case .failure(let failure) = result { error = presentableMessage(failure) }
+        }
+    }
+}
+
+/// A server vault's backup: a passphrase entered twice, then its new Recovery Key, confirmed
+/// like a new vault's. `onExported` gets the file once the Recovery Key is confirmed.
+struct BackupPassphraseSheet: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    var vault: String?
+    let onExported: (URL) -> Void
+    @State private var made: (url: URL, recoveryCode: String)?
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            if let made {
+                ScrollView {
+                    RecoveryKeyConfirmation(
+                        code: made.recoveryCode,
+                        intro: "If you forget the backup's passphrase, this code is the only way to open the backup. Halo can't show it again.",
+                        codeIdentifier: "backupRecoveryCode"
+                    ) {
+                        onExported(made.url)
+                        dismiss()
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .navigationTitle("Backup Recovery Key")
+                .interactiveDismissDisabled(true)
+            } else {
+                CreateVaultFlow(
+                    onCancel: { dismiss() },
+                    onCreate: { _, passphrase in
+                        error = nil
+                        do { made = try await store.exportBackup(vault: vault, passphrase: passphrase) }
+                        catch { self.error = presentableMessage(error) }
+                    },
+                    heading: "Choose a passphrase for the backup",
+                    explanation: "This vault opens with your server account. Its backup opens with this passphrase, or the Recovery Key shown next, without the server.",
+                    createTitle: "Export Backup",
+                    busyTitle: "Making the backup…",
+                    error: error
+                )
+                .navigationTitle("Export Backup")
+            }
+        }
     }
 }
 
