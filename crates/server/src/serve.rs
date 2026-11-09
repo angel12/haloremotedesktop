@@ -1,10 +1,41 @@
-//! Running the app on a listener.
+//! Running the server: `halo-server serve`.
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
+use axum::serve::ListenerExt;
 use axum::Router;
+use halo_server_auth::{AuthError, PasswordParams};
 use tokio::net::TcpListener;
+
+use crate::admin::{self, AdminError};
+use crate::api::stream::PING_INTERVAL;
+use crate::state::ServerParts;
+use crate::{
+    api, backup, tls, AppState, Config, ConfigError, DataDir, Db, StoreError, SystemClock,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Admin(#[from] AdminError),
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error("listening on {addr}: {source}")]
+    Listen {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
+    #[error("TLS: {0}")]
+    Tls(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
 
 /// Serves `app` on `listener` until `shutdown` resolves. Handlers see the
 /// peer address through `ConnectInfo<SocketAddr>` (for client IPs).
@@ -19,4 +50,101 @@ pub async fn serve_on(
     )
     .with_graceful_shutdown(shutdown)
     .await
+}
+
+/// Like [`serve_on`], over TLS.
+pub async fn serve_tls_on(
+    listener: TcpListener,
+    config: Arc<tokio_rustls::rustls::ServerConfig>,
+    app: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    // `tap_io` makes axum's `ConnectInfo<SocketAddr>` work for a custom listener.
+    let listener = tls::TlsListener::new(listener, config)?.tap_io(|_| {});
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
+/// Opens the data directory and builds the production state: config
+/// (written with defaults if missing), database (migrated), system clock.
+pub fn open_state(data_dir: &DataDir) -> Result<AppState, ServeError> {
+    let config = Config::load_or_create(&data_dir.0)?;
+    let db = Db::open(&data_dir.db_path())?;
+    Ok(AppState::new(ServerParts {
+        db,
+        config,
+        data_dir: data_dir.clone(),
+        clock: Arc::new(SystemClock),
+        password_params: PasswordParams::DEFAULT,
+        ping_interval: PING_INTERVAL,
+    })?)
+}
+
+/// `halo-server serve`: logs the setup link while no admin exists, starts
+/// nightly backups and serves until `shutdown`. `extra` routes (the web
+/// admin, plan S2) share the app's layers.
+pub async fn run(
+    state: AppState,
+    extra: Router<AppState>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), ServeError> {
+    if let Some(link) = admin::ensure_setup_link(&state).await? {
+        tracing::warn!("No admin yet. Create one at {}", link.url);
+    }
+    let backups = tokio::spawn(backup::nightly(state.clone()));
+    let config = state.config().clone();
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .map_err(|source| ServeError::Listen {
+            addr: config.listen,
+            source,
+        })?;
+    let app = api::app_with(state, extra);
+    let result = match (&config.tls_cert, &config.tls_key) {
+        (Some(cert), Some(key)) => {
+            let tls = tls::load_config(cert, key).map_err(ServeError::Tls)?;
+            tracing::info!(
+                "halo-server {} listening on https://{}",
+                crate::VERSION,
+                config.listen
+            );
+            serve_tls_on(listener, tls, app, shutdown).await
+        }
+        _ => {
+            tracing::info!(
+                "halo-server {} listening on http://{}",
+                crate::VERSION,
+                config.listen
+            );
+            serve_on(listener, app, shutdown).await
+        }
+    };
+    backups.abort();
+    Ok(result?)
+}
+
+/// Resolves on Ctrl-C or SIGTERM (`docker stop`).
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
 }

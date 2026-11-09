@@ -7,6 +7,8 @@
 
 pub mod admin;
 pub mod api;
+pub mod backup;
+pub mod cli;
 pub mod clock;
 pub mod config;
 pub mod db;
@@ -18,6 +20,7 @@ pub mod state;
 pub mod store;
 #[cfg(feature = "test-support")]
 pub mod testing;
+pub mod tls;
 
 pub use api::{app, app_with};
 pub use clock::{Clock, ManualClock, SystemClock};

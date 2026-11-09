@@ -16,6 +16,7 @@ use halo_server_auth::{
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
+use crate::backup::{self, BackupInfo};
 use crate::store::{self, Device, ServerSettings, User, VaultStats};
 use crate::{AppState, StoreError};
 
@@ -50,6 +51,8 @@ pub enum AdminError {
     UsernameRequired,
     #[error("password hashing failed")]
     Hash,
+    #[error("backup failed: {0}")]
+    Backup(String),
 }
 
 impl From<AuthError> for AdminError {
@@ -597,4 +600,28 @@ pub async fn complete_invite(
         Ok(user)
     })
     .await
+}
+
+/// "Back up now": writes a backup into `<data>/backups` and prunes to
+/// `backup_keep`, like the nightly run.
+pub async fn backup_now(state: &AppState) -> Result<BackupInfo, AdminError> {
+    let (db, dir, now, keep) = (
+        state.db().clone(),
+        state.data_dir().backups_dir(),
+        state.now(),
+        state.config().backup_keep as usize,
+    );
+    tokio::task::spawn_blocking(move || backup::backup_into(&db, &dir, now, keep))
+        .await
+        .map_err(|e| AdminError::Backup(e.to_string()))?
+        .map_err(|e| AdminError::Backup(e.to_string()))
+}
+
+/// The newest backup in `<data>/backups` (nightly or manual), if any.
+pub async fn last_backup(state: &AppState) -> Result<Option<BackupInfo>, AdminError> {
+    let dir = state.data_dir().backups_dir();
+    tokio::task::spawn_blocking(move || backup::last_backup(&dir))
+        .await
+        .map_err(|e| AdminError::Backup(e.to_string()))?
+        .map_err(|e| AdminError::Backup(e.to_string()))
 }
