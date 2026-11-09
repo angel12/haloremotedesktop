@@ -379,6 +379,23 @@ impl Tree {
         )
     }
 
+    /// The credential an endpoint with these own `layers` (nearest first, e.g.
+    /// endpoint then host) would resolve to if it sat directly under `parent`.
+    pub fn resolve_credential_under(
+        &self,
+        parent: Option<Uuid>,
+        layers: &[(Origin, CredRef)],
+        protocol: Protocol,
+    ) -> Resolved<CredRef> {
+        let folders = self.folder_chain(parent);
+        first_credential(
+            layers
+                .iter()
+                .copied()
+                .chain(protocol_layers(&folders, protocol)),
+        )
+    }
+
     /// A folder's or host's own credential, inherited through folders' generic credentials.
     pub fn resolve_generic_credential_under(
         &self,

@@ -1,17 +1,22 @@
 use halo_core_model::{
     node_schema, Credential, InsecureAck, InsecureKind, KnownHost, Node, PinnedCert, Protocol,
-    Tree, BASE_SCHEMA_VERSION, SCHEMA_VERSION,
+    Tree, VaultSettings, BASE_SCHEMA_VERSION, CREDENTIAL_KEYED_SCHEMA_VERSION, SCHEMA_VERSION,
+    VAULT_SETTINGS_SCHEMA_VERSION,
 };
 use halo_core_sync::{
-    stamp, Clock, Hlc, Payload, Rules, CREDENTIAL_RULES, NODE_RULES, TRUST_RULES,
+    stamp, Clock, Hlc, Payload, Rules, CREDENTIAL_RULES, NODE_RULES, SETTINGS_RULES, TRUST_RULES,
 };
-use halo_core_vault::{open, seal, Envelope, RecordAad, VaultError, VaultKey};
+use halo_core_vault::{
+    open, seal, unwrap_credential_key, wrap_credential_key, Envelope, RecordAad, VaultError,
+    VaultKey, CAK_DERIVED_KEY_ID,
+};
 use serde::de::DeserializeOwned;
 use serde::Deserialize as _;
 use serde::Serialize;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::keyed_credential::{self, KeyedFrame};
 use crate::sync::{new_device_id, META_DEVICE_ID};
 use crate::{RecordRow, Store, StoreError};
 
@@ -20,6 +25,13 @@ pub const RTYPE_CREDENTIAL: &str = "credential";
 pub const RTYPE_KNOWN_HOST: &str = "known_host";
 pub const RTYPE_INSECURE_ACK: &str = "insecure_ack";
 pub const RTYPE_PINNED_CERT: &str = "pinned_cert";
+pub const RTYPE_VAULT_SETTINGS: &str = "vault_settings";
+
+/// The one vault-settings record's fixed id. Every vault has its own store
+/// (and its own sync zone), so a constant is enough; it also makes two
+/// devices that both set a name before syncing edit the same record and
+/// merge instead of creating duplicates. Next to the header's `...0001`.
+pub const VAULT_SETTINGS_RECORD_ID: Uuid = Uuid::from_u128(0x4a1d0000_0000_4000_8000_000000000002);
 
 pub(crate) const META_HLC_LAST: &str = "hlc_last";
 
@@ -28,6 +40,7 @@ pub fn rules_for(rtype: &str) -> &'static Rules {
     match rtype {
         RTYPE_NODE => &NODE_RULES,
         RTYPE_CREDENTIAL => &CREDENTIAL_RULES,
+        RTYPE_VAULT_SETTINGS => &SETTINGS_RULES,
         _ => &TRUST_RULES,
     }
 }
@@ -57,6 +70,15 @@ pub enum RepoError {
     Json(#[from] serde_json::Error),
     #[error("vault key does not match this store")]
     WrongVaultKey,
+}
+
+/// What one [`Repository::migrate_credentials`] batch did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MigrateReport {
+    /// Credentials re-sealed into the keyed format by this call.
+    pub migrated: usize,
+    /// Readable old-format credentials still waiting.
+    pub remaining: usize,
 }
 
 #[derive(Debug, Default)]
@@ -101,6 +123,27 @@ pub(crate) fn quarantine_reason(e: &RepoError) -> String {
     }
 }
 
+/// A record to save with [`Repository::save_batch`].
+pub enum NewRecord<'a> {
+    Node(&'a Node),
+    Credential(&'a Credential),
+    KnownHost(&'a KnownHost),
+    PinnedCert(&'a PinnedCert),
+    InsecureAck(&'a InsecureAck),
+}
+
+impl NewRecord<'_> {
+    fn parts(&self) -> Result<(Uuid, &'static str, serde_json::Value), RepoError> {
+        Ok(match self {
+            Self::Node(v) => (v.id, RTYPE_NODE, serde_json::to_value(v)?),
+            Self::Credential(v) => (v.id, RTYPE_CREDENTIAL, serde_json::to_value(v)?),
+            Self::KnownHost(v) => (v.id, RTYPE_KNOWN_HOST, serde_json::to_value(v)?),
+            Self::PinnedCert(v) => (v.id, RTYPE_PINNED_CERT, serde_json::to_value(v)?),
+            Self::InsecureAck(v) => (v.id, RTYPE_INSECURE_ACK, serde_json::to_value(v)?),
+        })
+    }
+}
+
 /// Encrypted persistence for model types. Requires an unlocked Vault Key.
 pub struct Repository {
     store: Store,
@@ -108,6 +151,8 @@ pub struct Repository {
     key_id: u32,
     /// True when the key was proven against the vault header (`VaultHeader::verify_key`).
     key_verified: bool,
+    /// The Credentials-All Key (id [`CAK_DERIVED_KEY_ID`]); without it keyed credentials can't be read or written.
+    cak: Option<VaultKey>,
     pub(crate) clock: Clock,
 }
 
@@ -132,8 +177,16 @@ impl Repository {
             key,
             key_id,
             key_verified,
+            cak: None,
             clock,
         }
+    }
+
+    /// Supplies the Credentials-All Key (`derive_cak`), enabling the keyed credential format.
+    #[must_use]
+    pub fn with_cak(mut self, cak: VaultKey) -> Self {
+        self.cak = Some(cak);
+        self
     }
 
     pub fn key_id(&self) -> u32 {
@@ -198,6 +251,34 @@ impl Repository {
             }
             _ => Ok(None),
         }
+    }
+
+    /// The vault's settings record, if one was ever saved.
+    pub fn load_vault_settings(&self) -> Result<Option<VaultSettings>, RepoError> {
+        match self.store.get(VAULT_SETTINGS_RECORD_ID)? {
+            Some(row)
+                if row.rtype == RTYPE_VAULT_SETTINGS
+                    && !row.deleted
+                    && row.schema <= SCHEMA_VERSION =>
+            {
+                Ok(Some(self.decrypt(&row)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Saves the vault settings (field-wise clocks; unchanged saves write nothing).
+    pub fn save_vault_settings(
+        &mut self,
+        settings: &VaultSettings,
+        now_ms: i64,
+    ) -> Result<(), RepoError> {
+        self.put(
+            VAULT_SETTINGS_RECORD_ID,
+            RTYPE_VAULT_SETTINGS,
+            settings,
+            now_ms,
+        )
     }
 
     /// Decrypts every node. Unreadable rows are quarantined, newer-schema rows skipped.
@@ -399,7 +480,9 @@ impl Repository {
                     failures.push((row.id, "record id mismatch".to_owned()));
                 }
                 Err(RepoError::Vault(
-                    VaultError::UnsupportedVersion(_) | VaultError::WrongKeyId { .. },
+                    VaultError::UnsupportedVersion(_)
+                    | VaultError::WrongKeyId { .. }
+                    | VaultError::CredentialKeyUnavailable(_),
                 )) => counts.unreadable += 1,
                 Err(e) => {
                     match &e {
@@ -433,8 +516,44 @@ impl Repository {
         value: &T,
         now_ms: i64,
     ) -> Result<(), RepoError> {
+        if let Some(row) = self.prepare_put(id, rtype, value, now_ms)? {
+            self.store.put_local(&row, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Saves new records in one transaction: every record is written and
+    /// queued for sync, or none is. For records that don't exist yet (fresh
+    /// ids); an existing id is saved like any local edit.
+    pub fn save_batch(&mut self, records: &[NewRecord<'_>], now_ms: i64) -> Result<(), RepoError> {
+        let mut rows = Vec::with_capacity(records.len());
+        for record in records {
+            let (id, rtype, value) = record.parts()?;
+            rows.extend(self.prepare_put(id, rtype, &value, now_ms)?);
+        }
+        self.store.put_local_all(&rows, now_ms)?;
+        Ok(())
+    }
+
+    /// The sealed row a local edit would write, or `None` if nothing changed.
+    fn prepare_put<T: Serialize>(
+        &mut self,
+        id: Uuid,
+        rtype: &str,
+        value: &T,
+        now_ms: i64,
+    ) -> Result<Option<RecordRow>, RepoError> {
         let old = match self.store.get(id)? {
-            Some(row) if !row.deleted && row.schema <= SCHEMA_VERSION => self.payload(&row).ok(),
+            Some(row) if !row.deleted && row.schema <= SCHEMA_VERSION => {
+                match self.payload(&row) {
+                    Ok(p) => Some(p),
+                    // Never overwrite a keyed row this device can't open.
+                    Err(e @ RepoError::Vault(VaultError::CredentialKeyUnavailable(_))) => {
+                        return Err(e)
+                    }
+                    Err(_) => None,
+                }
+            }
             _ => None,
         };
         let r = serde_json::to_value(value)?;
@@ -442,11 +561,9 @@ impl Repository {
         let at = self.tick(now_ms)?;
         let changed = stamp(rules_for(rtype), old.as_ref().map(|p| &p.r), &r, &mut c, at);
         if !changed && old.is_some() {
-            return Ok(());
+            return Ok(None);
         }
-        let row = self.seal_payload(id, rtype, &Payload { r, c })?;
-        self.store.put_local(&row, now_ms)?;
-        Ok(())
+        Ok(Some(self.seal_payload(id, rtype, &Payload { r, c })?))
     }
 
     /// Select the schema before sealing: it is authenticated as part of the AAD.
@@ -467,11 +584,15 @@ impl Repository {
                 .map_or(SCHEMA_VERSION, |c| protocol_schema(c.protocol)),
             RTYPE_INSECURE_ACK => InsecureAck::deserialize(&payload.r)
                 .map_or(SCHEMA_VERSION, |a| protocol_schema(a.protocol)),
+            RTYPE_VAULT_SETTINGS => VAULT_SETTINGS_SCHEMA_VERSION,
             _ => BASE_SCHEMA_VERSION,
         }
     }
 
     /// Seals a payload as a row at the schema it needs (no version; the store keeps the old one).
+    ///
+    /// With a CAK set, credentials are written in the keyed format (see
+    /// `keyed_credential`), reusing the CK of the stored row when it is keyed.
     pub fn seal_payload(
         &self,
         id: Uuid,
@@ -479,32 +600,80 @@ impl Repository {
         payload: &Payload,
     ) -> Result<RecordRow, RepoError> {
         let plaintext = Zeroizing::new(serde_json::to_vec(payload)?);
-        let schema = Self::schema_for(rtype, payload);
+        let cak = self.cak.as_ref().filter(|_| rtype == RTYPE_CREDENTIAL);
+        let schema = if cak.is_some() {
+            CREDENTIAL_KEYED_SCHEMA_VERSION
+        } else {
+            Self::schema_for(rtype, payload)
+        };
         let aad = RecordAad {
             record_id: id,
             record_type: rtype,
             schema_version: schema,
         };
-        let envelope = seal(&self.key, self.key_id, &aad, &plaintext)?;
+        let envelope = match cak {
+            None => seal(&self.key, self.key_id, &aad, &plaintext)?.to_bytes(),
+            Some(cak) => {
+                let ck = match self.stored_credential_key(id, cak) {
+                    Some(ck) => ck,
+                    None => VaultKey::generate(),
+                };
+                let wrapped = wrap_credential_key(cak, CAK_DERIVED_KEY_ID, id, &ck)?;
+                let inner = seal(&ck, self.key_id, &aad, &plaintext)?.to_bytes();
+                keyed_credential::encode(CAK_DERIVED_KEY_ID, &wrapped, &inner)?
+            }
+        };
         Ok(RecordRow {
             id,
             rtype: rtype.to_owned(),
             schema,
-            envelope: envelope.to_bytes(),
+            envelope,
             deleted: false,
             version: None,
         })
     }
 
+    /// The CK of the stored keyed row for `id`, so edits keep one CK per credential.
+    fn stored_credential_key(&self, id: Uuid, cak: &VaultKey) -> Option<VaultKey> {
+        let row = self.store.get(id).ok()??;
+        if row.deleted
+            || row.rtype != RTYPE_CREDENTIAL
+            || row.schema != CREDENTIAL_KEYED_SCHEMA_VERSION
+        {
+            return None;
+        }
+        let frame = KeyedFrame::parse(&row.envelope).ok()?;
+        if frame.cak_key_id != CAK_DERIVED_KEY_ID {
+            return None;
+        }
+        unwrap_credential_key(cak, frame.cak_key_id, id, frame.wrapped_ck).ok()
+    }
+
     /// Opens a row into its record and clocks. Schema-1 rows have no clocks.
+    ///
+    /// Keyed credentials need the CAK; without it (or for an unknown CAK id)
+    /// this fails with [`VaultError::CredentialKeyUnavailable`], which loads
+    /// count as unreadable rather than quarantining the row.
     pub fn payload(&self, row: &RecordRow) -> Result<Payload, RepoError> {
-        let envelope = Envelope::from_bytes(&row.envelope)?;
         let aad = RecordAad {
             record_id: row.id,
             record_type: &row.rtype,
             schema_version: row.schema,
         };
-        let plaintext = open(&self.key, self.key_id, &aad, &envelope)?;
+        let plaintext =
+            if row.rtype == RTYPE_CREDENTIAL && row.schema == CREDENTIAL_KEYED_SCHEMA_VERSION {
+                let frame = KeyedFrame::parse(&row.envelope)?;
+                let cak = match &self.cak {
+                    Some(cak) if frame.cak_key_id == CAK_DERIVED_KEY_ID => cak,
+                    _ => return Err(VaultError::CredentialKeyUnavailable(frame.cak_key_id).into()),
+                };
+                let ck = unwrap_credential_key(cak, frame.cak_key_id, row.id, frame.wrapped_ck)?;
+                let inner = Envelope::from_bytes(frame.inner)?;
+                open(&ck, self.key_id, &aad, &inner)?
+            } else {
+                let envelope = Envelope::from_bytes(&row.envelope)?;
+                open(&self.key, self.key_id, &aad, &envelope)?
+            };
         if row.schema < 2 {
             Ok(Payload {
                 r: serde_json::from_slice(&plaintext)?,
@@ -513,6 +682,37 @@ impl Repository {
         } else {
             Ok(serde_json::from_slice(&plaintext)?)
         }
+    }
+
+    /// Re-seals up to `limit` readable, live, old-format credentials into the keyed
+    /// format and queues them for sync. The record and its clocks are unchanged.
+    /// Call again until `remaining` is 0. Needs a CAK; idempotent.
+    pub fn migrate_credentials(
+        &mut self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<MigrateReport, RepoError> {
+        if self.cak.is_none() {
+            return Err(VaultError::CredentialKeyUnavailable(CAK_DERIVED_KEY_ID).into());
+        }
+        let mut pending = Vec::new();
+        for row in self.store.list_by_type(RTYPE_CREDENTIAL)? {
+            if row.deleted || row.schema >= CREDENTIAL_KEYED_SCHEMA_VERSION {
+                continue;
+            }
+            if let Ok(payload) = self.payload(&row) {
+                pending.push((row.id, payload));
+            }
+        }
+        let batch = pending.len().min(limit);
+        for (id, payload) in pending.drain(..batch) {
+            let row = self.seal_payload(id, RTYPE_CREDENTIAL, &payload)?;
+            self.store.put_local(&row, now_ms)?;
+        }
+        Ok(MigrateReport {
+            migrated: batch,
+            remaining: pending.len(),
+        })
     }
 
     fn decrypt<T: DeserializeOwned>(&self, row: &RecordRow) -> Result<T, RepoError> {
@@ -547,6 +747,51 @@ mod tests {
             .unwrap()
             .add_endpoint(Endpoint::new(ProtocolSettings::new_default(Protocol::Ssh)));
         (folder, host)
+    }
+
+    #[test]
+    fn save_batch_writes_every_record_and_queues_them() {
+        let mut r = repo();
+        let (folder, host) = sample_tree();
+        let known = KnownHost::new("10.99.4.21", 22, "ssh-ed25519", "SHA256:x", 5);
+        r.save_batch(
+            &[
+                NewRecord::Node(&folder),
+                NewRecord::Node(&host),
+                NewRecord::KnownHost(&known),
+            ],
+            10,
+        )
+        .unwrap();
+        let loaded = r.load_tree(11).unwrap();
+        assert_eq!(loaded.tree.len(), 2);
+        assert_eq!(r.load_known_hosts(11).unwrap(), vec![known.clone()]);
+        for id in [folder.id, host.id, known.id] {
+            assert!(r.store().outbox_entry(id).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn save_batch_is_all_or_nothing() {
+        let mut r = repo();
+        let (folder, host) = sample_tree();
+        r.store()
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_second BEFORE INSERT ON records
+                 WHEN (SELECT count(*) FROM records) = 2
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        r.save_node(&Node::new_folder("Existing", None, "A"), 1)
+            .unwrap();
+        let outbox_before = r.store().outbox(100).unwrap();
+        assert!(r
+            .save_batch(&[NewRecord::Node(&folder), NewRecord::Node(&host)], 2)
+            .is_err());
+        assert!(r.store().get(folder.id).unwrap().is_none());
+        assert!(r.store().get(host.id).unwrap().is_none());
+        assert_eq!(r.store().outbox(100).unwrap(), outbox_before);
     }
 
     #[test]
@@ -1393,5 +1638,261 @@ mod pinned_cert_tests {
                 .id,
             other.id
         );
+    }
+}
+
+#[cfg(test)]
+mod keyed_credential_tests {
+    use super::*;
+    use halo_core_model::{CredentialSecret, SecretText};
+
+    fn cred(name: &str) -> Credential {
+        Credential {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            username: "admin".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new("pw"),
+            },
+        }
+    }
+
+    fn repo() -> Repository {
+        Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
+    }
+
+    fn vault() -> (VaultKey, Uuid) {
+        (VaultKey::generate(), Uuid::new_v4())
+    }
+
+    fn keyed_repo(vk: &VaultKey, vault_id: Uuid) -> Repository {
+        Repository::new_verified(Store::open_in_memory().unwrap(), vk.clone(), 1)
+            .with_cak(halo_core_vault::derive_cak(vk, vault_id))
+    }
+
+    fn stored_ck(r: &Repository, id: Uuid) -> VaultKey {
+        let row = r.store().get(id).unwrap().unwrap();
+        let frame = KeyedFrame::parse(&row.envelope).unwrap();
+        unwrap_credential_key(
+            r.cak.as_ref().unwrap(),
+            frame.cak_key_id,
+            id,
+            frame.wrapped_ck,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_credential_with_a_cak_is_stored_keyed_and_round_trips() {
+        let (vk, vid) = vault();
+        let mut r = keyed_repo(&vk, vid);
+        let mut c = cred("pw");
+        c.secret = CredentialSecret::Password {
+            password: SecretText::new("hunter2-plain"),
+        };
+        let mut token = cred("token");
+        token.secret = CredentialSecret::ApiToken {
+            secret: SecretText::new("tok-plain"),
+        };
+        r.save_credential(&c, 1).unwrap();
+        r.save_credential(&token, 2).unwrap();
+        for (id, needle) in [(c.id, &b"hunter2-plain"[..]), (token.id, &b"tok-plain"[..])] {
+            let row = r.store().get(id).unwrap().unwrap();
+            assert_eq!(row.schema, CREDENTIAL_KEYED_SCHEMA_VERSION);
+            assert!(!row.envelope.windows(needle.len()).any(|w| w == needle));
+        }
+        assert_eq!(r.load_credential(c.id).unwrap(), Some(c.clone()));
+        let loaded = r.load_credentials(3).unwrap();
+        assert_eq!(loaded.credentials.len(), 2);
+        assert_eq!((loaded.quarantined, loaded.unreadable), (0, 0));
+    }
+
+    #[test]
+    fn the_credential_key_is_stable_across_edits() {
+        let (vk, vid) = vault();
+        let mut r = keyed_repo(&vk, vid);
+        let mut c = cred("first");
+        r.save_credential(&c, 1).unwrap();
+        let first_row = r.store().get(c.id).unwrap().unwrap();
+        let first = stored_ck(&r, c.id);
+        c.name = "second".into();
+        r.save_credential(&c, 2).unwrap();
+        let second_row = r.store().get(c.id).unwrap().unwrap();
+        assert_ne!(first_row.envelope, second_row.envelope);
+        assert_eq!(first.as_bytes(), stored_ck(&r, c.id).as_bytes());
+        // Another credential gets its own key.
+        let other = cred("other");
+        r.save_credential(&other, 3).unwrap();
+        assert_ne!(first.as_bytes(), stored_ck(&r, other.id).as_bytes());
+    }
+
+    /// A repository without a CAK writes `n` old-format credentials, then reopens with one.
+    fn old_rows_then_cak(n: usize) -> (Repository, Vec<Credential>, VaultKey, Uuid) {
+        let (vk, vid) = vault();
+        let mut old = Repository::new_verified(Store::open_in_memory().unwrap(), vk.clone(), 1);
+        let creds: Vec<_> = (0..n).map(|i| cred(&format!("c{i}"))).collect();
+        for c in &creds {
+            old.save_credential(c, 1).unwrap();
+        }
+        let r = Repository::new_verified(old.into_store(), vk.clone(), 1)
+            .with_cak(halo_core_vault::derive_cak(&vk, vid));
+        (r, creds, vk, vid)
+    }
+
+    #[test]
+    fn old_format_credentials_still_load_when_a_cak_is_set() {
+        let (mut r, creds, _, _) = old_rows_then_cak(2);
+        let loaded = r.load_credentials(2).unwrap();
+        assert_eq!(loaded.credentials.len(), 2);
+        assert_eq!(
+            r.load_credential(creds[0].id).unwrap().as_ref(),
+            Some(&creds[0])
+        );
+        let row = r.store().get(creds[0].id).unwrap().unwrap();
+        assert_eq!(row.schema, BASE_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migrating_converts_in_batches_keeping_clocks_and_queuing_sync() {
+        let (mut r, creds, _, _) = old_rows_then_cak(5);
+        for c in &creds {
+            let g = r.store().outbox_entry(c.id).unwrap().unwrap().generation;
+            r.store_mut().drop_outbox(c.id, g).unwrap();
+        }
+        assert!(r.store().outbox(10).unwrap().is_empty());
+        let before: Vec<_> = creds
+            .iter()
+            .map(|c| r.payload(&r.store().get(c.id).unwrap().unwrap()).unwrap())
+            .collect();
+
+        let first = r.migrate_credentials(10, 2).unwrap();
+        assert_eq!(
+            first,
+            MigrateReport {
+                migrated: 2,
+                remaining: 3
+            }
+        );
+        assert_eq!(r.store().outbox(10).unwrap().len(), 2);
+        let second = r.migrate_credentials(11, 10).unwrap();
+        assert_eq!(
+            second,
+            MigrateReport {
+                migrated: 3,
+                remaining: 0
+            }
+        );
+        assert_eq!(r.store().outbox(10).unwrap().len(), 5);
+        let third = r.migrate_credentials(12, 10).unwrap();
+        assert_eq!(
+            third,
+            MigrateReport {
+                migrated: 0,
+                remaining: 0
+            }
+        );
+
+        for (c, old) in creds.iter().zip(&before) {
+            let row = r.store().get(c.id).unwrap().unwrap();
+            assert_eq!(row.schema, CREDENTIAL_KEYED_SCHEMA_VERSION);
+            assert_eq!(
+                &r.payload(&row).unwrap(),
+                old,
+                "record and clocks unchanged"
+            );
+        }
+        let loaded = r.load_credentials(13).unwrap();
+        assert_eq!(loaded.credentials.len(), 5);
+    }
+
+    #[test]
+    fn migrating_needs_a_cak_and_skips_deleted_rows() {
+        let mut r = repo();
+        assert!(r.migrate_credentials(1, 10).is_err());
+        let (mut r, creds, _, _) = old_rows_then_cak(2);
+        r.delete_record(creds[0].id, RTYPE_CREDENTIAL, 2).unwrap();
+        let report = r.migrate_credentials(3, 10).unwrap();
+        assert_eq!(
+            report,
+            MigrateReport {
+                migrated: 1,
+                remaining: 0
+            }
+        );
+        assert!(r.store().get(creds[0].id).unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn a_repository_without_a_cak_counts_keyed_rows_as_unreadable() {
+        let (vk, vid) = vault();
+        let mut keyed = keyed_repo(&vk, vid);
+        let (c, d) = (cred("a"), cred("b"));
+        keyed.save_credential(&c, 1).unwrap();
+        keyed.save_credential(&d, 1).unwrap();
+        let before = keyed.store().get(c.id).unwrap().unwrap();
+        let mut plain = Repository::new_unverified(keyed.into_store(), vk, 1);
+        let loaded = plain.load_credentials(2).unwrap();
+        assert!(loaded.credentials.is_empty());
+        assert_eq!((loaded.unreadable, loaded.quarantined), (2, 0));
+        assert!(plain.store().quarantined().unwrap().is_empty());
+        assert!(matches!(
+            plain.load_credential(c.id),
+            Err(RepoError::Vault(VaultError::CredentialKeyUnavailable(1)))
+        ));
+        // Saving over a keyed row it can't open is refused, not clobbered.
+        let mut edited = c.clone();
+        edited.name = "x".into();
+        assert!(plain.save_credential(&edited, 3).is_err());
+        assert_eq!(plain.store().get(c.id).unwrap().unwrap(), before);
+    }
+
+    #[test]
+    fn tampering_with_the_keyed_frame_is_detected() {
+        let (vk, vid) = vault();
+        let mut r = keyed_repo(&vk, vid);
+        let c = cred("a");
+        r.save_credential(&c, 1).unwrap();
+        let row = r.store().get(c.id).unwrap().unwrap();
+        // Another credential's wrapped CK can't be swapped in (bound to the id).
+        let other = cred("b");
+        r.save_credential(&other, 2).unwrap();
+        let other_row = r.store().get(other.id).unwrap().unwrap();
+        let mut forged = row.clone();
+        let mine = KeyedFrame::parse(&row.envelope).unwrap();
+        let theirs = KeyedFrame::parse(&other_row.envelope).unwrap();
+        forged.envelope = keyed_credential::encode(1, theirs.wrapped_ck, mine.inner).unwrap();
+        assert!(r.payload(&forged).is_err());
+        let mut bad_schema = row;
+        bad_schema.envelope[0] ^= 0xFF;
+        assert!(r.payload(&bad_schema).is_err());
+    }
+
+    #[test]
+    fn two_devices_with_different_cks_read_each_others_rows() {
+        let (vk, vid) = vault();
+        let (mut a, mut b) = (keyed_repo(&vk, vid), keyed_repo(&vk, vid));
+        let c = cred("shared");
+        a.save_credential(&c, 1).unwrap();
+        b.save_credential(&c, 1).unwrap();
+        assert_ne!(
+            stored_ck(&a, c.id).as_bytes(),
+            stored_ck(&b, c.id).as_bytes()
+        );
+        let row = a.store().get(c.id).unwrap().unwrap();
+        let mut inbox = crate::InboxRow {
+            id: c.id,
+            rtype: row.rtype,
+            schema: row.schema,
+            envelope: row.envelope,
+            version: b"v1".to_vec(),
+        };
+        b.merge_remote(&inbox, 2).unwrap();
+        assert_eq!(b.load_credential(c.id).unwrap(), Some(c.clone()));
+        let row = b.store().get(c.id).unwrap().unwrap();
+        inbox.envelope = row.envelope;
+        inbox.version = b"v2".to_vec();
+        a.merge_remote(&inbox, 3).unwrap();
+        assert_eq!(a.load_credential(c.id).unwrap(), Some(c));
     }
 }

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::watch;
@@ -11,36 +11,54 @@ use crate::machine::{run, Command, Shared};
 use crate::prompts::Prompts;
 use crate::queue::EventQueue;
 
-/// Owns the Tokio runtime every session runs on.
+/// The one runtime every `SessionManager::new()` in the process shares. It is
+/// never shut down: managers come and go with their vaults, and the worker
+/// threads idle when nothing runs. Dropping a manager ends its sessions (they
+/// close with `UserClosed` through its shutdown channel); the runtime stays.
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+fn shared_runtime() -> std::io::Result<&'static Runtime> {
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let built = Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("halo-session")
+        .enable_all()
+        .build()?;
+    // Another thread may have won the race: use its runtime, discard ours.
+    if let Err(unused) = RUNTIME.set(built) {
+        unused.shutdown_background();
+    }
+    Ok(RUNTIME.get().expect("set above"))
+}
+
+/// Runs sessions on the process-wide runtime (or a test's own handle).
 pub struct SessionManager {
-    runtime: Option<Runtime>,
     handle: Handle,
     /// Bumped each time the network becomes available.
     network: watch::Sender<u64>,
+    /// Bumped by `close_all`; every session this manager opened listens.
+    shutdown: watch::Sender<u64>,
 }
 
 impl SessionManager {
-    /// A manager with its own multi-threaded runtime.
+    /// A manager on the shared process-wide runtime (2 worker threads, named
+    /// `halo-session`), created on first use. Each manager has its own network signal.
     pub fn new() -> std::io::Result<Self> {
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("halo-session")
-            .enable_all()
-            .build()?;
-        let handle = runtime.handle().clone();
         Ok(Self {
-            runtime: Some(runtime),
-            handle,
+            handle: shared_runtime()?.handle().clone(),
             network: watch::channel(0).0,
+            shutdown: watch::channel(0).0,
         })
     }
 
     /// A manager that runs sessions on an existing runtime (tests).
     pub fn with_handle(handle: Handle) -> Self {
         Self {
-            runtime: None,
             handle,
             network: watch::channel(0).0,
+            shutdown: watch::channel(0).0,
         }
     }
 
@@ -62,28 +80,36 @@ impl SessionManager {
             size,
         ));
         let watcher = shared.clone();
+        let mut shutdown = self.shutdown.subscribe();
         self.handle.spawn(async move {
-            if task.await.is_err() {
-                watcher.events.close(CloseReason::Internal(
-                    "The session stopped unexpectedly.".into(),
-                ));
+            let mut task = task;
+            tokio::select! {
+                result = &mut task => {
+                    if result.is_err() {
+                        watcher.events.close(CloseReason::Internal(
+                            "The session stopped unexpectedly.".into(),
+                        ));
+                    }
+                }
+                _ = shutdown.changed() => {
+                    task.abort();
+                    watcher.events.close(CloseReason::UserClosed);
+                }
             }
         });
         SessionHandle { cmds: tx, shared }
+    }
+
+    /// Ends every session this manager opened (a vault is being removed).
+    /// Sessions opened afterwards are unaffected.
+    pub fn close_all(&self) {
+        self.shutdown.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Reachability changed. When it comes back, waiting reconnects retry at once.
     pub fn network_changed(&self, available: bool) {
         if available {
             self.network.send_modify(|n| *n = n.wrapping_add(1));
-        }
-    }
-}
-
-impl Drop for SessionManager {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
         }
     }
 }

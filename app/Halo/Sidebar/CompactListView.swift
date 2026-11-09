@@ -1,55 +1,29 @@
 import SwiftUI
 
-/// iPhone: one folder level as a drill-down list.
+/// iPhone: the vaults (at the root) or one folder level, as a drill-down list.
 struct CompactListView: View {
     @Environment(LibraryStore.self) private var library
-    #if os(iOS)
-    @Environment(\.editMode) private var editMode
-    #endif
+    @Environment(AppStore.self) private var store
     let parent: String?
     let title: String
 
-    /// Reordering waits for Edit: outside it, a row's long press is its context menu. (With
-    /// both, the lifted drag never settles, which also stalls UI tests 60 s per long press.)
-    private var reorderable: Bool {
-        #if os(iOS)
-        editMode?.wrappedValue.isEditing == true
-        #else
-        true
-        #endif
-    }
-
     var body: some View {
         @Bindable var library = library
-        let rows = library.children(of: parent)
         List {
-            if parent == nil {
-                BannerSection()
-                if library.isSearching {
-                    SearchResultsSection(navigates: true)
-                } else {
-                    FavoritesSection(navigates: true)
-                }
-            }
-            if !library.isSearching || parent != nil {
-                Section {
-                    ForEach(rows, id: \.id) { row in link(row) }
-                        .onMove(perform: reorderable
-                                ? { from, to in library.reorder(rows: rows, from: from, to: to, parent: parent) }
-                                : nil)
-                }
-                if parent == nil {
-                    let orphans = library.orphans()
-                    if !orphans.isEmpty {
-                        Section("Unfiled") { ForEach(orphans, id: \.id) { row in link(row) } }
-                    }
-                    Section {
-                        NavigationLink(value: SidebarItem.trash) {
-                            Label("Trash", systemImage: "trash").badge(library.trash().count)
-                        }
-                        .accessibilityIdentifier("trashRow")
+            if let parent {
+                Section { CompactNodeRows(parent: parent) }
+            } else if library.isSearching {
+                ForEach(store.vaults) { vault in
+                    if let vaultLibrary = vault.library {
+                        SearchResultsSection(title: store.vaults.count > 1 ? vault.name : "Results", navigates: true)
+                            .environment(vaultLibrary)
                     }
                 }
+            } else {
+                ForEach(store.vaults) { vault in
+                    VaultSection(vault: vault, navigates: true)
+                }
+                Section { AddVaultMenu() }
             }
         }
         .navigationTitle(title)
@@ -59,7 +33,7 @@ struct CompactListView: View {
             MainToolbar(library: library)
             if let parent {
                 ToolbarItem(placement: .secondaryAction) {
-                    NavigationLink(value: SidebarItem.node(parent)) { Label("Folder Info", systemImage: "info.circle") }
+                    NavigationLink(value: library.item(.node(parent))) { Label("Folder Info", systemImage: "info.circle") }
                         .accessibilityIdentifier("folderInfo")
                 }
             }
@@ -68,14 +42,51 @@ struct CompactListView: View {
             #endif
         }
         .onAppear {
-            // New items made from this screen go into this folder.
-            library.selection = parent.map { .folder($0) }
+            // New items made from this screen go into this folder (at the root: the first vault's top level).
+            if let parent {
+                library.selection = .folder(parent)
+            } else {
+                store.workspace.selection = nil
+            }
         }
     }
+}
 
-    @ViewBuilder private func link(_ row: NodeRow) -> some View {
+/// iPhone: one folder level's rows. Reordering waits for Edit: outside it, a row's long
+/// press is its context menu. (With both, the lifted drag never settles, which also
+/// stalls UI tests 60 s per long press.)
+struct CompactNodeRows: View {
+    @Environment(LibraryStore.self) private var library
+    #if os(iOS)
+    @Environment(\.editMode) private var editMode
+    #endif
+    let parent: String?
+
+    private var reorderable: Bool {
+        #if os(iOS)
+        editMode?.wrappedValue.isEditing == true
+        #else
+        true
+        #endif
+    }
+
+    var body: some View {
+        let rows = library.children(of: parent)
+        ForEach(rows, id: \.id) { row in CompactNodeLink(row: row) }
+            .onMove(perform: reorderable
+                    ? { from, to in library.reorder(rows: rows, from: from, to: to, parent: parent) }
+                    : nil)
+    }
+}
+
+/// iPhone: a folder pushes its level; a computer connects (`CompactHostRow`).
+struct CompactNodeLink: View {
+    @Environment(LibraryStore.self) private var library
+    let row: NodeRow
+
+    var body: some View {
         if row.isFolder {
-            NavigationLink(value: SidebarItem.folder(row.id)) {
+            NavigationLink(value: library.item(.folder(row.id))) {
                 NodeLabel(row: row, identified: false)
             }
             .accessibilityIdentifier("node-\(row.name)")
@@ -86,13 +97,27 @@ struct CompactListView: View {
     }
 }
 
-/// iPhone push destinations.
+/// iPhone push destinations, in their own vault's library. Showing one focuses its vault,
+/// so the toolbar and inspector links act there.
 struct CompactDestination: View {
-    @Environment(LibraryStore.self) private var library
-    let item: SidebarItem
+    @Environment(AppStore.self) private var store
+    let item: VaultItem
 
     var body: some View {
-        switch item {
+        if let library = store.vault(item.vault)?.library {
+            content(library)
+                .environment(library)
+                .onAppear {
+                    if case .folder = item.item { return }
+                    store.workspace.selection = item
+                }
+        } else {
+            ContentUnavailableView("\(store.vault(item.vault)?.name ?? "This vault") is locked", systemImage: "lock")
+        }
+    }
+
+    @ViewBuilder private func content(_ library: LibraryStore) -> some View {
+        switch item.item {
         case .folder(let id):
             CompactListView(parent: id, title: library.row(id)?.name ?? "Folder")
         case .node(let id):

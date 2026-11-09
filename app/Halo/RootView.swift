@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct RootView: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var recoveryError: String?

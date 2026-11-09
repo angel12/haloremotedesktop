@@ -78,6 +78,12 @@ pub const TRUST_RULES: Rules = Rules {
     maps: &[],
 };
 
+/// Vault settings merge field by field: each setting keeps its own clock.
+pub const SETTINGS_RULES: Rules = Rules {
+    atomic: &[],
+    maps: &[],
+};
+
 fn matches(pattern: &str, path: &str) -> bool {
     let mut p = pattern.split('/');
     let mut q = path.split('/');

@@ -186,7 +186,7 @@ pub(crate) fn update_node(
     Ok(())
 }
 
-fn check_parent(tree: &Tree, parent: Option<Uuid>) -> Result<(), HaloError> {
+pub(crate) fn check_parent(tree: &Tree, parent: Option<Uuid>) -> Result<(), HaloError> {
     if let Some(p) = parent {
         let node = tree.get(p).ok_or_else(HaloError::not_found)?;
         if !node.is_folder() {
@@ -199,7 +199,11 @@ fn check_parent(tree: &Tree, parent: Option<Uuid>) -> Result<(), HaloError> {
     Ok(())
 }
 
-fn sibling_keys(tree: &Tree, parent: Option<Uuid>, exclude: &[Uuid]) -> Vec<(Uuid, String)> {
+pub(crate) fn sibling_keys(
+    tree: &Tree,
+    parent: Option<Uuid>,
+    exclude: &[Uuid],
+) -> Vec<(Uuid, String)> {
     tree.children(parent)
         .into_iter()
         .filter(|n| !exclude.contains(&n.id))

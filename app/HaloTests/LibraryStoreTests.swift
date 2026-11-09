@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class LibraryStoreTests: XCTestCase {
-    private func unlockedLibrary() async throws -> (CoreStore, LibraryStore) {
+    private func unlockedLibrary() async throws -> (AppStore, LibraryStore) {
         let store = try await TestVault.unlockedStore()
         let library = try XCTUnwrap(store.library)
         return (store, library)
@@ -216,7 +216,7 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(lib.selection, .node(host))
         XCTAssertTrue(lib.expandedFolders.isSuperset(of: [a, b]), "the new item's folders open")
         // The iPhone list uses the selection as "the folder on screen"; it keeps it.
-        lib.selectsNewItems = false
+        lib.workspace.selectsNewItems = false
         lib.selection = .folder(a)
         _ = lib.newFolder(name: "C", parent: a)
         await Task.yield()
@@ -266,5 +266,87 @@ final class LibraryStoreTests: XCTestCase {
         _ = lib.newComputer(name: "db01", address: "10.99.4.21", protocols: [.ssh], parent: nil)
         lib.searchText = "  10.99.4  "
         XCTAssertEqual(lib.searchHits().map(\.row.name), ["db01"])
+    }
+
+    /// One selection, search and sheet for every vault's library.
+    func testLibrariesShareOneSelectionSearchAndSheet() async throws {
+        let store = try await TestVault.unlockedStore()
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        let halo = try XCTUnwrap(store.vaults.first?.library)
+        let other = try XCTUnwrap(work.library)
+        let a = try XCTUnwrap(halo.newFolder(name: "A", parent: nil))
+        let b = try XCTUnwrap(other.newFolder(name: "B", parent: nil))
+        halo.selection = .node(a)
+        XCTAssertNil(other.selection)
+        XCTAssertEqual(store.workspace.selection, VaultItem(vault: halo.vaultId, item: .node(a)))
+        XCTAssertTrue(store.library === halo)
+        other.selection = .node(b)
+        XCTAssertNil(halo.selection)
+        XCTAssertTrue(store.library === other, "the focused vault follows the selection")
+        halo.selection = nil
+        XCTAssertEqual(other.selection, .node(b), "clearing another vault's selection leaves this one")
+        halo.searchText = "x"
+        XCTAssertEqual(other.searchText, "x")
+        other.sheet = .credentials
+        XCTAssertNil(halo.sheet)
+        XCTAssertFalse(store.canCreateItems, "a sheet is up")
+        other.sheet = nil
+        XCTAssertTrue(store.canCreateItems)
+    }
+
+    func testDraggedNodesCarryTheirVault() {
+        let node = UUID().uuidString
+        let drag = NodeDrag(vault: "v1", node: node)
+        XCTAssertEqual(NodeDrag.parse([drag.payload, "plain text", "halo-node:v1:not-a-uuid"]), [drag])
+    }
+
+    /// A vault's sheet and selection go when its library does: nothing can act on a
+    /// locked vault, or be hosted in another vault's library.
+    func testLockingAVaultDropsItsSheetAndSelection() async throws {
+        let store = try await TestVault.unlockedStore(passphrase: "first")
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        let halo = try XCTUnwrap(store.vaults.first)
+        let b = try XCTUnwrap(work.library?.newFolder(name: "B", parent: nil))
+        work.library?.selection = .node(b)
+        work.library?.sheet = .rename(id: b, name: "B")
+        work.lock()
+        XCTAssertNil(store.workspace.sheet)
+        XCTAssertNil(store.workspace.selection)
+        XCTAssertNil(store.openSheet)
+
+        // Another vault's sheet survives this one locking.
+        let ok = await store.unlockWithPassphrase("second", vault: work.id)
+        XCTAssertTrue(ok)
+        let a = try XCTUnwrap(halo.library?.newFolder(name: "A", parent: nil))
+        await Task.yield()
+        halo.library?.selection = .node(a)
+        halo.library?.sheet = .settings
+        work.lock()
+        XCTAssertEqual(store.workspace.sheet?.vault, halo.id)
+        XCTAssertEqual(store.workspace.selection, VaultItem(vault: halo.id, item: .node(a)))
+        XCTAssertEqual(store.openSheet?.vault, halo.id)
+
+        // Lock all, then unlock only Work: Halo's sheet doesn't come back in Work.
+        work.library?.sheet = nil
+        let ok2 = await store.unlockWithPassphrase("second", vault: work.id)
+        XCTAssertTrue(ok2)
+        halo.library?.sheet = .settings
+        store.lock()
+        _ = await store.unlockWithPassphrase("second", vault: work.id)
+        XCTAssertNil(store.workspace.sheet)
+        XCTAssertNil(store.openSheet)
+    }
+
+    /// iPhone: no vault's new items take the selection ("the folder on screen").
+    func testNoLibrarySelectsNewItemsWhenTheWorkspaceSaysNot() async throws {
+        let store = try await TestVault.unlockedStore()
+        let (work, _, _) = try await store.addVault(kind: .local, name: "Work", passphrase: "second")
+        let other = try XCTUnwrap(work.library)
+        store.workspace.selectsNewItems = false
+        let f = try XCTUnwrap(other.newFolder(name: "F", parent: nil))
+        other.selection = .folder(f)
+        _ = other.newFolder(name: "X", parent: f)
+        await Task.yield()
+        XCTAssertEqual(other.selection, .folder(f))
     }
 }

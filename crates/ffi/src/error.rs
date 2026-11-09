@@ -122,6 +122,7 @@ impl HaloError {
             | VaultError::Decrypt
             | VaultError::UnsupportedVersion(_)
             | VaultError::UnsupportedHeaderVersion(_)
+            | VaultError::CredentialKeyUnavailable(_)
             | VaultError::WrongKeyId { .. } => (
                 K::Corrupt,
                 "The vault data is damaged or from a newer version of Halo.",

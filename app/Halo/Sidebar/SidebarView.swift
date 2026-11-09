@@ -2,39 +2,23 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(LibraryStore.self) private var library
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Environment(SessionStore.self) private var sessions
 
     var body: some View {
-        @Bindable var library = library
-        List(selection: $library.selection) {
-            BannerSection()
+        @Bindable var workspace = store.workspace
+        List(selection: $workspace.selection) {
             if library.isSearching {
-                SearchResultsSection(navigates: false)
-            } else {
-                FavoritesSection(navigates: false)
-                Section("Connections") {
-                    NodeOutline(parent: nil)
-                }
-                let orphans = library.orphans()
-                if !orphans.isEmpty {
-                    Section("Unfiled") {
-                        ForEach(orphans, id: \.id) { row in
-                            NodeLabel(row: row).tag(SidebarItem.node(row.id)).nodeActions(row)
-                        }
+                // Search spans the unlocked vaults, grouped by vault.
+                ForEach(store.vaults) { vault in
+                    if let vaultLibrary = vault.library {
+                        SearchResultsSection(title: store.vaults.count > 1 ? vault.name : "Results", navigates: false)
+                            .environment(vaultLibrary)
                     }
                 }
-                Section {
-                    Label("Trash", systemImage: "trash")
-                        .badge(library.trash().count)
-                        .tag(SidebarItem.trash)
-                        .accessibilityIdentifier("trashRow")
-                        .dropDestination(for: String.self) { items, _ in
-                            let ids = droppedIds(items)
-                            guard !ids.isEmpty else { return false }
-                            library.trash(ids)
-                            return true
-                        }
+            } else {
+                ForEach(store.vaults) { vault in
+                    VaultSection(vault: vault, navigates: false)
                 }
             }
         }
@@ -43,13 +27,34 @@ struct SidebarView: View {
         .onDeleteCommand { library.trashSelection() }
         // Double-click connects, or switches to the computer's running tab.
         // Rows keep their own context menus, so this one is empty.
-        .contextMenu(forSelectionType: SidebarItem.self) { _ in } primaryAction: { items in
-            guard items.count == 1 else { return }
-            sessions.connect(items.first, library: library)
+        .contextMenu(forSelectionType: VaultItem.self) { _ in } primaryAction: { items in
+            guard items.count == 1, let picked = items.first,
+                  let vaultLibrary = store.vault(picked.vault)?.library else { return }
+            sessions.connect(picked.item, library: vaultLibrary)
         }
         #endif
         .navigationTitle("Halo")
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .safeAreaInset(edge: .bottom, spacing: 0) { SidebarFooter() }
+    }
+}
+
+/// The foot of the sidebar: sync's one-line status.
+struct SidebarFooter: View {
+    @Environment(AppStore.self) private var store
+    @Environment(LibraryStore.self) private var library
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                AddVaultMenu()
+                    .labelStyle(.iconOnly)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.borderless)
+                    .fixedSize()
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
             if let sync = store.sync {
                 SyncFooter(sync: sync) { library.sheet = .settings }
             }
@@ -129,6 +134,7 @@ struct NodeOutline: View {
 
 struct NodeTreeRow: View {
     @Environment(LibraryStore.self) private var library
+    @Environment(AppStore.self) private var store
     let row: NodeRow
     @State private var expanded = false
 
@@ -139,7 +145,7 @@ struct NodeTreeRow: View {
             DisclosureGroup(isExpanded: $expanded) {
                 ForEach(row.endpoints, id: \.id) { endpoint in
                     EndpointLabel(endpoint: endpoint, host: row.id)
-                        .tag(SidebarItem.endpoint(host: row.id, endpoint: endpoint.id))
+                        .tag(library.item(.endpoint(host: row.id, endpoint: endpoint.id)))
                         .connectOnDoubleClick(.endpoint(host: row.id, endpoint: endpoint.id))
                 }
             } label: { label }
@@ -160,16 +166,14 @@ struct NodeTreeRow: View {
 
     private var label: some View {
         NodeLabel(row: row)
-            .tag(SidebarItem.node(row.id))
+            .tag(library.item(.node(row.id)))
             .nodeActions(row)
             .connectOnDoubleClick(.node(row.id))
-            .draggable(row.id)
+            .draggable(NodeDrag(vault: library.vaultId, node: row.id).payload)
             .dropDestination(for: String.self) { items, _ in
                 guard row.isFolder else { return false }
-                let ids = droppedIds(items).filter { $0 != row.id }
-                guard !ids.isEmpty else { return false }
-                library.move(ids, into: row.id)
-                return true
+                let drags = NodeDrag.parse(items).filter { $0.node != row.id }
+                return store.drop(drags, into: library.vaultId, parent: row.id, copy: DropModifiers.optionHeld)
             }
     }
 }

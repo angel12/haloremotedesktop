@@ -1,17 +1,32 @@
 import SwiftUI
 
 struct CreateVaultFlow: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
+    /// `.icloud` when Join found no vault in iCloud: the new vault is the iCloud one.
+    var kind: VaultKind = .local
+    /// New Local Vault… asks for a name; Welcome's first vault is "Halo".
+    var asksName = false
     var onCancel: () -> Void
+    /// Creates beside other vaults (name, passphrase); nil creates Welcome's first vault.
+    var onCreate: ((String, String) async -> Void)?
+    @State private var name = ""
     @State private var passphrase = ""
     @State private var confirmation = ""
 
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespaces) }
+
     private var canCreate: Bool {
-        !passphrase.isEmpty && passphrase == confirmation && !store.busy
+        !passphrase.isEmpty && passphrase == confirmation && !store.busy && (!asksName || !trimmedName.isEmpty)
     }
 
     var body: some View {
         Form {
+            if asksName {
+                Section("Name") {
+                    TextField("Vault name", text: $name)
+                        .accessibilityIdentifier("vaultName")
+                }
+            }
             Section {
                 SecureField("Passphrase", text: $passphrase)
                     .accessibilityIdentifier("passphrase")
@@ -33,7 +48,13 @@ struct CreateVaultFlow: View {
             }
             Section {
                 Button {
-                    Task { await store.createVault(passphrase: passphrase) }
+                    Task {
+                        if let onCreate {
+                            await onCreate(trimmedName, passphrase)
+                        } else {
+                            await store.createVault(passphrase: passphrase, kind: kind)
+                        }
+                    }
                 } label: {
                     if store.busy { ProgressView() } else { Text("Create vault") }
                 }

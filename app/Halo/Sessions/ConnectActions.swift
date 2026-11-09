@@ -60,12 +60,12 @@ struct CompactHostRow: View {
             .accessibilityIdentifier("node-\(row.name)")
             .nodeActions(row)
             .swipeActions(edge: .trailing) {
-                Button("Edit") { navigation.path.append(SidebarItem.node(row.id)) }
+                Button("Edit") { navigation.path.append(library.item(.node(row.id))) }
                     .tint(.blue)
                     .accessibilityIdentifier("edit-\(row.name)")
             }
         } else {
-            NavigationLink(value: SidebarItem.node(row.id)) {
+            NavigationLink(value: library.item(.node(row.id))) {
                 NodeLabel(row: row, identified: false)
             }
             .accessibilityIdentifier("node-\(row.name)")

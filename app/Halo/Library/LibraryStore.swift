@@ -42,23 +42,59 @@ struct CredentialUser {
 @Observable
 final class LibraryStore {
     @ObservationIgnored let core: HaloCore
+    /// The vault this library shows (its `VaultEntry.id`).
+    @ObservationIgnored let vaultId: String
+    /// Shared with every other vault's library.
+    @ObservationIgnored let workspace: Workspace
     private(set) var revision = 0
-    var selection: SidebarItem?
-    var searchText = ""
-    var sheet: MainSheet?
     /// The last command error, shown as a dismissible banner (or inline in the open sheet).
     var message: String?
     private(set) var credentials: [CredentialRow] = []
     /// Sidebar folders shown expanded.
     var expandedFolders: Set<String> = []
-    /// False on iPhone, where the selection means "the folder on screen" and new items
-    /// must not replace it.
-    var selectsNewItems = true
 
-    init(core: HaloCore) {
+    init(core: HaloCore, vaultId: String = "", workspace: Workspace = Workspace()) {
         self.core = core
+        self.vaultId = vaultId
+        self.workspace = workspace
         refreshCredentials()
     }
+
+    // MARK: Shared UI state
+
+    /// This vault's part of the app-wide selection: nil while another vault's item is
+    /// selected. Clearing it leaves another vault's selection alone.
+    var selection: SidebarItem? {
+        get { workspace.selection?.vault == vaultId ? workspace.selection?.item : nil }
+        set {
+            if let newValue {
+                workspace.selection = VaultItem(vault: vaultId, item: newValue)
+            } else if workspace.selection?.vault == vaultId {
+                workspace.selection = nil
+            }
+        }
+    }
+
+    /// Search spans every vault.
+    var searchText: String {
+        get { workspace.searchText }
+        set { workspace.searchText = newValue }
+    }
+
+    /// The open sheet, when this vault opened it.
+    var sheet: MainSheet? {
+        get { workspace.sheet?.vault == vaultId ? workspace.sheet?.sheet : nil }
+        set {
+            if let newValue {
+                workspace.sheet = VaultSheet(vault: vaultId, sheet: newValue)
+            } else if workspace.sheet?.vault == vaultId {
+                workspace.sheet = nil
+            }
+        }
+    }
+
+    /// `item` in this vault, for selection tags and navigation values.
+    func item(_ item: SidebarItem) -> VaultItem { VaultItem(vault: vaultId, item: item) }
 
     // MARK: Queries
 
@@ -184,6 +220,11 @@ final class LibraryStore {
 
     func trash(_ ids: [String]) {
         guard perform({ try core.trashNodes(ids: ids) }) != nil else { return }
+        clearSelectionIfGone()
+    }
+
+    /// Drops the selection when its node is no longer live (trashed or moved away).
+    func clearSelectionIfGone() {
         let selected: String?
         switch selection {
         case .node(let id), .folder(let id): selected = id
@@ -359,7 +400,7 @@ final class LibraryStore {
         }
         // Selected a turn later, once the sidebar has the row: selecting it in the same update
         // as an empty folder gains it left the Mac sidebar drawing it as selected for good.
-        if selectsNewItems { Task { self.selection = .node(id) } }
+        if workspace.selectsNewItems { Task { self.selection = .node(id) } }
         return id
     }
 

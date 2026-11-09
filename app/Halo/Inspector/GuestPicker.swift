@@ -120,7 +120,7 @@ final class GuestPickerModel {
 /// The searchable list of a server's guests; picking one saves it.
 struct GuestPickerSheet: View {
     @Environment(LibraryStore.self) private var library
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let host: String
     let endpoint: String

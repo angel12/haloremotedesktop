@@ -134,7 +134,7 @@ final class SyncTests: XCTestCase {
     }
 
     func testWithoutAContainerSyncIsUnavailableAndNeverTurnsOn() async throws {
-        let store = try await TestVault.unlockedStore()
+        let store = try await TestVault.unlockedStore(kind: .icloud)
         let sync = try XCTUnwrap(store.sync)
         XCTAssertFalse(sync.available)
         XCTAssertEqual(sync.status?.phase, .off)
@@ -232,7 +232,7 @@ final class SyncTests: XCTestCase {
     }
 
     func testAbandoningAJoinLeavesAnArrivedVaultsSyncAlone() async throws {
-        let store = try await TestVault.unlockedStore()
+        let store = try await TestVault.unlockedStore(kind: .icloud)
         let sync = try XCTUnwrap(store.sync)
         XCTAssertTrue(sync.hasVault)
         // A vault is here: leaving Join never turns sync off on its behalf.
@@ -242,7 +242,8 @@ final class SyncTests: XCTestCase {
 
     func testAbandoningAJoinWithNoVaultTurnsSyncOff() async throws {
         let core = try HaloCore.open(dataDir: TestVault.freshDir())
-        let sync = SyncController(core: core, containerID: nil, keyStore: EphemeralKeyStore())
+        let sync = SyncController(core: core, containerID: nil,
+                                  key: VaultKeyItem(store: EphemeralKeyStore(), vaultId: "test"))
         XCTAssertFalse(sync.hasVault)
         // As `join()` leaves it while waiting for iCloud's header.
         try core.sync().enable(account: "_account")

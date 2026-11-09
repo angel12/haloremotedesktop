@@ -30,7 +30,8 @@ struct BackupRestoreConfirmation {
 
 /// Settings ▸ Backups: export, restore from a file, and the daily snapshots.
 struct BackupSection: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
+    var vaultId: String?
     @State private var exported: BackupDocument?
     @State private var exporting = false
     @State private var snapshots: [SnapshotInfo] = []
@@ -40,10 +41,10 @@ struct BackupSection: View {
     var body: some View {
         Section {
             AsyncActionButton(title: "Export Backup…", identifier: "exportBackup", error: $error) {
-                exported = BackupDocument(url: try await store.exportBackup())
+                exported = BackupDocument(url: try await store.exportBackup(vault: vaultId))
                 exporting = true
             }
-            RestoreBackupButton(error: $error)
+            RestoreBackupButton(error: $error, vault: vaultId)
             ForEach(snapshots, id: \.path) { snapshot in
                 LabeledContent(snapshotLabel(snapshot)) {
                     Button("Restore…") { pending = snapshot }
@@ -56,7 +57,8 @@ struct BackupSection: View {
         } footer: {
             Text("A backup is encrypted: it opens with the passphrase or Recovery Key it was made with. Halo also keeps a snapshot of the vault each day you unlock it, for 7 days.")
         }
-        .onAppear { snapshots = store.snapshots() }
+        .onAppear { snapshots = store.snapshots(vault: vaultId) }
+        .onChange(of: vaultId) { snapshots = store.snapshots(vault: vaultId) }
         .fileExporter(
             isPresented: $exporting, document: exported, contentType: .data,
             defaultFilename: exported?.url.lastPathComponent
@@ -70,7 +72,7 @@ struct BackupSection: View {
             Button("Cancel", role: .cancel) { pending = nil }
             Button("Replace Vault", role: .destructive) {
                 Task {
-                    do { try await store.restoreBackup(from: URL(filePath: snapshot.path)) }
+                    do { try await store.restoreBackup(from: URL(filePath: snapshot.path), into: vaultId) }
                     catch { self.error = presentableMessage(error) }
                 }
             }
@@ -88,13 +90,16 @@ struct BackupSection: View {
 
 /// Picks a backup file, confirms, and replaces the vault with it.
 struct RestoreBackupButton: View {
-    @Environment(CoreStore.self) private var store
+    @Environment(AppStore.self) private var store
     @Binding var error: String?
+    /// The vault to replace; nil means the default (see `AppStore.restoreBackup`).
+    var vault: String?
+    var title = "Restore from Backup…"
     @State private var picking = false
     @State private var confirmation = BackupRestoreConfirmation()
 
     var body: some View {
-        Button("Restore from Backup…") { picking = true }
+        Button(title) { picking = true }
             .accessibilityIdentifier("restoreBackup")
             .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
                 switch result {
@@ -110,7 +115,7 @@ struct RestoreBackupButton: View {
                 Button("Replace Vault", role: .destructive) {
                     guard let url = confirmation.confirm() else { return }
                     Task {
-                        do { try await store.restoreBackup(from: url) }
+                        do { try await store.restoreBackup(from: url, into: vault) }
                         catch { self.error = presentableMessage(error) }
                     }
                 }

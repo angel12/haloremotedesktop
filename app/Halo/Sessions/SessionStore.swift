@@ -8,12 +8,14 @@ import UIKit
 /// A request to show a connection's settings (from a tab's Edit Connection).
 struct EditRequest: Identifiable, Equatable {
     let id = UUID()
+    let vault: String
     let host: String
     let endpoint: String
 }
 
-/// The open tabs. Lives as long as the core, so sessions keep running while the
-/// vault is locked; the lock screen covers them.
+/// The open tabs, across vaults. Lives as long as the app, so sessions keep running
+/// while vaults are locked; the lock screen covers them. Sessions open through the
+/// library (`library.core`) of the tab's vault.
 @MainActor
 @Observable
 final class SessionStore {
@@ -36,10 +38,18 @@ final class SessionStore {
     /// A connected tab waiting for the user to confirm closing it.
     var pendingClose: SessionTab?
 
-    @ObservationIgnored private let core: HaloCore
     @ObservationIgnored private let tabsURL: URL?
     @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private var restored = false
+    /// Saved tabs of vaults that haven't unlocked yet this launch, in file order; nil
+    /// until the file is read.
+    @ObservationIgnored private var pending: [TabsFile.Entry]?
+    /// The saved file's selected entry, selected when its vault restores.
+    @ObservationIgnored private var pendingSelection: TabsFile.Entry?
+    /// The saved file's entries as read at launch, and each restored tab's place in it,
+    /// to keep the order across vaults.
+    @ObservationIgnored private var fileOrder: [TabsFile.Entry] = []
+    @ObservationIgnored private var savedIndex: [SessionTab.ID: Int] = [:]
+    @ObservationIgnored private var restoredVaults: Set<String> = []
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private var networkAvailable: Bool?
     @ObservationIgnored private var memoryWarnings: NSObjectProtocol?
@@ -51,9 +61,17 @@ final class SessionStore {
     /// iOS: more graphical tabs than this get a memory warning (spec §7).
     static let graphicalTabWarning = 6
 
+    /// Every vault's open core, for network changes (AppStore sets it).
+    @ObservationIgnored var cores: () -> [HaloCore] = { [] }
+    /// An unlocked vault's library, by vault id.
+    @ObservationIgnored var libraryFor: (String) -> LibraryStore? = { _ in nil }
+    /// A vault's name, by id.
+    @ObservationIgnored var vaultName: (String) -> String? = { _ in nil }
+    /// True with more than one vault: tabs then name theirs.
+    @ObservationIgnored var showsVaultNames: () -> Bool = { false }
+
     /// `dataDir` nil keeps tabs in memory only (tests).
-    init(core: HaloCore, dataDir: URL?, defaults: UserDefaults = .standard) {
-        self.core = core
+    init(dataDir: URL?, defaults: UserDefaults = .standard) {
         tabsURL = dataDir?.appending(path: TabsFile.fileName)
         self.defaults = defaults
     }
@@ -86,12 +104,13 @@ final class SessionStore {
     /// Opens a connection: focuses its existing tab unless `newTab`, else adds one and connects.
     func open(host: NodeRow, endpoint: EndpointRow, library: LibraryStore, newTab: Bool = false) {
         guard Self.canConnect(endpoint) else { return }
-        if !newTab, let existing = tabs.first(where: { $0.endpointId == endpoint.id }) {
+        if !newTab, let existing = tabs.first(where: { $0.endpointId == endpoint.id && $0.vaultId == library.vaultId }) {
             select(existing)
             if !existing.phase.isLive, existing.prompt == nil { connect(existing, library: library) }
             return
         }
-        let tab = makeTab(hostId: host.id, endpoint: endpoint, hostName: host.name, library: library)
+        let tab = makeTab(vaultId: library.vaultId, hostId: host.id, endpoint: endpoint, hostName: host.name,
+                          library: library)
         tabs.append(tab)
         select(tab)
         connect(tab, library: library)
@@ -106,8 +125,8 @@ final class SessionStore {
     /// A computer's running tab, to switch to instead of connecting again: the
     /// selected one if it's for this computer, else its default connection's,
     /// else the first. Nil when none of the computer's tabs is live.
-    func liveTab(host: String, defaultEndpoint: String? = nil) -> SessionTab? {
-        let live = tabs.filter { $0.hostId == host && $0.phase.isLive }
+    func liveTab(host: String, vault: String? = nil, defaultEndpoint: String? = nil) -> SessionTab? {
+        let live = tabs.filter { $0.hostId == host && (vault == nil || $0.vaultId == vault) && $0.phase.isLive }
         return live.first { $0.id == selectedId }
             ?? live.first { $0.endpointId == defaultEndpoint }
             ?? live.first
@@ -117,7 +136,7 @@ final class SessionStore {
     /// tab if it has one, whichever connection it uses; else opens its default connection.
     func open(host: NodeRow, library: LibraryStore) {
         let endpoint = Self.defaultEndpoint(of: host)
-        if let tab = liveTab(host: host.id, defaultEndpoint: endpoint?.id) {
+        if let tab = liveTab(host: host.id, vault: library.vaultId, defaultEndpoint: endpoint?.id) {
             select(tab)
             return
         }
@@ -126,8 +145,11 @@ final class SessionStore {
     }
 
     /// The sidebar's green dot: a computer, or one of its connections, has a connected tab.
-    func isConnected(host: String, endpoint: String? = nil) -> Bool {
-        tabs.contains { $0.hostId == host && (endpoint == nil || $0.endpointId == endpoint) && $0.phase == .connected }
+    func isConnected(host: String, endpoint: String? = nil, vault: String? = nil) -> Bool {
+        tabs.contains {
+            $0.hostId == host && (endpoint == nil || $0.endpointId == endpoint)
+                && (vault == nil || $0.vaultId == vault) && $0.phase == .connected
+        }
     }
 
     /// Starts a new session for the tab (Connect, Reconnect). Its scrollback or last frame stays.
@@ -135,6 +157,7 @@ final class SessionStore {
     /// opened) waits for its size, at most `layoutWait`, so the desktop starts at it.
     /// One laid out before starts at once, at its last size, even off screen.
     func connect(_ tab: SessionTab, library: LibraryStore) {
+        guard owns(tab, library) else { return }
         if let row = library.row(tab.hostId) { tab.hostName = row.name }
         if tab.endpointProtocol == .proxmox {
             tab.guest = library.proxmoxGuest(host: tab.hostId, endpoint: tab.endpointId)
@@ -192,12 +215,12 @@ final class SessionStore {
                 tab.sendsClipboard = settings.clipboard
                 let view = Self.graphicalOpen(settings: settings, space: graphics.openSpace) { KeyboardLayout.hardware }
                 lastGraphicalOpen = view
-                tab.attach(.graphical(try core.openGraphical(endpointId: tab.endpointId, view: view)))
+                tab.attach(.graphical(try library.core.openGraphical(endpointId: tab.endpointId, view: view)))
             } else if let terminal = tab.terminal {
                 terminal.update(appearance: TerminalAppearance(model: model))
-                tab.attach(.ssh(try core.openSsh(endpointId: tab.endpointId,
-                                                 cols: UInt16(clamping: terminal.cols),
-                                                 rows: UInt16(clamping: terminal.rows))))
+                tab.attach(.ssh(try library.core.openSsh(endpointId: tab.endpointId,
+                                                         cols: UInt16(clamping: terminal.cols),
+                                                         rows: UInt16(clamping: terminal.rows))))
             }
         } catch {
             tab.detach()
@@ -205,19 +228,32 @@ final class SessionStore {
         }
     }
 
+    /// Whether `library` is the tab's vault. A tab of a locked vault keeps its last screen
+    /// until that vault unlocks; `notify` says so on the tab.
+    private func owns(_ tab: SessionTab, _ library: LibraryStore, notify: Bool = true) -> Bool {
+        if tab.vaultId.isEmpty || tab.vaultId == library.vaultId { return true }
+        if notify { tab.notice = "Unlock \(vaultName(tab.vaultId) ?? "its vault") first." }
+        return false
+    }
+
     func duplicate(_ tab: SessionTab, library: LibraryStore) {
+        guard owns(tab, library) else { return }
         guard let host = library.row(tab.hostId),
               let endpoint = host.endpoints.first(where: { $0.id == tab.endpointId }) else { return }
         open(host: host, endpoint: endpoint, library: library, newTab: true)
     }
 
-    private func makeTab(hostId: String, endpoint: EndpointRow, hostName: String, library: LibraryStore?) -> SessionTab {
+    private func makeTab(vaultId: String, hostId: String, endpoint: EndpointRow, hostName: String,
+                         library: LibraryStore?) -> SessionTab {
         let model = library?.inspector(.endpoint(host: hostId, endpoint: endpoint.id))
         let tab = Self.isGraphical(endpoint.protocol)
             ? SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName, graphical: endpoint.protocol,
-                         settings: GraphicalSettings(model: model, protocol: endpoint.protocol, phone: isPhone))
+                         settings: GraphicalSettings(model: model, protocol: endpoint.protocol, phone: isPhone),
+                         vaultId: vaultId)
             : SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
-                         protocolTitle: endpoint.protocol.shortTitle, appearance: TerminalAppearance(model: model))
+                         protocolTitle: endpoint.protocol.shortTitle, appearance: TerminalAppearance(model: model),
+                         vaultId: vaultId)
+        if showsVaultNames() { tab.vaultName = vaultName(vaultId) }
         if endpoint.protocol == .proxmox {
             tab.guest = library?.proxmoxGuest(host: hostId, endpoint: endpoint.id)
         }
@@ -239,7 +275,8 @@ final class SessionStore {
     /// The toolbar's Save as Connection Default: the tab's display mode
     /// becomes the connection's own scaling setting.
     func saveDisplayModeAsDefault(_ tab: SessionTab, library: LibraryStore) {
-        guard let key = GraphicalSettings.scalingKey(for: tab.endpointProtocol) else { return }
+        guard owns(tab, library, notify: false),
+              let key = GraphicalSettings.scalingKey(for: tab.endpointProtocol) else { return }
         library.setField(.endpoint(host: tab.hostId, endpoint: tab.endpointId), key: key,
                          input: .set(value: .choice(id: tab.displayMode.rawValue)))
     }
@@ -247,7 +284,7 @@ final class SessionStore {
     /// The Display Scaling menu's Save as Connection Default (RDP): the tab's
     /// scaling becomes the connection's own `rdp.dpi_scale`.
     func saveDisplayScalingAsDefault(_ tab: SessionTab, library: LibraryStore) {
-        guard tab.endpointProtocol == .rdp else { return }
+        guard owns(tab, library, notify: false), tab.endpointProtocol == .rdp else { return }
         library.setField(.endpoint(host: tab.hostId, endpoint: tab.endpointId), key: "rdp.dpi_scale",
                          input: .set(value: .choice(id: tab.displayScaling.id)))
     }
@@ -311,36 +348,74 @@ final class SessionStore {
 
     private func save() {
         guard let tabsURL else { return }
-        let file = TabsFile(
-            tabs: tabs.map { TabsFile.Entry(hostId: $0.hostId, endpointId: $0.endpointId) },
-            selected: tabs.firstIndex { $0.id == selectedId })
+        loadPending()
+        let open = tabs.map { TabsFile.Entry(vaultId: $0.vaultId, hostId: $0.hostId, endpointId: $0.endpointId) }
+        // Saved tabs of vaults still locked stay in the file, after the open ones.
+        let file = TabsFile(tabs: open + (pending ?? []), selected: tabs.firstIndex { $0.id == selectedId })
         file.save(to: tabsURL)
     }
 
-    /// Brings back last launch's tabs, disconnected, the first time the vault unlocks.
-    /// Tabs for deleted connections are dropped; ones in the Trash can only be closed.
+    /// Reads the saved file once per launch.
+    private func loadPending() {
+        guard pending == nil else { return }
+        let file = tabsURL.flatMap(TabsFile.load(from:))
+        pending = file?.tabs ?? []
+        fileOrder = pending ?? []
+        if let file, let index = file.selected, file.tabs.indices.contains(index) {
+            pendingSelection = file.tabs[index]
+        }
+    }
+
+    /// Brings back last launch's tabs of this library's vault, disconnected, the first
+    /// time it unlocks, each at its old place among the other vaults' tabs. Tabs for
+    /// deleted connections are dropped; ones in the Trash can only be closed.
     func restoreIfNeeded(library: LibraryStore) {
-        guard !restored else { return }
-        restored = true
-        guard tabs.isEmpty, let tabsURL, let file = TabsFile.load(from: tabsURL) else { return }
-        var restoredTabs: [SessionTab] = []
-        for entry in file.tabs {
-            if let row = library.row(entry.hostId),
-               let endpoint = row.endpoints.first(where: { $0.id == entry.endpointId }) {
-                restoredTabs.append(makeTab(hostId: row.id, endpoint: endpoint, hostName: row.name, library: library))
-            } else if let node = try? core.node(id: entry.hostId),
-                      let endpoint = node.endpoints.first(where: { $0.id == entry.endpointId }) {
-                let tab = makeTab(hostId: node.id, endpoint: endpoint, hostName: node.name, library: nil)
-                tab.phase = .unavailable("This connection is in the Trash.")
-                restoredTabs.append(tab)
+        guard restoredVaults.insert(library.vaultId).inserted, tabsURL != nil else { return }
+        loadPending()
+        guard let saved = pending else { return }
+        var waiting: [TabsFile.Entry] = []
+        var selectNow: SessionTab?
+        for entry in saved {
+            guard entry.vaultId == nil || entry.vaultId == library.vaultId else {
+                waiting.append(entry)
+                continue
             }
+            guard let tab = restoredTab(entry, library: library) else { continue }
+            // Its place in the file as read at launch (two identical entries can't both
+            // be open: `open` focuses an existing tab).
+            let place = fileOrder.firstIndex(of: entry) ?? Int.max - 1
+            let at = tabs.firstIndex { (savedIndex[$0.id] ?? Int.max) > place } ?? tabs.count
+            tabs.insert(tab, at: at)
+            savedIndex[tab.id] = place
+            if entry == pendingSelection { selectNow = tab }
         }
-        tabs = restoredTabs
-        if let i = file.selected, tabs.indices.contains(i) {
-            selectedId = tabs[i].id
-        } else {
-            selectedId = tabs.first?.id
+        pending = waiting
+        if selectedId == nil { selectedId = selectNow?.id ?? tabs.first?.id }
+    }
+
+    private func restoredTab(_ entry: TabsFile.Entry, library: LibraryStore) -> SessionTab? {
+        if let row = library.row(entry.hostId),
+           let endpoint = row.endpoints.first(where: { $0.id == entry.endpointId }) {
+            return makeTab(vaultId: library.vaultId, hostId: row.id, endpoint: endpoint, hostName: row.name,
+                           library: library)
         }
+        if let node = try? library.core.node(id: entry.hostId),
+           let endpoint = node.endpoints.first(where: { $0.id == entry.endpointId }) {
+            let tab = makeTab(vaultId: library.vaultId, hostId: node.id, endpoint: endpoint, hostName: node.name,
+                              library: nil)
+            tab.phase = .unavailable("This connection is in the Trash.")
+            return tab
+        }
+        return nil
+    }
+
+    /// A vault left this device: its tabs close and its saved tabs are forgotten.
+    func removeVault(_ id: String) {
+        for tab in tabs where tab.vaultId == id { close(tab) }
+        loadPending()
+        pending?.removeAll { $0.vaultId == id }
+        restoredVaults.remove(id)
+        save()
     }
 
     // MARK: Platform events
@@ -380,7 +455,7 @@ final class SessionStore {
     func networkChanged(_ available: Bool) {
         guard available != networkAvailable else { return }
         networkAvailable = available
-        core.networkChanged(available: available)
+        for core in cores() { core.networkChanged(available: available) }
     }
 
     /// iOS: asks for a little time so a quick app switch doesn't drop sessions.
@@ -399,7 +474,7 @@ final class SessionStore {
         endBackgroundTask()
         #endif
         if tabs.contains(where: { $0.phase.isLive }) {
-            core.networkChanged(available: true)
+            for core in cores() { core.networkChanged(available: true) }
         }
     }
 

@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use halo_core_model::{Credential, Tree};
+use halo_core_model::{Credential, Tree, VaultSettings};
 use halo_core_store::{Repository, Store, SNAPSHOT_PREFIX};
-use halo_core_vault::{create_vault, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey};
+use halo_core_vault::{
+    create_vault_with_id, derive_cak, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey,
+};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -107,8 +109,11 @@ pub(crate) struct Inner {
 pub struct HaloCore {
     inner: Mutex<Inner>,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
-    /// Created on the first `open_ssh`; owns the session runtime.
+    /// Created on the first `open_ssh`; sessions run on the process-wide runtime.
     sessions: OnceLock<halo_session::SessionManager>,
+    /// The vault id `create_vault` gives a new vault, set by the registry so
+    /// the folder name and the header agree. Random when unset.
+    pub(crate) intended_vault_id: OnceLock<Uuid>,
     /// Halo's data folder (snapshots go in `snapshots/` inside it).
     pub(crate) data_dir: PathBuf,
     pub(crate) sync_listener: Mutex<Option<Arc<dyn crate::sync::SyncListener>>>,
@@ -133,6 +138,35 @@ fn from_header_unlock(e: VaultError) -> HaloError {
     match e {
         VaultError::WrongVaultKey => HaloError::from_vault(VaultError::Malformed),
         other => HaloError::from_vault(other),
+    }
+}
+
+/// Credentials re-sealed per `migrate_credentials` call.
+const MIGRATE_BATCH: usize = 50;
+
+/// Re-seals old-format credentials into the keyed format, in batches, unless
+/// the iCloud sync phase is still awaiting its first fetch (the zone may hold
+/// keyed copies this device has not merged yet; `initial_fetch_done` runs this
+/// later). A failure never blocks the caller: both formats stay readable and
+/// the next unlock retries. Returns how many credentials were queued.
+pub(crate) fn migrate_credentials_best_effort(repo: &mut Repository, now: i64) -> usize {
+    use halo_core_store::sync_keys::{PHASE, PHASE_AWAITING};
+    match repo.store().meta_get(PHASE) {
+        Ok(Some(p)) if p == PHASE_AWAITING => return 0,
+        Ok(_) => {}
+        Err(_) => return 0,
+    }
+    let mut total = 0;
+    loop {
+        match repo.migrate_credentials(now, MIGRATE_BATCH) {
+            Ok(r) => {
+                total += r.migrated;
+                if r.remaining == 0 || r.migrated == 0 {
+                    return total;
+                }
+            }
+            Err(_) => return total,
+        }
     }
 }
 
@@ -165,6 +199,7 @@ impl HaloCore {
             inner: Mutex::new(Inner { phase, kdf }),
             listener: Mutex::new(None),
             sessions: OnceLock::new(),
+            intended_vault_id: OnceLock::new(),
             data_dir: data_dir.to_path_buf(),
             sync_listener: Mutex::new(None),
             proxmox_seen: Mutex::new(HashMap::new()),
@@ -289,7 +324,8 @@ impl HaloCore {
                     return Err(HaloError::invalid("The vault changed while unlocking."));
                 }
             };
-            let mut repo = Repository::new_verified(store, key, current.key_id);
+            let cak = derive_cak(&key, current.vault_id);
+            let mut repo = Repository::new_verified(store, key, current.key_id).with_cak(cak);
             let now = now_ms();
             let mut current = current;
             if let Err(e) = crate::sync::on_unlock(&mut repo, &mut current, now) {
@@ -299,6 +335,7 @@ impl HaloCore {
                 };
                 return Err(e);
             }
+            migrate_credentials_best_effort(&mut repo, now);
             let loaded = repo
                 .load_tree(now)
                 .map_err(HaloError::from_repo)
@@ -366,6 +403,24 @@ impl HaloCore {
             Phase::Unlocked {
                 tree, credentials, ..
             } => f(tree, credentials),
+            _ => Err(HaloError::locked()),
+        }
+    }
+
+    /// Runs `f` against the unlocked vault without notifying or queuing a sync
+    /// wake-up: for reading (and gathering records to copy elsewhere). Same
+    /// locking rules as `read`.
+    pub(crate) fn with_unlocked<R>(
+        &self,
+        f: impl FnOnce(&mut Repository, &Tree, &BTreeMap<Uuid, Credential>, i64) -> Result<R, HaloError>,
+    ) -> Result<R, HaloError> {
+        match &mut self.lock_inner()?.phase {
+            Phase::Unlocked {
+                repo,
+                tree,
+                credentials,
+                ..
+            } => f(repo, tree, credentials, now_ms()),
             _ => Err(HaloError::locked()),
         }
     }
@@ -486,6 +541,22 @@ impl HaloCore {
         self.sessions.get()
     }
 
+    /// Ends every session this core opened. Locking does not (sessions keep
+    /// running on their own connections); removing a vault does.
+    pub(crate) fn close_sessions(&self) {
+        if let Some(m) = self.sessions.get() {
+            m.close_all();
+        }
+    }
+
+    /// The vault id from the header (plaintext), if the vault exists.
+    pub(crate) fn header_vault_id(&self) -> Option<Uuid> {
+        match &self.lock_inner().ok()?.phase {
+            Phase::Locked { header, .. } | Phase::Unlocked { header, .. } => Some(header.vault_id),
+            _ => None,
+        }
+    }
+
     /// The session manager, created on first use.
     pub(crate) fn session_manager(&self) -> Result<&halo_session::SessionManager, HaloError> {
         if let Some(m) = self.sessions.get() {
@@ -550,6 +621,34 @@ impl HaloCore {
         }
     }
 
+    /// The vault's name, or `None` if none was ever set. Needs the vault unlocked.
+    pub fn vault_name(&self) -> Result<Option<String>, HaloError> {
+        match &self.lock_inner()?.phase {
+            Phase::Unlocked { repo, .. } => Ok(repo
+                .load_vault_settings()
+                .map_err(HaloError::from_repo)?
+                .map(|s| s.name)),
+            _ => Err(HaloError::locked()),
+        }
+    }
+
+    /// Names the vault (trimmed; 1 to 100 characters). Syncs like any record.
+    pub fn set_vault_name(&self, name: String) -> Result<(), HaloError> {
+        let name = VaultSettings::normalize_name(&name)
+            .ok_or_else(|| HaloError::invalid("A vault name is 1 to 100 characters."))?;
+        self.write(move |repo, _, _, now| {
+            repo.save_vault_settings(&VaultSettings { name }, now)
+                .map_err(HaloError::from_repo)?;
+            Ok((
+                (),
+                ChangeSet {
+                    vault: true,
+                    ..ChangeSet::default()
+                },
+            ))
+        })
+    }
+
     /// Slow (key derivation). Call from a background task.
     pub fn create_vault(&self, passphrase: String) -> Result<NewVaultInfo, HaloError> {
         let passphrase = Zeroizing::new(passphrase);
@@ -560,7 +659,12 @@ impl HaloCore {
                 _ => return Err(HaloError::invalid("A vault already exists.")),
             }
         };
-        let created = create_vault(&passphrase, kdf);
+        let vault_id = self
+            .intended_vault_id
+            .get()
+            .copied()
+            .unwrap_or_else(Uuid::new_v4);
+        let created = create_vault_with_id(&passphrase, kdf, vault_id);
         drop(passphrase);
         let new = created.map_err(HaloError::from_vault)?;
         let mut info = NewVaultInfo {
@@ -584,7 +688,8 @@ impl HaloCore {
                 info.zeroize();
                 return Err(HaloError::from_store(e));
             }
-            let repo = Repository::new_verified(store, new.key, new.header.key_id);
+            let cak = derive_cak(&new.key, new.header.vault_id);
+            let repo = Repository::new_verified(store, new.key, new.header.key_id).with_cak(cak);
             inner.phase = Phase::Unlocked {
                 repo,
                 header: new.header,
@@ -1229,5 +1334,189 @@ mod tests {
         assert!(seen[0].0.vault);
         assert_eq!(seen[0].1, VaultState::Unlocked);
         assert_eq!(seen[1].1, VaultState::Locked);
+    }
+
+    use halo_core_model::{CredentialSecret, SecretText};
+    use halo_core_store::{RecordRow, RTYPE_CREDENTIAL};
+    use halo_core_sync::Payload;
+
+    fn seed_old_credential(c: &HaloCore, name: &str) -> Uuid {
+        let cred = Credential {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            username: "admin".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new("pw"),
+            },
+        };
+        let mut inner = c.lock_inner().unwrap();
+        let Phase::Unlocked { repo, .. } = &mut inner.phase else {
+            unreachable!()
+        };
+        // A repository without a CAK writes the old format.
+        let plain = Repository::new_verified(
+            Store::open_in_memory().unwrap(),
+            repo.key().clone(),
+            repo.key_id(),
+        );
+        let row: RecordRow = plain
+            .seal_payload(
+                cred.id,
+                RTYPE_CREDENTIAL,
+                &Payload {
+                    r: serde_json::to_value(&cred).unwrap(),
+                    c: Default::default(),
+                },
+            )
+            .unwrap();
+        repo.store_mut().put_local(&row, 1).unwrap();
+        let gen = repo
+            .store()
+            .outbox_entry(cred.id)
+            .unwrap()
+            .unwrap()
+            .generation;
+        repo.store_mut().drop_outbox(cred.id, gen).unwrap();
+        cred.id
+    }
+
+    fn row_schema(c: &HaloCore, id: Uuid) -> (u32, bool) {
+        let mut inner = c.lock_inner().unwrap();
+        let Phase::Unlocked { repo, .. } = &mut inner.phase else {
+            unreachable!()
+        };
+        (
+            repo.store().get(id).unwrap().unwrap().schema,
+            repo.store().outbox_entry(id).unwrap().is_some(),
+        )
+    }
+
+    #[test]
+    fn unlocking_migrates_old_format_credentials_and_queues_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        let key = c.create_vault("pw".into()).unwrap().key.bytes;
+        let ids: Vec<Uuid> = (0..3)
+            .map(|n| seed_old_credential(&c, &format!("c{n}")))
+            .collect();
+        assert!(ids.iter().all(|id| row_schema(&c, *id) == (2, false)));
+        drop(c);
+        let c = core(dir.path());
+        c.unlock_with_key(key).unwrap();
+        for id in &ids {
+            assert_eq!(
+                row_schema(&c, *id),
+                (halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION, true)
+            );
+        }
+        // They still resolve.
+        c.read(|_, creds| {
+            assert_eq!(creds.len(), 3);
+            assert!(creds.values().all(|x| x.username == "admin"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_waits_for_the_initial_fetch_when_sync_is_awaiting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        let key = c.create_vault("pw".into()).unwrap().key.bytes;
+        let id = seed_old_credential(&c, "c");
+        {
+            let mut inner = c.lock_inner().unwrap();
+            let Phase::Unlocked { repo, .. } = &mut inner.phase else {
+                unreachable!()
+            };
+            repo.store_mut()
+                .meta_set(
+                    halo_core_store::sync_keys::PHASE,
+                    halo_core_store::sync_keys::PHASE_AWAITING,
+                )
+                .unwrap();
+        }
+        c.lock();
+        c.unlock_with_key(key).unwrap();
+        assert_eq!(row_schema(&c, id), (2, false));
+        c.clone().sync().initial_fetch_done().unwrap();
+        assert_eq!(
+            row_schema(&c, id),
+            (halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION, true)
+        );
+        c.read(|_, creds| {
+            assert!(creds.contains_key(&id));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_new_credential_is_written_keyed() {
+        let (_dir, c) = unlocked_test_core();
+        let id = seed_old_credential(&c, "old");
+        let _ = id;
+        let mut inner = c.lock_inner().unwrap();
+        let Phase::Unlocked { repo, .. } = &mut inner.phase else {
+            unreachable!()
+        };
+        let cred = Credential {
+            id: Uuid::new_v4(),
+            name: "new".into(),
+            username: "u".into(),
+            domain: None,
+            secret: CredentialSecret::Password {
+                password: SecretText::new("pw"),
+            },
+        };
+        repo.save_credential(&cred, 5).unwrap();
+        assert_eq!(
+            repo.store().get(cred.id).unwrap().unwrap().schema,
+            halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn the_vault_name_round_trips_and_is_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = core(dir.path());
+        assert_eq!(kind(c.vault_name()), ErrorKind::Locked);
+        c.create_vault("pw".into()).unwrap();
+        assert_eq!(c.vault_name().unwrap(), None);
+        let recorder = Arc::new(Recorder {
+            core: Mutex::new(Some(Arc::downgrade(&c))),
+            seen: Mutex::new(Vec::new()),
+        });
+        c.set_listener(Some(recorder.clone() as Arc<dyn CoreListener>));
+        c.set_vault_name("  Home Lab ".into()).unwrap();
+        assert_eq!(c.vault_name().unwrap().as_deref(), Some("Home Lab"));
+        assert_eq!(recorder.seen.lock().unwrap().len(), 1);
+        assert!(recorder.seen.lock().unwrap()[0].0.vault);
+        {
+            let mut inner = c.lock_inner().unwrap();
+            let Phase::Unlocked { repo, .. } = &mut inner.phase else {
+                unreachable!()
+            };
+            assert!(repo
+                .store()
+                .outbox_entry(halo_core_store::VAULT_SETTINGS_RECORD_ID)
+                .unwrap()
+                .is_some());
+        }
+        c.lock();
+        assert_eq!(kind(c.set_vault_name("x".into())), ErrorKind::Locked);
+        c.unlock_with_passphrase("pw".into()).unwrap();
+        assert_eq!(c.vault_name().unwrap().as_deref(), Some("Home Lab"));
+    }
+
+    #[test]
+    fn bad_vault_names_are_rejected() {
+        let (_dir, c) = unlocked_test_core();
+        for bad in ["", "   ", &"x".repeat(101)] {
+            assert_eq!(kind(c.set_vault_name(bad.into())), ErrorKind::Invalid);
+        }
+        assert_eq!(c.vault_name().unwrap(), None);
+        c.set_vault_name("x".repeat(100)).unwrap();
     }
 }

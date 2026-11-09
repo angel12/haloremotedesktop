@@ -42,7 +42,7 @@ final class SyncController {
     @ObservationIgnored private let core: HaloCore
     @ObservationIgnored private let engine: SyncEngine
     @ObservationIgnored private let container: CKContainer?
-    @ObservationIgnored private let keyStore: VaultKeyStore
+    @ObservationIgnored private let key: VaultKeyItem
     @ObservationIgnored private var driver: CloudSyncDriver?
     @ObservationIgnored private var bridge: SyncBridge?
     @ObservationIgnored private var lastForegroundFetch: Date?
@@ -50,10 +50,10 @@ final class SyncController {
     @ObservationIgnored private var restoring = false
 
     /// `containerID` comes from the `HaloCloudContainer` Info.plist key; empty means unavailable.
-    init(core: HaloCore, containerID: String?, keyStore: VaultKeyStore) {
+    init(core: HaloCore, containerID: String?, key: VaultKeyItem) {
         self.core = core
         engine = core.sync()
-        self.keyStore = keyStore
+        self.key = key
         if let containerID, !containerID.isEmpty {
             container = CKContainer(identifier: containerID)
             available = true
@@ -199,6 +199,17 @@ final class SyncController {
         refresh()
     }
 
+    /// The vault is leaving this device: the driver stops and nothing more is fetched or
+    /// sent. Nothing in iCloud changes.
+    func shutDown() async {
+        restoring = true
+        driverGeneration = UUID()
+        let old = driver
+        driver = nil
+        await old?.stop()
+        refresh()
+    }
+
     /// Whether this device has a vault (locked or not).
     var hasVault: Bool { core.state() != .noVault }
 
@@ -262,7 +273,7 @@ final class SyncController {
     func useICloudVault() async {
         await run {
             try self.engine.useRemoteVault()
-            self.keyStore.delete()
+            self.key.delete()
         }
     }
 
@@ -280,9 +291,9 @@ final class SyncController {
             try engine.copyIntoRemoteVault(secret: secret, isRecoveryKey: isRecoveryKey)
         }.value
         do {
-            try keyStore.save(key: handoff.bytes)
+            try key.save(key: handoff.bytes)
         } catch {
-            keyStore.delete()
+            key.delete()
             lastError = "Face ID / Touch ID unlock isn't available for this vault yet; use its passphrase."
         }
         await driver?.registerPending()

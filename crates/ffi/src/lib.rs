@@ -16,10 +16,12 @@ mod keys;
 mod pikvm;
 mod proxmox;
 mod rdp;
+mod registry;
 mod session;
 mod sync;
 #[cfg(test)]
 mod sync_e2e;
+mod transfer;
 mod tree;
 
 pub use backup::{recover_backup, SnapshotInfo};
@@ -39,6 +41,7 @@ pub use inspector::{
 pub use keys::SshPublicKeyInfo;
 pub use pikvm::pikvm_untypable_characters;
 pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, ServerCertificate};
+pub use registry::{BackupAdd, VaultEntry, VaultKind, VaultRegistry};
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,

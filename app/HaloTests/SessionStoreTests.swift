@@ -11,7 +11,7 @@ final class SessionStoreTests: XCTestCase {
 
     private struct Fixture {
         let core: HaloCore
-        let store: CoreStore
+        let store: AppStore
         let library: LibraryStore
         let sessions: SessionStore
     }
@@ -19,8 +19,7 @@ final class SessionStoreTests: XCTestCase {
     /// An unlocked vault and a session store remembering tabs in `dataDir`.
     private func fixture(dataDir: URL? = nil) async throws -> Fixture {
         let dir = dataDir ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        let core = try HaloCore.open(dataDir: dir.path(percentEncoded: false))
-        let store = CoreStore(core: core, keyStore: EphemeralKeyStore())
+        let store = AppStore(root: dir, keyStore: EphemeralKeyStore())
         await store.start()
         if store.phase == .welcome {
             await store.createVault(passphrase: "pw")
@@ -29,7 +28,9 @@ final class SessionStoreTests: XCTestCase {
             _ = await store.unlockWithPassphrase("pw")
         }
         let library = try XCTUnwrap(store.library)
-        let sessions = SessionStore(core: core, dataDir: dir, defaults: defaults)
+        let core = library.core
+        let sessions = SessionStore(dataDir: dir, defaults: defaults)
+        sessions.cores = { [core] }
         return Fixture(core: core, store: store, library: library, sessions: sessions)
     }
 
