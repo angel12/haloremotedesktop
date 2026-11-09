@@ -54,6 +54,53 @@ jobs:
       - run: cargo test -p halo-proto-pikvm --features capture --locked
       - run: cargo clippy -p halo-proto-pikvm --all-targets --features capture --locked -- -D warnings
 
+  docker:
+    # The server image (spec §3.1): linux/amd64, pushed to Gitea's registry on pushes to
+    # main once the Rust jobs pass. Tags: latest, <server version>, <server version>-<short SHA>.
+    # Needs a runner whose job container has the Docker CLI and the host's Docker socket,
+    # and the REGISTRY_TOKEN secret (a Gitea token for user halo with package write).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [msrv, rust]
+    runs-on: ubuntu-latest
+    # One image build at a time; a newer push waits rather than cancelling a push in progress.
+    concurrency:
+      group: docker-main
+      cancel-in-progress: false
+    env:
+      IMAGE: ghcr.io/angel12/halo-server
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image tags
+        # The server crate's version: its own `version = "…"`, else the workspace's.
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/server/Cargo.toml | head -1)
+          if [ -z "$version" ]; then
+            version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          fi
+          [ -n "$version" ] || { echo "no version found"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "VERSION_SHA=$version-${SHA:0:7}" >> "$GITHUB_ENV"
+          echo "image tags: latest, $version, $version-${SHA:0:7}"
+      - name: Log in to the registry
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: echo "$REGISTRY_TOKEN" | docker login git.example.com -u halo --password-stdin
+      - name: Build
+        # --pull: fresh base images (they're pinned by tag, not digest), so security updates land.
+        run: >
+          docker build --pull --platform linux/amd64
+          -t "$IMAGE:latest" -t "$IMAGE:$VERSION" -t "$IMAGE:$VERSION_SHA" .
+      - name: Push
+        run: |
+          docker push "$IMAGE:$VERSION_SHA"
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"
+      - name: Log out
+        if: always()
+        run: docker logout git.example.com || true
+
   apple:
     # Runs alongside the rust job (a different machine) rather than after it.
     runs-on: macos
