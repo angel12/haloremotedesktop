@@ -204,6 +204,10 @@ async fn push_assigns_seqs_and_reports_conflicts() {
     let page = ada.changes_ok(vault, "?cursor=5").await;
     assert!(page.records.is_empty());
     assert_eq!(page.next_cursor, 5);
+    // Every page carries the store epoch, the same until a restore.
+    let epoch = page.store_epoch.clone().expect("an epoch");
+    assert_eq!(epoch.len(), 32);
+    assert_eq!(ada.changes_ok(vault, "").await.store_epoch, Some(epoch));
     let resp = ada.changes(vault, "?cursor=minus-one").await;
     expect_error(resp, 400, ErrorCode::BadRequest).await;
 }

@@ -72,6 +72,7 @@ pub fn changes(
         next_cursor,
         more,
         head: vault_head(conn, vault_id)?,
+        store_epoch: Some(super::store_epoch(conn)?),
     })
 }
 

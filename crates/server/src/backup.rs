@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use chrono::{Local, NaiveDateTime, TimeZone};
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
-use crate::{AppState, Db, StoreError};
+use crate::{AppState, DataDir, Db, StoreError};
 
 const PREFIX: &str = "halo-";
 const SUFFIX: &str = ".db";
@@ -55,6 +55,77 @@ pub fn backup_to(db: &Db, dest: &Path) -> Result<u64, StoreError> {
     }
     std::fs::rename(&partial, dest)?;
     Ok(std::fs::metadata(dest)?.len())
+}
+
+/// `halo-server restore <backup>`, with the server stopped: checks the
+/// backup, copies it to `<data>/halo.db.restoring`, gives it a new store
+/// epoch (so every device starts over, whatever its cursor) and
+/// only then renames it over `<data>/halo.db`, after removing the old
+/// database's `-wal` and `-shm`. Returns the new epoch.
+pub fn restore(source: &Path, data: &DataDir) -> Result<String, StoreError> {
+    let live = data.db_path();
+    let staged = live.with_extension("db.restoring");
+    let remove = |path: &Path| match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let sidecars = |db: &Path| -> std::io::Result<()> {
+        for suffix in ["-wal", "-shm"] {
+            let mut name = db.as_os_str().to_owned();
+            name.push(suffix);
+            remove(Path::new(&name))?;
+        }
+        Ok(())
+    };
+    remove(&staged)?;
+    sidecars(&staged)?;
+    create_private(&staged)?;
+    let epoch = (|| -> Result<String, StoreError> {
+        let from = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| StoreError::NotABackup(source.to_path_buf()))?;
+        let tables: i64 = from
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                 AND name IN ('users', 'devices', 'vaults', 'records', 'server_settings')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| StoreError::NotABackup(source.to_path_buf()))?;
+        if tables != 5 {
+            return Err(StoreError::NotABackup(source.to_path_buf()));
+        }
+        {
+            let mut out = Connection::open(&staged)?;
+            let backup = Backup::new(&from, &mut out)?;
+            while backup.step(-1)? != StepResult::Done {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        // Not migrated here: the server does that when it starts, so an older
+        // image can still restore its own backup (a downgrade).
+        let conn = crate::db::open_connection(&staged)?;
+        let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let supported = u32::try_from(crate::db::MIGRATIONS.len()).unwrap_or(u32::MAX);
+        if found > supported {
+            return Err(StoreError::TooNew { found, supported });
+        }
+        let epoch = crate::store::new_store_epoch(&conn)?;
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        conn.close().map_err(|(_, e)| e)?;
+        Ok(epoch)
+    })();
+    let epoch = match epoch {
+        Ok(epoch) => epoch,
+        Err(e) => {
+            let _ = remove(&staged);
+            let _ = sidecars(&staged);
+            return Err(e);
+        }
+    };
+    sidecars(&live)?;
+    std::fs::rename(&staged, &live)?;
+    sidecars(&staged)?;
+    Ok(epoch)
 }
 
 /// An empty file only the owner can read and write.

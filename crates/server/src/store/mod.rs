@@ -30,8 +30,8 @@ pub use invites::{create_invite, delete_invites_for, find_invite, mark_invite_us
 pub use keys::{get_key_pair, insert_key_pair, update_passphrase_wrap, StoredKeyPair};
 pub use records::{apply_push, changes, vault_head, PushOutcome};
 pub use settings::{
-    get_settings, set_settings, ServerSettings, ACCESS_TTL_RANGE_SECS, DEFAULT_ACCESS_TTL_SECS,
-    DEFAULT_IDLE_LIMIT_DAYS,
+    get_settings, new_store_epoch, set_settings, store_epoch, ServerSettings,
+    ACCESS_TTL_RANGE_SECS, DEFAULT_ACCESS_TTL_SECS, DEFAULT_IDLE_LIMIT_DAYS,
 };
 pub use setup::{
     create_setup_token, delete_first_admin_setup_tokens, find_setup_token, mark_setup_token_used,

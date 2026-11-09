@@ -231,3 +231,85 @@ async fn healthcheck_without_config_uses_defaults_and_writes_nothing() {
         "{err}"
     );
 }
+
+/// Final review I2: `restore` puts a backup in place with a new store epoch
+/// (devices then start over), refuses while the server answers, and refuses
+/// a file that isn't a server database without touching the live one.
+#[tokio::test]
+async fn cli_restore_replaces_the_database_with_a_new_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = write_config(dir.path(), "");
+    let data = DataDir(dir.path().to_path_buf());
+    let invocation = |command| Invocation {
+        command,
+        data_dir: data.clone(),
+    };
+    let epoch_and_users = |data: &DataDir| {
+        let db = halo_server::Db::open(&data.db_path()).unwrap();
+        db.run_blocking(|conn| -> Result<(String, Vec<String>), StoreError> {
+            let users = store::list_users(conn)?
+                .into_iter()
+                .map(|u| u.username)
+                .collect();
+            Ok((store::store_epoch(conn)?, users))
+        })
+        .unwrap()
+    };
+    {
+        let state = serve::open_state(&data).unwrap();
+        state
+            .db()
+            .run_blocking(|conn| store::create_user(conn, "root", true, 0))
+            .unwrap();
+    }
+    let backup = dir.path().join("backups").join("before.db");
+    std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+    cli::run(invocation(Command::Backup(backup.clone())))
+        .await
+        .unwrap();
+    {
+        let state = serve::open_state(&data).unwrap();
+        state
+            .db()
+            .run_blocking(|conn| store::create_user(conn, "later", false, 0))
+            .unwrap();
+    }
+    let (old_epoch, users) = epoch_and_users(&data);
+    assert_eq!(old_epoch.len(), 32);
+    assert_eq!(users.len(), 2);
+
+    // Not while a server answers here.
+    let server = tokio::spawn(cli::run(invocation(Command::Serve)));
+    wait_for_port(port).await;
+    let err = cli::run(invocation(Command::Restore(backup.clone())))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("stop it"), "{err}");
+    server.abort();
+    let _ = server.await;
+
+    // A file that isn't a server database changes nothing.
+    let junk = dir.path().join("junk.db");
+    std::fs::write(&junk, b"not a database").unwrap();
+    let err = cli::run(invocation(Command::Restore(junk)))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("isn't a Halo server database"),
+        "{err}"
+    );
+    assert_eq!(epoch_and_users(&data), (old_epoch.clone(), users));
+
+    cli::run(invocation(Command::Restore(backup.clone())))
+        .await
+        .unwrap();
+    let (new_epoch, users) = epoch_and_users(&data);
+    assert_ne!(new_epoch, old_epoch);
+    assert_eq!(users, ["root"]);
+    assert!(!dir.path().join("halo.db.restoring").exists());
+    // The backup itself is unchanged: restoring it again gives yet another epoch.
+    cli::run(invocation(Command::Restore(backup)))
+        .await
+        .unwrap();
+    assert_ne!(epoch_and_users(&data).0, new_epoch);
+}

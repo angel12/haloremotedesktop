@@ -127,6 +127,12 @@ pub const MIGRATIONS: &[&str] = &[
         used_at INTEGER
     );
     "#,
+    // v2: `store_epoch` (sent with every /changes page): a random id for this
+    // copy of the data; `halo-server restore` writes a new one.
+    r#"
+    INSERT OR IGNORE INTO server_settings (key, value)
+        VALUES ('store_epoch', lower(hex(randomblob(16))));
+    "#,
 ];
 
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
@@ -369,8 +375,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("halo.db");
         {
-            let mut conn = open_connection(&path).unwrap();
-            assert_eq!(migrate(&mut conn).unwrap(), 1);
+            // A database left at v1 (before `store_epoch`).
+            let conn = open_connection(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
             crate::store::create_user(&conn, "ada", true, 5).unwrap();
             let version: u32 = conn
                 .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -389,6 +397,18 @@ mod tests {
         assert_eq!(
             (users[0].username.as_str(), users[0].is_admin),
             ("ada", true)
+        );
+        // v2 gave it a store epoch, which reopening keeps.
+        let epoch = db
+            .run_blocking(|conn| crate::store::store_epoch(conn))
+            .unwrap();
+        assert_eq!(epoch.len(), 32);
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(
+            db.run_blocking(|conn| crate::store::store_epoch(conn))
+                .unwrap(),
+            epoch
         );
     }
 

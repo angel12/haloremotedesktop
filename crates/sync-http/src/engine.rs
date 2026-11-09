@@ -78,29 +78,40 @@ pub fn version_to_seq(version: Option<&[u8]>) -> u64 {
 }
 
 /// What `save_state` stores for a server vault.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerState {
     /// The `next_cursor` of the last `/changes` page applied.
     pub cursor: u64,
+    /// The server's `store_epoch` the cursor belongs to (`None` until the
+    /// first page that carried one).
+    pub epoch: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Wire {
+    server_cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_epoch: Option<String>,
 }
 
 impl ServerState {
     /// Unknown or foreign bytes (an iCloud engine's state) read as cursor 0.
     pub fn decode(bytes: Option<&[u8]>) -> ServerState {
-        #[derive(serde::Deserialize)]
-        struct Wire {
-            server_cursor: u64,
-        }
         bytes
             .and_then(|b| serde_json::from_slice::<Wire>(b).ok())
             .map(|w| ServerState {
                 cursor: w.server_cursor,
+                epoch: w.server_epoch,
             })
             .unwrap_or_default()
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        format!("{{\"server_cursor\":{}}}", self.cursor).into_bytes()
+        serde_json::to_vec(&Wire {
+            server_cursor: self.cursor,
+            server_epoch: self.epoch.clone(),
+        })
+        .expect("the state always serializes")
     }
 }
 
@@ -118,7 +129,16 @@ mod tests {
 
     #[test]
     fn state_round_trips_and_tolerates_foreign_bytes() {
-        let s = ServerState { cursor: 42 };
+        let s = ServerState {
+            cursor: 42,
+            epoch: None,
+        };
+        assert_eq!(s.encode(), br#"{"server_cursor":42}"#);
+        assert_eq!(ServerState::decode(Some(&s.encode())), s);
+        let s = ServerState {
+            cursor: 7,
+            epoch: Some("ab12".into()),
+        };
         assert_eq!(ServerState::decode(Some(&s.encode())), s);
         assert_eq!(ServerState::decode(None), ServerState::default());
         assert_eq!(

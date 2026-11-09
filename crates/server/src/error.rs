@@ -24,6 +24,8 @@ pub enum StoreError {
     Corrupt(&'static str),
     #[error("database worker failed: {0}")]
     Worker(String),
+    #[error("{0} isn't a Halo server database")]
+    NotABackup(PathBuf),
 }
 
 /// Errors loading `config.toml`.

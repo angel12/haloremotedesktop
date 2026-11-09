@@ -103,6 +103,24 @@ fn optional_days(text: Option<String>, default: Option<u32>) -> Option<u32> {
     }
 }
 
+const STORE_EPOCH: &str = "store_epoch";
+
+/// The random id of this copy of the data (made by migration v2), sent with
+/// every `/changes` page.
+pub fn store_epoch(conn: &Connection) -> Result<String, StoreError> {
+    Ok(read(conn, STORE_EPOCH)?.unwrap_or_default())
+}
+
+/// Gives the data a new random epoch (after a restore) and returns it.
+pub fn new_store_epoch(conn: &Connection) -> Result<String, StoreError> {
+    conn.execute(
+        "INSERT INTO server_settings (key, value) VALUES (?1, lower(hex(randomblob(16))))
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [STORE_EPOCH],
+    )?;
+    store_epoch(conn)
+}
+
 /// Stored settings, with defaults for anything unset or unreadable.
 pub fn get_settings(conn: &Connection) -> Result<ServerSettings, StoreError> {
     let defaults = ServerSettings::default();

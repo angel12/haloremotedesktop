@@ -105,6 +105,11 @@ pub struct ChangesResponse {
     pub more: bool,
     /// The vault's latest `seq` (0 if it never had a record).
     pub head: u64,
+    /// A random id of the server's copy of the data. `halo-server restore`
+    /// replaces it, so a device that sees a different one than last time
+    /// starts over as for `cursor_ahead`, whatever its cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_epoch: Option<String>,
 }
 
 /// One record of a push. `base_seq` is the `seq` the client last saw, 0 for a
@@ -197,10 +202,12 @@ mod tests {
             next_cursor: 7,
             more: true,
             head: 12,
+            store_epoch: Some("e1".into()),
         };
         let text = serde_json::to_string(&resp).unwrap();
         assert!(text.contains("\"envelope\":\"AQID\""));
         assert!(text.contains("\"head\":12"));
+        assert!(text.contains("\"store_epoch\":\"e1\""));
         assert_eq!(
             serde_json::from_str::<ChangesResponse>(&text).unwrap(),
             resp

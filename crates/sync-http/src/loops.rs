@@ -70,9 +70,11 @@ fn incoming(r: &RecordOut) -> Incoming {
 
 /// Pulls every change past the saved cursor, page by page, saving the
 /// cursor after each applied page. A cursor ahead of the server's head
-/// (`cursor_ahead`: the server was restored from a backup) resets the engine
+/// (`cursor_ahead`), or a page whose `store_epoch` differs from the one
+/// saved with the cursor (`halo-server restore` ran, whatever the cursor),
+/// means the server was restored from a backup: the engine is reset
 /// ([`Engine::reset`]) and pulls from 0; merging is idempotent, and the next
-/// push sends whatever the server lost.
+/// push sends whatever the server lost. The first epoch seen is just saved.
 pub async fn pull(
     session: &Session,
     vault: Uuid,
@@ -81,6 +83,9 @@ pub async fn pull(
     let mut state = ServerState::decode(engine.load_state()?.as_deref());
     let mut report = PullReport::default();
     let mut restarted = false;
+    // Epoch changes seen in this pull; a server whose epoch keeps changing
+    // stops the pull instead of looping.
+    let mut epoch_changes = 0;
     loop {
         let cursor = state.cursor;
         let page = session
@@ -97,12 +102,43 @@ pub async fn pull(
                 restarted = true;
                 report.restarted = true;
                 engine.reset()?;
-                state.cursor = 0;
+                // The next page's epoch is taken as it comes.
+                state = ServerState::default();
                 engine.save_state(state.encode())?;
                 continue;
             }
             Err(e) => return Err(SyncError::from_vault_call(e)),
         };
+        if let Some(epoch) = page.store_epoch.as_deref().filter(|e| !e.is_empty()) {
+            match state.epoch.as_deref() {
+                Some(saved) if saved == epoch => {}
+                None => {
+                    state.epoch = Some(epoch.to_owned());
+                    engine.save_state(state.encode())?;
+                }
+                Some(_) => {
+                    // Restored with `halo-server restore`: this page belongs
+                    // to the old cursor. Start over as for `cursor_ahead`.
+                    epoch_changes += 1;
+                    if epoch_changes > 2 {
+                        return Err(SyncError::Client(ClientError::Protocol(
+                            "the server's store epoch keeps changing".into(),
+                        )));
+                    }
+                    if !restarted {
+                        restarted = true;
+                        report.restarted = true;
+                        engine.reset()?;
+                    }
+                    state = ServerState {
+                        cursor: 0,
+                        epoch: Some(epoch.to_owned()),
+                    };
+                    engine.save_state(state.encode())?;
+                    continue;
+                }
+            }
+        }
         let (gone, live): (Vec<&RecordOut>, Vec<&RecordOut>) =
             page.records.iter().partition(|r| r.deleted);
         if !live.is_empty() {

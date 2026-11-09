@@ -188,3 +188,72 @@ async fn a_restored_server_gets_back_what_it_lost() {
     assert_eq!(got.saved, 3);
     assert_eq!(c.envelope("r3").unwrap(), b"three");
 }
+
+/// Final review I2: after `halo-server restore` a device whose cursor is not
+/// ahead of the new head (another device re-sent first) still starts over,
+/// because the store epoch changed, and sends what only it had.
+#[tokio::test]
+async fn a_new_store_epoch_restarts_a_device_whose_cursor_looks_fine() {
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    let (mac, resp) = session(&server, &ada, "Mac").await;
+    let (phone, _) = session(&server, &ada, "iPhone").await;
+    let (tablet, _) = session(&server, &ada, "iPad").await;
+    let vault = create_vault(&server, &resp.access).await;
+    let (a, b, c) = (
+        FakeEngine::default(),
+        FakeEngine::default(),
+        FakeEngine::default(),
+    );
+    a.edit("r1", b"one");
+    push(&mac, vault, &a).await.unwrap();
+    pull(&phone, vault, &b).await.unwrap();
+    b.edit("p1", b"phone one");
+    b.edit("p2", b"phone two");
+    push(&phone, vault, &b).await.unwrap();
+    assert_eq!(pull(&phone, vault, &b).await.unwrap().cursor, 3);
+    a.edit("m1", b"only on the mac");
+    push(&mac, vault, &a).await.unwrap();
+    let pulled = pull(&mac, vault, &a).await.unwrap();
+    assert_eq!(pulled.cursor, 4);
+    let saved = ServerState::decode(a.inner.lock().unwrap().state.as_deref());
+    let first_epoch = saved.epoch.clone().expect("the first epoch is saved");
+
+    // Restored from a backup taken after r1, with a new epoch.
+    let new_epoch = server
+        .state
+        .db()
+        .run(move |conn| -> Result<String, halo_server::StoreError> {
+            conn.execute(
+                "DELETE FROM records WHERE vault_id = ?1 AND seq > 1",
+                [vault],
+            )?;
+            conn.execute(
+                "UPDATE vault_seq SET next_seq = 2 WHERE vault_id = ?1",
+                [vault],
+            )?;
+            halo_server::store::new_store_epoch(conn)
+        })
+        .await
+        .unwrap();
+    assert_ne!(new_epoch, first_epoch);
+
+    // The phone (cursor 3 > head 1) starts over and sends r1, p1, p2 again:
+    // the head is back at 4, the Mac's cursor.
+    assert!(pull(&phone, vault, &b).await.unwrap().restarted);
+    push(&phone, vault, &b).await.unwrap();
+    // The Mac's cursor isn't ahead, but the epoch changed: it starts over too
+    // and sends m1, which only it had.
+    let again = pull(&mac, vault, &a).await.unwrap();
+    assert!(again.restarted);
+    let saved = ServerState::decode(a.inner.lock().unwrap().state.as_deref());
+    assert_eq!(saved.epoch.as_deref(), Some(new_epoch.as_str()));
+    push(&mac, vault, &a).await.unwrap();
+    assert_eq!(a.pending_count(), 0);
+    // Nothing changes on the next pull.
+    assert!(!pull(&mac, vault, &a).await.unwrap().restarted);
+
+    let got = pull(&tablet, vault, &c).await.unwrap();
+    assert_eq!(got.saved, 4);
+    assert_eq!(c.envelope("m1").unwrap(), b"only on the mac");
+}

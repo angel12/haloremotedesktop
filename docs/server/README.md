@@ -86,8 +86,28 @@ The nightly backup runs at `backup_hour` in the container's local time, which is
 well as the encrypted vaults. The server writes them readable by its own user only (mode 0600);
 keep any copies you take just as private.
 
-To restore, stop the server, replace `/data/halo.db` with a backup (and remove any `halo.db-wal` and
-`halo.db-shm` next to it), then start the server.
+### Restoring a backup
+
+Restore only with `halo-server restore`, with the server stopped:
+
+```sh
+docker compose stop halo
+docker compose run --rm halo restore /data/backups/halo-20261108-030000.db
+docker compose start halo
+```
+
+`restore` checks the file, copies it over `/data/halo.db` (removing the old `halo.db-wal` and
+`halo.db-shm`) and gives the restored data a new *store epoch*. Every app that syncs with the server
+notices the new epoch, pulls everything again and sends back what the backup lacks, so changes made
+after the backup aren't lost as long as some device still has them. Don't copy a backup over
+`halo.db` by hand: the epoch wouldn't change, and devices that had seen changes past the backup
+could miss some of them for good.
+
+`restore` refuses to run while a server answers on this container's port; still, always stop the
+`halo` service first, as above (`docker compose run` starts a separate container that can't see
+it). To restore a backup kept outside the volume, mount it into the container for the run, e.g.
+`docker compose run --rm -v "$PWD/halo-20261108-030000.db:/restore.db:ro" halo restore /restore.db`;
+the file must be readable by uid 10001.
 
 ## Lost admin access: `reset-admin`
 
@@ -114,5 +134,7 @@ docker compose up -d
 ```
 
 The database is migrated on start. Take a backup first (**Back up now**) so you can go back: copy
-`/data/backups` somewhere safe, and to downgrade, restore the backup with the older image. An older
-server refuses to open a database a newer one has migrated.
+`/data/backups` somewhere safe. To downgrade, set the older image's tag in `docker-compose.yml`,
+then restore the backup with it (see [Restoring a backup](#restoring-a-backup); `docker compose run`
+uses the compose file's image) and start it. An older server refuses to open a database a newer one
+has migrated; `restore` leaves the backup's schema as it is.
