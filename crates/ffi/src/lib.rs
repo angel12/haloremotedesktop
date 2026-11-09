@@ -18,6 +18,8 @@ mod proxmox;
 mod rdp;
 mod registry;
 mod server_account;
+#[cfg(test)]
+mod server_e2e;
 mod server_move;
 #[cfg(test)]
 mod server_testing;

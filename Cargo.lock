@@ -1846,6 +1846,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-server-testserver"
+version = "0.1.0"
+dependencies = [
+ "halo-server",
+ "halo-server-api",
+ "halo-server-auth",
+ "halo-sync-http",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "halo-session"
 version = "0.1.0"
 dependencies = [

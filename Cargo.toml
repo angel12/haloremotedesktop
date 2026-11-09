@@ -25,6 +25,7 @@ members = [
     "crates/server-auth",
     "crates/server",
     "crates/sync-http",
+    "crates/server-testserver",
 ]
 
 [workspace.package]
@@ -57,6 +58,7 @@ halo-server-api = { path = "crates/server-api" }
 halo-server-auth = { path = "crates/server-auth" }
 halo-server = { path = "crates/server" }
 halo-sync-http = { path = "crates/sync-http" }
+halo-server-testserver = { path = "crates/server-testserver" }
 uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

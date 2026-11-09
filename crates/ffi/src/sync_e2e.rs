@@ -17,10 +17,10 @@ use crate::sync::{
 use crate::{CredentialInput, CredentialUpdate, HaloCore, Position, SecretInput, VaultState};
 
 #[derive(Default)]
-struct Server {
+pub(crate) struct Server {
     seq: u64,
     /// id -> (record, change tag, seq of last change)
-    records: BTreeMap<String, (RemoteRecord, u64, u64)>,
+    pub(crate) records: BTreeMap<String, (RemoteRecord, u64, u64)>,
     /// id -> seq of deletion
     deleted: BTreeMap<String, u64>,
 }
@@ -100,6 +100,60 @@ impl Server {
     }
 }
 
+/// What `CKSyncEngine` does on a fetch: changes since `seen`, applied.
+pub(crate) fn fetch(sync: &SyncEngine, seen: &mut u64, server: &Server) {
+    let (saved, deleted, seq) = server.changes_since(*seen);
+    if !saved.is_empty() {
+        sync.apply_remote(saved).unwrap();
+    }
+    if !deleted.is_empty() {
+        sync.remote_deleted(deleted).unwrap();
+    }
+    *seen = seq;
+}
+
+/// What `CKSyncEngine` does on a send: every pending change, until settled.
+pub(crate) fn send(sync: &SyncEngine, server: &mut Server) {
+    for _round in 0..10 {
+        let changes = sync.pending_changes(1000).unwrap();
+        if changes.is_empty() {
+            return;
+        }
+        let mut progressed = false;
+        for change in changes {
+            let id = change.id;
+            if change.delete {
+                // CKSyncEngine sends deletes itself; it never asks for a record.
+                server.delete(&id);
+                sync.delete_succeeded(id).unwrap();
+                progressed = true;
+                continue;
+            }
+            let Some(out) = sync.outgoing(id.clone()).unwrap() else {
+                continue;
+            };
+            progressed = true;
+            match server.save(
+                &id,
+                &out.record_type,
+                out.schema,
+                &out.envelope,
+                out.version.as_deref(),
+            ) {
+                Saved::Ok(tag) => {
+                    sync.push_succeeded(id, tag, out.generation).unwrap();
+                }
+                Saved::Conflict(current) => sync.resolve_conflict(id, current).unwrap(),
+                Saved::Gone => sync.record_gone(id).unwrap(),
+            }
+        }
+        if !progressed {
+            return;
+        }
+    }
+    panic!("sending never settled");
+}
+
 /// One device: a core plus the bits of `CKSyncEngine` the driver relies on.
 struct Device {
     _dir: tempfile::TempDir,
@@ -132,55 +186,11 @@ impl Device {
     }
 
     fn fetch(&mut self, server: &Server) {
-        let (saved, deleted, seq) = server.changes_since(self.seen);
-        if !saved.is_empty() {
-            self.sync.apply_remote(saved).unwrap();
-        }
-        if !deleted.is_empty() {
-            self.sync.remote_deleted(deleted).unwrap();
-        }
-        self.seen = seq;
+        fetch(&self.sync, &mut self.seen, server);
     }
 
     fn send(&mut self, server: &mut Server) {
-        for _round in 0..10 {
-            let changes = self.sync.pending_changes(1000).unwrap();
-            if changes.is_empty() {
-                return;
-            }
-            let mut progressed = false;
-            for change in changes {
-                let id = change.id;
-                if change.delete {
-                    // CKSyncEngine sends deletes itself; it never asks for a record.
-                    server.delete(&id);
-                    self.sync.delete_succeeded(id).unwrap();
-                    progressed = true;
-                    continue;
-                }
-                let Some(out) = self.sync.outgoing(id.clone()).unwrap() else {
-                    continue;
-                };
-                progressed = true;
-                match server.save(
-                    &id,
-                    &out.record_type,
-                    out.schema,
-                    &out.envelope,
-                    out.version.as_deref(),
-                ) {
-                    Saved::Ok(tag) => {
-                        self.sync.push_succeeded(id, tag, out.generation).unwrap();
-                    }
-                    Saved::Conflict(current) => self.sync.resolve_conflict(id, current).unwrap(),
-                    Saved::Gone => self.sync.record_gone(id).unwrap(),
-                }
-            }
-            if !progressed {
-                return;
-            }
-        }
-        panic!("sending never settled");
+        send(&self.sync, server);
     }
 
     /// One automatic sync: fetch, finish a first fetch, then send.
