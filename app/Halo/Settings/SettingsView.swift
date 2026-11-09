@@ -48,6 +48,18 @@ struct SettingsView: View {
                 } else {
                     NoICloudVaultSection()
                 }
+                if !store.servers.isEmpty {
+                    Section("Servers") {
+                        ForEach(store.servers) { server in
+                            NavigationLink {
+                                ServerAccountView(server: server)
+                            } label: {
+                                LabeledContent(server.host, value: server.username)
+                            }
+                            .accessibilityIdentifier("serverAccount-\(server.host)")
+                        }
+                    }
+                }
                 Section("Sessions") {
                     Toggle("Confirm before closing a connected tab", isOn: $confirmClose)
                         .accessibilityIdentifier("confirmCloseToggle")

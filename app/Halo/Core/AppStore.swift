@@ -741,6 +741,78 @@ final class AppStore {
         return try adopt(entry)
     }
 
+    // MARK: Server Account sheet (server spec §5.2)
+
+    /// The name the server's web admin shows for this device.
+    func renameDevice(_ server: ServerStore, to name: String) async throws {
+        let account = server.account
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        try await Task.detached { try account.renameDevice(name: trimmed) }.value
+    }
+
+    /// Needs a fresh TOTP code.
+    func changeServerPassword(_ server: ServerStore, current: String, new: String, totp: String) async throws {
+        let account = server.account
+        try await Task.detached { try account.changePassword(current: current, new: new, totp: totp) }.value
+    }
+
+    /// Re-wraps the key pair under a new Halo passphrase on the server. The private key, and
+    /// so its Keychain item and every vault, stay the same.
+    func changeHaloPassphrase(_ server: ServerStore, old: String, new: String) async throws {
+        let account = server.account
+        try await Task.detached { try account.changePassphrase(old: old, new: new) }.value
+        passphrases.record(server.id)
+    }
+
+    /// Sign Out of This Device: sync stops, the key pair is forgotten and the server's vaults
+    /// lock (their local copies stay); the account's Keychain items go. Returns whether the
+    /// server also revoked the device (false: offline or refused).
+    @discardableResult
+    func signOutOfServer(_ server: ServerStore) async -> Bool {
+        let account = server.account
+        // First, so a rotation racing the sign-out can't put the token back.
+        server.stopSavingTokens()
+        let revoked = await Task.detached { account.signOut() }.value
+        server.deleteKeychainItems()
+        passphrases.forget(server.id)
+        server.markSignedOut()
+        for vault in vaults where vault.serverAccountId == server.id {
+            vault.refreshPhase()
+            if workspace.sheet?.vault == vault.id { workspace.sheet = nil }
+        }
+        derivePhase()
+        // Every vault locked: the lock screen says what happened.
+        if phase == .locked { message = Self.signOutNotice(host: server.host, revoked: revoked) }
+        return revoked
+    }
+
+    static func signOutNotice(host: String, revoked: Bool) -> String {
+        revoked
+            ? "Signed out of \(host). It no longer accepts this device."
+            : "Signed out on this device. \(host) couldn't be told: an admin can revoke this device in its web admin."
+    }
+
+    /// "Remove local copies" after a sign-out: each of the server's vaults leaves this
+    /// device (its sync stops first); the server keeps them.
+    func removeLocalCopies(of server: ServerStore) async {
+        for vault in vaults where vault.serverAccountId == server.id {
+            await removeVault(vault.id)
+        }
+    }
+
+    /// Forgets the account (revoking a still signed-in device first, best effort). Refused
+    /// (`.inUse`) while any of its vaults is on this device.
+    func removeServerAccount(_ server: ServerStore) async throws {
+        guard let registry else { throw Self.noRegistry }
+        let accountId = server.id
+        try await Task.detached { try registry.removeServerAccount(accountId: accountId) }.value
+        server.stopSavingTokens()
+        server.account.setListener(listener: nil)
+        server.deleteKeychainItems()
+        passphrases.forget(accountId)
+        servers.removeAll { $0.id == accountId }
+    }
+
     /// A registry entry Rust just made: its section, then the app's phase.
     private func adopt(_ entry: VaultEntry) throws -> VaultStore {
         guard let registry else { throw Self.noRegistry }

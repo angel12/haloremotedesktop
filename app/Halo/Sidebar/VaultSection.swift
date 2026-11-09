@@ -89,6 +89,7 @@ struct VaultHeader: View {
     @State private var renaming = false
     @State private var newName = ""
     @State private var removing = false
+    @State private var account: ServerStore?
 
     var body: some View {
         HStack(spacing: 6) {
@@ -136,6 +137,10 @@ struct VaultHeader: View {
                 .accessibilityIdentifier("vaultSettings")
                 Divider()
             }
+            if let server = store.server(of: vault) {
+                Button("Server Account…", systemImage: "person.crop.circle") { account = server }
+                    .accessibilityIdentifier("serverAccount")
+            }
             Button("Remove from This Device…", systemImage: "trash", role: .destructive) { removing = true }
                 .accessibilityIdentifier("removeVault")
         }
@@ -145,6 +150,7 @@ struct VaultHeader: View {
             Button("Cancel", role: .cancel) {}
         }
         .sheet(isPresented: $removing) { RemoveVaultSheet(vault: vault) }
+        .sheet(item: $account) { ServerAccountSheet(server: $0) }
     }
 }
 

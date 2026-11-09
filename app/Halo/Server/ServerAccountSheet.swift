@@ -1,0 +1,233 @@
+import SwiftUI
+
+/// Server Account… from a server vault's header.
+struct ServerAccountSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let server: ServerStore
+
+    var body: some View {
+        NavigationStack {
+            ServerAccountView(server: server)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }.accessibilityIdentifier("serverAccountDone")
+                    }
+                }
+        }
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 520)
+        #endif
+    }
+}
+
+/// Server Account (server spec §5.2), in its sheet or Settings: the account, this device's
+/// name, the password and Halo passphrase, signing this device out (its vaults lock; local
+/// copies stay, and can be removed) and removing the account once none of its vaults are here.
+struct ServerAccountView: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let server: ServerStore
+    @State private var deviceName = DeviceIdentity.name
+    @State private var error: String?
+    @State private var notice: String?
+    @State private var confirmingSignOut = false
+    @State private var confirmingRemoveCopies = false
+
+    private var localVaults: [VaultStore] { store.vaults.filter { $0.serverAccountId == server.id } }
+
+    /// Changes made here that the local copies would take with them (nil: can't tell).
+    private var unsentToServer: Int? {
+        let counts = localVaults.map(\.unsentToServer)
+        return counts.contains(nil) ? nil : counts.compactMap { $0 }.reduce(0, +)
+    }
+
+    var body: some View {
+        Form {
+            Section("Account") {
+                LabeledContent("Server", value: server.url)
+                LabeledContent("Username", value: server.username)
+                if let summary = ServerStatusSummary(server.isSignedOut ? .signedOut : server.status) {
+                    LabeledContent("Status") {
+                        Label(summary.title, systemImage: summary.symbol).foregroundStyle(summary.tone.color)
+                    }
+                    .accessibilityIdentifier("serverAccountStatus")
+                }
+                if server.info.plainHttp {
+                    Text(ServerAddress.plainHttpWarning).font(.footnote).foregroundStyle(.orange)
+                }
+            }
+            if server.isSignedOut {
+                Section {
+                    Button("Sign In Again…") {
+                        dismiss()
+                        store.serverSignIn = ServerSignInRequest(purpose: .signInAgain(accountId: server.id))
+                    }
+                    .accessibilityIdentifier("accountSignInAgain")
+                }
+            } else {
+                Section {
+                    TextField("Device name", text: $deviceName)
+                        .accessibilityIdentifier("deviceName")
+                    AsyncActionButton(title: "Rename Device", identifier: "renameDevice",
+                                      disabled: deviceName.trimmingCharacters(in: .whitespaces).isEmpty,
+                                      error: $error) {
+                        try await store.renameDevice(server, to: deviceName)
+                        notice = "This device is now \u{201C}\(deviceName.trimmingCharacters(in: .whitespaces))\u{201D} on \(server.host)."
+                    }
+                } header: {
+                    Text("This Device")
+                } footer: {
+                    Text("How this device appears in the server's web admin.")
+                }
+                Section("Security") {
+                    NavigationLink("Change Password") { ChangeServerPasswordView(server: server) }
+                        .accessibilityIdentifier("changeServerPassword")
+                    NavigationLink("Change Halo Passphrase") { ChangeHaloPassphraseView(server: server) }
+                        .disabled(!server.keyPairUnlocked)
+                        .accessibilityIdentifier("changeHaloPassphrase")
+                }
+                Section {
+                    Button("Sign Out of This Device…", role: .destructive) { confirmingSignOut = true }
+                        .accessibilityIdentifier("serverSignOut")
+                } footer: {
+                    Text("\(server.host)'s vaults lock on this device. Their local copies stay until you remove them.")
+                }
+            }
+            if server.isSignedOut, !localVaults.isEmpty {
+                Section {
+                    Button("Remove Local Copies…", role: .destructive) { confirmingRemoveCopies = true }
+                        .accessibilityIdentifier("removeLocalCopies")
+                } footer: {
+                    Text("Deletes this device's copies of \(localVaults.map(\.name).formatted()). Changes not yet sent to \(server.host) are lost.")
+                }
+            }
+            if localVaults.isEmpty {
+                Section {
+                    AsyncActionButton(title: "Remove Account", identifier: "removeServerAccount", error: $error) {
+                        try await store.removeServerAccount(server)
+                        dismiss()
+                    }
+                } footer: {
+                    Text("Forgets \(server.host) on this device.")
+                }
+            }
+            if let notice {
+                Text(notice).accessibilityIdentifier("serverAccountNotice")
+            }
+            if let error {
+                Text(error).foregroundStyle(.red).accessibilityIdentifier("serverAccountError")
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle(server.host)
+        .confirmationDialog("Sign out of \(server.host)?", isPresented: $confirmingSignOut,
+                            titleVisibility: .visible) {
+            Button("Sign Out", role: .destructive) {
+                Task {
+                    let revoked = await store.signOutOfServer(server)
+                    notice = AppStore.signOutNotice(host: server.host, revoked: revoked)
+                }
+            }
+            .accessibilityIdentifier("confirmServerSignOut")
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Its vaults lock here and stop syncing. Their local copies stay, with any changes not yet sent.")
+        }
+        .confirmationDialog("Remove local copies?", isPresented: $confirmingRemoveCopies,
+                            titleVisibility: .visible) {
+            Button("Remove", role: .destructive) {
+                Task { await store.removeLocalCopies(of: server) }
+            }
+            .accessibilityIdentifier("confirmRemoveLocalCopies")
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(["The vaults stay on \(server.host); sign in again to add them back.",
+                  RemovalCheck.unsentWarning(unsentToServer, reaching: server.host)]
+                .compactMap { $0 }.joined(separator: " "))
+        }
+    }
+}
+
+/// Change Password: the current one, the new one twice, and a fresh code.
+struct ChangeServerPasswordView: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let server: ServerStore
+    @State private var current = ""
+    @State private var new = ""
+    @State private var confirmation = ""
+    @State private var code = ""
+    @State private var error: String?
+
+    private var ready: Bool {
+        !current.isEmpty && !new.isEmpty && new == confirmation && code.count >= 6
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                SecureField("Current password", text: $current).accessibilityIdentifier("currentServerPassword")
+                SecureField("New password", text: $new).accessibilityIdentifier("newServerPassword")
+                SecureField("Confirm new password", text: $confirmation).accessibilityIdentifier("confirmServerPassword")
+                TextField("Code from your authenticator app", text: $code)
+                    .textContentType(.oneTimeCode)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+                    .accessibilityIdentifier("serverPasswordCode")
+            } footer: {
+                if !confirmation.isEmpty && new != confirmation {
+                    Text("The passwords don't match.")
+                } else {
+                    Text("Your password signs you in to \(server.host); it doesn't unlock your vaults.")
+                }
+            }
+            AsyncActionButton(title: "Change Password", identifier: "submitServerPassword",
+                              disabled: !ready, error: $error) {
+                try await store.changeServerPassword(server, current: current, new: new, totp: code)
+                dismiss()
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Change Password")
+    }
+}
+
+/// Change Halo Passphrase: re-wraps the key pair on the server; vaults are unchanged.
+struct ChangeHaloPassphraseView: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let server: ServerStore
+    @State private var old = ""
+    @State private var new = ""
+    @State private var confirmation = ""
+    @State private var error: String?
+
+    var body: some View {
+        Form {
+            Section {
+                SecureField("Current Halo passphrase", text: $old).accessibilityIdentifier("oldHaloPassphrase")
+                SecureField("New Halo passphrase", text: $new).accessibilityIdentifier("newHaloPassphrase")
+                SecureField("Confirm new Halo passphrase", text: $confirmation)
+                    .accessibilityIdentifier("confirmHaloPassphrase")
+            } footer: {
+                if !new.isEmpty && new.count < 12 {
+                    Text("Longer is stronger: use at least 12 characters or a few unrelated words.")
+                } else if !confirmation.isEmpty && new != confirmation {
+                    Text("The passphrases don't match.")
+                } else {
+                    Text("Every device signed in to \(server.host) uses the new passphrase. Your Recovery Key still works.")
+                }
+            }
+            AsyncActionButton(title: "Change Passphrase", identifier: "submitHaloPassphrase",
+                              disabled: old.isEmpty || new.isEmpty || new != confirmation, error: $error) {
+                try await store.changeHaloPassphrase(server, old: old, new: new)
+                dismiss()
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Change Halo Passphrase")
+    }
+}
