@@ -256,17 +256,41 @@ jobs:
         # answering XCUITest's idle check (every step waited 60 s, so the test never ended).
         # A stuck test is cut off by the allowance (the slowest takes ~150 s) and retried once;
         # the sysdiagnose-style diagnostics after a failure took 10 minutes, so they're off.
+        # The app's own log (subsystem com.spencermcguire.halord: session states, reconnects,
+        # closes) is streamed from each simulator as it boots into build/sim-<udid>.log, kept
+        # with the artifact on failure. The clones are deleted when testing ends, taking their
+        # logs with them, so it can't be read afterwards.
         timeout-minutes: 25
-        run: >
-          xcodebuild test-without-building -project app/Halo.xcodeproj -scheme Halo
-          -destination "$HALO_SIM" -derivedDataPath "$HALO_DERIVED"
-          -only-testing:HaloUITests
-          -parallel-testing-enabled YES -parallel-testing-worker-count 2
-          -test-timeouts-enabled YES
-          -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600
-          -retry-tests-on-failure -test-iterations 2
-          -collect-test-diagnostics never
-          -resultBundlePath build/ios-ui.xcresult
+        run: |
+          (
+            seen=" "
+            while true; do
+              for udid in $(xcrun simctl list devices booted -j | python3 -c '
+          import json, sys
+          for devs in json.load(sys.stdin)["devices"].values():
+              for d in devs: print(d["udid"])'); do
+                case "$seen" in *" $udid "*) continue ;; esac
+                seen="$seen$udid "
+                xcrun simctl spawn "$udid" log stream --style compact --level debug \
+                  --predicate 'subsystem == "com.spencermcguire.halord"' > "build/sim-$udid.log" 2>&1 &
+              done
+              sleep 2
+            done
+          ) &
+          watcher=$!
+          status=0
+          xcodebuild test-without-building -project app/Halo.xcodeproj -scheme Halo \
+            -destination "$HALO_SIM" -derivedDataPath "$HALO_DERIVED" \
+            -only-testing:HaloUITests \
+            -parallel-testing-enabled YES -parallel-testing-worker-count 2 \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
+            -retry-tests-on-failure -test-iterations 2 \
+            -collect-test-diagnostics never \
+            -resultBundlePath build/ios-ui.xcresult || status=$?
+          kill "$watcher" 2>/dev/null || true
+          pkill -f "log stream --style compact --level debug" || true
+          exit $status
       - name: Stop the test servers
         if: always()
         run: |
@@ -284,3 +308,4 @@ jobs:
           path: |
             /Users/runner/ci/halo/build/*.xcresult
             /Users/runner/ci/halo/build/test-*.log
+            /Users/runner/ci/halo/build/sim-*.log
