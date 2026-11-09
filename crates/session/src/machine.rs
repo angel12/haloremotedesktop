@@ -35,6 +35,20 @@ pub const BACKOFF_SECS: [u32; 6] = [1, 2, 4, 8, 16, 30];
 /// No retry starts later than this after the connection was lost.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(300);
 
+/// A reconnect that drops sooner than this after it was made never really
+/// recovered: the reconnect that follows carries on the same backoff and
+/// [`GIVE_UP_AFTER`] instead of starting over.
+pub const STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// This many reconnects in a row, each dropping within [`STABLE_AFTER`], end
+/// the session. Every reconnect signs in again without asking, and behind
+/// MFA each sign-in can be a prompt; a server that keeps dropping at once
+/// (Windows on its lock screen) would otherwise lock the account.
+pub const MAX_QUICK_DROPS: u32 = 2;
+
+const QUICK_DROPS_MESSAGE: &str =
+    "The connection kept dropping right after reconnecting, so Halo stopped trying.";
+
 /// Waits before quietly retrying a first connect the network called
 /// unreachable. macOS can refuse a connect to a LAN host at once ("no route
 /// to host") for a moment, e.g. just after another connection to it closed;
@@ -184,6 +198,10 @@ pub(crate) async fn run<D: Driver>(
         }
     };
     events.push(SessionEvent::State(SessionState::Connected));
+    // Only automatic reconnects count: they sign in without asking.
+    let mut reconnected_at: Option<Instant> = None;
+    let mut quick_drops = 0;
+    let mut episode = Episode::new();
     loop {
         let step = match pump(&mut reader, &writer, &mut ctl).await {
             End::UserClosed => {
@@ -208,7 +226,20 @@ pub(crate) async fn run<D: Driver>(
             // Drop the old connection's pending input now.
             End::Lost => {
                 drop(writer);
-                reconnect(&mut driver, &mut ctl).await
+                if reconnected_at.is_some_and(|at| at.elapsed() < STABLE_AFTER) {
+                    quick_drops += 1;
+                } else {
+                    quick_drops = 0;
+                    episode = Episode::new();
+                }
+                if quick_drops >= MAX_QUICK_DROPS {
+                    events.close(CloseReason::RemoteClosed {
+                        exit_status: None,
+                        message: Some(QUICK_DROPS_MESSAGE.into()),
+                    });
+                    return;
+                }
+                reconnect(&mut driver, &mut ctl, &mut episode).await
             }
             End::GuestOff => {
                 drop(writer);
@@ -227,6 +258,7 @@ pub(crate) async fn run<D: Driver>(
         match step {
             Step::Ready(r, w) => {
                 (reader, writer) = (r, w);
+                reconnected_at = Some(Instant::now());
                 events.push(SessionEvent::Reconnected { at_ms: now_ms() });
                 events.push(SessionEvent::State(SessionState::Connected));
             }
@@ -401,15 +433,30 @@ fn failure_message(e: &ConnectError) -> String {
     }
 }
 
+/// One stretch of reconnecting: from the loss until a connection stays up
+/// for [`STABLE_AFTER`]. Quick drops in between keep adding to it.
+struct Episode {
+    lost_at: Instant,
+    attempt: u32,
+}
+
+impl Episode {
+    fn new() -> Self {
+        Self {
+            lost_at: Instant::now(),
+            attempt: 0,
+        }
+    }
+}
+
 /// Retries with backoff until connected, a non-network failure, Close, or
-/// [`GIVE_UP_AFTER`].
-async fn reconnect<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>) -> Step<D> {
-    let lost_at = Instant::now();
-    let mut attempt = 0;
+/// [`GIVE_UP_AFTER`] since the episode began.
+async fn reconnect<D: Driver>(driver: &mut D, ctl: &mut Ctl<'_>, episode: &mut Episode) -> Step<D> {
     loop {
-        attempt += 1;
+        episode.attempt += 1;
+        let attempt = episode.attempt;
         let delay = backoff_secs(attempt);
-        if lost_at.elapsed() + Duration::from_secs(delay.into()) > GIVE_UP_AFTER {
+        if episode.lost_at.elapsed() + Duration::from_secs(delay.into()) > GIVE_UP_AFTER {
             return Step::Failed(ConnectError::Network(NetworkKind::Lost));
         }
         // Mark the network seen before announcing the wait, so a change the UI
