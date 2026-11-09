@@ -1,0 +1,445 @@
+//! SQLite (WAL) with a small, bounded connection pool. Async callers go
+//! through [`Db::run`], which waits for a free slot *before* taking a thread
+//! from tokio's blocking pool, then borrows a connection there.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use tokio::sync::Semaphore;
+
+use crate::StoreError;
+
+/// Most connections open at once. Further callers wait for one to come back.
+pub const MAX_CONNECTIONS: usize = 16;
+
+/// Numbered schema migrations; `PRAGMA user_version` is the count applied.
+/// Each runs in its own transaction. Never edit a released entry: append.
+pub const MIGRATIONS: &[&str] = &[
+    // v1: slice 2 tables (spec §3.2), plus users.totp_last_step (a TOTP code
+    // works once), refresh_history (rotated refresh token hashes, for reuse
+    // detection and the one-time retry grace) and setup_tokens (first-run
+    // setup and reset-admin links).
+    r#"
+    CREATE TABLE users (
+        id BLOB PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        password_hash TEXT,
+        totp_secret BLOB,
+        totp_last_step INTEGER,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        disabled INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE invites (
+        token_hash BLOB PRIMARY KEY,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at INTEGER NOT NULL,
+        used_at INTEGER
+    );
+    CREATE TABLE devices (
+        id BLOB PRIMARY KEY,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        refresh_hash BLOB UNIQUE,
+        created_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL,
+        last_ip TEXT,
+        revoked_at INTEGER,
+        passphrase_at INTEGER
+    );
+    CREATE INDEX devices_user ON devices(user_id);
+    CREATE TABLE refresh_history (
+        hash BLOB PRIMARY KEY,
+        device_id BLOB NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        retired_at INTEGER NOT NULL,
+        grace_until INTEGER
+    );
+    CREATE INDEX refresh_history_device ON refresh_history(device_id);
+    CREATE TABLE access_tokens (
+        hash BLOB PRIMARY KEY,
+        device_id BLOB NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX access_tokens_device ON access_tokens(device_id);
+    CREATE TABLE user_keys (
+        user_id BLOB PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        public_x25519 BLOB NOT NULL,
+        public_ed25519 BLOB NOT NULL,
+        wrapped_by_passphrase BLOB NOT NULL,
+        wrapped_by_recovery BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE vaults (
+        id BLOB PRIMARY KEY,
+        owner_id BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        deleted_at INTEGER
+    );
+    CREATE INDEX vaults_owner ON vaults(owner_id);
+    CREATE TABLE grants (
+        vault_id BLOB NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        wrapped_vk BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (vault_id, user_id)
+    );
+    CREATE INDEX grants_user ON grants(user_id);
+    CREATE TABLE records (
+        vault_id BLOB NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+        id TEXT NOT NULL,
+        rtype TEXT NOT NULL,
+        schema INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        envelope BLOB NOT NULL,
+        deleted INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (vault_id, id)
+    );
+    CREATE UNIQUE INDEX records_seq ON records(vault_id, seq);
+    CREATE TABLE vault_seq (
+        vault_id BLOB PRIMARY KEY REFERENCES vaults(id) ON DELETE CASCADE,
+        next_seq INTEGER NOT NULL
+    );
+    CREATE TABLE server_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE TABLE admin_sessions (
+        hash BLOB PRIMARY KEY,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        csrf TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        idle_at INTEGER NOT NULL
+    );
+    CREATE TABLE throttle (
+        key TEXT PRIMARY KEY,
+        failures INTEGER NOT NULL,
+        locked_until INTEGER NOT NULL
+    );
+    CREATE TABLE setup_tokens (
+        token_hash BLOB PRIMARY KEY,
+        user_id BLOB REFERENCES users(id) ON DELETE CASCADE,
+        expires_at INTEGER,
+        used_at INTEGER
+    );
+    "#,
+];
+
+/// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
+pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(conn)
+}
+
+/// Applies the migrations `conn` hasn't seen. Returns the resulting version.
+///
+/// Each step runs in a write (`IMMEDIATE`) transaction that re-reads
+/// `user_version` first, so the CLI and a running server can't both apply
+/// the same migration.
+pub fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
+    let supported = u32::try_from(MIGRATIONS.len()).unwrap_or(u32::MAX);
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if found > supported {
+            return Err(StoreError::TooNew { found, supported });
+        }
+        let Some(sql) = MIGRATIONS.get(found as usize) else {
+            return Ok(supported);
+        };
+        let version = found + 1;
+        let step = || -> rusqlite::Result<()> {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", version)?;
+            Ok(())
+        };
+        step()
+            .and_then(|()| tx.commit())
+            .map_err(|source| StoreError::Migration { version, source })?;
+    }
+}
+
+/// A cloneable handle to the database file and its connections.
+#[derive(Clone)]
+pub struct Db {
+    inner: Arc<DbInner>,
+}
+
+struct DbInner {
+    path: PathBuf,
+    pool: Mutex<Pool>,
+    returned: Condvar,
+    /// Slots for [`Db::run`]: waiting here holds no thread.
+    slots: Semaphore,
+}
+
+struct Pool {
+    idle: Vec<Connection>,
+    /// Connections open, idle or lent out.
+    open: usize,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db")
+            .field("path", &self.inner.path)
+            .finish()
+    }
+}
+
+impl Db {
+    /// Opens (creating if needed) the database and runs migrations.
+    pub fn open(path: &Path) -> Result<Db, StoreError> {
+        let mut conn = open_connection(path)?;
+        migrate(&mut conn)?;
+        Ok(Db {
+            inner: Arc::new(DbInner {
+                path: path.to_path_buf(),
+                pool: Mutex::new(Pool {
+                    idle: vec![conn],
+                    open: 1,
+                }),
+                returned: Condvar::new(),
+                slots: Semaphore::new(MAX_CONNECTIONS),
+            }),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    fn pool(&self) -> MutexGuard<'_, Pool> {
+        match self.inner.pool.lock() {
+            Ok(pool) => pool,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// An idle connection, a new one while fewer than [`MAX_CONNECTIONS`]
+    /// are open, or (blocking) the next one given back.
+    fn take(&self) -> Result<Connection, StoreError> {
+        let mut pool = self.pool();
+        loop {
+            if let Some(conn) = pool.idle.pop() {
+                return Ok(conn);
+            }
+            if pool.open < MAX_CONNECTIONS {
+                pool.open += 1;
+                drop(pool);
+                return open_connection(&self.inner.path).inspect_err(|_| {
+                    self.pool().open -= 1;
+                    self.inner.returned.notify_one();
+                });
+            }
+            pool = match self.inner.returned.wait(pool) {
+                Ok(pool) => pool,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+
+    /// Keeps the connection unless a transaction was left open on it.
+    fn give_back(&self, conn: Connection) {
+        let mut pool = self.pool();
+        if conn.is_autocommit() {
+            pool.idle.push(conn);
+        } else {
+            pool.open -= 1;
+            drop(pool);
+            drop(conn);
+        }
+        self.inner.returned.notify_one();
+    }
+
+    /// Runs `f` with a pooled connection on the current thread (blocking
+    /// while all [`MAX_CONNECTIONS`] are in use). For the CLI and for code
+    /// already on a blocking thread; never call it from inside `f` of
+    /// another `run`.
+    pub fn run_blocking<T, E>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StoreError>,
+    {
+        let mut conn = self.take()?;
+        let result = f(&mut conn);
+        self.give_back(conn);
+        result
+    }
+
+    /// Runs `f` with a pooled connection on tokio's blocking pool. Callers
+    /// beyond [`MAX_CONNECTIONS`] wait their turn (in order) without
+    /// holding a thread.
+    pub async fn run<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: From<StoreError> + Send + 'static,
+    {
+        let permit = self
+            .inner
+            .slots
+            .acquire()
+            .await
+            .map_err(|e| E::from(StoreError::Worker(e.to_string())))?;
+        let db = self.clone();
+        let result = tokio::task::spawn_blocking(move || db.run_blocking(f))
+            .await
+            .map_err(|e| E::from(StoreError::Worker(e.to_string())))?;
+        drop(permit);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_create_every_table_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        let db = Db::open(&path).unwrap();
+        let tables: Vec<String> = db
+            .run_blocking(|conn| -> Result<_, StoreError> {
+                let mut stmt = conn
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+                let rows = stmt.query_map([], |row| row.get(0))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        for table in [
+            "access_tokens",
+            "admin_sessions",
+            "devices",
+            "grants",
+            "invites",
+            "records",
+            "refresh_history",
+            "server_settings",
+            "setup_tokens",
+            "throttle",
+            "user_keys",
+            "users",
+            "vault_seq",
+            "vaults",
+        ] {
+            assert!(tables.iter().any(|t| t == table), "missing {table}");
+        }
+        drop(db);
+        // Reopening applies nothing new.
+        let mut conn = open_connection(&path).unwrap();
+        assert_eq!(migrate(&mut conn).unwrap(), MIGRATIONS.len() as u32);
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        let conn = open_connection(&path).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+        drop(conn);
+        assert!(matches!(
+            Db::open(&path),
+            Err(StoreError::TooNew { found: 99, .. })
+        ));
+    }
+
+    #[test]
+    fn data_written_under_v1_survives_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        {
+            let mut conn = open_connection(&path).unwrap();
+            assert_eq!(migrate(&mut conn).unwrap(), 1);
+            crate::store::create_user(&conn, "ada", true, 5).unwrap();
+            let version: u32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 1);
+        }
+        // A second process (the CLI) migrating at the same time finds the
+        // work done; reopening keeps the data.
+        let mut other = open_connection(&path).unwrap();
+        assert_eq!(migrate(&mut other).unwrap(), MIGRATIONS.len() as u32);
+        let db = Db::open(&path).unwrap();
+        let users = db
+            .run_blocking(|conn| crate::store::list_users(conn))
+            .unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(
+            (users[0].username.as_str(), users[0].is_admin),
+            ("ada", true)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_pool_never_opens_more_than_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("halo.db")).unwrap();
+        let busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..(MAX_CONNECTIONS * 4) {
+            let (db, busy, peak) = (db.clone(), busy.clone(), peak.clone());
+            handles.push(tokio::spawn(async move {
+                db.run(move |_conn| -> Result<(), StoreError> {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let now = busy.fetch_add(1, SeqCst) + 1;
+                    peak.fetch_max(now, SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    busy.fetch_sub(1, SeqCst);
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+        let peak = peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((1..=MAX_CONNECTIONS).contains(&peak), "peak {peak}");
+        assert!(db.pool().open <= MAX_CONNECTIONS);
+    }
+
+    #[tokio::test]
+    async fn run_uses_the_blocking_pool_and_reuses_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("halo.db")).unwrap();
+        let mut handles = Vec::new();
+        for i in 0..20i64 {
+            let db = db.clone();
+            handles.push(tokio::spawn(async move {
+                db.run(move |conn| -> Result<i64, StoreError> {
+                    Ok(conn.query_row("SELECT ?1 + 1", [i], |row| row.get(0))?)
+                })
+                .await
+            }));
+        }
+        for (i, handle) in handles.into_iter().enumerate() {
+            assert_eq!(handle.await.unwrap().unwrap(), i as i64 + 1);
+        }
+        let pool = db.pool();
+        assert!((1..=MAX_CONNECTIONS).contains(&pool.idle.len()));
+        assert_eq!(pool.idle.len(), pool.open);
+    }
+}
