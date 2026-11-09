@@ -1,0 +1,125 @@
+//! Shared server state handed to every handler and service.
+
+use std::sync::Arc;
+
+use halo_server_auth::{AuthError, Local, PasswordHasher, PasswordParams};
+use tokio::sync::Semaphore;
+
+use crate::signin::SignInGate;
+use crate::{Clock, Config, DataDir, Db};
+
+/// What [`AppState::new`] is built from.
+pub struct ServerParts {
+    pub db: Db,
+    pub config: Config,
+    pub data_dir: DataDir,
+    pub clock: Arc<dyn Clock>,
+    /// `PasswordParams::DEFAULT` in production.
+    pub password_params: PasswordParams,
+}
+
+/// Cheap to clone; one per server.
+#[derive(Clone)]
+pub struct AppState {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    db: Db,
+    config: Config,
+    data_dir: DataDir,
+    clock: Arc<dyn Clock>,
+    identity: Local,
+    /// One permit per CPU: argon2 (19 MiB each) never runs more widely.
+    hashing: Arc<Semaphore>,
+    sign_in_gate: Arc<SignInGate>,
+}
+
+impl AppState {
+    pub fn new(parts: ServerParts) -> Result<AppState, AuthError> {
+        let identity = Local::new(PasswordHasher::new(parts.password_params)?);
+        Ok(AppState {
+            inner: Arc::new(Inner {
+                db: parts.db,
+                config: parts.config,
+                data_dir: parts.data_dir,
+                clock: parts.clock,
+                identity,
+                hashing: Arc::new(Semaphore::new(
+                    std::thread::available_parallelism().map_or(2, |n| n.get()),
+                )),
+                sign_in_gate: SignInGate::new(),
+            }),
+        })
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.inner.db
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    pub fn data_dir(&self) -> &DataDir {
+        &self.inner.data_dir
+    }
+
+    /// Unix seconds from the server's clock.
+    pub fn now(&self) -> i64 {
+        self.inner.clock.now()
+    }
+
+    /// The local identity source (password hashing and TOTP checks). Its
+    /// argon2 work is CPU- and memory-heavy: call it through
+    /// [`with_hasher`](Self::with_hasher) or [`hash_password`](Self::hash_password)
+    /// from async code.
+    pub fn identity(&self) -> &Local {
+        &self.inner.identity
+    }
+
+    /// Runs `f` (argon2 work) on tokio's blocking pool, at most one per CPU
+    /// at a time; callers beyond that wait without holding a thread. Hold no
+    /// database connection while calling this.
+    pub async fn with_hasher<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Local) -> T + Send + 'static,
+    ) -> Result<T, AuthError> {
+        let permit = self
+            .inner
+            .hashing
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| AuthError::Hash(e.to_string()))?;
+        let state = self.clone();
+        let result = tokio::task::spawn_blocking(move || f(state.identity()))
+            .await
+            .map_err(|e| AuthError::Hash(e.to_string()));
+        drop(permit);
+        result
+    }
+
+    /// A new argon2id hash of `password`, through [`with_hasher`](Self::with_hasher).
+    pub async fn hash_password(&self, password: &str) -> Result<String, AuthError> {
+        let password = password.to_string();
+        self.with_hasher(move |local| local.hasher().hash(&password))
+            .await?
+    }
+
+    /// Sign-in attempts in flight (see [`crate::signin`]).
+    pub fn sign_in_gate(&self) -> &Arc<SignInGate> {
+        &self.inner.sign_in_gate
+    }
+
+    /// Tells the device's open stream it was signed out (the WebSocket hub
+    /// arrives with `/stream`).
+    pub fn device_signed_out(&self, device_id: uuid::Uuid, reason: halo_server_api::SignOutReason) {
+        tracing::debug!(device = %device_id, ?reason, "device signed out");
+    }
+
+    /// `public_url` without a trailing slash.
+    pub fn public_url(&self) -> &str {
+        &self.inner.config.public_url
+    }
+}

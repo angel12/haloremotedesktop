@@ -85,6 +85,9 @@ des = { version = "0.8", features = ["zeroize"] }
 socket2 = { version = "0.6", features = ["all"] }
 toml = "1"
 ipnet = "2"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+tracing = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 
 # Start with focused safety checks; expand documentation lints as APIs are documented.
 # Keep warnings-as-errors in CI, so compiler updates do not break downstream users.

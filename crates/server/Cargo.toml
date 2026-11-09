@@ -24,15 +24,19 @@ rusqlite.workspace = true
 tokio.workspace = true
 toml.workspace = true
 ipnet.workspace = true
+axum.workspace = true
+tracing.workspace = true
+tempfile = { workspace = true, optional = true }
 
 [features]
 # Cheap password hashing and the in-process `testing::TestServer`, for this
 # crate's tests and for client crates' end-to-end tests. Never in a release.
-test-support = ["halo-server-auth/test-support"]
+test-support = ["halo-server-auth/test-support", "dep:tempfile"]
 
 [dev-dependencies]
 halo-server = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
+reqwest.workspace = true
 
 [lints]
 workspace = true

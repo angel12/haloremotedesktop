@@ -1,19 +1,28 @@
 //! The Halo vault server (`halo-server`): `/api/v1`, SQLite storage and
 //! migrations, token issuing, the WebSocket hub, backups and the CLI.
 //!
-//! The web admin (plan S2) builds on the store and service functions here.
+//! The web admin (plan S2) builds on the store and service functions here
+//! and mounts its routes with [`app_with`].
 #![forbid(unsafe_code)]
 
+pub mod api;
 pub mod clock;
 pub mod config;
 pub mod db;
 mod error;
+pub mod serve;
+pub mod signin;
+pub mod state;
 pub mod store;
+#[cfg(feature = "test-support")]
+pub mod testing;
 
+pub use api::{app, app_with};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{Config, DataDir};
 pub use db::Db;
 pub use error::{ConfigError, StoreError};
+pub use state::{AppState, ServerParts};
 
 /// The server's version, as `halo-server version` prints it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
