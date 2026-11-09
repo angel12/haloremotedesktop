@@ -1,0 +1,234 @@
+use serde::{Deserialize, Serialize};
+
+use crate::VaultSummary;
+
+/// Every error body: `{ "code": "...", "message": "..." }`, plus a field
+/// some codes carry: `retry_after` (seconds) when throttled or locked out,
+/// `head` with `cursor_ahead`, `vault` with `vault_exists`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    /// Human-readable English; clients key off `code`, never the message.
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
+    /// With `cursor_ahead`: the vault's latest `seq` (0 if it has none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<u64>,
+    /// With `vault_exists`: the caller's existing vault, as `POST /vaults`
+    /// would have returned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<Box<VaultSummary>>,
+}
+
+impl ApiError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        ApiError {
+            code,
+            message: message.into(),
+            retry_after: None,
+            head: None,
+            vault: None,
+        }
+    }
+}
+
+/// Stable error codes. New codes may appear in a minor version; clients map
+/// unknown ones to [`ErrorCode::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// 400: malformed JSON, bad field values, wrong query parameters.
+    BadRequest,
+    /// 400: a password below the minimum length.
+    WeakPassword,
+    /// 400: more than [`crate::MAX_BATCH_RECORDS`] records in one push.
+    TooManyRecords,
+    /// 401: wrong username, password or TOTP code.
+    InvalidCredentials,
+    /// 401: missing, unknown or expired access token.
+    Unauthorized,
+    /// 401: unknown refresh token.
+    InvalidToken,
+    /// 401: a refresh token that was already rotated; the device is now revoked.
+    RefreshReused,
+    /// 401: the device was signed out or revoked.
+    DeviceRevoked,
+    /// 401: the device was idle past the server's idle limit.
+    IdleExpired,
+    /// 403: the account is disabled.
+    UserDisabled,
+    /// 403: the caller may not do this (e.g. delete a vault it doesn't own).
+    Forbidden,
+    /// 404: no such vault, record or key pair (or not visible to the caller).
+    NotFound,
+    /// 404: the invite link is unknown, used or expired.
+    InviteInvalid,
+    /// 409: the key pair already exists.
+    Conflict,
+    /// 409: `POST /vaults` for a live vault the caller owns; the body's
+    /// `vault` holds it (resume an interrupted move).
+    VaultExists,
+    /// 409: `POST /vaults` for an id that belongs to someone else's vault
+    /// (live or deleted). Pick a new id.
+    VaultIdUnavailable,
+    /// 409: `/changes` with a cursor past the vault's latest `seq` (the
+    /// server was restored from a backup). The body's `head` is the latest
+    /// `seq`; reset the cursor to 0 and pull everything again.
+    CursorAhead,
+    /// 413: request body over [`crate::MAX_BODY_BYTES`].
+    PayloadTooLarge,
+    /// 429: too many failures from this address or for this username.
+    Throttled,
+    /// 429: five wrong TOTP codes; the username is locked for 15 minutes.
+    TotpLocked,
+    /// 500.
+    Internal,
+    /// 503: the database doesn't answer.
+    Unavailable,
+    /// A code this client doesn't know (sent by a newer server).
+    #[serde(other)]
+    Unknown,
+}
+
+impl ErrorCode {
+    /// The HTTP status the server sends with this code.
+    pub fn http_status(self) -> u16 {
+        match self {
+            ErrorCode::BadRequest | ErrorCode::WeakPassword | ErrorCode::TooManyRecords => 400,
+            ErrorCode::InvalidCredentials
+            | ErrorCode::Unauthorized
+            | ErrorCode::InvalidToken
+            | ErrorCode::RefreshReused
+            | ErrorCode::DeviceRevoked
+            | ErrorCode::IdleExpired => 401,
+            ErrorCode::UserDisabled | ErrorCode::Forbidden => 403,
+            ErrorCode::NotFound | ErrorCode::InviteInvalid => 404,
+            ErrorCode::Conflict
+            | ErrorCode::VaultExists
+            | ErrorCode::VaultIdUnavailable
+            | ErrorCode::CursorAhead => 409,
+            ErrorCode::PayloadTooLarge => 413,
+            ErrorCode::Throttled | ErrorCode::TotpLocked => 429,
+            ErrorCode::Internal | ErrorCode::Unknown => 500,
+            ErrorCode::Unavailable => 503,
+        }
+    }
+
+    /// True for the codes after which the app must sign in again.
+    pub fn requires_sign_in(self) -> bool {
+        matches!(
+            self,
+            ErrorCode::InvalidToken
+                | ErrorCode::RefreshReused
+                | ErrorCode::DeviceRevoked
+                | ErrorCode::IdleExpired
+                | ErrorCode::UserDisabled
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_body_shape() {
+        let err = ApiError::new(ErrorCode::NotFound, "no such vault");
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            serde_json::json!({ "code": "not_found", "message": "no such vault" })
+        );
+        let locked = ApiError {
+            retry_after: Some(900),
+            ..ApiError::new(ErrorCode::TotpLocked, "locked")
+        };
+        let text = serde_json::to_string(&locked).unwrap();
+        assert!(text.contains("\"code\":\"totp_locked\""));
+        assert!(text.contains("\"retry_after\":900"));
+        assert_eq!(serde_json::from_str::<ApiError>(&text).unwrap(), locked);
+    }
+
+    #[test]
+    fn codes_are_stable_snake_case() {
+        let all = [
+            (ErrorCode::BadRequest, "bad_request", 400),
+            (ErrorCode::WeakPassword, "weak_password", 400),
+            (ErrorCode::TooManyRecords, "too_many_records", 400),
+            (ErrorCode::InvalidCredentials, "invalid_credentials", 401),
+            (ErrorCode::Unauthorized, "unauthorized", 401),
+            (ErrorCode::InvalidToken, "invalid_token", 401),
+            (ErrorCode::RefreshReused, "refresh_reused", 401),
+            (ErrorCode::DeviceRevoked, "device_revoked", 401),
+            (ErrorCode::IdleExpired, "idle_expired", 401),
+            (ErrorCode::UserDisabled, "user_disabled", 403),
+            (ErrorCode::Forbidden, "forbidden", 403),
+            (ErrorCode::NotFound, "not_found", 404),
+            (ErrorCode::InviteInvalid, "invite_invalid", 404),
+            (ErrorCode::Conflict, "conflict", 409),
+            (ErrorCode::VaultExists, "vault_exists", 409),
+            (ErrorCode::VaultIdUnavailable, "vault_id_unavailable", 409),
+            (ErrorCode::CursorAhead, "cursor_ahead", 409),
+            (ErrorCode::PayloadTooLarge, "payload_too_large", 413),
+            (ErrorCode::Throttled, "throttled", 429),
+            (ErrorCode::TotpLocked, "totp_locked", 429),
+            (ErrorCode::Internal, "internal", 500),
+            (ErrorCode::Unavailable, "unavailable", 503),
+        ];
+        for (code, text, status) in all {
+            assert_eq!(serde_json::to_value(code).unwrap(), text);
+            assert_eq!(
+                serde_json::from_value::<ErrorCode>(text.into()).unwrap(),
+                code
+            );
+            assert_eq!(code.http_status(), status, "{text}");
+        }
+    }
+
+    #[test]
+    fn conflict_bodies_carry_head_or_vault() {
+        let ahead = ApiError {
+            head: Some(42),
+            ..ApiError::new(ErrorCode::CursorAhead, "cursor is ahead")
+        };
+        let value = serde_json::to_value(&ahead).unwrap();
+        assert_eq!(value["code"], "cursor_ahead");
+        assert_eq!(value["head"], 42);
+        assert!(value.get("vault").is_none() && value.get("retry_after").is_none());
+        assert_eq!(serde_json::from_value::<ApiError>(value).unwrap(), ahead);
+
+        let summary = crate::VaultSummary {
+            id: uuid::Uuid::from_u128(9),
+            owner_id: uuid::Uuid::from_u128(3),
+            created_at: 10,
+            grant: crate::Grant {
+                role: crate::Role::Manager,
+                scope: crate::Scope::All,
+                wrapped_vk: crate::Blob(vec![7; 4]),
+            },
+        };
+        let exists = ApiError {
+            vault: Some(Box::new(summary)),
+            ..ApiError::new(ErrorCode::VaultExists, "you already have this vault")
+        };
+        let value = serde_json::to_value(&exists).unwrap();
+        assert_eq!(value["code"], "vault_exists");
+        assert_eq!(value["vault"]["grant"]["role"], "manager");
+        assert!(value.get("head").is_none());
+        assert_eq!(serde_json::from_value::<ApiError>(value).unwrap(), exists);
+    }
+
+    #[test]
+    fn unknown_codes_from_a_newer_server_still_parse() {
+        let err: ApiError = serde_json::from_str(r#"{"code":"brand_new","message":"x"}"#).unwrap();
+        assert_eq!(err.code, ErrorCode::Unknown);
+    }
+
+    #[test]
+    fn sign_in_again_codes() {
+        assert!(ErrorCode::RefreshReused.requires_sign_in());
+        assert!(ErrorCode::UserDisabled.requires_sign_in());
+        assert!(!ErrorCode::Unauthorized.requires_sign_in());
+        assert!(!ErrorCode::Throttled.requires_sign_in());
+    }
+}

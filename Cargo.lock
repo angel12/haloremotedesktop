@@ -1732,6 +1732,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-server-api"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "halo-session"
 version = "0.1.0"
 dependencies = [

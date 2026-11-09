@@ -21,6 +21,7 @@ members = [
     "crates/pikvm-testserver",
     "crates/session",
     "crates/ffi",
+    "crates/server-api",
 ]
 
 [workspace.package]
@@ -49,6 +50,7 @@ halo-rdp-testserver = { path = "crates/rdp-testserver" }
 halo-proxmox-testserver = { path = "crates/proxmox-testserver" }
 halo-pikvm-testserver = { path = "crates/pikvm-testserver" }
 halo-session = { path = "crates/session" }
+halo-server-api = { path = "crates/server-api" }
 uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
