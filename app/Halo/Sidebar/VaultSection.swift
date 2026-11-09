@@ -81,8 +81,8 @@ struct VaultContents: View {
     }
 }
 
-/// The section header: name, kind and, for iCloud, sync's status. Drag it onto another
-/// header to reorder vaults.
+/// The section header: name, kind and, for iCloud and server vaults, sync's status. Drag
+/// it onto another header to reorder vaults.
 struct VaultHeader: View {
     @Environment(AppStore.self) private var store
     let vault: VaultStore
@@ -92,9 +92,15 @@ struct VaultHeader: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: vault.isICloud ? "icloud" : "internaldrive")
-                .accessibilityHidden(true)
+            Image(systemName: VaultKindLabel.symbol(vault.entry.kind))
+                .accessibilityLabel(VaultKindLabel.name(vault.entry.kind))
             Text(vault.name)
+            if let server = store.server(of: vault), let summary = ServerStatusSummary(server.status(ofVault: vault.id)) {
+                Text(summary.title)
+                    .font(.caption2)
+                    .foregroundStyle(summary.tone.color)
+                    .lineLimit(1)
+            }
             if let sync = vault.sync, sync.isOn {
                 let summary = SyncSummary(
                     status: sync.status, available: sync.available, working: sync.working, lastError: sync.lastError)
@@ -104,6 +110,7 @@ struct VaultHeader: View {
                     .lineLimit(1)
             }
         }
+        .help(VaultKindLabel.name(vault.entry.kind))
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("vaultHeader-\(vault.name)")
         .draggable("halo-vault:\(vault.id)")
@@ -141,7 +148,8 @@ struct VaultHeader: View {
     }
 }
 
-/// A locked vault's section: Unlock (Face ID / Touch ID for every vault) or its passphrase.
+/// A locked vault's section: Unlock (Face ID / Touch ID for every vault) or its passphrase
+/// (a server vault's: its account's Halo passphrase).
 struct LockedVaultRow: View {
     @Environment(AppStore.self) private var store
     let vault: VaultStore
@@ -212,6 +220,11 @@ struct VaultUnlockSheet: View {
                     SecureField("Passphrase", text: $secret)
                         .onSubmit(submit)
                         .accessibilityIdentifier("vaultPassphrase")
+                }
+                if let server = store.server(of: vault) {
+                    Text("Server vaults open with your Halo passphrase for \(server.host), and every vault from there unlocks with it.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 if let message = vault.message {
                     Text(message).foregroundStyle(.red)

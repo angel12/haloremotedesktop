@@ -30,12 +30,18 @@ struct SettingsView: View {
                         }
                         .accessibilityIdentifier("settingsVaultPicker")
                     }
-                    NavigationLink("Change Passphrase") { ChangePassphraseView(vaultId: vaultId) }
-                        .disabled(!vaultUnlocked)
-                        .accessibilityIdentifier("changePassphrase")
-                    NavigationLink("Regenerate Recovery Key") { RegenerateRecoveryView(vaultId: vaultId) }
-                        .disabled(!vaultUnlocked)
-                        .accessibilityIdentifier("regenerateRecovery")
+                    if let server = store.server(of: vault) {
+                        // No passphrase of its own: the account's key pair opens it.
+                        Text("\(vault?.name ?? "This vault") opens with your Halo passphrase for \(server.host).")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        NavigationLink("Change Passphrase") { ChangePassphraseView(vaultId: vaultId) }
+                            .disabled(!vaultUnlocked)
+                            .accessibilityIdentifier("changePassphrase")
+                        NavigationLink("Regenerate Recovery Key") { RegenerateRecoveryView(vaultId: vaultId) }
+                            .disabled(!vaultUnlocked)
+                            .accessibilityIdentifier("regenerateRecovery")
+                    }
                 }
                 if let sync = store.sync {
                     SyncSettingsSection(sync: sync)

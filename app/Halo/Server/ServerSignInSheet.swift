@@ -102,7 +102,10 @@ struct ServerSignInSheet: View {
     private func finishKeyPair() {
         switch request.purpose {
         case .addVault, .addVaultFrom: step = .vaults
-        case .signInAgain: dismiss()
+        case .signInAgain:
+            // A refused session locked the vaults while the key pair stayed unlocked.
+            if let server { Task { await store.openLockedVaults(of: server) } }
+            dismiss()
         }
     }
 }

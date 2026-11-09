@@ -60,7 +60,7 @@ final class ServerStore: Identifiable {
     private(set) var vaultStatuses: [String: ServerStatus] = [:]
     /// Resumed or signed in during this launch.
     private(set) var resumed = false
-    /// There was no refresh token, or the server refused it: "Sign in again".
+    /// There was no refresh token, or this device signed out: "Sign in again".
     private(set) var needsSignIn = false
 
     @ObservationIgnored let account: ServerAccount
@@ -94,6 +94,8 @@ final class ServerStore: Identifiable {
     }
 
     var host: String { info.host }
+    /// No token, a sign-out here, or a session the server refused (revoked, disabled, idle).
+    var isSignedOut: Bool { needsSignIn || (resumed && status == .signedOut) }
     var url: String { info.url }
     var username: String { info.username }
     var keyPairUnlocked: Bool { info.keyPairUnlocked }
@@ -118,7 +120,6 @@ final class ServerStore: Identifiable {
         status = account.status()
         // While a session is live, `info` carries the server's setting (nil = off).
         if resumed, status != .signedOut { passphrases.recordPeriod(id, everyDays: info.passphraseEveryDays) }
-        if resumed { needsSignIn = status == .signedOut }
         for entry in Array(vaultStatuses.keys) { vaultStatuses[entry] = account.vaultStatus(entryId: entry) }
         onStatusChange?()
     }

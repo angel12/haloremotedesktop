@@ -168,7 +168,19 @@ struct RemoveVaultSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                if vault.isICloud {
+                if vault.isServer {
+                    let host = store.server(of: vault)?.host ?? "the server"
+                    if vault.gone {
+                        Text("This deletes \(vault.name) and everything in it from this device. \(host) no longer has it: export a backup first if you might need it.")
+                    } else {
+                        Text("\(vault.name) is removed from this device only. Its data stays on \(host), and you can add it again.")
+                        if let warning = check.warning {
+                            Text(warning)
+                                .foregroundStyle(.orange)
+                                .accessibilityIdentifier("removeVaultUnsent")
+                        }
+                    }
+                } else if vault.isICloud {
                     Text("\(vault.name) is removed from this device only. Its data stays in iCloud, and you can join it again.")
                     if let warning = check.warning {
                         Text(warning)

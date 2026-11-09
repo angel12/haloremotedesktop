@@ -8,6 +8,9 @@ enum RemovalCheck: Equatable {
     /// The iCloud vault, with the changes made here that haven't reached iCloud yet
     /// (nil when Halo can't tell). Its other data stays in iCloud.
     case iCloud(unsent: Int?)
+    /// A server vault: the server keeps it, unless the server deleted it (`gone`), but not
+    /// the changes made here that haven't reached it yet (nil when Halo can't tell).
+    case server(host: String, gone: Bool, unsent: Int?)
 
     /// Removing deletes something only this device has: the sheet offers Export Backup…
     /// and asks for the vault's name to be typed.
@@ -15,17 +18,29 @@ enum RemovalCheck: Equatable {
         switch self {
         case .local: true
         case .iCloud(let unsent): unsent != 0
+        case .server(_, let gone, let unsent): gone || unsent != 0
         }
     }
 
-    /// For the iCloud vault, what removing would lose.
+    /// For the iCloud vault and server vaults, what removing would lose. A server vault the
+    /// server deleted says so itself.
     var warning: String? {
         switch self {
-        case .local, .iCloud(0): nil
-        case .iCloud(nil):
-            "Halo can't tell whether the changes made on this device reached iCloud. Removing deletes any that haven't."
-        case .iCloud(1): "1 change made on this device hasn't reached iCloud yet. Removing deletes it."
-        case .iCloud(let count?): "\(count) changes made on this device haven't reached iCloud yet. Removing deletes them."
+        case .local: nil
+        case .iCloud(let unsent): Self.unsentWarning(unsent, reaching: "iCloud")
+        case .server(_, true, _): nil
+        case .server(let host, false, let unsent): Self.unsentWarning(unsent, reaching: host)
+        }
+    }
+
+    /// "*n* changes made on this device haven't reached *place* yet…"; nil for none.
+    static func unsentWarning(_ unsent: Int?, reaching place: String) -> String? {
+        switch unsent {
+        case 0: nil
+        case nil:
+            "Halo can't tell whether the changes made on this device reached \(place). Removing deletes any that haven't."
+        case 1: "1 change made on this device hasn't reached \(place) yet. Removing deletes it."
+        case let count?: "\(count) changes made on this device haven't reached \(place) yet. Removing deletes them."
         }
     }
 }
@@ -262,7 +277,16 @@ final class VaultStore: Identifiable {
     /// What removing this vault from the device would lose. Reads the sync status as last
     /// refreshed (`sync?.refresh()` first for a fresh count). With sync off nothing is
     /// queued, so what this device has may not be in iCloud: that counts as unknown.
+    /// A server vault's changes not yet pushed (nil when Halo can't tell).
+    var unsentToServer: Int? {
+        guard isServer, let core, let status = try? core.sync().status() else { return nil }
+        return Int(status.pending)
+    }
+
     var removalCheck: RemovalCheck {
+        if case .server(let url, _) = entry.kind {
+            return .server(host: URL(string: url)?.host() ?? url, gone: gone, unsent: unsentToServer)
+        }
         guard isICloud else { return .local }
         guard let status = sync?.status, status.phase != .off else { return .iCloud(unsent: nil) }
         return .iCloud(unsent: Int(status.pending))

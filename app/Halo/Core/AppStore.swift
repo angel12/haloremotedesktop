@@ -704,8 +704,15 @@ final class AppStore {
         if !server.savePrivateKey(handoff) { message = Self.biometricsUnavailable }
         passphrases.record(server.id)
         server.refresh()
+        await openLockedVaults(of: server)
+    }
+
+    /// Opens every locked vault of `server` from its grant (the key pair is unlocked): after
+    /// unlocking the key pair, or signing in again while it stayed unlocked.
+    func openLockedVaults(of server: ServerStore) async {
+        guard server.keyPairUnlocked else { return }
         for vault in vaults where vault.serverAccountId == server.id && vault.phase == .locked {
-            do { try await vault.unlock(fromGrantOf: account) }
+            do { try await vault.unlock(fromGrantOf: server.account) }
             catch { vault.message = presentableMessage(error) }
         }
         derivePhase()
