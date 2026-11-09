@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 pub struct VaultSettings {
     /// The vault's display name (trimmed, 1 to [`VaultSettings::MAX_NAME_CHARS`] characters).
     pub name: String,
+    /// Set when the vault moved from iCloud to a Halo server: the server's
+    /// URL (spec 2026-11-08 §5.4). Once set it stays set: the merge keeps a
+    /// present value over a missing one whatever the clocks say
+    /// (`SETTINGS_RULES.sticky`), so an older app that drops the field can't
+    /// clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
 }
 
 impl VaultSettings {
@@ -24,6 +31,20 @@ impl VaultSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_to_is_optional_on_the_wire() {
+        let old: VaultSettings = serde_json::from_str(r#"{"name":"Home"}"#).unwrap();
+        assert_eq!(old.moved_to, None);
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"name":"Home"}"#);
+        let moved = VaultSettings {
+            moved_to: Some("https://halo.example".into()),
+            ..old
+        };
+        let text = serde_json::to_string(&moved).unwrap();
+        assert_eq!(text, r#"{"name":"Home","moved_to":"https://halo.example"}"#);
+        assert_eq!(serde_json::from_str::<VaultSettings>(&text).unwrap(), moved);
+    }
 
     #[test]
     fn names_are_trimmed_and_bounded() {

@@ -649,7 +649,12 @@ impl HaloCore {
         let name = VaultSettings::normalize_name(&name)
             .ok_or_else(|| HaloError::invalid("A vault name is 1 to 100 characters."))?;
         self.write(move |repo, _, _, now| {
-            repo.save_vault_settings(&VaultSettings { name }, now)
+            // Other settings (moved_to) are kept as they are.
+            let moved_to = repo
+                .load_vault_settings()
+                .map_err(HaloError::from_repo)?
+                .and_then(|s| s.moved_to);
+            repo.save_vault_settings(&VaultSettings { name, moved_to }, now)
                 .map_err(HaloError::from_repo)?;
             Ok((
                 (),

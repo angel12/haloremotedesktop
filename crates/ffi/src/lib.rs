@@ -18,6 +18,7 @@ mod proxmox;
 mod rdp;
 mod registry;
 mod server_account;
+mod server_move;
 #[cfg(test)]
 mod server_testing;
 mod server_vault;
@@ -50,6 +51,7 @@ pub use server_account::{
     server_invite_info, KeyPairSetup, ServerAccount, ServerAccountInfo, ServerAccountListener,
     ServerInvite, ServerSignIn, ServerSignedIn, ServerStatus, ServerVaultInfo,
 };
+pub use server_move::ServerMoveProgress;
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,

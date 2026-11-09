@@ -351,7 +351,54 @@ fn ignores_server(store: &Store) -> Result<bool, HaloError> {
             | SyncPhase::Paused {
                 reason: PauseReason::AccountChanged | PauseReason::NoAccount
             }
-    ))
+    ) || moved_away(store)?)
+}
+
+/// The server URL an iCloud vault moved to, as its synced settings said
+/// (spec 2026-11-08 §5.4 step 4). While set, iCloud sync stops: nothing is
+/// sent or taken in. Cleared when the vault is converted to the server.
+pub(crate) const META_MOVED_TO: &str = "sync_moved_to";
+/// Progress of Move to Server on the moving device (see `server_move`);
+/// its own `moved_to` is then not a "moved" notice.
+pub(crate) const META_SERVER_MOVE: &str = "server_move";
+
+fn moved_away(store: &Store) -> Result<bool, HaloError> {
+    Ok(store.meta_get(META_MOVED_TO).map_err(st)?.is_some())
+}
+
+fn server_store(store: &Store) -> Result<bool, HaloError> {
+    Ok(phase_of(store).map_err(st)? != SyncPhase::Off
+        && store
+            .meta_get(META_ACCOUNT)
+            .map_err(st)?
+            .is_some_and(|a| a.starts_with(SERVER_ACCOUNT_PREFIX.as_bytes())))
+}
+
+/// After remote settings merged into an iCloud vault: if they now say the
+/// vault moved to a server, stop syncing it with iCloud and tell the user.
+fn check_moved(repo: &mut Repository) -> Result<(), HaloError> {
+    let store = repo.store();
+    if moved_away(store)?
+        || store.meta_get(META_SERVER_MOVE).map_err(st)?.is_some()
+        || server_store(store)?
+    {
+        return Ok(());
+    }
+    let Some(url) = repo
+        .load_vault_settings()
+        .ok()
+        .flatten()
+        .and_then(|s| s.moved_to)
+    else {
+        return Ok(());
+    };
+    let store = repo.store_mut();
+    store.meta_set(META_MOVED_TO, url.as_bytes()).map_err(st)?;
+    set_notice(
+        store,
+        &format!("This vault moved to {url}. Sign in to keep using it."),
+    )
+    .map_err(st)
 }
 
 /// A failure while tidying up on unlock never blocks unlocking: it becomes
@@ -428,6 +475,8 @@ pub(crate) fn on_unlock(
             .map(|_| ())
             .map_err(HaloError::from_repo);
         best_effort(repo.store_mut(), drained);
+        let moved = check_moved(repo);
+        best_effort(repo.store_mut(), moved);
     }
     Ok(())
 }
@@ -461,6 +510,9 @@ fn drain(phase: &mut Phase, now: i64) -> Result<(Vec<Uuid>, Option<ChangeSet>), 
         return Ok((Vec::new(), None));
     }
     let report = repo.drain_inbox(now).map_err(HaloError::from_repo)?;
+    if report.types.contains(halo_core_store::RTYPE_VAULT_SETTINGS) {
+        check_moved(repo)?;
+    }
     if report.changed.is_empty() && report.queued.is_empty() && report.quarantined == 0 {
         return Ok((report.queued, None));
     }
@@ -696,6 +748,7 @@ impl SyncEngine {
             }
             reset(store, has_vault).map_err(st)?;
             store.meta_remove(META_HEADER_DIRTY).map_err(st)?;
+            store.meta_remove(META_MOVED_TO).map_err(st)?;
             store
                 .meta_set(
                     META_ACCOUNT,
@@ -735,12 +788,7 @@ impl SyncEngine {
     /// True once [`Self::enable_server`] ran (until sync is turned off).
     pub(crate) fn is_server_mode(&self) -> Result<bool, HaloError> {
         self.with(|inner, _| {
-            let store = store_of(&mut inner.phase)?;
-            let server = phase_of(store).map_err(st)? != SyncPhase::Off
-                && store
-                    .meta_get(META_ACCOUNT)
-                    .map_err(st)?
-                    .is_some_and(|a| a.starts_with(SERVER_ACCOUNT_PREFIX.as_bytes()));
+            let server = server_store(store_of(&mut inner.phase)?)?;
             Ok((server, Effects::default()))
         })
     }
@@ -779,6 +827,21 @@ impl SyncEngine {
                     .map(|b| String::from_utf8_lossy(&b).into_owned()),
             };
             Ok((status, Effects::default()))
+        })
+    }
+
+    /// The server this iCloud vault moved to, readable while locked. Known
+    /// only once the settings record carrying it was merged: after an iCloud
+    /// fetch while unlocked, or at the next unlock (records fetched while
+    /// locked wait in the inbox). While set, iCloud sync has stopped for it:
+    /// offer "Sign in to keep using it" (`ServerAccount.convert_moved_vault`).
+    pub fn moved_to(&self) -> Result<Option<String>, HaloError> {
+        self.with(|inner, _| {
+            let url = store_of(&mut inner.phase)?
+                .meta_get(META_MOVED_TO)
+                .map_err(st)?
+                .map(|b| String::from_utf8_lossy(&b).into_owned());
+            Ok((url, Effects::default()))
         })
     }
 
@@ -918,8 +981,9 @@ impl SyncEngine {
         self.with(|inner, _| {
             let store = store_of(&mut inner.phase)?;
             let mut ids = Vec::new();
-            if store.meta_get(META_RESTAMP_PENDING).map_err(st)?.is_some() {
-                // Nothing uploads until a restored vault is re-stamped on unlock.
+            if store.meta_get(META_RESTAMP_PENDING).map_err(st)?.is_some() || moved_away(store)? {
+                // Nothing uploads until a restored vault is re-stamped on
+                // unlock, or once the vault moved to a server.
                 return Ok((ids, Effects::default()));
             }
             let phase = phase_of(store).map_err(st)?;
@@ -971,7 +1035,7 @@ impl SyncEngine {
             let header = local_header(&inner.phase).cloned();
             let store = store_of(&mut inner.phase)?;
             let phase = phase_of(store).map_err(st)?;
-            if store.meta_get(META_RESTAMP_PENDING).map_err(st)?.is_some() {
+            if store.meta_get(META_RESTAMP_PENDING).map_err(st)?.is_some() || moved_away(store)? {
                 return Ok((None, Effects::default()));
             }
             if id == HEADER_RECORD_ID {

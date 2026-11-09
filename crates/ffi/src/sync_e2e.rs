@@ -716,3 +716,49 @@ fn token_schema_survives_sync_and_concurrent_edits() {
     assert!(matches!(&token.secret,
         halo_core_model::CredentialSecret::ApiToken { secret } if secret.expose() == "secret"));
 }
+
+#[test]
+fn a_vault_moved_to_a_server_stops_icloud_sync_on_other_devices() {
+    let mut server = Server::default();
+    let (mut mac, mut phone) = mac_and_phone(&mut server);
+    phone.core.lock();
+    // The Mac moves the vault: its own move is in progress, then moved_to goes out.
+    mac.core
+        .save_move_progress(&crate::server_move::MoveProgress {
+            url: "https://halo.example".into(),
+            account_id: "a".into(),
+            last_id: None,
+            uploaded: true,
+        })
+        .unwrap();
+    mac.core.set_moved_to("https://halo.example").unwrap();
+    mac.sync_with(&mut server);
+    mac.sync_with(&mut server);
+    assert_eq!(mac.sync.moved_to().unwrap(), None, "its own change");
+
+    // The locked phone holds the settings in its inbox; unlocking merges them.
+    phone.sync_with(&mut server);
+    assert_eq!(phone.sync.moved_to().unwrap(), None);
+    phone.core.unlock_with_passphrase("pw".into()).unwrap();
+    assert_eq!(
+        phone.sync.moved_to().unwrap().as_deref(),
+        Some("https://halo.example")
+    );
+    let notice = phone.sync.status().unwrap().notice.unwrap();
+    assert!(notice.contains("moved to https://halo.example"), "{notice}");
+
+    // From now on nothing goes to or comes from iCloud on the phone.
+    phone.folder("Phone only");
+    assert!(phone.sync.pending_changes(100).unwrap().is_empty());
+    mac.folder("Mac only");
+    mac.sync_with(&mut server);
+    phone.sync_with(&mut server);
+    assert!(!phone.nodes().values().any(|n| n.name == "Mac only"));
+    assert!(!record_ids(&server).is_empty());
+    // A rename keeps moved_to.
+    phone.core.set_vault_name("Renamed".into()).unwrap();
+    assert_eq!(
+        phone.core.settings_moved_to().unwrap().as_deref(),
+        Some("https://halo.example")
+    );
+}

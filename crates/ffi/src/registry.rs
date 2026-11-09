@@ -492,7 +492,6 @@ impl VaultRegistry {
 
 impl VaultRegistry {
     /// The entry with `id`.
-    #[allow(dead_code)] // Used by Move to Server (next task).
     pub(crate) fn entry(&self, id: &str) -> Result<VaultEntry, HaloError> {
         self.state()?
             .entries
@@ -551,7 +550,6 @@ impl VaultRegistry {
 
     /// Switches an entry to a server vault in place (same id, folder, name
     /// and position), for Move to Server and for converting a moved vault.
-    #[allow(dead_code)] // Used by Move to Server (next task).
     pub(crate) fn switch_to_server(
         &self,
         id: &str,

@@ -58,6 +58,9 @@ pub struct Rules {
     pub atomic: &'static [&'static str],
     /// Objects whose entries come and go (a presence clock each, fields merged inside).
     pub maps: &'static [&'static str],
+    /// Set-once fields: a present (non-null) value beats a missing one
+    /// whatever the clocks say; two present values merge by clock as usual.
+    pub sticky: &'static [&'static str],
 }
 
 pub const NODE_RULES: Rules = Rules {
@@ -65,23 +68,28 @@ pub const NODE_RULES: Rules = Rules {
     // merging it field by field could pair one device's node with another's vmid.
     atomic: &["/kind/endpoints/*/settings/guest"],
     maps: &["/kind/endpoints"],
+    sticky: &[],
 };
 
 pub const CREDENTIAL_RULES: Rules = Rules {
     atomic: &["/secret"],
     maps: &[],
+    sticky: &[],
 };
 
 /// Trust records are replaced, never edited: the newest copy wins whole.
 pub const TRUST_RULES: Rules = Rules {
     atomic: &[""],
     maps: &[],
+    sticky: &[],
 };
 
 /// Vault settings merge field by field: each setting keeps its own clock.
+/// `moved_to` (the vault moved to a server) is never cleared by a merge.
 pub const SETTINGS_RULES: Rules = Rules {
     atomic: &[],
     maps: &[],
+    sticky: &["/moved_to"],
 };
 
 fn matches(pattern: &str, path: &str) -> bool {
@@ -97,6 +105,10 @@ fn matches(pattern: &str, path: &str) -> bool {
 }
 
 impl Rules {
+    pub(crate) fn is_sticky(&self, path: &str) -> bool {
+        self.sticky.iter().any(|m| matches(m, path))
+    }
+
     pub(crate) fn is_map(&self, path: &str) -> bool {
         self.maps.iter().any(|m| matches(m, path))
     }

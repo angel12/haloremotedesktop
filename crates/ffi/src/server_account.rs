@@ -604,6 +604,7 @@ impl Shared {
             }
         }
         let registry = self.registry()?;
+        crate::server_move::repair_moves(&registry, &self.account_id(), &self.sync_label())?;
         for entry in self.entries() {
             let core = registry.core(entry.id.clone())?;
             self.attach_sync(&entry.id, &core)?;
@@ -768,6 +769,54 @@ impl ServerAccount {
 
     pub(crate) fn sync_label(&self) -> String {
         self.shared.sync_label()
+    }
+
+    pub(crate) fn url(&self) -> &ServerUrl {
+        &self.shared.url
+    }
+
+    pub(crate) fn user_id(&self) -> Uuid {
+        self.shared.user_id()
+    }
+
+    pub(crate) fn host(&self) -> String {
+        self.shared.host()
+    }
+
+    pub(crate) fn registry(&self) -> Result<Arc<VaultRegistry>, HaloError> {
+        self.shared.registry()
+    }
+
+    pub(crate) fn keys_public(&self) -> Result<UserPublicKeys, HaloError> {
+        self.shared.keys_public()
+    }
+
+    pub(crate) fn keys_copy(&self) -> Result<UserKeyPair, HaloError> {
+        self.shared.keys_copy()
+    }
+
+    pub(crate) fn attach(&self, entry_id: &str, core: &Arc<HaloCore>) -> Result<(), HaloError> {
+        self.shared.attach_sync(entry_id, core)
+    }
+
+    /// An authenticated call; errors mapped for Swift.
+    pub(crate) fn call<T, F, Fut>(&self, f: F) -> Result<T, HaloError>
+    where
+        F: Fn(ApiClient, Zeroizing<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ClientError>>,
+    {
+        self.shared.call(f)
+    }
+
+    /// Like [`Self::call`], with the raw client error.
+    pub(crate) fn call_raw<T, F, Fut>(&self, f: F) -> Result<Result<T, ClientError>, HaloError>
+    where
+        F: Fn(ApiClient, Zeroizing<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ClientError>>,
+    {
+        let session = self.shared.session()?;
+        let api = self.shared.api.clone();
+        block_on(session.call(|access| f(api.clone(), access)))
     }
 }
 
@@ -1089,6 +1138,18 @@ impl ServerAccount {
     #[cfg(test)]
     pub(crate) fn sign_out_locally_for_tests(&self) {
         self.shared.stop();
+    }
+
+    /// Sets up the key pair, or unlocks it when it exists; the private bytes (tests).
+    #[cfg(test)]
+    pub(crate) fn setup_key_pair_or_unlock_for_tests(&self, passphrase: &str) -> Vec<u8> {
+        match self.setup_key_pair(passphrase.into()) {
+            Ok(setup) => setup.private_key.bytes.clone(),
+            Err(_) => self
+                .unlock_key_pair(passphrase.into())
+                .map(|k| k.bytes.clone())
+                .unwrap_or_default(),
+        }
     }
 
     /// The vaults the driver is syncing (tests).
