@@ -6,6 +6,13 @@ import XCTest
 final class ServerStoreTests: XCTestCase {
     // MARK: Keychain items (server spec §5.1 step 4)
 
+    /// Final review M2: the sign-in sheet shows a disabled account's error as Rust words it.
+    func testASignedOutErrorShowsItsOwnMessage() {
+        let disabled = HaloError.Failed(
+            kind: .signedOut, message: "This account is disabled. Ask your server's admin.", retryable: false)
+        XCTAssertEqual(presentableMessage(disabled), "This account is disabled. Ask your server's admin.")
+    }
+
     func testServerItemsAreNamedPerAccount() {
         XCTAssertEqual(VaultKeyAccount.refreshToken("u1"), "server-refresh.u1")
         XCTAssertEqual(VaultKeyAccount.serverKey("u1"), "server-key.u1")

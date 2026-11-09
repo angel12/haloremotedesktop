@@ -286,9 +286,17 @@ pub trait ServerAccountListener: Send + Sync {
 
 // --- errors ----------------------------------------------------------------------
 
+/// What the app shows for a disabled account (at sign-in, or a call the
+/// server refuses because of it). Still `SignedOut`: signing in is the way
+/// back once an admin enables it.
+const ACCOUNT_DISABLED: &str = "This account is disabled. Ask your server's admin.";
+
 pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
     use ErrorKind as K;
     match e {
+        ClientError::SignedOut(Some(ErrorCode::UserDisabled)) => {
+            HaloError::new(K::SignedOut, ACCOUNT_DISABLED, false)
+        }
         ClientError::Unreachable(_) => HaloError::new(
             K::ServerUnreachable,
             format!("Can't reach {host}. Check the address and your connection."),
@@ -336,6 +344,7 @@ pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
                 },
                 true,
             ),
+            ErrorCode::UserDisabled => HaloError::new(K::SignedOut, ACCOUNT_DISABLED, false),
             code if code.requires_sign_in() => {
                 HaloError::new(K::SignedOut, format!("Sign in to {host} again."), false)
             }
@@ -1431,6 +1440,46 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(core.state(), VaultState::Unlocked);
         assert_eq!(a.status(), ServerStatus::Synced);
+    }
+
+    /// Final review M2: a disabled account says so instead of "Sign in again".
+    #[test]
+    fn a_disabled_account_says_so() {
+        let api = |code: ErrorCode| ClientError::Api {
+            status: 403,
+            error: halo_server_api::ApiError::new(code, "user disabled"),
+        };
+        for e in [
+            api(ErrorCode::UserDisabled),
+            ClientError::SignedOut(Some(ErrorCode::UserDisabled)),
+        ] {
+            let mapped = from_client(e, "halo.example.com");
+            assert_eq!(mapped.kind(), ErrorKind::SignedOut);
+            assert_eq!(
+                mapped.to_string(),
+                "This account is disabled. Ask your server's admin."
+            );
+        }
+        let revoked = from_client(api(ErrorCode::DeviceRevoked), "halo.example.com");
+        assert_eq!(revoked.to_string(), "Sign in to halo.example.com again.");
+
+        let h = Harness::new();
+        h.admin(halo_server::admin::set_disabled(
+            &h.server.state,
+            h.user.id,
+            true,
+        ))
+        .unwrap();
+        let mac = Device::new("Mac");
+        let err = mac
+            .registry
+            .clone()
+            .sign_in_to_server(h.sign_in_form("Mac"))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "This account is disabled. Ask your server's admin."
+        );
     }
 
     #[test]
