@@ -39,6 +39,8 @@ final class AppStore {
     }
     /// In sidebar order.
     private(set) var vaults: [VaultStore] = []
+    /// Server accounts, one per server (server spec §5.1).
+    private(set) var servers: [ServerStore] = []
     /// The open tabs; they keep running while vaults are locked.
     private(set) var sessions: SessionStore?
     private(set) var busy = false
@@ -72,13 +74,16 @@ final class AppStore {
     /// can't flash before the Recovery Key screen.
     @ObservationIgnored private var creating = false
     @ObservationIgnored private var wasInBackground = false
+    /// When each server account's Halo passphrase was last entered.
+    @ObservationIgnored let passphrases: PassphraseSchedule
 
     /// `root` is Halo's folder (`vaults.json`, `vaults/`, `session-tabs.json`).
     /// `remembersTabs` false keeps tabs in memory (tests). `cloudContainer` nil or empty
     /// leaves iCloud sync unavailable (tests, ad-hoc builds).
     init(root: URL, keyStore: VaultKeyStore, autoLock: AutoLock = AutoLock(), cloudContainer: String? = nil,
-         remembersTabs: Bool = false) {
+         remembersTabs: Bool = false, defaults: UserDefaults = .standard) {
         self.root = root
+        passphrases = PassphraseSchedule(defaults: defaults)
         self.keyStore = keyStore
         self.autoLock = autoLock
         self.cloudContainer = cloudContainer
@@ -96,6 +101,12 @@ final class AppStore {
         sessions?.showsVaultNames = { [weak self] in (self?.vaults.count ?? 0) > 1 }
         if let registry {
             vaults = registry.vaults().map { makeVault($0, registry: registry) }
+            // Listeners first: `resume` (at the first unlock) may rotate a token at once.
+            do {
+                servers = try registry.serverAccounts().map(makeServer)
+            } catch {
+                message = presentableMessage(error)
+            }
         }
     }
 
@@ -336,7 +347,8 @@ final class AppStore {
     /// and moves to the vault it opens (spec §6 step 4).
     func unlockWithBiometrics() async {
         let locked = vaults.filter { $0.phase == .locked }
-        guard !busy, !locked.isEmpty else { return }
+        let waiting = servers.filter { !$0.resumed && !$0.needsSignIn }
+        guard !busy, !locked.isEmpty || !waiting.isEmpty else { return }
         busy = true
         authenticating = true
         defer {
@@ -345,7 +357,8 @@ final class AppStore {
         }
         let keys: [String: Data]
         do {
-            keys = try await keyStore.load(accounts: locked.map(\.key.account) + [VaultKeyAccount.legacy],
+            keys = try await keyStore.load(accounts: locked.map(\.key.account) + [VaultKeyAccount.legacy]
+                                           + serverItems(resuming: waiting),
                                            reason: "Unlock Halo")
         } catch {
             message = presentableMessage(error)
@@ -356,8 +369,13 @@ final class AppStore {
         var legacy = keys[VaultKeyAccount.legacy]
         var legacyFailed = false
         var notices: [(VaultStore, String)] = []
+        let unlockedServers = await resumeServers(waiting, keys: keys)
         for vault in locked {
-            if let own = keys[vault.key.account] {
+            if let accountId = vault.serverAccountId {
+                guard unlockedServers.contains(accountId), let server = server(accountId) else { continue }
+                do { try await vault.unlock(fromGrantOf: server.account) }
+                catch { notices.append((vault, presentableMessage(error))) }
+            } else if let own = keys[vault.key.account] {
                 switch await vault.unlock(withKey: own) {
                 case .unlocked: break
                 case .wrongKey:
@@ -391,18 +409,27 @@ final class AppStore {
         }
     }
 
-    /// Unlocks vault `id`, else the first locked vault.
+    /// Unlocks vault `id`, else the first locked vault. A server vault takes its account's
+    /// Halo passphrase, which unlocks every vault of that server.
     func unlockWithPassphrase(_ passphrase: String, vault id: String? = nil) async -> Bool {
-        await unlock(id) { core in try core.unlockWithPassphrase(passphrase: passphrase) }
+        if let server = server(of: unlockCandidate(id)) {
+            return await unlockServerVaults(server, secret: passphrase, isRecoveryKey: false)
+        }
+        return await unlock(id) { core in try core.unlockWithPassphrase(passphrase: passphrase) }
     }
 
     func unlockWithRecovery(_ code: String, vault id: String? = nil) async -> Bool {
-        await unlock(id) { core in try core.unlockWithRecovery(code: code) }
+        if let server = server(of: unlockCandidate(id)) {
+            return await unlockServerVaults(server, secret: code, isRecoveryKey: true)
+        }
+        return await unlock(id) { core in try core.unlockWithRecovery(code: code) }
     }
 
     /// Lock and auto-lock lock every vault.
+    /// Server accounts forget their unlocked key pairs too; the Keychain keeps the bytes.
     func lock() {
         for vault in vaults { vault.lock() }
+        for server in servers { server.lockKeyPair() }
         derivePhase()
     }
 
@@ -600,6 +627,110 @@ final class AppStore {
         }
     }
 
+    // MARK: Server accounts (server spec §5.1, §5.2)
+
+    func server(_ accountId: String?) -> ServerStore? {
+        guard let accountId else { return nil }
+        return servers.first { $0.id == accountId }
+    }
+
+    /// A server vault's account.
+    func server(of vault: VaultStore?) -> ServerStore? {
+        server(vault?.serverAccountId)
+    }
+
+    /// Signs in to a server: the device is registered under this Mac's or iPhone's name,
+    /// the refresh token goes into the Keychain, and the account starts syncing. Signing
+    /// in again to the same server and user reuses its account (and resumes its vaults).
+    /// Returns the account and whether it already has a key pair.
+    func signInToServer(url: String, username: String, password: String, totp: String) async throws
+        -> (server: ServerStore, hasKeyPair: Bool) {
+        guard let registry else { throw Self.noRegistry }
+        let request = ServerSignIn(url: url, username: username, password: password, totp: totp,
+                                   deviceName: DeviceIdentity.name, platform: DeviceIdentity.platform)
+        let signedIn = try await Task.detached { try registry.signInToServer(request: request) }.value
+        let accountId = signedIn.account.info().accountId
+        do {
+            try keyStore.save(key: Data(signedIn.refreshToken.utf8), account: VaultKeyAccount.refreshToken(accountId))
+        } catch {
+            message = "Halo couldn't keep the sign-in in the Keychain; you'll sign in again next time."
+        }
+        let server: ServerStore
+        if let existing = self.server(accountId) {
+            server = existing
+        } else {
+            server = makeServer(signedIn.account)
+            servers.append(server)
+        }
+        server.signedIn()
+        return (server, signedIn.hasKeyPair)
+    }
+
+    /// First device: makes the key pair under a new Halo passphrase and uploads it. Returns
+    /// the Recovery Key to confirm. Throws `.keyPairExists` when another device finished
+    /// first: ask for the passphrase instead.
+    func setUpKeyPair(_ server: ServerStore, passphrase: String) async throws -> String {
+        let account = server.account
+        let setup = try await Task.detached { try account.setupKeyPair(passphrase: passphrase) }.value
+        if !server.savePrivateKey(setup.privateKey) { message = Self.biometricsUnavailable }
+        passphrases.record(server.id)
+        server.refresh()
+        return setup.recoveryCode
+    }
+
+    /// Later device, or a locked account: the Halo passphrase (or the key pair's Recovery
+    /// Key) unlocks the key pair; its private bytes go into the Keychain and every locked
+    /// vault of that server opens.
+    func unlockKeyPair(_ server: ServerStore, secret: String, isRecoveryKey: Bool) async throws {
+        let account = server.account
+        let handoff = try await Task.detached {
+            isRecoveryKey ? try account.unlockKeyPairWithRecovery(code: secret)
+                          : try account.unlockKeyPair(passphrase: secret)
+        }.value
+        if !server.savePrivateKey(handoff) { message = Self.biometricsUnavailable }
+        passphrases.record(server.id)
+        server.refresh()
+        for vault in vaults where vault.serverAccountId == server.id && vault.phase == .locked {
+            do { try await vault.unlock(fromGrantOf: account) }
+            catch { vault.message = presentableMessage(error) }
+        }
+        derivePhase()
+    }
+
+    /// The account's vaults on the server (`entryId` set for those on this device).
+    func serverVaults(_ server: ServerStore) async throws -> [ServerVaultInfo] {
+        let account = server.account
+        return try await Task.detached { try account.listVaults() }.value
+    }
+
+    /// A new server vault, unlocked and syncing (the key pair must be unlocked).
+    @discardableResult
+    func createServerVault(_ server: ServerStore, name: String) async throws -> VaultStore {
+        let account = server.account
+        let entry = try await Task.detached { try account.createVault(name: name) }.value
+        return try adopt(entry)
+    }
+
+    /// Adds a vault from the server to this device, unlocked and syncing. Its name
+    /// arrives with the first pull.
+    @discardableResult
+    func attachServerVault(_ server: ServerStore, vaultId: String) async throws -> VaultStore {
+        let account = server.account
+        let entry = try await Task.detached { try account.attachVault(vaultId: vaultId) }.value
+        return try adopt(entry)
+    }
+
+    /// A registry entry Rust just made: its section, then the app's phase.
+    private func adopt(_ entry: VaultEntry) throws -> VaultStore {
+        guard let registry else { throw Self.noRegistry }
+        let vault = makeVault(entry, registry: registry)
+        vaults.append(vault)
+        vault.openLibraryIfUnlocked()
+        server(entry.serverAccountId)?.refreshVault(entry.id)
+        derivePhase()
+        return vault
+    }
+
     // MARK: Private
 
     static let biometricsUnavailable =
@@ -613,12 +744,106 @@ final class AppStore {
         return recoveryKeyGateShown && phase == .unlocked
     }
 
+    private func makeServer(_ account: ServerAccount) -> ServerStore {
+        let server = ServerStore(account: account, keyStore: keyStore, passphrases: passphrases)
+        server.onStatusChange = { [weak self, weak server] in
+            guard let self, let server else { return }
+            // A sign-out or a refused session locks the account's vaults in Rust.
+            for vault in self.vaults where vault.serverAccountId == server.id { vault.refreshPhase() }
+            self.derivePhase()
+        }
+        // Not persisted: sync for the vault stopped, and the next launch's sync finds it gone
+        // again and calls back, so the notice returns until the copy is removed.
+        server.onVaultGone = { [weak self] entry in self?.vault(entry)?.gone = true }
+        // An attached vault's name arrives with its first pull.
+        server.onVaultStatusChange = { [weak self] entry in
+            guard let self, let vault = self.vault(entry) else { return }
+            self.adoptName(of: vault)
+        }
+        return server
+    }
+
+    /// The Keychain items the unlock prompt reads for server accounts: the refresh token
+    /// of each account not resumed yet, and every account's private key unless its
+    /// passphrase is due. Server vaults open only when their key was read in this prompt.
+    func serverItems(resuming waiting: [ServerStore]) -> [String] {
+        var items = waiting.map(\.refreshTokenAccount)
+        for server in servers where !server.passphraseDue {
+            items.append(server.privateKeyAccount)
+        }
+        return items
+    }
+
+    /// Resumes the accounts in `waiting` with what the prompt read (launch: the
+    /// listener is already set), and hands the key pair to accounts already running.
+    /// Returns the accounts whose key pair is now unlocked from the Keychain.
+    private func resumeServers(_ waiting: [ServerStore], keys: [String: Data]) async -> Set<String> {
+        var unlocked: Set<String> = []
+        for server in servers {
+            let key = keys[server.privateKeyAccount]
+            if waiting.contains(where: { $0 === server }) {
+                let token = keys[server.refreshTokenAccount].map { String(decoding: $0, as: UTF8.self) }
+                // The item is there but wasn't read: the prompt was cancelled.
+                if token == nil, keyStore.contains(account: server.refreshTokenAccount) { continue }
+                await server.resume(refreshToken: token, privateKey: key)
+            } else if key != nil, !server.keyPairUnlocked, server.resumed {
+                await server.resume(refreshToken: "", privateKey: key)
+            }
+            if key != nil, server.keyPairUnlocked { unlocked.insert(server.id) }
+        }
+        return unlocked
+    }
+
+    /// The vault a passphrase or Recovery Key unlocks: `id`, the lock screen's target, or
+    /// the first locked vault.
+    private func unlockCandidate(_ id: String?) -> VaultStore? {
+        let target = vault(unlockTargetId).flatMap { $0.phase == .locked ? $0 : nil }
+        return vault(id) ?? target ?? vaults.first(where: { $0.phase == .locked })
+    }
+
+    /// The lock screen and a server vault's section: the Halo passphrase (or Recovery
+    /// Key) unlocks the key pair, then every locked vault of that server.
+    private func unlockServerVaults(_ server: ServerStore, secret: String, isRecoveryKey: Bool) async -> Bool {
+        guard !busy else { return false }
+        busy = true
+        defer { busy = false }
+        // Never reconnected this launch (the prompt was cancelled): read its refresh token
+        // first, with a prompt of its own. The key pair needs the session.
+        if !server.resumed, !server.needsSignIn {
+            let keys = (try? await keyStore.load(accounts: [server.refreshTokenAccount], reason: "Unlock Halo")) ?? [:]
+            _ = await resumeServers([server], keys: keys)
+            if !server.resumed, !server.needsSignIn {
+                let text = "Unlock with Face ID / Touch ID first to reconnect to \(server.host)."
+                if phase == .locked { message = text } else { notify(server, text) }
+                return false
+            }
+        }
+        do {
+            try await unlockKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey)
+            return true
+        } catch {
+            let text = presentableMessage(error)
+            if phase == .locked { message = text } else { notify(server, text) }
+            return false
+        }
+    }
+
+    /// A notice in each locked section of `server`'s vaults.
+    private func notify(_ server: ServerStore, _ text: String) {
+        for vault in vaults where vault.serverAccountId == server.id && vault.phase == .locked {
+            vault.message = text
+        }
+    }
+
     private func makeVault(_ entry: VaultEntry, registry: VaultRegistry) -> VaultStore {
         let vault = VaultStore(
             entry: entry, registry: registry, keyStore: keyStore,
             dataDir: root.appending(path: "vaults/\(entry.id)", directoryHint: .isDirectory),
             cloudContainer: cloudContainer, workspace: workspace)
         vault.onPhaseChange = { [weak self] in self?.derivePhase() }
+        vault.onVaultChange = { [weak self, weak vault] in
+            if let self, let vault { self.adoptName(of: vault) }
+        }
         vault.onLibrary = { [weak self, weak vault] library in
             guard let self else { return }
             if let vault { self.adoptName(of: vault) }

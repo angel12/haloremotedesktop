@@ -39,7 +39,9 @@ enum VaultPhase: Equatable {
 }
 
 /// One vault: its core, its Keychain item, its library while unlocked and, for the
-/// iCloud vault, its sync. Owned by `AppStore`; slow Rust calls run in detached tasks.
+/// iCloud vault, its sync. A server vault syncs in Rust (its `ServerStore` reports the
+/// status) and opens from its grant with the account's key pair. Owned by `AppStore`;
+/// slow Rust calls run in detached tasks.
 @MainActor
 @Observable
 final class VaultStore: Identifiable {
@@ -59,6 +61,9 @@ final class VaultStore: Identifiable {
     private(set) var status = CoreStatus(quarantined: 0, unreadable: 0, newerSchema: 0)
     /// A notice for this vault's own section (a failed unlock, a restore).
     var message: String?
+    /// A server vault the server deleted, or whose access was removed: its sync stopped and
+    /// the local copy waits to be exported and removed (server spec §5.3).
+    var gone = false
 
     /// Nil when the database couldn't be opened (`phase` is `.failed`).
     @ObservationIgnored private(set) var core: HaloCore?
@@ -73,6 +78,9 @@ final class VaultStore: Identifiable {
     @ObservationIgnored var onPhaseChange: (() -> Void)?
     /// Called with each new library (the app restores tabs into it).
     @ObservationIgnored var onLibrary: ((LibraryStore) -> Void)?
+    /// Called after the vault's own record changed (a server vault's name arrives with its
+    /// first pull).
+    @ObservationIgnored var onVaultChange: (() -> Void)?
     @ObservationIgnored private let workspace: Workspace
 
     init(entry: VaultEntry, registry: VaultRegistry, keyStore: VaultKeyStore, dataDir: URL?,
@@ -106,6 +114,9 @@ final class VaultStore: Identifiable {
 
     var name: String { entry.name }
     var isICloud: Bool { entry.kind == .icloud }
+    var isServer: Bool { entry.isServer }
+    /// A server vault's account.
+    var serverAccountId: String? { entry.serverAccountId }
 
     static func phase(of core: HaloCore) -> VaultPhase {
         switch core.state() {
@@ -124,6 +135,14 @@ final class VaultStore: Identifiable {
     }
 
     func updateEntry(_ entry: VaultEntry) { self.entry = entry }
+
+    /// A vault Rust handed over already unlocked (a new or attached server vault): `phase`
+    /// was set in `init`, which runs no observer, so its library is made here.
+    func openLibraryIfUnlocked() {
+        guard phase == .unlocked, library == nil else { return }
+        syncLibrary()
+        onPhaseChange?()
+    }
 
     // MARK: Creating, unlocking, locking
 
@@ -174,6 +193,16 @@ final class VaultStore: Identifiable {
         refreshPhase()
         snapshotIfDue()
         return saved
+    }
+
+    /// A server vault: opens the grant cached in its database with the account's key
+    /// pair (works offline). Nothing is kept in the Keychain for the vault itself.
+    func unlock(fromGrantOf account: ServerAccount) async throws {
+        guard core != nil else { throw Self.noCore }
+        let id = id
+        _ = try await Task.detached { try account.unlockVault(entryId: id) }.value
+        refreshPhase()
+        snapshotIfDue()
     }
 
     func lock() {
@@ -296,6 +325,7 @@ final class VaultStore: Identifiable {
         if change.vault {
             sync?.refresh()
             refreshPhase()
+            onVaultChange?()
         }
     }
 

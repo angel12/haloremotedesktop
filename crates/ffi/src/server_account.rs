@@ -1032,6 +1032,19 @@ impl ServerAccount {
         revoked
     }
 
+    /// Halo locked: forgets the unlocked key pair (its secrets are zeroized
+    /// on drop) and nothing else. Sync keeps running and unlocked vaults stay
+    /// as they are; opening a vault from its grant, creating or attaching one
+    /// needs `unlock_key_pair` (or `resume` with the Keychain's private key)
+    /// again. Cheap; safe anywhere.
+    pub fn lock_key_pair(&self) {
+        let keys = lock(&self.shared.inner).keys.take();
+        drop(keys);
+        if let Some(l) = self.shared.listener() {
+            l.status_changed(self.shared.account_id());
+        }
+    }
+
     /// Renames this device on the server (as shown in the web admin). Empty
     /// becomes "Unnamed device"; longer than 100 characters is cut.
     pub fn rename_device(&self, name: String) -> Result<(), HaloError> {
@@ -1439,6 +1452,34 @@ mod tests {
     }
 
     #[test]
+    fn locking_the_key_pair_forgets_it_until_it_is_unlocked_again() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        let a = h.sign_in(&mac).account;
+        let setup = a.setup_key_pair("pw".into()).unwrap();
+        let entry = a.create_vault("Team".into()).unwrap();
+        let core = mac.registry.core(entry.id.clone()).unwrap();
+        core.lock();
+
+        a.lock_key_pair();
+        assert!(!a.info().key_pair_unlocked);
+        assert_eq!(kind(a.unlock_vault(entry.id.clone())), ErrorKind::Locked);
+        assert_eq!(kind(a.create_vault("Other".into())), ErrorKind::Locked);
+        assert_eq!(core.state(), VaultState::Locked);
+        eventually("still syncing", || a.status() == ServerStatus::Synced);
+
+        // The Keychain's bytes (resume) open it again, as the passphrase does.
+        a.resume(String::new(), Some(setup.private_key.bytes.clone()))
+            .unwrap();
+        assert!(a.info().key_pair_unlocked);
+        a.unlock_vault(entry.id.clone()).unwrap();
+        assert_eq!(core.state(), VaultState::Unlocked);
+        a.lock_key_pair();
+        a.unlock_key_pair("pw".into()).unwrap();
+        assert!(a.info().key_pair_unlocked);
+    }
+
+    #[test]
     fn vaults_are_created_attached_and_unlocked_with_the_key_pair() {
         let h = Harness::new();
         let (mac, phone) = (Device::new("Mac"), Device::new("iPhone"));
@@ -1732,6 +1773,7 @@ mod swift_api_record {
             "func setupKeyPair(passphrase: String)",
             "func signOut()  -> Bool",
             "func renameDevice(name: String)",
+            "func lockKeyPair()",
             "func pendingMoves()  -> [String]",
             "case error(message: String",
             "func status()",

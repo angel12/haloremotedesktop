@@ -3,10 +3,13 @@ import LocalAuthentication
 import Security
 
 /// Keychain account names: one item per vault (spec §4.2), and the one item Halo kept
-/// before multiple vaults, moved on the first unlock (§6 step 4).
+/// before multiple vaults, moved on the first unlock (§6 step 4). A server account has two
+/// (server spec §5.1 step 4): its refresh token and its key pair's 64 private bytes.
 enum VaultKeyAccount {
     static let legacy = "vault-key"
     static func of(_ vaultId: String) -> String { "vault-key.\(vaultId)" }
+    static func refreshToken(_ accountId: String) -> String { "server-refresh.\(accountId)" }
+    static func serverKey(_ accountId: String) -> String { "server-key.\(accountId)" }
 }
 
 /// Where vault keys live between unlocks.
@@ -16,6 +19,14 @@ protocol VaultKeyStore: Sendable {
     /// left out; a cancelled prompt gives an empty result.
     func load(accounts: [String], reason: String) async throws -> [String: Data]
     func delete(account: String)
+    /// Whether the item exists, without authentication (a refresh token that wasn't read
+    /// because the prompt was cancelled is not a signed-out account).
+    func contains(account: String) -> Bool
+}
+
+extension VaultKeyStore {
+    /// Stores that can't tell (test doubles) say no.
+    func contains(account: String) -> Bool { false }
 }
 
 /// One vault's Keychain item.
@@ -55,7 +66,7 @@ struct KeychainVault: VaultKeyStore {
         delete(account: account)
         var cfError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
-            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, .userPresence, &cfError
+            nil, Self.accessibility(for: account), .userPresence, &cfError
         ) else {
             throw cfError?.takeRetainedValue() ?? KeychainError(status: errSecParam)
         }
@@ -105,6 +116,17 @@ struct KeychainVault: VaultKeyStore {
         SecItemDelete(Self.query(account) as CFDictionary)
     }
 
+    func contains(account: String) -> Bool { Self.exists(account) }
+
+    /// Refresh tokens are rotated by sync while the device may be locked (Halo in the
+    /// background), so they are writable after the first unlock; reading still needs
+    /// `.userPresence`. Vault keys and server private keys stay WhenUnlocked.
+    static func accessibility(for account: String) -> CFString {
+        account.hasPrefix(VaultKeyAccount.refreshToken(""))
+            ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            : kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    }
+
     /// Whether an item exists. Asks for attributes only, which needs no authentication.
     private static func exists(_ account: String) -> Bool {
         var query = query(account)
@@ -150,6 +172,8 @@ final class EphemeralKeyStore: VaultKeyStore, @unchecked Sendable {
     }
 
     func delete(account: String) { lock.withLock { _ = _items.removeValue(forKey: account) } }
+
+    func contains(account: String) -> Bool { lock.withLock { _items[account] != nil } }
 }
 
 /// Never stores anything: unlocking always goes through the passphrase (UI tests).
