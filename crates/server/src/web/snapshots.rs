@@ -13,9 +13,12 @@ use halo_server_auth::TotpSecret;
 use super::qr::TotpView;
 use uuid::Uuid;
 
+use super::devices::{DeviceRow, DevicesPage};
 use super::invite::{InviteDonePage, InvitePage};
+use super::settings::{BackupView, SettingsPage};
 use super::setup::{SetupPage, SignInPage, RESET_DONE, SETUP_DONE};
 use super::users::{DeletePage, LinkView, UserRow, UsersPage};
+use super::vaults::{VaultRow, VaultsPage};
 use super::{MessagePage, Nav};
 
 /// Set to `1` to rewrite the golden files instead of comparing.
@@ -296,4 +299,106 @@ fn hostile_names_are_escaped_in_text_and_attributes() {
     assert!(!html.contains("<script>"));
     assert!(html.contains("data-confirm=\"Make bob&#34;&#60;script&#62;&#39; an admin?"));
     assert!(html.contains("value=\"x&#34; onfocus=&#34;alert(1)\""));
+}
+
+#[test]
+fn devices() {
+    let rows = vec![
+        DeviceRow {
+            id: id(4),
+            username: "ada".into(),
+            name: "Ada's MacBook".into(),
+            platform: "macOS".into(),
+            created: "2023-11-14 22:13 UTC".into(),
+            last_seen: "2023-11-15 09:30 UTC".into(),
+            last_ip: "198.51.100.7".into(),
+            revoked: None,
+        },
+        DeviceRow {
+            id: id(5),
+            username: "bob".into(),
+            name: "iPhone".into(),
+            platform: "iOS".into(),
+            created: "2023-11-14 22:20 UTC".into(),
+            last_seen: "2023-11-14 22:20 UTC".into(),
+            last_ip: "–".into(),
+            revoked: Some("2023-11-15 10:00 UTC".into()),
+        },
+    ];
+    let mut done = nav("devices");
+    done.notice = Some("Device revoked.".into());
+    assert_snapshot("devices", &DevicesPage { nav: done, rows });
+    assert_snapshot(
+        "devices_empty",
+        &DevicesPage {
+            nav: nav("devices"),
+            rows: Vec::new(),
+        },
+    );
+}
+
+#[test]
+fn vaults() {
+    let rows = vec![
+        VaultRow {
+            id: id(6),
+            owner: Some("ada".into()),
+            short_id: "00000006".into(),
+            records: 42,
+            size: "18.3 KiB".into(),
+            last_change: "2023-11-15 09:30 UTC".into(),
+        },
+        VaultRow {
+            id: id(7),
+            owner: None,
+            short_id: "00000007".into(),
+            records: 0,
+            size: "0 B".into(),
+            last_change: "never".into(),
+        },
+    ];
+    let mut error = nav("vaults");
+    error.error = Some("Type the vault's id, 00000006, to delete it.".into());
+    assert_snapshot("vaults", &VaultsPage { nav: error, rows });
+    assert_snapshot(
+        "vaults_empty",
+        &VaultsPage {
+            nav: nav("vaults"),
+            rows: Vec::new(),
+        },
+    );
+}
+
+#[test]
+fn settings() {
+    assert_snapshot(
+        "settings",
+        &SettingsPage {
+            nav: nav("settings"),
+            access_ttl_minutes: "60".into(),
+            idle_limit_days: "30".into(),
+            passphrase_every_days: String::new(),
+            backup: Some(BackupView {
+                name: "halo-20231115-030000.db".into(),
+                size: "96.0 KiB".into(),
+                when: "2023-11-15 03:00 UTC".into(),
+            }),
+            backup_hour: "03".into(),
+            backup_keep: 7,
+        },
+    );
+    let mut error = nav("settings");
+    error.error = Some("The re-check interval must be between 5 minutes and 24 hours.".into());
+    assert_snapshot(
+        "settings_error",
+        &SettingsPage {
+            nav: error,
+            access_ttl_minutes: "4".into(),
+            idle_limit_days: String::new(),
+            passphrase_every_days: "14".into(),
+            backup: None,
+            backup_hour: "03".into(),
+            backup_keep: 7,
+        },
+    );
 }

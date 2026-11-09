@@ -11,15 +11,18 @@
 //! Signed-in actions follow post/redirect/get: the POST stores a one-time
 //! flash for the session ([`Flashes`]) and redirects, so a refresh never repeats it.
 
+mod devices;
 mod flash;
 mod format;
 mod invite;
 mod qr;
 pub mod session;
+mod settings;
 mod setup;
 #[cfg(test)]
 mod snapshots;
 mod users;
+mod vaults;
 
 use std::sync::LazyLock;
 
@@ -103,6 +106,13 @@ pub fn router() -> Router<AppState> {
             get(users::confirm_delete).post(users::delete),
         )
         .route("/invite/done", get(invite::done))
+        .route("/admin/devices", get(devices::list))
+        .route("/admin/devices/{id}/revoke", post(devices::revoke))
+        .route("/admin/vaults", get(vaults::list))
+        .route("/admin/vaults/{id}/delete", post(vaults::delete))
+        .route("/admin/settings", get(settings::page))
+        .route("/admin/settings/sessions", post(settings::save_sessions))
+        .route("/admin/settings/backup", post(settings::backup_now))
         .route("/invite/{token}", get(invite::page).post(invite::complete))
         .route("/admin/static/{file}", get(static_file))
         .route("/admin/{*rest}", get(not_found).post(not_found))
@@ -289,6 +299,7 @@ pub(crate) fn error_text(err: &AdminError) -> String {
         return "Something went wrong on the server; see its log.".to_string();
     }
     match err {
+        AdminError::Store(StoreError::InvalidSetting(text)) => sentence(text),
         AdminError::Store(inner) => sentence(&inner.to_string()),
         other => sentence(&other.to_string()),
     }

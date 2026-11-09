@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Devices · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users">Users</a>
+<a href="/admin/devices" class="active">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+<div class="notice" role="status">Device revoked.</div>
+
+
+<h1>Devices</h1>
+<section>
+
+<table>
+<thead><tr><th>User</th><th>Name</th><th>Platform</th><th>Created</th><th>Last seen</th><th>Last IP</th><th>Actions</th></tr></thead>
+<tbody>
+
+<tr id="device-00000004-0000-4000-8000-000000000004">
+<td>ada</td>
+<td>Ada&#39;s MacBook</td>
+<td>macOS</td>
+<td>2023-11-14 22:13 UTC</td>
+<td>2023-11-15 09:30 UTC</td>
+<td>198.51.100.7</td>
+<td class="actions">
+
+<form method="post" action="/admin/devices/00000004-0000-4000-8000-000000000004/revoke" data-confirm="Sign out ada&#39;s Ada&#39;s MacBook?"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small danger" type="submit">Revoke</button></form>
+
+</td>
+</tr>
+
+<tr id="device-00000005-0000-4000-8000-000000000005">
+<td>bob</td>
+<td>iPhone</td>
+<td>iOS</td>
+<td>2023-11-14 22:20 UTC</td>
+<td>2023-11-14 22:20 UTC</td>
+<td>–</td>
+<td class="actions">
+
+<span class="muted">Revoked 2023-11-15 10:00 UTC</span>
+
+</td>
+</tr>
+
+</tbody>
+</table>
+
+</section>
+
+</main>
+</body>
+</html>

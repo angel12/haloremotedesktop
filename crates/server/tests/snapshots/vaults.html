@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Vaults · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults" class="active">Vaults</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+<div class="error" role="alert">Type the vault&#39;s id, 00000006, to delete it.</div>
+
+<h1>Vaults</h1>
+<p class="muted">Vault names are encrypted on the devices; the server only knows ids.</p>
+<section>
+
+<table>
+<thead><tr><th>Owner</th><th>Id</th><th>Records</th><th>Size</th><th>Last change</th><th>Delete</th></tr></thead>
+<tbody>
+
+<tr id="vault-00000006-0000-4000-8000-000000000006">
+<td>ada</td>
+<td><code>00000006</code></td>
+<td>42</td>
+<td>18.3 KiB</td>
+<td>2023-11-15 09:30 UTC</td>
+<td class="actions">
+<form method="post" action="/admin/vaults/00000006-0000-4000-8000-000000000006/delete">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<input class="short" type="text" name="confirm" placeholder="00000006" aria-label="Type 00000006 to delete" autocomplete="off" required>
+<button class="small danger" type="submit">Delete</button>
+</form>
+</td>
+</tr>
+
+<tr id="vault-00000007-0000-4000-8000-000000000007">
+<td><span class="muted">deleted user</span></td>
+<td><code>00000007</code></td>
+<td>0</td>
+<td>0 B</td>
+<td>never</td>
+<td class="actions">
+<form method="post" action="/admin/vaults/00000007-0000-4000-8000-000000000007/delete">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<input class="short" type="text" name="confirm" placeholder="00000007" aria-label="Type 00000007 to delete" autocomplete="off" required>
+<button class="small danger" type="submit">Delete</button>
+</form>
+</td>
+</tr>
+
+</tbody>
+</table>
+
+</section>
+
+</main>
+</body>
+</html>
