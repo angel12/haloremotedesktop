@@ -150,6 +150,20 @@ impl Config {
         })
     }
 
+    /// Reads `<data_dir>/config.toml` if it exists, else the defaults; writes
+    /// nothing (for `healthcheck`).
+    pub fn load_existing(data_dir: &Path) -> Result<Config, ConfigError> {
+        let path = data_dir.join(CONFIG_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Config::parse(&text).map_err(|e| match e {
+                ConfigError::Parse { message, .. } => ConfigError::Parse { path, message },
+                other => other,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::parse(""),
+            Err(source) => Err(ConfigError::Io { path, source }),
+        }
+    }
+
     /// True when `ip` is one of the trusted reverse proxies.
     pub fn is_trusted_proxy(&self, ip: std::net::IpAddr) -> bool {
         self.trusted_proxies.iter().any(|net| net.contains(&ip))

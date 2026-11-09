@@ -180,3 +180,54 @@ async fn back_up_now_and_report_the_last_backup() {
     assert!(!made[0].path.exists(), "pruned to backup_keep");
     assert!(made[1].path.exists());
 }
+
+#[tokio::test]
+async fn cli_serve_mounts_the_web_admin_and_healthcheck_sees_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = write_config(dir.path(), "");
+    let data = DataDir(dir.path().to_path_buf());
+    let invocation = |command| Invocation {
+        command,
+        data_dir: data.clone(),
+    };
+    let server = tokio::spawn(cli::run(invocation(Command::Serve)));
+    wait_for_port(port).await;
+
+    let resp = reqwest::get(format!("http://127.0.0.1:{port}/admin/signin"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/html; charset=utf-8");
+    assert!(resp.text().await.unwrap().contains("<h1>Sign in</h1>"));
+    let resp = reqwest::get(format!("http://127.0.0.1:{port}/invite/nope"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+
+    cli::run(invocation(Command::Healthcheck)).await.unwrap();
+    server.abort();
+    let _ = server.await;
+    let err = cli::run(invocation(Command::Healthcheck))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, serve::ServeError::Unhealthy(_)), "{err}");
+}
+
+#[tokio::test]
+async fn healthcheck_without_config_uses_defaults_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = halo_server::Config::load_existing(dir.path()).unwrap();
+    assert_eq!(config.listen.port(), 8080);
+    assert!(!dir.path().join("config.toml").exists());
+    // Nothing answers on a fresh port.
+    let config =
+        halo_server::Config::parse(&format!("listen = \"127.0.0.1:{}\"", free_port())).unwrap();
+    let err = serve::healthcheck(&config, Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("unhealthy: connecting to 127.0.0.1:"),
+        "{err}"
+    );
+}

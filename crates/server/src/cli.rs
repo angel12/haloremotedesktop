@@ -1,4 +1,4 @@
-//! `halo-server [--data <dir>] [serve | backup <path> | reset-admin <username> | version]`.
+//! `halo-server [--data <dir>] [serve | backup <path> | reset-admin <username> | healthcheck | version]`.
 
 use std::path::PathBuf;
 
@@ -9,12 +9,16 @@ use crate::{backup, Config, DataDir, Db};
 /// Where data lives when neither `--data` nor `HALO_DATA` says otherwise.
 pub const DEFAULT_DATA_DIR: &str = "/data";
 
+/// How long `healthcheck` waits for the server.
+pub const HEALTHCHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub const USAGE: &str =
-    "usage: halo-server [--data <dir>] [serve | backup <path> | reset-admin <username> | version]
+    "usage: halo-server [--data <dir>] [serve | backup <path> | reset-admin <username> | healthcheck | version]
 
   serve                  run the server (default)
   backup <path>          write a consistent copy of the database to <path>
   reset-admin <username> print a link that resets that admin's password and TOTP
+  healthcheck            exit 0 if the running server answers GET /healthz (for Docker)
   version                print the version
 
 The data directory (config.toml, halo.db, backups/) is --data, else $HALO_DATA, else /data.";
@@ -24,6 +28,7 @@ pub enum Command {
     Serve,
     Backup(PathBuf),
     ResetAdmin(String),
+    Healthcheck,
     Version,
     Help,
 }
@@ -70,6 +75,7 @@ pub fn parse(
         ["backup"] => return Err("backup needs a destination path".into()),
         ["reset-admin", name] => Command::ResetAdmin((*name).to_string()),
         ["reset-admin"] => return Err("reset-admin needs a username".into()),
+        ["healthcheck"] => Command::Healthcheck,
         ["version"] => Command::Version,
         ["help"] => Command::Help,
         other => return Err(format!("unknown command {:?}", other.join(" "))),
@@ -113,9 +119,13 @@ pub async fn run(invocation: Invocation) -> Result<(), ServeError> {
                 link.url
             );
         }
+        Command::Healthcheck => {
+            let config = Config::load_existing(&data.0)?;
+            serve::healthcheck(&config, HEALTHCHECK_TIMEOUT).await?;
+        }
         Command::Serve => {
             let state = serve::open_state(&data)?;
-            serve::run(state, axum::Router::new(), serve::shutdown_signal()).await?;
+            serve::run(state, crate::web::router(), serve::shutdown_signal()).await?;
         }
     }
     Ok(())
@@ -152,6 +162,10 @@ mod tests {
         assert_eq!(
             parse(args(&["version"]), None).unwrap().command,
             Command::Version
+        );
+        assert_eq!(
+            parse(args(&["healthcheck"]), None).unwrap().command,
+            Command::Healthcheck
         );
         assert_eq!(
             parse(args(&["--help"]), None).unwrap().command,

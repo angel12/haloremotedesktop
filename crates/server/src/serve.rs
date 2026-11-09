@@ -35,6 +35,59 @@ pub enum ServeError {
     Tls(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("unhealthy: {0}")]
+    Unhealthy(String),
+}
+
+/// `halo-server healthcheck`: connects to the server on this machine (the
+/// `listen` address, with an unspecified address replaced by loopback) and
+/// requires `200` from `GET /healthz`. With built-in TLS on, a TCP connect
+/// is enough. Needs no curl in the image.
+pub async fn healthcheck(config: &Config, timeout: std::time::Duration) -> Result<(), ServeError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut addr = config.listen;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr.ip() {
+            std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+            std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    let check = async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("connecting to {addr}: {e}"))?;
+        if config.tls_cert.is_some() && config.tls_key.is_some() {
+            return Ok(());
+        }
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .map_err(|e| format!("sending: {e}"))?;
+        let mut head = Vec::new();
+        stream
+            .take(4096)
+            .read_to_end(&mut head)
+            .await
+            .map_err(|e| format!("reading: {e}"))?;
+        let status_line = String::from_utf8_lossy(&head)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if status_line.starts_with("HTTP/1.1 200") {
+            Ok(())
+        } else {
+            Err(format!("GET /healthz answered {status_line:?}"))
+        }
+    };
+    match tokio::time::timeout(timeout, check).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(message)) => Err(ServeError::Unhealthy(message)),
+        Err(_) => Err(ServeError::Unhealthy(format!(
+            "no answer from {addr} in {timeout:?}"
+        ))),
+    }
 }
 
 /// Serves `app` on `listener` until `shutdown` resolves. Handlers see the

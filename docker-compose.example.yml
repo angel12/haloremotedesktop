@@ -1,0 +1,30 @@
+# Example: Halo server behind Nginx Proxy Manager.
+# Copy to docker-compose.yml, adjust, then `docker compose up -d` and read the
+# setup link from `docker compose logs halo`. See docs/server/README.md.
+services:
+  halo:
+    image: ghcr.io/angel12/halo-server:latest
+    container_name: halo-server
+    restart: unless-stopped
+    environment:
+      # The nightly backup runs at `backup_hour` (config.toml) in this time zone.
+      TZ: Europe/London
+    volumes:
+      # config.toml, halo.db and backups/. A bind mount must be writable by
+      # uid 10001, the image's user: `sudo chown 10001:10001 ./halo-data`.
+      - halo-data:/data
+    networks:
+      - proxy
+    # Without a reverse proxy, publish the port instead:
+    # ports:
+    #   - "8080:8080"
+
+volumes:
+  halo-data:
+
+networks:
+  # The network Nginx Proxy Manager is on; it reaches this container as
+  # http://halo-server:8080. Create it once with `docker network create proxy`
+  # and attach Nginx Proxy Manager to it too.
+  proxy:
+    external: true
