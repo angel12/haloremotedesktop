@@ -251,7 +251,7 @@ final class SessionStore {
                          settings: GraphicalSettings(model: model, protocol: endpoint.protocol, phone: isPhone),
                          vaultId: vaultId)
             : SessionTab(hostId: hostId, endpointId: endpoint.id, hostName: hostName,
-                         protocolTitle: endpoint.protocol.title, appearance: TerminalAppearance(model: model),
+                         protocolTitle: endpoint.protocol.shortTitle, appearance: TerminalAppearance(model: model),
                          vaultId: vaultId)
         if showsVaultNames() { tab.vaultName = vaultName(vaultId) }
         if endpoint.protocol == .proxmox {

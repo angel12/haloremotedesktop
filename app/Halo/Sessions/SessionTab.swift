@@ -152,7 +152,7 @@ final class SessionTab: Identifiable {
         self.endpointId = endpointId
         endpointProtocol = tag
         self.hostName = hostName
-        protocolTitle = tag.title
+        protocolTitle = tag.shortTitle
         displayMode = settings.scaling
         displayScaling = settings.rdp?.scaling ?? .auto
         viewOnly = settings.viewOnly

@@ -194,7 +194,7 @@ final class SessionModelTests: XCTestCase {
     @MainActor
     func testACertificatePromptIsAnsweredAsTrust() {
         let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "pc01", graphical: .rdp, settings: .standard)
-        XCTAssertEqual(tab.title, "pc01 · Remote Desktop")
+        XCTAssertEqual(tab.title, "pc01 · RDP")
         tab.apply(.certificatePrompt(promptId: 7, host: "pc01.local", port: 3389, sha256: "AB:CD", subject: "CN=PC01",
                                      issuer: "CN=PC01", notBeforeMs: 1_790_812_800_000,
                                      notAfterMs: 1_806_537_600_000, trustedBySystem: false, nameMatches: true,
