@@ -1711,3 +1711,50 @@ mod tests {
         assert!(b.attach_vault(entry.id).is_ok());
     }
 }
+
+#[cfg(test)]
+mod swift_api_record {
+    /// The Swift API record S4 builds on names every server call.
+    #[test]
+    fn the_record_lists_every_server_call() {
+        let record = include_str!(
+            "../../../docs/superpowers/plans/2026-11-08-halo-ffi-server-swift-api.txt"
+        );
+        for name in [
+            "func attachVault(vaultId: String)",
+            "func changePassphrase(old: String, new: String)",
+            "func changePassword(current: String, new: String, totp: String)",
+            "func createVault(name: String)",
+            "func info()",
+            "func listVaults()",
+            "func resume(refreshToken: String, privateKey: Data?)",
+            "func setListener(listener: ServerAccountListener?)",
+            "func setupKeyPair(passphrase: String)",
+            "func signOut()  -> Bool",
+            "func renameDevice(name: String)",
+            "func pendingMoves()  -> [String]",
+            "case error(message: String",
+            "func status()",
+            "func syncNow()",
+            "func unlockKeyPair(passphrase: String)",
+            "func unlockKeyPairWithRecovery(code: String)",
+            "func unlockVault(entryId: String)",
+            "func vaultStatus(entryId: String)",
+            "func convertMovedVault(entryId: String)",
+            "func finishMoveToServer(entryId: String)",
+            "func moveVaultToServer(entryId: String)",
+            "func saveRefreshToken(accountId: String, token: String)",
+            "func signInToServer(request: ServerSignIn)",
+            "func serverAccounts()",
+            "func removeServerAccount(accountId: String)",
+            "func hasIcloudCopy()",
+            "func forgetIcloudCopy()",
+            "func movedTo()",
+            "public func serverInviteInfo(url: String, token: String)",
+            "case server(url: String, accountId: String",
+            "case keyPairExists",
+        ] {
+            assert!(record.contains(name), "missing {name}");
+        }
+    }
+}

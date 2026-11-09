@@ -1,0 +1,287 @@
+# Swift API added by the server client FFI (S3: client crypto and sync, tasks 5-8; after review, on the final S2).
+# Generated: `cargo build --locked -p halo-ffi --lib` (debug host build), then
+#   `cargo run --locked -p halo-ffi --bin uniffi-bindgen -- generate --library target/debug/libhalo_ffi.dylib
+#   --language swift --out-dir <dir>` (the command scripts/build-xcframework.sh runs, on the release build),
+#   then grepped for the new declarations. Line numbers are those of that generated halo_ffi.swift.
+#
+# Not generated Swift: semantics the app relies on.
+# Threads and blocking
+# - Every ServerAccount / VaultRegistry server call blocks (network included; key derivation for
+#   setupKeyPair, unlockKeyPair*, changePassphrase). Call them from background tasks, never the main thread.
+# - ServerAccountListener callbacks arrive on Halo's sync thread with no lock held. Don't call blocking
+#   ServerAccount methods inside a callback (they fail with kind .unexpected); hop to a Task first.
+#   info(), status(), vaultStatus(entryId:), syncNow(), pendingMoves() and setListener are cheap and safe
+#   anywhere.
+# Accounts
+# - One account per server. accountId is the server's user id; VaultKind.server(url:accountId:) carries it.
+#   servers.json (next to vaults.json) holds only url, username, user id and device id. No secrets on disk.
+# - signInToServer(request:) validates the URL (https assumed; http only for localhost / private / *.local
+#   hosts: ServerAccountInfo.plainHttp == true, show a warning), signs in, starts syncing the account's vaults
+#   and returns ServerSignedIn { account, refreshToken, hasKeyPair }. Store refreshToken in the Keychain now,
+#   then call account.setListener(...). Signing in again to the same server and user (after .signedOut)
+#   returns the same ServerAccount object and resumes its vaults. A different user on a server that already
+#   has an account throws .invalid.
+# - Errors: .signInFailed (wrong username/password/code), .throttled (message says how long; TOTP lockout is
+#   "Too many wrong codes. Try again in 15 minutes."), .serverUnreachable (also an untrusted certificate),
+#   .signedOut (sign in again), .updateRequired (newer server API), .invalid / .notFound with the server's text.
+# - hasKeyPair == false: setupKeyPair(passphrase:) (show KeyPairSetup.recoveryCode once with the existing
+#   Recovery Key screen; keep KeyPairSetup.privateKey.bytes (64 bytes) in the Keychain). .keyPairExists means
+#   another device finished first: ask for the passphrase and call unlockKeyPair(passphrase:).
+#   hasKeyPair == true: unlockKeyPair(passphrase:) or unlockKeyPairWithRecovery(code:) -> KeyHandoff (64 bytes)
+#   for the Keychain. Wrong passphrase: .wrongPassphrase; .noKeyPair if none exists yet.
+# - On launch: registry.serverAccounts(), then for each: setListener(...) FIRST, then
+#   resume(refreshToken:privateKey:) with the Keychain items (privateKey nil if the user hasn't unlocked yet;
+#   unlockKeyPair later). resume makes no network call itself; a refused session shows as status .signedOut.
+#   No refresh token in the Keychain: resume(refreshToken: "") throws .signedOut -> show "Sign in again".
+#   resume also repairs a Move to Server that a crash interrupted after it started switching (see below).
+# - ServerAccountListener.saveRefreshToken(accountId:token:) is called on every rotation, BEFORE the new
+#   session is used. Replace the Keychain item (delete + add, as KeychainVault.save does, so no prompt) and
+#   return true only once stored; false keeps the new token in memory and retries before the next use.
+#   Presenting an old refresh token later revokes the device (the server allows a 60 s grace for retries only).
+#   Rust retries a refresh whose answer was lost with the same token only inside that window, and runs the
+#   refresh and this save in a task of its own, so cancelled callers never lose a rotated token.
+# - changePassword(current:new:totp:) needs a fresh TOTP code. changePassphrase(old:new:) re-wraps the key pair
+#   on the server; the private key bytes (and the Keychain item) are unchanged.
+# - signOut() -> Bool: always stops sync, forgets the key pair, locks this server's vaults and calls
+#   statusChanged, locally and at once; returns whether the server also revoked the device (false: offline or
+#   refused; say an admin can revoke it in the web admin). Then delete the account's Keychain items.
+#   "Remove local copies" = registry.remove(id:deleteData:true) per vault (it stops that vault's sync first);
+#   removeServerAccount(accountId:) revokes a still signed-in device (best effort) and forgets the account once
+#   no vault uses it (else .inUse).
+# - renameDevice(name:): the device name shown in the web admin (trimmed, <= 100 characters, empty becomes
+#   "Unnamed device"); also set at sign-in.
+# - info().passphraseEveryDays: from the server's session settings (nil = off); the app enforces it.
+# Server vaults
+# - createVault(name:) needs the key pair unlocked (.locked otherwise); returns the VaultEntry, already
+#   unlocked and syncing. listVaults() -> [ServerVaultInfo] (entryId set when this device has it).
+#   attachVault(vaultId:) adds one to this device (unlocked, syncing; .invalid if already here). Its name
+#   arrives with the first pull: when HaloCore.vaultName() changes, call registry.setCachedName.
+#   Until grants are signed (slice 3) a new device trusts the key the server hands it; attachVault refuses
+#   (.wrongVaultKey) when that key opens none of the vault's first records.
+# - Unlock: unlockVault(entryId:) opens the grant cached in the vault's database with the key pair; works
+#   offline. Returns the 32-byte vault key, which Swift may keep under vault-key.<entry id> like any vault
+#   and later pass to HaloCore.unlockWithKey(key:). HaloCore.unlockWithPassphrase / unlockWithRecovery throw
+#   .invalid on a server vault that never was an iCloud vault (no passphrase header).
+# - Status: account.status() and account.vaultStatus(entryId:) -> ServerStatus (.synced, .syncing,
+#   .offline(host:) = "Can't reach <host>", .signedOut = "Sign in again", .updateRequired = "Update Halo",
+#   .error(message:) = a local problem, e.g. the Keychain refused the rotated sign-in; retried).
+#   statusChanged / vaultStatusChanged tell when to re-read. On .signedOut the account's vaults are locked
+#   by Rust; queued edits stay and are sent after signing in again.
+# - vaultGone(entryId:): the vault was deleted on the server or access was removed. Sync for it stopped; the
+#   local copy is untouched: offer an export, then registry.remove(id:deleteData:true).
+# - Sync runs in Rust: one WebSocket per server, polling every 60 s while it is down, reconnect backoff 1 s
+#   doubling to 5 min, a socket silent for 75 s counts as dropped, pushes 1 s after the last local edit, a
+#   failed sync is retried with backoff, and a server restored from an older backup gets everything sent
+#   again. Swift doesn't drive a SyncEngine for server
+#   vaults (don't attach the CloudKit driver to them); syncNow() asks for an immediate pull and push.
+# Move to Server (iCloud vault only)
+# - moveVaultToServer(entryId:) (vault and key pair unlocked): creates the vault on the server under the same
+#   vault id and key, uploads every record in batches of 200, then sets moved_to in the vault settings.
+#   Resumable: after any failure call it again (ServerMoveProgress.resumed; the server's copy must open to the
+#   same vault key). .invalid when the id belongs to another account on the server, or the server's copy with
+#   this id uses another key.
+# - Then let the CloudKit driver send the settings change (SyncEngine.status().pending reaches 0), stop the
+#   CloudKit driver for this vault, and call finishMoveToServer(entryId:): the entry becomes
+#   .server(url:accountId:) in place (same id, folder, name, order, tabs). Refused (.invalid) before the upload
+#   finished, and (.invalid, retryable, "Waiting for iCloud") while the settings change carrying moved_to
+#   hasn't reached iCloud. A new iCloud vault may be added afterwards.
+# - On launch, pendingMoves() lists iCloud entries whose upload finished but whose finish didn't run: let the
+#   CloudKit driver sync, then call finishMoveToServer. A crash part way through finishing is repaired by the
+#   next resume / sign-in (the entry ends up .server).
+# - Delete iCloud Copy: offer while HaloCore.hasIcloudCopy() is true (only on the device that moved it). Swift
+#   deletes the CloudKit zone after the typed confirmation, then calls HaloCore.forgetIcloudCopy().
+# - Another device: SyncEngine.movedTo() returns the server URL (readable while locked) once the settings
+#   record was merged: after an iCloud fetch while unlocked, or at the next unlock (the sync notice says so). From then on the engine sends and takes nothing from iCloud. Show "This
+#   vault moved to <server>. Sign in to keep using it.", sign in to that server, unlock the key pair, then
+#   account.convertMovedVault(entryId:): the entry becomes .server in place and is unlocked; its unsent local
+#   edits are pushed and merge as usual. .invalid if it didn't move to this account's server.
+# Invite links
+# - serverInviteInfo(url:token:) -> ServerInvite { username, server } (GET /invite/{token}); halo://server
+#   links carry url and user directly and need no call.
+# ServerStatus gains .error(message:) after review.
+# New HaloError kinds: signInFailed, throttled, serverUnreachable, signedOut, updateRequired, keyPairExists,
+# noKeyPair (switches over ErrorKind need these cases).
+# VaultKind gains .server(url:accountId:) (switches over VaultKind need it; `kind == .icloud` still compiles).
+# UI tests: `test-halo-server [--port N]` (crate halo-server-testserver; default 8787 or
+# HALO_TEST_SERVER_PORT), user ada / halo-test-password, a TOTP code from port N+1 (`nc 127.0.0.1 8788`).
+# Each code works once: read the port again for every sign-in (it waits up to 30 s for an unused code).
+# TOTP secret JBQWY3ZAORSXG5BAKRHVIUBANNSXSIJB.
+#
+# ServerAccount (protocol, then class):
+2277: public protocol ServerAccountProtocol: AnyObject, Sendable {
+2284:     func attachVault(vaultId: String) throws  -> VaultEntry
+2291:     func changePassphrase(old: String, new: String) throws
+2296:     func changePassword(current: String, new: String, totp: String) throws
+2301:     func createVault(name: String) throws  -> VaultEntry
+2303:     func info()  -> ServerAccountInfo
+2308:     func listVaults() throws  -> [ServerVaultInfo]
+2314:     func renameDevice(name: String) throws
+2322:     func resume(refreshToken: String, privateKey: Data?) throws
+2328:     func setListener(listener: ServerAccountListener?)
+2335:     func setupKeyPair(passphrase: String) throws  -> KeyPairSetup
+2344:     func signOut()  -> Bool
+2346:     func status()  -> ServerStatus
+2351:     func syncNow()
+2357:     func unlockKeyPair(passphrase: String) throws  -> KeyHandoff
+2362:     func unlockKeyPairWithRecovery(code: String) throws  -> KeyHandoff
+2368:     func unlockVault(entryId: String) throws  -> KeyHandoff
+2374:     func vaultStatus(entryId: String)  -> ServerStatus?
+2382:     func convertMovedVault(entryId: String) throws  -> VaultEntry
+2394:     func finishMoveToServer(entryId: String) throws  -> VaultEntry
+2403:     func moveVaultToServer(entryId: String) throws  -> ServerMoveProgress
+2409:     func pendingMoves()  -> [String]
+#
+2416: open class ServerAccount: ServerAccountProtocol, @unchecked Sendable {
+2474: open func attachVault(vaultId: String)throws  -> VaultEntry  {
+2489: open func changePassphrase(old: String, new: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+2502: open func changePassword(current: String, new: String, totp: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+2516: open func createVault(name: String)throws  -> VaultEntry  {
+2526: open func info() -> ServerAccountInfo  {
+2538: open func listVaults()throws  -> [ServerVaultInfo]  {
+2551: open func renameDevice(name: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+2566: open func resume(refreshToken: String, privateKey: Data?)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+2580: open func setListener(listener: ServerAccountListener?)  {try! rustCall() {
+2594: open func setupKeyPair(passphrase: String)throws  -> KeyPairSetup  {
+2611: open func signOut() -> Bool  {
+2620: open func status() -> ServerStatus  {
+2632: open func syncNow()  {try! rustCall() {
+2644: open func unlockKeyPair(passphrase: String)throws  -> KeyHandoff  {
+2657: open func unlockKeyPairWithRecovery(code: String)throws  -> KeyHandoff  {
+2671: open func unlockVault(entryId: String)throws  -> KeyHandoff  {
+2685: open func vaultStatus(entryId: String) -> ServerStatus?  {
+2701: open func convertMovedVault(entryId: String)throws  -> VaultEntry  {
+2721: open func finishMoveToServer(entryId: String)throws  -> VaultEntry  {
+2738: open func moveVaultToServer(entryId: String)throws  -> ServerMoveProgress  {
+2752: open func pendingMoves() -> [String]  {
+#
+# ServerAccountListener (foreign protocol; implement in Swift):
+2815: public protocol ServerAccountListener: AnyObject, Sendable {
+2821:     func saveRefreshToken(accountId: String, token: String)  -> Bool
+2826:     func statusChanged(accountId: String)
+2831:     func vaultStatusChanged(entryId: String)
+2837:     func vaultGone(entryId: String)
+#
+# VaultRegistry additions (existing class):
+4305:     func removeServerAccount(accountId: String) throws
+4307:     func serverAccount(accountId: String) throws  -> ServerAccount
+4312:     func serverAccounts() throws  -> [ServerAccount]
+4321:     func signInToServer(request: ServerSignIn) throws  -> ServerSignedIn
+4577: open func removeServerAccount(accountId: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+4586: open func serverAccount(accountId: String)throws  -> ServerAccount  {
+4599: open func serverAccounts()throws  -> [ServerAccount]  {
+4615: open func signInToServer(request: ServerSignIn)throws  -> ServerSignedIn  {
+#
+# HaloCore additions (existing class):
+1360:     func forgetIcloudCopy() throws
+1366:     func hasIcloudCopy() throws  -> Bool
+1954: open func forgetIcloudCopy()throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+1966: open func hasIcloudCopy()throws  -> Bool  {
+#
+# SyncEngine additions (existing class):
+3455:     func movedTo() throws  -> String?
+3715: open func movedTo()throws  -> String?  {
+#
+# Free function:
+11968: public func serverInviteInfo(url: String, token: String)throws  -> ServerInvite  {
+#
+# ServerAccountInfo (record):
+6570: public struct ServerAccountInfo: Equatable, Hashable {
+6574:     public var accountId: String
+6578:     public var url: String
+6579:     public var host: String
+6580:     public var username: String
+6581:     public var deviceId: String
+6585:     public var plainHttp: Bool
+6589:     public var keyPairUnlocked: Bool
+6593:     public var passphraseEveryDays: UInt32?
+6629: extension ServerAccountInfo: Sendable {}
+#
+# ServerSignIn (record):
+6902: public struct ServerSignIn: Equatable, Hashable {
+6906:     public var url: String
+6907:     public var username: String
+6908:     public var password: String
+6909:     public var totp: String
+6913:     public var deviceName: String
+6917:     public var platform: String
+6945: extension ServerSignIn: Sendable {}
+#
+# ServerSignedIn (record):
+6993: public struct ServerSignedIn {
+6994:     public var account: ServerAccount
+6998:     public var refreshToken: String
+7002:     public var hasKeyPair: Bool
+7024: extension ServerSignedIn: Sendable {}
+#
+# KeyPairSetup (record):
+5930: public struct KeyPairSetup: Equatable, Hashable {
+5934:     public var recoveryCode: String
+5938:     public var privateKey: KeyHandoff
+5959: extension KeyPairSetup: Sendable {}
+#
+# ServerVaultInfo (record):
+7066: public struct ServerVaultInfo: Equatable, Hashable {
+7067:     public var vaultId: String
+7068:     public var createdAt: Int64
+7072:     public var entryId: String?
+7091: extension ServerVaultInfo: Sendable {}
+#
+# ServerInvite (record):
+6766: public struct ServerInvite: Equatable, Hashable {
+6767:     public var username: String
+6768:     public var server: String
+6783: extension ServerInvite: Sendable {}
+#
+# ServerMoveProgress (record):
+6823: public struct ServerMoveProgress: Equatable, Hashable {
+6827:     public var uploaded: UInt32
+6831:     public var total: UInt32
+6835:     public var resumed: Bool
+6860: extension ServerMoveProgress: Sendable {}
+#
+# ServerStatus (enum):
+10177: public enum ServerStatus: Equatable, Hashable {
+10179:     case synced
+10180:     case syncing
+10184:     case offline(host: String
+10189:     case signedOut
+10193:     case updateRequired
+10198:     case error(message: String
+10208: extension ServerStatus: Sendable {}
+#
+# VaultKind (enum, changed: .server is new):
+10918: public enum VaultKind: Equatable, Hashable {
+10920:     case icloud
+10921:     case local
+10926:     case server(url: String, accountId: String
+10936: extension VaultKind: Sendable {}
+#
+# ErrorKind (enum, changed: the last seven cases are new):
+8071: public enum ErrorKind: Equatable, Hashable {
+8076:     case corruptHeader
+8077:     case wrongPassphrase
+8078:     case recoveryKeyTypo
+8079:     case recoveryKeyFormat
+8080:     case wrongVaultKey
+8081:     case weakPassphrase
+8082:     case weakKdf
+8083:     case locked
+8084:     case notFound
+8085:     case inUse
+8086:     case invalid
+8087:     case storage
+8088:     case corrupt
+8089:     case unexpected
+8093:     case noAddress
+8094:     case invalidKey
+8098:     case wrongKeyPassphrase
+8099:     case unsupportedKeyType
+8103:     case restoreIncomplete
+8107:     case signInFailed
+8111:     case throttled
+8115:     case serverUnreachable
+8119:     case signedOut
+8123:     case updateRequired
+8127:     case keyPairExists
+8131:     case noKeyPair
+8140: extension ErrorKind: Sendable {}
