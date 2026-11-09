@@ -678,6 +678,76 @@ impl SyncEngine {
     }
 }
 
+/// `sync_account` of a vault synced with a server: `server:<url>#<account id>`.
+#[allow(dead_code)] // Wired into ServerAccount by the next task.
+pub(crate) const SERVER_ACCOUNT_PREFIX: &str = "server:";
+
+#[allow(dead_code)] // Wired into ServerAccount by the next task.
+impl SyncEngine {
+    /// Switches the engine to a Halo server (spec 2026-11-08 §5.2, §5.4):
+    /// snapshots a vault that holds records, forgets every iCloud version
+    /// and the engine state, queues everything, and goes straight to
+    /// `Active`. The vault header is never uploaded. The driver's first pull
+    /// then drops whatever the server already holds unchanged from the queue.
+    pub(crate) fn enable_server(&self, label: &str) -> Result<(), HaloError> {
+        self.with(|inner, data_dir| {
+            let has_vault = local_header(&inner.phase).is_some();
+            let store = store_of(&mut inner.phase)?;
+            if has_vault && store.holds_rows().map_err(st)? {
+                presync_snapshot(store, data_dir)?;
+            }
+            reset(store, has_vault).map_err(st)?;
+            store.meta_remove(META_HEADER_DIRTY).map_err(st)?;
+            store
+                .meta_set(
+                    META_ACCOUNT,
+                    format!("{SERVER_ACCOUNT_PREFIX}{label}").as_bytes(),
+                )
+                .map_err(st)?;
+            set_phase(store, SyncPhase::Active).map_err(st)?;
+            Ok((
+                (),
+                Effects {
+                    outbox: true,
+                    status: true,
+                    change: None,
+                },
+            ))
+        })
+    }
+
+    /// The server lost changes it had acknowledged (it was restored from a
+    /// backup): starts over as [`Self::enable_server`] does (snapshot, every
+    /// version forgotten, everything queued), keeping the account label.
+    pub(crate) fn restart_server(&self) -> Result<(), HaloError> {
+        let account = self.with(|inner, _| {
+            let account = store_of(&mut inner.phase)?
+                .meta_get(META_ACCOUNT)
+                .map_err(st)?;
+            Ok((account, Effects::default()))
+        })?;
+        let label = account
+            .as_deref()
+            .and_then(|a| a.strip_prefix(SERVER_ACCOUNT_PREFIX.as_bytes()))
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .ok_or_else(|| HaloError::invalid("This vault doesn't sync with a server."))?;
+        self.enable_server(&label)
+    }
+
+    /// True once [`Self::enable_server`] ran (until sync is turned off).
+    pub(crate) fn is_server_mode(&self) -> Result<bool, HaloError> {
+        self.with(|inner, _| {
+            let store = store_of(&mut inner.phase)?;
+            let server = phase_of(store).map_err(st)? != SyncPhase::Off
+                && store
+                    .meta_get(META_ACCOUNT)
+                    .map_err(st)?
+                    .is_some_and(|a| a.starts_with(SERVER_ACCOUNT_PREFIX.as_bytes()));
+            Ok((server, Effects::default()))
+        })
+    }
+}
+
 #[uniffi::export]
 impl HaloCore {
     /// The sync engine for this core.

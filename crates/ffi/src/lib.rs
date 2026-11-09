@@ -17,6 +17,9 @@ mod pikvm;
 mod proxmox;
 mod rdp;
 mod registry;
+// Wired into ServerAccount by the next task.
+#[allow(dead_code)]
+mod server_vault;
 mod session;
 mod sync;
 #[cfg(test)]

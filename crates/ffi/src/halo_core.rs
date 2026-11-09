@@ -120,6 +120,9 @@ pub struct HaloCore {
     /// The certificate `list_proxmox_guests` last saw for each host and port;
     /// `trust_proxmox_certificate` pins only one of these.
     pub(crate) proxmox_seen: Mutex<HashMap<(String, u16), halo_session::CertInfo>>,
+    /// Told when the outbox may have new entries, for server vaults: the
+    /// Rust sync driver pushes them (Swift's listener may be set too).
+    pub(crate) server_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// The header changed while a slow header update was running; retryable.
@@ -203,6 +206,7 @@ impl HaloCore {
             data_dir: data_dir.to_path_buf(),
             sync_listener: Mutex::new(None),
             proxmox_seen: Mutex::new(HashMap::new()),
+            server_hook: Mutex::new(None),
         }))
     }
 
@@ -279,6 +283,14 @@ impl HaloCore {
         if let Some(listener) = listener {
             listener.outbox_changed();
         }
+        let hook = self
+            .server_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) fn vault_changed(&self) {
@@ -289,7 +301,7 @@ impl HaloCore {
         });
     }
 
-    fn locked_header(&self) -> Result<VaultHeader, HaloError> {
+    pub(crate) fn locked_header(&self) -> Result<VaultHeader, HaloError> {
         match &self.lock_inner()?.phase {
             Phase::Locked { store, header } => {
                 let bytes = store
@@ -311,7 +323,7 @@ impl HaloCore {
     }
 
     /// Installs a key already verified against `header` and loads the tree.
-    fn install(&self, header: &VaultHeader, key: VaultKey) -> Result<(), HaloError> {
+    pub(crate) fn install(&self, header: &VaultHeader, key: VaultKey) -> Result<(), HaloError> {
         {
             let mut inner = self.lock_inner()?;
             let (store, current) = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
@@ -376,7 +388,7 @@ impl HaloCore {
         Ok(())
     }
 
-    fn handoff_and_install(
+    pub(crate) fn handoff_and_install(
         &self,
         header: &VaultHeader,
         key: VaultKey,
@@ -717,6 +729,7 @@ impl HaloCore {
     pub fn unlock_with_passphrase(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
         let passphrase = Zeroizing::new(passphrase);
         let header = self.locked_header()?;
+        crate::server_vault::refuse_secret_unlock(&header)?;
         let result = header.unlock_with_passphrase(&passphrase);
         drop(passphrase);
         let key = result.map_err(from_header_unlock)?;
@@ -727,6 +740,7 @@ impl HaloCore {
     pub fn unlock_with_recovery(&self, code: String) -> Result<KeyHandoff, HaloError> {
         let code = Zeroizing::new(code);
         let header = self.locked_header()?;
+        crate::server_vault::refuse_secret_unlock(&header)?;
         let parsed = RecoveryKey::parse(&code);
         drop(code);
         let recovery = parsed.map_err(HaloError::from_vault)?;

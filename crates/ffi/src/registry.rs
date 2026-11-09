@@ -4,6 +4,8 @@
 //!
 //! ```text
 //! vaults.json                 { "version": 1, "vaults": [{ id, kind, name, order }] }
+//!                             (version 2 once a server vault is listed: older
+//!                             Halos then say "from a newer version" instead of failing)
 //! vaults/<entry id>/          halo.sqlite (+ -wal, -shm), snapshots/, halo.pre-vN.bak
 //! ```
 //!
@@ -40,18 +42,34 @@ use crate::halo_core::{HaloCore, VaultState};
 const REGISTRY_FILE: &str = "vaults.json";
 const VAULTS_DIR: &str = "vaults";
 const DB_FILE: &str = "halo.sqlite";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+/// Written while no server vault is listed, so older versions keep reading the file.
+const FORMAT_VERSION_LOCAL: u32 = 1;
 const DEFAULT_NAME: &str = "Halo";
 /// The entry id for an old install whose database or header can't be read, when
 /// no half-finished move names a folder. Fixed, so a crashed move resumes into
 /// the same folder. Its bytes spell "halo" and "legacy".
 const LEGACY_VAULT_ID: Uuid = Uuid::from_u128(0x6861_6c6f_0000_4000_8000_6c65_6761_6379);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+/// Where a vault syncs. In `vaults.json`: `"icloud"`, `"local"`, or
+/// `{ "server": { "url": ..., "account_id": ... } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
 pub enum VaultKind {
     Icloud,
     Local,
+    /// Synced with a Halo server. `url` is the normalized server URL;
+    /// `account_id` names the signed-in account (the server's user id).
+    Server {
+        url: String,
+        account_id: String,
+    },
+}
+
+impl VaultKind {
+    pub(crate) fn is_server(&self) -> bool {
+        matches!(self, VaultKind::Server { .. })
+    }
 }
 
 /// What `move_nodes` did once the copy was written.
@@ -129,8 +147,13 @@ fn registry_path(root: &Path) -> PathBuf {
 
 /// Writes `vaults.json` atomically: temp file, fsync, rename, fsync of the folder.
 fn write_registry(root: &Path, entries: &[VaultEntry]) -> Result<(), HaloError> {
+    let version = if entries.iter().any(|e| e.kind.is_server()) {
+        FORMAT_VERSION
+    } else {
+        FORMAT_VERSION_LOCAL
+    };
     let file = RegistryFile {
-        version: FORMAT_VERSION,
+        version,
         vaults: entries.to_vec(),
     };
     let bytes = serde_json::to_vec_pretty(&file).map_err(|_| corrupt_registry())?;
@@ -457,6 +480,110 @@ impl VaultRegistry {
             let _ = fs::remove_dir_all(&dir);
         }
         result
+    }
+}
+
+// --- server vaults (spec 2026-11-08 §5) ------------------------------------
+
+// Wired into ServerAccount by the next task.
+#[allow(dead_code)]
+impl VaultRegistry {
+    /// The entry with `id`.
+    pub(crate) fn entry(&self, id: &str) -> Result<VaultEntry, HaloError> {
+        self.state()?
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(HaloError::not_found)
+    }
+
+    /// The registered entry whose vault (header id, or entry id before the
+    /// vault exists) is `vault_id`.
+    pub(crate) fn entry_for_vault(&self, vault_id: Uuid) -> Result<Option<VaultEntry>, HaloError> {
+        let mut state = self.state()?;
+        let found = self
+            .header_ids(&mut state)
+            .into_iter()
+            .find(|(_, header)| *header == vault_id)
+            .map(|(id, _)| id);
+        Ok(found.and_then(|id| state.entries.iter().find(|e| e.id == id).cloned()))
+    }
+
+    /// Registers a server vault and its (empty) folder. The entry id is the
+    /// vault id unless that folder name is taken.
+    pub(crate) fn add_server_entry(
+        &self,
+        vault_id: Uuid,
+        url: &str,
+        account_id: &str,
+        name: &str,
+    ) -> Result<VaultEntry, HaloError> {
+        let name = clean_name(name).unwrap_or_else(|_| DEFAULT_NAME.to_owned());
+        let mut state = self.state()?;
+        let id = if state.entries.iter().any(|e| e.id == vault_id.to_string())
+            || vault_dir(&self.root, &vault_id.to_string()).exists()
+        {
+            Uuid::new_v4()
+        } else {
+            vault_id
+        }
+        .to_string();
+        let dir = vault_dir(&self.root, &id);
+        fs::create_dir_all(&dir).map_err(HaloError::io)?;
+        let kind = VaultKind::Server {
+            url: url.to_owned(),
+            account_id: account_id.to_owned(),
+        };
+        match self.push_entry(&mut state, id.clone(), kind, name) {
+            Ok(entry) => Ok(entry),
+            Err(e) => {
+                state.cores.remove(&id);
+                let _ = fs::remove_dir_all(&dir);
+                Err(e)
+            }
+        }
+    }
+
+    /// Switches an entry to a server vault in place (same id, folder, name
+    /// and position), for Move to Server and for converting a moved vault.
+    pub(crate) fn switch_to_server(
+        &self,
+        id: &str,
+        url: &str,
+        account_id: &str,
+    ) -> Result<VaultEntry, HaloError> {
+        let mut state = self.state()?;
+        let mut next = state.entries.clone();
+        let entry = next
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(HaloError::not_found)?;
+        entry.kind = VaultKind::Server {
+            url: url.to_owned(),
+            account_id: account_id.to_owned(),
+        };
+        let switched = entry.clone();
+        self.save(&mut state, next)?;
+        Ok(switched)
+    }
+
+    /// Entries of one server account.
+    pub(crate) fn server_entries(&self, account_id: &str) -> Vec<VaultEntry> {
+        self.vaults()
+            .into_iter()
+            .filter(
+                |e| matches!(&e.kind, VaultKind::Server { account_id: a, .. } if a == account_id),
+            )
+            .collect()
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn kdf(&self) -> KdfParams {
+        self.kdf
     }
 }
 
@@ -1808,5 +1935,75 @@ mod tests {
             ErrorKind::Invalid
         );
         assert!(p.to.children(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_files_read_unchanged_and_server_entries_bump_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = r#"{"version":1,"vaults":[{"id":"6b0d4b7e-5d1c-4c47-9a39-6f3d1e1f0a01","kind":"icloud","name":"Home","order":0},{"id":"6b0d4b7e-5d1c-4c47-9a39-6f3d1e1f0a02","kind":"local","name":"Work","order":1}]}"#;
+        std::fs::write(dir.path().join(REGISTRY_FILE), old).unwrap();
+        let reg = open(dir.path());
+        let kinds: Vec<VaultKind> = reg.vaults().into_iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [VaultKind::Icloud, VaultKind::Local]);
+        reg.rename(
+            "6b0d4b7e-5d1c-4c47-9a39-6f3d1e1f0a02".into(),
+            "Work 2".into(),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.path().join(REGISTRY_FILE)).unwrap();
+        assert!(text.contains("\"version\": 1"), "{text}");
+
+        let vault = Uuid::new_v4();
+        let entry = reg
+            .add_server_entry(vault, "https://halo.example", "acct-1", "Team")
+            .unwrap();
+        assert_eq!(entry.id, vault.to_string());
+        assert!(vault_dir(dir.path(), &entry.id).is_dir());
+        let text = std::fs::read_to_string(dir.path().join(REGISTRY_FILE)).unwrap();
+        assert!(text.contains("\"version\": 2"), "{text}");
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            file["vaults"][2]["kind"],
+            serde_json::json!({ "server": { "url": "https://halo.example", "account_id": "acct-1" } })
+        );
+        let reopened = open(dir.path());
+        assert_eq!(reopened.vaults()[2].kind, entry.kind);
+        assert_eq!(reopened.server_entries("acct-1"), vec![entry.clone()]);
+        assert!(reopened.server_entries("other").is_empty());
+        // The same vault id again gets a fresh folder.
+        let second = reopened
+            .add_server_entry(vault, "https://halo.example", "acct-1", "")
+            .unwrap();
+        assert_ne!(second.id, entry.id);
+        assert_eq!(second.name, DEFAULT_NAME);
+    }
+
+    #[test]
+    fn an_entry_switches_to_server_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(dir.path());
+        let local = reg.create_local("First".into()).unwrap();
+        let cloud = reg.add_icloud().unwrap();
+        let core = reg.core(cloud.id.clone()).unwrap();
+        core.create_vault("pw".into()).unwrap();
+        let vault_id = core.header_vault_id().unwrap();
+        let switched = reg
+            .switch_to_server(&cloud.id, "https://h.example", "acct")
+            .unwrap();
+        assert_eq!((switched.id.clone(), switched.order), (cloud.id.clone(), 1));
+        assert!(switched.kind.is_server());
+        assert!(Arc::ptr_eq(&reg.core(cloud.id.clone()).unwrap(), &core));
+        assert_eq!(
+            reg.entry_for_vault(vault_id).unwrap(),
+            Some(switched.clone())
+        );
+        assert_eq!(reg.entry(&local.id).unwrap().kind, VaultKind::Local);
+        assert!(reg.entry_for_vault(Uuid::new_v4()).unwrap().is_none());
+        // A second iCloud vault may be added once the first moved away.
+        assert!(reg.add_icloud().is_ok());
+        assert_eq!(
+            kind(reg.switch_to_server("nope", "u", "a")),
+            ErrorKind::NotFound
+        );
     }
 }
