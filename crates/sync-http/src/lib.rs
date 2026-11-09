@@ -6,11 +6,17 @@
 
 mod api;
 mod auth;
+mod engine;
 mod error;
+mod loops;
 mod transport;
 mod url;
 
 pub use api::{ApiClient, REQUEST_TIMEOUT};
 pub use auth::{RefreshTiming, Session, TokenSink};
+pub use engine::{
+    seq_to_version, version_to_seq, Engine, EngineError, Incoming, Outgoing, ServerState,
+};
 pub use error::ClientError;
+pub use loops::{pull, push, PullReport, PushReport, SyncError};
 pub use url::{ServerUrl, UrlError};
