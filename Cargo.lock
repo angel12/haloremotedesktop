@@ -1742,6 +1742,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-server-auth"
+version = "0.1.0"
+dependencies = [
+ "argon2 0.5.3",
+ "data-encoding",
+ "hmac 0.12.1",
+ "rand 0.8.8",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "halo-session"
 version = "0.1.0"
 dependencies = [

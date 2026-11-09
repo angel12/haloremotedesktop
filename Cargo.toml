@@ -22,6 +22,7 @@ members = [
     "crates/session",
     "crates/ffi",
     "crates/server-api",
+    "crates/server-auth",
 ]
 
 [workspace.package]
@@ -51,6 +52,7 @@ halo-proxmox-testserver = { path = "crates/proxmox-testserver" }
 halo-pikvm-testserver = { path = "crates/pikvm-testserver" }
 halo-session = { path = "crates/session" }
 halo-server-api = { path = "crates/server-api" }
+halo-server-auth = { path = "crates/server-auth" }
 uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -64,6 +66,8 @@ data-encoding = "2"
 unicode-normalization = "0.1"
 sha2 = "0.10"
 hkdf = "0.12"
+hmac = "0.12"
+sha1 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled", "backup", "uuid"] }
 proptest = "1"
 tempfile = "3"
