@@ -1,6 +1,6 @@
 //! An in-process server for tests (feature `test-support`): a temp data
 //! directory, cheap password hashing, a [`ManualClock`], and a real TCP
-//! listener on `127.0.0.1:0`.
+//! listener on `127.0.0.1:0`, serving the API and the web admin.
 //!
 //! ```ignore
 //! let server = TestServer::start().await;
@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::api::stream::PING_INTERVAL;
 use crate::state::ServerParts;
-use crate::{api, serve, store, AppState, Config, DataDir, Db, ManualClock, StoreError};
+use crate::{api, serve, store, web, AppState, Config, DataDir, Db, ManualClock, StoreError};
 
 /// Where [`TestServer`]'s clock starts (2023-11-14).
 pub const TEST_EPOCH: i64 = 1_700_000_000;
@@ -75,7 +75,7 @@ impl TestServer {
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (tx, rx) = oneshot::channel();
-        let app = api::app(state.clone());
+        let app = api::app_with(state.clone(), web::router());
         let task = tokio::spawn(serve::serve_on(listener, app, async {
             let _ = rx.await;
         }));

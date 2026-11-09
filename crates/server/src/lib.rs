@@ -1,8 +1,7 @@
 //! The Halo vault server (`halo-server`): `/api/v1`, SQLite storage and
 //! migrations, token issuing, the WebSocket hub, backups and the CLI.
 //!
-//! The web admin (plan S2) builds on the store and service functions here
-//! and mounts its routes with [`app_with`].
+//! The web admin ([`web`]) is mounted next to the API with [`app_with`].
 #![forbid(unsafe_code)]
 
 pub mod admin;
@@ -21,6 +20,7 @@ pub mod store;
 #[cfg(feature = "test-support")]
 pub mod testing;
 pub mod tls;
+pub mod web;
 
 pub use api::{app, app_with};
 pub use clock::{Clock, ManualClock, SystemClock};

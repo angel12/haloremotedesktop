@@ -84,6 +84,14 @@ pub fn delete_admin_session(conn: &Connection, hash: &TokenHash) -> Result<bool,
     )? == 1)
 }
 
+/// Deletes sessions past their absolute or idle expiry; returns how many.
+pub fn purge_expired_admin_sessions(conn: &Connection, now: i64) -> Result<usize, StoreError> {
+    Ok(conn.execute(
+        "DELETE FROM admin_sessions WHERE expires_at <= ?1 OR idle_at <= ?1",
+        [now],
+    )?)
+}
+
 pub fn delete_admin_sessions_for(conn: &Connection, user_id: Uuid) -> Result<usize, StoreError> {
     Ok(conn.execute("DELETE FROM admin_sessions WHERE user_id = ?1", [user_id])?)
 }
@@ -120,5 +128,24 @@ mod tests {
         create_admin_session(&conn, &hash, &session).unwrap();
         assert_eq!(delete_admin_sessions_for(&conn, admin.id).unwrap(), 1);
         assert!(get_admin_session(&conn, &hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_sessions_are_purged() {
+        let conn = test_conn();
+        let admin = create_user(&conn, "root", true, 0).unwrap();
+        let session = |expires_at, idle_at| AdminSession {
+            user_id: admin.id,
+            csrf: "c".into(),
+            expires_at,
+            idle_at,
+        };
+        create_admin_session(&conn, &hash_token("live"), &session(200, 150)).unwrap();
+        create_admin_session(&conn, &hash_token("idle"), &session(200, 100)).unwrap();
+        create_admin_session(&conn, &hash_token("old"), &session(100, 90)).unwrap();
+        assert_eq!(purge_expired_admin_sessions(&conn, 100).unwrap(), 2);
+        assert!(get_admin_session(&conn, &hash_token("live"))
+            .unwrap()
+            .is_some());
     }
 }

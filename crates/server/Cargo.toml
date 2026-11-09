@@ -29,6 +29,9 @@ tracing-subscriber.workspace = true
 chrono.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-rustls.workspace = true
+askama.workspace = true
+qrcode.workspace = true
+serde_urlencoded.workspace = true
 tempfile = { workspace = true, optional = true }
 
 [features]

@@ -1,6 +1,8 @@
 //! Helpers shared by the API tests.
 #![allow(dead_code)]
 
+pub mod browser;
+
 use halo_server::testing::{TestServer, TestUser};
 use halo_server_api::{ApiError, DeviceInfo, ErrorCode, SignInRequest, SignInResponse};
 use reqwest::{Client, Response, StatusCode};

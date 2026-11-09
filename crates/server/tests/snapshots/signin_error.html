@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sign in · Halo</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+</head>
+<body>
+<main class="narrow">
+<p class="brand"><strong>Halo</strong></p>
+
+<h1>Sign in</h1>
+<div class="error" role="alert">Wrong username, password or code.</div>
+<form method="post" action="/admin/signin" class="card">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<label for="username">Username</label>
+<input id="username" name="username" type="text" value="root&#60;script&#62;" autocomplete="username" autocapitalize="none" required autofocus>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<label for="code">Authenticator code</label>
+<input id="code" name="code" type="text" inputmode="numeric" pattern="[0-9 ]*" autocomplete="one-time-code" required>
+<button type="submit">Sign in</button>
+</form>
+
+</main>
+</body>
+</html>

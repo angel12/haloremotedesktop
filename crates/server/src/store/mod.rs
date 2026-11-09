@@ -17,7 +17,7 @@ mod vaults;
 
 pub use admin_sessions::{
     create_admin_session, delete_admin_session, delete_admin_sessions_for, get_admin_session,
-    touch_admin_session, AdminSession,
+    purge_expired_admin_sessions, touch_admin_session, AdminSession,
 };
 pub use devices::{
     access_token_owner, create_access_token, create_device, device_by_refresh,

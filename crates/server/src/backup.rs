@@ -184,7 +184,8 @@ fn until_next(hour: u8) -> Duration {
     (at - now).to_std().unwrap_or(Duration::from_secs(60))
 }
 
-/// Runs forever: a backup every night at `backup_hour`, keeping `backup_keep`.
+/// Runs forever: every night at `backup_hour`, removes expired admin
+/// sessions and writes a backup, keeping `backup_keep`.
 pub async fn nightly(state: AppState) {
     let (hour, keep) = (
         state.config().backup_hour,
@@ -192,6 +193,11 @@ pub async fn nightly(state: AppState) {
     );
     loop {
         tokio::time::sleep(until_next(hour)).await;
+        match crate::web::session::sweep_expired_sessions(&state).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(sessions = n, "expired admin sessions removed"),
+            Err(e) => tracing::error!("removing expired admin sessions failed: {e}"),
+        }
         let (db, dir, now) = (
             state.db().clone(),
             state.data_dir().backups_dir(),
