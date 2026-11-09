@@ -1415,6 +1415,92 @@ mod tests {
             .unwrap();
     }
 
+    /// Leftovers review: a server vault's backup, added with Add Backup, is a
+    /// plain Local vault with sync off: no "resume sync", no server account,
+    /// grant or move state. The live vault keeps all of it.
+    #[test]
+    fn a_server_vaults_backup_has_sync_off() {
+        use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
+        use crate::sync::SyncPhase;
+        use halo_core_store::sync_keys;
+
+        fn meta(core: &HaloCore, key: &str) -> Option<Vec<u8>> {
+            core.with_vault_store(|store| store.meta_get(key).map_err(HaloError::from_store))
+                .unwrap()
+                .flatten()
+        }
+
+        let src = tempfile::tempdir().unwrap();
+        let core = HaloCore::open_with_kdf(src.path(), KDF).unwrap();
+        let vault_id = Uuid::new_v4();
+        core.create_server_vault(
+            vault_id,
+            halo_core_vault::VaultKey::generate(),
+            b"sealed grant",
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        add_credential(&core, "On the server");
+        core.clone()
+            .sync()
+            .enable_server("https://halo.test#account")
+            .unwrap();
+        for (key, value) in [
+            ("server_move", &b"{}"[..]),
+            ("server_icloud_copy", b"1"),
+            (sync_keys::NOTICE, b"a server notice"),
+        ] {
+            let mut inner = core.lock_inner().unwrap();
+            let crate::halo_core::Phase::Unlocked { repo, .. } = &mut inner.phase else {
+                panic!("expected an unlocked vault");
+            };
+            repo.store_mut().meta_set(key, value).unwrap();
+        }
+        let live_status = core.clone().sync().status().unwrap();
+        assert_eq!(live_status.phase, SyncPhase::Active);
+        let backup = src.path().join("server.halobackup");
+        core.export_backup_with_passphrase(backup.to_str().unwrap().into(), "backup pw".into())
+            .unwrap();
+
+        // The live vault is unchanged.
+        assert_eq!(core.clone().sync().status().unwrap(), live_status);
+        assert!(core.clone().sync().is_server_mode().unwrap());
+        assert!(meta(&core, META_SERVER_GRANT).is_some());
+        drop(core);
+
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(dir.path());
+        let BackupAdd::Added { entry } = reg
+            .add_from_backup(backup.to_str().unwrap().into())
+            .unwrap()
+        else {
+            panic!("expected Added");
+        };
+        assert_eq!(entry.kind, VaultKind::Local);
+        let restored = reg.core(entry.id).unwrap();
+        let status = restored.clone().sync().status().unwrap();
+        assert_eq!(status.phase, SyncPhase::Off);
+        assert_eq!(status.account, None);
+        assert_eq!(status.notice, None);
+        assert!(!restored.clone().sync().is_server_mode().unwrap());
+        for key in [
+            META_SERVER_GRANT,
+            META_SERVER_USER,
+            "server_move",
+            "server_icloud_copy",
+            sync_keys::ACCOUNT,
+            sync_keys::NOTICE,
+        ] {
+            assert_eq!(meta(&restored, key), None, "{key}");
+        }
+        restored.unlock_with_passphrase("backup pw".into()).unwrap();
+        assert_eq!(restored.credentials().unwrap()[0].name, "On the server");
+        assert_eq!(
+            restored.clone().sync().status().unwrap().phase,
+            SyncPhase::Off
+        );
+    }
+
     #[test]
     fn remove_closes_sessions_and_deletes_data() {
         use halo_session::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};

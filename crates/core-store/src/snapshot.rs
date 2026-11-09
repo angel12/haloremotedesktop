@@ -27,16 +27,25 @@ impl Store {
     /// `<path>.partial` first and is renamed into place, so a failure never
     /// damages an existing file at `path`.
     pub fn copy_to(&self, path: &Path) -> Result<(), StoreError> {
-        self.copy_to_with(path, None)
+        self.copy_to_with(path, &[])
     }
 
-    /// Like [`Self::copy_to`], with the copy's vault header replaced by
-    /// `header` before the copy appears at `path`. This store is unchanged.
-    pub fn copy_to_with_header(&self, path: &Path, header: &[u8]) -> Result<(), StoreError> {
-        self.copy_to_with(path, Some(header))
+    /// Like [`Self::copy_to`], with the copy's `meta` changed before it
+    /// appears at `path`: each `(key, Some(value))` is set, each
+    /// `(key, None)` removed. This store is unchanged.
+    pub fn copy_to_with_meta(
+        &self,
+        path: &Path,
+        changes: &[(&str, Option<&[u8]>)],
+    ) -> Result<(), StoreError> {
+        self.copy_to_with(path, changes)
     }
 
-    fn copy_to_with(&self, path: &Path, header: Option<&[u8]>) -> Result<(), StoreError> {
+    fn copy_to_with(
+        &self,
+        path: &Path,
+        changes: &[(&str, Option<&[u8]>)],
+    ) -> Result<(), StoreError> {
         let mut name = path
             .file_name()
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?
@@ -45,13 +54,20 @@ impl Store {
         let tmp = path.with_file_name(name);
         let result = (|| -> Result<(), StoreError> {
             self.conn.backup(DatabaseName::Main, &tmp, None)?;
-            if let Some(header) = header {
-                let copy = Connection::open(&tmp)?;
-                copy.execute(
-                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    rusqlite::params![META_HEADER, header],
-                )?;
+            if !changes.is_empty() {
+                let mut copy = Connection::open(&tmp)?;
+                let tx = copy.transaction()?;
+                for (key, value) in changes {
+                    match value {
+                        Some(value) => tx.execute(
+                            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            rusqlite::params![key, value],
+                        )?,
+                        None => tx.execute("DELETE FROM meta WHERE key = ?1", [key])?,
+                    };
+                }
+                tx.commit()?;
                 copy.close().map_err(|(_, e)| e)?;
             }
             fs::File::open(&tmp)?.sync_all()?;
@@ -362,18 +378,31 @@ mod tests {
     }
 
     #[test]
-    fn copy_to_with_header_replaces_only_the_copys_header() {
+    fn copy_to_with_meta_changes_only_the_copys_meta() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(&dir.path().join("a.sqlite")).unwrap();
         s.meta_set(META_HEADER, b"hdr").unwrap();
+        s.meta_set("gone", b"x").unwrap();
         let r = row();
         s.put_local(&r, 1).unwrap();
         let out = dir.path().join("copy.sqlite");
-        s.copy_to_with_header(&out, b"new").unwrap();
+        s.copy_to_with_meta(
+            &out,
+            &[
+                (META_HEADER, Some(b"new")),
+                ("gone", None),
+                ("absent", None),
+                ("added", Some(b"y")),
+            ],
+        )
+        .unwrap();
         assert_eq!(s.meta_get(META_HEADER).unwrap(), Some(b"hdr".to_vec()));
+        assert_eq!(s.meta_get("gone").unwrap(), Some(b"x".to_vec()));
         let c = Store::open(&out).unwrap();
         assert_eq!(c.get(r.id).unwrap(), Some(r));
         assert_eq!(c.meta_get(META_HEADER).unwrap(), Some(b"new".to_vec()));
+        assert_eq!(c.meta_get("gone").unwrap(), None);
+        assert_eq!(c.meta_get("added").unwrap(), Some(b"y".to_vec()));
         assert!(!dir.path().join("copy.sqlite.partial").exists());
         check_backup(&out).unwrap();
     }

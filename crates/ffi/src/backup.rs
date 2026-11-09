@@ -14,12 +14,17 @@
 
 use std::path::{Path, PathBuf};
 
-use halo_core_store::{check_backup, list_snapshots, prune_daily_snapshots, snapshot_stamp};
+use halo_core_store::{
+    check_backup, list_snapshots, prune_daily_snapshots, snapshot_stamp, sync_keys,
+};
 use halo_core_vault::VaultHeader;
 use zeroize::Zeroizing;
 
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{now_ms, HaloCore, Phase, META_HEADER};
+use crate::server_move::META_ICLOUD_COPY;
+use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
+use crate::sync::{META_MOVED_TO, META_SERVER_MOVE};
 
 const KEEP_SNAPSHOTS: usize = 7;
 pub(crate) const SNAPSHOT_SUFFIX: &str = ".sqlite";
@@ -127,6 +132,25 @@ fn stored_header(store: &halo_core_store::Store) -> Result<VaultHeader, HaloErro
         .ok_or_else(|| HaloError::invalid("There is no vault to back up yet."))?;
     VaultHeader::from_json(&bytes).map_err(HaloError::from_vault)
 }
+
+/// `meta` a server vault's backup leaves out (with its sync phase set to
+/// off): the server account, its sync and engine state, the cached grant and
+/// any Move to Server progress. Added with Add Backup, the copy then doesn't
+/// offer to resume syncing.
+const SERVER_ONLY_META: &[&str] = &[
+    sync_keys::ACCOUNT,
+    sync_keys::ENGINE_STATE,
+    sync_keys::REMOTE_HEADER,
+    sync_keys::REMOTE_HEADER_VERSION,
+    sync_keys::HEADER_VERSION,
+    sync_keys::HEADER_DIRTY,
+    sync_keys::NOTICE,
+    META_SERVER_GRANT,
+    META_SERVER_USER,
+    META_SERVER_MOVE,
+    META_MOVED_TO,
+    META_ICLOUD_COPY,
+];
 
 fn needs_passphrase() -> HaloError {
     HaloError::invalid("Choose a passphrase for this backup: this vault has none of its own.")
@@ -254,8 +278,9 @@ impl HaloCore {
 
     /// Exports a vault that [`Self::backup_needs_passphrase`]: the copy's
     /// header also wraps the vault key under `passphrase` and a new Recovery
-    /// Key, which is returned (shown once). The vault must be unlocked; its
-    /// own header is unchanged. Slow (key derivation).
+    /// Key, which is returned (shown once), and the copy has sync off and no
+    /// server state (`SERVER_ONLY_META`), so it is a plain Local vault. The
+    /// vault must be unlocked; it is unchanged. Slow (key derivation).
     pub fn export_backup_with_passphrase(
         &self,
         path: String,
@@ -294,8 +319,13 @@ impl HaloCore {
             if stored_header(store)? != header {
                 return Err(HaloError::invalid("The vault changed. Export it again."));
             }
+            let mut changes: Vec<(&str, Option<&[u8]>)> = vec![
+                (META_HEADER, Some(&json)),
+                (sync_keys::PHASE, Some(sync_keys::PHASE_OFF)),
+            ];
+            changes.extend(SERVER_ONLY_META.iter().map(|key| (*key, None)));
             store
-                .copy_to_with_header(Path::new(&path), &json)
+                .copy_to_with_meta(Path::new(&path), &changes)
                 .map_err(HaloError::from_store)
         })?
         .ok_or_else(|| HaloError::invalid("There is no vault to back up yet."))?;

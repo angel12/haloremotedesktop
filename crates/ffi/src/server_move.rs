@@ -36,7 +36,7 @@ use crate::server_account::{from_client, ServerAccount};
 use crate::sync::{META_MOVED_TO, META_SERVER_MOVE};
 
 /// Set on the device that moved the vault, until "Delete iCloud Copy".
-const META_ICLOUD_COPY: &str = "server_icloud_copy";
+pub(crate) const META_ICLOUD_COPY: &str = "server_icloud_copy";
 /// Envelopes per upload request stay well under the server's 16 MiB.
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
