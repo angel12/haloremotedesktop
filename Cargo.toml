@@ -98,6 +98,9 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 askama = { version = "0.16", default-features = false, features = ["derive", "std", "urlencode"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 serde_urlencoded = "0.7"
+# Already linked into halo-ffi (ironrdp, russh); random bytes come from rand 0.8.
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 
 # Start with focused safety checks; expand documentation lints as APIs are documented.
 # Keep warnings-as-errors in CI, so compiler updates do not break downstream users.

@@ -58,7 +58,7 @@ impl KdfParams {
     }
 
     /// Rejects parameters that are invalid or weaker than [`Self::MIN_CREATE`].
-    fn check_create(&self) -> Result<(), VaultError> {
+    pub(crate) fn check_create(&self) -> Result<(), VaultError> {
         self.validate()?;
         let min = Self::MIN_CREATE;
         if self.is_test_params()
@@ -110,7 +110,7 @@ pub struct NewVault {
     pub recovery_key: RecoveryKey,
 }
 
-fn random_salt() -> [u8; 16] {
+pub(crate) fn random_salt() -> [u8; 16] {
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
     salt
@@ -118,14 +118,14 @@ fn random_salt() -> [u8; 16] {
 
 /// NFC-normalizes a passphrase so visually identical input from different
 /// keyboards or platforms derives the same key.
-fn normalize(passphrase: &str) -> Zeroizing<String> {
+pub(crate) fn normalize(passphrase: &str) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::with_capacity(passphrase.len()));
     out.extend(passphrase.nfc());
     out
 }
 
 /// Normalizes a passphrase that is about to be set, rejecting an empty one.
-fn normalize_new(passphrase: &str) -> Result<Zeroizing<String>, VaultError> {
+pub(crate) fn normalize_new(passphrase: &str) -> Result<Zeroizing<String>, VaultError> {
     let normalized = normalize(passphrase);
     if normalized.is_empty() {
         Err(VaultError::EmptyPassphrase)
@@ -134,7 +134,11 @@ fn normalize_new(passphrase: &str) -> Result<Zeroizing<String>, VaultError> {
     }
 }
 
-fn derive_kek(secret: &[u8], salt: &[u8; 16], kdf: KdfParams) -> Result<VaultKey, VaultError> {
+pub(crate) fn derive_kek(
+    secret: &[u8],
+    salt: &[u8; 16],
+    kdf: KdfParams,
+) -> Result<VaultKey, VaultError> {
     kdf.validate()?;
     let params = Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
         .map_err(|e| VaultError::Kdf(e.to_string()))?;
@@ -211,6 +215,33 @@ pub fn create_vault_with_id(
 }
 
 impl VaultHeader {
+    /// A device-local header for a server vault (spec 2026-11-08 §5.2): no
+    /// passphrase or Recovery Key wraps, because the vault key comes from the
+    /// user's grant. It keeps the key check, so a key opened from a grant is
+    /// verified like a saved one before the vault unlocks. Never synced.
+    pub fn for_server_vault(vault_id: Uuid, key: &VaultKey) -> Result<VaultHeader, VaultError> {
+        let mut header = VaultHeader {
+            version: HEADER_VERSION,
+            vault_id,
+            key_id: FIRST_KEY_ID,
+            passphrase_kdf: KdfParams::DEFAULT,
+            recovery_kdf: KdfParams::DEFAULT,
+            passphrase_salt: [0; 16],
+            recovery_salt: [0; 16],
+            wrapped_by_passphrase: Vec::new(),
+            wrapped_by_recovery: Vec::new(),
+            key_check: Vec::new(),
+        };
+        header.seal_check(key)?;
+        Ok(header)
+    }
+
+    /// False for [`Self::for_server_vault`] headers: no passphrase or Recovery
+    /// Key opens them.
+    pub fn has_secret_wraps(&self) -> bool {
+        !self.wrapped_by_passphrase.is_empty() || !self.wrapped_by_recovery.is_empty()
+    }
+
     /// SHA-256 over every field except `key_check`, in a fixed order with length prefixes.
     fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -389,6 +420,23 @@ mod tests {
     use super::*;
 
     const KDF: KdfParams = KdfParams::INSECURE_FOR_TESTS;
+
+    #[test]
+    fn server_vault_headers_only_check_the_key() {
+        let id = Uuid::new_v4();
+        let key = VaultKey::generate();
+        let header = VaultHeader::for_server_vault(id, &key).unwrap();
+        assert!(!header.has_secret_wraps());
+        assert!(header.verify_key(&key).is_ok());
+        assert_eq!(
+            header.verify_key(&VaultKey::generate()).unwrap_err(),
+            VaultError::WrongVaultKey
+        );
+        assert!(header.unlock_with_passphrase("anything").is_err());
+        let back = VaultHeader::from_json(&header.to_json()).unwrap();
+        assert_eq!(back, header);
+        assert!(create_vault("pw", KDF).unwrap().header.has_secret_wraps());
+    }
 
     #[test]
     fn create_rejects_kdf_below_minimum() {
