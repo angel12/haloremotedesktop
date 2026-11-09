@@ -116,16 +116,19 @@ docker compose run --rm halo restore /data/backups/halo-20261108-030000.db
 docker compose start halo
 ```
 
-`restore` checks the file, copies it over `/data/halo.db` (removing the old `halo.db-wal` and
-`halo.db-shm`) and gives the restored data a new *store epoch*. Every app that syncs with the server
+`restore` checks the file, copies it over `/data/halo.db` (first folding the old `halo.db-wal` into
+the database, then removing it and `halo.db-shm`) and gives the restored data a new *store epoch*. Every app that syncs with the server
 notices the new epoch, pulls everything again and sends back what the backup lacks, so changes made
 after the backup aren't lost as long as some device still has them. Don't copy a backup over
 `halo.db` by hand: the epoch wouldn't change, and devices that had seen changes past the backup
 could miss some of them for good.
 
-`restore` refuses to run while a server answers on this container's port; still, always stop the
-`halo` service first, as above (`docker compose run` starts a separate container that can't see
-it). To restore a backup kept outside the volume, mount it into the container for the run, e.g.
+`restore` refuses to run while a server answers on this container's port, and while anything else
+has `halo.db` open, a server in another container sharing the volume included ("A Halo server is
+still using the database. Stop it first (docker compose stop halo), then run restore again."); it
+then changes nothing. The second check relies on SQLite's file locks, which work between containers
+on one Docker host but not over every network file system. Still, always stop the `halo` service
+first, as above: the checks are a safety net, not the procedure. To restore a backup kept outside the volume, mount it into the container for the run, e.g.
 `docker compose run --rm -v "$PWD/halo-20261108-030000.db:/restore.db:ro" halo restore /restore.db`;
 the file must be readable by uid 10001.
 

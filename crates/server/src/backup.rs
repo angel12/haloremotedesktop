@@ -57,14 +57,19 @@ pub fn backup_to(db: &Db, dest: &Path) -> Result<u64, StoreError> {
     Ok(std::fs::metadata(dest)?.len())
 }
 
-/// `halo-server restore <backup>`, with the server stopped: checks the
-/// backup, copies it to `<data>/halo.db.restoring`, gives it a new store
-/// epoch (so every device starts over, whatever its cursor) and
-/// only then renames it over `<data>/halo.db`, after removing the old
-/// database's `-wal` and `-shm`. Returns the new epoch.
+/// `halo-server restore <backup>`, with the server stopped: takes the live
+/// database for itself ([`hold_live`]; refuses with
+/// [`StoreError::DatabaseInUse`] while anything else has it open, changing
+/// nothing), checks the backup, copies it to `<data>/halo.db.restoring`,
+/// gives it a new store epoch (so every device starts over, whatever its
+/// cursor) and only then renames it over `<data>/halo.db`, after removing the
+/// old database's `-wal` (already folded in) and `-shm`. Returns the new
+/// epoch.
 pub fn restore(source: &Path, data: &DataDir) -> Result<String, StoreError> {
     let live = data.db_path();
     let staged = live.with_extension("db.restoring");
+    // Held until the swap is done, so no server opens the old file meanwhile.
+    let held = hold_live(&live)?;
     let remove = |path: &Path| match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -122,10 +127,65 @@ pub fn restore(source: &Path, data: &DataDir) -> Result<String, StoreError> {
             return Err(e);
         }
     };
+    if let Some(conn) = &held {
+        // Out of WAL mode, still holding the lock: SQLite removes the (empty)
+        // WAL itself, and closing `held` after the swap won't delete the path
+        // `halo.db-wal`, which belongs to the new database by then. The
+        // server turns WAL back on when it opens a file.
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+        conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")?;
+    }
     sidecars(&live)?;
     std::fs::rename(&staged, &live)?;
     sidecars(&staged)?;
+    drop(held);
     Ok(epoch)
+}
+
+/// Opens the live database (if there is one) and holds it exclusively: fails
+/// with [`StoreError::DatabaseInUse`] when any other connection has it open,
+/// even one idle between transactions, in this process or another (a server in
+/// a second container sharing the volume included: these are `fcntl` locks).
+///
+/// Every WAL connection keeps a shared lock on the database file while it is
+/// open, and a connection in `locking_mode=EXCLUSIVE` needs the exclusive
+/// lock as soon as it reads, so with no busy wait the first read fails at
+/// once if anyone else is connected. Holding it, the WAL is checkpointed into
+/// the database file, so removing the sidecars afterwards loses nothing even
+/// if the final rename fails. Drop the connection to release it.
+///
+/// A live file SQLite can't read as a database (damaged) isn't held: there is
+/// nothing to keep, and restoring a backup over it is the point.
+pub fn hold_live(live: &Path) -> Result<Option<Connection>, StoreError> {
+    if !live.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(
+        live,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::ZERO)?;
+    let held = (|| -> rusqlite::Result<bool> {
+        conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+        // The first read takes the exclusive lock (WAL), the write makes sure
+        // of it in any journal mode.
+        conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        Ok(busy == 0)
+    })();
+    match held {
+        Ok(true) => Ok(Some(conn)),
+        Ok(false) => Err(StoreError::DatabaseInUse),
+        Err(e) => match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                Err(StoreError::DatabaseInUse)
+            }
+            Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt) => {
+                Ok(None)
+            }
+            _ => Err(e.into()),
+        },
+    }
 }
 
 /// An empty file only the owner can read and write.
@@ -398,5 +458,237 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM filler", [], |row| row.get(0))
             .unwrap();
         assert!(rows >= 1000);
+    }
+
+    /// A data folder whose live database has user "root", and a backup of it
+    /// taken then. Every connection to the live database is closed.
+    fn data_with_backup() -> (tempfile::TempDir, DataDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir(dir.path().to_path_buf());
+        let db = Db::open(&data.db_path()).unwrap();
+        db.run_blocking(|conn| crate::store::create_user(conn, "root", true, 0))
+            .unwrap();
+        let backup = dir.path().join("before.db");
+        backup_to(&db, &backup).unwrap();
+        drop(db);
+        (dir, data, backup)
+    }
+
+    /// Usernames in the database at `path`.
+    fn users(path: &Path) -> Vec<String> {
+        let conn = Connection::open(path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT username FROM users ORDER BY username")
+            .unwrap();
+        let names = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap();
+        names
+    }
+
+    fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    /// The live database and its sidecars, byte for byte (`None`: absent).
+    fn files(live: &Path) -> Vec<Option<Vec<u8>>> {
+        [
+            PathBuf::from(live),
+            sidecar(live, "-wal"),
+            sidecar(live, "-shm"),
+        ]
+        .iter()
+        .map(|p| std::fs::read(p).ok())
+        .collect()
+    }
+
+    /// Adds user `name` through `conn` without checkpointing: it is only in
+    /// the WAL.
+    fn write_to_wal(conn: &Connection, name: &str) {
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        crate::store::create_user(conn, name, false, 0).unwrap();
+    }
+
+    /// Leftovers review: an idle connection (open, no transaction) still
+    /// counts. `restore` refuses before touching anything, and the data that
+    /// is only in the live WAL stays there.
+    #[test]
+    fn restore_refuses_while_an_idle_connection_has_the_database_open() {
+        let (_dir, data, backup) = data_with_backup();
+        let live = data.db_path();
+        let other = crate::db::open_connection(&live).unwrap();
+        write_to_wal(&other, "later");
+        assert!(std::fs::metadata(sidecar(&live, "-wal")).unwrap().len() > 0);
+        assert!(other.is_autocommit());
+        let before = files(&live);
+
+        let err = restore(&backup, &data).unwrap_err();
+        assert!(matches!(err, StoreError::DatabaseInUse), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "A Halo server is still using the database. Stop it first (docker compose stop halo), then run restore again."
+        );
+        assert_eq!(files(&live), before);
+        assert!(!live.with_extension("db.restoring").exists());
+        // The other connection carries on as before.
+        write_to_wal(&other, "later2");
+
+        drop(other);
+        restore(&backup, &data).unwrap();
+        assert_eq!(users(&live), ["root"]);
+    }
+
+    /// The server's own pool (idle connections between requests) counts too.
+    #[test]
+    fn restore_refuses_while_a_server_pool_has_the_database_open() {
+        let (_dir, data, backup) = data_with_backup();
+        let live = data.db_path();
+        let db = Db::open(&live).unwrap();
+        db.run_blocking(|conn| crate::store::create_user(conn, "later", false, 0))
+            .unwrap();
+        let before = files(&live);
+        assert!(matches!(
+            restore(&backup, &data),
+            Err(StoreError::DatabaseInUse)
+        ));
+        assert_eq!(files(&live), before);
+        drop(db);
+        restore(&backup, &data).unwrap();
+        assert_eq!(users(&live), ["root"]);
+    }
+
+    /// While held, nobody else can read the database; the WAL is already in
+    /// the main file, so losing the sidecars then loses nothing.
+    #[test]
+    fn holding_the_live_database_checkpoints_its_wal_and_keeps_others_out() {
+        let (dir, data, _backup) = data_with_backup();
+        let live = data.db_path();
+        let writer = crate::db::open_connection(&live).unwrap();
+        write_to_wal(&writer, "later");
+        // A crash: the WAL stays as it is (no checkpoint on close).
+        let crashed = dir.path().join("crashed");
+        std::fs::create_dir(&crashed).unwrap();
+        let copy = crashed.join("halo.db");
+        std::fs::copy(&live, &copy).unwrap();
+        std::fs::copy(sidecar(&live, "-wal"), sidecar(&copy, "-wal")).unwrap();
+        drop(writer);
+
+        let held = hold_live(&copy).unwrap().unwrap();
+        let other = Connection::open(&copy).unwrap();
+        other.busy_timeout(Duration::ZERO).unwrap();
+        let err = other
+            .query_row("SELECT COUNT(*) FROM users", [], |row| row.get::<_, i64>(0))
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+            "{err}"
+        );
+        drop(other);
+        // The main file alone has "later".
+        let main_only = crashed.join("main-only.db");
+        std::fs::copy(&copy, &main_only).unwrap();
+        assert_eq!(users(&main_only), ["later", "root"]);
+        drop(held);
+        assert!(hold_live(&crashed.join("absent.db")).unwrap().is_none());
+    }
+
+    /// Restoring over a crashed server's files: its WAL doesn't leak into the
+    /// restored database, which is the backup's.
+    #[test]
+    fn restore_replaces_a_crashed_databases_wal() {
+        let (dir, data, backup) = data_with_backup();
+        let live = data.db_path();
+        let writer = crate::db::open_connection(&live).unwrap();
+        write_to_wal(&writer, "later");
+        let crashed = DataDir(dir.path().join("crashed"));
+        std::fs::create_dir(&crashed.0).unwrap();
+        std::fs::copy(&live, crashed.db_path()).unwrap();
+        std::fs::copy(sidecar(&live, "-wal"), sidecar(&crashed.db_path(), "-wal")).unwrap();
+        drop(writer);
+
+        restore(&backup, &crashed).unwrap();
+        assert!(!sidecar(&crashed.db_path(), "-wal").exists());
+        assert!(!sidecar(&crashed.db_path(), "-shm").exists());
+        assert_eq!(users(&crashed.db_path()), ["root"]);
+        // The server opens it as usual (WAL again).
+        let db = Db::open(&crashed.db_path()).unwrap();
+        let mode: String = db
+            .run_blocking(|conn| -> Result<String, StoreError> {
+                Ok(conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    /// A damaged live file can still be replaced.
+    #[test]
+    fn restore_replaces_a_live_file_that_isnt_a_database() {
+        let (_dir, data, backup) = data_with_backup();
+        let live = data.db_path();
+        std::fs::write(&live, vec![7u8; 8192]).unwrap();
+        restore(&backup, &data).unwrap();
+        assert_eq!(users(&live), ["root"]);
+    }
+
+    const HOLD_ENV: &str = "HALO_TEST_HOLD_DB";
+
+    /// The child half of the next test: with `HALO_TEST_HOLD_DB` set, opens
+    /// that database, writes to its WAL, says "ready" and idles until killed.
+    /// Without it (a normal test run) it does nothing.
+    #[test]
+    fn hold_open_child() {
+        let Some(path) = std::env::var_os(HOLD_ENV) else {
+            return;
+        };
+        let conn = crate::db::open_connection(Path::new(&path)).unwrap();
+        write_to_wal(&conn, "later");
+        println!("ready");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+
+    /// Another process (as a server in another container sharing the volume)
+    /// holding the database open, idle, is seen: `restore` refuses. Killed
+    /// (a crash), its WAL-only write doesn't end up in the restored database.
+    #[test]
+    fn restore_refuses_while_another_process_has_the_database_open() {
+        use std::io::BufRead;
+        let (_dir, data, backup) = data_with_backup();
+        let live = data.db_path();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["backup::tests::hold_open_child", "--exact", "--nocapture"])
+            .env(HOLD_ENV, &live)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "child exited early");
+            if line.trim() == "ready" {
+                break;
+            }
+        }
+        let before = files(&live);
+        let refused = restore(&backup, &data);
+        let after = files(&live);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            matches!(refused, Err(StoreError::DatabaseInUse)),
+            "{refused:?}"
+        );
+        assert_eq!(after, before);
+
+        restore(&backup, &data).unwrap();
+        assert_eq!(users(&live), ["root"]);
     }
 }

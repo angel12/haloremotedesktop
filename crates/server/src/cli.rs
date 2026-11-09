@@ -115,7 +115,9 @@ pub async fn run(invocation: Invocation) -> Result<(), ServeError> {
         }
         Command::Restore(source) => {
             // A server answering on this machine would keep the old database
-            // open: refuse. (Stop it first in any case; see docs/server.)
+            // open: refuse. `backup::restore` also refuses while anything
+            // (a server in another container) has the database open. Stop
+            // it first in any case; see docs/server.
             let config = Config::load_existing(&data.0)?;
             if serve::healthcheck(&config, RESTORE_CHECK_TIMEOUT)
                 .await

@@ -26,6 +26,10 @@ pub enum StoreError {
     Worker(String),
     #[error("{0} isn't a Halo server database")]
     NotABackup(PathBuf),
+    #[error(
+        "A Halo server is still using the database. Stop it first (docker compose stop halo), then run restore again."
+    )]
+    DatabaseInUse,
 }
 
 /// Errors loading `config.toml`.

@@ -279,14 +279,50 @@ async fn cli_restore_replaces_the_database_with_a_new_epoch() {
     assert_eq!(users.len(), 2);
 
     // Not while a server answers here.
-    let server = tokio::spawn(cli::run(invocation(Command::Serve)));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve::run(
+        serve::open_state(&data).unwrap(),
+        halo_server::web::router(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
     wait_for_port(port).await;
     let err = cli::run(invocation(Command::Restore(backup.clone())))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("stop it"), "{err}");
-    server.abort();
-    let _ = server.await;
+    // Leftovers review: nor while it has the database open where the
+    // healthcheck can't see it (another container): the database is held
+    // open by its idle connections.
+    let refused = {
+        let (backup, data) = (backup.clone(), data.clone());
+        tokio::task::spawn_blocking(move || halo_server::backup::restore(&backup, &data))
+            .await
+            .unwrap()
+    };
+    assert!(
+        matches!(refused, Err(StoreError::DatabaseInUse)),
+        "{refused:?}"
+    );
+    assert_eq!(epoch_and_users(&data), (old_epoch.clone(), users.clone()));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    // Its nightly backup task (aborted as the server stops) lets go of the
+    // database once the runtime drops it.
+    let mut released = false;
+    for _ in 0..100 {
+        let live = data.db_path();
+        if tokio::task::spawn_blocking(move || halo_server::backup::hold_live(&live).is_ok())
+            .await
+            .unwrap()
+        {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(released, "the stopped server still holds the database");
 
     // A file that isn't a server database changes nothing.
     let junk = dir.path().join("junk.db");
