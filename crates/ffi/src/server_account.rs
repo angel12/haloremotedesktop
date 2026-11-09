@@ -647,6 +647,12 @@ impl Shared {
         let Ok(session) = self.session() else {
             return false;
         };
+        self.revoke_session(&session)
+    }
+
+    /// `POST /auth/signout` with `session`, best effort; true when the server
+    /// revoked that device (or had already).
+    fn revoke_session(&self, session: &Session) -> bool {
         let api = self.api.clone();
         let result = block_on(session.call(|access| {
             let api = api.clone();
@@ -1262,7 +1268,8 @@ impl VaultRegistry {
 
     /// Signs in (registering this device) and starts syncing the account's
     /// vaults on this device. Signing in again to the same server and user
-    /// (after `SignedOut`) reuses the account and its vaults. Another user on
+    /// (after `SignedOut`) reuses the account and its vaults; a device still
+    /// signed in there is revoked on the server first. Another user on
     /// a server that already has an account is refused: sign that one out
     /// and remove it first.
     pub fn sign_in_to_server(
@@ -1315,10 +1322,19 @@ impl VaultRegistry {
                 shared: Arc::downgrade(&account.shared),
             }),
         ));
-        {
-            // A new session replaces a refused one; the keys stay if unlocked.
+        // The new session replaces the old one; the keys stay if unlocked. A
+        // device still signed in is revoked on the server first (best effort),
+        // so signing in again leaves no live device behind. Its sync stops
+        // before that, so its own sign-out doesn't lock this account's vaults.
+        let (old, driver) = {
             let mut inner = lock(&account.shared.inner);
-            inner.session = None;
+            (inner.session.take(), inner.sync.take())
+        };
+        if let Some(driver) = driver {
+            driver.stop();
+        }
+        if let Some(old) = old {
+            account.shared.revoke_session(&old);
         }
         account.shared.start(session)?;
         Ok(ServerSignedIn {
@@ -1376,6 +1392,45 @@ mod tests {
 
     fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
         r.err().expect("expected an error").kind()
+    }
+
+    /// Final review M1: signing in again while signed in revokes the old
+    /// device on the server, and the account's vaults stay open.
+    #[test]
+    fn signing_in_again_revokes_the_previous_device() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        let a = h.sign_in(&mac).account;
+        a.setup_key_pair("pw".into()).unwrap();
+        let entry = a.create_vault("Home".into()).unwrap();
+        eventually("synced", || a.status() == ServerStatus::Synced);
+        let first = Uuid::parse_str(&a.info().device_id).unwrap();
+
+        let again = h.sign_in(&mac);
+        assert!(Arc::ptr_eq(&again.account, &a));
+        let second = Uuid::parse_str(&a.info().device_id).unwrap();
+        assert_ne!(first, second);
+        let revoked =
+            |id: Uuid| {
+                h.admin(h.server.state.db().run(
+                    move |conn| -> Result<_, halo_server::StoreError> {
+                        halo_server::store::get_device(conn, id)
+                    },
+                ))
+                .unwrap()
+                .expect("the device exists")
+                .revoked_at
+                .is_some()
+            };
+        assert!(revoked(first), "the old device is revoked");
+        assert!(!revoked(second));
+        let core = mac.registry.core(entry.id.clone()).unwrap();
+        eventually("synced again", || {
+            a.vault_status(entry.id.clone()) == Some(ServerStatus::Synced)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(core.state(), VaultState::Unlocked);
+        assert_eq!(a.status(), ServerStatus::Synced);
     }
 
     #[test]

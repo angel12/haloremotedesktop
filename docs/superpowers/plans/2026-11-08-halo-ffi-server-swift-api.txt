@@ -20,7 +20,8 @@
 #   hosts: ServerAccountInfo.plainHttp == true, show a warning), signs in, starts syncing the account's vaults
 #   and returns ServerSignedIn { account, refreshToken, hasKeyPair }. Store refreshToken in the Keychain now,
 #   then call account.setListener(...). Signing in again to the same server and user (after .signedOut)
-#   returns the same ServerAccount object and resumes its vaults. A different user on a server that already
+#   returns the same ServerAccount object and resumes its vaults; if this device was still signed in, its
+#   old device is revoked on the server first (best effort). A different user on a server that already
 #   has an account throws .invalid.
 # - Errors: .signInFailed (wrong username/password/code), .throttled (message says how long; TOTP lockout is
 #   "Too many wrong codes. Try again in 15 minutes."), .serverUnreachable (also an untrusted certificate),
@@ -177,11 +178,11 @@
 4377:     func removeServerAccount(accountId: String) throws
 4379:     func serverAccount(accountId: String) throws  -> ServerAccount
 4384:     func serverAccounts() throws  -> [ServerAccount]
-4393:     func signInToServer(request: ServerSignIn) throws  -> ServerSignedIn
-4649: open func removeServerAccount(accountId: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
-4658: open func serverAccount(accountId: String)throws  -> ServerAccount  {
-4671: open func serverAccounts()throws  -> [ServerAccount]  {
-4687: open func signInToServer(request: ServerSignIn)throws  -> ServerSignedIn  {
+4394:     func signInToServer(request: ServerSignIn) throws  -> ServerSignedIn
+4650: open func removeServerAccount(accountId: String)throws   {try rustCallWithError(FfiConverterTypeHaloError_lift) {
+4659: open func serverAccount(accountId: String)throws  -> ServerAccount  {
+4672: open func serverAccounts()throws  -> [ServerAccount]  {
+4689: open func signInToServer(request: ServerSignIn)throws  -> ServerSignedIn  {
 #
 # HaloCore additions (existing class; backupNeedsPassphrase / exportBackupWithPassphrase added by the final review):
 1196:     func backupNeedsPassphrase() throws  -> Bool
@@ -198,106 +199,106 @@
 3787: open func movedTo()throws  -> String?  {
 #
 # Free function:
-12040: public func serverInviteInfo(url: String, token: String)throws  -> ServerInvite  {
+12042: public func serverInviteInfo(url: String, token: String)throws  -> ServerInvite  {
 #
 # ServerAccountInfo (record):
-6642: public struct ServerAccountInfo: Equatable, Hashable {
-6646:     public var accountId: String
-6650:     public var url: String
-6651:     public var host: String
-6652:     public var username: String
-6653:     public var deviceId: String
-6657:     public var plainHttp: Bool
-6661:     public var keyPairUnlocked: Bool
-6665:     public var passphraseEveryDays: UInt32?
-6701: extension ServerAccountInfo: Sendable {}
+6644: public struct ServerAccountInfo: Equatable, Hashable {
+6648:     public var accountId: String
+6652:     public var url: String
+6653:     public var host: String
+6654:     public var username: String
+6655:     public var deviceId: String
+6659:     public var plainHttp: Bool
+6663:     public var keyPairUnlocked: Bool
+6667:     public var passphraseEveryDays: UInt32?
+6703: extension ServerAccountInfo: Sendable {}
 #
 # ServerSignIn (record):
-6974: public struct ServerSignIn: Equatable, Hashable {
-6978:     public var url: String
-6979:     public var username: String
-6980:     public var password: String
-6981:     public var totp: String
-6985:     public var deviceName: String
-6989:     public var platform: String
-7017: extension ServerSignIn: Sendable {}
+6976: public struct ServerSignIn: Equatable, Hashable {
+6980:     public var url: String
+6981:     public var username: String
+6982:     public var password: String
+6983:     public var totp: String
+6987:     public var deviceName: String
+6991:     public var platform: String
+7019: extension ServerSignIn: Sendable {}
 #
 # ServerSignedIn (record):
-7065: public struct ServerSignedIn {
-7066:     public var account: ServerAccount
-7070:     public var refreshToken: String
-7074:     public var hasKeyPair: Bool
-7096: extension ServerSignedIn: Sendable {}
+7067: public struct ServerSignedIn {
+7068:     public var account: ServerAccount
+7072:     public var refreshToken: String
+7076:     public var hasKeyPair: Bool
+7098: extension ServerSignedIn: Sendable {}
 #
 # KeyPairSetup (record):
-6002: public struct KeyPairSetup: Equatable, Hashable {
-6006:     public var recoveryCode: String
-6010:     public var privateKey: KeyHandoff
-6031: extension KeyPairSetup: Sendable {}
+6004: public struct KeyPairSetup: Equatable, Hashable {
+6008:     public var recoveryCode: String
+6012:     public var privateKey: KeyHandoff
+6033: extension KeyPairSetup: Sendable {}
 #
 # ServerVaultInfo (record):
-7138: public struct ServerVaultInfo: Equatable, Hashable {
-7139:     public var vaultId: String
-7140:     public var createdAt: Int64
-7144:     public var entryId: String?
-7163: extension ServerVaultInfo: Sendable {}
+7140: public struct ServerVaultInfo: Equatable, Hashable {
+7141:     public var vaultId: String
+7142:     public var createdAt: Int64
+7146:     public var entryId: String?
+7165: extension ServerVaultInfo: Sendable {}
 #
 # ServerInvite (record):
-6838: public struct ServerInvite: Equatable, Hashable {
-6839:     public var username: String
-6840:     public var server: String
-6855: extension ServerInvite: Sendable {}
+6840: public struct ServerInvite: Equatable, Hashable {
+6841:     public var username: String
+6842:     public var server: String
+6857: extension ServerInvite: Sendable {}
 #
 # ServerMoveProgress (record):
-6895: public struct ServerMoveProgress: Equatable, Hashable {
-6899:     public var uploaded: UInt32
-6903:     public var total: UInt32
-6907:     public var resumed: Bool
-6932: extension ServerMoveProgress: Sendable {}
+6897: public struct ServerMoveProgress: Equatable, Hashable {
+6901:     public var uploaded: UInt32
+6905:     public var total: UInt32
+6909:     public var resumed: Bool
+6934: extension ServerMoveProgress: Sendable {}
 #
 # ServerStatus (enum):
-10249: public enum ServerStatus: Equatable, Hashable {
-10251:     case synced
-10252:     case syncing
-10256:     case offline(host: String
-10261:     case signedOut
-10265:     case updateRequired
-10270:     case error(message: String
-10280: extension ServerStatus: Sendable {}
+10251: public enum ServerStatus: Equatable, Hashable {
+10253:     case synced
+10254:     case syncing
+10258:     case offline(host: String
+10263:     case signedOut
+10267:     case updateRequired
+10272:     case error(message: String
+10282: extension ServerStatus: Sendable {}
 #
 # VaultKind (enum, changed: .server is new):
-10990: public enum VaultKind: Equatable, Hashable {
-10992:     case icloud
-10993:     case local
-10998:     case server(url: String, accountId: String
-11008: extension VaultKind: Sendable {}
+10992: public enum VaultKind: Equatable, Hashable {
+10994:     case icloud
+10995:     case local
+11000:     case server(url: String, accountId: String
+11010: extension VaultKind: Sendable {}
 #
 # ErrorKind (enum, changed: the last seven cases are new):
-8143: public enum ErrorKind: Equatable, Hashable {
-8148:     case corruptHeader
-8149:     case wrongPassphrase
-8150:     case recoveryKeyTypo
-8151:     case recoveryKeyFormat
-8152:     case wrongVaultKey
-8153:     case weakPassphrase
-8154:     case weakKdf
-8155:     case locked
-8156:     case notFound
-8157:     case inUse
-8158:     case invalid
-8159:     case storage
-8160:     case corrupt
-8161:     case unexpected
-8165:     case noAddress
-8166:     case invalidKey
-8170:     case wrongKeyPassphrase
-8171:     case unsupportedKeyType
-8175:     case restoreIncomplete
-8179:     case signInFailed
-8183:     case throttled
-8187:     case serverUnreachable
-8191:     case signedOut
-8195:     case updateRequired
-8199:     case keyPairExists
-8203:     case noKeyPair
-8212: extension ErrorKind: Sendable {}
+8145: public enum ErrorKind: Equatable, Hashable {
+8150:     case corruptHeader
+8151:     case wrongPassphrase
+8152:     case recoveryKeyTypo
+8153:     case recoveryKeyFormat
+8154:     case wrongVaultKey
+8155:     case weakPassphrase
+8156:     case weakKdf
+8157:     case locked
+8158:     case notFound
+8159:     case inUse
+8160:     case invalid
+8161:     case storage
+8162:     case corrupt
+8163:     case unexpected
+8167:     case noAddress
+8168:     case invalidKey
+8172:     case wrongKeyPassphrase
+8173:     case unsupportedKeyType
+8177:     case restoreIncomplete
+8181:     case signInFailed
+8185:     case throttled
+8189:     case serverUnreachable
+8193:     case signedOut
+8197:     case updateRequired
+8201:     case keyPairExists
+8205:     case noKeyPair
+8214: extension ErrorKind: Sendable {}
