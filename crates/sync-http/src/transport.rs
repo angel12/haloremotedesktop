@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::crypto::ring;
@@ -49,6 +50,12 @@ async fn connect_inner(url: &ServerUrl) -> Result<BoxIo, ClientError> {
         .await
         .map_err(|e| ClientError::Unreachable(format!("{:?}", e.kind())))?;
     let _ = tcp.set_nodelay(true);
+    // A peer that vanished shows up within about a minute even when idle.
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    let _ = SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
     if !url.is_tls() {
         return Ok(Box::new(tcp));
     }

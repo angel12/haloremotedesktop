@@ -253,3 +253,124 @@ pub async fn create_vault(server: &TestServer, access: &str) -> Uuid {
         .unwrap();
     id
 }
+
+/// Records every state the driver reports.
+#[derive(Default)]
+pub struct Observer {
+    pub server: Mutex<Vec<halo_sync_http::SyncState>>,
+    pub vaults: Mutex<Vec<(Uuid, halo_sync_http::SyncState)>>,
+    pub gone: Mutex<Vec<Uuid>>,
+}
+
+impl halo_sync_http::SyncObserver for Observer {
+    fn server_state(&self, state: halo_sync_http::SyncState) {
+        self.server.lock().unwrap().push(state);
+    }
+    fn vault_state(&self, vault: Uuid, state: halo_sync_http::SyncState) {
+        self.vaults.lock().unwrap().push((vault, state));
+    }
+    fn vault_gone(&self, vault: Uuid) {
+        self.gone.lock().unwrap().push(vault);
+    }
+}
+
+impl Observer {
+    pub fn last_server(&self) -> Option<halo_sync_http::SyncState> {
+        self.server.lock().unwrap().last().cloned()
+    }
+}
+
+/// Waits up to 10 s for `cond`.
+pub async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Fast timings for tests.
+pub fn quick() -> halo_sync_http::Timing {
+    use std::time::Duration;
+    halo_sync_http::Timing {
+        push_quiet: Duration::from_millis(100),
+        poll_interval: Duration::from_millis(300),
+        backoff_initial: Duration::from_millis(100),
+        backoff_max: Duration::from_millis(400),
+        ready_timeout: Duration::from_secs(5),
+        stream_idle: Duration::from_secs(5),
+    }
+}
+
+/// A TCP proxy in front of the server that can refuse WebSocket upgrades
+/// and cut open connections (a dropped stream), while plain requests pass.
+pub struct Proxy {
+    pub url: String,
+    block_ws: Arc<std::sync::atomic::AtomicBool>,
+    conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl Proxy {
+    pub async fn start(upstream: std::net::SocketAddr) -> Proxy {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let block_ws = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+        let (b, c) = (block_ws.clone(), conns.clone());
+        let accept = tokio::spawn(async move {
+            while let Ok((mut down, _)) = listener.accept().await {
+                let b = b.clone();
+                let task = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = down.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if b.load(Ordering::SeqCst) && head.contains("upgrade: websocket") {
+                        return;
+                    }
+                    let Ok(mut up) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    if up.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                });
+                c.lock().unwrap().push(task);
+            }
+        });
+        Proxy {
+            url,
+            block_ws,
+            conns,
+            accept,
+        }
+    }
+
+    /// Drops every open connection and refuses new streams.
+    pub fn cut_streams(&self) {
+        self.block_ws
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for t in self.conns.lock().unwrap().drain(..) {
+            t.abort();
+        }
+    }
+
+    pub fn allow_streams(&self) {
+        self.block_ws
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
