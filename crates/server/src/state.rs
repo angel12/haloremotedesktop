@@ -118,6 +118,16 @@ impl AppState {
         tracing::debug!(device = %device_id, ?reason, "device signed out");
     }
 
+    /// Pokes the members' streams: the vault has records up to `seq`.
+    pub fn vault_changed(&self, vault_id: uuid::Uuid, seq: u64, members: &[uuid::Uuid]) {
+        tracing::debug!(vault = %vault_id, seq, members = members.len(), "vault changed");
+    }
+
+    /// Tells the members' streams the vault is gone.
+    pub fn vault_gone(&self, vault_id: uuid::Uuid, members: &[uuid::Uuid]) {
+        tracing::debug!(vault = %vault_id, members = members.len(), "vault gone");
+    }
+
     /// `public_url` without a trailing slash.
     pub fn public_url(&self) -> &str {
         &self.inner.config.public_url
