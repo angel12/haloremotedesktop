@@ -1415,6 +1415,201 @@ mod tests {
             .unwrap();
     }
 
+    /// A core's meta `key`.
+    fn meta_of(core: &HaloCore, key: &str) -> Option<Vec<u8>> {
+        core.with_vault_store(|store| store.meta_get(key).map_err(HaloError::from_store))
+            .unwrap()
+            .flatten()
+    }
+
+    /// A registered server vault (server sync on, a real grant) and its
+    /// backup, exported with a passphrase.
+    struct ServerVaultWithBackup {
+        _dir: tempfile::TempDir,
+        reg: Arc<VaultRegistry>,
+        entry: VaultEntry,
+        core: Arc<HaloCore>,
+        keys: halo_core_vault::UserKeyPair,
+        backup: PathBuf,
+    }
+
+    fn server_vault_with_backup() -> ServerVaultWithBackup {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(&dir.path().join("reg"));
+        let (vault_id, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let entry = reg
+            .add_server_entry(vault_id, "https://halo.test", "account", "Team")
+            .unwrap();
+        let core = reg.core(entry.id.clone()).unwrap();
+        let keys = halo_core_vault::UserKeyPair::generate();
+        let vk = halo_core_vault::VaultKey::generate();
+        let grant = halo_core_vault::seal_vault_key(&keys.public(), vault_id, user, &vk).unwrap();
+        core.create_server_vault(vault_id, vk, &grant, user)
+            .unwrap();
+        add_credential(&core, "On the server");
+        core.clone()
+            .sync()
+            .enable_server("https://halo.test#account")
+            .unwrap();
+        let backup = dir.path().join("server.halobackup");
+        core.export_backup_with_passphrase(backup.to_str().unwrap().into(), "backup pw".into())
+            .unwrap();
+        ServerVaultWithBackup {
+            _dir: dir,
+            reg,
+            entry,
+            core,
+            keys,
+            backup,
+        }
+    }
+
+    /// Re-review: a server vault replaced in place with its own backup stays
+    /// the server vault it is registered as: it keeps its grant and account,
+    /// unlocks with the grant and syncs again from a first fetch.
+    #[test]
+    fn a_server_vault_restored_from_its_backup_stays_a_server_vault() {
+        use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
+        use crate::sync::SyncPhase;
+        use halo_core_store::sync_keys;
+
+        let v = server_vault_with_backup();
+        let path = v.backup.to_str().unwrap().to_string();
+        let grant = meta_of(&v.core, META_SERVER_GRANT);
+        let user = meta_of(&v.core, META_SERVER_USER);
+        let account = meta_of(&v.core, sync_keys::ACCOUNT);
+        assert!(grant.is_some() && user.is_some());
+        let BackupAdd::AlreadyRegistered { existing_id } =
+            v.reg.add_from_backup(path.clone()).unwrap()
+        else {
+            panic!("expected AlreadyRegistered");
+        };
+        assert_eq!(existing_id, v.entry.id);
+
+        v.core.restore_backup(path).unwrap();
+        assert_eq!(v.core.state(), VaultState::Locked);
+        let status = v.core.clone().sync().status().unwrap();
+        assert_eq!(status.phase, SyncPhase::AwaitingFirstFetch);
+        assert_eq!(
+            status.account.as_deref(),
+            Some("server:https://halo.test#account")
+        );
+        assert_eq!(meta_of(&v.core, META_SERVER_GRANT), grant);
+        assert_eq!(meta_of(&v.core, META_SERVER_USER), user);
+        assert_eq!(meta_of(&v.core, sync_keys::ACCOUNT), account);
+        assert!(v.core.clone().sync().is_server_mode().unwrap());
+        v.core.unlock_with_grant(&v.keys).unwrap();
+        assert_eq!(v.core.credentials().unwrap()[0].name, "On the server");
+        assert!(v.core.clone().sync().is_server_mode().unwrap());
+        assert_eq!(
+            v.core.clone().sync().status().unwrap().phase,
+            SyncPhase::AwaitingFirstFetch
+        );
+        // Still registered as the same server vault.
+        assert!(matches!(
+            v.reg.entry(&v.entry.id).unwrap().kind,
+            VaultKind::Server { .. }
+        ));
+    }
+
+    /// Re-review: Recover from Backup into a server vault whose header is
+    /// damaged keeps its grant and account too (its database still opens).
+    #[test]
+    fn a_server_vault_recovered_from_its_backup_stays_a_server_vault() {
+        use crate::sync::SyncPhase;
+
+        let ServerVaultWithBackup {
+            _dir: dir,
+            reg,
+            entry,
+            core,
+            keys,
+            backup,
+        } = server_vault_with_backup();
+        let vault = vault_dir(&dir.path().join("reg"), &entry.id);
+        drop(core);
+        drop(reg);
+        {
+            let mut store = Store::open(&vault.join(DB_FILE)).unwrap();
+            store.meta_set(META_HEADER, b"broken").unwrap();
+        }
+        crate::backup::recover_backup(
+            vault.to_str().unwrap().into(),
+            backup.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let core = HaloCore::open_with_kdf(&vault, KDF).unwrap();
+        assert!(core.clone().sync().is_server_mode().unwrap());
+        assert_eq!(
+            core.clone().sync().status().unwrap().phase,
+            SyncPhase::AwaitingFirstFetch
+        );
+        core.unlock_with_grant(&keys).unwrap();
+        assert_eq!(core.credentials().unwrap()[0].name, "On the server");
+    }
+
+    /// Re-review: a backup that still carries server state (made before
+    /// backups dropped it), restored into a Local vault or added as a new one,
+    /// comes out a plain Local vault with sync off.
+    #[test]
+    fn an_old_server_backup_restored_or_added_as_local_has_no_server_state() {
+        use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
+        use crate::sync::SyncPhase;
+        use halo_core_store::sync_keys;
+
+        let v = server_vault_with_backup();
+        let server_keys: [(&str, &[u8]); 6] = [
+            (META_SERVER_GRANT, b"old grant"),
+            (META_SERVER_USER, b"old user"),
+            ("server_move", b"{}"),
+            ("server_icloud_copy", b"1"),
+            (sync_keys::ACCOUNT, b"server:https://halo.test#account"),
+            (sync_keys::PHASE, b"active"),
+        ];
+        {
+            // As a backup from before 59c16a3 had it.
+            let conn = rusqlite::Connection::open(&v.backup).unwrap();
+            for (key, value) in server_keys {
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![key, value],
+                )
+                .unwrap();
+            }
+        }
+        let path = v.backup.to_str().unwrap().to_string();
+        let assert_plain = |core: &Arc<HaloCore>| {
+            let status = core.clone().sync().status().unwrap();
+            assert_eq!(status.phase, SyncPhase::Off);
+            assert_eq!(status.account, None);
+            assert!(!core.clone().sync().is_server_mode().unwrap());
+            for (key, _) in server_keys {
+                if key != sync_keys::PHASE {
+                    assert_eq!(meta_of(core, key), None, "{key}");
+                }
+            }
+            core.unlock_with_passphrase("backup pw".into()).unwrap();
+            assert_eq!(core.credentials().unwrap()[0].name, "On the server");
+            assert_eq!(core.clone().sync().status().unwrap().phase, SyncPhase::Off);
+        };
+
+        // Added fresh with Add Backup.
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(dir.path());
+        let BackupAdd::Added { entry } = reg.add_from_backup(path.clone()).unwrap() else {
+            panic!("expected Added");
+        };
+        assert_eq!(entry.kind, VaultKind::Local);
+        assert_plain(&reg.core(entry.id).unwrap());
+
+        // Restored into an existing Local vault.
+        let local = reg.create_local("Mine".into()).unwrap();
+        let core = reg.core(local.id).unwrap();
+        core.create_vault("pw".into()).unwrap();
+        core.restore_backup(path).unwrap();
+        assert_plain(&core);
+    }
+
     /// Leftovers review: a server vault's backup, added with Add Backup, is a
     /// plain Local vault with sync off: no "resume sync", no server account,
     /// grant or move state. The live vault keeps all of it.
@@ -1423,12 +1618,6 @@ mod tests {
         use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
         use crate::sync::SyncPhase;
         use halo_core_store::sync_keys;
-
-        fn meta(core: &HaloCore, key: &str) -> Option<Vec<u8>> {
-            core.with_vault_store(|store| store.meta_get(key).map_err(HaloError::from_store))
-                .unwrap()
-                .flatten()
-        }
 
         let src = tempfile::tempdir().unwrap();
         let core = HaloCore::open_with_kdf(src.path(), KDF).unwrap();
@@ -1465,7 +1654,7 @@ mod tests {
         // The live vault is unchanged.
         assert_eq!(core.clone().sync().status().unwrap(), live_status);
         assert!(core.clone().sync().is_server_mode().unwrap());
-        assert!(meta(&core, META_SERVER_GRANT).is_some());
+        assert!(meta_of(&core, META_SERVER_GRANT).is_some());
         drop(core);
 
         let dir = tempfile::tempdir().unwrap();
@@ -1491,7 +1680,7 @@ mod tests {
             sync_keys::ACCOUNT,
             sync_keys::NOTICE,
         ] {
-            assert_eq!(meta(&restored, key), None, "{key}");
+            assert_eq!(meta_of(&restored, key), None, "{key}");
         }
         restored.unlock_with_passphrase("backup pw".into()).unwrap();
         assert_eq!(restored.credentials().unwrap()[0].name, "On the server");

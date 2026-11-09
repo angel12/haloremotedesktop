@@ -12,14 +12,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use halo_core_model::Tree;
-use halo_core_store::Repository;
+use halo_core_store::{sync_keys, Repository, Store};
 use halo_core_vault::{derive_cak, open_vault_key, UserKeyPair, VaultHeader, VaultKey};
 use halo_sync_http::{Engine, EngineError, Incoming, Outgoing};
 use uuid::Uuid;
 
 use crate::error::HaloError;
 use crate::halo_core::{ChangeSet, CoreStatus, HaloCore, KeyHandoff, Phase, META_HEADER};
+use crate::server_move::META_ICLOUD_COPY;
 use crate::sync::{RemoteRecord, SyncEngine, HEADER_RECORD_ID, RTYPE_VAULT_HEADER};
+use crate::sync::{META_SERVER_MOVE, SERVER_ACCOUNT_PREFIX};
+use halo_core_store::sync_keys::ACCOUNT as META_ACCOUNT;
 
 /// The vault key sealed to this user (the grant's `wrapped_vk`).
 pub(crate) const META_SERVER_GRANT: &str = "server_grant";
@@ -39,6 +42,74 @@ pub(crate) fn refuse_secret_unlock(header: &VaultHeader) -> Result<(), HaloError
 
 fn st(e: halo_core_store::StoreError) -> HaloError {
     HaloError::from_store(e)
+}
+
+/// A server vault's own state, kept across a restore into it: the cached
+/// grant, the user it is sealed for, and the `server:` sync account.
+pub(crate) struct ServerState {
+    grant: Option<Vec<u8>>,
+    user: Option<Vec<u8>>,
+    account: Vec<u8>,
+}
+
+/// The server state of `live` when its sync account is a server's. A store
+/// whose meta can't be read has none to carry.
+pub(crate) fn server_state_of(live: &Store) -> Option<ServerState> {
+    let account = live.meta_get(META_ACCOUNT).ok()??;
+    if !account.starts_with(SERVER_ACCOUNT_PREFIX.as_bytes()) {
+        return None;
+    }
+    Some(ServerState {
+        grant: live.meta_get(META_SERVER_GRANT).ok()?,
+        user: live.meta_get(META_SERVER_USER).ok()?,
+        account,
+    })
+}
+
+/// Gives a prepared restore (`staged`, before it replaces the live database)
+/// the live vault's server state, or none at all.
+///
+/// With `carried` (the live vault syncs with a server), the copy gets the
+/// live grant, user and account and awaits a first fetch, whatever the
+/// backup had: the vault stays the server vault it is registered as and
+/// unlocks with the grant. Without, the server-only keys a backup may still
+/// carry (one made before backups dropped them) are removed, and a `server:`
+/// account with them, sync off: the copy is a plain vault, not half a server
+/// vault. Another account (iCloud) stays as the backup has it.
+pub(crate) fn settle_restored_server_state(
+    staged: &mut Store,
+    carried: Option<ServerState>,
+) -> Result<(), halo_core_store::StoreError> {
+    let set = |store: &mut Store, key: &str, value: Option<&[u8]>| match value {
+        Some(value) => store.meta_set(key, value),
+        None => store.meta_remove(key),
+    };
+    match carried {
+        Some(state) => {
+            set(staged, META_SERVER_GRANT, state.grant.as_deref())?;
+            set(staged, META_SERVER_USER, state.user.as_deref())?;
+            staged.meta_set(META_ACCOUNT, &state.account)?;
+            staged.meta_set(sync_keys::PHASE, sync_keys::PHASE_AWAITING)?;
+        }
+        None => {
+            for key in [
+                META_SERVER_GRANT,
+                META_SERVER_USER,
+                META_SERVER_MOVE,
+                META_ICLOUD_COPY,
+            ] {
+                staged.meta_remove(key)?;
+            }
+            let server_account = staged
+                .meta_get(META_ACCOUNT)?
+                .is_some_and(|a| a.starts_with(SERVER_ACCOUNT_PREFIX.as_bytes()));
+            if server_account {
+                staged.meta_remove(META_ACCOUNT)?;
+                staged.meta_set(sync_keys::PHASE, sync_keys::PHASE_OFF)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl HaloCore {

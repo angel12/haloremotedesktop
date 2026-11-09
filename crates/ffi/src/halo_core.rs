@@ -490,7 +490,7 @@ impl HaloCore {
         now_ms: i64,
         replace: impl FnOnce(&mut Store, &Store) -> Result<(), HaloError>,
     ) -> Result<(), HaloError> {
-        let staged = Store::prepare_restore(source).map_err(HaloError::from_store)?;
+        let mut staged = Store::prepare_restore(source).map_err(HaloError::from_store)?;
         let bytes = staged
             .meta_get(META_HEADER)
             .map_err(HaloError::from_store)?
@@ -506,6 +506,13 @@ impl HaloCore {
                     return Err(HaloError::unexpected("The vault is changing state."))
                 }
             };
+            // The vault stays what it is registered as: a server vault keeps
+            // its grant and account, anything else gets no server state.
+            crate::server_vault::settle_restored_server_state(
+                &mut staged,
+                crate::server_vault::server_state_of(store),
+            )
+            .map_err(HaloError::from_store)?;
             if !matches!(inner.phase, Phase::NoVault { .. }) {
                 let mut at = now_ms;
                 let stamp = loop {

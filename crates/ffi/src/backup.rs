@@ -223,7 +223,7 @@ impl HaloCore {
 pub fn recover_backup(data_dir: String, path: String) -> Result<(), HaloError> {
     let dir = Path::new(&data_dir);
     reject_live_path(dir, Path::new(&path))?;
-    let staged =
+    let mut staged =
         halo_core_store::Store::prepare_restore(Path::new(&path)).map_err(HaloError::from_store)?;
     let header = staged
         .meta_get("vault_header")
@@ -232,6 +232,11 @@ pub fn recover_backup(data_dir: String, path: String) -> Result<(), HaloError> {
     VaultHeader::from_json(&header).map_err(|_| not_a_backup())?;
     let mut live =
         halo_core_store::Store::open(&dir.join("halo.sqlite")).map_err(HaloError::from_store)?;
+    crate::server_vault::settle_restored_server_state(
+        &mut staged,
+        crate::server_vault::server_state_of(&live),
+    )
+    .map_err(HaloError::from_store)?;
     let snapshots = dir.join("snapshots");
     let mut at = now_ms();
     let stamp = loop {

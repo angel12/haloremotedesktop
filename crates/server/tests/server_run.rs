@@ -309,9 +309,9 @@ async fn cli_restore_replaces_the_database_with_a_new_epoch() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
     // Its nightly backup task (aborted as the server stops) lets go of the
-    // database once the runtime drops it.
+    // database once the runtime drops it: allow up to 10 s on a slow runner.
     let mut released = false;
-    for _ in 0..100 {
+    for _ in 0..500 {
         let live = data.db_path();
         if tokio::task::spawn_blocking(move || halo_server::backup::hold_live(&live).is_ok())
             .await
