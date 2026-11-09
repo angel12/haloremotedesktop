@@ -5,6 +5,7 @@
 //! and mounts its routes with [`app_with`].
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod api;
 pub mod clock;
 pub mod config;
