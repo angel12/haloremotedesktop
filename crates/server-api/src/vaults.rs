@@ -9,6 +9,10 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BATCH_RECORDS: usize = 200;
 /// Largest `limit` for `GET /vaults/{v}/changes` (larger values are clamped).
 pub const MAX_CHANGES_LIMIT: u32 = 500;
+/// A `/changes` page also stops once its envelopes reach about this many
+/// bytes (it always holds at least one record), so a page of large records
+/// stays well under what clients read.
+pub const MAX_CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// A member's role in a vault. Slice 2 only creates `Manager` (the owner).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

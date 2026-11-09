@@ -1,6 +1,6 @@
 //! Records with a per-vault, strictly increasing `seq`.
 
-use halo_server_api::{Blob, ChangesResponse, PushResult, RecordIn, RecordOut};
+use halo_server_api::{Blob, ChangesResponse, PushResult, RecordIn, RecordOut, MAX_CHANGES_BYTES};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
@@ -48,24 +48,48 @@ pub fn vault_head(conn: &Connection, vault_id: Uuid) -> Result<u64, StoreError> 
 }
 
 /// Records with `seq > cursor`, ascending, at most `limit` (callers clamp
-/// it), and the vault's `head`. Callers refuse a `cursor` above `head`.
+/// it) and, past the first, at most [`MAX_CHANGES_BYTES`] of envelopes; and
+/// the vault's `head`. Callers refuse a `cursor` above `head`.
 pub fn changes(
     conn: &Connection,
     vault_id: Uuid,
     cursor: u64,
     limit: u32,
 ) -> Result<ChangesResponse, StoreError> {
+    changes_within(conn, vault_id, cursor, limit, MAX_CHANGES_BYTES)
+}
+
+fn changes_within(
+    conn: &Connection,
+    vault_id: Uuid,
+    cursor: u64,
+    limit: u32,
+    max_bytes: usize,
+) -> Result<ChangesResponse, StoreError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {RECORD_COLUMNS} FROM records WHERE vault_id = ?1 AND seq > ?2
          ORDER BY seq LIMIT ?3"
     ))?;
-    let rows = stmt.query_map(
-        params![vault_id, seq_in(cursor), i64::from(limit) + 1],
-        record_from_row,
-    )?;
-    let mut records: Vec<RecordOut> = rows.collect::<Result<_, _>>()?;
-    let more = records.len() > limit as usize;
-    records.truncate(limit as usize);
+    let mut rows = stmt.query(params![vault_id, seq_in(cursor), i64::from(limit) + 1])?;
+    let mut records: Vec<RecordOut> = Vec::new();
+    let mut bytes = 0usize;
+    let mut more = false;
+    // Rows are read one at a time, so a page never loads more than it sends
+    // plus one record.
+    while let Some(row) = rows.next()? {
+        if records.len() == limit as usize {
+            more = true;
+            break;
+        }
+        let record = record_from_row(row)?;
+        let size = record.envelope.as_bytes().len();
+        if !records.is_empty() && bytes.saturating_add(size) > max_bytes {
+            more = true;
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        records.push(record);
+    }
     let next_cursor = records.last().map_or(cursor, |r| r.seq);
     Ok(ChangesResponse {
         records,
@@ -165,6 +189,37 @@ mod tests {
         let vault = Uuid::new_v4();
         create_vault(&conn, vault, ada.id, &[1], 0).unwrap();
         (conn, vault)
+    }
+
+    /// Final review M3: pages stop at the byte budget, never empty.
+    #[test]
+    fn pages_stop_at_the_byte_budget_with_at_least_one_record() {
+        let (conn, vault) = setup();
+        let big = |id: &str, n: usize| RecordIn {
+            envelope: Blob(vec![7; n]),
+            ..rec(id, 0, 0)
+        };
+        apply_push(
+            &conn,
+            vault,
+            &[big("a", 40), big("b", 40), big("c", 100), big("d", 10)],
+            0,
+        )
+        .unwrap();
+        let page = changes_within(&conn, vault, 0, 500, 90).unwrap();
+        let ids: Vec<&str> = page.records.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!((page.next_cursor, page.more), (2, true));
+        // A record over the budget comes alone.
+        let page = changes_within(&conn, vault, 2, 500, 90).unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!((page.next_cursor, page.more), (3, true));
+        let page = changes_within(&conn, vault, 3, 500, 90).unwrap();
+        assert_eq!(page.records[0].id, "d");
+        assert_eq!((page.next_cursor, page.more), (4, false));
+        // The count limit still applies.
+        let page = changes_within(&conn, vault, 0, 1, 1000).unwrap();
+        assert_eq!((page.records.len(), page.more), (1, true));
     }
 
     #[test]

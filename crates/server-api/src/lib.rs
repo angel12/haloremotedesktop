@@ -22,6 +22,6 @@ pub use stream::{SignOutReason, StreamAuth, StreamEvent};
 pub use vaults::{
     ChangesQuery, ChangesResponse, CreateVaultRequest, Grant, PushRequest, PushResponse,
     PushResult, RecordIn, RecordOut, Role, Scope, VaultList, VaultSummary, MAX_BATCH_RECORDS,
-    MAX_BODY_BYTES, MAX_CHANGES_LIMIT,
+    MAX_BODY_BYTES, MAX_CHANGES_BYTES, MAX_CHANGES_LIMIT,
 };
 pub use version::{ApiVersion, API_VERSION, API_VERSION_HEADER};

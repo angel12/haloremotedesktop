@@ -7,7 +7,7 @@ use halo_server::testing::{TestServer, TestUser};
 use halo_server::StoreError;
 use halo_server_api::{
     Blob, ChangesResponse, CreateVaultRequest, ErrorCode, PushRequest, PushResponse, PushResult,
-    RecordIn, Role, Scope, VaultList, VaultSummary, MAX_BODY_BYTES,
+    RecordIn, Role, Scope, VaultList, VaultSummary, MAX_BODY_BYTES, MAX_CHANGES_BYTES,
 };
 use reqwest::StatusCode;
 use uuid::Uuid;
@@ -238,6 +238,54 @@ async fn changes_page_at_most_500_and_batches_hold_200() {
     .await;
     let bad_id = vec![record("", 0, 1)];
     expect_error(ada.push(vault, bad_id).await, 400, ErrorCode::BadRequest).await;
+}
+
+/// Final review M3: a page of large records stops at about 8 MiB of
+/// envelopes (clients refuse replies over 64 MiB), always with one record.
+#[tokio::test]
+async fn changes_pages_stop_at_8_mib_of_envelopes() {
+    let server = TestServer::start().await;
+    let (ada, _) = two_users(&server).await;
+    let vault = Uuid::new_v4();
+    ada.create(vault).await;
+    let mib = 1024 * 1024;
+    let large = |id: String, size: usize| RecordIn {
+        envelope: Blob(vec![3; size]),
+        ..record(&id, 0, 0)
+    };
+    // 12 records of 1.5 MiB, in batches under the 16 MiB body limit.
+    for batch in 0..3 {
+        let records = (0..4)
+            .map(|i| large(format!("big{batch}-{i}"), 3 * mib / 2))
+            .collect();
+        ada.push_ok(vault, records).await;
+    }
+    // One record bigger than a page.
+    ada.push_ok(vault, vec![large("huge".into(), 9 * mib)])
+        .await;
+    let mut cursor = 0;
+    let mut sizes = Vec::new();
+    loop {
+        let page = ada.changes_ok(vault, &format!("?cursor={cursor}")).await;
+        let bytes: usize = page
+            .records
+            .iter()
+            .map(|r| r.envelope.as_bytes().len())
+            .sum();
+        assert!(!page.records.is_empty());
+        assert!(
+            bytes <= MAX_CHANGES_BYTES || page.records.len() == 1,
+            "{bytes}"
+        );
+        assert_eq!(page.next_cursor, page.records.last().unwrap().seq);
+        sizes.push(page.records.len());
+        cursor = page.next_cursor;
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(sizes, [5, 5, 2, 1]);
+    assert_eq!(cursor, 13);
 }
 
 #[tokio::test]
