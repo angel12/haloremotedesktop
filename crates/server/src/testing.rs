@@ -11,12 +11,14 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use halo_server_auth::{totp_at, PasswordParams, TotpSecret, TOTP_STEP_SECS};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::api::stream::PING_INTERVAL;
 use crate::state::ServerParts;
 use crate::{api, serve, store, AppState, Config, DataDir, Db, ManualClock, StoreError};
 
@@ -49,6 +51,11 @@ impl TestServer {
 
     /// Starts with `config.toml` text. Panics on setup failure (tests only).
     pub async fn start_with_config(config_toml: &str) -> TestServer {
+        TestServer::start_with(config_toml, PING_INTERVAL).await
+    }
+
+    /// Starts with `config.toml` text and a `/stream` ping interval.
+    pub async fn start_with(config_toml: &str, ping_interval: Duration) -> TestServer {
         let dir = tempfile::tempdir().expect("temp dir");
         let data_dir = DataDir(dir.path().to_path_buf());
         let config = Config::parse(config_toml).expect("test config");
@@ -60,6 +67,7 @@ impl TestServer {
             data_dir,
             clock: clock.clone(),
             password_params: PasswordParams::INSECURE_FOR_TESTS,
+            ping_interval,
         })
         .expect("state");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

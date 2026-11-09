@@ -4,6 +4,7 @@
 mod auth;
 mod error;
 pub mod extract;
+pub mod stream;
 mod vaults;
 
 use axum::extract::{DefaultBodyLimit, State};
@@ -27,6 +28,7 @@ fn api_routes() -> Router<AppState> {
         .route("/me/password", post(auth::change_password))
         .route("/me/keypair", get(auth::get_keypair).put(auth::put_keypair))
         .route("/me/keypair/passphrase", post(auth::update_passphrase))
+        .route("/stream", get(stream::stream))
         .route("/vaults", get(vaults::list).post(vaults::create))
         .route("/vaults/{vault}", delete(vaults::delete))
         .route("/vaults/{vault}/changes", get(vaults::changes))

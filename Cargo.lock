@@ -1789,6 +1789,7 @@ name = "halo-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "halo-server",
  "halo-server-api",
  "halo-server-auth",
@@ -1800,6 +1801,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "tracing",
  "uuid",

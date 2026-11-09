@@ -37,6 +37,8 @@ test-support = ["halo-server-auth/test-support", "dep:tempfile"]
 halo-server = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 reqwest.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 
 [lints]
 workspace = true

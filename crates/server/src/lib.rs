@@ -10,6 +10,7 @@ pub mod clock;
 pub mod config;
 pub mod db;
 mod error;
+pub mod hub;
 pub mod serve;
 pub mod signin;
 pub mod state;

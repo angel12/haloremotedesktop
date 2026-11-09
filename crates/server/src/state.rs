@@ -1,11 +1,16 @@
 //! Shared server state handed to every handler and service.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use halo_server_api::{SignOutReason, StreamEvent};
 use halo_server_auth::{AuthError, Local, PasswordHasher, PasswordParams};
 use tokio::sync::Semaphore;
 
 use crate::signin::SignInGate;
+use uuid::Uuid;
+
+use crate::hub::Hub;
 use crate::{Clock, Config, DataDir, Db};
 
 /// What [`AppState::new`] is built from.
@@ -16,6 +21,8 @@ pub struct ServerParts {
     pub clock: Arc<dyn Clock>,
     /// `PasswordParams::DEFAULT` in production.
     pub password_params: PasswordParams,
+    /// `/stream` ping interval; `api::stream::PING_INTERVAL` in production.
+    pub ping_interval: Duration,
 }
 
 /// Cheap to clone; one per server.
@@ -33,6 +40,8 @@ struct Inner {
     /// One permit per CPU: argon2 (19 MiB each) never runs more widely.
     hashing: Arc<Semaphore>,
     sign_in_gate: Arc<SignInGate>,
+    hub: Arc<Hub>,
+    ping_interval: Duration,
 }
 
 impl AppState {
@@ -49,6 +58,8 @@ impl AppState {
                     std::thread::available_parallelism().map_or(2, |n| n.get()),
                 )),
                 sign_in_gate: SignInGate::new(),
+                hub: Hub::new(),
+                ping_interval: parts.ping_interval,
             }),
         })
     }
@@ -112,20 +123,44 @@ impl AppState {
         &self.inner.sign_in_gate
     }
 
-    /// Tells the device's open stream it was signed out (the WebSocket hub
-    /// arrives with `/stream`).
-    pub fn device_signed_out(&self, device_id: uuid::Uuid, reason: halo_server_api::SignOutReason) {
-        tracing::debug!(device = %device_id, ?reason, "device signed out");
+    /// The WebSocket hub.
+    pub fn hub(&self) -> &Arc<Hub> {
+        &self.inner.hub
+    }
+
+    pub fn ping_interval(&self) -> Duration {
+        self.inner.ping_interval
+    }
+
+    /// Sends `signed_out` to the device's open stream and closes it.
+    pub fn device_signed_out(&self, device_id: Uuid, reason: SignOutReason) {
+        self.inner.hub.sign_out_device(device_id, reason);
+    }
+
+    /// Sends `signed_out` to every open stream of the user and closes them.
+    pub fn user_signed_out(&self, user_id: Uuid, reason: SignOutReason) {
+        self.inner.hub.sign_out_user(user_id, reason);
     }
 
     /// Pokes the members' streams: the vault has records up to `seq`.
-    pub fn vault_changed(&self, vault_id: uuid::Uuid, seq: u64, members: &[uuid::Uuid]) {
-        tracing::debug!(vault = %vault_id, seq, members = members.len(), "vault changed");
+    pub fn vault_changed(&self, vault_id: Uuid, seq: u64, members: &[Uuid]) {
+        self.inner.hub.notify_users(
+            members,
+            &StreamEvent::Changed {
+                changed: vault_id,
+                seq,
+            },
+        );
     }
 
     /// Tells the members' streams the vault is gone.
-    pub fn vault_gone(&self, vault_id: uuid::Uuid, members: &[uuid::Uuid]) {
-        tracing::debug!(vault = %vault_id, members = members.len(), "vault gone");
+    pub fn vault_gone(&self, vault_id: Uuid, members: &[Uuid]) {
+        self.inner.hub.notify_users(
+            members,
+            &StreamEvent::VaultGone {
+                vault_gone: vault_id,
+            },
+        );
     }
 
     /// `public_url` without a trailing slash.
