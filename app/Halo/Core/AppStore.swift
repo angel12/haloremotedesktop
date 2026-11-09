@@ -41,6 +41,10 @@ final class AppStore {
     private(set) var vaults: [VaultStore] = []
     /// Server accounts, one per server (server spec §5.1).
     private(set) var servers: [ServerStore] = []
+    /// The Server… sheet: Add Vault, Welcome, a `halo://server` link or Sign In Again.
+    var serverSignIn: ServerSignInRequest?
+    /// The sheet is past its form (signed in, setting up): links are ignored meanwhile.
+    var serverSignInInProgress = false
     /// The open tabs; they keep running while vaults are locked.
     private(set) var sessions: SessionStore?
     private(set) var busy = false
@@ -639,6 +643,13 @@ final class AppStore {
         server(vault?.serverAccountId)
     }
 
+    /// A `halo://server` link (the invite page's "Open in Halo"): the Server… sheet,
+    /// prefilled. Other links are ignored, as is any link while a sign-in is past its form.
+    func open(_ url: URL) {
+        guard !serverSignInInProgress, let link = ServerLink.parse(url) else { return }
+        serverSignIn = ServerSignInRequest(link: link)
+    }
+
     /// Signs in to a server: the device is registered under this Mac's or iPhone's name,
     /// the refresh token goes into the Keychain, and the account starts syncing. Signing
     /// in again to the same server and user reuses its account (and resumes its vaults).
@@ -670,6 +681,9 @@ final class AppStore {
     /// the Recovery Key to confirm. Throws `.keyPairExists` when another device finished
     /// first: ask for the passphrase instead.
     func setUpKeyPair(_ server: ServerStore, passphrase: String) async throws -> String {
+        guard !busy else { throw Self.busyError }
+        busy = true
+        defer { busy = false }
         let account = server.account
         let setup = try await Task.detached { try account.setupKeyPair(passphrase: passphrase) }.value
         if !server.savePrivateKey(setup.privateKey) { message = Self.biometricsUnavailable }
@@ -735,6 +749,9 @@ final class AppStore {
 
     static let biometricsUnavailable =
         "Face ID / Touch ID unlock isn't available on this device; use your passphrase."
+
+    private static let busyError = HaloError.Failed(
+        kind: .unexpected, message: "Halo is busy. Try again in a moment.", retryable: true)
 
     private static let noRegistry = HaloError.Failed(
         kind: .unexpected, message: "Halo couldn't open its list of vaults.", retryable: false)

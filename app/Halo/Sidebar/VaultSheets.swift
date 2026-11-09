@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The sidebar's "+" for vaults: New Local Vault…, Join iCloud Vault… (only while there is
-/// no iCloud vault) and Restore Backup… (Replace or Keep Both when it clashes).
+/// no iCloud vault), Server… and Restore Backup… (Replace or Keep Both when it clashes).
 struct AddVaultMenu: View {
     @Environment(AppStore.self) private var store
     @State private var creating = false
@@ -20,6 +20,14 @@ struct AddVaultMenu: View {
                 }
                 .accessibilityIdentifier("joinICloudVault")
             }
+            ForEach(store.servers.filter { $0.resumed && !$0.needsSignIn }) { server in
+                Button("Vault from \(server.host)…", systemImage: "server.rack") {
+                    store.serverSignIn = ServerSignInRequest(purpose: .addVaultFrom(accountId: server.id))
+                }
+                .accessibilityIdentifier("addVaultFrom-\(server.host)")
+            }
+            Button("Server…", systemImage: "server.rack") { store.serverSignIn = ServerSignInRequest() }
+                .accessibilityIdentifier("addServerVault")
             Button("Restore Backup…", systemImage: "clock.arrow.circlepath") { picking = true }
                 .accessibilityIdentifier("restoreBackupAsVault")
         } label: {
