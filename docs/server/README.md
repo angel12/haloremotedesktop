@@ -17,11 +17,22 @@ For the proxy, see [nginx-proxy-manager.md](nginx-proxy-manager.md).
    The image is `ghcr.io/angel12/halo-server:latest`; each build is also tagged
    `<version>` (e.g. `0.1.0`) and `<version>-<commit>` (e.g. `0.1.0-1a2b3c4`), if you'd rather pin one.
 3. On first start the server writes `/data/config.toml` with defaults. Set `public_url` to the
-   address people and apps use, e.g. `public_url = "https://halo.example.com"`, then restart:
+   address people and apps use, e.g. `public_url = "https://halo.example.com"`, then restart. The
+   file is inside the named volume, so edit it through the running container (the image has
+   `sed`, and runs as the user that owns the file):
 
    ```sh
+   docker compose exec halo sed -i 's|^public_url = .*|public_url = "https://halo.example.com"|' /data/config.toml
+   docker compose exec halo cat /data/config.toml
    docker compose restart halo
    ```
+
+   The `sed` command replaces only the uncommented `public_url = …` line the server wrote; check
+   with `cat` that it now reads `public_url = "https://halo.example.com"`. Other settings are
+   edited the same way (see [Configuration](#configuration)). Compose names the volume after the
+   project, so `docker volume ls` lists it as `<project>_halo-data` (e.g. `halo_halo-data` for a
+   `docker-compose.yml` in a folder named `halo`); you only need that name to reach the files
+   without the container. With a bind mount instead, edit `config.toml` in that folder on the host.
 
    Invite and setup links are built from `public_url`, so set it **before** opening the setup link:
    the link logged on the very first start points at `http://localhost:8080`. Each start logs a new
@@ -55,7 +66,16 @@ authenticator), manage devices and vaults, and change the session settings.
 
 ## Configuration
 
-`/data/config.toml` (restart after editing):
+`/data/config.toml` (restart after editing). It lives in the data volume; change a setting with
+`sed` through the container, matching the line the server wrote, for example:
+
+```sh
+docker compose exec halo sed -i 's|^trusted_proxies = .*|trusted_proxies = ["172.20.0.0/16"]|' /data/config.toml
+docker compose restart halo
+```
+
+The commented-out `# tls_cert = …` and `# tls_key = …` lines are examples: to use them, replace
+the whole line including the `# ` (e.g. `'s|^# tls_cert = .*|tls_cert = "/data/cert.pem"|'`).
 
 | Setting | Default | Meaning |
 |---|---|---|

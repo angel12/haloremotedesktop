@@ -48,7 +48,7 @@ proxy_read_timeout 120s;
 
 ## 3. Tell Halo about the proxy
 
-Edit `config.toml` in the Halo data volume:
+Set two lines of `/data/config.toml` in the Halo data volume:
 
 ```toml
 public_url = "https://halo.example.com"
@@ -57,6 +57,21 @@ public_url = "https://halo.example.com"
 # these addresses, for sign-in throttling and the device list.
 trusted_proxies = ["172.20.0.0/16"]
 ```
+
+The file is in the named volume (Compose prefixes its name with the project, so `docker volume ls`
+shows `<project>_halo-data`, e.g. `halo_halo-data`), so edit it through the running container, which has `sed` and runs as the file's owner. These
+replace the `public_url = …` and `trusted_proxies = …` lines the server wrote on first start
+(the comments above them are left alone):
+
+```sh
+docker compose exec halo sed -i \
+  -e 's|^public_url = .*|public_url = "https://halo.example.com"|' \
+  -e 's|^trusted_proxies = .*|trusted_proxies = ["172.20.0.0/16"]|' \
+  /data/config.toml
+docker compose exec halo grep -E '^(public_url|trusted_proxies) = ' /data/config.toml
+```
+
+The last command should print exactly your two lines.
 
 Narrow `trusted_proxies` to the network NPM reaches Halo on; the default (`172.16.0.0/12`, every
 Docker bridge network) also trusts any other container on the host to claim any client address. To
