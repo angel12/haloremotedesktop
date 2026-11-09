@@ -337,11 +337,24 @@ pub async fn change_password(
         .hash_password(&req.new)
         .await
         .map_err(|_| Failure::internal())?;
-    state
+    // Whoever else knew the old password is signed out: every other device
+    // and every web admin session (final review I1).
+    let now = state.now();
+    let revoked = state
         .db()
-        .run(move |conn| store::set_password_hash(conn, auth.user_id, &hash))
+        .run(move |conn| {
+            let tx = immediate(conn)?;
+            store::set_password_hash(&tx, auth.user_id, &hash)?;
+            let revoked = store::revoke_other_devices(&tx, auth.user_id, auth.device_id, now)?;
+            store::delete_admin_sessions_for(&tx, auth.user_id)?;
+            tx.commit()?;
+            Ok::<_, StoreError>(revoked)
+        })
         .await?;
-    tracing::info!(user = %username, "password changed");
+    for device in &revoked {
+        state.device_signed_out(*device, halo_server_api::SignOutReason::Revoked);
+    }
+    tracing::info!(user = %username, devices = revoked.len(), "password changed");
     Ok(StatusCode::NO_CONTENT)
 }
 

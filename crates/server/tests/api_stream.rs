@@ -8,7 +8,8 @@ use common::{client, sign_in};
 use futures_util::{SinkExt, StreamExt};
 use halo_server::testing::TestServer;
 use halo_server_api::{
-    Blob, CreateVaultRequest, PushRequest, RecordIn, SignInResponse, SignOutReason, StreamEvent,
+    Blob, CreateVaultRequest, ErrorCode, PushRequest, RecordIn, SignInResponse, SignOutReason,
+    StreamEvent,
 };
 use serde_json::json;
 use tokio::net::TcpStream;
@@ -214,6 +215,86 @@ async fn revoking_the_device_signs_its_stream_out() {
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(server.state.hub().connection_count(), 0);
+}
+
+/// Final review I1: a password change signs out everyone else who knew the
+/// old one: the user's other devices (their streams close and their refresh
+/// is refused as revoked) and their web admin sessions.
+#[tokio::test]
+async fn a_password_change_revokes_the_other_devices_and_admin_sessions() {
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    let mac = sign_in(&server, &ada).await;
+    let phone = sign_in(&server, &ada).await;
+    let mut mac_stream = open_stream(&server, &mac).await;
+    let mut phone_stream = open_stream(&server, &phone).await;
+    let user = ada.id;
+    let admin_sessions = move |conn: &mut rusqlite::Connection| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM admin_sessions WHERE user_id = ?1",
+            [user],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(halo_server::StoreError::from)
+    };
+    let now = server.state.now();
+    server
+        .state
+        .db()
+        .run(move |conn| {
+            halo_server::store::create_admin_session(
+                conn,
+                &halo_server_auth::hash_token("admin-cookie"),
+                &halo_server::store::AdminSession {
+                    user_id: user,
+                    csrf: "csrf".into(),
+                    expires_at: now + 3600,
+                    idle_at: now + 1800,
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(server.state.db().run(admin_sessions).await.unwrap(), 1);
+
+    let resp = client()
+        .post(server.api("/me/password"))
+        .bearer_auth(&mac.access)
+        .json(&json!({ "current": "password-1", "new": "password-2", "totp": server.totp(&ada) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_eq!(
+        next_event(&mut phone_stream).await,
+        Some(StreamEvent::SignedOut {
+            signed_out: SignOutReason::Revoked
+        })
+    );
+    assert_eq!(next_event(&mut phone_stream).await, None, "closed");
+    let resp = client()
+        .post(server.api("/auth/refresh"))
+        .json(&json!({ "refresh": phone.refresh }))
+        .send()
+        .await
+        .unwrap();
+    common::expect_error(resp, 401, ErrorCode::DeviceRevoked).await;
+    assert_eq!(server.state.db().run(admin_sessions).await.unwrap(), 0);
+
+    // The device that changed it carries on.
+    let resp = client()
+        .post(server.api("/auth/refresh"))
+        .json(&json!({ "refresh": mac.refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let vault = create_vault(&server, &mac).await;
+    push_one(&server, &mac, vault, "after").await;
+    assert!(matches!(
+        next_event(&mut mac_stream).await,
+        Some(StreamEvent::Changed { .. })
+    ));
 }
 
 #[tokio::test]

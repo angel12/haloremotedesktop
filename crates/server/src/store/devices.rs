@@ -241,11 +241,34 @@ pub fn revoke_user_devices(
     user_id: Uuid,
     now: i64,
 ) -> Result<Vec<Uuid>, StoreError> {
+    revoke_devices_except(conn, user_id, None, now)
+}
+
+/// Revokes all of a user's live devices but `keep` (a password change keeps
+/// the device that made it); returns the ones revoked.
+pub fn revoke_other_devices(
+    conn: &Connection,
+    user_id: Uuid,
+    keep: Uuid,
+    now: i64,
+) -> Result<Vec<Uuid>, StoreError> {
+    revoke_devices_except(conn, user_id, Some(keep), now)
+}
+
+fn revoke_devices_except(
+    conn: &Connection,
+    user_id: Uuid,
+    keep: Option<Uuid>,
+    now: i64,
+) -> Result<Vec<Uuid>, StoreError> {
     let live: Vec<Uuid> = {
         let mut stmt =
             conn.prepare("SELECT id FROM devices WHERE user_id = ?1 AND revoked_at IS NULL")?;
         let rows = stmt.query_map([user_id], |row| row.get(0))?;
-        rows.collect::<Result<_, _>>()?
+        rows.collect::<Result<Vec<Uuid>, _>>()?
+            .into_iter()
+            .filter(|id| Some(*id) != keep)
+            .collect()
     };
     for id in &live {
         revoke_device(conn, *id, now)?;

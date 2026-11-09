@@ -266,3 +266,4 @@ Plan S4 (app):
 Final review:
 
 - **A server vault's backup gets its own passphrase.** Its header has no passphrase or Recovery Key wraps, so Export Backup… asks for a passphrase for the backup (entered twice, as for a new vault) and shows a new Recovery Key once; the exported copy's header wraps the vault key under both (the vault must be unlocked) and opens as a Local vault without the server. The live vault is unchanged; a vault with its own passphrase exports as before.
+- **Changing the password signs out everyone else.** `POST /me/password` revokes every other device of the user in the same transaction (their streams get `signed_out: revoked`, their refresh is refused with `device_revoked`) and ends the user's web admin sessions; the device that changed it stays signed in. The web admin has no password change of its own (a reset already does this).
