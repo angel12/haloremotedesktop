@@ -123,6 +123,9 @@ pub struct VaultRegistry {
     root: PathBuf,
     kdf: KdfParams,
     state: Mutex<State>,
+    /// Server accounts opened so far (`servers.json` holds their records).
+    accounts: Mutex<crate::server_account::Accounts>,
+    server_timing: Mutex<halo_sync_http::Timing>,
 }
 
 fn storage(message: impl Into<String>) -> HaloError {
@@ -343,6 +346,8 @@ impl VaultRegistry {
                 entries,
                 cores: HashMap::new(),
             }),
+            accounts: Mutex::new(Default::default()),
+            server_timing: Mutex::new(halo_sync_http::Timing::default()),
         }))
     }
 
@@ -485,10 +490,9 @@ impl VaultRegistry {
 
 // --- server vaults (spec 2026-11-08 §5) ------------------------------------
 
-// Wired into ServerAccount by the next task.
-#[allow(dead_code)]
 impl VaultRegistry {
     /// The entry with `id`.
+    #[allow(dead_code)] // Used by Move to Server (next task).
     pub(crate) fn entry(&self, id: &str) -> Result<VaultEntry, HaloError> {
         self.state()?
             .entries
@@ -547,6 +551,7 @@ impl VaultRegistry {
 
     /// Switches an entry to a server vault in place (same id, folder, name
     /// and position), for Move to Server and for converting a moved vault.
+    #[allow(dead_code)] // Used by Move to Server (next task).
     pub(crate) fn switch_to_server(
         &self,
         id: &str,
@@ -584,6 +589,20 @@ impl VaultRegistry {
 
     pub(crate) fn kdf(&self) -> KdfParams {
         self.kdf
+    }
+
+    pub(crate) fn server_accounts_slot(&self) -> &Mutex<crate::server_account::Accounts> {
+        &self.accounts
+    }
+
+    pub(crate) fn server_timing(&self) -> halo_sync_http::Timing {
+        *self.server_timing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Shorter waits for tests; accounts opened afterwards use them.
+    #[cfg(test)]
+    pub(crate) fn set_server_timing(&self, timing: halo_sync_http::Timing) {
+        *self.server_timing.lock().unwrap_or_else(|e| e.into_inner()) = timing;
     }
 }
 
@@ -739,11 +758,16 @@ impl VaultRegistry {
     /// one). With `delete_data` the folder is deleted too.
     pub fn remove(&self, id: String, delete_data: bool) -> Result<(), HaloError> {
         // Locking the core calls its listeners: the registry is unlocked by then.
-        let core = {
+        let (core, kind) = {
             let mut state = self.state()?;
-            if !state.entries.iter().any(|e| e.id == id) {
+            let Some(kind) = state
+                .entries
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.kind.clone())
+            else {
                 return Err(HaloError::not_found());
-            }
+            };
             let next: Vec<VaultEntry> = state
                 .entries
                 .iter()
@@ -751,8 +775,15 @@ impl VaultRegistry {
                 .cloned()
                 .collect();
             self.save(&mut state, next)?;
-            state.cores.remove(&id)
+            (state.cores.remove(&id), kind)
         };
+        if let (Some(core), VaultKind::Server { account_id, .. }) = (&core, &kind) {
+            // A server vault stops syncing before it is locked or deleted.
+            let account = self.accounts()?.get(account_id);
+            if let Some(account) = account {
+                account.detach(core);
+            }
+        }
         if let Some(core) = core {
             core.lock();
             core.close_sessions();

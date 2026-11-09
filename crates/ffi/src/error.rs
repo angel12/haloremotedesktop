@@ -27,6 +27,20 @@ pub enum ErrorKind {
     UnsupportedKeyType,
     /// Replacement was attempted; restore a recovery snapshot before resuming sync.
     RestoreIncomplete,
+    /// Server sign-in: the username, password or code is wrong.
+    SignInFailed,
+    /// Too many attempts (or wrong codes); `message` says how long to wait.
+    Throttled,
+    /// The server can't be reached (or its certificate isn't trusted).
+    ServerUnreachable,
+    /// The server refused this device's session: sign in again.
+    SignedOut,
+    /// The server needs a newer version of Halo.
+    UpdateRequired,
+    /// Another device set up the key pair first: unlock it with the passphrase.
+    KeyPairExists,
+    /// The account has no key pair yet: set one up.
+    NoKeyPair,
 }
 
 /// The only error type that crosses into Swift. `message` is user-presentable.

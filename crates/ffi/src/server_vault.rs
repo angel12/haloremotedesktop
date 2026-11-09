@@ -91,6 +91,7 @@ impl HaloCore {
     }
 
     /// Caches the grant of an existing vault (Move to Server, converting a moved vault).
+    #[allow(dead_code)] // Used by Move to Server (next task).
     pub(crate) fn save_server_grant(&self, grant: &[u8], user_id: Uuid) -> Result<(), HaloError> {
         let mut inner = self.lock_inner()?;
         let store = match &mut inner.phase {
@@ -136,6 +137,7 @@ impl HaloCore {
     }
 
     /// The unlocked vault's key, to seal it for the server.
+    #[allow(dead_code)] // Used by Move to Server (next task).
     pub(crate) fn vault_key(&self) -> Result<VaultKey, HaloError> {
         match &self.lock_inner()?.phase {
             Phase::Unlocked { repo, .. } => Ok(repo.key().clone()),

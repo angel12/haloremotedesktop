@@ -679,10 +679,8 @@ impl SyncEngine {
 }
 
 /// `sync_account` of a vault synced with a server: `server:<url>#<account id>`.
-#[allow(dead_code)] // Wired into ServerAccount by the next task.
 pub(crate) const SERVER_ACCOUNT_PREFIX: &str = "server:";
 
-#[allow(dead_code)] // Wired into ServerAccount by the next task.
 impl SyncEngine {
     /// Switches the engine to a Halo server (spec 2026-11-08 §5.2, §5.4):
     /// snapshots a vault that holds records, forgets every iCloud version
