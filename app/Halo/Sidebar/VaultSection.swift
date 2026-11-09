@@ -90,6 +90,8 @@ struct VaultHeader: View {
     @State private var newName = ""
     @State private var removing = false
     @State private var account: ServerStore?
+    @State private var moving = false
+    @State private var deletingICloudCopy = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -137,9 +139,19 @@ struct VaultHeader: View {
                 .accessibilityIdentifier("vaultSettings")
                 Divider()
             }
+            if vault.isICloud, vault.phase == .unlocked, vault.sync?.movedTo == nil {
+                Button("Move to Server…", systemImage: "server.rack") { moving = true }
+                    .accessibilityIdentifier("moveToServer")
+            }
             if let server = store.server(of: vault) {
                 Button("Server Account…", systemImage: "person.crop.circle") { account = server }
                     .accessibilityIdentifier("serverAccount")
+            }
+            if vault.hasICloudCopy {
+                Button("Delete iCloud Copy…", systemImage: "icloud.slash", role: .destructive) {
+                    deletingICloudCopy = true
+                }
+                .accessibilityIdentifier("deleteICloudCopy")
             }
             Button("Remove from This Device…", systemImage: "trash", role: .destructive) { removing = true }
                 .accessibilityIdentifier("removeVault")
@@ -151,6 +163,8 @@ struct VaultHeader: View {
         }
         .sheet(isPresented: $removing) { RemoveVaultSheet(vault: vault) }
         .sheet(item: $account) { ServerAccountSheet(server: $0) }
+        .sheet(isPresented: $moving) { MoveToServerSheet(vault: vault) }
+        .sheet(isPresented: $deletingICloudCopy) { DeleteICloudCopySheet(vault: vault) }
     }
 }
 

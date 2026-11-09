@@ -100,6 +100,9 @@ struct ServerSignInRequest: Identifiable, Equatable {
         case signInAgain(accountId: String)
         /// Add Vault → a signed-in server: straight to its vaults (the key pair first if locked).
         case addVaultFrom(accountId: String)
+        /// An iCloud vault that moved to this server (server spec §5.4 step 4): converted in
+        /// place once the key pair is unlocked.
+        case convertMoved(entryId: String)
     }
 
     let id = UUID()

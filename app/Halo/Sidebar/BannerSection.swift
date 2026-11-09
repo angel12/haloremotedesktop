@@ -18,6 +18,12 @@ struct VaultBanners: View {
             if let server = store.server(of: vault) {
                 ServerBanners(vault: vault, server: server)
             }
+            if let movedTo = vault.sync?.movedTo, !vault.isServer {
+                MovedVaultBanner(vault: vault, server: movedTo)
+            }
+            if let move = store.moves[vault.id], move.showsInSection {
+                MoveProgressRow(vault: vault, state: move)
+            }
             if status.quarantined > 0 {
                 HStack {
                     Label("\(status.quarantined) items couldn't be read", systemImage: "exclamationmark.triangle")

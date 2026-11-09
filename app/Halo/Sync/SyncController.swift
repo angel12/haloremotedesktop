@@ -35,6 +35,10 @@ final class SyncController {
     private(set) var lastSynced: Date?
     /// The last CloudKit or account problem, shown with the status.
     private(set) var lastError: String?
+    /// The server this vault moved to (server spec §5.4): iCloud sync stopped for it here.
+    private(set) var movedTo: String?
+    /// Called after the driver sent changes without failures (a Move to Server waits for it).
+    @ObservationIgnored var onSent: (() -> Void)?
 
     /// False when this build has no iCloud container (ad-hoc and test builds).
     let available: Bool
@@ -317,6 +321,18 @@ final class SyncController {
 
     func refresh() {
         status = try? engine.status()
+        movedTo = (try? engine.movedTo()) ?? nil
+    }
+
+    /// Whether every change made here has reached iCloud (the move's settings change too).
+    var allSent: Bool { status?.pending == 0 }
+
+    /// A Move to Server: sends what's queued now (the settings change carrying the move).
+    func sendForMove() async {
+        guard available, !restoring, let driver else { return }
+        await driver.registerPending()
+        try? await driver.send()
+        refresh()
     }
 
     // MARK: Private
@@ -459,6 +475,7 @@ final class SyncController {
                 lastError = nil
             }
             refresh()
+            if !hadFailures { onSent?() }
         case .failed(let message):
             lastError = message
             refresh()

@@ -45,6 +45,8 @@ final class AppStore {
     var serverSignIn: ServerSignInRequest?
     /// The sheet is past its form (signed in, setting up): links are ignored meanwhile.
     var serverSignInInProgress = false
+    /// Move to Server, per iCloud vault entry, while it runs or waits (server spec §5.4).
+    var moves: [String: MoveState] = [:]
     /// The open tabs; they keep running while vaults are locked.
     private(set) var sessions: SessionStore?
     private(set) var busy = false
@@ -80,6 +82,22 @@ final class AppStore {
     @ObservationIgnored private var wasInBackground = false
     /// When each server account's Halo passphrase was last entered.
     @ObservationIgnored let passphrases: PassphraseSchedule
+    /// Moves whose upload finished, waiting for iCloud before they finish: entry → account.
+    @ObservationIgnored private var pendingFinishes: [String: String] = [:]
+    /// Entries whose finish is running: a second call (a send and a launch retry at once)
+    /// returns at once.
+    @ObservationIgnored private var finishing: Set<String> = []
+    /// The Rust call that switches an entry to the server (tests replace it: no iCloud there).
+    @ObservationIgnored var finishMoveCall: @Sendable (ServerAccount, String) throws -> VaultEntry = { account, id in
+        try account.finishMoveToServer(entryId: id)
+    }
+    /// Whether the CloudKit driver has sent everything, the move's settings change too,
+    /// after asking it to send (tests replace it: no iCloud there).
+    @ObservationIgnored var iCloudHasSent: @MainActor (VaultStore) async -> Bool = { vault in
+        guard let sync = vault.sync else { return true }
+        if !sync.allSent { await sync.sendForMove() }
+        return sync.allSent
+    }
 
     /// `root` is Halo's folder (`vaults.json`, `vaults/`, `session-tabs.json`).
     /// `remembersTabs` false keeps tabs in memory (tests). `cloudContainer` nil or empty
@@ -172,6 +190,7 @@ final class AppStore {
         if let tabsURL, vaults.count == 1 { TabsFile.addVaultIds(at: tabsURL, vaultId: vaults[0].id) }
         derivePhase()
         if phase == .locked { await unlockWithBiometrics() }
+        resumePendingMoves()
     }
 
     /// Welcome: creates the first vault and shows its Recovery Key. An iCloud vault (Join
@@ -374,7 +393,8 @@ final class AppStore {
         var legacyFailed = false
         var notices: [(VaultStore, String)] = []
         let unlockedServers = await resumeServers(waiting, keys: keys)
-        for vault in locked {
+        // A resume may have finished a move Rust repaired: such a vault's store was replaced.
+        for vault in locked.compactMap({ self.vault($0.id) }) where vault.phase == .locked {
             if let accountId = vault.serverAccountId {
                 guard unlockedServers.contains(accountId), let server = server(accountId) else { continue }
                 do { try await vault.unlock(fromGrantOf: server.account) }
@@ -674,6 +694,8 @@ final class AppStore {
             servers.append(server)
         }
         server.signedIn()
+        await reconcileEntries()
+        resumePendingMoves()
         return (server, signedIn.hasKeyPair)
     }
 
@@ -813,6 +835,150 @@ final class AppStore {
         servers.removeAll { $0.id == accountId }
     }
 
+    // MARK: Move to Server (server spec §5.4)
+
+    /// Uploads the iCloud vault to `server` under the same id and key (resumable: run it
+    /// again after a failure), then finishes once iCloud has the settings change that
+    /// tells other devices.
+    func moveToServer(_ vault: VaultStore, server: ServerStore) async {
+        guard vault.isICloud, vault.phase == .unlocked else { return }
+        switch moves[vault.id] {
+        case .uploading?, .finishing?: return
+        default: break
+        }
+        moves[vault.id] = .uploading
+        let (account, id) = (server.account, vault.id)
+        do {
+            let progress = try await Task.detached { try account.moveVaultToServer(entryId: id) }.value
+            moves[id] = .waitingForICloud(uploaded: progress.uploaded)
+            pendingFinishes[id] = server.id
+            await finishMove(id)
+        } catch {
+            moves[id] = .failed(presentableMessage(error))
+        }
+    }
+
+    /// Finishes a move whose upload is done: once the CloudKit driver has sent the settings
+    /// change it stops, and the entry becomes a server vault in place. While iCloud hasn't
+    /// got it, Rust refuses and the move waits for the next send (or the next launch).
+    func finishMove(_ entryId: String) async {
+        // Checked and claimed before the first suspension, so only one finish runs.
+        guard !finishing.contains(entryId), let accountId = pendingFinishes[entryId],
+              let server = server(accountId), let vault = vault(entryId), vault.isICloud else { return }
+        if case .uploading? = moves[entryId] { return }
+        finishing.insert(entryId)
+        defer { finishing.remove(entryId) }
+        // After every suspension: still this iCloud store (not replaced by a reconcile).
+        let current = { [unowned self] in self.vault(entryId) === vault && vault.isICloud }
+        let sent = await iCloudHasSent(vault)
+        guard current() else { return }
+        guard sent else {
+            if moves[entryId] == nil { moves[entryId] = .waitingForICloud(uploaded: 0) }
+            return
+        }
+        let previous = moves[entryId]
+        moves[entryId] = .finishing
+        await vault.sync?.shutDown()
+        let (account, call) = (server.account, finishMoveCall)
+        do {
+            let entry = try await Task.detached { try call(account, entryId) }.value
+            pendingFinishes[entryId] = nil
+            if current() {
+                vault.key.delete()
+                replace(vault, with: entry)
+            }
+            moves[entryId] = .moved(host: server.host)
+        } catch {
+            // Most often "Waiting for iCloud": sync resumes and the next send retries.
+            if current() { await vault.sync?.finishRestore() }
+            let retryable = (error as? HaloError)?.isRetryable ?? false
+            let back: MoveState = switch previous {
+            case nil, .finishing?: .waitingForICloud(uploaded: 0)
+            case let state?: state
+            }
+            moves[entryId] = retryable ? back : .failed(presentableMessage(error))
+        }
+    }
+
+    /// Rust may switch an entry by itself (a move whose switch a crash interrupted is
+    /// repaired at resume or sign-in): a store still holding it as iCloud stops its
+    /// CloudKit driver, drops its vault key and becomes a server vault in place.
+    func reconcileEntries() async {
+        guard let registry else { return }
+        await reconcile(with: registry.vaults())
+    }
+
+    func reconcile(with entries: [VaultEntry]) async {
+        for entry in entries where entry.isServer {
+            guard let vault = vault(entry.id), vault.isICloud else { continue }
+            await vault.sync?.shutDown()
+            guard self.vault(entry.id) === vault else { continue }
+            vault.key.delete()
+            pendingFinishes[entry.id] = nil
+            replace(vault, with: entry)
+        }
+    }
+
+    /// At launch and after signing in: moves whose upload finished but whose finish didn't
+    /// run (`pendingMoves`) finish once iCloud has the settings change.
+    func resumePendingMoves() {
+        for server in servers {
+            for entryId in server.account.pendingMoves() where pendingFinishes[entryId] == nil {
+                pendingFinishes[entryId] = server.id
+                if moves[entryId] == nil { moves[entryId] = .waitingForICloud(uploaded: 0) }
+                Task { await finishMove(entryId) }
+            }
+        }
+    }
+
+    /// The signed-in account on the server an iCloud vault moved to, if any.
+    func serverAccount(forMovedTo url: String) -> ServerStore? {
+        let wanted = Self.comparable(url)
+        return servers.first { Self.comparable($0.url) == wanted && !$0.isSignedOut }
+    }
+
+    /// Another device moved this iCloud vault: with the key pair unlocked, its entry becomes
+    /// a server vault in place (unlocked); unsent local edits are pushed and merge.
+    func convertMovedVault(_ vault: VaultStore, server: ServerStore) async throws {
+        let (account, id) = (server.account, vault.id)
+        await vault.sync?.shutDown()
+        let entry: VaultEntry
+        do {
+            entry = try await Task.detached { try account.convertMovedVault(entryId: id) }.value
+        } catch {
+            await vault.sync?.finishRestore()
+            throw error
+        }
+        vault.key.delete()
+        replace(vault, with: entry)
+    }
+
+    /// Delete iCloud Copy…: the CloudKit zone the move left behind, then Rust forgets it.
+    func deleteICloudCopy(of vault: VaultStore) async throws {
+        guard let core = vault.core else { throw VaultStore.noCore }
+        guard let cloudContainer, !cloudContainer.isEmpty else { throw SyncUnavailable() }
+        try await CloudZone.delete(containerID: cloudContainer)
+        try core.forgetIcloudCopy()
+        vault.refreshStatus()
+    }
+
+    /// Swaps a vault's store for one made from its changed entry (same id, folder, tabs and
+    /// selection), e.g. iCloud → server.
+    private func replace(_ vault: VaultStore, with entry: VaultEntry) {
+        guard let registry, let index = vaults.firstIndex(where: { $0.id == vault.id }) else { return }
+        let fresh = makeVault(entry, registry: registry)
+        vaults[index] = fresh
+        fresh.openLibraryIfUnlocked()
+        server(entry.serverAccountId)?.refreshVault(entry.id)
+        derivePhase()
+    }
+
+    private static func comparable(_ url: String) -> String {
+        var url = url.lowercased()
+        while url.hasSuffix("/") { url.removeLast() }
+        return url
+    }
+
     /// A registry entry Rust just made: its section, then the app's phase.
     private func adopt(_ entry: VaultEntry) throws -> VaultStore {
         guard let registry else { throw Self.noRegistry }
@@ -887,6 +1053,7 @@ final class AppStore {
             }
             if key != nil, server.keyPairUnlocked { unlocked.insert(server.id) }
         }
+        await reconcileEntries()
         return unlocked
     }
 
@@ -937,6 +1104,10 @@ final class AppStore {
             dataDir: root.appending(path: "vaults/\(entry.id)", directoryHint: .isDirectory),
             cloudContainer: cloudContainer, workspace: workspace)
         vault.onPhaseChange = { [weak self] in self?.derivePhase() }
+        vault.sync?.onSent = { [weak self, weak vault] in
+            guard let self, let id = vault?.id, self.pendingFinishes[id] != nil else { return }
+            Task { await self.finishMove(id) }
+        }
         vault.onVaultChange = { [weak self, weak vault] in
             if let self, let vault { self.adoptName(of: vault) }
         }

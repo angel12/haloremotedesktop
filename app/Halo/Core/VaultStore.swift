@@ -79,6 +79,9 @@ final class VaultStore: Identifiable {
     /// A server vault the server deleted, or whose access was removed: its sync stopped and
     /// the local copy waits to be exported and removed (server spec §5.3).
     var gone = false
+    /// A vault moved to a server from this device whose iCloud zone is still there
+    /// (Delete iCloud Copy… offers to remove it).
+    private(set) var hasICloudCopy = false
 
     /// Nil when the database couldn't be opened (`phase` is `.failed`).
     @ObservationIgnored private(set) var core: HaloCore?
@@ -328,6 +331,7 @@ final class VaultStore: Identifiable {
         guard let core else { return }
         do { status = try core.status() }
         catch { phase = .failed(presentableMessage(error)) }
+        hasICloudCopy = isServer && ((try? core.hasIcloudCopy()) ?? false)
     }
 
     // MARK: Private

@@ -14,7 +14,8 @@ struct AddVaultMenu: View {
         Menu {
             Button("New Local Vault…", systemImage: "internaldrive") { creating = true }
                 .accessibilityIdentifier("newLocalVault")
-            if store.sync == nil, store.cloudAvailable {
+            // Not while a moved vault's iCloud copy remains: Delete iCloud Copy… comes first.
+            if store.sync == nil, store.cloudAvailable, !store.vaults.contains(where: \.hasICloudCopy) {
                 Button("Join iCloud Vault…", systemImage: "icloud.and.arrow.down") {
                     joining = store.beginICloudJoin()
                 }

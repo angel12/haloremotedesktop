@@ -83,6 +83,12 @@ struct ServerSignInSheet: View {
                 server = account
                 step = account.keyPairUnlocked ? .vaults : .passphrase
             }
+            // A moved vault whose server is already signed in here: no new sign-in.
+            if case .convertMoved = request.purpose, let account = store.serverAccount(forMovedTo: request.url),
+               account.resumed {
+                server = account
+                if account.keyPairUnlocked { finishKeyPair() } else { step = .passphrase }
+            }
         }
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 480)
@@ -106,6 +112,13 @@ struct ServerSignInSheet: View {
             // A refused session locked the vaults while the key pair stayed unlocked.
             if let server { Task { await store.openLockedVaults(of: server) } }
             dismiss()
+        case .convertMoved(let entryId):
+            guard let server, let vault = store.vault(entryId) else { return dismiss() }
+            Task {
+                do { try await store.convertMovedVault(vault, server: server) }
+                catch { vault.message = presentableMessage(error) }
+                dismiss()
+            }
         }
     }
 }
@@ -220,7 +233,7 @@ struct ServerSignInForm: View {
     private func accountId(of request: ServerSignInRequest) -> String? {
         switch request.purpose {
         case .signInAgain(let id), .addVaultFrom(let id): id
-        case .addVault: nil
+        case .addVault, .convertMoved: nil
         }
     }
 
