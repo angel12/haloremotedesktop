@@ -186,3 +186,79 @@ Shipped as `docs/server/nginx-proxy-manager.md`:
 | **S4: app** | Sign-in and invite UI, server vault sections and status, Server Account sheet, Move to Server, UI tests with `test-halo-server` | S3 |
 
 S2 and S3 can run in parallel.
+
+## 9. Manual checklist
+
+Run once before release, on a real server behind Nginx Proxy Manager, a Mac and an iPhone with Face ID:
+
+- **Nginx Proxy Manager:** set up the proxy host as `docs/server/nginx-proxy-manager.md` says (Websockets Support, Let's Encrypt with Force SSL, `client_max_body_size 16m;`, `proxy_read_timeout 120s;`, `trusted_proxies` set to the proxy's network). Open the first-run link, create the admin, add a user and open the invite link on the iPhone: "Open in Halo" opens the Server… sheet with the URL and username filled in. Sign in on the Mac and the iPhone; the web admin's Devices page shows both with their device names and the client IPs (not the proxy's). An edit on one shows on the other within seconds and the status reads "Synced"; leave both idle for 5 minutes and edit again (the socket survives the proxy's timeout). Stop the container: the status reads "Can't reach *host*", edits still work and are sent when it's back. An `http://` address of the public host name is refused.
+- **A real two-device iCloud move:** with the iCloud vault on the Mac and the iPhone, add an item on the iPhone while it's offline, then on the Mac choose Move to Server…. The Mac's section turns into a server vault in place (same name, tabs and selection). Bring the iPhone online: it shows "This vault moved to *server*. Sign in to keep using it."; sign in there; the vault converts in place and the offline item reaches the Mac. Until the copy is deleted, Add Vault doesn't offer Join iCloud Vault…. On the Mac, Delete iCloud Copy… (it asks to open Halo on the other devices first) removes the CloudKit zone (CloudKit Console shows it gone), and Join iCloud Vault… is offered again. Quit the Mac app between the upload and the switch once: the next launch finishes the move.
+- **Face ID unlocking a server vault:** on the iPhone with a Local or iCloud vault and a server vault, lock and relaunch: one Face ID prompt opens every vault. Leave the app running over an hour (a refresh-token rotation): no prompt appears. Lock the iPhone with Halo in the background for longer than the access-token lifetime (the server's re-check interval, 1 hour by default), unlock it and relaunch Halo: one prompt, the server vault opens and syncs (the rotated refresh token was saved while the phone was locked). Revoke the iPhone in the web admin: the server vault locks and offers Sign In Again…; signing in and the Halo passphrase reopen it with its queued edits sent. Set "Require passphrase every 1 day": the next day Face ID opens the other vaults, and the server vault asks for the Halo passphrase.
+
+## 10. Changes made while planning and building S1–S4
+
+Plan S1 (server core):
+
+- **The sign-in response adds `user_id`,** which the client needs to seal vault keys to `vault_id ‖ user_id`.
+- **`settings` is `{ access_ttl_secs, idle_limit_days, passphrase_every_days }`,** so the app can schedule renewals and show the limits.
+- **The stream sends `{"ready":true}`** once the token is accepted; sign-out reasons are `revoked`, `disabled`, `deleted` and `invalid_token`.
+- **Two extra tables:** `refresh_history` (reuse of any rotated refresh token) and `setup_tokens` (the first-run and `reset-admin` links, since the CLI can run beside the server).
+- **Ids are 16-byte UUID blobs;** usernames are unique, case-insensitive, 1–64 characters of `A–Z a–z 0–9 . _ - @`; passwords are at least 8 characters.
+- **Pushes:** a record the server doesn't have is accepted whatever its `base_seq`, and a second write to one id in a batch conflicts.
+- **`/changes` clamps `limit` to 1–500** instead of rejecting it, returns `head`, and answers a cursor beyond it with 409 `cursor_ahead` so a device resyncs after a restore.
+- **Errors:** a wrong TOTP code is `invalid_credentials` until the fifth (`totp_locked`, 429); a disabled account is reported only after both factors pass; throttling is 429 with `retry_after`.
+- **Failure counters reset** after 1 hour without failures (backoff) and 15 minutes (TOTP lock).
+- **Idle expiry revokes the device;** old access tokens live to their expiry after a refresh but stop at once on revoke or disable.
+- **The last enabled admin** can't be disabled, demoted or deleted; a `reset-admin` link lasts 24 hours; the first-run link is replaced at each start until an admin exists.
+- **Stream limits:** the first message within 10 s, three silent ping intervals close the socket, a socket more than 256 messages behind is dropped (the client reconnects and pulls).
+- **Nightly backups use the container's local time** (UTC unless `TZ` is set); they are one-pass online backups written with mode 0600, and stale partial files are removed.
+- **Refresh grace:** the immediately previous refresh token is accepted once within 60 s of its rotation; any other reuse revokes the device; of two racing refreshes only the later pair stays live.
+- **`POST /vaults` and existing ids:** the caller's own deleted vault id is re-created (sequence numbers keep increasing); the caller's live vault answers 409 `vault_exists` with its summary (resume a move); anyone else's id answers 409 `vault_id_unavailable`.
+- **TOTP codes are single-use:** the last accepted step is stored, and the enrolment code of an invite or setup is used up.
+- **Limits:** password hashing runs under a semaphore sized to the CPU count, the connection pool is bounded, and IPv6 clients are throttled per /64.
+
+Plan S2 (web admin and Docker):
+
+- **No htmx:** confirmations are in `admin.js`; a strict CSP, `no-store`, `DENY`, `nosniff` and `no-referrer` on every page, and asset URLs carry a content hash.
+- **Actions redirect after posting;** one-time messages (invite links) are held in memory per admin session, so a restart loses an unread one; public forms re-render with a 4xx.
+- **Cookies are `__Host-halo_admin` and `__Host-halo_form`;** the prefix and Secure are dropped only for `http://localhost`.
+- **Signing in ends the browser's previous admin session;** expired sessions are swept nightly.
+- **Setup and reset end on a "done" page** asking to sign in with the next code; setup doesn't sign the admin in; a reset signs out the admin's devices and re-enables the account.
+- **Self-protection:** from the web admin an admin can't re-issue their own invite or disable, demote or delete themselves; `reissue_invite` refuses the last enabled admin.
+- **Times show in UTC;** a vault's short id is its first 8 hex digits.
+- **Image tags are `latest`, `<version>` and `<version>-<sha7>`;** CI builds with `--pull` in a `docker-main` concurrency group, with tag-pinned base images.
+- **`halo-server healthcheck`** does the image's health check without curl.
+- **`/invite/done?user=` shows the name from the query,** escaped (content spoofing only, accepted).
+
+Plan S3 (client crypto and sync):
+
+- **hyper and the app's own rustls instead of reqwest,** with the system trust store (private CAs installed on the device work); an untrusted certificate is an error, with no "trust anyway".
+- **The server gains `PATCH /api/v1/me/device` `{ name }`** for the device name (at most 100 characters; empty becomes "Unnamed device").
+- **Refresh:** 15 s per request; an unknown outcome is retried with the same token only within 50 s of its first send; the refresh and its Keychain save run in their own task.
+- **Only a Halo JSON error with a `Halo-Api` header is an API answer;** a proxy's bare 404 or 403 never means "vault deleted".
+- **Key pair wraps describe themselves** (version, kind, argon2 parameters, salt) and are authenticated with both public keys.
+- **Server vaults keep a local key-check header** (never synced), and the sealed grant is cached in the vault's database, so a server vault unlocks offline.
+- **Sync reuses the existing engine in a "server mode"** (versions reset, everything queued, pull before push; `cursor_ahead` resets and pulls from 0); a socket silent for 75 s is dropped and connections use TCP keepalive.
+- **Statuses are the five plus `Error { message }`** (a rotated token the Keychain refused), and a vault can be reported gone.
+- **One account per server URL;** `account_id` is the server's user id; `signOut()` returns whether the server revoked the device and always signs out locally; removing an account revokes the device first.
+- **A new device trusts the server's grant on first use:** until slice 3 signs grants, attaching a vault believes the vault key the server hands over; the only check is that it opens at least one of the vault's first records (attaching is refused otherwise). A malicious server could hand a fresh device a key of its own choosing for a vault that's still empty.
+- **`vaults.json` is version 2 only while a server entry exists.**
+- **Move to Server is two calls:** `moveVaultToServer` (resumable; `vault_exists` resumes only when its grant opens to the local key) and `finishMoveToServer` once iCloud has the `moved_to` change; `pendingMoves()` finishes on launch.
+- **`moved_to` is sticky in merges;** other devices stop iCloud sync for the vault and expose `SyncEngine.movedTo()`. An older app whose whole copy wins can still clear it.
+- **`test-halo-server` is its own crate** with the real clock; its code port hands out only unused codes, so a sign-in can wait up to 30 s.
+
+Plan S4 (app):
+
+- **`ServerAccount.lockKeyPair()` is added to the FFI** (in S4's Task 1, since S3 was final): it forgets (zeroizes) the unlocked key pair and nothing else. Halo calls it for every account on Lock and auto-lock, so a server vault reopens only through the prompt or the Halo passphrase.
+- **Keychain:** a server account keeps `server-refresh.<account>` (the refresh token) and `server-key.<account>` (the key pair's 64 private bytes) behind `.userPresence`; server vaults keep no `vault-key.<id>` item and open from their grants. The "Unlock Halo" prompt reads these with the vault keys, and a server vault opens at Face ID / Touch ID only when its account's key was read in that prompt. Rotated tokens are written with delete + add from the listener, and refused once the account signed out or was removed. Refresh-token items use `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (still behind `.userPresence` to read), because sync rotates them while the device may be locked; private-key and vault-key items stay `WhenUnlocked`.
+- **A server vault's Unlock with Passphrase… and the lock screen take the Halo passphrase,** which opens every vault of that server; it needs the server (the key pair is fetched), so offline only Face ID / Touch ID opens a server vault.
+- **Entry points:** Welcome has "Sign in to a server"; Add Vault has Server… and, per signed-in server, "Vault from *host*…". The vault picker lists vaults newest first by short id and creation date, because names are encrypted.
+- **Links:** `halo://server?url=&user=` opens the Server… sheet (the app registers the `halo` scheme). An invite link (`https://<server>/invite/<token>`) pasted into the URL field is looked up with "Use Invite Link"; https links don't open the app (no universal links).
+- **A vault gone from the server isn't removed by itself:** its section says so and "Export or Remove…" opens Remove from This Device…, which offers Export Backup… and asks for the name.
+- **Signed out:** the vault's section and, when every vault is locked, the lock screen offer Sign In Again…; afterwards the vaults reopen with the Halo passphrase (or from the grant when the key pair stayed unlocked). The lock screen also says whether the server revoked the device after a sign-out.
+- **Server Account is in the server vault's header menu and in Settings ▸ Servers.** The device name field starts with this device's name (the FFI doesn't report the name on the server). Settings hides Change Passphrase and Regenerate Recovery Key for server vaults.
+- **"Require passphrase every N days"** is tracked per account on the device, with the period last seen in a live session (used at launch, before the server answers); when it's due, the prompt doesn't read the account's key item.
+- **Move to Server** shows indeterminate progress (one blocking call), then "Uploaded *n* items"; the switch waits for the CloudKit driver's send, retries on the next successful send and at launch or sign-in (`pendingMoves()`).
+- **Removing a server vault, or Remove Local Copies,** asks first when changes made here haven't reached the server ("*n* changes … haven't reached *host* yet"), as for iCloud.
+- **Move to Server:** one switch at a time per vault; a switch Rust repaired by itself at resume or sign-in replaces the iCloud store in place. Delete iCloud Copy… asks to open Halo on the other devices first, and Join iCloud Vault… isn't offered while a moved vault's iCloud copy remains. A moved vault on a device already signed in to that server asks only for the Halo passphrase.
+- **UI tests:** one XCUITest run drives one simulator, so the two devices run one after the other, not side by side: the "second simulator" is a second launch with a fresh data folder signing in to the same account and adding the vault, and the first folder launched again (test builds have no Keychain, so it signs in again) sees the second device's item. The UI test reaches Server Account through Settings (an iPhone section header's context menu doesn't open under XCUITest). Move to Server, the moved prompt and Delete iCloud Copy have no UI test (test builds have no iCloud container); unit tests cover the upload and the refused switch.
