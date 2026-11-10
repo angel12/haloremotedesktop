@@ -109,6 +109,19 @@ impl Liar<'_> {
         });
     }
 
+    /// Says no rotation is due, whatever the log holds.
+    fn clear_rotation_due(&self) {
+        let vault = self.vault;
+        tamper(self.h, move |conn| {
+            conn.execute(
+                "UPDATE vaults SET rotation_due = NULL WHERE id = ?1",
+                rusqlite::params![vault],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        });
+    }
+
     /// Tells the members' open streams the member list changed, as the
     /// server does after a real change; devices then refetch and verify.
     fn poke(&self, members: &[Uuid]) {
@@ -296,4 +309,32 @@ fn a_replaced_public_key_for_a_known_user_is_refused_in_users_and_in_the_log() {
     // The warning is kept: bob's pin of ada is marked changed.
     let pin = t.bob.pins().unwrap().get(t.ada.user_id()).unwrap().unwrap();
     assert!(pin.changed.is_some());
+}
+
+#[test]
+fn a_server_that_hides_the_rotation_a_signed_remove_needs_still_gets_one() {
+    let t = trio();
+    t.add(&t.bob, MemberRole::Viewer, all()).unwrap();
+    // Rotations are paused: ada removes bob and nothing rotates yet.
+    t.m.remove(t.bob.user_id().to_string()).unwrap();
+    let lie = liar(&t);
+    lie.clear_rotation_due();
+    let vault = lie.vault;
+    let listed = t
+        .ada
+        .call(|api, access| async move { api.members(&access, vault).await })
+        .unwrap();
+    assert!(!listed.rotation_due, "the server hides the rotation");
+    assert!(listed.members.iter().all(|m| !m.admin_removed));
+
+    // The signed log says bob was removed after the last rotation: the
+    // banner shows, and ada's app rotates.
+    assert!(t.info().rotation_due);
+    t.ada.follow().pause_rotations(false);
+    crate::server_rotation::rotate_in_background(&t.ada, &t.entry.id);
+    crate::server_rotation_tests::wait_rotated(&t, 2);
+    assert_eq!(
+        log_of(&t.ada_core).last().map(|e| e.body().kind_name()),
+        Some("rotate")
+    );
 }

@@ -111,8 +111,9 @@ pub struct MemberInfo {
 pub struct MembersInfo {
     pub members: Vec<MemberInfo>,
     pub my_role: MemberRole,
-    /// The server wants the vault's keys rotated (someone was removed or
-    /// narrowed).
+    /// The vault's keys need rotating (someone was removed or narrowed): the
+    /// server says so, or the verified member list has a removal or a
+    /// narrowing after its last rotation.
     pub rotation_due: bool,
     /// This device is rotating the vault's keys now (`rotation_progress` tells
     /// how far it is).
@@ -250,6 +251,8 @@ impl ServerAccount {
 /// A verified view of the vault to build one change from.
 pub(crate) struct Fresh {
     pub(crate) state: LogState,
+    /// The verified log `state` was replayed from.
+    pub(crate) log: Vec<LogEntry>,
     /// The unlocked vault's keys.
     pub(crate) keys: VaultKeys,
     pub(crate) me: UserKeyPair,
@@ -340,6 +343,7 @@ impl VaultMembers {
             .adopt_current(&self.core, self.vault, verified.keys, &cache)?;
         Ok(Fresh {
             state: verified.state,
+            log: cache.log,
             keys: self.core.server_keys()?,
             me,
             pins: self.account.pins()?,
@@ -705,10 +709,14 @@ impl VaultMembers {
             .member(me)
             .map(|m| role_out(m.role))
             .ok_or_else(HaloError::log_mismatch)?;
+        // The server's flag, or the verified log's own account: a server that
+        // hides a pending rotation doesn't hide the banner (§3.2).
+        let rotation_due =
+            listed.rotation_due || crate::server_rotation::log_rotation_due(self.vault, &fresh.log);
         Ok(MembersInfo {
             members,
             my_role,
-            rotation_due: listed.rotation_due,
+            rotation_due,
             rotating: self.account.follow().is_rotating(self.vault),
         })
     }

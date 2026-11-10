@@ -4,7 +4,10 @@
 //! # Rotating (a Manager)
 //!
 //! A Manager's app that has the vault unlocked rotates when the server says
-//! `rotation_due` or an administrator cut someone off (a *departed* member),
+//! `rotation_due`, the verified log has a `remove` or a narrowing `change`
+//! after its last `rotate` (the server's flag alone is never trusted to say
+//! there is nothing to do), or an administrator cut someone off (a *departed*
+//! member),
 //! on unlock, when the member list changes, and right after the Manager
 //! removed or narrowed someone. The work runs on its own thread, one
 //! rotation per vault at a time, and reports through the listener
@@ -445,6 +448,41 @@ impl Exposure {
     }
 }
 
+/// True when the verified `log` removed a member or narrowed a scope after its
+/// last `rotate` (or genesis): the rotation that answers it hasn't happened,
+/// whatever the server's `rotation_due` says. A log that doesn't replay is
+/// left to the checks that refuse it.
+pub(crate) fn log_rotation_due(vault: Uuid, log: &[LogEntry]) -> bool {
+    let Some(epoch) = log.iter().rposition(|e| {
+        matches!(
+            e.body(),
+            EntryBody::Rotate { .. } | EntryBody::Genesis { .. }
+        )
+    }) else {
+        return false;
+    };
+    let Ok(mut state) = replay(vault, &log[..=epoch]) else {
+        return false;
+    };
+    for entry in &log[epoch + 1..] {
+        match entry.body() {
+            EntryBody::Remove { .. } => return true,
+            EntryBody::Change { user, scope, .. }
+                if state
+                    .member(*user)
+                    .is_some_and(|m| m.scope.narrowed_by(scope)) =>
+            {
+                return true
+            }
+            _ => {}
+        }
+        if state.apply(entry).is_err() {
+            return false;
+        }
+    }
+    false
+}
+
 /// The exposure from the log's last `rotate` (or genesis) through `entries`
 /// and then `pending`, the entries about to be committed.
 fn exposure(vault: Uuid, log: &[LogEntry], pending: &[LogEntry]) -> Result<Exposure, LogError> {
@@ -580,10 +618,13 @@ impl VaultMembers {
                 l.members_changed(self.entry_id.clone());
             }
         }
+        // The server's `rotation_due` is a hint: a removal or a narrowing in
+        // the verified log since its last `rotate` makes a rotation due
+        // whatever the server says (§3.2, §6.1).
         let due = if derived {
             fresh.state.cak_key_id == CAK_DERIVED_KEY_ID
         } else {
-            listed.rotation_due || !departed.is_empty()
+            listed.rotation_due || !departed.is_empty() || log_rotation_due(vault, &fresh.log)
         };
         if !due {
             return Ok(Attempt::NotNeeded);
