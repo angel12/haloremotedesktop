@@ -2,14 +2,12 @@
 
 mod common;
 
-use common::{client, expect_error, sign_in};
+use common::{client, create_vault_response, expect_error, sign_in};
 use halo_server::admin::{self, AdminError, SetupTarget, VaultDisposition};
 use halo_server::store::ServerSettings;
 use halo_server::testing::{TestServer, TestUser};
 use halo_server::StoreError;
-use halo_server_api::{
-    Blob, CreateVaultRequest, ErrorCode, SignInResponse, SignOutReason, StreamEvent,
-};
+use halo_server_api::{ErrorCode, SignInResponse, SignOutReason, StreamEvent};
 use halo_server_auth::{totp_at, TotpSecret, INVITE_TTL_SECS};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -29,18 +27,7 @@ fn token_of(url: &str) -> &str {
 
 async fn new_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
     let id = Uuid::new_v4();
-    let resp = client()
-        .post(server.api("/vaults"))
-        .bearer_auth(&session.access)
-        .json(&CreateVaultRequest {
-            id,
-            genesis: Blob(Vec::new()),
-            wrapped_vk: Blob(vec![1; 32]),
-            wrapped_cak: Blob(Vec::new()),
-        })
-        .send()
-        .await
-        .unwrap();
+    let resp = create_vault_response(server, session, id).await;
     assert_eq!(resp.status(), 201);
     id
 }

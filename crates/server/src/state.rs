@@ -153,6 +153,16 @@ impl AppState {
         );
     }
 
+    /// Tells the members' streams the vault's member list changed.
+    pub fn members_changed(&self, vault_id: Uuid, members: &[Uuid]) {
+        self.inner.hub.notify_users(
+            members,
+            &StreamEvent::MembersChanged {
+                members_changed: vault_id,
+            },
+        );
+    }
+
     /// Tells the members' streams the vault is gone.
     pub fn vault_gone(&self, vault_id: Uuid, members: &[Uuid]) {
         self.inner.hub.notify_users(

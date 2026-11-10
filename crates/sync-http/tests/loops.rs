@@ -12,7 +12,7 @@ async fn records_sync_both_ways_and_the_cursor_is_saved() {
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
     let (phone, _) = session(&server, &ada, "iPhone").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let (a, b) = (FakeEngine::default(), FakeEngine::default());
 
     a.edit("r1", b"one");
@@ -49,7 +49,7 @@ async fn a_stale_write_conflicts_and_is_merged_then_sent_again() {
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
     let (phone, _) = session(&server, &ada, "iPhone").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let (a, b) = (FakeEngine::default(), FakeEngine::default());
     a.edit("r1", b"base");
     push(&mac, vault, &a).await.unwrap();
@@ -74,7 +74,7 @@ async fn an_edit_to_a_record_deleted_elsewhere_follows_the_delete() {
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
     let (phone, _) = session(&server, &ada, "iPhone").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let (a, b) = (FakeEngine::default(), FakeEngine::default());
     a.edit("r1", b"base");
     push(&mac, vault, &a).await.unwrap();
@@ -94,7 +94,7 @@ async fn large_queues_go_in_batches_of_200() {
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
     let (phone, _) = session(&server, &ada, "iPhone").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let (a, b) = (FakeEngine::default(), FakeEngine::default());
     for n in 0..650 {
         a.edit(&format!("r{n:04}"), format!("v{n}").as_bytes());
@@ -113,7 +113,7 @@ async fn a_deleted_vault_is_gone_and_engine_failures_stop_the_loop() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let a = FakeEngine::default();
     a.edit("r1", b"x");
     a.inner.lock().unwrap().fail = true;
@@ -142,7 +142,7 @@ async fn a_restored_server_gets_back_what_it_lost() {
     let (mac, resp) = session(&server, &ada, "Mac").await;
     let (phone, _) = session(&server, &ada, "iPhone").await;
     let (tablet, _) = session(&server, &ada, "iPad").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let (a, b, c) = (
         FakeEngine::default(),
         FakeEngine::default(),
@@ -199,7 +199,7 @@ async fn a_new_store_epoch_restarts_a_device_whose_cursor_looks_fine() {
     let (mac, resp) = session(&server, &ada, "Mac").await;
     let (phone, _) = session(&server, &ada, "iPhone").await;
     let (tablet, _) = session(&server, &ada, "iPad").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let (a, b, c) = (
         FakeEngine::default(),
         FakeEngine::default(),

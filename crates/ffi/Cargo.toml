@@ -25,6 +25,7 @@ halo-session.workspace = true
 halo-framebuffer.workspace = true
 halo-server-api.workspace = true
 halo-sync-http.workspace = true
+halo-vault-log.workspace = true
 tokio.workspace = true
 uniffi.workspace = true
 thiserror.workspace = true

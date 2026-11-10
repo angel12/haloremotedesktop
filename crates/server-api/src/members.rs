@@ -6,6 +6,15 @@ use uuid::Uuid;
 
 use crate::{Blob, LogHead, Role, Scope, SealedCk};
 
+/// The most entries a vault's membership log may hold. An append that would
+/// pass it is refused with `log_invalid` ("the member log is full").
+pub const MAX_LOG_ENTRIES: usize = 10_000;
+
+/// The most bytes (the sum of the encoded entries) a vault's membership log
+/// may hold, 64 MiB. An append that would pass it is refused like one that
+/// passes [`MAX_LOG_ENTRIES`].
+pub const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
+
 /// One user found by `GET /users?q=`: enough to add them to a vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserOut {

@@ -4,11 +4,10 @@
 mod common;
 
 use common::browser::Browser;
-use common::{client, sign_in};
+use common::{client, create_vault_response, sign_in};
 use halo_server::admin;
 use halo_server::store::ServerSettings;
 use halo_server::testing::{TestServer, TestUser};
-use halo_server_api::{Blob, CreateVaultRequest};
 use uuid::Uuid;
 
 async fn signed_in_admin(server: &TestServer) -> (TestUser, Browser, String) {
@@ -75,18 +74,7 @@ async fn vaults_are_deleted_only_by_typing_the_short_id() {
     let ada = server.add_user("ada", "password-2").await;
     let session = sign_in(&server, &ada).await;
     let id = Uuid::new_v4();
-    let resp = client()
-        .post(server.api("/vaults"))
-        .bearer_auth(&session.access)
-        .json(&CreateVaultRequest {
-            id,
-            genesis: Blob(Vec::new()),
-            wrapped_vk: Blob(vec![1; 32]),
-            wrapped_cak: Blob(Vec::new()),
-        })
-        .send()
-        .await
-        .unwrap();
+    let resp = create_vault_response(&server, &session, id).await;
     assert_eq!(resp.status(), 201);
     let short = id.simple().to_string()[..8].to_string();
 

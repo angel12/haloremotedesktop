@@ -1603,6 +1603,7 @@ dependencies = [
  "halo-session",
  "halo-ssh-testserver",
  "halo-sync-http",
+ "halo-vault-log",
  "halo-vnc-testserver",
  "rusqlite",
  "serde",
@@ -1798,6 +1799,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "halo-core-vault",
  "halo-server",
  "halo-server-api",
  "halo-server-auth",
@@ -1895,8 +1897,10 @@ name = "halo-sync-http"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "halo-core-vault",
  "halo-server",
  "halo-server-api",
+ "halo-vault-log",
  "http-body-util",
  "hyper",
  "hyper-util",

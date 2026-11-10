@@ -4,12 +4,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{client, sign_in};
+use common::{client, create_vault_response, sign_in};
 use futures_util::{SinkExt, StreamExt};
 use halo_server::testing::TestServer;
 use halo_server_api::{
-    Blob, CreateVaultRequest, ErrorCode, PushRequest, RecordIn, SignInResponse, SignOutReason,
-    StreamEvent,
+    Blob, ErrorCode, PushRequest, RecordIn, SignInResponse, SignOutReason, StreamEvent,
 };
 use serde_json::json;
 use tokio::net::TcpStream;
@@ -57,18 +56,7 @@ async fn open_stream(server: &TestServer, session: &SignInResponse) -> Socket {
 
 async fn create_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
     let id = Uuid::new_v4();
-    let resp = client()
-        .post(server.api("/vaults"))
-        .bearer_auth(&session.access)
-        .json(&CreateVaultRequest {
-            id,
-            genesis: Blob(Vec::new()),
-            wrapped_vk: Blob(vec![1; 48]),
-            wrapped_cak: Blob(Vec::new()),
-        })
-        .send()
-        .await
-        .unwrap();
+    let resp = create_vault_response(server, session, id).await;
     assert_eq!(resp.status(), 201);
     id
 }

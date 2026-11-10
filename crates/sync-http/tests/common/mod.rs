@@ -5,11 +5,15 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use halo_core_vault::UserKeyPair;
 use halo_server::testing::{TestServer, TestUser};
-use halo_server_api::{Blob, CreateVaultRequest, DeviceInfo, SignInRequest, SignInResponse};
+use halo_server_api::{
+    Blob, CreateVaultRequest, DeviceInfo, KeyPair, SignInRequest, SignInResponse,
+};
 use halo_sync_http::{
     ApiClient, Engine, EngineError, Incoming, Outgoing, ServerUrl, Session, TokenSink,
 };
+use halo_vault_log::{genesis_entry, PublicKeys};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -239,20 +243,51 @@ pub async fn session(
     (Arc::new(s), resp)
 }
 
-pub async fn create_vault(server: &TestServer, access: &str) -> Uuid {
+/// Creates a server vault for the signed-in user, with a real genesis signed
+/// by a key pair derived from their id (uploaded first when they have none).
+pub async fn create_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
     let id = Uuid::new_v4();
-    client(server)
-        .create_vault(
-            access,
-            &CreateVaultRequest {
-                id,
-                genesis: Blob(Vec::new()),
-                wrapped_vk: Blob(vec![7; 80]),
-                wrapped_cak: Blob(Vec::new()),
+    let api = client(server);
+    let keys = UserKeyPair::from_private_bytes(&session.user_id.as_bytes().repeat(4)).unwrap();
+    let public = keys.public();
+    // A second vault for the same user finds the pair already there (409).
+    let _ = api
+        .put_key_pair(
+            &session.access,
+            &KeyPair {
+                public_x25519: Blob(public.x25519.to_vec()),
+                public_ed25519: Blob(public.ed25519.to_vec()),
+                wrapped_by_passphrase: Blob(vec![3; 120]),
+                wrapped_by_recovery: Blob(vec![4; 120]),
             },
         )
-        .await
-        .unwrap();
+        .await;
+    let unsigned = genesis_entry(
+        id,
+        0,
+        session.user_id,
+        PublicKeys {
+            x25519: public.x25519,
+            ed25519: public.ed25519,
+        },
+        1,
+        [1; 32],
+        2,
+        [2; 32],
+    );
+    let signature = keys.sign(&unsigned.signing_message().unwrap());
+    let genesis = unsigned.into_signed(signature).unwrap();
+    api.create_vault(
+        &session.access,
+        &CreateVaultRequest {
+            id,
+            genesis: Blob(genesis.to_bytes().to_vec()),
+            wrapped_vk: Blob(vec![7; 80]),
+            wrapped_cak: Blob(vec![8; 80]),
+        },
+    )
+    .await
+    .unwrap();
     id
 }
 

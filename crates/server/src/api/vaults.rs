@@ -9,11 +9,13 @@ use halo_server_api::{
     PushRequest, PushResponse, SealedCk, VaultList, VaultSummary, MAX_BATCH_RECORDS,
     MAX_CHANGES_LIMIT,
 };
+use halo_vault_log::LogEntry;
 use rusqlite::TransactionBehavior;
 use uuid::Uuid;
 
 use super::auth::MAX_WRAPPED_KEY;
 use super::extract::{ApiJson, Authed};
+use super::members::check_genesis;
 use super::Failure;
 use crate::store::{self, CreateVault, GrantRow, Vault};
 use crate::{AppState, StoreError};
@@ -52,11 +54,11 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
 }
 
 /// A vault id from the path; anything unparsable is simply not found.
-fn vault_id(raw: &str) -> Result<Uuid, Failure> {
+pub(super) fn vault_id(raw: &str) -> Result<Uuid, Failure> {
     Uuid::parse_str(raw).map_err(|_| Failure::not_found())
 }
 
-fn no_vault() -> Failure {
+pub(super) fn no_vault() -> Failure {
     Failure::new(ErrorCode::NotFound, "no such vault")
 }
 
@@ -74,7 +76,9 @@ pub async fn list(State(state): State<AppState>, auth: Authed) -> Result<Json<Va
 /// `POST /vaults`: creates the vault with my self-grant (Manager, All), or
 /// re-creates one of my deleted vaults under the same id. 409
 /// `vault_exists` (with my vault in the body) if I already have it live,
-/// 409 `vault_id_unavailable` if the id is someone else's.
+/// 409 `vault_id_unavailable` if the id is someone else's. The genesis must
+/// be the caller's, for this vault, `key_id` 1 and `cak_key_id` 2, signed,
+/// with the caller's own public keys (409 `key_mismatch` otherwise).
 pub async fn create(
     State(state): State<AppState>,
     auth: Authed,
@@ -85,17 +89,32 @@ pub async fn create(
             "wrapped_vk must be 1-{MAX_WRAPPED_KEY} bytes"
         )));
     }
+    if req.wrapped_cak.is_empty() || req.wrapped_cak.len() > MAX_WRAPPED_KEY {
+        return Err(Failure::bad_request(format!(
+            "wrapped_cak must be 1-{MAX_WRAPPED_KEY} bytes"
+        )));
+    }
+    let genesis = LogEntry::from_bytes(req.genesis.as_bytes())
+        .map_err(|err| Failure::new(ErrorCode::LogInvalid, err.to_string()))?;
     let now = state.now();
     let (outcome, existing) = state
         .db()
         .run(
-            move |conn| -> Result<(CreateVault, Option<VaultSummary>), StoreError> {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let outcome =
-                    store::create_vault(&tx, req.id, auth.user_id, req.wrapped_vk.as_bytes(), now)?;
+            move |conn| -> Result<(CreateVault, Option<VaultSummary>), Failure> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(StoreError::from)?;
+                check_genesis(&tx, req.id, auth.user_id, &genesis, 2)?;
+                let outcome = store::create_vault_with_genesis(
+                    &tx,
+                    &genesis,
+                    req.wrapped_vk.as_bytes(),
+                    req.wrapped_cak.as_bytes(),
+                    now,
+                )?;
                 let vault = store::get_vault(&tx, req.id)?;
                 let grant = store::grant_for(&tx, req.id, auth.user_id)?;
-                tx.commit()?;
+                tx.commit().map_err(StoreError::from)?;
                 Ok((outcome, vault.zip(grant).map(|(v, g)| summary(v, g))))
             },
         )

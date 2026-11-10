@@ -352,10 +352,11 @@ impl Engine for ServerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_account::{create_vault_request, placeholder_key_pair};
     use crate::{ErrorKind, Position, VaultState};
     use halo_core_vault::{seal_vault_key, KdfParams};
     use halo_server::testing::TestServer;
-    use halo_server_api::{Blob, CreateVaultRequest, DeviceInfo, SignInRequest};
+    use halo_server_api::{DeviceInfo, SignInRequest};
     use halo_sync_http::{pull, push, ApiClient, ServerUrl, Session, TokenSink};
 
     fn open(dir: &std::path::Path) -> Arc<HaloCore> {
@@ -486,18 +487,10 @@ mod tests {
         let (vault, vk) = (Uuid::new_v4(), VaultKey::generate());
         let (_da, a, grant) = server_core(&keys, vault, ada.id, &vk);
         let access = rt.block_on(mac.access()).unwrap();
-        rt.block_on(api.create_vault(
-            &access,
-            &CreateVaultRequest {
-                id: vault,
-                // Real genesis entries arrive with the shared-vault client; the
-                // server ignores both until then.
-                genesis: Blob(Vec::new()),
-                wrapped_vk: Blob(grant),
-                wrapped_cak: Blob(Vec::new()),
-            },
-        ))
-        .unwrap();
+        rt.block_on(api.put_key_pair(&access, &placeholder_key_pair(&keys)))
+            .unwrap();
+        let request = create_vault_request(&keys, ada.id, vault, &vk, grant).unwrap();
+        rt.block_on(api.create_vault(&access, &request)).unwrap();
         let sa = a.clone().sync();
         sa.enable_server("test#ada").unwrap();
         let folder = a.create_folder(None, "Lab".into(), Position::End).unwrap();

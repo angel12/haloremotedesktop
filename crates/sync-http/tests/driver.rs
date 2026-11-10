@@ -22,7 +22,7 @@ async fn pokes_pull_and_local_edits_push_after_a_quiet_period() {
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
     let (phone, _) = session(&server, &ada, "iPhone").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let (a, b) = (
         Arc::new(FakeEngine::default()),
         Arc::new(FakeEngine::default()),
@@ -74,7 +74,7 @@ async fn a_dropped_stream_falls_back_to_polling_then_reconnects() {
         Arc::new(Sink::default()),
     ));
     let (mac, mac_resp) = session(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &mac_resp.access).await;
+    let vault = create_vault(&server, &mac_resp).await;
     let (a, b) = (
         Arc::new(FakeEngine::default()),
         Arc::new(FakeEngine::default()),
@@ -112,7 +112,7 @@ async fn a_revoked_device_stops_with_signed_out() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let a = Arc::new(FakeEngine::default());
     let oa = Arc::new(Observer::default());
     let sa = start(mac.clone(), &oa);
@@ -142,7 +142,7 @@ async fn an_idle_device_is_signed_out_at_its_next_refresh() {
         resp.refresh.clone(),
         Arc::new(Sink::default()),
     ));
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     server.clock.advance(31 * 86_400);
     let oa = Arc::new(Observer::default());
     let sa = start(mac, &oa);
@@ -155,7 +155,7 @@ async fn a_deleted_vault_is_reported_gone_once() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let oa = Arc::new(Observer::default());
     let sa = start(mac, &oa);
     let engine: Arc<dyn Engine> = Arc::new(FakeEngine::default());
@@ -267,7 +267,7 @@ async fn a_failed_sync_is_retried_without_a_poke() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let a = Arc::new(FakeEngine::default());
     let oa = Arc::new(Observer::default());
     let sa = start(mac, &oa);
@@ -296,7 +296,7 @@ async fn a_token_that_cant_be_saved_shows_as_an_error() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let resp = sign_in(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let mac = Arc::new(Session::signed_in(
         common::client(&server),
         &resp,

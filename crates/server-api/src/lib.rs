@@ -22,7 +22,8 @@ pub use error::{ApiError, ErrorCode};
 pub use members::{
     AppendLogRequest, AppendLogResponse, CommitRotationRequest, CommitRotationResponse, GrantKeys,
     LeaveRequest, LogQuery, LogResponse, MemberOut, MembersResponse, StageRequest, StagedRecord,
-    StartRotationRequest, StartRotationResponse, UserOut, UsersQuery, UsersResponse,
+    StartRotationRequest, StartRotationResponse, UserOut, UsersQuery, UsersResponse, MAX_LOG_BYTES,
+    MAX_LOG_ENTRIES,
 };
 pub use stream::{SignOutReason, StreamAuth, StreamEvent};
 pub use vaults::{

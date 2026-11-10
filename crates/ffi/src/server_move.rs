@@ -22,9 +22,7 @@ use std::sync::Arc;
 
 use halo_core_store::RecordRow;
 use halo_core_vault::{open_vault_key, seal_vault_key, VaultKey};
-use halo_server_api::{
-    Blob, CreateVaultRequest, ErrorCode, PushRequest, PushResult, RecordIn, MAX_BATCH_RECORDS,
-};
+use halo_server_api::{Blob, ErrorCode, PushRequest, PushResult, RecordIn, MAX_BATCH_RECORDS};
 use halo_sync_http::{ClientError, ServerUrl};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -32,7 +30,9 @@ use uuid::Uuid;
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{ChangeSet, HaloCore, Phase};
 use crate::registry::{VaultEntry, VaultKind};
-use crate::server_account::{from_client, ServerAccount};
+#[cfg(test)]
+use crate::server_account::placeholder_key_pair;
+use crate::server_account::{create_vault_request, from_client, ServerAccount};
 use crate::sync::{META_MOVED_TO, META_SERVER_MOVE};
 
 /// Set on the device that moved the vault, until "Delete iCloud Copy".
@@ -207,14 +207,13 @@ impl ServerAccount {
         grant: &[u8],
         vk: &VaultKey,
     ) -> Result<bool, HaloError> {
-        let request = CreateVaultRequest {
-            id: vault,
-            // Real genesis entries arrive with the shared-vault client; the
-            // server ignores both until then.
-            genesis: Blob(Vec::new()),
-            wrapped_vk: Blob(grant.to_vec()),
-            wrapped_cak: Blob(Vec::new()),
-        };
+        let request = create_vault_request(
+            &self.keys_copy()?,
+            self.user_id(),
+            vault,
+            vk,
+            grant.to_vec(),
+        )?;
         let created = self.call_raw(|api, access| {
             let request = request.clone();
             async move { api.create_vault(&access, &request).await }
@@ -697,21 +696,17 @@ mod tests {
         b.unlock_key_pair("pw".into()).unwrap();
         let (other_entry, other) = icloud_vault(&phone, 1);
         let other_id = other.header_vault_id().unwrap();
-        let grant = seal_vault_key(
-            &b.keys_public().unwrap(),
-            other_id,
+        let other_vk = VaultKey::generate();
+        let grant =
+            seal_vault_key(&b.keys_public().unwrap(), other_id, b.user_id(), &other_vk).unwrap();
+        let request = create_vault_request(
+            &b.keys_copy().unwrap(),
             b.user_id(),
-            &VaultKey::generate(),
+            other_id,
+            &other_vk,
+            grant,
         )
         .unwrap();
-        let request = CreateVaultRequest {
-            id: other_id,
-            // Real genesis entries arrive with the shared-vault client; the
-            // server ignores both until then.
-            genesis: Blob(Vec::new()),
-            wrapped_vk: Blob(grant),
-            wrapped_cak: Blob(Vec::new()),
-        };
         b.call(|api, access| {
             let request = request.clone();
             async move { api.create_vault(&access, &request).await }
@@ -859,18 +854,18 @@ mod tests {
                 },
             }))
             .unwrap();
-        h.admin(api.create_vault(
-            &signed.access,
-            &CreateVaultRequest {
-                id: vault,
-                // Real genesis entries arrive with the shared-vault client; the
-                // server ignores both until then.
-                genesis: Blob(Vec::new()),
-                wrapped_vk: Blob(vec![1; 80]),
-                wrapped_cak: Blob(Vec::new()),
-            },
-        ))
+        let bobs_keys = halo_core_vault::UserKeyPair::generate();
+        h.admin(api.put_key_pair(&signed.access, &placeholder_key_pair(&bobs_keys)))
+            .unwrap();
+        let request = create_vault_request(
+            &bobs_keys,
+            signed.user_id,
+            vault,
+            &VaultKey::generate(),
+            vec![1; 80],
+        )
         .unwrap();
+        h.admin(api.create_vault(&signed.access, &request)).unwrap();
         let err = a.move_vault_to_server(entry.id.clone()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Invalid);
         assert!(err.to_string().contains("already has a vault"));

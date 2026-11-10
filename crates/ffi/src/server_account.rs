@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use halo_core_vault::{
-    create_user_keys, open_vault_key, seal_vault_key, RecoveryKey, UserKeyPair, UserPublicKeys,
-    VaultKey,
+    commit_cak, commit_vault_key, create_user_keys, open_vault_key, seal_cak, seal_vault_key,
+    RecoveryKey, UserKeyPair, UserPublicKeys, VaultKey,
 };
 use halo_server_api::{
     Blob, ChangePasswordRequest, CreateVaultRequest, DeviceInfo, ErrorCode, KeyPair,
@@ -36,6 +36,7 @@ use halo_sync_http::{
     ApiClient, ClientError, ServerSync, ServerUrl, Session, SyncObserver, SyncState, Timing,
     TokenSink,
 };
+use halo_vault_log::{genesis_entry, PublicKeys};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
@@ -45,6 +46,68 @@ use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{HaloCore, KeyHandoff};
 use crate::registry::{VaultEntry, VaultRegistry};
 use crate::server_vault::ServerEngine;
+
+/// The `POST /vaults` body for a new server vault: a genesis signed by `keys`
+/// (the creator, key generation 1, credentials-all generation 2) and a fresh
+/// credentials-all key sealed to them next to the vault key `wrapped_vk`.
+///
+/// Until the shared-vault client lands nothing else uses the credentials-all
+/// key: the sealed copy on the server is the only one, which the creator can
+/// still open with their key pair.
+pub(crate) fn create_vault_request(
+    keys: &UserKeyPair,
+    user: Uuid,
+    vault: Uuid,
+    vk: &VaultKey,
+    wrapped_vk: Vec<u8>,
+) -> Result<CreateVaultRequest, HaloError> {
+    let public = keys.public();
+    let cak = VaultKey::generate();
+    let wrapped_cak = seal_cak(&public, vault, user, &cak).map_err(vault_error)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let unsigned = genesis_entry(
+        vault,
+        now,
+        user,
+        PublicKeys {
+            x25519: public.x25519,
+            ed25519: public.ed25519,
+        },
+        1,
+        commit_vault_key(vk, vault, 1),
+        2,
+        commit_cak(&cak, vault, 2),
+    );
+    let message = unsigned.signing_message().map_err(log_error)?;
+    let genesis = unsigned
+        .into_signed(keys.sign(&message))
+        .map_err(log_error)?;
+    Ok(CreateVaultRequest {
+        id: vault,
+        genesis: Blob(genesis.to_bytes().to_vec()),
+        wrapped_vk: Blob(wrapped_vk),
+        wrapped_cak: Blob(wrapped_cak),
+    })
+}
+
+/// The server-side record of `keys`' public halves, wrapped by placeholders:
+/// enough for the server to accept their genesis and list them.
+#[cfg(test)]
+pub(crate) fn placeholder_key_pair(keys: &UserKeyPair) -> KeyPair {
+    let public = keys.public();
+    KeyPair {
+        public_x25519: Blob(public.x25519.to_vec()),
+        public_ed25519: Blob(public.ed25519.to_vec()),
+        wrapped_by_passphrase: Blob(vec![3; 120]),
+        wrapped_by_recovery: Blob(vec![4; 120]),
+    }
+}
+
+fn log_error(err: halo_vault_log::LogError) -> HaloError {
+    HaloError::invalid(&format!("Couldn't build the vault's membership log: {err}"))
+}
 
 const ACCOUNTS_FILE: &str = "servers.json";
 const ACCOUNTS_VERSION: u32 = 1;
@@ -1092,14 +1155,8 @@ impl ServerAccount {
         let (vault, user) = (Uuid::new_v4(), self.shared.user_id());
         let vk = VaultKey::generate();
         let grant = seal_vault_key(&public, vault, user, &vk).map_err(vault_error)?;
-        let request = CreateVaultRequest {
-            id: vault,
-            // Real genesis entries arrive with the shared-vault client; the
-            // server ignores both until then.
-            genesis: Blob(Vec::new()),
-            wrapped_vk: Blob(grant.clone()),
-            wrapped_cak: Blob(Vec::new()),
-        };
+        let request =
+            create_vault_request(&self.shared.keys_copy()?, user, vault, &vk, grant.clone())?;
         self.shared.call(|api, access| {
             let request = request.clone();
             async move { api.create_vault(&access, &request).await }
@@ -1818,16 +1875,16 @@ mod tests {
             .unwrap();
         let forged = Uuid::new_v4();
         let public = a.shared.keys_public().unwrap();
-        let grant =
-            seal_vault_key(&public, forged, a.shared.user_id(), &VaultKey::generate()).unwrap();
-        let request = CreateVaultRequest {
-            id: forged,
-            // Real genesis entries arrive with the shared-vault client; the
-            // server ignores both until then.
-            genesis: Blob(Vec::new()),
-            wrapped_vk: Blob(grant),
-            wrapped_cak: Blob(Vec::new()),
-        };
+        let (user, other_vk) = (a.shared.user_id(), VaultKey::generate());
+        let grant = seal_vault_key(&public, forged, user, &other_vk).unwrap();
+        let request = create_vault_request(
+            &a.shared.keys_copy().unwrap(),
+            user,
+            forged,
+            &other_vk,
+            grant,
+        )
+        .unwrap();
         a.shared
             .call(|api, access| {
                 let request = request.clone();

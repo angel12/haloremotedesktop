@@ -2,12 +2,13 @@
 
 mod common;
 
-use common::{client, expect_error, sign_in};
+use common::{client, create_vault_response_at, expect_error, sign_in};
 use halo_server::testing::{TestServer, TestUser};
 use halo_server::StoreError;
 use halo_server_api::{
     Blob, ChangesResponse, CreateVaultRequest, ErrorCode, PushRequest, PushResponse, PushResult,
-    RecordIn, Role, Scope, VaultList, VaultSummary, MAX_BODY_BYTES, MAX_CHANGES_BYTES,
+    RecordIn, Role, Scope, SignInResponse, VaultList, VaultSummary, MAX_BODY_BYTES,
+    MAX_CHANGES_BYTES,
 };
 use reqwest::StatusCode;
 use uuid::Uuid;
@@ -15,29 +16,21 @@ use uuid::Uuid;
 struct Client {
     server_api: String,
     access: String,
+    session: SignInResponse,
 }
 
 impl Client {
     async fn new(server: &TestServer, user: &TestUser) -> Client {
+        let session = sign_in(server, user).await;
         Client {
             server_api: server.api(""),
-            access: sign_in(server, user).await.access,
+            access: session.access.clone(),
+            session,
         }
     }
 
     async fn create(&self, id: Uuid) -> reqwest::Response {
-        client()
-            .post(format!("{}/vaults", self.server_api))
-            .bearer_auth(&self.access)
-            .json(&CreateVaultRequest {
-                id,
-                genesis: Blob(Vec::new()),
-                wrapped_vk: Blob(vec![7; 80]),
-                wrapped_cak: Blob(Vec::new()),
-            })
-            .send()
-            .await
-            .unwrap()
+        create_vault_response_at(&self.server_api, &self.session, id).await
     }
 
     async fn list(&self) -> VaultList {
@@ -125,7 +118,7 @@ async fn create_lists_my_vault_with_an_owner_grant() {
     assert_eq!(created.id, id);
     assert_eq!(created.grant.role, Role::Manager);
     assert_eq!(created.grant.scope, Scope::All);
-    assert_eq!(created.grant.wrapped_vk, Blob(vec![7; 80]));
+    assert_eq!(created.grant.wrapped_vk, Blob(vec![1; 32]));
     assert_eq!(ada.list().await.vaults, vec![created.clone()]);
     assert!(bob.list().await.vaults.is_empty());
     // Mine and live: "resume" with what the server has.
@@ -139,8 +132,6 @@ async fn create_lists_my_vault_with_an_owner_grant() {
         .bearer_auth(&ada.access)
         .json(&CreateVaultRequest {
             id: Uuid::new_v4(),
-            // Real genesis entries arrive with the shared-vault client; the
-            // server ignores both until then.
             genesis: Blob(Vec::new()),
             wrapped_vk: Blob::default(),
             wrapped_cak: Blob(Vec::new()),
@@ -558,5 +549,13 @@ async fn listing_and_changes_report_the_stored_key_ids_and_log_head() {
     assert_eq!((listed.grant.key_id, listed.grant.cak_key_id), (4, 2));
     assert_eq!(listed.grant.wrapped_cak, Some(Blob(vec![0x0c])));
     assert!(listed.rotation_due);
-    assert_eq!(listed.log_head, None);
+    // The head is the genesis the vault was created with.
+    let genesis = common::genesis_for(ada.session.user_id, vault, 2);
+    assert_eq!(
+        listed.log_head,
+        Some(halo_server_api::LogHead {
+            seq: 0,
+            hash: Blob(genesis.hash().to_vec()),
+        })
+    );
 }
