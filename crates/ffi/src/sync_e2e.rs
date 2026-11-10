@@ -211,7 +211,7 @@ impl Device {
     }
 
     fn credentials(&self) -> BTreeMap<Uuid, Credential> {
-        self.core.read(|_, creds| Ok(creds.clone())).unwrap()
+        self.core.read(|_, creds| Ok((**creds).clone())).unwrap()
     }
 
     fn folder(&self, name: &str) -> String {

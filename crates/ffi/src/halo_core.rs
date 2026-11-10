@@ -101,6 +101,41 @@ pub(crate) enum Phase {
     Swapping,
 }
 
+/// The credentials a read sees: the vault's own (those this device can
+/// decrypt; an unreadable one is simply absent) and, behind them, the member's
+/// private "Save for me" sign-ins ([`Creds::overlay`]). Derefs to the map of
+/// the vault's own credentials.
+pub(crate) struct Creds<'a> {
+    shared: &'a BTreeMap<Uuid, Credential>,
+    repo: Option<&'a Repository>,
+}
+
+impl<'a> Creds<'a> {
+    /// A view with no overlays (a plain map of credentials), for tests.
+    #[cfg(test)]
+    pub(crate) fn of(shared: &'a BTreeMap<Uuid, Credential>) -> Self {
+        Self { shared, repo: None }
+    }
+
+    /// The member's saved sign-in for `host`, if they saved one and the vault
+    /// holds their Personal Key (derived when the vault opens). Read on demand,
+    /// so it is always current.
+    pub(crate) fn overlay(&self, host: Uuid) -> Option<Credential> {
+        self.repo?
+            .overlay_for_host(host)
+            .ok()
+            .flatten()
+            .map(|entry| entry.credential)
+    }
+}
+
+impl std::ops::Deref for Creds<'_> {
+    type Target = BTreeMap<Uuid, Credential>;
+    fn deref(&self) -> &Self::Target {
+        self.shared
+    }
+}
+
 pub(crate) struct Inner {
     pub(crate) phase: Phase,
     pub(crate) kdf: KdfParams,
@@ -124,6 +159,8 @@ pub struct HaloCore {
     /// Told when the outbox may have new entries, for server vaults: the
     /// Rust sync driver pushes them (Swift's listener may be set too).
     pub(crate) server_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// The member's role and scope as last read from the cached member log.
+    pub(crate) access_memo: Mutex<crate::server_access::AccessMemo>,
 }
 
 /// The header changed while a slow header update was running; retryable.
@@ -232,6 +269,7 @@ impl HaloCore {
             sync_listener: Mutex::new(None),
             proxmox_seen: Mutex::new(HashMap::new()),
             server_hook: Mutex::new(None),
+            access_memo: Mutex::default(),
         }))
     }
 
@@ -456,12 +494,21 @@ impl HaloCore {
     /// `HaloCore` (that would deadlock).
     pub(crate) fn read<R>(
         &self,
-        f: impl FnOnce(&Tree, &BTreeMap<Uuid, Credential>) -> Result<R, HaloError>,
+        f: impl FnOnce(&Tree, &Creds<'_>) -> Result<R, HaloError>,
     ) -> Result<R, HaloError> {
         match &self.lock_inner()?.phase {
             Phase::Unlocked {
-                tree, credentials, ..
-            } => f(tree, credentials),
+                tree,
+                credentials,
+                repo,
+                ..
+            } => f(
+                tree,
+                &Creds {
+                    shared: credentials,
+                    repo: Some(repo),
+                },
+            ),
             _ => Err(HaloError::locked()),
         }
     }

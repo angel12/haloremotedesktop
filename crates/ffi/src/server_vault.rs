@@ -478,6 +478,9 @@ pub(crate) struct ServerEngine {
 /// What the account wants to hear from a vault's engine.
 #[derive(Clone)]
 pub(crate) struct EngineHooks {
+    /// The server refused to store this record from this member, and the
+    /// local copy was reverted.
+    pub(crate) forbidden: Arc<dyn Fn(&str) + Send + Sync>,
     /// True for a key generation the vault's sync doesn't wait for: records
     /// under it can't be had (the verified log never reached it).
     pub(crate) ignored_key: Arc<dyn Fn(u32) -> bool + Send + Sync>,
@@ -520,26 +523,26 @@ impl Engine for ServerEngine {
             return Ok(None);
         }
         // Overlays are sealed under the Personal Key (generation 0); every
-        // other record under the vault key generation the repository holds.
-        let key_id = self.sync.core().server_key_id();
-        Ok(self
+        // other record under the vault key generation the repository holds,
+        // read with the envelope under one lock.
+        let (outgoing, key_id) = self
             .sync
-            .outgoing(id.to_owned())
-            .map_err(engine_error)?
-            .map(|o| Outgoing {
-                key_id: if o.record_type == RTYPE_OVERLAY {
-                    0
-                } else {
-                    key_id.unwrap_or(1)
-                },
-                id: o.id,
-                rtype: o.record_type,
-                schema: o.schema,
-                version: o.version,
-                envelope: o.envelope,
-                deleted: o.deleted,
-                generation: o.generation,
-            }))
+            .outgoing_keyed(id.to_owned())
+            .map_err(engine_error)?;
+        Ok(outgoing.map(|o| Outgoing {
+            key_id: if o.record_type == RTYPE_OVERLAY {
+                0
+            } else {
+                key_id.unwrap_or(1)
+            },
+            id: o.id,
+            rtype: o.record_type,
+            schema: o.schema,
+            version: o.version,
+            envelope: o.envelope,
+            deleted: o.deleted,
+            generation: o.generation,
+        }))
     }
 
     fn apply_remote(&self, records: Vec<Incoming>) -> Result<(), EngineError> {
@@ -596,6 +599,24 @@ impl Engine for ServerEngine {
 
     fn reset(&self) -> Result<(), EngineError> {
         self.sync.restart_server().map_err(engine_error)
+    }
+
+    /// The member may not write `id` (their role or scope changed, or they
+    /// edited a vault they can only view): the local copy goes back to the
+    /// server's. A record the server never had is dropped; for one it has, the
+    /// edit is discarded and the driver pulls again, which brings the server's
+    /// copy back.
+    fn forbidden(&self, id: &str) -> Result<(), EngineError> {
+        if self
+            .sync
+            .discard_pending(id.to_owned())
+            .map_err(engine_error)?
+        {
+            if let Some(hooks) = &self.hooks {
+                (hooks.forbidden)(id);
+            }
+        }
+        Ok(())
     }
 
     fn holds_key(&self, key_id: u32) -> bool {
@@ -759,6 +780,10 @@ mod tests {
         .unwrap();
         assert!(engine.holds_key(2));
         assert_eq!(engine.outgoing(&folder).unwrap().unwrap().key_id, 2);
+        // The envelope and the generation it goes out under are read together.
+        let (record, key_id) = engine.sync.outgoing_keyed(folder.clone()).unwrap();
+        assert!(record.is_some());
+        assert_eq!(key_id, Some(2));
         // A locked vault holds nothing.
         core.lock();
         assert!(!engine.holds_key(1));

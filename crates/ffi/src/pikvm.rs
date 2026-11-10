@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Weak};
 
-use halo_core_model::{CredRef, Credential, EffectiveSettings, Protocol, Tree};
+use halo_core_model::{CredRef, EffectiveSettings, Protocol, Tree};
 use halo_proto_pikvm::input::{normalize_newlines, untypable};
 use halo_proto_ssh::Typed;
 use halo_session as hs;
@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::error::HaloError;
 use crate::graphical::vnc_credential;
-use crate::halo_core::{ChangeSet, HaloCore};
+use crate::halo_core::{ChangeSet, Creds, HaloCore};
 use crate::rdp::{find_pin, store_pin};
 use crate::session::{env_error, is_password, openable, own_credential, save_typed};
 
@@ -21,7 +21,7 @@ use crate::session::{env_error, is_password, openable, own_credential, save_type
 /// RDP, the web login is the resolved credential, inherited or not.
 pub(crate) fn resolve_pikvm(
     tree: &Tree,
-    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    credentials: &Creds<'_>,
     host: Uuid,
     endpoint: Uuid,
 ) -> Result<hs::PiKvmTarget, HaloError> {
@@ -34,7 +34,8 @@ pub(crate) fn resolve_pikvm(
     let credential = match eff.credential.value {
         CredRef::Saved(id) => credentials.get(&id).and_then(vnc_credential),
         _ => None,
-    };
+    }
+    .or_else(|| credentials.overlay(host).as_ref().and_then(vnc_credential));
     let own = own_credential(eff.credential.origin, eff.credential.value)
         .and_then(|id| credentials.get(&id));
     Ok(hs::PiKvmTarget {
@@ -115,7 +116,7 @@ pub fn pikvm_untypable_characters(text: String) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use halo_core_model::{
-        CredentialSecret, Endpoint, Inheritable, Node, ProtocolSettings, SecretText,
+        Credential, CredentialSecret, Endpoint, Inheritable, Node, ProtocolSettings, SecretText,
     };
 
     use super::*;

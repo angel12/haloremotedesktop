@@ -14,7 +14,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::HaloError;
-use crate::halo_core::{ChangeSet, HaloCore};
+use crate::halo_core::{ChangeSet, Creds, HaloCore};
 use crate::session::{env_error, is_password, openable, own_credential, save_typed};
 
 fn rdp_credential(c: &Credential) -> Option<hs::RdpCredential> {
@@ -32,7 +32,7 @@ fn rdp_credential(c: &Credential) -> Option<hs::RdpCredential> {
 /// Runs under the core lock.
 pub(crate) fn resolve_rdp(
     tree: &Tree,
-    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    credentials: &Creds<'_>,
     host: Uuid,
     endpoint: Uuid,
     phone: bool,
@@ -46,7 +46,8 @@ pub(crate) fn resolve_rdp(
     let credential = match eff.credential.value {
         CredRef::Saved(id) => credentials.get(&id).and_then(rdp_credential),
         _ => None,
-    };
+    }
+    .or_else(|| credentials.overlay(host).as_ref().and_then(rdp_credential));
     let own = own_credential(eff.credential.origin, eff.credential.value)
         .and_then(|id| credentials.get(&id));
     let resolution = if phone {
@@ -207,13 +208,13 @@ mod tests {
         tree.upsert(node);
         let creds = std::collections::BTreeMap::new();
 
-        let t = resolve_rdp(&tree, &creds, host, endpoint, false).unwrap();
+        let t = resolve_rdp(&tree, &Creds::of(&creds), host, endpoint, false).unwrap();
         assert_eq!(
             (t.fixed_size, t.follow_window),
             (None, true),
             "Fit window elsewhere"
         );
-        let t = resolve_rdp(&tree, &creds, host, endpoint, true).unwrap();
+        let t = resolve_rdp(&tree, &Creds::of(&creds), host, endpoint, true).unwrap();
         assert_eq!((t.fixed_size, t.follow_window), (Some((1920, 1080)), false));
     }
 

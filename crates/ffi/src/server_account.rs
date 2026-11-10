@@ -308,6 +308,12 @@ pub trait ServerAccountListener: Send + Sync {
     /// stays as it was (a re-keyed vault keeps waiting for its new keys) and
     /// the app should show the blocking notice for `problem`.
     fn vault_trust_problem(&self, entry_id: String, problem: TrustProblem);
+    /// The server refused to store a change this member made to a record
+    /// (`record_id`, a node, credential or trust record id) because their
+    /// role or credential scope doesn't allow it. The local copy was already
+    /// put back to the server's (or dropped, when the server never had it):
+    /// reload the lists and tell the person their change wasn't kept.
+    fn record_forbidden(&self, entry_id: String, record_id: String);
 }
 
 // --- errors ----------------------------------------------------------------------
@@ -426,7 +432,7 @@ struct Inner {
     vault_entries: HashMap<Uuid, String>,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     registry: Weak<VaultRegistry>,
     root: PathBuf,
     url: ServerUrl,
@@ -621,6 +627,22 @@ impl Shared {
             return Ok(());
         };
         let weak = Arc::downgrade(self);
+        let forbidden = {
+            let (weak, entry) = (weak.clone(), entry_id.to_owned());
+            Arc::new(move |record: &str| {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(l) = shared.listener() {
+                    l.record_forbidden(entry.clone(), record.to_owned());
+                }
+                // The server's copy comes back with a pull from the start.
+                let inner = lock(&shared.inner);
+                if let Some(driver) = inner.sync.as_ref() {
+                    driver.repull(vault);
+                }
+            })
+        };
         let ignored_key = {
             let weak = weak.clone();
             Arc::new(move |key_id: u32| {
@@ -628,7 +650,10 @@ impl Shared {
                     .is_some_and(|shared| shared.follow.ignores(vault, key_id))
             })
         };
-        let hooks = EngineHooks { ignored_key };
+        let hooks = EngineHooks {
+            forbidden,
+            ignored_key,
+        };
         driver.add_vault(vault, Arc::new(ServerEngine::new(sync).with_hooks(hooks)));
         core.set_server_hook(Some(Arc::new(move || {
             if let Some(shared) = weak.upgrade() {

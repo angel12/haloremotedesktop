@@ -11,7 +11,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::{ErrorKind, HaloError};
-use crate::halo_core::{ChangeSet, HaloCore};
+use crate::halo_core::{ChangeSet, Creds, HaloCore};
 use crate::tree::{parse_id, update_node};
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -600,7 +600,7 @@ pub(crate) fn openable(
 /// Resolves one SSH connection into a session target. Runs under the core lock.
 fn resolve_target(
     tree: &Tree,
-    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    credentials: &Creds<'_>,
     host: Uuid,
     endpoint: Uuid,
 ) -> Result<SshTarget, HaloError> {
@@ -620,7 +620,12 @@ fn resolve_target(
         term: ssh.term_type.value.clone(),
         keepalive_secs: ssh.keepalive_secs.value,
         initial_command: ssh.initial_command.value.clone(),
-        credential: cred.and_then(saved_credential),
+        credential: cred.and_then(saved_credential).or_else(|| {
+            credentials
+                .overlay(host)
+                .as_ref()
+                .and_then(saved_credential)
+        }),
         save_password: SaveOffer {
             can_save: true,
             replaces: is_password(own),

@@ -1867,7 +1867,7 @@ mod tests {
     }
 
     fn snapshot(core: &HaloCore) -> (Tree, BTreeMap<Uuid, Credential>) {
-        core.read(|t, c| Ok((t.clone(), c.clone()))).unwrap()
+        core.read(|t, c| Ok((t.clone(), (**c).clone()))).unwrap()
     }
 
     /// The values a host's endpoints connect with: settings and the secret

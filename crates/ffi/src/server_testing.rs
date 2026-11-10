@@ -84,6 +84,8 @@ pub(crate) struct Recorder {
     /// `(entry id, done, total)` in the order reported.
     pub(crate) progress: Mutex<Vec<(String, u32, u32)>>,
     pub(crate) trust: Mutex<Vec<(String, TrustProblem)>>,
+    /// `(entry id, record id)` of each refused change.
+    pub(crate) forbidden: Mutex<Vec<(String, String)>>,
 }
 
 impl ServerAccountListener for Recorder {
@@ -108,6 +110,9 @@ impl ServerAccountListener for Recorder {
     }
     fn vault_trust_problem(&self, entry_id: String, problem: TrustProblem) {
         self.trust.lock().unwrap().push((entry_id, problem));
+    }
+    fn record_forbidden(&self, entry_id: String, record_id: String) {
+        self.forbidden.lock().unwrap().push((entry_id, record_id));
     }
 }
 

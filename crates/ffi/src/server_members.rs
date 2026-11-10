@@ -133,7 +133,7 @@ pub struct CredentialChoice {
     pub name: String,
 }
 
-fn role_out(role: Role) -> MemberRole {
+pub(crate) fn role_out(role: Role) -> MemberRole {
     match role {
         Role::Viewer => MemberRole::Viewer,
         Role::Editor => MemberRole::Editor,
@@ -149,7 +149,7 @@ fn role_in(role: MemberRole) -> Role {
     }
 }
 
-fn scope_out(scope: &Scope) -> CredentialScope {
+pub(crate) fn scope_out(scope: &Scope) -> CredentialScope {
     match scope {
         Scope::All => CredentialScope::All,
         Scope::None => CredentialScope::None,

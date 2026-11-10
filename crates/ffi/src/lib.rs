@@ -17,6 +17,9 @@ mod pikvm;
 mod proxmox;
 mod rdp;
 mod registry;
+mod server_access;
+#[cfg(test)]
+mod server_access_tests;
 mod server_account;
 #[cfg(test)]
 mod server_e2e;
@@ -58,6 +61,7 @@ pub use keys::SshPublicKeyInfo;
 pub use pikvm::pikvm_untypable_characters;
 pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, ServerCertificate};
 pub use registry::{BackupAdd, VaultEntry, VaultKind, VaultRegistry};
+pub use server_access::{SavedSignIn, VaultAccess};
 pub use server_account::{
     server_invite_info, KeyPairSetup, ServerAccount, ServerAccountInfo, ServerAccountListener,
     ServerInvite, ServerSignIn, ServerSignedIn, ServerStatus, ServerVaultInfo,

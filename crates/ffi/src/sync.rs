@@ -1036,51 +1036,7 @@ impl SyncEngine {
 
     /// The record to send for `id`, or `None` when it no longer needs sending.
     pub fn outgoing(&self, id: String) -> Result<Option<OutgoingRecord>, HaloError> {
-        self.with(|inner, _| {
-            let header = local_header(&inner.phase).cloned();
-            let store = store_of(&mut inner.phase)?;
-            let phase = phase_of(store).map_err(st)?;
-            if store.meta_get(META_RESTAMP_PENDING).map_err(st)?.is_some() || moved_away(store)? {
-                return Ok((None, Effects::default()));
-            }
-            if id == HEADER_RECORD_ID {
-                let ready = matches!(phase, SyncPhase::UploadingHeader | SyncPhase::Active)
-                    && header_dirty(store).map_err(st)?;
-                let record = match header {
-                    Some(h) if ready => Some(OutgoingRecord {
-                        id,
-                        record_type: RTYPE_VAULT_HEADER.to_owned(),
-                        schema: 1,
-                        version: store.meta_get(META_HEADER_VERSION).map_err(st)?,
-                        envelope: h.to_json(),
-                        deleted: false,
-                        generation: header_generation(store).map_err(st)?,
-                    }),
-                    _ => None,
-                };
-                return Ok((record, Effects::default()));
-            }
-            if phase != SyncPhase::Active {
-                return Ok((None, Effects::default()));
-            }
-            let uuid = parse_id(&id)?;
-            let entry = store.outbox_entry(uuid).map_err(st)?;
-            let record = match (entry, store.get(uuid).map_err(st)?) {
-                (Some(e), Some(row)) if !e.flagged && !store.in_inbox(uuid).map_err(st)? => {
-                    Some(OutgoingRecord {
-                        id,
-                        record_type: row.rtype,
-                        schema: row.schema,
-                        version: row.version,
-                        envelope: row.envelope,
-                        deleted: row.deleted,
-                        generation: e.generation,
-                    })
-                }
-                _ => None,
-            };
-            Ok((record, Effects::default()))
-        })
+        self.outgoing_keyed(id).map(|(record, _)| record)
     }
 
     /// Records fetched from the server. Merged now if the vault is unlocked,
@@ -1266,6 +1222,40 @@ impl SyncEngine {
             fx.outbox = !queued.is_empty();
             fx.change = change;
             Ok(((), fx))
+        })
+    }
+
+    /// The server refused to store `id` from this member (`forbidden`): the
+    /// unsent local change to it is discarded. The record leaves the vault
+    /// here (and the lists are told); for one the server has, the next pull
+    /// from the start brings the server's copy back. Returns false, and does
+    /// nothing, when `id` has no unsent change (it was already replaced).
+    pub(crate) fn discard_pending(&self, id: String) -> Result<bool, HaloError> {
+        self.with(|inner, _| {
+            let uuid = parse_id(&id)?;
+            let store = store_of(&mut inner.phase)?;
+            if store.outbox_entry(uuid).map_err(st)?.is_none() {
+                return Ok((false, Effects::default()));
+            }
+            store.remove_record(uuid).map_err(st)?;
+            let mut fx = Effects::status();
+            if let Phase::Unlocked {
+                repo,
+                tree,
+                credentials,
+                status,
+                ..
+            } = &mut inner.phase
+            {
+                reload(repo, tree, credentials, status, now_ms())?;
+                fx.change = Some(ChangeSet {
+                    nodes: vec![id],
+                    structure: true,
+                    credentials: true,
+                    vault: false,
+                });
+            }
+            Ok((true, fx))
         })
     }
 
@@ -1582,6 +1572,76 @@ impl SyncEngine {
             Ok((handoff, fx))
         })
     }
+}
+
+impl SyncEngine {
+    /// [`Self::outgoing`] with the key generation the repository holds, read
+    /// under the same lock as the envelope (a rekey between two reads would
+    /// label an envelope with a generation it isn't sealed under). `None`
+    /// while the vault is locked.
+    pub(crate) fn outgoing_keyed(
+        &self,
+        id: String,
+    ) -> Result<(Option<OutgoingRecord>, Option<u32>), HaloError> {
+        self.with(|inner, _| {
+            let key_id = match &inner.phase {
+                Phase::Unlocked { repo, .. } => Some(repo.key_id()),
+                _ => None,
+            };
+            let (record, fx) = outgoing_row(inner, id)?;
+            Ok(((record, key_id), fx))
+        })
+    }
+}
+
+/// The record to send for `id` (see [`SyncEngine::outgoing`]).
+fn outgoing_row(
+    inner: &mut Inner,
+    id: String,
+) -> Result<(Option<OutgoingRecord>, Effects), HaloError> {
+    let header = local_header(&inner.phase).cloned();
+    let store = store_of(&mut inner.phase)?;
+    let phase = phase_of(store).map_err(st)?;
+    if store.meta_get(META_RESTAMP_PENDING).map_err(st)?.is_some() || moved_away(store)? {
+        return Ok((None, Effects::default()));
+    }
+    if id == HEADER_RECORD_ID {
+        let ready = matches!(phase, SyncPhase::UploadingHeader | SyncPhase::Active)
+            && header_dirty(store).map_err(st)?;
+        let record = match header {
+            Some(h) if ready => Some(OutgoingRecord {
+                id,
+                record_type: RTYPE_VAULT_HEADER.to_owned(),
+                schema: 1,
+                version: store.meta_get(META_HEADER_VERSION).map_err(st)?,
+                envelope: h.to_json(),
+                deleted: false,
+                generation: header_generation(store).map_err(st)?,
+            }),
+            _ => None,
+        };
+        return Ok((record, Effects::default()));
+    }
+    if phase != SyncPhase::Active {
+        return Ok((None, Effects::default()));
+    }
+    let uuid = parse_id(&id)?;
+    let entry = store.outbox_entry(uuid).map_err(st)?;
+    let record = match (entry, store.get(uuid).map_err(st)?) {
+        (Some(e), Some(row)) if !e.flagged && !store.in_inbox(uuid).map_err(st)? => {
+            Some(OutgoingRecord {
+                id,
+                record_type: row.rtype,
+                schema: row.schema,
+                version: row.version,
+                envelope: row.envelope,
+                deleted: row.deleted,
+                generation: e.generation,
+            })
+        }
+        _ => None,
+    };
+    Ok((record, Effects::default()))
 }
 
 #[cfg(test)]
