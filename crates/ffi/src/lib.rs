@@ -23,6 +23,9 @@ mod server_e2e;
 mod server_move;
 #[cfg(test)]
 mod server_testing;
+mod server_trust;
+#[cfg(test)]
+mod server_trust_tests;
 mod server_vault;
 mod session;
 mod sync;

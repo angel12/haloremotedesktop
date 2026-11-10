@@ -860,6 +860,64 @@ impl Repository {
         Ok(out)
     }
 
+    /// The credentials that need re-framing under the CAK `to`: every live
+    /// credential not framed under `to`'s id gets its CK re-wrapped under
+    /// `to`, and an old-format one is sealed afresh into the keyed format.
+    /// CKs, ciphertexts, clocks and stored versions are unchanged, and the
+    /// store is not touched: write the rows with `Store::put_remote` (no
+    /// queueing) so peers still on the old CAK aren't sent frames they can't
+    /// read.
+    ///
+    /// A frame is opened with `from` when its id is `from`'s, else with the CK
+    /// we hold for that credential; any other (unreadable) row is skipped and
+    /// stays untouched. Move to Server and the first unlock of a moved vault
+    /// use this to leave the derived CAK (id 1) for the vault's random one.
+    pub fn reframed_credentials(
+        &self,
+        from: (u32, &VaultKey),
+        to: (u32, &VaultKey),
+    ) -> Result<Vec<RecordRow>, RepoError> {
+        let mut keys = (*self.keys).clone();
+        keys.cak = Some((to.0, to.1.clone()));
+        let mut out = Vec::new();
+        for row in self.store.list_by_type(RTYPE_CREDENTIAL)? {
+            if row.deleted || row.schema > SCHEMA_VERSION {
+                continue;
+            }
+            if row.schema == CREDENTIAL_KEYED_SCHEMA_VERSION {
+                let Ok(frame) = KeyedFrame::parse(&row.envelope) else {
+                    continue;
+                };
+                if frame.cak_key_id == to.0 {
+                    continue;
+                }
+                let ck = if frame.cak_key_id == from.0 {
+                    match unwrap_credential_key(from.1, from.0, row.id, frame.wrapped_ck) {
+                        Ok(ck) => ck,
+                        Err(_) => continue,
+                    }
+                } else if let Some(ck) = self.keys.cks.get(&row.id) {
+                    ck.clone()
+                } else {
+                    continue;
+                };
+                let wrapped = wrap_credential_key(to.1, to.0, row.id, &ck)?;
+                let envelope = keyed_credential::encode(to.0, &wrapped, frame.inner)?;
+                out.push(RecordRow { envelope, ..row });
+            } else {
+                let Ok(payload) = self.payload(&row) else {
+                    continue;
+                };
+                let sealed = seal_row(&keys, false, row.id, RTYPE_CREDENTIAL, &payload, None)?;
+                out.push(RecordRow {
+                    version: row.version,
+                    ..sealed
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Re-seals up to `limit` readable, live, old-format credentials into the keyed
     /// format and queues them for sync. The record and its clocks are unchanged.
     /// Call again until `remaining` is 0. Needs a CAK; idempotent.

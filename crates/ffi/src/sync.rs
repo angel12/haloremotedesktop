@@ -689,6 +689,11 @@ pub struct SyncEngine {
 }
 
 impl SyncEngine {
+    /// The core this engine syncs.
+    pub(crate) fn core(&self) -> &Arc<HaloCore> {
+        &self.core
+    }
+
     /// Runs `f` under the core lock, then notifies (lock released).
     fn with<R>(
         &self,

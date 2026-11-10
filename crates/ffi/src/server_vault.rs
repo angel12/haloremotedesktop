@@ -1,9 +1,11 @@
 //! Server vaults inside one core (spec 2026-11-08 §5.2): no passphrase
-//! header; the vault key comes from the user's grant, sealed to their X25519
-//! key. The grant is cached in the vault's own database (it is sealed, so
-//! that is safe), which lets a server vault unlock offline. The local header
-//! only carries the key check ([`VaultHeader::for_server_vault`]), or is the
-//! old iCloud header for a moved vault.
+//! header; the keys come from the user's grant, sealed to their X25519 key.
+//! The grant (as the server's JSON), the verified membership log and its
+//! checkpoint are cached in the vault's own database (the grant is sealed, so
+//! that is safe), which lets a server vault unlock offline with the same
+//! checks ([`crate::server_trust`]). The local header only carries the key
+//! check ([`VaultHeader::for_server_vault`]), or is the old iCloud header for
+//! a moved vault.
 //!
 //! [`ServerEngine`] adapts the passive [`SyncEngine`] to `halo-sync-http`'s
 //! [`Engine`] trait. Server vaults never send or take the vault header record.
@@ -12,20 +14,27 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use halo_core_model::Tree;
-use halo_core_store::{sync_keys, Repository, Store};
-use halo_core_vault::{derive_cak, open_vault_key, UserKeyPair, VaultHeader, VaultKey};
-use halo_server_api::RTYPE_OVERLAY;
+use halo_core_store::{sync_keys, Repository, Store, VaultKeys};
+use halo_core_vault::{UserKeyPair, VaultHeader, VaultKey};
+use halo_server_api::{Grant, RTYPE_OVERLAY};
 use halo_sync_http::{Engine, EngineError, Incoming, Outgoing};
 use uuid::Uuid;
 
 use crate::error::HaloError;
 use crate::halo_core::{ChangeSet, CoreStatus, HaloCore, KeyHandoff, Phase, META_HEADER};
 use crate::server_move::META_ICLOUD_COPY;
+use crate::server_trust::{
+    decode_checkpoint, decode_log, encode_checkpoint, encode_log, head_of, verify, PinStore,
+    StoredTrust, TrustCache, Verified, Who, META_SERVER_CHECKPOINT, META_SERVER_LOG,
+};
 use crate::sync::{RemoteRecord, SyncEngine, HEADER_RECORD_ID, RTYPE_VAULT_HEADER};
 use crate::sync::{META_SERVER_MOVE, SERVER_ACCOUNT_PREFIX};
 use halo_core_store::sync_keys::ACCOUNT as META_ACCOUNT;
 
-/// The vault key sealed to this user (the grant's `wrapped_vk`).
+/// The user's grant as the server's JSON ([`Grant`]): the sealed VK, CAK and
+/// CKs (the Personal Key is derived, never stored). (Slice 2 cached the bare
+/// sealed VK here; such a cache reads as no grant and is replaced at the next
+/// online open.)
 pub(crate) const META_SERVER_GRANT: &str = "server_grant";
 /// The user id the grant is sealed for (its associated data).
 pub(crate) const META_SERVER_USER: &str = "server_user";
@@ -46,10 +55,13 @@ fn st(e: halo_core_store::StoreError) -> HaloError {
 }
 
 /// A server vault's own state, kept across a restore into it: the cached
-/// grant, the user it is sealed for, and the `server:` sync account.
+/// grant, the user it is sealed for, the verified log and checkpoint (a
+/// restore must not roll the checkpoint back), and the `server:` sync account.
 pub(crate) struct ServerState {
     grant: Option<Vec<u8>>,
     user: Option<Vec<u8>>,
+    log: Option<Vec<u8>>,
+    checkpoint: Option<Vec<u8>>,
     account: Vec<u8>,
 }
 
@@ -63,6 +75,8 @@ pub(crate) fn server_state_of(live: &Store) -> Option<ServerState> {
     Some(ServerState {
         grant: live.meta_get(META_SERVER_GRANT).ok()?,
         user: live.meta_get(META_SERVER_USER).ok()?,
+        log: live.meta_get(META_SERVER_LOG).ok()?,
+        checkpoint: live.meta_get(META_SERVER_CHECKPOINT).ok()?,
         account,
     })
 }
@@ -89,6 +103,8 @@ pub(crate) fn settle_restored_server_state(
         Some(state) => {
             set(staged, META_SERVER_GRANT, state.grant.as_deref())?;
             set(staged, META_SERVER_USER, state.user.as_deref())?;
+            set(staged, META_SERVER_LOG, state.log.as_deref())?;
+            set(staged, META_SERVER_CHECKPOINT, state.checkpoint.as_deref())?;
             staged.meta_set(META_ACCOUNT, &state.account)?;
             staged.meta_set(sync_keys::PHASE, sync_keys::PHASE_AWAITING)?;
         }
@@ -96,6 +112,8 @@ pub(crate) fn settle_restored_server_state(
             for key in [
                 META_SERVER_GRANT,
                 META_SERVER_USER,
+                META_SERVER_LOG,
+                META_SERVER_CHECKPOINT,
                 META_SERVER_MOVE,
                 META_ICLOUD_COPY,
             ] {
@@ -115,18 +133,18 @@ pub(crate) fn settle_restored_server_state(
 
 impl HaloCore {
     /// Makes this empty core a server vault: a key-check header for
-    /// `vault_id`, the cached grant, and the vault unlocked with `key`.
-    /// For a new server vault and for attaching an existing one (its records
-    /// arrive with the first pull).
+    /// `vault_id`, the verified `cache` (grant and log) and the vault unlocked
+    /// with `keys`. For a new server vault and for attaching an existing one
+    /// (its records arrive with the first pull).
     pub(crate) fn create_server_vault(
         &self,
         vault_id: Uuid,
-        key: VaultKey,
-        grant: &[u8],
+        keys: VaultKeys,
+        cache: &TrustCache,
         user_id: Uuid,
     ) -> Result<(), HaloError> {
         let header =
-            VaultHeader::for_server_vault(vault_id, &key).map_err(HaloError::from_vault)?;
+            VaultHeader::for_server_vault(vault_id, &keys.vk).map_err(HaloError::from_vault)?;
         {
             let mut inner = self.lock_inner()?;
             let mut store = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
@@ -136,16 +154,13 @@ impl HaloCore {
                     return Err(HaloError::invalid("A vault already exists."));
                 }
             };
-            let written = store
-                .meta_set(META_SERVER_GRANT, grant)
-                .and_then(|_| store.meta_set(META_SERVER_USER, user_id.as_bytes()))
+            let written = write_trust_cache(&mut store, cache, user_id)
                 .and_then(|_| store.meta_set(META_HEADER, &header.to_json()));
             if let Err(e) = written {
                 inner.phase = Phase::NoVault { store };
                 return Err(st(e));
             }
-            let cak = derive_cak(&key, vault_id);
-            let repo = Repository::new_verified(store, key, header.key_id).with_cak(cak);
+            let repo = Repository::with_keys(store, keys, true);
             inner.phase = Phase::Unlocked {
                 repo,
                 header,
@@ -162,49 +177,146 @@ impl HaloCore {
         Ok(())
     }
 
-    /// Caches the grant of an existing vault (Move to Server, converting a moved vault).
-    pub(crate) fn save_server_grant(&self, grant: &[u8], user_id: Uuid) -> Result<(), HaloError> {
+    /// Caches a verified grant and log in the vault's database (Move to
+    /// Server, converting a moved vault, every online open). The checkpoint
+    /// becomes the log's head.
+    ///
+    /// The trust cache never moves back: a cache whose log head is below the
+    /// stored checkpoint, or whose key generation is below the one the
+    /// unlocked repository holds, is a stale answer that lost a race with a
+    /// newer one (a fetch started before a rekey, say), and is refused as an
+    /// `Ok` no-op. The check is made under the core's lock, next to the write.
+    pub(crate) fn save_trust_cache(
+        &self,
+        cache: &TrustCache,
+        user_id: Uuid,
+    ) -> Result<(), HaloError> {
         let mut inner = self.lock_inner()?;
-        let store = match &mut inner.phase {
-            Phase::Locked { store, .. } => store,
-            Phase::Unlocked { repo, .. } => repo.store_mut(),
+        let (store, key_id) = match &mut inner.phase {
+            Phase::Locked { store, .. } => (store, None),
+            Phase::Unlocked { repo, .. } => {
+                let key_id = repo.key_id();
+                (repo.store_mut(), Some(key_id))
+            }
             _ => return Err(HaloError::invalid("No vault exists yet.")),
         };
-        store.meta_set(META_SERVER_GRANT, grant).map_err(st)?;
-        store
-            .meta_set(META_SERVER_USER, user_id.as_bytes())
-            .map_err(st)
+        if cache_regresses(store, key_id, cache).map_err(st)? {
+            return Ok(());
+        }
+        write_trust_cache(store, cache, user_id).map_err(st)
     }
 
-    /// Opens the cached grant with the user's key pair and unlocks. Works
-    /// offline. Returns the vault key so Swift may keep it like any other.
-    pub(crate) fn unlock_with_grant(&self, keys: &UserKeyPair) -> Result<KeyHandoff, HaloError> {
-        let header = self.locked_header()?;
-        let (grant, user) = {
-            let inner = self.lock_inner()?;
-            let Phase::Locked { store, .. } = &inner.phase else {
-                return Err(HaloError::invalid("The vault is already unlocked."));
+    /// What this vault's database holds of the trust state. Damaged parts
+    /// read as absent (the next online open replaces them) except that a
+    /// damaged checkpoint is kept as an error: dropping it would drop the
+    /// rollback check.
+    pub(crate) fn stored_trust(&self) -> Result<StoredTrust, HaloError> {
+        self.with_vault_store(|store| {
+            let grant = store
+                .meta_get(META_SERVER_GRANT)
+                .map_err(st)?
+                .and_then(|b| serde_json::from_slice::<Grant>(&b).ok());
+            let log = store
+                .meta_get(META_SERVER_LOG)
+                .map_err(st)?
+                .and_then(|b| decode_log(&b))
+                .unwrap_or_default();
+            let checkpoint = match store.meta_get(META_SERVER_CHECKPOINT).map_err(st)? {
+                Some(b) => Some(decode_checkpoint(&b).ok_or_else(|| {
+                    HaloError::new(
+                        crate::ErrorKind::Corrupt,
+                        "This device's record of the vault's member list is damaged.",
+                        false,
+                    )
+                })?),
+                None => None,
             };
-            (
-                store.meta_get(META_SERVER_GRANT).map_err(st)?,
-                store.meta_get(META_SERVER_USER).map_err(st)?,
-            )
-        };
-        let (Some(grant), Some(user)) = (grant, user) else {
-            return Err(HaloError::invalid(
-                "This vault has no server key yet. Sign in to the server again.",
+            Ok(StoredTrust {
+                grant,
+                log,
+                checkpoint,
+            })
+        })?
+        .ok_or_else(|| HaloError::invalid("No vault exists yet."))
+    }
+
+    /// The cached grant and log, verified offline with `me` and the pins:
+    /// everything an online open checks (replay, checkpoint, pins,
+    /// commitments).
+    pub(crate) fn verified_from_cache(
+        &self,
+        me: &UserKeyPair,
+        pins: &PinStore,
+    ) -> Result<Verified, HaloError> {
+        let vault = self
+            .header_vault_id()
+            .ok_or_else(|| HaloError::invalid("No vault exists yet."))?;
+        let stored = self.stored_trust()?;
+        let user = self
+            .with_vault_store(|store| store.meta_get(META_SERVER_USER).map_err(st))?
+            .flatten()
+            .and_then(|b| Uuid::from_slice(&b).ok());
+        let (Some(grant), Some(user), false) = (stored.grant, user, stored.log.is_empty()) else {
+            return Err(HaloError::new(
+                crate::ErrorKind::Invalid,
+                "This vault needs its member list from the server. Connect and sign in again.",
+                true,
             ));
         };
-        let user = Uuid::from_slice(&user).map_err(|_| HaloError::invalid("Bad server user."))?;
-        let key = open_vault_key(keys, header.vault_id, user, &grant).map_err(|_| {
-            HaloError::new(
-                crate::ErrorKind::WrongVaultKey,
-                "Your server key doesn't open this vault.",
-                false,
-            )
-        })?;
-        header.verify_key(&key).map_err(HaloError::from_vault)?;
-        self.handoff_and_install(&header, key)
+        let who = Who {
+            vault,
+            user,
+            me,
+            pins,
+        };
+        verify(
+            &who,
+            &stored.log,
+            stored.checkpoint,
+            &grant,
+            &Default::default(),
+        )
+    }
+
+    /// Verifies the cached grant and log and unlocks. Works offline. Returns
+    /// the vault key so Swift may keep it like any other.
+    pub(crate) fn unlock_with_grant(
+        &self,
+        me: &UserKeyPair,
+        pins: &PinStore,
+    ) -> Result<KeyHandoff, HaloError> {
+        let header = self.locked_header()?;
+        let verified = self.verified_from_cache(me, pins)?;
+        header
+            .verify_key(&verified.keys.vk)
+            .map_err(HaloError::from_vault)?;
+        let handoff = KeyHandoff {
+            bytes: verified.keys.vk.as_bytes().to_vec(),
+        };
+        let keys = verified.keys;
+        self.install_with(&header, move |_| keys, true)?;
+        Ok(handoff)
+    }
+
+    /// An unlocked vault takes `keys` (the verified keys of the server
+    /// vault it just became): credentials under the derived CAK are re-framed
+    /// under the vault's CAK. A locked vault does the same when it unlocks.
+    pub(crate) fn adopt_server_keys(&self, keys: VaultKeys) -> Result<(), HaloError> {
+        let mut inner = self.lock_inner()?;
+        if let Phase::Unlocked { repo, header, .. } = &mut inner.phase {
+            repo.set_keys(keys);
+            crate::halo_core::reframe_from_derived(repo, header.vault_id);
+        }
+        Ok(())
+    }
+
+    /// The unlocked vault's key generation (what its records are sealed
+    /// under); `None` when locked.
+    pub(crate) fn server_key_id(&self) -> Option<u32> {
+        match &self.lock_inner().ok()?.phase {
+            Phase::Unlocked { repo, .. } => Some(repo.key_id()),
+            _ => None,
+        }
     }
 
     /// The unlocked vault's key, to seal it for the server.
@@ -220,6 +332,41 @@ impl HaloCore {
     pub(crate) fn set_server_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.server_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
+}
+
+fn write_trust_cache(
+    store: &mut Store,
+    cache: &TrustCache,
+    user: Uuid,
+) -> Result<(), halo_core_store::StoreError> {
+    let grant = serde_json::to_vec(&cache.grant).unwrap_or_default();
+    store.meta_set(META_SERVER_LOG, &encode_log(&cache.log))?;
+    if let Some(head) = head_of(&cache.log) {
+        store.meta_set(META_SERVER_CHECKPOINT, &encode_checkpoint(&head))?;
+    }
+    store.meta_set(META_SERVER_GRANT, &grant)?;
+    store.meta_set(META_SERVER_USER, user.as_bytes())
+}
+
+/// True when writing `cache` would move the trust state back: its log head is
+/// below the stored checkpoint, or its grant is of a lower key generation than
+/// `key_id`, the one the repository holds (`None` while locked).
+pub(crate) fn cache_regresses(
+    store: &Store,
+    key_id: Option<u32>,
+    cache: &TrustCache,
+) -> Result<bool, halo_core_store::StoreError> {
+    if key_id.is_some_and(|held| cache.grant.key_id < held) {
+        return Ok(true);
+    }
+    let stored = store
+        .meta_get(META_SERVER_CHECKPOINT)?
+        .and_then(|b| decode_checkpoint(&b));
+    Ok(match (stored, head_of(&cache.log)) {
+        (Some(cp), Some(head)) => head.seq < cp.seq,
+        (Some(_), None) => true,
+        (None, _) => false,
+    })
 }
 
 fn engine_error(e: HaloError) -> EngineError {
@@ -260,12 +407,19 @@ impl Engine for ServerEngine {
         if id == HEADER_RECORD_ID {
             return Ok(None);
         }
+        // Overlays are sealed under the Personal Key (generation 0); every
+        // other record under the vault key generation the repository holds.
+        let key_id = self.sync.core().server_key_id();
         Ok(self
             .sync
             .outgoing(id.to_owned())
             .map_err(engine_error)?
             .map(|o| Outgoing {
-                key_id: if o.record_type == RTYPE_OVERLAY { 0 } else { 1 },
+                key_id: if o.record_type == RTYPE_OVERLAY {
+                    0
+                } else {
+                    key_id.unwrap_or(1)
+                },
                 id: o.id,
                 rtype: o.record_type,
                 schema: o.schema,
@@ -332,6 +486,13 @@ impl Engine for ServerEngine {
         self.sync.restart_server().map_err(engine_error)
     }
 
+    fn holds_key(&self, key_id: u32) -> bool {
+        self.sync
+            .core()
+            .server_key_id()
+            .is_some_and(|held| held >= key_id)
+    }
+
     fn resolve_conflict(&self, id: &str, server: Incoming) -> Result<(), EngineError> {
         if is_header(id, &server.rtype) {
             return Ok(());
@@ -354,9 +515,10 @@ impl Engine for ServerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server_account::{create_vault_request, placeholder_key_pair};
+    use crate::server_account::placeholder_key_pair;
+    use crate::server_trust::{new_server_vault, test_vault};
     use crate::{ErrorKind, Position, VaultState};
-    use halo_core_vault::{seal_vault_key, KdfParams};
+    use halo_core_vault::{open_vault_key, KdfParams};
     use halo_server::testing::TestServer;
     use halo_server_api::{DeviceInfo, SignInRequest};
     use halo_sync_http::{pull, push, ApiClient, ServerUrl, Session, TokenSink};
@@ -365,25 +527,29 @@ mod tests {
         HaloCore::open_with_kdf(dir, KdfParams::INSECURE_FOR_TESTS).unwrap()
     }
 
+    fn pins(dir: &std::path::Path) -> PinStore {
+        PinStore::new(dir, "account")
+    }
+
     fn server_core(
         keys: &UserKeyPair,
         vault: Uuid,
         user: Uuid,
-        vk: &VaultKey,
-    ) -> (tempfile::TempDir, Arc<HaloCore>, Vec<u8>) {
+    ) -> (tempfile::TempDir, Arc<HaloCore>, VaultKeys, TrustCache) {
         let dir = tempfile::tempdir().unwrap();
         let core = open(dir.path());
-        let grant = seal_vault_key(&keys.public(), vault, user, vk).unwrap();
-        core.create_server_vault(vault, vk.clone(), &grant, user)
+        let (vault_keys, cache) = test_vault(keys, user, vault);
+        core.create_server_vault(vault, vault_keys.clone(), &cache, user)
             .unwrap();
-        (dir, core, grant)
+        (dir, core, vault_keys, cache)
     }
 
     #[test]
     fn a_server_vault_unlocks_from_its_cached_grant_only() {
         let keys = UserKeyPair::generate();
-        let (vault, user, vk) = (Uuid::new_v4(), Uuid::new_v4(), VaultKey::generate());
-        let (dir, core, _) = server_core(&keys, vault, user, &vk);
+        let (vault, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let (dir, core, vault_keys, cache) = server_core(&keys, vault, user);
+        let vk = vault_keys.vk.clone();
         assert_eq!(core.state(), VaultState::Unlocked);
         assert_eq!(core.header_vault_id(), Some(vault));
         core.create_folder(None, "Servers".into(), Position::End)
@@ -391,24 +557,25 @@ mod tests {
         core.lock();
         let refused = core.unlock_with_passphrase("anything".into()).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::Invalid);
+        let pins = pins(dir.path());
         assert_eq!(
-            core.unlock_with_grant(&UserKeyPair::generate())
+            core.unlock_with_grant(&UserKeyPair::generate(), &pins)
                 .unwrap_err()
                 .kind(),
             ErrorKind::WrongVaultKey
         );
-        let handoff = core.unlock_with_grant(&keys).unwrap();
+        let handoff = core.unlock_with_grant(&keys, &pins).unwrap();
         assert_eq!(handoff.bytes, vk.as_bytes().to_vec());
         assert_eq!(core.children(None).unwrap().len(), 1);
         drop(core);
         // From disk, offline.
         let again = open(dir.path());
         assert_eq!(again.state(), VaultState::Locked);
-        again.unlock_with_grant(&keys).unwrap();
+        again.unlock_with_grant(&keys, &pins).unwrap();
         assert_eq!(again.vault_key().unwrap().as_bytes(), vk.as_bytes());
         // A second create is refused.
         assert!(again
-            .create_server_vault(vault, vk.clone(), &[1], user)
+            .create_server_vault(vault, vault_keys, &cache, user)
             .is_err());
     }
 
@@ -457,6 +624,30 @@ mod tests {
         assert!(engine.reset().is_err());
     }
 
+    #[test]
+    fn the_engine_sends_the_repositorys_key_id_and_knows_which_keys_it_holds() {
+        let keys = UserKeyPair::generate();
+        let (_dir, core, vault_keys, _) = server_core(&keys, Uuid::new_v4(), Uuid::new_v4());
+        let sync = core.clone().sync();
+        sync.enable_server("test#ada").unwrap();
+        let folder = core.create_folder(None, "A".into(), Position::End).unwrap();
+        let engine = ServerEngine { sync };
+        assert_eq!(engine.outgoing(&folder).unwrap().unwrap().key_id, 1);
+        assert!(engine.holds_key(1));
+        assert!(!engine.holds_key(2), "a newer generation isn't held yet");
+        // After a rotation the repository holds the next generation.
+        core.adopt_server_keys(VaultKeys {
+            key_id: 2,
+            ..vault_keys
+        })
+        .unwrap();
+        assert!(engine.holds_key(2));
+        assert_eq!(engine.outgoing(&folder).unwrap().unwrap().key_id, 2);
+        // A locked vault holds nothing.
+        core.lock();
+        assert!(!engine.holds_key(1));
+    }
+
     struct NoSink;
     impl TokenSink for NoSink {
         fn save_refresh_token(&self, _: &str) -> Result<(), String> {
@@ -486,13 +677,23 @@ mod tests {
         };
         let (mac, phone) = (sign_in("Mac"), sign_in("iPhone"));
         let keys = UserKeyPair::generate();
-        let (vault, vk) = (Uuid::new_v4(), VaultKey::generate());
-        let (_da, a, grant) = server_core(&keys, vault, ada.id, &vk);
+        let vault = Uuid::new_v4();
+        let (vk, cak) = (VaultKey::generate(), VaultKey::generate());
+        let new = new_server_vault(&keys, ada.id, vault, &vk, &cak).unwrap();
+        let da = tempfile::tempdir().unwrap();
+        let a = open(da.path());
+        a.create_server_vault(
+            vault,
+            VaultKeys::new(vk, 1).with_cak(2, cak),
+            &new.cache,
+            ada.id,
+        )
+        .unwrap();
         let access = rt.block_on(mac.access()).unwrap();
         rt.block_on(api.put_key_pair(&access, &placeholder_key_pair(&keys)))
             .unwrap();
-        let request = create_vault_request(&keys, ada.id, vault, &vk, grant).unwrap();
-        rt.block_on(api.create_vault(&access, &request)).unwrap();
+        rt.block_on(api.create_vault(&access, &new.request))
+            .unwrap();
         let sa = a.clone().sync();
         sa.enable_server("test#ada").unwrap();
         let folder = a.create_folder(None, "Lab".into(), Position::End).unwrap();
@@ -502,12 +703,27 @@ mod tests {
         // The phone opens the grant from GET /vaults.
         let access = rt.block_on(phone.access()).unwrap();
         let list = rt.block_on(api.vaults(&access)).unwrap();
-        let wrapped = list.vaults[0].grant.wrapped_vk.as_bytes().to_vec();
-        let opened = open_vault_key(&keys, vault, ada.id, &wrapped).unwrap();
+        let grant = list.vaults[0].grant.clone();
+        let opened = open_vault_key(&keys, vault, ada.id, grant.wrapped_vk.as_bytes()).unwrap();
+        let opened_cak = halo_core_vault::open_cak(
+            &keys,
+            vault,
+            ada.id,
+            grant.wrapped_cak.as_ref().unwrap().as_bytes(),
+        )
+        .unwrap();
         let db = tempfile::tempdir().unwrap();
         let b = open(db.path());
-        b.create_server_vault(vault, opened, &wrapped, ada.id)
-            .unwrap();
+        b.create_server_vault(
+            vault,
+            VaultKeys::new(opened, 1).with_cak(2, opened_cak),
+            &TrustCache {
+                grant,
+                log: new.cache.log.clone(),
+            },
+            ada.id,
+        )
+        .unwrap();
         let sb = b.clone().sync();
         sb.enable_server("test#ada").unwrap();
         let eb = ServerEngine { sync: sb };

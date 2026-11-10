@@ -543,4 +543,41 @@ mod tests {
             halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION
         );
     }
+    #[test]
+    fn credentials_are_reframed_under_a_new_cak_keeping_their_cks() {
+        let (vk, vault) = (VaultKey::generate(), Uuid::new_v4());
+        let mut owner = repo(Store::open_in_memory().unwrap(), full_keys(&vk, 1, vault));
+        let (a, b) = (cred("a"), cred("b"));
+        owner.save_credential(&a, 1).unwrap();
+        owner.save_credential(&b, 1).unwrap();
+        // An old-format one too.
+        let mut legacy = Repository::new_verified(Store::open_in_memory().unwrap(), vk.clone(), 1);
+        let c = cred("c");
+        legacy.save_credential(&c, 1).unwrap();
+        let row = legacy.store().get(c.id).unwrap().unwrap();
+        owner.store_mut().put_remote(&row).unwrap();
+
+        let (cak, derived) = (VaultKey::generate(), derive_cak(&vk, vault));
+        let ck_a = ck_of(&owner, a.id);
+        let rows = owner
+            .reframed_credentials((1, &derived), (2, &cak))
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            owner.store_mut().put_remote(row).unwrap();
+        }
+        assert_eq!(owner.store().outbox_count().unwrap(), 2, "no new queueing");
+        // The new CAK reads all three; the old frame is gone and the CK is kept.
+        owner.set_keys(VaultKeys::new(vk.clone(), 1).with_cak(2, cak.clone()));
+        for id in [a.id, b.id, c.id] {
+            assert_eq!(frame_of(&owner, id).0, 2);
+            assert!(owner.load_credential(id).unwrap().is_some());
+        }
+        assert_eq!(ck_of(&owner, a.id).as_bytes(), ck_a.as_bytes());
+        // Nothing is left to do, and a repository without the CAK skips the rows.
+        assert!(owner
+            .reframed_credentials((1, &derived), (2, &cak))
+            .unwrap()
+            .is_empty());
+    }
 }

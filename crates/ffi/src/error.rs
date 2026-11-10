@@ -41,6 +41,17 @@ pub enum ErrorKind {
     KeyPairExists,
     /// The account has no key pair yet: set one up.
     NoKeyPair,
+    /// A member's key differs from the one this device pinned for them. The
+    /// message names them. Blocking: remove them and add them again after
+    /// checking their fingerprint.
+    KeyChanged,
+    /// The server's member list for a vault is older than, or differs from,
+    /// what this device already verified (a rollback or a fork), or isn't
+    /// validly signed. The vault stays closed until the server's log matches.
+    MemberLogMismatch,
+    /// The keys the server holds for this member don't match the commitments
+    /// in the vault's signed member list. The vault does not open.
+    KeysMismatch,
 }
 
 /// The only error type that crosses into Swift. `message` is user-presentable.
@@ -75,6 +86,33 @@ impl HaloError {
 
     pub(crate) fn not_found() -> Self {
         Self::new(ErrorKind::NotFound, "That item no longer exists.", false)
+    }
+
+    /// A pinned key changed. The username is in the message.
+    pub(crate) fn key_changed(username: &str) -> Self {
+        Self::new(
+            ErrorKind::KeyChanged,
+            format!(
+                "{username}'s key changed. Remove them and add them again after checking with them."
+            ),
+            false,
+        )
+    }
+
+    pub(crate) fn log_mismatch() -> Self {
+        Self::new(
+            ErrorKind::MemberLogMismatch,
+            "This server's member list for this vault doesn't match what this device saw before.",
+            false,
+        )
+    }
+
+    pub(crate) fn keys_mismatch() -> Self {
+        Self::new(
+            ErrorKind::KeysMismatch,
+            "This vault's keys don't match its signed member list.",
+            false,
+        )
     }
 
     pub(crate) fn in_use(message: String) -> Self {
