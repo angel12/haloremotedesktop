@@ -32,7 +32,8 @@
 //!    whose pinned key changed: the rotation then stops with `KeyChanged` until
 //!    that member is removed.
 //! 4. `changed_since_stage` (a record was pushed meanwhile): pull, reseal and
-//!    stage those records again (those that no longer exist are unstaged) and
+//!    stage those records again (a credential that is new since the plan gets
+//!    a fresh key when the rotation's taint covers it) (those that no longer exist are unstaged) and
 //!    commit again, up to 5 times; then the rotation is abandoned and retried
 //!    at the next trigger. `rotation_open` (another Manager is rotating): wait
 //!    with backoff, up to 75 minutes (an open rotation is abandoned after an
@@ -569,8 +570,12 @@ struct Plan {
     /// The `remove`s and then the `rotate`.
     entries: Vec<LogEntry>,
     new_keys: VaultKeys,
-    /// Every credential's key after the rotation (fresh or kept).
+    /// Every credential's key after the rotation (fresh or kept), for the
+    /// credentials known when the plan was made.
     cks: HashMap<Uuid, VaultKey>,
+    /// Which credentials need a fresh key: one that turns up while staging
+    /// (pushed by another member meanwhile) gets one too.
+    taint: Taint,
     grants: Vec<GrantKeys>,
 }
 
@@ -777,6 +782,7 @@ impl VaultMembers {
             entries,
             new_keys,
             cks,
+            taint,
             grants,
         })
     }
@@ -813,9 +819,18 @@ impl VaultMembers {
         let (vault, host) = (self.vault, self.account.host());
         let mut only: Option<HashSet<Uuid>> = None;
         let (mut done, mut total) = (0, 0);
+        // The plan's keys, plus a fresh one for each tainted credential that
+        // arrived since (else it would keep, re-wrapped, the key the departed
+        // could already open).
+        let mut cks = plan.cks.clone();
         for attempt in 0..MAX_COMMIT_TRIES {
-            let sealed = self.core.with_unlocked(|repo, _, _, _| {
-                repo.reseal_records_for_rotation(&plan.new_keys, &plan.cks, only.as_ref())
+            let sealed = self.core.with_unlocked(|repo, _, credentials, _| {
+                for id in credentials.keys() {
+                    if plan.taint.covers(id) && !cks.contains_key(id) {
+                        cks.insert(*id, VaultKey::generate());
+                    }
+                }
+                repo.reseal_records_for_rotation(&plan.new_keys, &cks, only.as_ref())
                     .map_err(HaloError::from_repo)
             })?;
             // Only records the server has can be staged: one that was never
@@ -904,7 +919,7 @@ impl VaultMembers {
                 match sent {
                     Ok(_) => {
                         self.progress(total, total);
-                        self.adopt(plan);
+                        self.adopt(plan, &cks);
                         return Ok(Attempt::Rotated);
                     }
                     Err(e) if e.code() == Some(ErrorCode::ChangedSinceStage) => {
@@ -938,7 +953,7 @@ impl VaultMembers {
     /// this device to it (with the fresh credential keys this rotation chose,
     /// which an All-scope grant doesn't carry). Failing here leaves the vault
     /// on its old keys for the follow pass the server's `rekeyed` starts.
-    fn adopt(&self, plan: &Plan) {
+    fn adopt(&self, plan: &Plan, cks: &HashMap<Uuid, VaultKey>) {
         let (vault, user) = (self.vault, self.account.user_id());
         let adopted = (|| {
             let me = self.account.keys_copy()?;
@@ -950,8 +965,7 @@ impl VaultMembers {
                 // Another rotation followed at once: the follow pass takes it.
                 return Ok(false);
             }
-            self.core
-                .adopt_rekey(verified.keys, &plan.cks, &cache, user)?;
+            self.core.adopt_rekey(verified.keys, cks, &cache, user)?;
             Ok::<_, HaloError>(true)
         })();
         match adopted {

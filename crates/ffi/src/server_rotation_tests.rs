@@ -219,6 +219,57 @@ fn a_record_pushed_during_staging_is_restaged_and_the_rotation_commits() {
 }
 
 #[test]
+fn a_credential_created_during_staging_gets_a_fresh_key_from_the_rotation() {
+    let t = rotating_trio();
+    t.add(&t.bob, MemberRole::Viewer, all()).unwrap();
+    t.add(&t.cy, MemberRole::Editor, all()).unwrap();
+    let (_, cy_core) = t.attach(&t.cy, &t.d_cy, &["db login", "root login"]);
+    let created = Arc::new(std::sync::Mutex::new(None));
+    {
+        // Between staging and the commit, cy creates a credential under the
+        // old keys: the commit is turned away and it is staged afterwards.
+        let (cy_core, created) = (cy_core.clone(), created.clone());
+        t.ada.follow().after_staging(move || {
+            let id = add_credential(&cy_core, "during");
+            eventually("cy's credential reached the server", || {
+                cy_core.clone().sync().status().unwrap().pending == 0
+            });
+            let held = keys_held(&cy_core, &[&id]);
+            *created.lock().unwrap() = Some((id, held));
+        });
+    }
+    // Bob could read every credential, so every one needs a new key.
+    t.m.remove(Trio::id(&t.bob)).unwrap();
+    wait_rotated(&t, 2);
+
+    let (id, held) = created.lock().unwrap().take().unwrap();
+    let uuid = Uuid::parse_str(&id).unwrap();
+    let after = server_records(&t);
+    let row: Vec<RecordOut> = after.iter().filter(|r| r.id == id).cloned().collect();
+    assert_eq!(row.len(), 1);
+    assert_eq!(row[0].key_id, 2, "the late credential was re-keyed");
+    let ada_now = t.ada_core.server_keys().unwrap();
+    assert_eq!(readable_with(&ada_now, &row), 1);
+    // The key it had before the rotation (which bob could have unwrapped
+    // from the old copy) opens nothing, even next to the new Vault Key.
+    let old_ck = held.cks[&uuid].clone();
+    let with_old_ck = VaultKeys::new(ada_now.vk.clone(), 2)
+        .with_cks(std::iter::once((uuid, old_ck.clone())).collect());
+    assert_eq!(readable_with(&with_old_ck, &row), 0);
+    let now_ck = t
+        .ada_core
+        .with_unlocked(|repo, _, _, _| Ok(repo.credential_keys(&[uuid]).unwrap()))
+        .unwrap()
+        .remove(&uuid)
+        .unwrap();
+    assert_ne!(now_ck.as_bytes(), old_ck.as_bytes());
+    eventually("cy follows and still reads it", || {
+        cy_core.server_key_id() == Some(2)
+            && credential_names(&cy_core).contains(&"during".to_owned())
+    });
+}
+
+#[test]
 fn an_offline_member_catches_up_after_a_rotation_and_keeps_an_unsent_edit() {
     let t = rotating_trio();
     t.add(&t.bob, MemberRole::Editor, all()).unwrap();
