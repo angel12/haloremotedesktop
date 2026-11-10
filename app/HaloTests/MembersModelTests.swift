@@ -32,7 +32,11 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
         return candidates.filter { $0.username.hasPrefix(query) }
     }
     func setCredentialSharing(credentialId: String, userIds: [String]) throws {}
-    func verifyQr(payload: String) throws -> Bool { false }
+    var qrMatches = true
+    func verifyQr(payload: String) throws -> Bool {
+        try record("verifyQr \(payload)")
+        return qrMatches
+    }
 }
 
 @MainActor
@@ -144,5 +148,62 @@ final class MembersModelTests: XCTestCase {
         let left = await model.leave()
         XCTAssertTrue(left)
         XCTAssertNil(model.error)
+    }
+
+    // MARK: Verify
+
+    func testTheQRImageIsCrispAndCarriesThePayload() throws {
+        let payload = "halo-fp:7d1f6c1e-2c0b-4a77-9d4e-0a1b2c3d4e5f:" + String(repeating: "ab", count: 32)
+        let image = try XCTUnwrap(FingerprintQR.image(for: payload, scale: 6))
+        XCTAssertEqual(image.width, image.height)
+        XCTAssertEqual(image.width % 6, 0, "whole pixels per module")
+        // 21 modules is the smallest QR code; the quiet zone adds 4 on each side.
+        XCTAssertGreaterThanOrEqual(image.width, (21 + 8) * 6)
+        let longer = try XCTUnwrap(FingerprintQR.image(for: payload + payload, scale: 6))
+        XCTAssertGreaterThan(longer.width, image.width, "more data, more modules")
+        if let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: nil),
+           let decoded = detector.features(in: CIImage(cgImage: image)).first as? CIQRCodeFeature {
+            XCTAssertEqual(decoded.messageString, payload)
+        }
+    }
+
+    func testThePayloadNamesItsUser() {
+        XCTAssertEqual(FingerprintQR.userId(in: "halo-fp:abc-123:00ff"), "abc-123")
+        XCTAssertNil(FingerprintQR.userId(in: "https://example.com"))
+        XCTAssertNil(FingerprintQR.userId(in: "halo-fp:nocolon"))
+        XCTAssertNil(FingerprintQR.userId(in: "halo-fp::00"))
+    }
+
+    func testScanOutcomesMapFromTheCore() async {
+        let fake = FakeMembers()
+        let model = MembersModel(members: fake)
+        let code = "halo-fp:u1:00ff"
+        let verified = await model.verifyScan(code, userId: "u1", trust: .new)
+        XCTAssertEqual(verified, .verified)
+        XCTAssertEqual(fake.calls.suffix(2), ["verifyQr \(code)", "list"], "a match reloads the list")
+        fake.qrMatches = false
+        let mismatch = await model.verifyScan(code, userId: "u1", trust: .new)
+        XCTAssertEqual(mismatch, .mismatch)
+        XCTAssertFalse(mismatch.isMatch)
+        XCTAssertTrue(mismatch.message.contains("Doesn't match"))
+        let before = fake.calls.count
+        let wrong = await model.verifyScan("halo-fp:u2:00ff", userId: "u1", trust: .new)
+        XCTAssertEqual(wrong, .wrongPerson)
+        let foreign = await model.verifyScan("hello", userId: "u1", trust: .new)
+        XCTAssertEqual(foreign, .notHaloCode)
+        XCTAssertEqual(fake.calls.count, before, "neither reaches the core")
+        let before2 = fake.calls.count
+        let unseen = await model.verifyScan(code, userId: "u1", trust: nil)
+        XCTAssertEqual(unseen, .notSeenYet, "no pin: not a mismatch")
+        XCTAssertFalse(unseen.message.contains("Doesn't match"))
+        let changedKey = await model.verifyScan(code, userId: "u1", trust: .keyChanged)
+        XCTAssertEqual(changedKey, .keyChanged)
+        XCTAssertEqual(fake.calls.count, before2, "neither asks the core")
+        fake.failing = HaloError.Failed(kind: .invalid, message: "bad", retryable: false)
+        let invalid = await model.verifyScan(code, userId: "u1", trust: .new)
+        XCTAssertEqual(invalid, .notHaloCode)
+        fake.failing = HaloError.Failed(kind: .keyChanged, message: "bob's key changed.", retryable: false)
+        let changed = await model.verifyScan(code, userId: "u1", trust: .new)
+        XCTAssertEqual(changed, .failed("bob's key changed."))
     }
 }

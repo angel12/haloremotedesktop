@@ -179,6 +179,29 @@ final class MembersModel {
     @discardableResult
     func markVerified(userId: String) async -> Bool { await mutate { try $0.markVerified(userId: userId) } }
 
+    /// A scanned code for the person `userId`, whose key trust here is `trust` (nil: no pin
+    /// yet): compares it with the key pinned for them and, on a match, reloads the list (they
+    /// are now Verified). Without a usable pin the core can only answer "no", so say why instead.
+    func verifyScan(_ payload: String, userId: String, trust: KeyTrust?) async -> VerifyOutcome {
+        guard let scanned = FingerprintQR.userId(in: payload) else { return .notHaloCode }
+        guard scanned == userId else { return .wrongPerson }
+        guard let trust else { return .notSeenYet }
+        if trust == .keyChanged { return .keyChanged }
+        let members = members
+        working = true
+        defer { working = false }
+        do {
+            let matched = try await Task.detached { try members.verifyQr(payload: payload) }.value
+            if matched { await reload() }
+            return matched ? .verified : .mismatch
+        } catch let error as HaloError where error.kind == .invalid {
+            return .notHaloCode
+        } catch {
+            onError?(error)
+            return .failed(presentableMessage(error))
+        }
+    }
+
     func credentials() async -> [CredentialChoice] { await run({ try $0.credentials() }) ?? [] }
 
     func search(_ query: String) async throws -> [UserCandidate] {

@@ -314,7 +314,16 @@ struct AddMemberSheet: View {
                     .accessibilityIdentifier("memberAddConfirm")
                 }
             }
-            .sheet(item: $verifying) { VerifyFingerprintSheet(model: model, candidate: $0) }
+            .sheet(item: $verifying) { candidate in
+                VerifyFingerprintSheet(model: model, candidate: candidate) {
+                    // Their key is now compared: show it, and in the results too.
+                    if let current = picked, current.userId == candidate.userId {
+                        picked = UserCandidate(userId: current.userId, username: current.username,
+                                               trust: .verified, fingerprint: current.fingerprint)
+                    }
+                    search?.queryChanged(query)
+                }
+            }
         }
         #if os(macOS)
         .frame(minWidth: 480, minHeight: 520)
@@ -380,26 +389,38 @@ struct EditMemberSheet: View {
     }
 }
 
-/// Verify…: both fingerprints, then Mark as Verified. Task 3 adds the QR codes and scanning.
+/// Verify…: both fingerprints as digits and QR codes, Mark as Verified, and on iPhone Scan
+/// Their Code (a scan that matches marks them verified).
 struct VerifyFingerprintSheet: View {
     @Environment(\.dismiss) private var dismiss
     let model: MembersModel
     let userId: String
     let username: String
     let fingerprint: FingerprintInfo
+    let trust: KeyTrust
+    /// Called after the person was marked verified (the caller refreshes what it shows).
+    let onVerified: () -> Void
+    @State private var outcome: VerifyOutcome?
+    #if os(iOS)
+    @State private var scanning = false
+    #endif
 
-    init(model: MembersModel, member: MemberInfo) {
+    init(model: MembersModel, member: MemberInfo, onVerified: @escaping () -> Void = {}) {
         self.model = model
         userId = member.userId
         username = member.username
         fingerprint = member.fingerprint
+        trust = member.trust
+        self.onVerified = onVerified
     }
 
-    init(model: MembersModel, candidate: UserCandidate) {
+    init(model: MembersModel, candidate: UserCandidate, onVerified: @escaping () -> Void = {}) {
         self.model = model
         userId = candidate.userId
         username = candidate.username
         fingerprint = candidate.fingerprint
+        trust = candidate.trust
+        self.onVerified = onVerified
     }
 
     var body: some View {
@@ -408,19 +429,20 @@ struct VerifyFingerprintSheet: View {
                 if let error = model.error {
                     Text(error).foregroundStyle(.red).accessibilityIdentifier("verifyError")
                 }
-                Section("Your fingerprint") {
-                    Text(model.myFingerprint().digits)
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("myFingerprint")
+                if let outcome {
+                    Label(outcome.message, systemImage: outcome.isMatch ? "checkmark.seal.fill" : "xmark.octagon.fill")
+                        .foregroundStyle(outcome.isMatch ? Color.green : Color.red)
+                        .accessibilityIdentifier("verifyOutcome")
                 }
-                Section("\(username)'s fingerprint") {
-                    Text(fingerprint.digits)
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("theirFingerprint")
-                }
-                Text("Read these out to each other, in person or on a call you trust. Mark them verified only when both match.")
+                FingerprintSection(title: "Your fingerprint", info: model.myFingerprint(),
+                                   digitsId: "myFingerprint", qrId: "myFingerprintQR")
+                FingerprintSection(title: "\(username)'s fingerprint", info: fingerprint,
+                                   digitsId: "theirFingerprint", qrId: "theirFingerprintQR")
+                #if os(iOS)
+                Button("Scan Their Code", systemImage: "qrcode.viewfinder") { scanning = true }
+                    .accessibilityIdentifier("scanTheirCode")
+                #endif
+                Text("Read the digits out to each other, or scan the code, in person or on a call you trust. Mark them verified only when both match.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .formStyle(.grouped)
@@ -429,15 +451,57 @@ struct VerifyFingerprintSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Mark as Verified") {
-                        Task { if await model.markVerified(userId: userId) { dismiss() } }
+                        Task {
+                            if await model.markVerified(userId: userId) {
+                                onVerified()
+                                dismiss()
+                            }
+                        }
                     }
                     .disabled(model.working)
                     .accessibilityIdentifier("markVerified")
                 }
             }
+            #if os(iOS)
+            .sheet(isPresented: $scanning) {
+                ScanTheirCodeSheet(username: username) { code in
+                    let result = await model.verifyScan(code, userId: userId, trust: trust)
+                    outcome = result
+                    if result.isMatch { onVerified() }
+                    return result
+                }
+            }
+            #endif
         }
         #if os(macOS)
-        .frame(minWidth: 420, minHeight: 380)
+        .frame(minWidth: 420, minHeight: 560)
         #endif
+        .onAppear { model.error = nil }
+    }
+}
+
+private struct FingerprintSection: View {
+    let title: String
+    let info: FingerprintInfo
+    let digitsId: String
+    let qrId: String
+
+    var body: some View {
+        Section(title) {
+            Text(info.digits)
+                .font(.system(.body, design: .monospaced))
+                .textSelection(.enabled)
+                .accessibilityIdentifier(digitsId)
+            if let image = FingerprintQR.image(for: info.qrPayload) {
+                Image(decorative: image, scale: 1)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 180, height: 180)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel("QR code")
+                    .accessibilityIdentifier(qrId)
+            }
+        }
     }
 }
