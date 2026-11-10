@@ -28,6 +28,11 @@ pub enum SyncError {
     /// The vault was deleted on the server or this user lost access.
     #[error("the vault is no longer on the server")]
     VaultGone,
+    /// The page holds records sealed under key generation `key_id`, which
+    /// the engine doesn't hold ([`Engine::holds_key`]): the vault was rotated
+    /// while this device was away. Nothing of the page was applied.
+    #[error("the vault was re-keyed (key generation {key_id})")]
+    NewKey { key_id: u32 },
 }
 
 impl SyncError {
@@ -145,6 +150,18 @@ pub async fn pull(
                     continue;
                 }
             }
+        }
+        // A rotation re-wrote every record under a new key while this device
+        // was away (or a stream event was missed): applying them would only
+        // quarantine what the engine can't open. Overlays carry key 0.
+        let needed = page
+            .records
+            .iter()
+            .filter(|r| !r.deleted && r.key_id != 0)
+            .map(|r| r.key_id)
+            .max();
+        if let Some(key_id) = needed.filter(|k| !engine.holds_key(*k)) {
+            return Err(SyncError::NewKey { key_id });
         }
         let (gone, live): (Vec<&RecordOut>, Vec<&RecordOut>) =
             page.records.iter().partition(|r| r.deleted);

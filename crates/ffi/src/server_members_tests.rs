@@ -6,8 +6,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use halo_core_store::VaultKeys;
-use halo_core_vault::{derive_cak, fingerprint, UserKeyPair, VaultKey};
+use halo_core_vault::{fingerprint, UserKeyPair};
 use halo_server_api::{ApiError, ErrorCode};
 use halo_sync_http::ClientError;
 use uuid::Uuid;
@@ -15,19 +14,16 @@ use uuid::Uuid;
 use crate::server_account::from_client;
 use crate::server_members::{Step, VaultMembers};
 use crate::server_testing::{eventually, Device, Harness};
-use crate::server_trust::test_vault;
-use crate::server_trust_tests::{create_legacy_vault, sealed_vk_for};
-use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
 use crate::{
     CredentialInput, CredentialScope, ErrorKind, HaloCore, HaloError, KeyTrust, MemberRole,
     MembersInfo, SecretInput, ServerAccount, VaultEntry,
 };
 
-fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
+pub(crate) fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
     r.err().expect("expected an error").kind()
 }
 
-fn add_credential(core: &HaloCore, name: &str) -> String {
+pub(crate) fn add_credential(core: &HaloCore, name: &str) -> String {
     core.create_credential(CredentialInput {
         name: name.into(),
         username: "root".into(),
@@ -39,7 +35,7 @@ fn add_credential(core: &HaloCore, name: &str) -> String {
     .unwrap()
 }
 
-fn credential_names(core: &HaloCore) -> Vec<String> {
+pub(crate) fn credential_names(core: &HaloCore) -> Vec<String> {
     core.credentials()
         .unwrap()
         .into_iter()
@@ -47,24 +43,28 @@ fn credential_names(core: &HaloCore) -> Vec<String> {
         .collect()
 }
 
-struct Trio {
-    h: Harness,
-    entry: VaultEntry,
-    ada: Arc<ServerAccount>,
-    bob: Arc<ServerAccount>,
-    cy: Arc<ServerAccount>,
-    cy_user: halo_server::testing::TestUser,
-    d_ada: Device,
-    d_bob: Device,
-    d_cy: Device,
-    ada_core: Arc<HaloCore>,
+pub(crate) struct Trio {
+    pub(crate) h: Harness,
+    pub(crate) entry: VaultEntry,
+    pub(crate) ada: Arc<ServerAccount>,
+    pub(crate) bob: Arc<ServerAccount>,
+    pub(crate) cy: Arc<ServerAccount>,
+    pub(crate) cy_user: halo_server::testing::TestUser,
+    /// The refresh token bob signed in with (before any rotation).
+    pub(crate) bob_token: String,
+    /// The refresh token cy signed in with (before any rotation).
+    pub(crate) cy_token: String,
+    pub(crate) d_ada: Device,
+    pub(crate) d_bob: Device,
+    pub(crate) d_cy: Device,
+    pub(crate) ada_core: Arc<HaloCore>,
     /// Ada's members screen.
-    m: Arc<VaultMembers>,
-    root: String,
-    db: String,
+    pub(crate) m: Arc<VaultMembers>,
+    pub(crate) root: String,
+    pub(crate) db: String,
 }
 
-fn account_of(
+pub(crate) fn account_of(
     h: &Harness,
     user: &halo_server::testing::TestUser,
     device: &Device,
@@ -75,7 +75,7 @@ fn account_of(
 }
 
 /// Ada's vault "Team" with two credentials; bob and cy have key pairs.
-fn trio() -> Trio {
+pub(crate) fn trio() -> Trio {
     let h = Harness::new();
     let (bob_u, cy_u) = (h.add_user("bob"), h.add_user("cy"));
     let (d_ada, d_bob, d_cy) = (
@@ -84,8 +84,17 @@ fn trio() -> Trio {
         Device::new("Cy's Mac"),
     );
     let ada = account_of(&h, &h.user, &d_ada);
-    let bob = account_of(&h, &bob_u, &d_bob);
-    let cy = account_of(&h, &cy_u, &d_cy);
+    // Rotations don't start by themselves here, so a test can look at what a
+    // change leaves behind; `server_rotation_tests` lets them run.
+    ada.follow().pause_rotations(true);
+    let bob_signed = h.sign_in_as(&bob_u, &d_bob);
+    let bob_token = bob_signed.refresh_token.clone();
+    let bob = bob_signed.account;
+    bob.setup_key_pair("pw".into()).unwrap();
+    let cy_signed = h.sign_in_as(&cy_u, &d_cy);
+    let cy_token = cy_signed.refresh_token.clone();
+    let cy = cy_signed.account;
+    cy.setup_key_pair("pw".into()).unwrap();
     let entry = ada.create_vault("Team".into()).unwrap();
     let ada_core = d_ada.registry.core(entry.id.clone()).unwrap();
     let root = add_credential(&ada_core, "root login");
@@ -98,6 +107,8 @@ fn trio() -> Trio {
         bob,
         cy,
         cy_user: cy_u,
+        bob_token,
+        cy_token,
         d_ada,
         d_bob,
         d_cy,
@@ -109,12 +120,12 @@ fn trio() -> Trio {
 }
 
 impl Trio {
-    fn id(account: &ServerAccount) -> String {
+    pub(crate) fn id(account: &ServerAccount) -> String {
         account.user_id().to_string()
     }
 
     /// Ada looks the person up and adds them.
-    fn add(
+    pub(crate) fn add(
         &self,
         who: &ServerAccount,
         role: MemberRole,
@@ -129,21 +140,21 @@ impl Trio {
         self.m.add(Self::id(who), role, scope)
     }
 
-    fn info(&self) -> MembersInfo {
+    pub(crate) fn info(&self) -> MembersInfo {
         self.m.list().unwrap()
     }
 
-    fn member(&self, who: &ServerAccount) -> Option<crate::MemberInfo> {
+    pub(crate) fn member(&self, who: &ServerAccount) -> Option<crate::MemberInfo> {
         let id = Self::id(who);
         self.info().members.into_iter().find(|m| m.user_id == id)
     }
 
-    fn log_len(&self) -> usize {
+    pub(crate) fn log_len(&self) -> usize {
         self.ada_core.stored_trust().unwrap().log.len()
     }
 
     /// The person attaches the vault and waits for its records.
-    fn attach(
+    pub(crate) fn attach(
         &self,
         who: &ServerAccount,
         device: &Device,
@@ -156,11 +167,11 @@ impl Trio {
     }
 }
 
-fn all() -> CredentialScope {
+pub(crate) fn all() -> CredentialScope {
     CredentialScope::All
 }
 
-fn selected(ids: &[&String]) -> CredentialScope {
+pub(crate) fn selected(ids: &[&String]) -> CredentialScope {
     CredentialScope::Selected {
         credential_ids: ids.iter().map(|s| (*s).clone()).collect(),
     }
@@ -323,8 +334,7 @@ fn a_selected_scope_holds_only_the_chosen_credentials_and_sharing_edits_it() {
     }
     assert!(!t.info().rotation_due);
     // A device that attaches now gets both keys with its grant. (The first
-    // device's cursor is past the hidden record: re-pulling after a widening is
-    // the members_changed handling of the rotation task.)
+    // device follows the widening by itself: server_rotation_tests.)
     let d_cy2 = Device::new("Cy's iPhone");
     let cy2 = t.h.sign_in_as(&t.cy_user, &d_cy2).account;
     cy2.unlock_key_pair("pw".into()).unwrap();
@@ -528,74 +538,6 @@ fn a_changed_key_of_a_member_shows_in_the_list_and_blocks_changes() {
 }
 
 #[test]
-fn a_derived_cak_vault_cannot_give_limited_access_without_a_rotation() {
-    let t = trio();
-    let h = &t.h;
-    let ada = t.ada.user_id();
-    let me = t.ada.keys_copy().unwrap();
-    let (vault, vk) = (Uuid::new_v4(), VaultKey::generate());
-    create_legacy_vault(h, vault, ada, sealed_vk_for(&t.ada, vault, &vk));
-    let registry = t.ada.registry().unwrap();
-    let entry = registry
-        .add_server_entry(vault, &h.server.url(), &t.ada.account_id(), "Legacy")
-        .unwrap();
-    let core = registry.core(entry.id.clone()).unwrap();
-    let (_, cache) = test_vault(&me, ada, vault);
-    let derived = VaultKeys::new(vk.clone(), 1).with_derived_cak(derive_cak(&vk, vault));
-    core.create_server_vault(vault, derived, &cache, ada)
-        .unwrap();
-    add_credential(&core, "old login");
-    core.set_meta(META_SERVER_GRANT, Some(&sealed_vk_for(&t.ada, vault, &vk)))
-        .unwrap();
-    core.set_meta(META_SERVER_USER, Some(ada.as_bytes()))
-        .unwrap();
-    core.set_meta(crate::server_trust::META_SERVER_LOG, None)
-        .unwrap();
-    core.set_meta(crate::server_trust::META_SERVER_CHECKPOINT, None)
-        .unwrap();
-    core.clone()
-        .sync()
-        .enable_server(&t.ada.sync_label())
-        .unwrap();
-    t.ada.attach(&entry.id, &core).unwrap();
-    eventually("the credential reached the server", || {
-        core.clone().sync().status().unwrap().pending == 0
-    });
-    core.lock();
-    // The owner's unlock posts the genesis (key 1, derived CAK 1).
-    t.ada.unlock_vault(entry.id.clone()).unwrap();
-    let m = t.ada.vault_members(entry.id.clone()).unwrap();
-    assert_eq!(core.stored_trust().unwrap().log.len(), 1);
-
-    // Everyone with the VK can derive this CAK, so limited scopes wait for
-    // a rotation: the change isn't made.
-    m.search_users("cy".into()).unwrap();
-    let err = m
-        .add(Trio::id(&t.cy), MemberRole::Viewer, CredentialScope::None)
-        .unwrap_err();
-    assert!(err.to_string().contains("rotation"), "{err}");
-    let err = m.add(
-        Trio::id(&t.cy),
-        MemberRole::Editor,
-        selected(&[&"x".to_owned()]),
-    );
-    assert!(err.is_err());
-    assert_eq!(core.stored_trust().unwrap().log.len(), 1);
-    // Scope All needs no CAK of its own: the viewer derives it.
-    m.add(Trio::id(&t.cy), MemberRole::Viewer, all()).unwrap();
-    assert_eq!(m.list().unwrap().members.len(), 2);
-    let attached = t.cy.attach_vault(vault.to_string()).unwrap();
-    let cy_core = t.d_cy.registry.core(attached.id).unwrap();
-    eventually("cy reads it", || {
-        credential_names(&cy_core) == ["old login"]
-    });
-    // Narrowing cy to None would need the rotation too.
-    assert!(m
-        .change(Trio::id(&t.cy), MemberRole::Viewer, CredentialScope::None)
-        .is_err());
-}
-
-#[test]
 fn a_log_conflict_is_retried_once() {
     let t = trio();
     t.add(&t.bob, MemberRole::Viewer, all()).unwrap();
@@ -693,4 +635,43 @@ fn server_refusals_have_their_own_kinds() {
             ..
         }
     ));
+}
+
+#[test]
+fn the_members_screen_fetches_and_stores_under_the_key_lock() {
+    let t = trio();
+    t.add(&t.bob, MemberRole::Viewer, all()).unwrap();
+    let m = t.m.clone();
+    let vault = t.ada_core.header_vault_id().unwrap();
+    let info =
+        crate::server_rotation_tests::waits_for_the_key_lock(&t.ada, vault, move || m.list())
+            .unwrap();
+    assert_eq!(info.members.len(), 2);
+}
+
+/// A grant that widened is first seen by the members screen when the device
+/// didn't hear of the change live: the screen adopts the wider keys and the
+/// pull starts over, or the credential hidden before would never arrive.
+#[test]
+fn a_widening_seen_first_by_list_pulls_the_hidden_credential() {
+    let t = trio();
+    t.add(&t.cy, MemberRole::Editor, selected(&[&t.root]))
+        .unwrap();
+    let (entry, cy_core) = t.attach(&t.cy, &t.d_cy, &["root login"]);
+    let private = t.cy.keys_copy().unwrap().private_bytes().to_vec();
+    // The device isn't listening while ada shares the other credential.
+    t.cy.sign_out_locally_for_tests();
+    t.m.set_credential_sharing(t.db.clone(), vec![Trio::id(&t.cy)])
+        .unwrap();
+    t.cy.resume(t.cy_token.clone(), Some(private)).unwrap();
+    assert_eq!(cy_core.server_keys().unwrap().cks.len(), 1);
+    assert_eq!(credential_names(&cy_core), ["root login"]);
+
+    let screen = t.cy.vault_members(entry.id).unwrap();
+    assert_eq!(screen.list().unwrap().my_role, MemberRole::Editor);
+    assert_eq!(cy_core.server_keys().unwrap().cks.len(), 2);
+    eventually("the hidden credential is pulled", || {
+        credential_names(&cy_core) == ["db login", "root login"]
+    });
+    assert_eq!(cy_core.status().unwrap().unreadable, 0);
 }

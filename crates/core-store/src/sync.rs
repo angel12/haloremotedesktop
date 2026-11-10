@@ -307,6 +307,36 @@ impl Store {
         Ok(())
     }
 
+    /// Overwrites the given records in place (their stored version and place
+    /// in the outbox untouched: nothing is queued or dequeued) and applies
+    /// `meta` pairs (`Some` sets, `None` deletes), all in one transaction.
+    /// After a key rotation: the same content under new keys.
+    pub fn replace_rows_and_meta(
+        &mut self,
+        rows: &[RecordRow],
+        meta: &[(&str, Option<&[u8]>)],
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        for row in rows {
+            tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO records ({RECORD_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                ),
+                params![
+                    row.id,
+                    row.rtype,
+                    row.schema,
+                    row.envelope,
+                    row.deleted,
+                    row.version
+                ],
+            )?;
+        }
+        apply_meta(&tx, meta)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Adds or replaces a waiting remote record; later arrivals sort last.
     pub fn inbox_put(&mut self, row: &InboxRow) -> Result<(), StoreError> {
         self.conn.execute(

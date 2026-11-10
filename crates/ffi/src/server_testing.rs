@@ -9,7 +9,7 @@ use halo_core_vault::KdfParams;
 use halo_server::testing::{TestServer, TestUser};
 use halo_sync_http::Timing;
 
-use crate::{ServerAccountListener, ServerSignIn, ServerSignedIn, VaultRegistry};
+use crate::{ServerAccountListener, ServerSignIn, ServerSignedIn, TrustProblem, VaultRegistry};
 
 pub(crate) struct Harness {
     pub(crate) server: TestServer,
@@ -80,6 +80,10 @@ pub(crate) struct Recorder {
     pub(crate) status: Mutex<u32>,
     pub(crate) vault_status: Mutex<Vec<String>>,
     pub(crate) gone: Mutex<Vec<String>>,
+    pub(crate) members_changed: Mutex<Vec<String>>,
+    /// `(entry id, done, total)` in the order reported.
+    pub(crate) progress: Mutex<Vec<(String, u32, u32)>>,
+    pub(crate) trust: Mutex<Vec<(String, TrustProblem)>>,
 }
 
 impl ServerAccountListener for Recorder {
@@ -95,6 +99,15 @@ impl ServerAccountListener for Recorder {
     }
     fn vault_gone(&self, entry_id: String) {
         self.gone.lock().unwrap().push(entry_id);
+    }
+    fn members_changed(&self, entry_id: String) {
+        self.members_changed.lock().unwrap().push(entry_id);
+    }
+    fn rotation_progress(&self, entry_id: String, done: u32, total: u32) {
+        self.progress.lock().unwrap().push((entry_id, done, total));
+    }
+    fn vault_trust_problem(&self, entry_id: String, problem: TrustProblem) {
+        self.trust.lock().unwrap().push((entry_id, problem));
     }
 }
 

@@ -15,7 +15,8 @@ use halo_server_api::{
     API_VERSION_HEADER,
 };
 use halo_sync_http::{
-    pull, push, ApiClient, ClientError, ServerState, ServerSync, ServerUrl, SyncState, VaultEvent,
+    pull, push, ApiClient, ClientError, ServerState, ServerSync, ServerUrl, SyncError, SyncState,
+    VaultEvent,
 };
 use halo_vault_log::EntryBody;
 use tokio::runtime::Handle;
@@ -548,4 +549,101 @@ async fn pulling_after_a_rotation_returns_the_resealed_records() {
     let got = pull(&mac, vault, &b).await.unwrap();
     assert_eq!(got.saved, 1);
     assert_eq!(b.envelope("r1").unwrap(), vec![7; 8]);
+}
+
+#[tokio::test]
+async fn a_pull_stops_at_records_under_a_key_the_engine_lacks() {
+    let server = TestServer::start().await;
+    let ada = Member::new(&server, "ada").await;
+    let vault = ada.create_vault().await;
+    let mac = ada.session(&server);
+    let a = FakeEngine::default();
+    a.edit("r1", b"one");
+    push(&mac, vault, &a).await.unwrap();
+    assert_eq!(ada.rotate(vault, &[]).await, 2);
+
+    // A device still on key 1 must not apply what it can't open.
+    let b = FakeEngine::default();
+    b.hold_key(1);
+    assert_eq!(
+        pull(&mac, vault, &b).await.unwrap_err(),
+        SyncError::NewKey { key_id: 2 }
+    );
+    assert!(b.applied().is_empty());
+    assert!(
+        cursors(&b).iter().all(|c| *c == 0),
+        "the cursor didn't move"
+    );
+    b.hold_key(2);
+    assert_eq!(pull(&mac, vault, &b).await.unwrap().saved, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_missed_the_rekey_hears_of_it_from_its_first_pull() {
+    let server = TestServer::start().await;
+    let ada = Member::new(&server, "ada").await;
+    let vault = ada.create_vault().await;
+    let mac = ada.session(&server);
+    let a = FakeEngine::default();
+    a.edit("r1", b"one");
+    push(&mac, vault, &a).await.unwrap();
+    assert_eq!(ada.rotate(vault, &[]).await, 2);
+
+    // Offline during the rotation, this device starts up on key 1.
+    let observer = Arc::new(Observer::default());
+    let engine = Arc::new(FakeEngine::default());
+    engine.hold_key(1);
+    let sync = ServerSync::start(
+        &Handle::current(),
+        ada.session(&server),
+        observer.clone(),
+        quick(),
+    );
+    sync.add_vault(vault, engine.clone());
+    eventually("told of the rekey", || {
+        observer
+            .events()
+            .contains(&VaultEvent::Rekeyed { key_id: 2 })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        engine.applied().is_empty(),
+        "nothing applied under old keys"
+    );
+
+    engine.set_key_id(2);
+    engine.hold_key(2);
+    sync.keys_changed(vault);
+    eventually("the records arrive", || {
+        engine.applied().contains(&"r1".to_owned())
+    })
+    .await;
+    sync.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repull_starts_again_from_cursor_zero() {
+    let server = TestServer::start().await;
+    let ada = Member::new(&server, "ada").await;
+    let vault = ada.create_vault().await;
+    let mac = ada.session(&server);
+    let a = FakeEngine::default();
+    a.edit("r1", b"one");
+    push(&mac, vault, &a).await.unwrap();
+
+    let observer = Arc::new(Observer::default());
+    let engine = Arc::new(FakeEngine::default());
+    let sync = ServerSync::start(&Handle::current(), mac.clone(), observer, quick());
+    sync.add_vault(vault, engine.clone());
+    eventually("r1 arrived", || engine.applied() == ["r1"]).await;
+    let saves = engine.inner.lock().unwrap().saved.len();
+
+    sync.repull(vault);
+    eventually("pulled again", || engine.applied() == ["r1", "r1"]).await;
+    let after = cursors(&engine).split_off(saves);
+    assert_eq!(after[0], 0, "the cursor was reset first: {after:?}");
+    // A vault that isn't added is ignored.
+    sync.repull(Uuid::new_v4());
+    sync.stop();
 }

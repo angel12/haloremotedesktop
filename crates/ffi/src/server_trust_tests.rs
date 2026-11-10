@@ -59,7 +59,7 @@ fn cak_id(core: &HaloCore) -> Option<u32> {
 }
 
 /// Runs `f` on the server's database, as a hostile or broken server would.
-fn tamper(
+pub(crate) fn tamper(
     h: &Harness,
     f: impl FnOnce(&rusqlite::Connection) -> Result<(), halo_server::StoreError> + Send + 'static,
 ) {
@@ -72,7 +72,7 @@ fn tamper(
     .unwrap();
 }
 
-fn sql_err(e: rusqlite::Error) -> halo_server::StoreError {
+pub(crate) fn sql_err(e: rusqlite::Error) -> halo_server::StoreError {
     halo_server::StoreError::from(e)
 }
 
@@ -584,9 +584,7 @@ fn the_trust_cache_never_moves_back() {
     // Unlocked on key generation 2, a longer log under the generation-1 grant
     // is refused too.
     core.unlock_with_grant(&me, &t.a.pins().unwrap()).unwrap();
-    let keys = core
-        .with_unlocked(|repo, _, _, _| Ok(repo.keys().clone()))
-        .unwrap();
+    let keys = core.server_keys().unwrap();
     core.adopt_server_keys(VaultKeys { key_id: 2, ..keys })
         .unwrap();
     let mut longer = newer.log.clone();

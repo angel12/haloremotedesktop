@@ -605,4 +605,132 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+
+    #[test]
+    fn rekeying_locally_moves_every_readable_row_in_place_and_keeps_the_sync_state() {
+        let (vk, vault, pk) = (VaultKey::generate(), Uuid::new_v4(), VaultKey::generate());
+        let (mut r, a, b) = populated(&vk, vault, &pk);
+        r.store_mut().set_version(a.id, Some(b"v1")).unwrap();
+        let queued = r.store().outbox_count().unwrap();
+        let old_ck_a = ck_of(&r, a.id);
+        let overlay_before: Vec<_> = r
+            .store()
+            .all_records()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.rtype == RTYPE_OVERLAY)
+            .collect();
+
+        let (vk2, cak2, fresh_b) = (
+            VaultKey::generate(),
+            VaultKey::generate(),
+            VaultKey::generate(),
+        );
+        let new = VaultKeys::new(vk2, 2).with_cak(2, cak2).with_pk(pk.clone());
+        let new_cks = HashMap::from([(b.id, fresh_b.clone())]);
+        let moved = r
+            .rekey_local(new, &new_cks, &[("grant", Some(b"new")), ("old", None)])
+            .unwrap();
+        assert_eq!(moved, 6, "every live record but the overlay");
+
+        // The repository now holds the new keys and reads everything with them.
+        assert_eq!(r.key_id(), 2);
+        let loaded = r.load_credentials(3).unwrap();
+        assert_eq!((loaded.credentials.len(), loaded.unreadable), (2, 0));
+        assert_eq!(r.load_credential(a.id).unwrap(), Some(a.clone()));
+        assert_eq!(r.load_tree(3).unwrap().tree.iter().count(), 1);
+        assert_eq!(r.load_vault_settings().unwrap().unwrap().name, "Home");
+        assert_eq!(ck_of(&r, a.id).as_bytes(), old_ck_a.as_bytes());
+        assert_eq!(ck_of(&r, b.id).as_bytes(), fresh_b.as_bytes());
+        assert_eq!(frame_of(&r, a.id).0, 2);
+        // Versions and the outbox are as they were: an unsent edit is still
+        // unsent (now under the new key), and the overlay was left alone.
+        assert_eq!(
+            r.store().get(a.id).unwrap().unwrap().version.as_deref(),
+            Some(&b"v1"[..])
+        );
+        assert_eq!(r.store().outbox_count().unwrap(), queued);
+        let overlay_after: Vec<_> = r
+            .store()
+            .all_records()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.rtype == RTYPE_OVERLAY)
+            .collect();
+        assert_eq!(overlay_before, overlay_after);
+        assert_eq!(r.load_overlays().unwrap().len(), 1);
+        // The meta pairs went in with the rows.
+        assert_eq!(r.store().meta_get("grant").unwrap().unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_ck_only_holder_rekeys_its_credentials_under_the_granted_keys_and_leaves_the_rest() {
+        let (vk, vault) = (VaultKey::generate(), Uuid::new_v4());
+        let mut owner = repo(Store::open_in_memory().unwrap(), full_keys(&vk, 1, vault));
+        let (a, b) = (cred("a"), cred("b"));
+        owner.save_credential(&a, 1).unwrap();
+        owner.save_credential(&b, 1).unwrap();
+        let cks = HashMap::from([(a.id, ck_of(&owner, a.id))]);
+        let mut editor = repo(owner.into_store(), VaultKeys::new(vk, 1).with_cks(cks));
+        let mut edited = a.clone();
+        edited.name = "a (unsent)".into();
+        editor.save_credential(&edited, 2).unwrap();
+        let frame_a = frame_of(&editor, a.id);
+        let b_row = editor.store().get(b.id).unwrap().unwrap();
+
+        // The rotation gave a a fresh key; b is no longer shared (and wasn't readable).
+        let fresh_a = VaultKey::generate();
+        let new = VaultKeys::new(VaultKey::generate(), 2)
+            .with_cks(HashMap::from([(a.id, fresh_a.clone())]));
+        assert_eq!(editor.rekey_local(new, &HashMap::new(), &[]).unwrap(), 1);
+        let loaded = editor.load_credentials(3).unwrap();
+        assert_eq!(loaded.credentials.len(), 1);
+        assert_eq!(loaded.credentials[0].name, "a (unsent)");
+        assert_eq!(ck_of(&editor, a.id).as_bytes(), fresh_a.as_bytes());
+        assert_eq!(frame_of(&editor, a.id), frame_a, "the stored frame is kept");
+        assert_eq!(editor.store().get(b.id).unwrap().unwrap(), b_row);
+        assert!(editor.store().outbox_count().unwrap() >= 1);
+    }
+
+    #[test]
+    fn resealing_for_a_rotation_can_be_limited_to_some_records() {
+        let (vk, vault, pk) = (VaultKey::generate(), Uuid::new_v4(), VaultKey::generate());
+        let (r, a, _) = populated(&vk, vault, &pk);
+        let new = VaultKeys::new(VaultKey::generate(), 2).with_cak(2, VaultKey::generate());
+        let only = std::collections::HashSet::from([a.id, Uuid::new_v4()]);
+        let some = r
+            .reseal_records_for_rotation(&new, &HashMap::new(), Some(&only))
+            .unwrap();
+        assert_eq!(some.iter().map(|x| x.id).collect::<Vec<_>>(), vec![a.id]);
+        let none = r
+            .reseal_records_for_rotation(&new, &HashMap::new(), Some(&Default::default()))
+            .unwrap();
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_merge_keeps_the_servers_credential_key_not_ours() {
+        let (vk, vault) = (VaultKey::generate(), Uuid::new_v4());
+        let keys = full_keys(&vk, 1, vault);
+        let mut ours = repo(Store::open_in_memory().unwrap(), keys.clone());
+        let mut theirs = repo(Store::open_in_memory().unwrap(), keys);
+        let a = cred("a");
+        ours.save_credential(&a, 1).unwrap();
+        theirs.save_credential(&a, 1).unwrap();
+        let server_row = theirs.store().get(a.id).unwrap().unwrap();
+        // The same credential under two different keys, as after a rotation
+        // that gave it a fresh one.
+        assert_ne!(
+            ck_of(&ours, a.id).as_bytes(),
+            ck_of(&theirs, a.id).as_bytes()
+        );
+        let payload = theirs.payload(&server_row).unwrap();
+        let merged = ours.seal_merged(&server_row, &payload).unwrap();
+        ours.store_mut().put_remote(&merged).unwrap();
+        assert_eq!(
+            ck_of(&ours, a.id).as_bytes(),
+            ck_of(&theirs, a.id).as_bytes()
+        );
+        assert_eq!(ours.load_credential(a.id).unwrap(), Some(a));
+    }
 }

@@ -71,6 +71,10 @@ pub enum HaloError {
     },
 }
 
+/// What follows the username in a [`HaloError::key_changed`] message.
+const KEY_CHANGED_TAIL: &str =
+    "'s key changed. Remove them and add them again after checking with them.";
+
 impl HaloError {
     pub(crate) fn new(kind: ErrorKind, message: impl Into<String>, retryable: bool) -> Self {
         Self::Failed {
@@ -98,11 +102,21 @@ impl HaloError {
     pub(crate) fn key_changed(username: &str) -> Self {
         Self::new(
             ErrorKind::KeyChanged,
-            format!(
-                "{username}'s key changed. Remove them and add them again after checking with them."
-            ),
+            format!("{username}{KEY_CHANGED_TAIL}"),
             false,
         )
+    }
+
+    /// The username a [`Self::key_changed`] error names.
+    pub(crate) fn key_changed_username(&self) -> Option<String> {
+        match self {
+            Self::Failed {
+                kind: ErrorKind::KeyChanged,
+                message,
+                ..
+            } => message.strip_suffix(KEY_CHANGED_TAIL).map(str::to_owned),
+            Self::Failed { .. } => None,
+        }
     }
 
     pub(crate) fn log_mismatch() -> Self {

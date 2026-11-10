@@ -6,7 +6,10 @@
 //! changes the member list first fetches the vault's signed log and grant and
 //! verifies them as opening the vault does ([`ServerAccount::fetch_trust`]:
 //! checkpoint, pins, commitments), so what it shows and signs is never just
-//! the server's word. The members and their keys come from the verified log;
+//! the server's word. The fetch and the storing of its result run under the
+//! vault's key lock, and the keys the grant opens to are adopted (a wider
+//! grant re-pulls, [`crate::server_rotation::Coverage`]) whichever path sees
+//! them first. The members and their keys come from the verified log;
 //! the server's `GET /members` only adds usernames and which members are
 //! *departed* (an administrator cut them off; a Manager's app signs their
 //! `remove` in the next rotation).
@@ -25,11 +28,11 @@
 //!   the CAK for scope All once it is no longer derived, and each chosen
 //!   credential's key for a Selected scope (opened from the credential's own
 //!   frame). The entry commits to the credential keys.
-//! - **Rotations** are [`VaultMembers::rotate_vault`]'s job (a hook that the
-//!   rotation task implements). Narrowing a scope and removing a member only
-//!   post the entry (the server marks the rotation due) and then ask the hook;
-//!   leaving the derived CAK (§6.3) must rotate *before* the first Selected or
-//!   None member, so the hook's failure stops that change.
+//! - **Rotations** are [`crate::server_rotation`]'s job. Narrowing a scope and
+//!   removing a member only post the entry (the server marks the rotation due)
+//!   and then start a rotation in the background; leaving the derived CAK
+//!   (§6.3) rotates *before* the first Selected or None member and the change
+//!   is made once that rotation is done, so a rotation that fails stops it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -111,8 +114,8 @@ pub struct MembersInfo {
     /// The server wants the vault's keys rotated (someone was removed or
     /// narrowed).
     pub rotation_due: bool,
-    /// This device is rotating the vault's keys now (always false until the
-    /// rotation task lands).
+    /// This device is rotating the vault's keys now (`rotation_progress` tells
+    /// how far it is).
     pub rotating: bool,
 }
 
@@ -186,7 +189,7 @@ fn fingerprint_info(user: Uuid, keys: &UserPublicKeys) -> FingerprintInfo {
     }
 }
 
-fn public_of(keys: &PublicKeys) -> UserPublicKeys {
+pub(crate) fn public_of(keys: &PublicKeys) -> UserPublicKeys {
     UserPublicKeys {
         x25519: keys.x25519,
         ed25519: keys.ed25519,
@@ -211,9 +214,10 @@ fn trust_of(pin: Option<&Pin>) -> KeyTrust {
 /// `MemberLogMismatch`, `KeysMismatch`, or `ServerUnreachable` offline).
 #[derive(uniffi::Object)]
 pub struct VaultMembers {
-    account: Arc<ServerAccount>,
-    core: Arc<HaloCore>,
-    vault: Uuid,
+    pub(crate) account: Arc<ServerAccount>,
+    pub(crate) core: Arc<HaloCore>,
+    pub(crate) entry_id: String,
+    pub(crate) vault: Uuid,
     me: UserPublicKeys,
 }
 
@@ -230,12 +234,13 @@ impl ServerAccount {
         {
             return Err(HaloError::not_found());
         }
-        let core = registry.core(entry_id)?;
+        let core = registry.core(entry_id.clone())?;
         let vault = core.header_vault_id().ok_or_else(HaloError::not_found)?;
         let me = self.keys_copy()?.public();
         Ok(Arc::new(VaultMembers {
             account: self.handle(),
             core,
+            entry_id,
             vault,
             me,
         }))
@@ -244,14 +249,14 @@ impl ServerAccount {
 
 /// A verified view of the vault to build one change from.
 pub(crate) struct Fresh {
-    state: LogState,
+    pub(crate) state: LogState,
     /// The unlocked vault's keys.
-    keys: VaultKeys,
-    me: UserKeyPair,
-    pins: PinStore,
+    pub(crate) keys: VaultKeys,
+    pub(crate) me: UserKeyPair,
+    pub(crate) pins: PinStore,
 }
 
-/// Why [`VaultMembers::rotate_vault`] is asked to rotate.
+/// Why a rotation is wanted ([`VaultMembers::rotate_vault`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RotationReason {
     /// §6.3: the CAK is still the derived one and the next change gives
@@ -280,7 +285,7 @@ pub(crate) enum Step {
     Again,
 }
 
-fn sign(me: &UserKeyPair, unsigned: UnsignedEntry) -> Result<LogEntry, HaloError> {
+pub(crate) fn sign(me: &UserKeyPair, unsigned: UnsignedEntry) -> Result<LogEntry, HaloError> {
     let failed = |e| HaloError::invalid(&format!("Couldn't sign the member list entry: {e}"));
     let message = unsigned.signing_message().map_err(failed)?;
     unsigned.into_signed(me.sign(&message)).map_err(failed)
@@ -304,33 +309,48 @@ fn stale() -> HaloError {
 
 impl VaultMembers {
     /// Fetches and verifies the log and grant, caches them, and pairs them
-    /// with the unlocked vault's keys.
+    /// with the unlocked vault's keys. A vault whose keys fall behind the
+    /// log's (another Manager rotated and this device hasn't followed yet) is
+    /// "try again".
     fn refresh(&self) -> Result<Fresh, HaloError> {
-        let keys = self
-            .core
-            .with_unlocked(|repo, _, _, _| Ok(repo.keys().clone()))?;
+        let fresh = self.refresh_unchecked()?;
+        if fresh.keys.key_id != fresh.state.key_id {
+            return Err(stale());
+        }
+        Ok(fresh)
+    }
+
+    /// [`Self::refresh`] without the check that this device holds the log's
+    /// current keys.
+    pub(crate) fn refresh_unchecked(&self) -> Result<Fresh, HaloError> {
         let me = self.account.keys_copy()?;
+        // Fetching and storing are one step under the vault's key lock: a
+        // slower fetch can't be stored over what a rekey stored meanwhile.
+        let key_lock = self.account.follow().key_lock(self.vault);
+        let _held = key_lock.lock().unwrap_or_else(|e| e.into_inner());
         let stored = self.core.stored_trust()?;
         let Fetched { verified, cache } =
             self.account
                 .fetch_trust(self.vault, &stored, Some(&self.core), &me)?;
-        self.core.save_trust_cache(&cache, self.account.user_id())?;
-        if keys.key_id != verified.state.key_id {
-            return Err(stale());
-        }
+        // The keys of the vault's own generation are stored (a widened or
+        // narrowed grant included, and a wider one re-pulls); a newer
+        // generation stays uncached until this device follows it (its rows
+        // and cache move together, `HaloCore::adopt_rekey`).
+        self.account
+            .adopt_current(&self.core, self.vault, verified.keys, &cache)?;
         Ok(Fresh {
             state: verified.state,
-            keys,
+            keys: self.core.server_keys()?,
             me,
             pins: self.account.pins()?,
         })
     }
 
-    fn my_id(&self) -> Uuid {
+    pub(crate) fn my_id(&self) -> Uuid {
         self.account.user_id()
     }
 
-    fn require_manager(&self, fresh: &Fresh) -> Result<(), HaloError> {
+    pub(crate) fn require_manager(&self, fresh: &Fresh) -> Result<(), HaloError> {
         if fresh.state.is_manager(self.my_id()) {
             Ok(())
         } else {
@@ -338,26 +358,15 @@ impl VaultMembers {
         }
     }
 
-    /// The rotation hook (rotation task). Called with the reason a rotation
-    /// is wanted.
+    /// Rotates the vault's keys now and returns when it is done
+    /// ([`crate::server_rotation`]). `DerivedCak` (§6.3) runs *before* a
+    /// change and must leave the vault with a random CAK, or fail: the change
+    /// then isn't made. The others are for a rotation that is already due.
     ///
-    /// - `DerivedCak` runs *before* a change and must leave the vault with a
-    ///   random CAK, or fail: the change then isn't made.
-    /// - `Narrowed` and `Removed` run after the entry is posted, when the
-    ///   server already has `rotation_due`; the caller ignores an error (the
-    ///   rotation is retried at the next open).
-    ///
-    /// Until rotation lands it refuses the first and does nothing for the
-    /// others.
+    /// Fails (retryable) while a rotation of this vault is running on this
+    /// device or another Manager's is open.
     pub(crate) fn rotate_vault(&self, reason: RotationReason) -> Result<(), HaloError> {
-        match reason {
-            RotationReason::DerivedCak => Err(HaloError::new(
-                ErrorKind::Unexpected,
-                "Key rotation isn't available yet, so this vault can't be shared with limited access.",
-                false,
-            )),
-            RotationReason::Narrowed | RotationReason::Removed => Ok(()),
-        }
+        crate::server_rotation::rotate_now(self, reason)
     }
 
     /// Builds a change from a fresh, verified vault and posts it. A
@@ -381,9 +390,13 @@ impl VaultMembers {
                 }
                 Step::Post(posting, then) => {
                     if self.post(&posting)? {
-                        if let Some(reason) = then {
-                            // Posted: a rotation failing now is retried at the next open.
-                            let _ = self.rotate_vault(reason);
+                        if then.is_some() {
+                            // Posted: the server wants the keys rotated. It runs in
+                            // the background and is retried at the next open if it fails.
+                            crate::server_rotation::rotate_in_background(
+                                &self.account,
+                                &self.entry_id,
+                            );
                         }
                         return Ok(true);
                     }
@@ -643,7 +656,8 @@ impl VaultMembers {
 impl VaultMembers {
     /// The vault's members with their trust state, as verified now.
     pub fn list(&self) -> Result<MembersInfo, HaloError> {
-        let fresh = self.refresh()?;
+        // Reading only: fine while this device is a step behind a rotation.
+        let fresh = self.refresh_unchecked()?;
         let vault = self.vault;
         let listed = self
             .account
@@ -695,7 +709,7 @@ impl VaultMembers {
             members,
             my_role,
             rotation_due: listed.rotation_due,
-            rotating: false,
+            rotating: self.account.follow().is_rotating(self.vault),
         })
     }
 
@@ -896,7 +910,7 @@ impl VaultMembers {
     /// The members with a Selected scope that holds the credential.
     pub fn credential_sharing(&self, credential_id: String) -> Result<Vec<String>, HaloError> {
         let id = Uuid::parse_str(&credential_id).map_err(|_| HaloError::not_found())?;
-        let fresh = self.refresh()?;
+        let fresh = self.refresh_unchecked()?;
         Ok(fresh
             .state
             .members

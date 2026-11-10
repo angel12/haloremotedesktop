@@ -10,7 +10,7 @@
 //! [`ServerEngine`] adapts the passive [`SyncEngine`] to `halo-sync-http`'s
 //! [`Engine`] trait. Server vaults never send or take the vault header record.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use halo_core_model::Tree;
@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::error::HaloError;
 use crate::halo_core::{ChangeSet, CoreStatus, HaloCore, KeyHandoff, Phase, META_HEADER};
 use crate::server_move::META_ICLOUD_COPY;
+use crate::server_rotation::{Coverage, META_SERVER_COVERAGE};
 use crate::server_trust::{
     decode_checkpoint, decode_log, encode_checkpoint, encode_log, head_of, verify, PinStore,
     StoredTrust, TrustCache, Verified, Who, META_SERVER_CHECKPOINT, META_SERVER_LOG,
@@ -106,6 +107,8 @@ pub(crate) fn settle_restored_server_state(
             set(staged, META_SERVER_LOG, state.log.as_deref())?;
             set(staged, META_SERVER_CHECKPOINT, state.checkpoint.as_deref())?;
             staged.meta_set(META_ACCOUNT, &state.account)?;
+            // The sync starts over, so what the old cursor covered is moot.
+            staged.meta_remove(META_SERVER_COVERAGE)?;
             staged.meta_set(sync_keys::PHASE, sync_keys::PHASE_AWAITING)?;
         }
         None => {
@@ -114,6 +117,7 @@ pub(crate) fn settle_restored_server_state(
                 META_SERVER_USER,
                 META_SERVER_LOG,
                 META_SERVER_CHECKPOINT,
+                META_SERVER_COVERAGE,
                 META_SERVER_MOVE,
                 META_ICLOUD_COPY,
             ] {
@@ -155,7 +159,8 @@ impl HaloCore {
                 }
             };
             let written = write_trust_cache(&mut store, cache, user_id)
-                .and_then(|_| store.meta_set(META_HEADER, &header.to_json()));
+                .and_then(|_| store.meta_set(META_HEADER, &header.to_json()))
+                .and_then(|_| store.meta_set(META_SERVER_COVERAGE, &Coverage::of(&keys).encode()));
             if let Err(e) = written {
                 inner.phase = Phase::NoVault { store };
                 return Err(st(e));
@@ -179,7 +184,8 @@ impl HaloCore {
 
     /// Caches a verified grant and log in the vault's database (Move to
     /// Server, converting a moved vault, every online open). The checkpoint
-    /// becomes the log's head.
+    /// becomes the log's head, in the same transaction as the log, grant and
+    /// user.
     ///
     /// The trust cache never moves back: a cache whose log head is below the
     /// stored checkpoint, or whose key generation is below the one the
@@ -310,6 +316,76 @@ impl HaloCore {
         Ok(())
     }
 
+    /// The unlocked vault moves to `keys` after a rotation (this device's own,
+    /// or another Manager's): every readable record is re-encrypted under the
+    /// new keys in place (an unsent edit included, still queued), the key
+    /// check of the local header follows the new Vault Key, and the verified
+    /// `cache` (the new grant and log the vault reopens from) is stored, all
+    /// in one transaction ([`Repository::rekey_local`]). `new_cks` are fresh
+    /// credential keys to use (a rotation's own); the rest keep theirs.
+    ///
+    /// Sync resumes through `ServerSync::keys_changed`, which pulls from 0.
+    pub(crate) fn adopt_rekey(
+        &self,
+        keys: VaultKeys,
+        new_cks: &HashMap<Uuid, VaultKey>,
+        cache: &TrustCache,
+        user: Uuid,
+    ) -> Result<(), HaloError> {
+        let mut inner = self.lock_inner()?;
+        let Phase::Unlocked { repo, header, .. } = &mut inner.phase else {
+            return Err(HaloError::locked());
+        };
+        // Only ever forward: a rekey that another thread already applied (or
+        // an older one) leaves the vault, its keys and its cache as they are.
+        let held = repo.key_id();
+        if keys.key_id <= held
+            || cache_regresses(repo.store_mut(), Some(held), cache).map_err(st)?
+        {
+            return Ok(());
+        }
+        let next = VaultHeader::for_server_vault(header.vault_id, &keys.vk)
+            .map_err(HaloError::from_vault)?;
+        let mut meta = trust_cache_meta(cache, user);
+        meta.push((META_HEADER, next.to_json()));
+        meta.push((META_SERVER_COVERAGE, Coverage::of(&keys).encode()));
+        let pairs: Vec<(&str, Option<&[u8]>)> = meta
+            .iter()
+            .map(|(key, value)| (*key, Some(value.as_slice())))
+            .collect();
+        repo.rekey_local(keys, new_cks, &pairs)
+            .map_err(HaloError::from_repo)?;
+        *header = next;
+        Ok(())
+    }
+
+    /// The unlocked vault takes `keys` of the same generation (the member's
+    /// grant changed: a credential key added or taken away) and stores the
+    /// verified `cache`. Records are untouched.
+    pub(crate) fn update_server_keys(
+        &self,
+        keys: VaultKeys,
+        cache: &TrustCache,
+        user: Uuid,
+    ) -> Result<(), HaloError> {
+        let mut inner = self.lock_inner()?;
+        let Phase::Unlocked { repo, .. } = &mut inner.phase else {
+            return Err(HaloError::locked());
+        };
+        let key_id = repo.key_id();
+        if cache_regresses(repo.store_mut(), Some(key_id), cache).map_err(st)? {
+            return Ok(());
+        }
+        write_trust_cache(repo.store_mut(), cache, user).map_err(st)?;
+        repo.set_keys(keys);
+        Ok(())
+    }
+
+    /// The key material of the unlocked vault.
+    pub(crate) fn server_keys(&self) -> Result<VaultKeys, HaloError> {
+        self.with_unlocked(|repo, _, _, _| Ok(repo.keys().clone()))
+    }
+
     /// The unlocked vault's key generation (what its records are sealed
     /// under); `None` when locked.
     pub(crate) fn server_key_id(&self) -> Option<u32> {
@@ -334,18 +410,34 @@ impl HaloCore {
     }
 }
 
-fn write_trust_cache(
+/// The meta pairs that cache a verified grant and log (see
+/// [`HaloCore::save_trust_cache`]): the log, its checkpoint (the log's head),
+/// the grant and the user it is sealed for.
+fn trust_cache_meta(cache: &TrustCache, user: Uuid) -> Vec<(&'static str, Vec<u8>)> {
+    let mut meta = vec![(META_SERVER_LOG, encode_log(&cache.log))];
+    if let Some(head) = head_of(&cache.log) {
+        meta.push((META_SERVER_CHECKPOINT, encode_checkpoint(&head)));
+    }
+    meta.push((
+        META_SERVER_GRANT,
+        serde_json::to_vec(&cache.grant).unwrap_or_default(),
+    ));
+    meta.push((META_SERVER_USER, user.as_bytes().to_vec()));
+    meta
+}
+
+/// Writes the log, checkpoint, grant and user in one transaction.
+pub(crate) fn write_trust_cache(
     store: &mut Store,
     cache: &TrustCache,
     user: Uuid,
 ) -> Result<(), halo_core_store::StoreError> {
-    let grant = serde_json::to_vec(&cache.grant).unwrap_or_default();
-    store.meta_set(META_SERVER_LOG, &encode_log(&cache.log))?;
-    if let Some(head) = head_of(&cache.log) {
-        store.meta_set(META_SERVER_CHECKPOINT, &encode_checkpoint(&head))?;
-    }
-    store.meta_set(META_SERVER_GRANT, &grant)?;
-    store.meta_set(META_SERVER_USER, user.as_bytes())
+    let meta = trust_cache_meta(cache, user);
+    let pairs: Vec<(&str, Option<&[u8]>)> = meta
+        .iter()
+        .map(|(key, value)| (*key, Some(value.as_slice())))
+        .collect();
+    store.replace_rows_and_meta(&[], &pairs)
 }
 
 /// True when writing `cache` would move the trust state back: its log head is
@@ -380,6 +472,26 @@ fn is_header(id: &str, rtype: &str) -> bool {
 /// The sync engine of one server vault, as `halo-sync-http` drives it.
 pub(crate) struct ServerEngine {
     pub(crate) sync: Arc<SyncEngine>,
+    hooks: Option<EngineHooks>,
+}
+
+/// What the account wants to hear from a vault's engine.
+#[derive(Clone)]
+pub(crate) struct EngineHooks {
+    /// True for a key generation the vault's sync doesn't wait for: records
+    /// under it can't be had (the verified log never reached it).
+    pub(crate) ignored_key: Arc<dyn Fn(u32) -> bool + Send + Sync>,
+}
+
+impl ServerEngine {
+    pub(crate) fn new(sync: Arc<SyncEngine>) -> Self {
+        Self { sync, hooks: None }
+    }
+
+    pub(crate) fn with_hooks(mut self, hooks: EngineHooks) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
 }
 
 impl Engine for ServerEngine {
@@ -491,6 +603,10 @@ impl Engine for ServerEngine {
             .core()
             .server_key_id()
             .is_some_and(|held| held >= key_id)
+            || self
+                .hooks
+                .as_ref()
+                .is_some_and(|hooks| (hooks.ignored_key)(key_id))
     }
 
     fn resolve_conflict(&self, id: &str, server: Incoming) -> Result<(), EngineError> {
@@ -590,7 +706,7 @@ mod tests {
         sync.enable_server("http://localhost:8080#ada").unwrap();
         assert!(sync.is_server_mode().unwrap());
         assert_eq!(sync.status().unwrap().phase, crate::SyncPhase::Active);
-        let engine = ServerEngine { sync: sync.clone() };
+        let engine = ServerEngine::new(sync.clone());
         let pending = engine.pending(100, &[]).unwrap();
         assert!(pending.contains(&folder));
         assert!(!pending.contains(&HEADER_RECORD_ID.to_owned()));
@@ -631,7 +747,7 @@ mod tests {
         let sync = core.clone().sync();
         sync.enable_server("test#ada").unwrap();
         let folder = core.create_folder(None, "A".into(), Position::End).unwrap();
-        let engine = ServerEngine { sync };
+        let engine = ServerEngine::new(sync);
         assert_eq!(engine.outgoing(&folder).unwrap().unwrap().key_id, 1);
         assert!(engine.holds_key(1));
         assert!(!engine.holds_key(2), "a newer generation isn't held yet");
@@ -697,7 +813,7 @@ mod tests {
         let sa = a.clone().sync();
         sa.enable_server("test#ada").unwrap();
         let folder = a.create_folder(None, "Lab".into(), Position::End).unwrap();
-        let ea = ServerEngine { sync: sa };
+        let ea = ServerEngine::new(sa);
         rt.block_on(push(&mac, vault, &ea)).unwrap();
 
         // The phone opens the grant from GET /vaults.
@@ -726,7 +842,7 @@ mod tests {
         .unwrap();
         let sb = b.clone().sync();
         sb.enable_server("test#ada").unwrap();
-        let eb = ServerEngine { sync: sb };
+        let eb = ServerEngine::new(sb);
         rt.block_on(pull(&phone, vault, &eb)).unwrap();
         rt.block_on(push(&phone, vault, &eb)).unwrap();
         assert_eq!(b.node(folder.clone()).unwrap().name, "Lab");

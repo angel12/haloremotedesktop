@@ -156,7 +156,7 @@ impl Repository {
                 Merged::Changed
             });
         }
-        let mut row = self.seal_payload(remote.id, &remote.rtype, &merged)?;
+        let mut row = self.seal_merged(&remote_row, &merged)?;
         row.version = Some(remote.version.clone());
         self.store_mut().put_remote(&row)?;
         self.store_mut().requeue(remote.id, now_ms)?;

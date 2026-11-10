@@ -6,7 +6,7 @@ use halo_core_model::{
 use halo_core_sync::{
     stamp, Clock, Hlc, Payload, Rules, CREDENTIAL_RULES, NODE_RULES, SETTINGS_RULES, TRUST_RULES,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use halo_core_vault::{
     open, seal, unwrap_credential_key, wrap_credential_key, Envelope, RecordAad, VaultError,
@@ -234,7 +234,8 @@ impl Repository {
     }
 
     /// Swaps the key material, e.g. after a rotation committed. Stored rows
-    /// must already be sealed under the new keys (see [`Self::reseal_for_rotation`]).
+    /// must already be sealed under the new keys (see [`Self::rekey_local`], which
+    /// does both).
     pub fn set_keys(&mut self, keys: VaultKeys) {
         *self.keys = keys;
         self.legacy_unkeyed = false;
@@ -643,6 +644,11 @@ impl Repository {
     /// The CK (and its stored frame) of the keyed row for `id`, so edits keep one CK per credential.
     fn stored_credential_key(&self, id: Uuid) -> Option<HeldCk> {
         let row = self.store.get(id).ok()??;
+        self.held_credential_key(&row)
+    }
+
+    /// The CK (and frame) of a keyed credential `row`, when we can open it.
+    fn held_credential_key(&self, row: &RecordRow) -> Option<HeldCk> {
         if row.deleted
             || row.rtype != RTYPE_CREDENTIAL
             || row.schema != CREDENTIAL_KEYED_SCHEMA_VERSION
@@ -650,11 +656,36 @@ impl Repository {
             return None;
         }
         let frame = KeyedFrame::parse(&row.envelope).ok()?;
-        let ck = self.credential_key(id, &frame).ok()?;
+        let ck = self.credential_key(row.id, &frame).ok()?;
         Some(HeldCk {
             ck,
             frame: Some((frame.cak_key_id, frame.wrapped_ck.to_vec())),
         })
+    }
+
+    /// [`Self::seal_payload`] for a merge of a local edit into the server's
+    /// copy `server`: a credential keeps the CK (and frame) of the server's
+    /// copy, which the other members hold, rather than ours. After a rotation
+    /// the two can differ (the server's has a fresh CK).
+    pub(crate) fn seal_merged(
+        &self,
+        server: &RecordRow,
+        payload: &Payload,
+    ) -> Result<RecordRow, RepoError> {
+        let held = (server.rtype == RTYPE_CREDENTIAL && !self.legacy_unkeyed)
+            .then(|| {
+                self.held_credential_key(server)
+                    .or_else(|| self.stored_credential_key(server.id))
+            })
+            .flatten();
+        seal_row(
+            &self.keys,
+            self.legacy_unkeyed,
+            server.id,
+            &server.rtype,
+            payload,
+            held,
+        )
     }
 
     /// The Credential Key of each live keyed credential in `ids`, to seal to a
@@ -822,7 +853,7 @@ impl Repository {
     /// VK and key id, with credentials keyed under `new`'s CAK. A credential gets
     /// its CK from `new_cks` when present (a fresh CK for what the departed
     /// could read), else keeps its CK. Content and clocks are unchanged and the
-    /// store is not touched; stage the result, then [`Self::set_keys`] once the
+    /// store is not touched; stage the result, then [`Self::rekey_local`] once the
     /// commit lands. Overlays and tombstones are skipped.
     ///
     /// Needs the CAK in both key sets ([`RepoError::NeedsAllCredentials`] for
@@ -833,12 +864,27 @@ impl Repository {
         new: &VaultKeys,
         new_cks: &HashMap<Uuid, VaultKey>,
     ) -> Result<Vec<ResealedRecord>, RepoError> {
+        self.reseal_records_for_rotation(new, new_cks, None)
+    }
+
+    /// [`Self::reseal_for_rotation`] for the records in `only` (every one when
+    /// `None`): the restage after the server reports records that changed
+    /// since they were staged. Ids that aren't live records here are left out.
+    pub fn reseal_records_for_rotation(
+        &self,
+        new: &VaultKeys,
+        new_cks: &HashMap<Uuid, VaultKey>,
+        only: Option<&HashSet<Uuid>>,
+    ) -> Result<Vec<ResealedRecord>, RepoError> {
         if new.cak.is_none() {
             return Err(RepoError::NeedsAllCredentials);
         }
         let mut out = Vec::new();
         for row in self.store.all_records()? {
-            if row.deleted || row.rtype == RTYPE_OVERLAY {
+            if row.deleted
+                || row.rtype == RTYPE_OVERLAY
+                || only.is_some_and(|ids| !ids.contains(&row.id))
+            {
                 continue;
             }
             if row.schema > SCHEMA_VERSION || !is_resealable(&row.rtype) {
@@ -874,6 +920,78 @@ impl Repository {
             });
         }
         Ok(out)
+    }
+
+    /// Moves every stored record to the new keys after a rotation committed
+    /// (ours, or another Manager's that this member now follows), and installs
+    /// them, in one transaction together with `meta` (the new grant and log
+    /// the vault reopens from, and the like): a crash leaves either the old
+    /// keys with the old rows or the new keys with the new rows.
+    ///
+    /// Each live non-overlay record this device can read is re-encrypted under
+    /// `new`, keeping its content, clocks, server version and place in the
+    /// outbox, so an edit that hasn't been sent is sealed under the new key
+    /// too. Credentials keep their CK (a CK from `new_cks`, else from `new`'s
+    /// grant, else the one they have); with no CAK in `new` a credential keeps
+    /// its stored frame, as a CK-only holder's edit does. Rows this device can't
+    /// read (what it lost access to, a newer schema, an unknown type) stay
+    /// untouched and unreadable. The next pull replaces the rest with the
+    /// server's copies, which are under the new keys.
+    ///
+    /// Returns how many records were re-encrypted.
+    pub fn rekey_local(
+        &mut self,
+        new: VaultKeys,
+        new_cks: &HashMap<Uuid, VaultKey>,
+        meta: &[(&str, Option<&[u8]>)],
+    ) -> Result<usize, RepoError> {
+        let mut rows = Vec::new();
+        for row in self.store.all_records()? {
+            if row.deleted
+                || row.rtype == RTYPE_OVERLAY
+                || row.schema > SCHEMA_VERSION
+                || !is_resealable(&row.rtype)
+            {
+                continue;
+            }
+            let Ok(payload) = self.payload(&row) else {
+                continue;
+            };
+            let held = if row.rtype == RTYPE_CREDENTIAL {
+                let old = self.held_credential_key(&row);
+                let granted = new_cks.get(&row.id).or_else(|| new.cks.get(&row.id));
+                match (&new.cak, granted, old) {
+                    // With the CAK a credential is framed afresh under it. An
+                    // old-format one has no CK yet and gets a fresh one.
+                    (Some(_), granted, old) => granted
+                        .cloned()
+                        .or_else(|| old.map(|h| h.ck))
+                        .map(|ck| HeldCk { ck, frame: None }),
+                    // Without it the stored frame stays, and the CK we were
+                    // granted seals the content.
+                    (None, Some(ck), Some(old)) => Some(HeldCk {
+                        ck: ck.clone(),
+                        frame: old.frame,
+                    }),
+                    // Not readable under the new keys: left as it is.
+                    (None, _, _) => continue,
+                }
+            } else {
+                None
+            };
+            let sealed = seal_row(&new, false, row.id, &row.rtype, &payload, held)?;
+            rows.push(RecordRow {
+                id: row.id,
+                rtype: row.rtype,
+                schema: sealed.schema,
+                envelope: sealed.envelope,
+                deleted: false,
+                version: row.version,
+            });
+        }
+        self.store.replace_rows_and_meta(&rows, meta)?;
+        self.set_keys(new);
+        Ok(rows.len())
     }
 
     /// The credentials that need re-framing under the CAK `to`: every live

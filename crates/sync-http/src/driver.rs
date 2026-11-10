@@ -3,7 +3,7 @@
 //! 5 min) and polling every 60 s while it is down, and per vault a worker
 //! that pulls on pokes and pushes after 1 s without local edits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -137,6 +137,8 @@ struct Shared {
     /// Vaults waiting for a newer key generation (after `rekeyed` or a
     /// `stale_key` result): the generation the engine must hold.
     awaiting_key: Mutex<HashMap<Uuid, u32>>,
+    /// Vaults whose next pull starts from cursor 0 ([`ServerSync::repull`]).
+    repull: Mutex<HashSet<Uuid>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -257,6 +259,13 @@ impl Shared {
     fn failed(&self, vault: Uuid, e: SyncError) {
         match e {
             SyncError::VaultGone => self.gone(vault),
+            SyncError::NewKey { key_id } => {
+                // Records under a key the engine lacks: pause like after a
+                // `rekeyed` event, and let the observer fetch the new keys.
+                self.await_key(vault, key_id, false);
+                self.observer
+                    .vault_event(vault, VaultEvent::Rekeyed { key_id });
+            }
             SyncError::Client(ClientError::SignedOut(_)) => self.halt(SyncState::SignedOut),
             SyncError::Client(ClientError::UpdateRequired(server)) => {
                 self.halt(SyncState::UpdateRequired { server })
@@ -299,6 +308,16 @@ impl Shared {
                 return false;
             }
         }
+        // Asked to start over (records hidden before became visible): the
+        // worker is the only writer of the cursor, so it resets it here.
+        if lock(&self.repull).remove(&vault) {
+            if let Err(e) = reset_cursor(engine) {
+                self.failed(vault, SyncError::Engine(e));
+                lock(&self.repull).insert(vault);
+                return false;
+            }
+            pulling = true;
+        }
         self.set_vault_state(vault, SyncState::Syncing);
         let result = async {
             if pulling {
@@ -320,8 +339,10 @@ impl Shared {
                 true
             }
             Err(e) => {
+                let rekeyed = matches!(e, SyncError::NewKey { .. });
                 self.failed(vault, e);
-                self.halted().is_some() || lock(&self.gone).contains(&vault)
+                // A re-keyed vault waits for its keys: no backoff retries.
+                rekeyed || self.halted().is_some() || lock(&self.gone).contains(&vault)
             }
         }
     }
@@ -564,6 +585,7 @@ impl ServerSync {
             vault_states: Mutex::new(HashMap::new()),
             gone: Mutex::new(Vec::new()),
             awaiting_key: Mutex::new(HashMap::new()),
+            repull: Mutex::new(HashSet::new()),
         });
         let stream = runtime.spawn(stream_loop(shared.clone()));
         ServerSync { shared, stream }
@@ -609,6 +631,20 @@ impl ServerSync {
     pub fn keys_changed(&self, vault: Uuid) {
         if lock(&self.shared.awaiting_key).contains_key(&vault) {
             self.shared.poke(vault);
+        }
+    }
+
+    /// Pulls `vault` again from cursor 0, then pushes: records the server held
+    /// back before (a member's scope widened) are served now, and a cursor
+    /// past them would never see them. Does nothing, and returns false, for a
+    /// vault that isn't added (the request can't be kept); true once it is.
+    pub fn repull(&self, vault: Uuid) -> bool {
+        if lock(&self.shared.workers).contains_key(&vault) {
+            lock(&self.shared.repull).insert(vault);
+            self.shared.poke(vault);
+            true
+        } else {
+            false
         }
     }
 

@@ -24,6 +24,9 @@ mod server_members;
 #[cfg(test)]
 mod server_members_tests;
 mod server_move;
+mod server_rotation;
+#[cfg(test)]
+mod server_rotation_tests;
 #[cfg(test)]
 mod server_testing;
 mod server_trust;
@@ -64,6 +67,7 @@ pub use server_members::{
     MembersInfo, UserCandidate, VaultMembers,
 };
 pub use server_move::ServerMoveProgress;
+pub use server_rotation::TrustProblem;
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,
