@@ -97,7 +97,7 @@ extension XCUIApplication {
 
     /// The Server… sheet's sign-in form, filled for `test-halo-server` (links and Sign In
     /// Again prefill the address and username).
-    func signInToHaloServer() {
+    func signInToHaloServer(user name: String = TestServer.haloServerUser) {
         let url = textFields["serverURL"]
         XCTAssertTrue(url.waitForExistence(timeout: 10), debugDescription)
         if (url.value as? String) != TestServer.haloServerURL {
@@ -105,8 +105,8 @@ extension XCUIApplication {
         }
         XCTAssertTrue(element("serverPlainHttpWarning").waitForExistence(timeout: 5), "http:// on 127.0.0.1 warns")
         let user = textFields["serverUsername"]
-        if (user.value as? String) != TestServer.haloServerUser {
-            user.tap(); user.typeText(TestServer.haloServerUser)
+        if (user.value as? String) != name {
+            user.tap(); user.typeText(name)
         }
         let password = secureTextFields["serverPassword"]
         password.tap(); password.typeText(TestServer.haloServerPassword)
@@ -117,15 +117,15 @@ extension XCUIApplication {
 
     /// The first device sets the key pair up (passphrase, then its Recovery Key); a later
     /// one, or a run after an earlier test set it up, unlocks it.
-    func setUpOrUnlockKeyPair() {
+    func setUpOrUnlockKeyPair(passphrase: String = TestServer.haloServerPassphrase) {
         let setup = secureTextFields["passphrase"]
         let unlock = secureTextFields["serverPassphrase"]
         let deadline = Date().addingTimeInterval(30)
         while !setup.exists && !unlock.exists && Date() < deadline { _ = setup.waitForExistence(timeout: 1) }
         if setup.exists {
-            setup.tap(); setup.typeText(TestServer.haloServerPassphrase)
+            setup.tap(); setup.typeText(passphrase)
             let confirm = secureTextFields["confirmPassphrase"]
-            confirm.tap(); confirm.typeText(TestServer.haloServerPassphrase)
+            confirm.tap(); confirm.typeText(passphrase)
             buttons["create"].tap()
             let code = staticTexts["recoveryCode"]
             if code.waitForExistence(timeout: 30) {
@@ -137,7 +137,7 @@ extension XCUIApplication {
             // Another device finished first: the passphrase screen follows.
         }
         XCTAssertTrue(unlock.waitForExistence(timeout: 10), debugDescription)
-        unlock.tap(); unlock.typeText(TestServer.haloServerPassphrase)
+        unlock.tap(); unlock.typeText(passphrase)
         buttons["serverUnlock"].tap()
         XCTAssertTrue(unlock.waitForNonExistence(timeout: 30), debugDescription)
     }

@@ -66,7 +66,7 @@ private struct MembersContent: View {
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("membersError")
             }
-            Section("Members") {
+            Section {
                 if !model.loaded {
                     ProgressView()
                 }
@@ -79,9 +79,11 @@ private struct MembersContent: View {
                     Button("Add Member…", systemImage: "person.badge.plus") { adding = true }
                         .accessibilityIdentifier("addMember")
                 }
+            } header: {
+                // Not on the Section: an identifier there replaces every row's own.
+                Text("Members").accessibilityIdentifier("membersList")
             }
-            .accessibilityIdentifier("membersList")
-            Section("My saved sign-ins") {
+            Section {
                 if savedSignIns.isEmpty {
                     Text("None. A sign-in saved for one computer appears here.")
                         .font(.caption)
@@ -99,8 +101,9 @@ private struct MembersContent: View {
                             .accessibilityIdentifier("deleteSavedSignIn-\(saved.hostName)")
                     }
                 }
+            } header: {
+                Text("My saved sign-ins").accessibilityIdentifier("savedSignIns")
             }
-            .accessibilityIdentifier("savedSignIns")
             Section {
                 Button("Leave Vault…", role: .destructive) { leaving = true }
                     .accessibilityIdentifier("leaveVault")
@@ -276,6 +279,8 @@ struct AddMemberSheet: View {
                                         .foregroundStyle(badge.isWarning ? Color.red : Color.secondary)
                                     if picked?.userId == candidate.userId { Image(systemName: "checkmark") }
                                 }
+                                // The whole row taps, not just its text.
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("memberResult-\(candidate.username)")
