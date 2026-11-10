@@ -23,6 +23,8 @@ pub struct ServerParts {
     pub password_params: PasswordParams,
     /// `/stream` ping interval; `api::stream::PING_INTERVAL` in production.
     pub ping_interval: Duration,
+    /// The least a rotation may stage; `store::MIN_STAGED_BYTES` in production.
+    pub min_staged_bytes: u64,
 }
 
 /// Cheap to clone; one per server.
@@ -42,6 +44,7 @@ struct Inner {
     sign_in_gate: Arc<SignInGate>,
     hub: Arc<Hub>,
     ping_interval: Duration,
+    min_staged_bytes: u64,
 }
 
 impl AppState {
@@ -60,6 +63,7 @@ impl AppState {
                 sign_in_gate: SignInGate::new(),
                 hub: Hub::new(),
                 ping_interval: parts.ping_interval,
+                min_staged_bytes: parts.min_staged_bytes,
             }),
         })
     }
@@ -130,6 +134,11 @@ impl AppState {
 
     pub fn ping_interval(&self) -> Duration {
         self.inner.ping_interval
+    }
+
+    /// The least a rotation may stage, whatever the vault's size.
+    pub fn min_staged_bytes(&self) -> u64 {
+        self.inner.min_staged_bytes
     }
 
     /// Sends `signed_out` to the device's open stream and closes it.

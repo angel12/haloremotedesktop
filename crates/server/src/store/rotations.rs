@@ -208,20 +208,20 @@ pub fn staged_bytes(conn: &Connection, rotation_id: Uuid) -> Result<u64, StoreEr
 }
 
 /// The most envelope bytes a rotation of the vault may stage: the larger of
-/// [`MIN_STAGED_BYTES`] and twice the envelope bytes of the vault's live
-/// non-overlay records.
-pub fn staging_cap(conn: &Connection, vault_id: Uuid) -> Result<u64, StoreError> {
+/// `floor` ([`MIN_STAGED_BYTES`] in production) and twice the envelope bytes
+/// of the vault's live non-overlay records.
+pub fn staging_cap(conn: &Connection, vault_id: Uuid, floor: u64) -> Result<u64, StoreError> {
     let live: i64 = conn.query_row(
         "SELECT COALESCE(SUM(LENGTH(envelope)), 0) FROM records
          WHERE vault_id = ?1 AND deleted = 0 AND rtype <> ?2",
         params![vault_id, RTYPE_OVERLAY],
         |row| row.get(0),
     )?;
-    Ok(cap_for(u64::try_from(live).unwrap_or(0)))
+    Ok(cap_for(floor, u64::try_from(live).unwrap_or(0)))
 }
 
-fn cap_for(live_bytes: u64) -> u64 {
-    MIN_STAGED_BYTES.max(live_bytes.saturating_mul(2))
+fn cap_for(floor: u64, live_bytes: u64) -> u64 {
+    floor.max(live_bytes.saturating_mul(2))
 }
 
 /// How many records the rotation has staged.
@@ -682,11 +682,20 @@ mod tests {
         stage_records(&conn, rotation.id, &[staged("a", 1, 2)]).unwrap();
         assert_eq!(staged_bytes(&conn, rotation.id).unwrap(), 6);
         // A small vault has the 256 MiB floor; a large one twice its bytes.
-        assert_eq!(staging_cap(&conn, vault).unwrap(), 256 * 1024 * 1024);
-        assert_eq!(cap_for(0), MIN_STAGED_BYTES);
-        assert_eq!(cap_for(MIN_STAGED_BYTES / 2), MIN_STAGED_BYTES);
-        assert_eq!(cap_for(MIN_STAGED_BYTES), 2 * MIN_STAGED_BYTES);
-        assert_eq!(cap_for(u64::MAX), u64::MAX);
+        assert_eq!(
+            staging_cap(&conn, vault, MIN_STAGED_BYTES).unwrap(),
+            256 * 1024 * 1024
+        );
+        assert_eq!(cap_for(MIN_STAGED_BYTES, 0), MIN_STAGED_BYTES);
+        assert_eq!(
+            cap_for(MIN_STAGED_BYTES, MIN_STAGED_BYTES / 2),
+            MIN_STAGED_BYTES
+        );
+        assert_eq!(
+            cap_for(MIN_STAGED_BYTES, MIN_STAGED_BYTES),
+            2 * MIN_STAGED_BYTES
+        );
+        assert_eq!(cap_for(MIN_STAGED_BYTES, u64::MAX), u64::MAX);
         // A live record's bytes count toward it (far under the floor here).
         let manager = Caller::manager(ada);
         let big = |id: &str, rtype: &str| RecordIn {
@@ -702,6 +711,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(live, 1024);
-        assert_eq!(staging_cap(&conn, vault).unwrap(), MIN_STAGED_BYTES);
+        assert_eq!(
+            staging_cap(&conn, vault, MIN_STAGED_BYTES).unwrap(),
+            MIN_STAGED_BYTES
+        );
     }
 }

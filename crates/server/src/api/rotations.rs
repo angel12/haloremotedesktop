@@ -153,7 +153,7 @@ pub async fn start(
 /// or the request is refused whole with 409 `changed_since_stage` and the
 /// offending `ids`. The envelopes staged so far (counting each id once) may
 /// not pass [`store::staging_cap`], the larger of
-/// [`store::MIN_STAGED_BYTES`] (256 MiB) and twice the vault's live
+/// [`store::MIN_STAGED_BYTES`] (256 MiB, smaller in some tests) and twice the vault's live
 /// envelope bytes: past it the request is refused whole with 413
 /// `payload_too_large`. Only a request that succeeds counts as activity on the
 /// rotation.
@@ -179,6 +179,7 @@ pub async fn stage(
         }
     }
     let now = state.now();
+    let min_staged = state.min_staged_bytes();
     state
         .db()
         .run(move |conn| -> Result<(), Failure> {
@@ -199,7 +200,7 @@ pub async fn stage(
                 }));
             }
             store::stage_records(&tx, rotation.id, &req.records)?;
-            if store::staged_bytes(&tx, rotation.id)? > store::staging_cap(&tx, id)? {
+            if store::staged_bytes(&tx, rotation.id)? > store::staging_cap(&tx, id, min_staged)? {
                 return Err(Failure::new(
                     ErrorCode::PayloadTooLarge,
                     "too much is staged for this rotation",

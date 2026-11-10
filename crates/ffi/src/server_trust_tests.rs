@@ -108,7 +108,9 @@ pub(crate) fn create_legacy_vault(h: &Harness, vault: Uuid, owner: Uuid, wrapped
             .state
             .db()
             .run(move |conn| -> Result<(), halo_server::StoreError> {
-                let tx = conn.transaction().map_err(sql_err)?;
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sql_err)?;
                 halo_server::store::create_vault(&tx, vault, owner, &wrapped_vk, 1_700_000_000)?;
                 tx.commit().map_err(sql_err)?;
                 Ok(())

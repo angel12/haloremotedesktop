@@ -41,7 +41,10 @@ async fn world_long_lived() -> World {
 }
 
 async fn world_with(settings: ServerSettings) -> World {
-    let server = TestServer::start().await;
+    world_on(TestServer::start().await, settings).await
+}
+
+async fn world_on(server: TestServer, settings: ServerSettings) -> World {
     admin::set_settings(&server.state, settings).await.unwrap();
     let ada = Account::new(&server, "ada").await;
     let bea = Account::new(&server, "bea").await;
@@ -926,16 +929,21 @@ async fn only_live_non_overlay_records_can_be_staged() {
 
 #[tokio::test]
 async fn a_rotation_may_not_stage_more_than_its_cap() {
-    let w = world().await;
+    // A 64 KiB floor stands in for production's 256 MiB, which would put
+    // half a gigabyte (database and WAL) on a CI runner's disk.
+    let cap: u64 = 64 * 1024;
+    let w = world_on(
+        TestServer::start_with_staging_floor(cap).await,
+        ServerSettings::default(),
+    )
+    .await;
     let rotation = w.start().await;
     let live = w.live().await;
     let (a, b) = (
         live.iter().find(|r| r.id == "host-a").unwrap(),
         live.iter().find(|r| r.id == "host-b").unwrap(),
     );
-    // Fill the staging to the cap with one big copy of host-a (the 16 MiB
-    // request limit makes a real one slow to send).
-    let cap = halo_server::store::MIN_STAGED_BYTES;
+    // Fill the staging to the cap with one big copy of host-a.
     w.server
         .state
         .db()

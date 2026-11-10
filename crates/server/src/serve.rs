@@ -134,6 +134,7 @@ pub fn open_state(data_dir: &DataDir) -> Result<AppState, ServeError> {
         clock: Arc::new(SystemClock),
         password_params: PasswordParams::DEFAULT,
         ping_interval: PING_INTERVAL,
+        min_staged_bytes: crate::store::MIN_STAGED_BYTES,
     })?)
 }
 

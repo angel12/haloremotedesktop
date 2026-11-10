@@ -152,6 +152,7 @@ impl TestHaloServer {
             clock: Arc::new(SystemClock),
             password_params: PasswordParams::DEFAULT,
             ping_interval: Duration::from_secs(30),
+            min_staged_bytes: halo_server::store::MIN_STAGED_BYTES,
         })
         .map_err(|e| fail("server state")(e.to_string()))?;
         seed(&state).await?;
