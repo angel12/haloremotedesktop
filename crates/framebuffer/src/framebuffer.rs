@@ -18,6 +18,20 @@ pub struct Snapshot {
     pub epoch: u64,
 }
 
+/// What [`Framebuffer::read`] shows a CPU reader: the pixels, borrowed only
+/// for the call, and the damage since the last `read` or `lock`.
+#[derive(Debug)]
+pub struct Frame<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row; at least `width * 4`.
+    pub stride: usize,
+    pub epoch: u64,
+    /// `stride * height` bytes (or more) of BGRA8.
+    pub pixels: &'a [u8],
+    pub damage: Vec<Rect>,
+}
+
 /// Who holds the lock flag.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Holder {
@@ -371,6 +385,46 @@ impl Framebuffer {
         (snapshot, damage)
     }
 
+    /// The safe counterpart of [`lock`](Self::lock) and [`unlock`](Self::unlock)
+    /// for a reader that copies the pixels before it returns (an upload that
+    /// finishes inside `f`). Takes the UI's lock for the call and the damage
+    /// as `lock` does; the pixels can't outlive `f`, so there is no epoch to
+    /// acknowledge. Don't call it from inside `f` or between `lock` and `unlock`.
+    pub fn read<R>(&self, max: usize, f: impl FnOnce(Frame<'_>) -> R) -> R {
+        struct UiHold<'a>(&'a Framebuffer);
+        impl Drop for UiHold<'_> {
+            fn drop(&mut self) {
+                self.0.unlock();
+            }
+        }
+        let mut state = self.acquire(Holder::Ui);
+        let hold = UiHold(self);
+        let mut damage = std::mem::take(&mut state.damage);
+        if damage.len() > max.max(1) {
+            let bounds = damage.iter().skip(1).fold(damage[0], |a, r| a.union(r));
+            damage = vec![bounds];
+        }
+        let b = &state.current;
+        let (width, height, stride, epoch, ptr, len) =
+            (b.width, b.height, b.stride, b.epoch, b.ptr(), b.len());
+        drop(state);
+        // SAFETY: `hold` keeps us the Ui holder until this function returns.
+        // Writers and `resize` wait for Free, so `current` is neither written,
+        // replaced nor freed while `pixels` is borrowed, and the borrow can't
+        // escape `f`.
+        let pixels = unsafe { std::slice::from_raw_parts(ptr.cast_const(), len) };
+        let result = f(Frame {
+            width,
+            height,
+            stride,
+            epoch,
+            pixels,
+            damage,
+        });
+        drop(hold);
+        result
+    }
+
     /// Ends the UI's lock. Callable from any thread. Does nothing unless the UI
     /// holds the lock, so a stray call cannot release a writer's hold.
     pub fn unlock(&self) {
@@ -407,6 +461,44 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn read_shows_the_pixels_and_damage_then_lets_writers_in() {
+        let fb = Arc::new(Framebuffer::new(4, 2));
+        let first = fb.read(MAX_DAMAGE, |f| {
+            assert_eq!((f.width, f.height, f.epoch), (4, 2, 1));
+            assert!(f.pixels.len() >= f.stride * 2);
+            f.damage
+        });
+        assert_eq!(first, vec![Rect::new(0, 0, 4, 2)]);
+
+        fb.write(|p| p.fill(Rect::new(1, 1, 1, 1), [1, 2, 3, 255]));
+        let (pixel, damage) = fb.read(MAX_DAMAGE, |f| {
+            let at = f.stride + 4;
+            (f.pixels[at..at + 4].to_vec(), f.damage)
+        });
+        assert_eq!(pixel, vec![1, 2, 3, 255]);
+        assert_eq!(damage, vec![Rect::new(1, 1, 1, 1)]);
+        assert!(
+            fb.read(MAX_DAMAGE, |f| f.damage.is_empty()),
+            "damage is taken once"
+        );
+
+        // The lock is free again: a writer on another thread gets through.
+        let writer = fb.clone();
+        std::thread::spawn(move || writer.write(|_| ()))
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_panicking_reader_still_frees_the_lock() {
+        let fb = Arc::new(Framebuffer::new(2, 2));
+        let reader = fb.clone();
+        let panicked = std::thread::spawn(move || reader.read(1, |_| panic!("boom"))).join();
+        assert!(panicked.is_err());
+        fb.write(|_| ());
+    }
 
     fn bgrx(w: u32, h: u32, v: u8) -> Vec<u8> {
         vec![v; (w * h * 4) as usize]

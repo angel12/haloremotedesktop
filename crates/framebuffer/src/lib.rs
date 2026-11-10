@@ -6,7 +6,7 @@ mod framebuffer;
 mod rect;
 
 pub use buffer::{page_size, ROW_ALIGN};
-pub use framebuffer::{Framebuffer, PixelsMut, Snapshot, MAX_DAMAGE};
+pub use framebuffer::{Frame, Framebuffer, PixelsMut, Snapshot, MAX_DAMAGE};
 pub use rect::Rect;
 
 /// Aligned CPU frame ceiling: supports 5K (57 MiB), 6K (78 MiB), and

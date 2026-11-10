@@ -243,6 +243,15 @@ impl GraphicalSession {
     }
 }
 
+/// For Rust front ends that link this crate directly rather than through UniFFI.
+impl GraphicalSession {
+    /// The session's framebuffer, for [`Framebuffer::read`]: the safe
+    /// counterpart of [`framebuffer_handle`](Self::framebuffer_handle).
+    pub fn framebuffer(&self) -> Arc<Framebuffer> {
+        self.fb.clone()
+    }
+}
+
 pub(crate) fn vnc_credential(c: &Credential) -> Option<VncCredential> {
     match &c.secret {
         CredentialSecret::Password { password } => Some(VncCredential {

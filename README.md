@@ -34,6 +34,7 @@ crates/            Rust workspace (see Cargo.toml for the member list)
   bounded-queue    Nonblocking admission queue for duplex protocols
   *-testserver     Test-only servers for each protocol (never shipped)
   ffi              UniFFI bindings (halo-ffi) and the uniffi-bindgen binary
+  desktop          The Linux and Windows app (iced), linking halo-ffi directly
 app/               SwiftUI app for macOS, iOS and iPadOS
   project.yml      XcodeGen spec (targets Halo, HaloTests, HaloUITests)
   Halo/            App sources
@@ -134,6 +135,27 @@ download (`xcodebuild -downloadComponent MetalToolchain`).
 
 Signed builds for daily use and TestFlight go through `scripts/archive.sh`; see
 [docs/beta-release.md](docs/beta-release.md).
+
+## Desktop app (Linux, Windows): build and run
+
+`crates/desktop` is an [iced](https://iced.rs) app over the same `halo-ffi` API the
+SwiftUI app uses, linked as a Rust library. It creates and unlocks vaults, edits the tree
+of folders and computers, and opens SSH (a terminal built on `alacritty_terminal`), RDP,
+VNC and Screen Sharing connections in tabs. A remote screen is drawn with wgpu from the
+session's framebuffer. Proxmox and GL.iNet / PiKVM aren't connectable yet. With
+Settings › Remember Vault Keys on, vault keys are kept in the system keyring (Secret
+Service on Linux, Credential Manager on Windows).
+
+```bash
+cargo run -p halo-desktop
+```
+
+Its data lives in `~/.local/share/halo` on Linux. For a throwaway run, point it at
+another folder and leave the keyring alone:
+
+```bash
+HALO_DATA_DIR=/tmp/halo-try HALO_NO_KEYRING=1 cargo run -p halo-desktop
+```
 
 ## Local test servers
 

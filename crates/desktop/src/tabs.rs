@@ -1,0 +1,1340 @@
+//! Connection tabs: one session each (SSH with a terminal, or RDP, VNC and
+//! Screen Sharing with a remote screen), and the prompts it raises.
+
+use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::Duration;
+
+use halo_ffi::{
+    CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, GraphicalCapabilities,
+    GraphicalOpen, GraphicalSession, HaloCore, HaloError, InputEvent, InsecureKind, KbdQuestion,
+    NetworkKind, PromptReason, ProtocolTag, SessionEvent, SessionState, SshSession, TrustKind,
+};
+use halo_framebuffer::Framebuffer;
+use iced::futures::Stream;
+use iced::widget::{button, checkbox, column, container, row, shader, text, text_input};
+use iced::{Element, Fill, Font, Size, Task};
+use zeroize::Zeroize;
+
+use crate::screen::{self, Screen};
+use crate::terminal::{self, Effect, Terminal, TerminalView};
+use crate::worker::blocking;
+
+/// How long a window size has to hold before the remote desktop is resized.
+const RESIZE_SETTLE: Duration = Duration::from_millis(300);
+
+/// A question the session is waiting on.
+pub enum Prompt {
+    /// Trust an SSH host key?
+    Trust {
+        id: u64,
+        host: String,
+        port: u16,
+        key_type: String,
+        fingerprint: String,
+        /// The fingerprint Halo trusted before, when the key changed.
+        old: Option<String>,
+    },
+    /// Trust a TLS certificate (RDP)?
+    Certificate {
+        id: u64,
+        host: String,
+        port: u16,
+        sha256: String,
+        subject: String,
+        issuer: String,
+        trusted_by_system: bool,
+        name_matches: bool,
+        /// The certificate Halo trusted before, when it changed.
+        old: Option<String>,
+    },
+    /// Connect without encryption or without a password (VNC)?
+    Insecure {
+        id: u64,
+        host: String,
+        port: u16,
+        kind: InsecureKind,
+    },
+    Credential {
+        id: u64,
+        title: String,
+        /// `None`: no user name is asked for (a key passphrase, a VNC password).
+        username: Option<String>,
+        secret_label: &'static str,
+        secret: String,
+        save: bool,
+        can_save: bool,
+        rejected: bool,
+        message: Option<String>,
+    },
+    Kbd {
+        id: u64,
+        name: String,
+        instructions: String,
+        questions: Vec<KbdQuestion>,
+        answers: Vec<String>,
+    },
+}
+
+impl Drop for Prompt {
+    fn drop(&mut self) {
+        match self {
+            Prompt::Credential { secret, .. } => secret.zeroize(),
+            Prompt::Kbd { answers, .. } => answers.iter_mut().for_each(Zeroize::zeroize),
+            _ => {}
+        }
+    }
+}
+
+/// One open connection of either kind.
+#[derive(Clone)]
+pub enum Session {
+    Ssh(Arc<SshSession>),
+    Graphical(Arc<GraphicalSession>),
+}
+
+impl Session {
+    async fn next_event(&self) -> SessionEvent {
+        match self {
+            Session::Ssh(s) => s.next_event().await,
+            Session::Graphical(s) => s.next_event().await,
+        }
+    }
+
+    fn answer_trust(&self, id: u64, trust: bool) {
+        match self {
+            Session::Ssh(s) => s.answer_trust(id, trust),
+            Session::Graphical(s) => s.answer_trust(id, trust),
+        }
+    }
+
+    fn answer_credential(&self, id: u64, answer: Option<CredentialAnswer>) {
+        match self {
+            Session::Ssh(s) => s.answer_credential(id, answer),
+            Session::Graphical(s) => s.answer_credential(id, answer),
+        }
+    }
+
+    fn reconnect(&self) {
+        match self {
+            Session::Ssh(s) => s.reconnect(),
+            Session::Graphical(s) => s.reconnect(),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Session::Ssh(s) => s.close(),
+            Session::Graphical(s) => s.close(),
+        }
+    }
+}
+
+/// What a tab shows.
+enum Body {
+    Terminal(Box<Terminal>),
+    Screen(ScreenState),
+}
+
+struct ScreenState {
+    fb: Arc<Framebuffer>,
+    capabilities: GraphicalCapabilities,
+    /// How the session was opened, for Reconnect.
+    open: GraphicalOpen,
+    /// Keys sent down and not yet up, released when the screen loses focus.
+    pressed: BTreeSet<u32>,
+    /// The widget's size and the window's scale, once laid out.
+    view: Option<(Size, f32)>,
+    /// Bumped on each resize, so only the last of a burst reaches the remote.
+    resize_generation: u64,
+    /// False while a KVM reports no video.
+    video: bool,
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub host_name: String,
+    protocol: ProtocolTag,
+    endpoint: String,
+    core: Arc<HaloCore>,
+    session: Session,
+    /// Bumped for each new session (Reconnect after a close), so the event
+    /// subscription restarts.
+    generation: u64,
+    body: Body,
+    remote_title: Option<String>,
+    state: SessionState,
+    prompt: Option<Prompt>,
+    closed: Option<String>,
+    notice: Option<String>,
+}
+
+/// What a tab message changes.
+#[derive(Debug, Clone)]
+pub enum TabMessage {
+    Event {
+        generation: u64,
+        event: SessionEvent,
+    },
+    Terminal(terminal::Action),
+    Screen(screen::Action),
+    /// The local clipboard, read when the screen took focus.
+    LocalClipboard(Option<String>),
+    /// A resize burst ended; act on it if `generation` is still the latest.
+    ResizeSettled(u64),
+    Username(String),
+    Secret(String),
+    Save(bool),
+    KbdAnswer(usize, String),
+    /// Answer the prompt: accept or trust, or cancel.
+    Answer(bool),
+    /// Retry now while reconnecting; open a new session once closed.
+    Reconnect,
+}
+
+fn close_message(reason: &CloseReason, host: &str, certificates: bool) -> String {
+    match reason {
+        CloseReason::Network { kind } => match kind {
+            NetworkKind::Dns => format!("Couldn't find {host}."),
+            NetworkKind::Refused => format!("{host} refused the connection."),
+            NetworkKind::Timeout | NetworkKind::Unreachable => format!("{host} didn't respond."),
+            NetworkKind::Lost => format!("The connection to {host} was lost."),
+        },
+        CloseReason::AuthFailed { message: Some(m) } => format!("Sign-in to {host} failed: {m}"),
+        CloseReason::AuthFailed { message: None } => format!("Sign-in to {host} failed."),
+        CloseReason::TrustRejected if certificates => {
+            "Not connected: the certificate wasn't trusted.".into()
+        }
+        CloseReason::HostKeyChanged if certificates => {
+            "The certificate changed. Reconnect to check the new one.".into()
+        }
+        CloseReason::TrustRejected | CloseReason::HostKeyChanged => {
+            "Not connected: the host key wasn't trusted.".into()
+        }
+        CloseReason::Unsupported { what } => {
+            format!("{host} needs something Halo doesn't support yet: {what}")
+        }
+        CloseReason::RemoteClosed {
+            message: Some(m), ..
+        } => m.clone(),
+        CloseReason::RemoteClosed {
+            exit_status: Some(status),
+            ..
+        } if *status != 0 => format!("Session ended (exit status {status})."),
+        CloseReason::RemoteClosed { .. } => "Session ended.".into(),
+        CloseReason::UserClosed => "Not connected.".into(),
+        CloseReason::Internal { .. } => "Something went wrong in Halo.".into(),
+    }
+}
+
+/// The desktop size for a view of `width`×`height` pixels, as RDP's Display
+/// Control accepts it: each side 200–8192, the width even.
+fn rdp_size(width: u32, height: u32) -> (u32, u32) {
+    (width.clamp(200, 8192) & !1, height.clamp(200, 8192))
+}
+
+/// Windows' scale for a window scale factor: 100–500%.
+fn scale_percent(scale: f32) -> u32 {
+    ((scale * 100.0).round() as u32).clamp(100, 500)
+}
+
+/// The size to ask the remote desktop for, given the view in logical pixels.
+pub fn remote_size(protocol: ProtocolTag, view: Size, scale: f32) -> (u32, u32, u32) {
+    let width = (view.width * scale).round().max(1.0) as u32;
+    let height = (view.height * scale).round().max(1.0) as u32;
+    match protocol {
+        ProtocolTag::Rdp => {
+            let (w, h) = rdp_size(width, height);
+            (w, h, scale_percent(scale))
+        }
+        _ => (width, height, 100),
+    }
+}
+
+/// The session's events, tagged with the tab and generation they belong to.
+#[derive(Clone)]
+pub struct Watch {
+    tab: u64,
+    generation: u64,
+    session: Session,
+}
+
+impl Hash for Watch {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.tab, self.generation).hash(state);
+    }
+}
+
+pub fn events(watch: &Watch) -> impl Stream<Item = (u64, TabMessage)> + use<> {
+    let (tab, generation) = (watch.tab, watch.generation);
+    iced::futures::stream::unfold(Some(watch.session.clone()), move |session| async move {
+        let session = session?;
+        let event = session.next_event().await;
+        // `Closed` repeats forever; stop after the first.
+        let next = (!matches!(event, SessionEvent::Closed { .. })).then_some(session);
+        Some(((tab, TabMessage::Event { generation, event }), next))
+    })
+}
+
+fn open_session(
+    core: &Arc<HaloCore>,
+    protocol: ProtocolTag,
+    endpoint: &str,
+    open: &GraphicalOpen,
+) -> Result<Session, HaloError> {
+    Ok(match protocol {
+        // 0×0: the terminal hasn't been laid out; it reports its size once it is.
+        ProtocolTag::Ssh => Session::Ssh(core.clone().open_ssh(endpoint.to_owned(), 0, 0)?),
+        _ => Session::Graphical(
+            core.clone()
+                .open_graphical(endpoint.to_owned(), open.clone())?,
+        ),
+    })
+}
+
+impl Tab {
+    /// Opens a connection. `open` sizes a graphical session (SSH ignores it).
+    pub fn open(
+        id: u64,
+        host_name: String,
+        endpoint: String,
+        protocol: ProtocolTag,
+        core: Arc<HaloCore>,
+        open: GraphicalOpen,
+    ) -> Result<Self, HaloError> {
+        let session = open_session(&core, protocol, &endpoint, &open)?;
+        let body = match &session {
+            Session::Ssh(_) => Body::Terminal(Box::new(Terminal::new(80, 24))),
+            Session::Graphical(g) => Body::Screen(ScreenState {
+                fb: g.framebuffer(),
+                capabilities: g.capabilities(),
+                open,
+                pressed: BTreeSet::new(),
+                view: None,
+                resize_generation: 0,
+                video: true,
+            }),
+        };
+        Ok(Self {
+            id,
+            host_name,
+            protocol,
+            endpoint,
+            core,
+            session,
+            generation: 0,
+            body,
+            remote_title: None,
+            state: SessionState::Connecting,
+            prompt: None,
+            closed: None,
+            notice: None,
+        })
+    }
+
+    pub fn watch(&self) -> Watch {
+        Watch {
+            tab: self.id,
+            generation: self.generation,
+            session: self.session.clone(),
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        self.remote_title
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&self.host_name)
+    }
+
+    pub fn close(&self) {
+        self.session.close();
+    }
+
+    fn graphical(&self) -> Option<&Arc<GraphicalSession>> {
+        match &self.session {
+            Session::Graphical(g) => Some(g),
+            Session::Ssh(_) => None,
+        }
+    }
+
+    /// Sends one input event, keeping track of held keys.
+    fn send_input(&mut self, input: InputEvent) {
+        if self.closed.is_some() {
+            return;
+        }
+        let Some(g) = self.graphical().cloned() else {
+            return;
+        };
+        if let (InputEvent::Key { usage, down }, Body::Screen(s)) = (&input, &mut self.body) {
+            if *down {
+                s.pressed.insert(*usage);
+            } else {
+                s.pressed.remove(usage);
+            }
+        }
+        g.input(input);
+    }
+
+    /// `scale` is the window's scale factor.
+    pub fn update(&mut self, message: TabMessage, scale: f32) -> Task<TabMessage> {
+        match message {
+            TabMessage::Event { generation, event } if generation == self.generation => {
+                return self.handle(event);
+            }
+            TabMessage::Event { .. } => {}
+            TabMessage::Terminal(action) => {
+                let (Body::Terminal(term), Session::Ssh(ssh)) = (&mut self.body, &self.session)
+                else {
+                    return Task::none();
+                };
+                match action {
+                    terminal::Action::Input(bytes) => {
+                        if self.closed.is_none() {
+                            term.scroll_to_bottom();
+                            ssh.send(bytes);
+                        }
+                    }
+                    terminal::Action::Resize { cols, rows, cell } => {
+                        term.resize(cols, rows, cell);
+                        ssh.resize(cols, rows);
+                    }
+                    terminal::Action::Scroll(lines) => term.scroll(lines),
+                    terminal::Action::Select { point, side, start } => {
+                        term.select(point, side, start);
+                    }
+                }
+            }
+            TabMessage::Screen(action) => return self.screen_action(action, scale),
+            TabMessage::LocalClipboard(text) => {
+                if let (Some(text), Some(g)) = (text, self.graphical()) {
+                    let _ = g.send_clipboard(text);
+                }
+            }
+            TabMessage::ResizeSettled(generation) => {
+                let Body::Screen(s) = &self.body else {
+                    return Task::none();
+                };
+                if generation == s.resize_generation {
+                    if let (Some((view, scale)), Some(g)) = (s.view, self.graphical()) {
+                        let (w, h, percent) = remote_size(self.protocol, view, scale);
+                        g.request_size(w, h, percent);
+                    }
+                }
+            }
+            TabMessage::Username(s) => {
+                if let Some(Prompt::Credential {
+                    username: Some(u), ..
+                }) = &mut self.prompt
+                {
+                    *u = s;
+                }
+            }
+            TabMessage::Secret(s) => {
+                if let Some(Prompt::Credential { secret, .. }) = &mut self.prompt {
+                    *secret = s;
+                }
+            }
+            TabMessage::Save(on) => {
+                if let Some(Prompt::Credential { save, .. }) = &mut self.prompt {
+                    *save = on;
+                }
+            }
+            TabMessage::KbdAnswer(i, s) => {
+                if let Some(Prompt::Kbd { answers, .. }) = &mut self.prompt {
+                    if let Some(a) = answers.get_mut(i) {
+                        *a = s;
+                    }
+                }
+            }
+            TabMessage::Answer(accept) => self.answer(accept),
+            TabMessage::Reconnect => {
+                if self.closed.is_some() {
+                    self.reopen();
+                } else {
+                    self.session.reconnect();
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn screen_action(&mut self, action: screen::Action, scale: f32) -> Task<TabMessage> {
+        match action {
+            screen::Action::Input(input) => self.send_input(input),
+            screen::Action::Focus(input) => {
+                self.send_input(input);
+                // The remote computer gets what was copied here meanwhile.
+                if let Body::Screen(s) = &self.body {
+                    if s.capabilities.clipboard_sync && self.closed.is_none() {
+                        return iced::clipboard::read().map(TabMessage::LocalClipboard);
+                    }
+                }
+            }
+            screen::Action::Blur => {
+                let held: Vec<u32> = match &mut self.body {
+                    Body::Screen(s) => std::mem::take(&mut s.pressed).into_iter().collect(),
+                    Body::Terminal(_) => Vec::new(),
+                };
+                for usage in held {
+                    self.send_input(InputEvent::Key { usage, down: false });
+                }
+            }
+            screen::Action::Resize(view) => {
+                let Body::Screen(s) = &mut self.body else {
+                    return Task::none();
+                };
+                s.view = Some((view, scale));
+                if !s.capabilities.remote_resize {
+                    return Task::none();
+                }
+                s.resize_generation += 1;
+                let generation = s.resize_generation;
+                return Task::perform(blocking(|| std::thread::sleep(RESIZE_SETTLE)), move |()| {
+                    TabMessage::ResizeSettled(generation)
+                });
+            }
+        }
+        Task::none()
+    }
+
+    /// Opens a new session after the last one closed, keeping the output.
+    fn reopen(&mut self) {
+        let open = match &self.body {
+            Body::Screen(s) => {
+                let mut open = s.open.clone();
+                // The view may have changed since the first session opened.
+                if let Some((view, scale)) = s.view {
+                    let (w, h, percent) = remote_size(self.protocol, view, scale);
+                    (open.width, open.height, open.scale_percent) = (w, h, percent);
+                }
+                open
+            }
+            Body::Terminal(_) => GraphicalOpen {
+                width: 0,
+                height: 0,
+                scale_percent: 100,
+                keyboard_layout: String::new(),
+                phone: false,
+            },
+        };
+        match open_session(&self.core, self.protocol, &self.endpoint, &open) {
+            Ok(session) => {
+                self.session = session;
+                self.generation += 1;
+                self.closed = None;
+                self.notice = None;
+                self.state = SessionState::Connecting;
+                match (&mut self.body, &self.session) {
+                    (Body::Terminal(term), Session::Ssh(ssh)) => {
+                        // A fresh shell: keep the old output, start on a new line.
+                        let _ = term.feed(b"\r\n");
+                        let (cols, rows) = term.size();
+                        ssh.resize(cols, rows);
+                    }
+                    (Body::Screen(s), Session::Graphical(g)) => {
+                        s.fb = g.framebuffer();
+                        s.pressed.clear();
+                        s.video = true;
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) => self.notice = Some(e.to_string()),
+        }
+    }
+
+    fn handle(&mut self, event: SessionEvent) -> Task<TabMessage> {
+        match event {
+            SessionEvent::State { state } => {
+                if state == SessionState::Connected {
+                    self.notice = None;
+                }
+                self.state = state;
+            }
+            SessionEvent::Output { bytes } => {
+                let (Body::Terminal(term), Session::Ssh(ssh)) = (&mut self.body, &self.session)
+                else {
+                    return Task::none();
+                };
+                let mut tasks = Vec::new();
+                for effect in term.feed(&bytes) {
+                    match effect {
+                        Effect::Reply(reply) => ssh.send(reply),
+                        Effect::Title(t) => self.remote_title = Some(t),
+                        Effect::Copy(s) => tasks.push(iced::clipboard::write(s)),
+                        Effect::Bell => {}
+                    }
+                }
+                return Task::batch(tasks);
+            }
+            SessionEvent::Reconnected { .. } => {
+                if matches!(self.body, Body::Terminal(_)) {
+                    self.notice = Some("Reconnected. This is a new shell.".into());
+                }
+            }
+            SessionEvent::TrustPrompt {
+                prompt_id,
+                host,
+                port,
+                key_type,
+                fingerprint,
+                kind,
+            } => {
+                self.prompt = Some(Prompt::Trust {
+                    id: prompt_id,
+                    host,
+                    port,
+                    key_type,
+                    fingerprint,
+                    old: match kind {
+                        TrustKind::New => None,
+                        TrustKind::Changed { old_fingerprint } => Some(old_fingerprint),
+                    },
+                });
+            }
+            SessionEvent::CertificatePrompt {
+                prompt_id,
+                host,
+                port,
+                sha256,
+                subject,
+                issuer,
+                trusted_by_system,
+                name_matches,
+                kind,
+                ..
+            } => {
+                self.prompt = Some(Prompt::Certificate {
+                    id: prompt_id,
+                    host,
+                    port,
+                    sha256,
+                    subject,
+                    issuer,
+                    trusted_by_system,
+                    name_matches,
+                    old: match kind {
+                        CertificateKind::New => None,
+                        CertificateKind::Changed { old_sha256, .. } => Some(old_sha256),
+                    },
+                });
+            }
+            SessionEvent::InsecurePrompt {
+                prompt_id,
+                host,
+                port,
+                kind,
+            } => {
+                self.prompt = Some(Prompt::Insecure {
+                    id: prompt_id,
+                    host,
+                    port,
+                    kind,
+                });
+            }
+            SessionEvent::CredentialPrompt {
+                prompt_id,
+                kind,
+                reason,
+                can_save,
+                message,
+                ..
+            } => {
+                let (title, username, secret_label) = match kind {
+                    CredentialPromptKind::UsernamePassword { username_hint } => (
+                        "Sign In".to_owned(),
+                        Some(username_hint.unwrap_or_default()),
+                        "Password",
+                    ),
+                    CredentialPromptKind::KeyPassphrase { key_name } => {
+                        (format!("Passphrase for {key_name}"), None, "Passphrase")
+                    }
+                    CredentialPromptKind::PasswordOnly { .. } => {
+                        ("Sign In".to_owned(), None, "Password")
+                    }
+                    // Proxmox API tokens aren't connectable here yet.
+                    CredentialPromptKind::ApiToken { .. } => {
+                        self.session.answer_credential(prompt_id, None);
+                        return Task::none();
+                    }
+                };
+                self.prompt = Some(Prompt::Credential {
+                    id: prompt_id,
+                    title,
+                    username,
+                    secret_label,
+                    secret: String::new(),
+                    save: can_save,
+                    can_save,
+                    rejected: reason == PromptReason::Rejected,
+                    message,
+                });
+            }
+            SessionEvent::KbdInteractivePrompt {
+                prompt_id,
+                name,
+                instructions,
+                prompts,
+            } => {
+                self.prompt = Some(Prompt::Kbd {
+                    id: prompt_id,
+                    name,
+                    instructions,
+                    answers: vec![String::new(); prompts.len()],
+                    questions: prompts,
+                });
+            }
+            SessionEvent::Closed { reason } => {
+                self.prompt = None;
+                let certificates = self.protocol == ProtocolTag::Rdp;
+                self.closed = Some(close_message(&reason, &self.host_name, certificates));
+            }
+            SessionEvent::Notice { message } => self.notice = Some(message),
+            // Proxmox only; its guests aren't connectable here yet.
+            SessionEvent::StartGuestPrompt { prompt_id, .. } => {
+                self.session.answer_trust(prompt_id, false);
+            }
+            SessionEvent::Clipboard { text } => return iced::clipboard::write(text),
+            SessionEvent::VideoSignal { online } => {
+                if let Body::Screen(s) = &mut self.body {
+                    s.video = online;
+                }
+            }
+            // The framebuffer follows the desktop by itself; the remote pointer
+            // isn't drawn yet (the local one shows instead).
+            SessionEvent::DesktopResized { .. }
+            | SessionEvent::Cursor { .. }
+            | SessionEvent::Bell
+            | SessionEvent::GuestStatus { .. } => {}
+        }
+        Task::none()
+    }
+
+    fn answer(&mut self, accept: bool) {
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
+        match &prompt {
+            Prompt::Trust { id, .. }
+            | Prompt::Certificate { id, .. }
+            | Prompt::Insecure { id, .. } => self.session.answer_trust(*id, accept),
+            Prompt::Credential {
+                id,
+                username,
+                secret,
+                save,
+                ..
+            } => self.session.answer_credential(
+                *id,
+                accept.then(|| CredentialAnswer {
+                    username: username.clone().unwrap_or_default(),
+                    secret: secret.clone(),
+                    save: *save,
+                }),
+            ),
+            Prompt::Kbd { id, answers, .. } => {
+                if let Session::Ssh(ssh) = &self.session {
+                    ssh.answer_kbd_interactive(*id, accept.then(|| answers.clone()));
+                }
+            }
+        }
+    }
+
+    fn status(&self) -> Option<String> {
+        if let Some(closed) = &self.closed {
+            return Some(closed.clone());
+        }
+        match &self.state {
+            SessionState::Connecting => Some(format!("Connecting to {}…", self.host_name)),
+            SessionState::Authenticating => Some("Signing in…".into()),
+            SessionState::Reconnecting {
+                attempt,
+                next_retry_secs,
+            } => Some(format!(
+                "Connection lost. Reconnecting in {next_retry_secs}s (attempt {attempt})…"
+            )),
+            SessionState::Connected | SessionState::GuestOff => match &self.body {
+                Body::Screen(s) if !s.video => Some("No video from the computer.".into()),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, TabMessage> {
+        let mut bar = row![].spacing(12).align_y(iced::Center);
+        // A prompt says what the session is waiting for; "Connecting…" above it adds nothing.
+        let status = if self.prompt.is_some() && self.closed.is_none() {
+            None
+        } else {
+            self.status()
+        };
+        if let Some(s) = &status {
+            bar = bar.push(text(s.clone()).width(Fill));
+        }
+        if let Some(n) = &self.notice {
+            bar = bar.push(text(n.as_str()).size(13).width(Fill));
+        }
+        let reconnecting = matches!(self.state, SessionState::Reconnecting { .. });
+        if self.closed.is_some() || reconnecting {
+            bar = bar.push(
+                button(if self.closed.is_some() {
+                    "Reconnect"
+                } else {
+                    "Retry Now"
+                })
+                .on_press(TabMessage::Reconnect),
+            );
+        }
+        let body: Element<'_, TabMessage> = match (&self.prompt, &self.body) {
+            (Some(prompt), _) => container(prompt_view(prompt))
+                .center(Fill)
+                .padding(24)
+                .into(),
+            (None, Body::Terminal(term)) => TerminalView::new(term, TabMessage::Terminal).into(),
+            (None, Body::Screen(s)) => {
+                // Each session's framebuffer gets its own texture.
+                let texture = (self.id << 16) | (self.generation & 0xffff);
+                shader(Screen::new(texture, s.fb.clone(), TabMessage::Screen))
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            }
+        };
+        if status.is_none() && self.notice.is_none() {
+            body
+        } else {
+            column![
+                container(bar)
+                    .padding([8, 12])
+                    .style(container::bordered_box)
+                    .width(Fill),
+                body
+            ]
+            .into()
+        }
+    }
+}
+
+/// A colon-separated fingerprint (`3F:9D:…`, 32 bytes for SHA-256) on lines of
+/// 16 bytes, since text wraps only at spaces.
+fn fingerprint_lines(hex: &str) -> String {
+    let bytes: Vec<&str> = hex.split(':').collect();
+    if bytes.len() <= 16 {
+        return hex.to_owned();
+    }
+    bytes
+        .chunks(16)
+        .map(|line| line.join(":"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn buttons<'a>(cancel: &'a str, accept: &'a str) -> Element<'a, TabMessage> {
+    row![
+        button(cancel)
+            .style(button::secondary)
+            .on_press(TabMessage::Answer(false)),
+        button(accept).on_press(TabMessage::Answer(true)),
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
+    let mono = Font::MONOSPACE;
+    let content = match prompt {
+        Prompt::Trust {
+            host,
+            port,
+            key_type,
+            fingerprint,
+            old,
+            ..
+        } => {
+            let mut c = column![].spacing(12);
+            c = match old {
+                None => c
+                    .push(text(format!("First connection to {host}:{port}")).size(22))
+                    .push(text(
+                        "Halo hasn't seen this server before. Check that the fingerprint \
+                         matches the server's before you trust it.",
+                    )),
+                Some(old) => c
+                    .push(text(format!("{host}:{port}'s host key changed")).size(22))
+                    .push(text(
+                        "This can mean the server was reinstalled, or that someone is \
+                         intercepting the connection. Only trust the new key if you know why \
+                         it changed.",
+                    ))
+                    .push(text(format!("Previous: {old}")).font(mono).size(13)),
+            };
+            c.push(
+                text(format!("{key_type} {fingerprint}"))
+                    .font(mono)
+                    .size(13),
+            )
+            .push(buttons("Cancel", "Trust and Connect"))
+        }
+        Prompt::Certificate {
+            host,
+            port,
+            sha256,
+            subject,
+            issuer,
+            trusted_by_system,
+            name_matches,
+            old,
+            ..
+        } => {
+            let mut c = column![].spacing(12);
+            c = match old {
+                None => c
+                    .push(text(format!("Check {host}:{port}'s certificate")).size(22))
+                    .push(text(if *trusted_by_system && *name_matches {
+                        "This certificate is trusted by your system."
+                    } else {
+                        "This certificate isn't trusted by your system, which is usual for \
+                         a computer's own self-signed certificate. Check its fingerprint \
+                         before you trust it."
+                    })),
+                Some(old) => c
+                    .push(text(format!("{host}:{port}'s certificate changed")).size(22))
+                    .push(text(
+                        "Certificates are renewed from time to time, but a change can also \
+                         mean someone is intercepting the connection.",
+                    ))
+                    .push(
+                        text(format!("Previous SHA-256:\n{}", fingerprint_lines(old)))
+                            .font(mono)
+                            .size(13),
+                    ),
+            };
+            if !name_matches {
+                c = c.push(text(format!("It wasn't issued for {host}.")));
+            }
+            c.push(text(format!("Subject: {subject}")).size(13))
+                .push(text(format!("Issuer: {issuer}")).size(13))
+                .push(
+                    text(format!("SHA-256:\n{}", fingerprint_lines(sha256)))
+                        .font(mono)
+                        .size(13),
+                )
+                .push(buttons("Cancel", "Trust and Connect"))
+        }
+        Prompt::Insecure {
+            host, port, kind, ..
+        } => {
+            let (title, body) = match kind {
+                InsecureKind::Unencrypted => (
+                    format!("{host}:{port} isn't encrypted"),
+                    "Anyone on the network between you can see the screen and what you type, \
+                     including passwords. Only continue on a network you trust.",
+                ),
+                InsecureKind::NoPassword => (
+                    format!("{host}:{port} has no password"),
+                    "Anyone who can reach this computer can control it.",
+                ),
+            };
+            column![
+                text(title).size(22),
+                text(body),
+                buttons("Cancel", "Connect Anyway")
+            ]
+            .spacing(12)
+        }
+        Prompt::Credential {
+            title,
+            username,
+            secret_label,
+            secret,
+            save,
+            can_save,
+            rejected,
+            message,
+            ..
+        } => {
+            let mut c = column![text(title.as_str()).size(22)].spacing(12);
+            if *rejected {
+                c = c.push(text(
+                    message
+                        .clone()
+                        .unwrap_or_else(|| "That didn't work. Try again.".into()),
+                ));
+            }
+            if let Some(u) = username {
+                c = c.push(text_input("User name", u).on_input(TabMessage::Username));
+            }
+            c = c.push(
+                text_input(secret_label, secret)
+                    .secure(true)
+                    .on_input(TabMessage::Secret)
+                    .on_submit(TabMessage::Answer(true)),
+            );
+            if *can_save {
+                c = c.push(
+                    checkbox(*save)
+                        .label("Save in this vault")
+                        .on_toggle(TabMessage::Save),
+                );
+            }
+            c.push(buttons("Cancel", "Sign In"))
+        }
+        Prompt::Kbd {
+            name,
+            instructions,
+            questions,
+            answers,
+            ..
+        } => {
+            let title = if name.is_empty() {
+                "Sign In"
+            } else {
+                name.as_str()
+            };
+            let mut c = column![text(title).size(22)].spacing(12);
+            if !instructions.is_empty() {
+                c = c.push(text(instructions.as_str()));
+            }
+            for (i, (q, a)) in questions.iter().zip(answers).enumerate() {
+                c = c.push(text(q.text.as_str())).push(
+                    text_input("", a)
+                        .secure(!q.echo)
+                        .on_input(move |s| TabMessage::KbdAnswer(i, s))
+                        .on_submit(TabMessage::Answer(true)),
+                );
+            }
+            c.push(buttons("Cancel", "Continue"))
+        }
+    };
+    content.max_width(480).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use halo_ffi::{FieldInput, FieldValue, Position, Target, VaultRegistry};
+    use halo_rdp_testserver::{TestRdpConfig, TestRdpServer};
+    use halo_ssh_testserver::{TestServer, TestUser};
+    use halo_vnc_testserver::{TestVncConfig, TestVncServer};
+    use iced::futures::StreamExt;
+
+    use super::*;
+
+    /// Feeds the tab its own events until `done` says so, answering prompts the
+    /// way a user would: trust, connect anyway, sign in as `halo`.
+    async fn run_until(tab: &mut Tab, password: &str, mut done: impl FnMut(&Tab) -> bool) {
+        let mut events = Box::pin(events(&tab.watch()));
+        while !done(tab) {
+            let (_, message) = events.next().await.expect("the session's events ended");
+            let _ = tab.update(message, 1.0);
+            match &tab.prompt {
+                Some(
+                    Prompt::Trust { .. } | Prompt::Certificate { .. } | Prompt::Insecure { .. },
+                ) => {
+                    let _ = tab.update(TabMessage::Answer(true), 1.0);
+                }
+                Some(Prompt::Credential { username, .. }) => {
+                    if username.is_some() {
+                        let _ = tab.update(TabMessage::Username("halo".into()), 1.0);
+                    }
+                    let _ = tab.update(TabMessage::Secret(password.into()), 1.0);
+                    let _ = tab.update(TabMessage::Save(false), 1.0);
+                    let _ = tab.update(TabMessage::Answer(true), 1.0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A vault with one computer on 127.0.0.1:`port`; returns its core and the
+    /// connection's endpoint id.
+    fn computer(
+        dir: &tempfile::TempDir,
+        protocol: ProtocolTag,
+        port: u16,
+    ) -> (Arc<HaloCore>, String) {
+        let registry = VaultRegistry::open(dir.path().to_string_lossy().into_owned()).unwrap();
+        let entry = registry.create_local("Test".into()).unwrap();
+        let core = registry.core(entry.id).unwrap();
+        core.create_vault("correct horse battery staple 42".into())
+            .unwrap();
+        let host = core
+            .create_host(
+                None,
+                "test".into(),
+                "127.0.0.1".into(),
+                vec![protocol],
+                Position::End,
+            )
+            .unwrap();
+        let endpoint = core.node(host.clone()).unwrap().endpoints[0].id.clone();
+        core.set_field(
+            Target::Endpoint {
+                host,
+                endpoint: endpoint.clone(),
+            },
+            "port".into(),
+            FieldInput::Set {
+                value: FieldValue::Integer {
+                    value: i64::from(port),
+                },
+            },
+        )
+        .unwrap();
+        (core, endpoint)
+    }
+
+    fn unsized_open() -> GraphicalOpen {
+        GraphicalOpen {
+            width: 0,
+            height: 0,
+            scale_percent: 100,
+            keyboard_layout: "en-US".into(),
+            phone: false,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ssh_tab_signs_in_echoes_typing_and_reports_the_end() {
+        let server = TestServer::start(vec![TestUser::password("halo", "halo-test")]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (core, endpoint) = computer(&dir, ProtocolTag::Ssh, server.port());
+
+        let mut tab = Tab::open(
+            1,
+            "test".into(),
+            endpoint,
+            ProtocolTag::Ssh,
+            core,
+            unsized_open(),
+        )
+        .unwrap();
+        let _ = tab.update(
+            TabMessage::Terminal(terminal::Action::Resize {
+                cols: 60,
+                rows: 10,
+                cell: (8.0, 17.0),
+            }),
+            1.0,
+        );
+        let screen = |t: &Tab| match &t.body {
+            Body::Terminal(term) => term.screen_text(),
+            Body::Screen(_) => String::new(),
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            run_until(&mut tab, "halo-test", |t| {
+                t.state == SessionState::Connected
+            })
+            .await;
+            let input = terminal::Action::Input(b"hello halo\r".to_vec());
+            let _ = tab.update(TabMessage::Terminal(input), 1.0);
+            run_until(&mut tab, "halo-test", |t| screen(t).contains("hello halo")).await;
+            let input = terminal::Action::Input(b"exit\r".to_vec());
+            let _ = tab.update(TabMessage::Terminal(input), 1.0);
+            run_until(&mut tab, "halo-test", |t| t.closed.is_some()).await;
+        })
+        .await
+        .expect("the session took too long");
+
+        assert_eq!(tab.closed.as_deref(), Some("Session ended."));
+        let Body::Terminal(term) = &tab.body else {
+            panic!("an SSH tab has a terminal");
+        };
+        assert_eq!(term.size(), (60, 10));
+        // Typing into a closed session goes nowhere.
+        let input = terminal::Action::Input(b"ignored".to_vec());
+        let _ = tab.update(TabMessage::Terminal(input), 1.0);
+        assert!(!screen(&tab).contains("ignored"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_vnc_tab_shows_the_remote_screen_and_sends_input() {
+        let server = TestVncServer::start(TestVncConfig::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (core, endpoint) = computer(&dir, ProtocolTag::Vnc, server.port());
+
+        let mut tab = Tab::open(
+            1,
+            "test".into(),
+            endpoint,
+            ProtocolTag::Vnc,
+            core,
+            unsized_open(),
+        )
+        .unwrap();
+        let Body::Screen(screen) = &tab.body else {
+            panic!("a VNC tab has a screen");
+        };
+        let fb = screen.fb.clone();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            run_until(&mut tab, "halotest", |t| {
+                t.state == SessionState::Connected && fb.size() == (320, 200)
+            })
+            .await;
+        })
+        .await
+        .expect("the session took too long");
+
+        // The test pattern arrives after the size: wait until not every pixel is the same.
+        let patterned = |fb: &Framebuffer| {
+            fb.read(1, |f| {
+                let first = &f.pixels[..4];
+                (0..f.height as usize).any(|y| {
+                    f.pixels[y * f.stride..y * f.stride + f.width as usize * 4]
+                        .chunks(4)
+                        .any(|p| p != first)
+                })
+            })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !patterned(&fb) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the screen never showed the test pattern"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // A click that takes focus, a key, and the release when focus goes.
+        let click = InputEvent::Button {
+            button: halo_ffi::MouseButton::Left,
+            down: true,
+        };
+        let _ = tab.update(
+            TabMessage::Screen(screen::Action::Input(InputEvent::PointerMove {
+                x: 10,
+                y: 20,
+            })),
+            1.0,
+        );
+        let _ = tab.update(TabMessage::Screen(screen::Action::Focus(click)), 1.0);
+        let a = InputEvent::Key {
+            usage: 0x04,
+            down: true,
+        };
+        let _ = tab.update(TabMessage::Screen(screen::Action::Input(a)), 1.0);
+        let _ = tab.update(TabMessage::Screen(screen::Action::Blur), 1.0);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = server.log();
+            let keys_done = log
+                .keys
+                .iter()
+                .filter(|(_, sym)| *sym == u32::from(b'a'))
+                .count()
+                >= 2;
+            if keys_done
+                && log
+                    .pointer
+                    .iter()
+                    .any(|&(mask, x, y)| mask & 1 == 1 && (x, y) == (10, 20))
+            {
+                assert!(log.keys.contains(&(true, u32::from(b'a'))));
+                assert!(
+                    log.keys.contains(&(false, u32::from(b'a'))),
+                    "Blur released the key"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "input didn't arrive: {}",
+                log.report()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tab.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_rdp_tab_signs_in_shows_the_desktop_and_resizes_it() {
+        let server = TestRdpServer::start(TestRdpConfig::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (core, endpoint) = computer(&dir, ProtocolTag::Rdp, server.port());
+        let open = GraphicalOpen {
+            width: 800,
+            height: 600,
+            ..unsized_open()
+        };
+
+        let mut tab = Tab::open(1, "test".into(), endpoint, ProtocolTag::Rdp, core, open).unwrap();
+        let Body::Screen(screen) = &tab.body else {
+            panic!("an RDP tab has a screen");
+        };
+        let fb = screen.fb.clone();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            run_until(&mut tab, "halo-test", |t| {
+                t.state == SessionState::Connected && fb.size() == (800, 600)
+            })
+            .await;
+        })
+        .await
+        .expect("the session took too long");
+        assert_eq!(server.log().initial_sizes, vec![(800, 600)]);
+
+        // A key (HID a is scancode 0x1E), and text copied here before the click.
+        let a = InputEvent::Key {
+            usage: 0x04,
+            down: true,
+        };
+        let _ = tab.update(TabMessage::Screen(screen::Action::Input(a)), 1.0);
+        let _ = tab.update(TabMessage::Screen(screen::Action::Blur), 1.0);
+        let _ = tab.update(TabMessage::LocalClipboard(Some("from halo".into())), 1.0);
+        // The window grows; once the burst settles the desktop follows.
+        let view = Size::new(1000.0, 700.0);
+        let _ = tab.update(TabMessage::Screen(screen::Action::Resize(view)), 2.0);
+        let _ = tab.update(TabMessage::ResizeSettled(1), 2.0);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = server.log();
+            let keys =
+                log.keys.contains(&(true, 0x1E, false)) && log.keys.contains(&(false, 0x1E, false));
+            let clipboard = log.clipboard.iter().any(|c| c == "from halo");
+            let resized = log.layouts.contains(&(2000, 1400, Some(200)));
+            if keys && clipboard && resized {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the server didn't get everything: {}",
+                log.report()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tab.close();
+    }
+
+    #[test]
+    fn long_fingerprints_break_into_lines_of_sixteen_bytes() {
+        let sha256 = (0..32)
+            .map(|i| format!("{i:02X}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let lines = fingerprint_lines(&sha256);
+        assert_eq!(lines.lines().count(), 2);
+        assert!(lines.starts_with("00:01:"));
+        assert!(lines.lines().nth(1).unwrap().starts_with("10:11:"));
+        assert_eq!(fingerprint_lines("AB:CD"), "AB:CD");
+    }
+
+    #[test]
+    fn rdp_sizes_follow_display_control_and_scaling() {
+        let view = Size::new(1000.5, 700.0);
+        assert_eq!(remote_size(ProtocolTag::Rdp, view, 1.0), (1000, 700, 100));
+        assert_eq!(remote_size(ProtocolTag::Rdp, view, 2.0), (2000, 1400, 200));
+        assert_eq!(
+            remote_size(ProtocolTag::Rdp, Size::new(100.0, 50.0), 1.0),
+            (200, 200, 100)
+        );
+        assert_eq!(
+            remote_size(ProtocolTag::Rdp, Size::new(1001.0, 700.0), 1.0).0,
+            1000
+        );
+        assert_eq!(remote_size(ProtocolTag::Vnc, view, 1.5), (1501, 1050, 100));
+    }
+}
