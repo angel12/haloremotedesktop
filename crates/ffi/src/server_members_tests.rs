@@ -386,6 +386,49 @@ fn a_selected_scope_holds_only_the_chosen_credentials_and_sharing_edits_it() {
 }
 
 #[test]
+fn a_deleted_credential_stays_in_a_selected_scope_and_later_changes_still_work() {
+    let t = trio();
+    let web = add_credential(&t.ada_core, "web login");
+    t.add(&t.cy, MemberRole::Editor, selected(&[&t.root, &t.db]))
+        .unwrap();
+    // Root is deleted while cy holds it.
+    t.ada_core.delete_credential(t.root.clone()).unwrap();
+    eventually("the deletion reached the server", || {
+        t.ada_core.clone().sync().status().unwrap().pending == 0
+    });
+
+    // Sharing another credential with cy, and unsharing one, still work: the
+    // deleted id stays in the scope with a key nobody uses.
+    t.m.set_credential_sharing(web.clone(), vec![Trio::id(&t.cy)])
+        .unwrap();
+    let mut held = [t.root.clone(), t.db.clone(), web.clone()];
+    held.sort();
+    assert_eq!(
+        t.member(&t.cy).unwrap().scope,
+        selected(&held.iter().collect::<Vec<_>>())
+    );
+    t.m.set_credential_sharing(t.db.clone(), vec![]).unwrap();
+    let mut held = [t.root.clone(), web.clone()];
+    held.sort();
+    assert_eq!(
+        t.member(&t.cy).unwrap().scope,
+        selected(&held.iter().collect::<Vec<_>>())
+    );
+    // Cy's grant checks out against the log, and opens what is shared.
+    let (_, cy_core) = t.attach(&t.cy, &t.d_cy, &["web login"]);
+    assert_eq!(cy_core.status().unwrap().unreadable, 0);
+    // A credential that isn't the vault's is still refused.
+    assert_eq!(
+        kind(t.m.change(
+            Trio::id(&t.cy),
+            MemberRole::Editor,
+            selected(&[&t.root, &web, &Uuid::new_v4().to_string()])
+        )),
+        ErrorKind::Invalid
+    );
+}
+
+#[test]
 fn roles_and_scopes_change_and_the_last_manager_stays() {
     let t = trio();
     t.add(&t.bob, MemberRole::Viewer, all()).unwrap();

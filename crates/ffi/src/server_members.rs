@@ -27,7 +27,8 @@
 //! - **Sealing** comes from the unlocked vault's current keys: the VK always,
 //!   the CAK for scope All once it is no longer derived, and each chosen
 //!   credential's key for a Selected scope (opened from the credential's own
-//!   frame). The entry commits to the credential keys.
+//!   frame; one the scope already named that was deleted since gets a random
+//!   key nobody uses, §6.1). The entry commits to the credential keys.
 //! - **Rotations** are [`crate::server_rotation`]'s job. Narrowing a scope and
 //!   removing a member only post the entry (the server marks the rotation due)
 //!   and then start a rotation in the background; leaving the derived CAK
@@ -40,7 +41,7 @@ use std::sync::Arc;
 use halo_core_store::{RepoError, VaultKeys};
 use halo_core_vault::{
     commit_credential_key, fingerprint, seal_cak, seal_credential_key, seal_vault_key, Fingerprint,
-    UserKeyPair, UserPublicKeys, CAK_DERIVED_KEY_ID,
+    UserKeyPair, UserPublicKeys, VaultKey, CAK_DERIVED_KEY_ID,
 };
 use halo_server_api::{
     AppendLogRequest, Blob, ErrorCode, GrantKeys, LeaveRequest, SealedCk, UserOut,
@@ -505,12 +506,19 @@ impl VaultMembers {
 
     /// The sealed keys and credential-key commitments for `user` (with
     /// `keys`) holding `scope`, from the unlocked vault's current keys.
+    ///
+    /// `kept` is what the member's scope already names. A kept credential
+    /// that was deleted since (or isn't here at all) stays in the scope
+    /// harmlessly (§6.1): it gets a random key nobody uses, as a rotation
+    /// gives it, so the entry and the grant stay whole. A credential newly
+    /// chosen must be one of the vault's.
     fn seal_for(
         &self,
         fresh: &Fresh,
         user: Uuid,
         keys: &PublicKeys,
         scope: &Scope,
+        kept: &[Uuid],
     ) -> Result<(GrantKeys, Vec<CkCommitment>), HaloError> {
         let to = public_of(keys);
         let vault = self.vault;
@@ -538,13 +546,18 @@ impl VaultMembers {
             }
             Scope::None => {}
             Scope::Selected(ids) => {
-                let cks = self.core.with_unlocked(|repo, _, _, _| {
-                    repo.credential_keys(ids).map_err(|e| match e {
+                let cks = self.core.with_unlocked(|repo, _, credentials, _| {
+                    let (gone, live): (Vec<Uuid>, Vec<Uuid>) = ids
+                        .iter()
+                        .partition(|id| kept.contains(id) && !credentials.contains_key(id));
+                    let mut cks = repo.credential_keys(&live).map_err(|e| match e {
                         RepoError::Unresealable(_) => HaloError::invalid(
                             "One of those credentials can't be shared. Pick from the vault's credentials.",
                         ),
                         other => HaloError::from_repo(other),
-                    })
+                    })?;
+                    cks.extend(gone.into_iter().map(|id| (id, VaultKey::generate())));
+                    Ok(cks)
                 })?;
                 for id in ids {
                     let ck = &cks[id];
@@ -591,7 +604,11 @@ impl VaultMembers {
                 .state
                 .member(user)
                 .is_some_and(|m| m.scope.narrowed_by(&scope));
-        let (grant, ck_commits) = self.seal_for(fresh, user, &keys, &scope)?;
+        let kept: Vec<Uuid> = match fresh.state.member(user).map(|m| &m.scope) {
+            Some(Scope::Selected(ids)) if !adding => ids.clone(),
+            _ => Vec::new(),
+        };
+        let (grant, ck_commits) = self.seal_for(fresh, user, &keys, &scope, &kept)?;
         let body = if adding {
             EntryBody::Add {
                 user,
