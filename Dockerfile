@@ -30,9 +30,11 @@ WORKDIR /src
 COPY --from=skeleton /src ./
 RUN cargo build --release --locked -p halo-server --bin halo-server
 # Then the real sources. COPY keeps the files' own times, which can be older
-# than the stub builds, so touch the server crates to force their rebuild.
+# than the stub builds, so touch every crate to force a rebuild of the ones
+# the server links (cargo rebuilds only those). Naming them one by one let a
+# newly linked crate keep its empty stub.
 COPY crates ./crates
-RUN find crates/server crates/server-api crates/server-auth -type f -exec touch {} + \
+RUN find crates -type f -exec touch {} + \
     && cargo build --release --locked -p halo-server --bin halo-server \
     && cp target/release/halo-server /usr/local/bin/halo-server
 
