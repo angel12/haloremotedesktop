@@ -175,6 +175,9 @@ fn rect_of(r: &InclusiveRectangle) -> Rect {
     )
 }
 
+/// Server PDUs read ahead of the worker before the reader waits.
+const FRAME_BACKLOG: usize = 32;
+
 enum Msg {
     Frame(Action, Vec<u8>),
     ReadFailed(RdpError),
@@ -282,17 +285,24 @@ impl Connected {
         });
         let cookie = Arc::new(std::sync::Mutex::new(None));
 
-        let frames = inbox.clone();
+        // The server's PDUs wait for room instead of failing the inbox: a large
+        // desktop's first paint is hundreds of them at once, and the worker never
+        // waits on the reader, so waiting here can't stall it. TCP slows the server.
+        let (frames, mut net) = tokio::sync::mpsc::channel(FRAME_BACKLOG);
         let reader = tokio::spawn(async move {
             loop {
                 match read.read_pdu().await {
                     Ok((action, frame)) => {
-                        if frames.send(Msg::Frame(action, frame.to_vec())).is_err() {
+                        if frames
+                            .send(Msg::Frame(action, frame.to_vec()))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
                     Err(e) => {
-                        let _ = frames.send(Msg::ReadFailed(RdpError::from(e)));
+                        let _ = frames.send(Msg::ReadFailed(RdpError::from(e))).await;
                         return;
                     }
                 }
@@ -374,7 +384,14 @@ impl Connected {
             .name("halo-rdp-session".into())
             .spawn(move || {
                 let _writer_guard = writer_guard;
-                while let Some(msg) = runtime.block_on(messages.recv()) {
+                // Commands first, so Close and input aren't stuck behind a paint.
+                while let Some(msg) = runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        msg = messages.recv() => msg,
+                        frame = net.recv() => frame,
+                    }
+                }) {
                     if !worker.handle(msg) {
                         break;
                     }

@@ -12,6 +12,9 @@
 //! The one after (3392) rotates the certificate: each connection to it gives
 //! the server a new one for later connections, so UI tests can see Halo's
 //! "Certificate Changed" prompt. It answers `rotated` and closes.
+//!
+//! It prints a line to stderr as each connection opens and ends (with the
+//! error, if any), so a dropped session in a UI test shows who hung up.
 
 use halo_rdp_testserver::{Security, TestRdpConfig, TestRdpServer};
 use std::sync::Arc;
@@ -21,7 +24,10 @@ use tokio::net::TcpListener;
 #[tokio::main]
 async fn main() {
     let mut port: u16 = 3390;
-    let mut config = TestRdpConfig::default();
+    let mut config = TestRdpConfig {
+        trace: true,
+        ..TestRdpConfig::default()
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
