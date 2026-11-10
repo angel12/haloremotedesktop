@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use common::{
@@ -83,6 +84,7 @@ async fn a_dropped_stream_falls_back_to_polling_then_reconnects() {
     let sb = start(phone, &ob);
     sb.add_vault(vault, b.clone());
     eventually("stream ready", || sb.state() == SyncState::Synced).await;
+    eventually("told it is ready", || ob.ready.load(Ordering::SeqCst) == 1).await;
 
     proxy.cut_streams();
     eventually("offline", || {
@@ -102,6 +104,12 @@ async fn a_dropped_stream_falls_back_to_polling_then_reconnects() {
 
     proxy.allow_streams();
     eventually("reconnected", || sb.state() == SyncState::Synced).await;
+    // Events sent while it was down are lost: the observer hears it is
+    // ready again, to catch up.
+    eventually("told it is ready again", || {
+        ob.ready.load(Ordering::SeqCst) == 2
+    })
+    .await;
     a.edit("r2", b"after");
     halo_sync_http::push(&mac, vault, a.as_ref()).await.unwrap();
     eventually("poked again", || b.envelope("r2").is_some()).await;
@@ -207,7 +215,7 @@ async fn a_newer_server_pauses_with_update_required() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_stream_is_dropped_and_reopened() {
     use futures_util::{SinkExt, StreamExt};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tokio_tungstenite::tungstenite::Message;
     // A stream endpoint that accepts the token, says ready, then goes silent.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

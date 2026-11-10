@@ -102,6 +102,13 @@ pub trait SyncObserver: Send + Sync {
     fn vault_event(&self, vault: Uuid, event: VaultEvent) {
         let _ = (vault, event);
     }
+    /// The stream became ready: on the first connect and after every
+    /// reconnect. The server doesn't keep events for a stream that is down,
+    /// so a [`VaultEvent`] sent meanwhile is lost; the driver pulls every
+    /// vault, and this is the observer's cue to catch up on the rest (check
+    /// each shared vault as on [`VaultEvent::MembersChanged`]). The default
+    /// does nothing.
+    fn stream_ready(&self) {}
 }
 
 /// See [`Shared::key_wait`].
@@ -475,8 +482,10 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
                 ready = true;
                 *connected = true;
                 shared.set_server_state(SyncState::Synced);
-                // Catch up on anything missed while disconnected.
+                // Catch up on anything missed while disconnected: the
+                // records here, the member lists and keys in the observer.
                 shared.pull_all();
+                shared.observer.stream_ready();
             }
             StreamEvent::Changed { changed, .. } => shared.poke(changed),
             StreamEvent::VaultGone { vault_gone } => shared.gone(vault_gone),

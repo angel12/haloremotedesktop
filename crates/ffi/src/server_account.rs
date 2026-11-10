@@ -559,6 +559,13 @@ impl SyncObserver for Observer {
             event,
         );
     }
+
+    fn stream_ready(&self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        crate::server_rotation::catch_up_in_background(Arc::new(ServerAccount { shared }));
+    }
 }
 
 impl Shared {
@@ -914,6 +921,20 @@ impl ServerAccount {
 
     pub(crate) fn entry_for_vault(&self, vault: Uuid) -> Option<String> {
         self.shared.entry_for_vault(vault)
+    }
+
+    /// This account's vaults on this device, but those reported gone.
+    pub(crate) fn live_cores(&self) -> Vec<Arc<HaloCore>> {
+        let Ok(registry) = self.shared.registry() else {
+            return Vec::new();
+        };
+        let gone = lock(&self.shared.inner).gone.clone();
+        self.shared
+            .entries()
+            .into_iter()
+            .filter(|e| !gone.contains(&e.id))
+            .filter_map(|e| registry.core(e.id).ok())
+            .collect()
     }
 
     /// True while the vault syncs through a running driver: background work
@@ -1350,6 +1371,23 @@ impl ServerAccount {
     #[cfg(test)]
     pub(crate) fn sign_out_locally_for_tests(&self) {
         self.shared.stop();
+    }
+
+    /// Stops the sync driver and its stream, keeping the session and keys:
+    /// the server's events go nowhere until [`Self::restart_sync_for_tests`].
+    #[cfg(test)]
+    pub(crate) fn stop_sync_for_tests(&self) {
+        let driver = lock(&self.shared.inner).sync.take();
+        if let Some(d) = driver {
+            d.stop();
+        }
+    }
+
+    /// Starts the sync driver again with the same session: its stream connects anew.
+    #[cfg(test)]
+    pub(crate) fn restart_sync_for_tests(&self) {
+        let session = self.shared.session().unwrap();
+        self.shared.start(session).unwrap();
     }
 
     /// Sets up the key pair, or unlocks it when it exists; the private bytes (tests).

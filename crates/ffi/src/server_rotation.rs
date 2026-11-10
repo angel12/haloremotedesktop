@@ -56,7 +56,9 @@
 //!
 //! `members_changed`, `rekeyed` and a `stale_key` push result (or a pull that
 //! finds records under a key generation this device lacks, which is how a
-//! device that was offline for a rotation notices) start a pass on a thread:
+//! device that was offline for a rotation notices) start a pass on a thread,
+//! and so does the stream becoming ready, for every open shared vault (the
+//! server doesn't keep events for a stream that is down):
 //! fetch and verify the log and grant (pins, checkpoint, commitments), then
 //!
 //! - **a newer key generation:** every record moves to the new keys, with the
@@ -1101,6 +1103,30 @@ pub(crate) fn follow_in_background(account: Arc<ServerAccount>, vault: Uuid, eve
     if !spawn("halo-follow", move || follow(&account, vault)) {
         lock(&queued.follow().queued).remove(&vault);
     }
+}
+
+/// The stream became ready (the first connect or a reconnect). The server
+/// doesn't keep events for a stream that is down, so a `members_changed` or
+/// `rekeyed` sent meanwhile was lost: every shared vault that is open here is
+/// followed as on `members_changed`, which also checks whether a rotation is
+/// due. A locked vault is checked when it opens, and a legacy vault (no
+/// member list yet) has no events to miss. Runs on a thread: the observer
+/// mustn't block.
+pub(crate) fn catch_up_in_background(account: Arc<ServerAccount>) {
+    spawn("halo-catch-up", move || {
+        for core in account.live_cores() {
+            if core.state() != VaultState::Unlocked {
+                continue;
+            }
+            let Some(vault) = core.header_vault_id() else {
+                continue;
+            };
+            let shared = core.stored_trust().is_ok_and(|t| !t.log.is_empty());
+            if shared {
+                follow_in_background(account.clone(), vault, VaultEvent::MembersChanged);
+            }
+        }
+    });
 }
 
 /// Follow passes that waited for the account's key pair run now.

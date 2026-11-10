@@ -488,6 +488,46 @@ fn a_departure_that_arrives_during_a_rotation_check_is_rotated_after_it() {
     );
 }
 
+/// The administrator's removal comes while ada's stream is down, so its
+/// `members_changed` is lost (the server keeps no events for a closed
+/// stream). When her stream is ready again she checks the vault anyway, and
+/// signs the removal and rotates with nothing else to set it off.
+#[test]
+fn a_departure_while_the_stream_is_down_is_rotated_when_it_reconnects() {
+    let t = rotating_trio();
+    t.add(&t.bob, MemberRole::Editor, all()).unwrap();
+    t.add(&t.cy, MemberRole::Viewer, all()).unwrap();
+    t.attach(&t.bob, &t.d_bob, &["db login", "root login"]);
+    let vault = vault_of(&t);
+    // Whatever the adds set going has ended.
+    eventually("ada is idle", || !t.ada.follow().is_rotating(vault));
+    std::thread::sleep(Duration::from_millis(300));
+
+    t.ada.stop_sync_for_tests();
+    t.h.admin(halo_server::admin::remove_member(
+        &t.h.server.state,
+        vault,
+        t.bob.user_id(),
+    ))
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(key_id_on_server(&t), 1, "nothing rotated while offline");
+
+    t.ada.restart_sync_for_tests();
+    eventually("ada signed the removal and rotated", || {
+        key_id_on_server(&t) == 2
+    });
+    wait_rotated(&t, 2);
+    assert_eq!(
+        log_kinds(&t.ada_core),
+        ["genesis", "add", "add", "remove", "rotate"]
+    );
+    assert_eq!(
+        t.d_ada.listener.admin_removed.lock().unwrap().clone(),
+        [(t.entry.id.clone(), vec!["bob".to_owned()])]
+    );
+}
+
 #[test]
 fn narrowing_a_scope_rotates_and_gives_the_narrowed_member_no_new_keys() {
     let t = rotating_trio();

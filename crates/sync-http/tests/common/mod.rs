@@ -352,6 +352,8 @@ pub struct Observer {
     pub vaults: Mutex<Vec<(Uuid, halo_sync_http::SyncState)>>,
     pub gone: Mutex<Vec<Uuid>>,
     pub events: Mutex<Vec<(Uuid, halo_sync_http::VaultEvent)>>,
+    /// How many times the stream became ready.
+    pub ready: std::sync::atomic::AtomicUsize,
 }
 
 impl halo_sync_http::SyncObserver for Observer {
@@ -366,6 +368,9 @@ impl halo_sync_http::SyncObserver for Observer {
     }
     fn vault_event(&self, vault: Uuid, event: halo_sync_http::VaultEvent) {
         self.events.lock().unwrap().push((vault, event));
+    }
+    fn stream_ready(&self) {
+        self.ready.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -400,7 +405,9 @@ pub fn quick() -> halo_sync_http::Timing {
         backoff_initial: Duration::from_millis(100),
         backoff_max: Duration::from_millis(400),
         ready_timeout: Duration::from_secs(5),
-        stream_idle: Duration::from_secs(5),
+        // Longer than the test server's 30 s pings, or an idle stream
+        // would be dropped and reopened over and over.
+        stream_idle: Duration::from_secs(45),
     }
 }
 

@@ -138,7 +138,9 @@ pub(crate) fn quick() -> Timing {
         backoff_initial: Duration::from_millis(100),
         backoff_max: Duration::from_millis(400),
         ready_timeout: Duration::from_secs(5),
-        stream_idle: Duration::from_secs(5),
+        // Longer than the test server's 30 s pings, or an idle stream
+        // would be dropped and reopened over and over.
+        stream_idle: Duration::from_secs(45),
     }
 }
 
