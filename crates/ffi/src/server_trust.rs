@@ -150,6 +150,16 @@ pub(crate) enum PinCheck {
     Changed,
 }
 
+/// What [`PinStore::set_verified`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetVerified {
+    Done,
+    /// This device has no pin for the user.
+    NoPin,
+    /// The user's keys changed since they were pinned.
+    Changed,
+}
+
 #[derive(Serialize, Deserialize)]
 struct PinsFile {
     version: u32,
@@ -323,6 +333,33 @@ impl PinStore {
             .accounts
             .get(&self.account_id)
             .and_then(|pins| pins.get(&user).cloned()))
+    }
+
+    /// Marks a pinned user as verified (or not). Nothing changes for a user
+    /// with no pin, or whose keys changed: they can't be verified, only
+    /// removed and added again.
+    pub(crate) fn set_verified(
+        &self,
+        user: Uuid,
+        verified: bool,
+    ) -> Result<SetVerified, HaloError> {
+        let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.read()?;
+        let Some(pin) = file
+            .accounts
+            .get_mut(&self.account_id)
+            .and_then(|pins| pins.get_mut(&user))
+        else {
+            return Ok(SetVerified::NoPin);
+        };
+        if pin.changed.is_some() {
+            return Ok(SetVerified::Changed);
+        }
+        if pin.verified != verified {
+            pin.verified = verified;
+            self.write(&file)?;
+        }
+        Ok(SetVerified::Done)
     }
 
     /// True when some of `users` have no pin yet, or a pin without a username.
@@ -975,6 +1012,29 @@ mod tests {
         let text = fs::read_to_string(dir.path().join(PINS_FILE)).unwrap();
         assert!(text.contains("\"version\": 1") && text.contains("\"acct\""));
         assert!(!dir.path().join("pins.json.tmp").exists());
+    }
+
+    #[test]
+    fn verified_is_set_only_on_an_unchanged_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PinStore::new(dir.path(), "acct");
+        let a = Uuid::new_v4();
+        assert_eq!(store.set_verified(a, true).unwrap(), SetVerified::NoPin);
+        let seen = BTreeMap::from([(a, keys(1))]);
+        store.observe_all(&seen, &HashMap::new()).unwrap();
+        assert_eq!(store.set_verified(a, true).unwrap(), SetVerified::Done);
+        assert!(store.get(a).unwrap().unwrap().verified);
+        // Seen again, it stays verified; other keys block any further marking.
+        store.observe_all(&seen, &HashMap::new()).unwrap();
+        assert!(store.get(a).unwrap().unwrap().verified);
+        store
+            .observe_all(&BTreeMap::from([(a, keys(9))]), &HashMap::new())
+            .unwrap();
+        assert_eq!(store.set_verified(a, true).unwrap(), SetVerified::Changed);
+        assert_eq!(store.set_verified(a, false).unwrap(), SetVerified::Changed);
+        store.observe_all(&seen, &HashMap::new()).unwrap();
+        assert_eq!(store.set_verified(a, false).unwrap(), SetVerified::Done);
+        assert!(!store.get(a).unwrap().unwrap().verified);
     }
 
     #[test]

@@ -27,14 +27,35 @@ impl Harness {
     }
 
     pub(crate) fn sign_in_form(&self, device: &str) -> ServerSignIn {
+        self.sign_in_form_for(&self.user, device)
+    }
+
+    pub(crate) fn sign_in_form_for(&self, user: &TestUser, device: &str) -> ServerSignIn {
         ServerSignIn {
             url: self.server.url(),
-            username: "ada".into(),
-            password: "password-1".into(),
-            totp: self.server.totp(&self.user),
+            username: user.username.clone(),
+            password: user.password.clone(),
+            totp: self.server.totp(user),
             device_name: device.into(),
             platform: "test".into(),
         }
+    }
+
+    /// Another user of the server.
+    pub(crate) fn add_user(&self, username: &str) -> TestUser {
+        self.rt
+            .block_on(self.server.add_user(username, "password-1"))
+    }
+
+    /// `user` signs in on `device`.
+    pub(crate) fn sign_in_as(&self, user: &TestUser, device: &Device) -> ServerSignedIn {
+        let signed = device
+            .registry
+            .clone()
+            .sign_in_to_server(self.sign_in_form_for(user, &device.name))
+            .unwrap();
+        signed.account.set_listener(Some(device.listener.clone()));
+        signed
     }
 
     pub(crate) fn sign_in(&self, device: &Device) -> ServerSignedIn {

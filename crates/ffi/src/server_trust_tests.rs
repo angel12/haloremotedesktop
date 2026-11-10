@@ -102,7 +102,7 @@ fn two_devices() -> Two {
 }
 
 /// A slice 2 vault: a grant and no log.
-fn create_legacy_vault(h: &Harness, vault: Uuid, owner: Uuid, wrapped_vk: Vec<u8>) {
+pub(crate) fn create_legacy_vault(h: &Harness, vault: Uuid, owner: Uuid, wrapped_vk: Vec<u8>) {
     h.admin(
         h.server
             .state
@@ -117,7 +117,7 @@ fn create_legacy_vault(h: &Harness, vault: Uuid, owner: Uuid, wrapped_vk: Vec<u8
     .unwrap();
 }
 
-fn sealed_vk_for(a: &ServerAccount, vault: Uuid, vk: &VaultKey) -> Vec<u8> {
+pub(crate) fn sealed_vk_for(a: &ServerAccount, vault: Uuid, vk: &VaultKey) -> Vec<u8> {
     let public = a.keys_copy().unwrap().public();
     seal_vault_key(&public, vault, a.user_id(), vk).unwrap()
 }

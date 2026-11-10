@@ -147,6 +147,31 @@ mod tests {
     }
 
     #[test]
+    fn credential_keys_are_handed_out_for_live_keyed_credentials_only() {
+        let (vk, vault) = (VaultKey::generate(), Uuid::new_v4());
+        let mut owner = repo(Store::open_in_memory().unwrap(), full_keys(&vk, 1, vault));
+        let (a, b) = (cred("a"), cred("b"));
+        owner.save_credential(&a, 1).unwrap();
+        owner.save_credential(&b, 1).unwrap();
+        let keys = owner.credential_keys(&[a.id, b.id]).unwrap();
+        assert_eq!(keys[&a.id].as_bytes(), ck_of(&owner, a.id).as_bytes());
+        assert_eq!(keys.len(), 2);
+        assert!(matches!(
+            owner.credential_keys(&[Uuid::new_v4()]),
+            Err(RepoError::Unresealable(_))
+        ));
+        owner.delete_record(b.id, RTYPE_CREDENTIAL, 2).unwrap();
+        assert!(matches!(
+            owner.credential_keys(&[b.id]),
+            Err(RepoError::Unresealable(id)) if id == b.id
+        ));
+        // A holder of one CK can hand out only that one.
+        let cks = HashMap::from([(a.id, ck_of(&owner, a.id))]);
+        let editor = repo(owner.into_store(), VaultKeys::new(vk, 1).with_cks(cks));
+        assert!(editor.credential_keys(&[a.id]).is_ok());
+    }
+
+    #[test]
     fn a_ck_only_edit_keeps_the_ck_and_the_wrapped_frame() {
         let (vk, vault) = (VaultKey::generate(), Uuid::new_v4());
         let mut owner = repo(Store::open_in_memory().unwrap(), full_keys(&vk, 1, vault));

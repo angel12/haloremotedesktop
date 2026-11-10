@@ -1,0 +1,972 @@
+//! Managing a shared vault's members from the app (shared-vault spec §2,
+//! §4.4, §6.1, §6.3, §7): who is in the vault, their role and scope, and the
+//! fingerprints used to check that the keys belong to the people they name.
+//!
+//! [`VaultMembers`] is what the Members screen holds. Every call that reads or
+//! changes the member list first fetches the vault's signed log and grant and
+//! verifies them as opening the vault does ([`ServerAccount::fetch_trust`]:
+//! checkpoint, pins, commitments), so what it shows and signs is never just
+//! the server's word. The members and their keys come from the verified log;
+//! the server's `GET /members` only adds usernames and which members are
+//! *departed* (an administrator cut them off; a Manager's app signs their
+//! `remove` in the next rotation).
+//!
+//! # Changing members
+//!
+//! `add`, `change`, `remove`, `leave` and `set_credential_sharing` sign one
+//! entry on top of the verified head and post it. A `log_conflict` (another
+//! Manager appended first) is retried once from a fresh fetch.
+//!
+//! - **Add** needs the person's keys: from their pin, which a
+//!   [`VaultMembers::search_users`] made, refreshed from the server first. A
+//!   pin whose keys changed refuses ([`ErrorKind::KeyChanged`]); nothing is
+//!   sealed to them.
+//! - **Sealing** comes from the unlocked vault's current keys: the VK always,
+//!   the CAK for scope All once it is no longer derived, and each chosen
+//!   credential's key for a Selected scope (opened from the credential's own
+//!   frame). The entry commits to the credential keys.
+//! - **Rotations** are [`VaultMembers::rotate_vault`]'s job (a hook that the
+//!   rotation task implements). Narrowing a scope and removing a member only
+//!   post the entry (the server marks the rotation due) and then ask the hook;
+//!   leaving the derived CAK (§6.3) must rotate *before* the first Selected or
+//!   None member, so the hook's failure stops that change.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use halo_core_store::{RepoError, VaultKeys};
+use halo_core_vault::{
+    commit_credential_key, fingerprint, seal_cak, seal_credential_key, seal_vault_key, Fingerprint,
+    UserKeyPair, UserPublicKeys, CAK_DERIVED_KEY_ID,
+};
+use halo_server_api::{
+    AppendLogRequest, Blob, ErrorCode, GrantKeys, LeaveRequest, SealedCk, UserOut,
+};
+use halo_vault_log::{
+    CkCommitment, EntryBody, LogEntry, LogState, PublicKeys, Role, Scope, UnsignedEntry,
+};
+use uuid::Uuid;
+
+use crate::error::{ErrorKind, HaloError};
+use crate::halo_core::HaloCore;
+use crate::server_account::{from_client, ServerAccount};
+use crate::server_trust::{now_secs, Fetched, Pin, PinCheck, PinStore, SetVerified};
+
+// --- Swift-facing types ----------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MemberRole {
+    Viewer,
+    Editor,
+    Manager,
+}
+
+/// Which credentials a member can read.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum CredentialScope {
+    All,
+    None,
+    /// Exactly these credentials (ids from `VaultMembers::credentials`).
+    Selected {
+        credential_ids: Vec<String>,
+    },
+}
+
+/// What this device knows about a person's keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum KeyTrust {
+    /// Pinned on first sight, not compared in person yet.
+    New,
+    /// Compared in person or by QR.
+    Verified,
+    /// The keys differ from the ones pinned: blocking.
+    KeyChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FingerprintInfo {
+    /// Six groups of five digits, "12345 67890 ...".
+    pub digits: String,
+    /// What the QR code holds (`halo-fp:<user id>:<hex>`).
+    pub qr_payload: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MemberInfo {
+    pub user_id: String,
+    pub username: String,
+    pub role: MemberRole,
+    pub scope: CredentialScope,
+    pub trust: KeyTrust,
+    pub fingerprint: FingerprintInfo,
+    pub is_me: bool,
+    /// An administrator cut this member off; their removal is pending.
+    pub departed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MembersInfo {
+    pub members: Vec<MemberInfo>,
+    pub my_role: MemberRole,
+    /// The server wants the vault's keys rotated (someone was removed or
+    /// narrowed).
+    pub rotation_due: bool,
+    /// This device is rotating the vault's keys now (always false until the
+    /// rotation task lands).
+    pub rotating: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UserCandidate {
+    pub user_id: String,
+    pub username: String,
+    pub trust: KeyTrust,
+    pub fingerprint: FingerprintInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CredentialChoice {
+    pub id: String,
+    pub name: String,
+}
+
+fn role_out(role: Role) -> MemberRole {
+    match role {
+        Role::Viewer => MemberRole::Viewer,
+        Role::Editor => MemberRole::Editor,
+        Role::Manager => MemberRole::Manager,
+    }
+}
+
+fn role_in(role: MemberRole) -> Role {
+    match role {
+        MemberRole::Viewer => Role::Viewer,
+        MemberRole::Editor => Role::Editor,
+        MemberRole::Manager => Role::Manager,
+    }
+}
+
+fn scope_out(scope: &Scope) -> CredentialScope {
+    match scope {
+        Scope::All => CredentialScope::All,
+        Scope::None => CredentialScope::None,
+        Scope::Selected(ids) => CredentialScope::Selected {
+            credential_ids: ids.iter().map(Uuid::to_string).collect(),
+        },
+    }
+}
+
+/// The log's scope for what the app chose: ids parsed, sorted and de-duplicated
+/// (the log's canonical form).
+fn scope_in(scope: CredentialScope) -> Result<Scope, HaloError> {
+    Ok(match scope {
+        CredentialScope::All => Scope::All,
+        CredentialScope::None => Scope::None,
+        CredentialScope::Selected { credential_ids } => {
+            let mut ids = credential_ids
+                .iter()
+                .map(|id| Uuid::parse_str(id).map_err(|_| HaloError::not_found()))
+                .collect::<Result<Vec<_>, _>>()?;
+            ids.sort();
+            ids.dedup();
+            Scope::Selected(ids)
+        }
+    })
+}
+
+fn parse_user(id: &str) -> Result<Uuid, HaloError> {
+    Uuid::parse_str(id).map_err(|_| HaloError::not_found())
+}
+
+fn fingerprint_info(user: Uuid, keys: &UserPublicKeys) -> FingerprintInfo {
+    let fp: Fingerprint = fingerprint(keys);
+    FingerprintInfo {
+        digits: fp.display(),
+        qr_payload: fp.qr_payload(user),
+    }
+}
+
+fn public_of(keys: &PublicKeys) -> UserPublicKeys {
+    UserPublicKeys {
+        x25519: keys.x25519,
+        ed25519: keys.ed25519,
+    }
+}
+
+fn trust_of(pin: Option<&Pin>) -> KeyTrust {
+    match pin {
+        Some(p) if p.changed.is_some() => KeyTrust::KeyChanged,
+        Some(p) if p.verified => KeyTrust::Verified,
+        _ => KeyTrust::New,
+    }
+}
+
+// --- the object ------------------------------------------------------------------
+
+/// The members screen of one server vault. Get it from
+/// `ServerAccount.vault_members(entry_id)`; the vault must be unlocked for
+/// every call but `my_fingerprint`, `mark_verified`, `verify_qr` and
+/// `search_users`. Calls block on the network and verify the vault's log
+/// first, so they fail like opening the vault does (`KeyChanged`,
+/// `MemberLogMismatch`, `KeysMismatch`, or `ServerUnreachable` offline).
+#[derive(uniffi::Object)]
+pub struct VaultMembers {
+    account: Arc<ServerAccount>,
+    core: Arc<HaloCore>,
+    vault: Uuid,
+    me: UserPublicKeys,
+}
+
+#[uniffi::export]
+impl ServerAccount {
+    /// The members screen of the server vault `entry_id`. Needs the account's
+    /// key pair unlocked.
+    pub fn vault_members(&self, entry_id: String) -> Result<Arc<VaultMembers>, HaloError> {
+        let registry = self.registry()?;
+        if !registry
+            .server_entries(&self.account_id())
+            .iter()
+            .any(|e| e.id == entry_id)
+        {
+            return Err(HaloError::not_found());
+        }
+        let core = registry.core(entry_id)?;
+        let vault = core.header_vault_id().ok_or_else(HaloError::not_found)?;
+        let me = self.keys_copy()?.public();
+        Ok(Arc::new(VaultMembers {
+            account: self.handle(),
+            core,
+            vault,
+            me,
+        }))
+    }
+}
+
+/// A verified view of the vault to build one change from.
+pub(crate) struct Fresh {
+    state: LogState,
+    /// The unlocked vault's keys.
+    keys: VaultKeys,
+    me: UserKeyPair,
+    pins: PinStore,
+}
+
+/// Why [`VaultMembers::rotate_vault`] is asked to rotate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RotationReason {
+    /// §6.3: the CAK is still the derived one and the next change gives
+    /// someone Selected or None. Must finish *before* that change.
+    DerivedCak,
+    /// A member's scope was just narrowed (the server set `rotation_due`).
+    Narrowed,
+    /// A member was just removed (the server set `rotation_due`).
+    Removed,
+}
+
+/// What to post for a change.
+#[derive(Clone)]
+pub(crate) enum Posting {
+    Append(AppendLogRequest),
+    Leave(LeaveRequest),
+}
+
+/// One attempt of a change, built from a fresh, verified vault.
+pub(crate) enum Step {
+    /// Post this, then ask for the rotation if there is a reason.
+    Post(Posting, Option<RotationReason>),
+    /// The vault already is as asked.
+    Nothing,
+    /// Something changed under us (a rotation ran): build again from a fresh fetch.
+    Again,
+}
+
+fn sign(me: &UserKeyPair, unsigned: UnsignedEntry) -> Result<LogEntry, HaloError> {
+    let failed = |e| HaloError::invalid(&format!("Couldn't sign the member list entry: {e}"));
+    let message = unsigned.signing_message().map_err(failed)?;
+    unsigned.into_signed(me.sign(&message)).map_err(failed)
+}
+
+fn only_manager(state: &LogState, user: Uuid) -> bool {
+    state.is_manager(user)
+        && state
+            .members
+            .iter()
+            .all(|(id, m)| *id == user || m.role != Role::Manager)
+}
+
+fn stale() -> HaloError {
+    HaloError::new(
+        ErrorKind::Invalid,
+        "The vault's keys changed meanwhile. Try again.",
+        true,
+    )
+}
+
+impl VaultMembers {
+    /// Fetches and verifies the log and grant, caches them, and pairs them
+    /// with the unlocked vault's keys.
+    fn refresh(&self) -> Result<Fresh, HaloError> {
+        let keys = self
+            .core
+            .with_unlocked(|repo, _, _, _| Ok(repo.keys().clone()))?;
+        let me = self.account.keys_copy()?;
+        let stored = self.core.stored_trust()?;
+        let Fetched { verified, cache } =
+            self.account
+                .fetch_trust(self.vault, &stored, Some(&self.core), &me)?;
+        self.core.save_trust_cache(&cache, self.account.user_id())?;
+        if keys.key_id != verified.state.key_id {
+            return Err(stale());
+        }
+        Ok(Fresh {
+            state: verified.state,
+            keys,
+            me,
+            pins: self.account.pins()?,
+        })
+    }
+
+    fn my_id(&self) -> Uuid {
+        self.account.user_id()
+    }
+
+    fn require_manager(&self, fresh: &Fresh) -> Result<(), HaloError> {
+        if fresh.state.is_manager(self.my_id()) {
+            Ok(())
+        } else {
+            Err(HaloError::not_allowed("Only a Manager can do that."))
+        }
+    }
+
+    /// The rotation hook (rotation task). Called with the reason a rotation
+    /// is wanted.
+    ///
+    /// - `DerivedCak` runs *before* a change and must leave the vault with a
+    ///   random CAK, or fail: the change then isn't made.
+    /// - `Narrowed` and `Removed` run after the entry is posted, when the
+    ///   server already has `rotation_due`; the caller ignores an error (the
+    ///   rotation is retried at the next open).
+    ///
+    /// Until rotation lands it refuses the first and does nothing for the
+    /// others.
+    pub(crate) fn rotate_vault(&self, reason: RotationReason) -> Result<(), HaloError> {
+        match reason {
+            RotationReason::DerivedCak => Err(HaloError::new(
+                ErrorKind::Unexpected,
+                "Key rotation isn't available yet, so this vault can't be shared with limited access.",
+                false,
+            )),
+            RotationReason::Narrowed | RotationReason::Removed => Ok(()),
+        }
+    }
+
+    /// Builds a change from a fresh, verified vault and posts it. A
+    /// `log_conflict` is retried once, and so is a rotation that ran first
+    /// ([`Step::Again`]), each from a fresh fetch. Returns whether an entry
+    /// was posted.
+    pub(crate) fn mutate(
+        &self,
+        build: impl Fn(&Fresh) -> Result<Step, HaloError>,
+    ) -> Result<bool, HaloError> {
+        let (mut conflicts, mut again) = (0, 0);
+        loop {
+            let fresh = self.refresh()?;
+            match build(&fresh)? {
+                Step::Nothing => return Ok(false),
+                Step::Again => {
+                    again += 1;
+                    if again > 1 {
+                        return Err(stale());
+                    }
+                }
+                Step::Post(posting, then) => {
+                    if self.post(&posting)? {
+                        if let Some(reason) = then {
+                            // Posted: a rotation failing now is retried at the next open.
+                            let _ = self.rotate_vault(reason);
+                        }
+                        return Ok(true);
+                    }
+                    conflicts += 1;
+                    if conflicts > 1 {
+                        return Err(HaloError::new(
+                            ErrorKind::Unexpected,
+                            "The member list keeps changing. Try again.",
+                            true,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Posts; false on `log_conflict`.
+    fn post(&self, posting: &Posting) -> Result<bool, HaloError> {
+        let vault = self.vault;
+        let sent = self.account.call_raw(|api, access| {
+            let posting = posting.clone();
+            async move {
+                match posting {
+                    Posting::Append(r) => api.append_log(&access, vault, &r).await.map(|_| ()),
+                    Posting::Leave(r) => api.leave(&access, vault, &r).await,
+                }
+            }
+        })?;
+        match sent {
+            Ok(()) => Ok(true),
+            Err(e) if e.code() == Some(ErrorCode::LogConflict) => Ok(false),
+            Err(e) => Err(from_client(e, &self.account.host())),
+        }
+    }
+
+    /// The keys to seal to `user` for an add: their pin, refreshed from a
+    /// search by the name the pin holds. A changed pin refuses.
+    fn candidate_keys(&self, pins: &PinStore, user: Uuid) -> Result<PublicKeys, HaloError> {
+        let pin = pins
+            .get(user)?
+            .ok_or_else(|| HaloError::invalid("Look this person up first."))?;
+        if let Some(name) = pin.username.clone() {
+            let found = self
+                .account
+                .call(|api, access| {
+                    let name = name.clone();
+                    async move { api.users(&access, &name).await }
+                })?
+                .users
+                .into_iter()
+                .find(|u| u.id == user);
+            // Not found (disabled, or beyond the first results): the pin
+            // stands, and the server checks the keys against its own.
+            if let Some(u) = found {
+                self.observe(&[u])?;
+            }
+        }
+        let pin = pins
+            .get(user)?
+            .ok_or_else(|| HaloError::invalid("Look this person up first."))?;
+        if pin.changed.is_some() {
+            return Err(HaloError::key_changed(
+                pin.username.as_deref().unwrap_or("This person"),
+            ));
+        }
+        Ok(PublicKeys {
+            x25519: pin
+                .x25519
+                .as_bytes()
+                .try_into()
+                .map_err(|_| HaloError::not_found())?,
+            ed25519: pin
+                .ed25519
+                .as_bytes()
+                .try_into()
+                .map_err(|_| HaloError::not_found())?,
+        })
+    }
+
+    /// Pins (or compares) search results, and returns each result's check.
+    fn observe(&self, users: &[UserOut]) -> Result<BTreeMap<Uuid, PinCheck>, HaloError> {
+        let mut seen = BTreeMap::new();
+        let mut names = HashMap::new();
+        for u in users {
+            let Ok(keys) = UserPublicKeys::from_slices(
+                u.public_x25519.as_bytes(),
+                u.public_ed25519.as_bytes(),
+            ) else {
+                continue;
+            };
+            seen.insert(
+                u.id,
+                PublicKeys {
+                    x25519: keys.x25519,
+                    ed25519: keys.ed25519,
+                },
+            );
+            names.insert(u.id, u.username.clone());
+        }
+        self.account.pins()?.observe_all(&seen, &names)
+    }
+
+    /// The sealed keys and credential-key commitments for `user` (with
+    /// `keys`) holding `scope`, from the unlocked vault's current keys.
+    fn seal_for(
+        &self,
+        fresh: &Fresh,
+        user: Uuid,
+        keys: &PublicKeys,
+        scope: &Scope,
+    ) -> Result<(GrantKeys, Vec<CkCommitment>), HaloError> {
+        let to = public_of(keys);
+        let vault = self.vault;
+        let wrapped_vk =
+            seal_vault_key(&to, vault, user, &fresh.keys.vk).map_err(HaloError::from_vault)?;
+        let mut grant = GrantKeys {
+            user_id: user,
+            wrapped_vk: Blob(wrapped_vk),
+            wrapped_cak: None,
+            wrapped_cks: Vec::new(),
+        };
+        let mut commits = Vec::new();
+        match scope {
+            Scope::All => {
+                if fresh.state.cak_key_id != CAK_DERIVED_KEY_ID {
+                    let (_, cak) = fresh
+                        .keys
+                        .cak
+                        .as_ref()
+                        .filter(|(id, _)| *id == fresh.state.cak_key_id)
+                        .ok_or_else(stale)?;
+                    let sealed = seal_cak(&to, vault, user, cak).map_err(HaloError::from_vault)?;
+                    grant.wrapped_cak = Some(Blob(sealed));
+                }
+            }
+            Scope::None => {}
+            Scope::Selected(ids) => {
+                let cks = self.core.with_unlocked(|repo, _, _, _| {
+                    repo.credential_keys(ids).map_err(|e| match e {
+                        RepoError::Unresealable(_) => HaloError::invalid(
+                            "One of those credentials can't be shared. Pick from the vault's credentials.",
+                        ),
+                        other => HaloError::from_repo(other),
+                    })
+                })?;
+                for id in ids {
+                    let ck = &cks[id];
+                    let sealed = seal_credential_key(&to, vault, user, *id, ck)
+                        .map_err(HaloError::from_vault)?;
+                    grant.wrapped_cks.push(SealedCk {
+                        credential_id: *id,
+                        sealed: Blob(sealed),
+                    });
+                    commits.push(CkCommitment {
+                        credential_id: *id,
+                        commitment: commit_credential_key(ck, vault, *id),
+                    });
+                }
+            }
+        }
+        Ok((grant, commits))
+    }
+
+    /// An `add` (`adding`) or a `change` of `user` to `role` and `scope`,
+    /// with the keys that scope needs sealed to `keys`.
+    fn grant_step(
+        &self,
+        fresh: &Fresh,
+        user: Uuid,
+        keys: PublicKeys,
+        role: Role,
+        scope: Scope,
+        adding: bool,
+    ) -> Result<Step, HaloError> {
+        // A Manager always holds every credential.
+        let scope = if role == Role::Manager {
+            Scope::All
+        } else {
+            scope
+        };
+        if fresh.state.cak_key_id == CAK_DERIVED_KEY_ID && scope != Scope::All {
+            // §6.3: everyone with the VK can derive this CAK.
+            self.rotate_vault(RotationReason::DerivedCak)?;
+            return Ok(Step::Again);
+        }
+        let narrowed = !adding
+            && fresh
+                .state
+                .member(user)
+                .is_some_and(|m| m.scope.narrowed_by(&scope));
+        let (grant, ck_commits) = self.seal_for(fresh, user, &keys, &scope)?;
+        let body = if adding {
+            EntryBody::Add {
+                user,
+                keys,
+                role,
+                scope,
+                ck_commits,
+            }
+        } else {
+            EntryBody::Change {
+                user,
+                role,
+                scope,
+                ck_commits,
+            }
+        };
+        let entry = sign(
+            &fresh.me,
+            fresh.state.next_entry(self.my_id(), now_secs(), body),
+        )?;
+        Ok(Step::Post(
+            Posting::Append(AppendLogRequest {
+                entry: Blob(entry.to_bytes().to_vec()),
+                grant: Some(grant),
+            }),
+            narrowed.then_some(RotationReason::Narrowed),
+        ))
+    }
+
+    pub(crate) fn change_step(
+        &self,
+        fresh: &Fresh,
+        user: Uuid,
+        role: Role,
+        scope: &Scope,
+    ) -> Result<Step, HaloError> {
+        self.require_manager(fresh)?;
+        let member = fresh.state.member(user).ok_or_else(HaloError::not_found)?;
+        if let Some(pin) = fresh.pins.get(user)? {
+            if pin.changed.is_some() {
+                return Err(HaloError::key_changed(
+                    pin.username.as_deref().unwrap_or("This person"),
+                ));
+            }
+        }
+        if role != Role::Manager && only_manager(&fresh.state, user) {
+            return Err(HaloError::last_manager());
+        }
+        let wanted = if role == Role::Manager {
+            &Scope::All
+        } else {
+            scope
+        };
+        if member.role == role && member.scope == *wanted {
+            return Ok(Step::Nothing);
+        }
+        self.grant_step(fresh, user, member.keys, role, wanted.clone(), false)
+    }
+
+    fn change_to(&self, user: Uuid, role: Role, scope: &Scope) -> Result<bool, HaloError> {
+        self.mutate(|fresh| self.change_step(fresh, user, role, scope))
+    }
+}
+
+#[uniffi::export]
+impl VaultMembers {
+    /// The vault's members with their trust state, as verified now.
+    pub fn list(&self) -> Result<MembersInfo, HaloError> {
+        let fresh = self.refresh()?;
+        let vault = self.vault;
+        let listed = self
+            .account
+            .call(|api, access| async move { api.members(&access, vault).await })?;
+        let names: HashMap<Uuid, (String, bool)> = listed
+            .members
+            .into_iter()
+            .map(|m| (m.user_id, (m.username, m.admin_removed)))
+            .collect();
+        let me = self.my_id();
+        let mut members = Vec::new();
+        for (id, member) in &fresh.state.members {
+            let pin = fresh.pins.get(*id)?;
+            let (served, departed) = names.get(id).cloned().unwrap_or_default();
+            let username = if served.is_empty() {
+                pin.as_ref()
+                    .and_then(|p| p.username.clone())
+                    .unwrap_or_default()
+            } else {
+                served
+            };
+            members.push(MemberInfo {
+                user_id: id.to_string(),
+                username,
+                role: role_out(member.role),
+                scope: scope_out(&member.scope),
+                trust: if *id == me {
+                    KeyTrust::Verified
+                } else {
+                    trust_of(pin.as_ref())
+                },
+                fingerprint: fingerprint_info(*id, &public_of(&member.keys)),
+                is_me: *id == me,
+                departed,
+            });
+        }
+        members.sort_by(|a, b| {
+            a.username
+                .to_lowercase()
+                .cmp(&b.username.to_lowercase())
+                .then(a.user_id.cmp(&b.user_id))
+        });
+        let my_role = fresh
+            .state
+            .member(me)
+            .map(|m| role_out(m.role))
+            .ok_or_else(HaloError::log_mismatch)?;
+        Ok(MembersInfo {
+            members,
+            my_role,
+            rotation_due: listed.rotation_due,
+            rotating: false,
+        })
+    }
+
+    /// Users whose names start with `query` (not you), pinned on first sight.
+    /// A person whose keys differ from their pin shows as `KeyChanged`.
+    pub fn search_users(&self, query: String) -> Result<Vec<UserCandidate>, HaloError> {
+        let query = query.trim().to_owned();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let found = self
+            .account
+            .call(|api, access| {
+                let query = query.clone();
+                async move { api.users(&access, &query).await }
+            })?
+            .users;
+        let users: Vec<UserOut> = found.into_iter().filter(|u| u.id != self.my_id()).collect();
+        let checks = self.observe(&users)?;
+        let pins = self.account.pins()?;
+        let mut out = Vec::new();
+        for u in users {
+            let Some(check) = checks.get(&u.id) else {
+                continue;
+            };
+            let Ok(keys) = UserPublicKeys::from_slices(
+                u.public_x25519.as_bytes(),
+                u.public_ed25519.as_bytes(),
+            ) else {
+                continue;
+            };
+            let trust = match check {
+                PinCheck::Changed => KeyTrust::KeyChanged,
+                PinCheck::New => KeyTrust::New,
+                PinCheck::Match => trust_of(pins.get(u.id)?.as_ref()),
+            };
+            out.push(UserCandidate {
+                user_id: u.id.to_string(),
+                username: u.username,
+                trust,
+                fingerprint: fingerprint_info(u.id, &keys),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Adds `user_id` (look them up with `search_users` first) as `role` with
+    /// `scope`, sealing the keys that scope needs. A Manager always gets scope
+    /// All. `KeyChanged` refuses a person whose keys changed;
+    /// `NotAllowed` is for non-Managers.
+    pub fn add(
+        &self,
+        user_id: String,
+        role: MemberRole,
+        scope: CredentialScope,
+    ) -> Result<(), HaloError> {
+        let user = parse_user(&user_id)?;
+        let (role, scope) = (role_in(role), scope_in(scope)?);
+        self.mutate(|fresh| {
+            self.require_manager(fresh)?;
+            if fresh.state.member(user).is_some() {
+                return Err(HaloError::invalid("That person is already a member."));
+            }
+            let keys = self.candidate_keys(&fresh.pins, user)?;
+            self.grant_step(fresh, user, keys, role, scope.clone(), true)
+        })?;
+        Ok(())
+    }
+
+    /// Changes a member's role and scope. Narrowing the scope cuts access at
+    /// once and asks for a key rotation. Demoting the only Manager is
+    /// `LastManager`.
+    pub fn change(
+        &self,
+        user_id: String,
+        role: MemberRole,
+        scope: CredentialScope,
+    ) -> Result<(), HaloError> {
+        let user = parse_user(&user_id)?;
+        self.change_to(user, role_in(role), &scope_in(scope)?)?;
+        Ok(())
+    }
+
+    /// Removes a member and asks for a key rotation.
+    pub fn remove(&self, user_id: String) -> Result<(), HaloError> {
+        let user = parse_user(&user_id)?;
+        if user == self.my_id() {
+            return Err(HaloError::invalid("Use Leave Vault to remove yourself."));
+        }
+        self.mutate(|fresh| {
+            self.require_manager(fresh)?;
+            if fresh.state.member(user).is_none() {
+                return Err(HaloError::not_found());
+            }
+            let entry = sign(
+                &fresh.me,
+                fresh
+                    .state
+                    .next_entry(self.my_id(), now_secs(), EntryBody::Remove { user }),
+            )?;
+            Ok(Step::Post(
+                Posting::Append(AppendLogRequest {
+                    entry: Blob(entry.to_bytes().to_vec()),
+                    grant: None,
+                }),
+                Some(RotationReason::Removed),
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Leaves the vault (signs your own removal). The only Manager can't
+    /// (`LastManager`). The server then tells this device the vault is gone.
+    pub fn leave(&self) -> Result<(), HaloError> {
+        let me = self.my_id();
+        self.mutate(|fresh| {
+            if only_manager(&fresh.state, me) {
+                return Err(HaloError::last_manager());
+            }
+            let entry = sign(
+                &fresh.me,
+                fresh
+                    .state
+                    .next_entry(me, now_secs(), EntryBody::Remove { user: me }),
+            )?;
+            Ok(Step::Post(
+                Posting::Leave(LeaveRequest {
+                    entry: Blob(entry.to_bytes().to_vec()),
+                }),
+                None,
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Your own fingerprint, for the other person to compare.
+    pub fn my_fingerprint(&self) -> FingerprintInfo {
+        fingerprint_info(self.my_id(), &self.me)
+    }
+
+    /// Marks a person's pinned key as compared in person. `KeyChanged` if
+    /// their key changed; `NotFound` if this device has no pin for them.
+    pub fn mark_verified(&self, user_id: String) -> Result<(), HaloError> {
+        let user = parse_user(&user_id)?;
+        let pins = self.account.pins()?;
+        match pins.set_verified(user, true)? {
+            SetVerified::Done => Ok(()),
+            SetVerified::NoPin => Err(HaloError::not_found()),
+            SetVerified::Changed => Err(HaloError::key_changed(
+                pins.get(user)?
+                    .and_then(|p| p.username)
+                    .as_deref()
+                    .unwrap_or("This person"),
+            )),
+        }
+    }
+
+    /// A scanned QR code: true (and the person is marked verified) when it
+    /// matches the key pinned for them, false when it doesn't or they have
+    /// no unchanged pin. `Invalid` when it isn't a Halo fingerprint code.
+    pub fn verify_qr(&self, payload: String) -> Result<bool, HaloError> {
+        let (user, scanned) = Fingerprint::parse_qr(payload.trim())
+            .ok_or_else(|| HaloError::invalid("That isn't a Halo fingerprint code."))?;
+        let pins = self.account.pins()?;
+        let Some(pin) = pins.get(user)? else {
+            return Ok(false);
+        };
+        let Ok(pinned) = UserPublicKeys::from_slices(pin.x25519.as_bytes(), pin.ed25519.as_bytes())
+        else {
+            return Ok(false);
+        };
+        if fingerprint(&pinned) != scanned {
+            return Ok(false);
+        }
+        Ok(pins.set_verified(user, true)? == SetVerified::Done)
+    }
+
+    /// The vault's credentials by name, for the scope picker.
+    pub fn credentials(&self) -> Result<Vec<CredentialChoice>, HaloError> {
+        self.core.with_unlocked(|_, _, credentials, _| {
+            let mut out: Vec<CredentialChoice> = credentials
+                .values()
+                .map(|c| CredentialChoice {
+                    id: c.id.to_string(),
+                    name: c.name.clone(),
+                })
+                .collect();
+            out.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then(a.id.cmp(&b.id))
+            });
+            Ok(out)
+        })
+    }
+
+    /// The members with a Selected scope that holds the credential.
+    pub fn credential_sharing(&self, credential_id: String) -> Result<Vec<String>, HaloError> {
+        let id = Uuid::parse_str(&credential_id).map_err(|_| HaloError::not_found())?;
+        let fresh = self.refresh()?;
+        Ok(fresh
+            .state
+            .members
+            .iter()
+            .filter(|(_, m)| matches!(&m.scope, Scope::Selected(ids) if ids.contains(&id)))
+            .map(|(user, _)| user.to_string())
+            .collect())
+    }
+
+    /// Makes `user_ids` the members with a Selected (or no) scope who hold
+    /// the credential, posting one `change` entry per member affected: those
+    /// added get its key, those dropped lose it (a narrowing, so a rotation
+    /// follows). Members who read every credential always hold it and are
+    /// left alone; anyone else listed must be a member.
+    pub fn set_credential_sharing(
+        &self,
+        credential_id: String,
+        user_ids: Vec<String>,
+    ) -> Result<(), HaloError> {
+        let id = Uuid::parse_str(&credential_id).map_err(|_| HaloError::not_found())?;
+        let wanted = user_ids
+            .iter()
+            .map(|u| parse_user(u))
+            .collect::<Result<Vec<_>, _>>()?;
+        let fresh = self.refresh()?;
+        self.require_manager(&fresh)?;
+        self.core.with_unlocked(|repo, _, _, _| {
+            repo.credential_keys(&[id])
+                .map(|_| ())
+                .map_err(|_| HaloError::not_found())
+        })?;
+        if let Some(stranger) = wanted.iter().find(|u| fresh.state.member(**u).is_none()) {
+            return Err(HaloError::invalid(&format!(
+                "{stranger} isn't a member of this vault."
+            )));
+        }
+        let limited: Vec<(Uuid, Role)> = fresh
+            .state
+            .members
+            .iter()
+            .filter(|(_, m)| !matches!(m.scope, Scope::All))
+            .map(|(u, m)| (*u, m.role))
+            .collect();
+        for (user, role) in limited {
+            let hold = wanted.contains(&user);
+            self.mutate(|fresh| {
+                let Some(member) = fresh.state.member(user) else {
+                    return Ok(Step::Nothing);
+                };
+                let mut ids = match &member.scope {
+                    Scope::Selected(ids) => ids.clone(),
+                    Scope::None | Scope::All => Vec::new(),
+                };
+                if hold == ids.contains(&id) || matches!(member.scope, Scope::All) {
+                    return Ok(Step::Nothing);
+                }
+                if hold {
+                    ids.push(id);
+                    ids.sort();
+                } else {
+                    ids.retain(|c| *c != id);
+                }
+                let scope = if ids.is_empty() {
+                    Scope::None
+                } else {
+                    Scope::Selected(ids)
+                };
+                self.change_step(fresh, user, role, &scope)
+            })?;
+        }
+        Ok(())
+    }
+}

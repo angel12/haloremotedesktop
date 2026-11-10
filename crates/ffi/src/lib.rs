@@ -20,6 +20,9 @@ mod registry;
 mod server_account;
 #[cfg(test)]
 mod server_e2e;
+mod server_members;
+#[cfg(test)]
+mod server_members_tests;
 mod server_move;
 #[cfg(test)]
 mod server_testing;
@@ -55,6 +58,10 @@ pub use registry::{BackupAdd, VaultEntry, VaultKind, VaultRegistry};
 pub use server_account::{
     server_invite_info, KeyPairSetup, ServerAccount, ServerAccountInfo, ServerAccountListener,
     ServerInvite, ServerSignIn, ServerSignedIn, ServerStatus, ServerVaultInfo,
+};
+pub use server_members::{
+    CredentialChoice, CredentialScope, FingerprintInfo, KeyTrust, MemberInfo, MemberRole,
+    MembersInfo, UserCandidate, VaultMembers,
 };
 pub use server_move::ServerMoveProgress;
 pub use session::{

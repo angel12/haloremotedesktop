@@ -657,6 +657,22 @@ impl Repository {
         })
     }
 
+    /// The Credential Key of each live keyed credential in `ids`, to seal to a
+    /// member with a Selected scope and to commit to in the log. Each is
+    /// opened as when reading the credential: with our CAK, or the CK we were
+    /// granted. A credential that is missing, deleted, in the old unkeyed
+    /// format or unreadable with our keys is [`RepoError::Unresealable`].
+    pub fn credential_keys(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, VaultKey>, RepoError> {
+        let mut out = HashMap::new();
+        for id in ids {
+            let held = self
+                .stored_credential_key(*id)
+                .ok_or(RepoError::Unresealable(*id))?;
+            out.insert(*id, held.ck);
+        }
+        Ok(out)
+    }
+
     /// Opens a keyed frame's CK: with our CAK when its id matches the frame's,
     /// else with the CK we were granted for this credential.
     pub(crate) fn credential_key(

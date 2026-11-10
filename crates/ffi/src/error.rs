@@ -52,6 +52,12 @@ pub enum ErrorKind {
     /// The keys the server holds for this member don't match the commitments
     /// in the vault's signed member list. The vault does not open.
     KeysMismatch,
+    /// The change would leave the vault without a Manager (removing, demoting
+    /// or leaving as the only one). Make someone else a Manager first.
+    LastManager,
+    /// This member's role doesn't allow that (the server or the vault's
+    /// access rules refused it).
+    NotAllowed,
 }
 
 /// The only error type that crosses into Swift. `message` is user-presentable.
@@ -113,6 +119,18 @@ impl HaloError {
             "This vault's keys don't match its signed member list.",
             false,
         )
+    }
+
+    pub(crate) fn last_manager() -> Self {
+        Self::new(
+            ErrorKind::LastManager,
+            "A vault needs at least one Manager. Make someone else a Manager first.",
+            false,
+        )
+    }
+
+    pub(crate) fn not_allowed(message: &str) -> Self {
+        Self::new(ErrorKind::NotAllowed, message, false)
     }
 
     pub(crate) fn in_use(message: String) -> Self {

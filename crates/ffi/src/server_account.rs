@@ -367,9 +367,29 @@ pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
             ErrorCode::WeakPassword | ErrorCode::BadRequest => {
                 HaloError::new(K::Invalid, error.message, false)
             }
-            ErrorCode::NotFound | ErrorCode::InviteInvalid => {
+            ErrorCode::NotFound | ErrorCode::InviteInvalid | ErrorCode::NotAMember => {
                 HaloError::new(K::NotFound, error.message, false)
             }
+            ErrorCode::Forbidden => {
+                HaloError::not_allowed("Your role in this vault doesn't allow that.")
+            }
+            ErrorCode::LastManager => HaloError::last_manager(),
+            ErrorCode::RotationRequired => HaloError::new(
+                K::Invalid,
+                "This vault's keys must be rotated before that change.",
+                false,
+            ),
+            ErrorCode::LogConflict => HaloError::new(
+                K::Unexpected,
+                "The vault's member list changed meanwhile. Try again.",
+                true,
+            ),
+            // The server's keys for the person differ from the ones signed.
+            ErrorCode::KeyMismatch => HaloError::new(
+                K::KeyChanged,
+                "That person's key differs from the one the server holds. Look them up again.",
+                false,
+            ),
             _ => HaloError::new(K::Unexpected, error.message, true),
         },
     }
@@ -755,6 +775,13 @@ impl ServerAccount {
 
     pub(crate) fn account_id(&self) -> String {
         self.shared.account_id()
+    }
+
+    /// Another handle on the same account, for objects that outlive a call.
+    pub(crate) fn handle(&self) -> Arc<ServerAccount> {
+        Arc::new(ServerAccount {
+            shared: self.shared.clone(),
+        })
     }
 
     /// Stops syncing a vault that is about to be removed or locked for good.
