@@ -428,6 +428,54 @@ fn a_deleted_credential_stays_in_a_selected_scope_and_later_changes_still_work()
     );
 }
 
+/// A Manager's device that hasn't pulled a credential yet must not mistake it
+/// for a deleted one: editing a member's scope there keeps the credential's
+/// real key, so the member can still read it.
+#[test]
+fn a_device_that_has_not_pulled_a_shared_credential_keeps_its_key() {
+    let t = trio();
+    t.add(&t.cy, MemberRole::Editor, selected(&[&t.root]))
+        .unwrap();
+    // Ada's phone holds the vault, then stops syncing it (stale).
+    let phone = Device::new("Ada's iPhone");
+    let ada2 = t.h.sign_in_as(&t.h.user, &phone).account;
+    ada2.unlock_key_pair("pw".into()).unwrap();
+    let phone_entry = ada2.attach_vault(t.entry.id.clone()).unwrap();
+    let phone_core = phone.registry.core(phone_entry.id.clone()).unwrap();
+    eventually("the phone has everything", || {
+        credential_names(&phone_core) == ["db login", "root login"]
+    });
+    let vault = phone_core.header_vault_id().unwrap();
+    ada2.with_driver(|d| d.remove_vault(vault)).unwrap();
+
+    // On the Mac ada adds a credential and shares it with cy.
+    let web = add_credential(&t.ada_core, "web login");
+    eventually("the credential reached the server", || {
+        t.ada_core.clone().sync().status().unwrap().pending == 0
+    });
+    t.m.set_credential_sharing(web.clone(), vec![Trio::id(&t.cy)])
+        .unwrap();
+    assert_eq!(
+        credential_names(&phone_core),
+        ["db login", "root login"],
+        "the phone hasn't pulled it"
+    );
+
+    // On the phone ada shares another credential with cy.
+    let m2 = ada2.vault_members(phone_entry.id.clone()).unwrap();
+    m2.set_credential_sharing(t.db.clone(), vec![Trio::id(&t.cy)])
+        .unwrap();
+    let mut held = [t.root.clone(), t.db.clone(), web.clone()];
+    held.sort();
+    assert_eq!(
+        t.member(&t.cy).unwrap().scope,
+        selected(&held.iter().collect::<Vec<_>>())
+    );
+    // Cy still reads the one the phone hadn't pulled.
+    let (_, cy_core) = t.attach(&t.cy, &t.d_cy, &["db login", "root login", "web login"]);
+    assert_eq!(cy_core.status().unwrap().unreadable, 0);
+}
+
 #[test]
 fn roles_and_scopes_change_and_the_last_manager_stays() {
     let t = trio();

@@ -508,10 +508,10 @@ impl VaultMembers {
     /// `keys`) holding `scope`, from the unlocked vault's current keys.
     ///
     /// `kept` is what the member's scope already names. A kept credential
-    /// that was deleted since (or isn't here at all) stays in the scope
+    /// that was deleted since ([`Self::deleted_since`]) stays in the scope
     /// harmlessly (§6.1): it gets a random key nobody uses, as a rotation
-    /// gives it, so the entry and the grant stay whole. A credential newly
-    /// chosen must be one of the vault's.
+    /// gives it, so the entry and the grant stay whole. Every other id, newly
+    /// chosen or kept, must be one of the vault's credentials here.
     fn seal_for(
         &self,
         fresh: &Fresh,
@@ -546,10 +546,10 @@ impl VaultMembers {
             }
             Scope::None => {}
             Scope::Selected(ids) => {
-                let cks = self.core.with_unlocked(|repo, _, credentials, _| {
-                    let (gone, live): (Vec<Uuid>, Vec<Uuid>) = ids
-                        .iter()
-                        .partition(|id| kept.contains(id) && !credentials.contains_key(id));
+                let gone = self.deleted_since(ids, kept)?;
+                let cks = self.core.with_unlocked(|repo, _, _, _| {
+                    let live: Vec<Uuid> =
+                        ids.iter().filter(|id| !gone.contains(id)).copied().collect();
                     let mut cks = repo.credential_keys(&live).map_err(|e| match e {
                         RepoError::Unresealable(_) => HaloError::invalid(
                             "One of those credentials can't be shared. Pick from the vault's credentials.",
@@ -575,6 +575,47 @@ impl VaultMembers {
             }
         }
         Ok((grant, commits))
+    }
+
+    /// The ids in `ids` that `kept` (what the scope already named) names and
+    /// that were deleted since. Only this device's copy can tell, and not
+    /// having a credential isn't the same as its being deleted: this device
+    /// may not have pulled it yet. A local tombstone (a delete still to be
+    /// sent) counts. A kept id with no local copy at all is pulled for first;
+    /// one still missing after that is deleted on the server. Without the
+    /// pull nothing is decided: a random key for a credential that exists
+    /// would be committed in its place and the member could no longer open it.
+    fn deleted_since(&self, ids: &[Uuid], kept: &[Uuid]) -> Result<Vec<Uuid>, HaloError> {
+        // Kept ids this device has no live credential for: (tombstoned, absent).
+        let missing = || {
+            self.core.with_unlocked(|repo, _, credentials, _| {
+                let (mut tombstoned, mut absent) = (Vec::new(), Vec::new());
+                for id in ids
+                    .iter()
+                    .filter(|id| kept.contains(id) && !credentials.contains_key(id))
+                {
+                    match repo.store().get(*id).map_err(HaloError::from_store)? {
+                        Some(row) if row.deleted => tombstoned.push(*id),
+                        // A live row this device can't read: not deleted.
+                        Some(_) => {}
+                        None => absent.push(*id),
+                    }
+                }
+                Ok((tombstoned, absent))
+            })
+        };
+        let (tombstoned, absent) = missing()?;
+        if absent.is_empty() {
+            return Ok(tombstoned);
+        }
+        self.account.pull_vault(&self.core).map_err(|_| {
+            HaloError::invalid(
+                "This device hasn't synced all of this vault's credentials yet. Sync and try again.",
+            )
+        })?;
+        let (mut gone, absent) = missing()?;
+        gone.extend(absent);
+        Ok(gone)
     }
 
     /// An `add` (`adding`) or a `change` of `user` to `role` and `scope`,
