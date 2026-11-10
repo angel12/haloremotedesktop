@@ -17,9 +17,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
-use crate::loops::{pull, push, SyncError};
+use crate::loops::{pull, push, reset_cursor, SyncError};
 use crate::transport::connect;
-use crate::{ClientError, Engine, Session};
+use crate::{ClientError, Engine, EngineError, Session};
 
 /// The waits the driver uses. [`Timing::default`] is the spec's; tests shorten them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +73,21 @@ pub enum SyncState {
     },
 }
 
+/// A shared-vault event for one vault, from the stream or a push result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultEvent {
+    /// The member list or the log changed: refresh both.
+    MembersChanged,
+    /// The vault key was rotated to `key_id`. The vault's sync is paused
+    /// until the engine holds that key ([`Engine::holds_key`]; tell the
+    /// driver with [`ServerSync::keys_changed`]); then it pulls from 0.
+    /// The server sends `members_changed` before this when members changed.
+    Rekeyed { key_id: u32 },
+    /// A push was refused as sealed under an older key: the vault is at
+    /// `key_id`. Handled like [`VaultEvent::Rekeyed`].
+    StaleKey { key_id: u32 },
+}
+
 /// Receives state changes, on the sync runtime. Implementations must not block.
 pub trait SyncObserver: Send + Sync {
     /// The server-wide state (the stream, sign-in, the API version) changed.
@@ -81,6 +96,22 @@ pub trait SyncObserver: Send + Sync {
     /// The vault was deleted on the server or access to it was removed. Its
     /// worker has stopped; the local copy is untouched.
     fn vault_gone(&self, vault: Uuid);
+    /// A shared-vault event for `vault` (see [`VaultEvent`]). Delivered even
+    /// when the vault isn't added to this [`ServerSync`]. The default does
+    /// nothing.
+    fn vault_event(&self, vault: Uuid, event: VaultEvent) {
+        let _ = (vault, event);
+    }
+}
+
+/// See [`Shared::key_wait`].
+enum KeyWait {
+    /// Not waiting for a key.
+    None,
+    /// Waiting: the engine doesn't hold the needed key yet.
+    Waiting,
+    /// The key arrived: the cursor was reset, so pull before pushing.
+    Resumed,
 }
 
 struct Worker {
@@ -103,6 +134,9 @@ struct Shared {
     vault_states: Mutex<HashMap<Uuid, SyncState>>,
     /// Vaults reported gone: later pokes for them are ignored.
     gone: Mutex<Vec<Uuid>>,
+    /// Vaults waiting for a newer key generation (after `rekeyed` or a
+    /// `stale_key` result): the generation the engine must hold.
+    awaiting_key: Mutex<HashMap<Uuid, u32>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -155,6 +189,12 @@ impl Shared {
         }
     }
 
+    fn vault_event(&self, vault: Uuid, event: VaultEvent) {
+        if !lock(&self.gone).contains(&vault) {
+            self.observer.vault_event(vault, event);
+        }
+    }
+
     fn poke(&self, vault: Uuid) {
         if lock(&self.gone).contains(&vault) {
             return;
@@ -164,7 +204,41 @@ impl Shared {
         }
     }
 
+    /// Pauses `vault` until its engine holds `key_id`. With `poke` the worker
+    /// re-checks at once (the engine may hold the key already).
+    fn await_key(&self, vault: Uuid, key_id: u32, poke: bool) {
+        if !lock(&self.workers).contains_key(&vault) {
+            return;
+        }
+        lock(&self.awaiting_key)
+            .entry(vault)
+            .and_modify(|k| *k = (*k).max(key_id))
+            .or_insert(key_id);
+        if poke {
+            self.poke(vault);
+        }
+    }
+
+    /// Where `vault` stands in a key wait. Once the engine holds the key the
+    /// wait ends and the saved cursor is reset to 0.
+    fn key_wait(&self, vault: Uuid, engine: &dyn Engine) -> Result<KeyWait, EngineError> {
+        let Some(needed) = lock(&self.awaiting_key).get(&vault).copied() else {
+            return Ok(KeyWait::None);
+        };
+        if !engine.holds_key(needed) {
+            return Ok(KeyWait::Waiting);
+        }
+        reset_cursor(engine)?;
+        // A newer generation named meanwhile keeps the wait going.
+        let mut waiting = lock(&self.awaiting_key);
+        if waiting.get(&vault) == Some(&needed) {
+            waiting.remove(&vault);
+        }
+        Ok(KeyWait::Resumed)
+    }
+
     fn gone(&self, vault: Uuid) {
+        lock(&self.awaiting_key).remove(&vault);
         {
             let mut gone = lock(&self.gone);
             if gone.contains(&vault) {
@@ -213,17 +287,35 @@ impl Shared {
         if self.halted().is_some() {
             return true;
         }
+        // After a rekey nothing is pulled or pushed until the new key is held
+        // (records would be unreadable, pushes stale); then it all starts at 0.
+        let mut pulling = pulling;
+        match self.key_wait(vault, engine) {
+            Ok(KeyWait::Waiting) => return true,
+            Ok(KeyWait::Resumed) => pulling = true,
+            Ok(KeyWait::None) => {}
+            Err(e) => {
+                self.failed(vault, SyncError::Engine(e));
+                return false;
+            }
+        }
         self.set_vault_state(vault, SyncState::Syncing);
         let result = async {
             if pulling {
                 pull(&self.session, vault, engine).await?;
             }
-            push(&self.session, vault, engine).await?;
-            Ok::<(), SyncError>(())
+            push(&self.session, vault, engine).await
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok(report) => {
+                if let Some(key_id) = report.stale_key_id {
+                    // Sealed under an old key: wait for the new one. No poke
+                    // here (an engine that already holds it would spin).
+                    self.observer
+                        .vault_event(vault, VaultEvent::StaleKey { key_id });
+                    self.await_key(vault, key_id, false);
+                }
                 self.set_vault_state(vault, SyncState::Synced);
                 true
             }
@@ -367,8 +459,15 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
             }
             StreamEvent::Changed { changed, .. } => shared.poke(changed),
             StreamEvent::VaultGone { vault_gone } => shared.gone(vault_gone),
-            // Shared-vault events; the client handles them with P3.
-            StreamEvent::MembersChanged { .. } | StreamEvent::Rekeyed { .. } => {}
+            StreamEvent::MembersChanged { members_changed } => {
+                shared.vault_event(members_changed, VaultEvent::MembersChanged)
+            }
+            StreamEvent::Rekeyed { rekeyed, key_id } => {
+                // Pause first: the observer may supply the key right away.
+                shared.await_key(rekeyed, key_id, false);
+                shared.vault_event(rekeyed, VaultEvent::Rekeyed { key_id });
+                shared.poke(rekeyed);
+            }
             StreamEvent::SignedOut { signed_out } => {
                 if signed_out == SignOutReason::InvalidToken {
                     // The access token expired (or was never accepted): renew it.
@@ -464,6 +563,7 @@ impl ServerSync {
             server_state: Mutex::new(SyncState::Syncing),
             vault_states: Mutex::new(HashMap::new()),
             gone: Mutex::new(Vec::new()),
+            awaiting_key: Mutex::new(HashMap::new()),
         });
         let stream = runtime.spawn(stream_loop(shared.clone()));
         ServerSync { shared, stream }
@@ -477,6 +577,7 @@ impl ServerSync {
     /// Adding a vault again replaces its engine.
     pub fn add_vault(&self, vault: Uuid, engine: Arc<dyn Engine>) {
         lock(&self.shared.gone).retain(|v| *v != vault);
+        lock(&self.shared.awaiting_key).remove(&vault);
         let pull = Arc::new(Notify::new());
         let push = Arc::new(Notify::new());
         let task = self.shared.runtime.spawn(vault_worker(
@@ -500,8 +601,20 @@ impl ServerSync {
         }
     }
 
+    /// The engine now holds new keys for `vault` (its grant was fetched and
+    /// opened): if the vault waits for a key generation ([`VaultEvent::Rekeyed`],
+    /// [`VaultEvent::StaleKey`]) and [`Engine::holds_key`] says it has it, the
+    /// vault's cursor is reset and it pulls from 0, then pushes. Harmless
+    /// when the vault isn't waiting.
+    pub fn keys_changed(&self, vault: Uuid) {
+        if lock(&self.shared.awaiting_key).contains_key(&vault) {
+            self.shared.poke(vault);
+        }
+    }
+
     /// Stops syncing `vault` (the local copy and its sync state stay).
     pub fn remove_vault(&self, vault: Uuid) {
+        lock(&self.shared.awaiting_key).remove(&vault);
         if let Some(w) = lock(&self.shared.workers).remove(&vault) {
             w.task.abort();
         }

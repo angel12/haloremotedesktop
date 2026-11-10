@@ -56,6 +56,13 @@ pub struct PullReport {
 pub struct PushReport {
     pub sent: usize,
     pub conflicts: usize,
+    /// Records the server refused as sealed under an old key (they stay pending).
+    pub stale_key: usize,
+    /// The highest key generation the server named in a `stale_key` result.
+    pub stale_key_id: Option<u32>,
+    /// Records the server refused because this member may not write them
+    /// (they stay pending; the engine was told).
+    pub forbidden: usize,
 }
 
 fn incoming(r: &RecordOut) -> Incoming {
@@ -161,8 +168,10 @@ pub async fn pull(
 }
 
 /// Sends pending changes in batches of up to 200 until none are left (or after
-/// 20 rounds). Conflicts are merged through the engine and sent
-/// again in a later round.
+/// 20 rounds), each with its own `key_id`. Conflicts are merged through the
+/// engine and sent again in a later round. `stale_key` and `forbidden` results
+/// are reported to the engine ([`Engine::stale_key`], [`Engine::forbidden`])
+/// and counted in the report; those records stay pending.
 pub async fn push(
     session: &Session,
     vault: Uuid,
@@ -196,8 +205,7 @@ pub async fn push(
                 base_seq: version_to_seq(out.version.as_deref()),
                 envelope: out.envelope.into(),
                 deleted: out.deleted,
-                // Slice 3 key generations arrive with the shared-vault client.
-                key_id: 1,
+                key_id: out.key_id,
             });
         }
         if records.is_empty() {
@@ -225,9 +233,19 @@ pub async fn push(
                         engine.push_succeeded(&id, seq_to_version(seq), generation)?;
                     }
                 }
-                // The server sends these only to shared-vault clients; the
-                // record stays pending and is retried on the next push.
-                PushResult::StaleKey { .. } | PushResult::Forbidden { .. } => {}
+                // The record stays pending. It is left out of this call's
+                // later rounds so a refusal isn't offered again at once.
+                PushResult::StaleKey { id, key_id } => {
+                    report.stale_key += 1;
+                    report.stale_key_id = report.stale_key_id.max(Some(key_id));
+                    engine.stale_key(&id, key_id)?;
+                    skip.push(id);
+                }
+                PushResult::Forbidden { id } => {
+                    report.forbidden += 1;
+                    engine.forbidden(&id)?;
+                    skip.push(id);
+                }
                 PushResult::Conflict { id, server } => {
                     report.conflicts += 1;
                     let deleting = meta.get(&id).is_some_and(|m| m.1);
@@ -245,4 +263,13 @@ pub async fn push(
         }
     }
     Ok(report)
+}
+
+/// Sets the saved cursor back to 0 (keeping the store epoch), so the next
+/// [`pull`] reads every record again: after a key rotation the server
+/// re-wrote them all under new keys.
+pub(crate) fn reset_cursor(engine: &dyn Engine) -> Result<(), EngineError> {
+    let mut state = ServerState::decode(engine.load_state()?.as_deref());
+    state.cursor = 0;
+    engine.save_state(state.encode())
 }

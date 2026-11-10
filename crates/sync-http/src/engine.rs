@@ -27,6 +27,10 @@ pub struct Outgoing {
     pub envelope: Vec<u8>,
     pub deleted: bool,
     pub generation: u64,
+    /// The key generation the envelope is sealed under (the vault's
+    /// `key_id`); 0 for a personal overlay record. The server answers
+    /// `stale_key` for a lower one and `forbidden` for a higher one.
+    pub key_id: u32,
 }
 
 /// An engine call failed (storage, a locked vault, ...). The loop stops and
@@ -61,6 +65,36 @@ pub trait Engine: Send + Sync {
     /// Starts over: forgets every server version and the saved state and
     /// queues every record (the server lost changes it had acknowledged).
     fn reset(&self) -> Result<(), EngineError>;
+
+    /// The server refused the push of `id` because it was sealed under an
+    /// older key generation: the vault is now at `server_key_id`. The record
+    /// stays pending and is not retried until the engine holds that key (the
+    /// driver pauses the vault, see [`Engine::holds_key`]). The default does
+    /// nothing.
+    fn stale_key(&self, id: &str, server_key_id: u32) -> Result<(), EngineError> {
+        let _ = (id, server_key_id);
+        Ok(())
+    }
+
+    /// The server refused the push of `id` because this member may not write
+    /// it any more (a role or scope change). The record stays pending; the
+    /// engine decides whether to revert it to the server's copy. The push
+    /// doesn't offer it again in the same call. The default does nothing.
+    fn forbidden(&self, id: &str) -> Result<(), EngineError> {
+        let _ = id;
+        Ok(())
+    }
+
+    /// True when the engine can seal and open records under vault key
+    /// generation `key_id` (or a newer one). After a `rekeyed` event or a
+    /// `stale_key` push result, the driver holds back the vault's pull and
+    /// push until this is true, re-checking whenever `ServerSync::keys_changed`
+    /// is called. The default is always true: an engine that doesn't track
+    /// key generations never pauses.
+    fn holds_key(&self, key_id: u32) -> bool {
+        let _ = key_id;
+        true
+    }
 }
 
 /// The engine `version` for a server `seq`.

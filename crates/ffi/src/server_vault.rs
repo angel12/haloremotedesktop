@@ -14,6 +14,7 @@ use std::sync::Arc;
 use halo_core_model::Tree;
 use halo_core_store::{sync_keys, Repository, Store};
 use halo_core_vault::{derive_cak, open_vault_key, UserKeyPair, VaultHeader, VaultKey};
+use halo_server_api::RTYPE_OVERLAY;
 use halo_sync_http::{Engine, EngineError, Incoming, Outgoing};
 use uuid::Uuid;
 
@@ -264,6 +265,7 @@ impl Engine for ServerEngine {
             .outgoing(id.to_owned())
             .map_err(engine_error)?
             .map(|o| Outgoing {
+                key_id: if o.record_type == RTYPE_OVERLAY { 0 } else { 1 },
                 id: o.id,
                 rtype: o.record_type,
                 schema: o.schema,
