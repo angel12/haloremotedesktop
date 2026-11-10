@@ -42,15 +42,26 @@
 //! The signature is Ed25519 over [`SIGNING_CONTEXT`] followed by the encoded
 //! entry without the signature. The entry's hash, which the next entry
 //! chains to, is SHA-256 of the full encoding including the signature.
+//!
+//! # Replay
+//!
+//! [`replay`] folds a log into a [`LogState`], the members with their roles,
+//! scopes and credential-key commitments, plus the current key ids and
+//! commitments and the head. [`LogState::apply`] checks the rules of spec §4.3
+//! for the next entry (chain, signer, membership, managers, rotation) and
+//! leaves the state unchanged when one fails. A [`Checkpoint`] is a remembered
+//! head; [`check_checkpoint`] detects a log that was rolled back or forked.
 
 #![forbid(unsafe_code)]
 
 mod entry;
 mod error;
+mod replay;
 mod types;
 
 pub use entry::{EntryBody, LogEntry, UnsignedEntry};
 pub use error::LogError;
+pub use replay::{check_checkpoint, genesis_entry, replay, Checkpoint, LogState, Member};
 pub use types::{CkCommitment, Commitment, MemberCks, PublicKeys, Role, Scope};
 
 /// The entry format version.
