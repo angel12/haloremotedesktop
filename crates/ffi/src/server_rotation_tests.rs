@@ -448,6 +448,46 @@ fn a_departed_members_rotation_is_signed_by_a_manager_and_the_member_is_removed(
     assert!(t.d_bob.listener.admin_removed.lock().unwrap().is_empty());
 }
 
+/// The administrator's removal arrives while a rotation check is still under
+/// way (one that looked before the removal and finds nothing due): the
+/// trigger it brings isn't lost, and ada rotates once that check ends.
+#[test]
+fn a_departure_that_arrives_during_a_rotation_check_is_rotated_after_it() {
+    let t = rotating_trio();
+    t.add(&t.bob, MemberRole::Editor, all()).unwrap();
+    t.add(&t.cy, MemberRole::Viewer, all()).unwrap();
+    t.attach(&t.bob, &t.d_bob, &["db login", "root login"]);
+    let vault = vault_of(&t);
+    // A check that already looked: no rotation is due by what it saw.
+    let check = crate::server_rotation::claim_for_tests(&t.ada, vault);
+    // The check before it tells the app it ended just after letting go.
+    std::thread::sleep(Duration::from_millis(300));
+    let heard = t.d_ada.listener.members_changed.lock().unwrap().len();
+
+    t.h.admin(halo_server::admin::remove_member(
+        &t.h.server.state,
+        vault,
+        t.bob.user_id(),
+    ))
+    .unwrap();
+    // Ada's follow pass ran and asked for a rotation, which the check held.
+    eventually("ada followed the removal", || {
+        t.d_ada.listener.members_changed.lock().unwrap().len() > heard
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(key_id_on_server(&t), 1, "nothing rotated during the check");
+
+    drop(check);
+    eventually("ada signed the removal and rotated", || {
+        key_id_on_server(&t) == 2
+    });
+    wait_rotated(&t, 2);
+    assert_eq!(
+        log_kinds(&t.ada_core),
+        ["genesis", "add", "add", "remove", "rotate"]
+    );
+}
+
 #[test]
 fn narrowing_a_scope_rotates_and_gives_the_narrowed_member_no_new_keys() {
     let t = rotating_trio();

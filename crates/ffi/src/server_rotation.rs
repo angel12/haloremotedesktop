@@ -10,7 +10,9 @@
 //! member),
 //! on unlock, when the member list changes, and right after the Manager
 //! removed or narrowed someone. The work runs on its own thread, one
-//! rotation per vault at a time, and reports through the listener
+//! rotation per vault at a time (a trigger that comes while one runs, which
+//! may have looked too early, starts another when it ends), and reports
+//! through the listener
 //! (`rotation_progress`, then `members_changed` when it ends).
 //!
 //! 1. A new random Vault Key and CAK. A credential gets a new key (CK) when
@@ -163,6 +165,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Follow {
     /// Vaults with a rotation thread or call under way: at most one each.
     busy: Mutex<HashSet<Uuid>>,
+    /// Busy vaults asked to rotate meanwhile: the rotation (or check) under
+    /// way may have looked before what asked, so another starts when it
+    /// ends. Only touched with `busy` locked.
+    again: Mutex<HashSet<Uuid>>,
     /// Vaults this device is rotating (or waiting to rotate) now: the busy
     /// ones whose rotation turned out to be due.
     running: Mutex<HashSet<Uuid>>,
@@ -243,18 +249,42 @@ pub(crate) struct RotationGuard {
 
 impl Drop for RotationGuard {
     fn drop(&mut self) {
-        lock(&self.account.follow().running).remove(&self.vault);
-        lock(&self.account.follow().busy).remove(&self.vault);
+        let follow = self.account.follow();
+        lock(&follow.running).remove(&self.vault);
+        let asked = {
+            let mut busy = lock(&follow.busy);
+            busy.remove(&self.vault);
+            lock(&follow.again).remove(&self.vault)
+        };
+        // A trigger that came while this one ran (a member list change it
+        // may not have seen) gets its own look.
+        if asked {
+            if let Some(entry_id) = self.account.entry_for_vault(self.vault) {
+                rotate_in_background(&self.account, &entry_id);
+            }
+        }
     }
 }
 
 fn begin(account: &Arc<ServerAccount>, vault: Uuid) -> Option<RotationGuard> {
-    lock(&account.follow().busy)
-        .insert(vault)
-        .then(|| RotationGuard {
+    claim(account, vault, false)
+}
+
+/// Claims the vault's rotation. When another holds it and `retry`, that one
+/// starts a background rotation when it ends.
+fn claim(account: &Arc<ServerAccount>, vault: Uuid, retry: bool) -> Option<RotationGuard> {
+    let follow = account.follow();
+    let mut busy = lock(&follow.busy);
+    if busy.insert(vault) {
+        return Some(RotationGuard {
             account: account.clone(),
             vault,
-        })
+        });
+    }
+    if retry {
+        lock(&follow.again).insert(vault);
+    }
+    None
 }
 
 /// Marks the vault as rotating until the guard drops (tests).
@@ -263,6 +293,20 @@ pub(crate) fn hold_for_tests(account: &Arc<ServerAccount>, vault: Uuid) -> Rotat
     let guard = begin(account, vault).expect("no rotation was running");
     lock(&account.follow().running).insert(vault);
     guard
+}
+
+/// Claims the vault's rotation as a running check would, once no other
+/// rotation holds it (tests).
+#[cfg(test)]
+pub(crate) fn claim_for_tests(account: &Arc<ServerAccount>, vault: Uuid) -> RotationGuard {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(guard) = begin(account, vault) {
+            return guard;
+        }
+        assert!(Instant::now() < deadline, "a rotation kept running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
@@ -299,8 +343,8 @@ pub(crate) fn rotate_if_due(account: &Arc<ServerAccount>, core: &Arc<HaloCore>, 
     }
 }
 
-/// Starts a rotation of the vault on a new thread unless one is running.
-/// Nothing happens when no rotation is due.
+/// Starts a rotation of the vault on a new thread, or, when one is running,
+/// another as soon as it ends. Nothing happens when no rotation is due.
 pub(crate) fn rotate_in_background(account: &Arc<ServerAccount>, entry_id: &str) {
     if account.follow().paused() {
         return;
@@ -313,7 +357,9 @@ pub(crate) fn rotate_in_background(account: &Arc<ServerAccount>, entry_id: &str)
     else {
         return;
     };
-    let Some(guard) = begin(account, vault) else {
+    // A rotation (or the check whether one is due) already under way may have
+    // looked before this trigger: it runs another when it ends.
+    let Some(guard) = claim(account, vault, true) else {
         return;
     };
     let (account, entry_id) = (account.clone(), entry_id.to_owned());
