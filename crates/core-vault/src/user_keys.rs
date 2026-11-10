@@ -19,13 +19,18 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
+use hkdf::Hkdf;
 use rand::RngCore;
+use sha2::Sha256;
+use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::header::{derive_kek, normalize, normalize_new, random_salt};
-use crate::{KdfParams, RecoveryKey, VaultError};
+use crate::{KdfParams, RecoveryKey, VaultError, VaultKey};
+
+const PERSONAL_KEY_INFO: &[u8] = b"halo personal key v1";
 
 /// Length of [`UserKeyPair::private_bytes`].
 pub const USER_PRIVATE_KEY_LEN: usize = 64;
@@ -120,6 +125,32 @@ impl UserKeyPair {
             x25519: PublicKey::from(&self.x25519).to_bytes(),
             ed25519: self.ed25519.verifying_key().to_bytes(),
         }
+    }
+
+    /// Signs `message` with the Ed25519 key (spec 2026-11-09 §4.2); the
+    /// membership log's entries are signed this way.
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.ed25519.sign(message).to_bytes()
+    }
+
+    /// This user's Personal Key in one vault (it seals their `overlay`
+    /// records, "Save for me"):
+    /// HKDF-SHA256(ikm = X25519 secret, salt = vault id,
+    /// info = "halo personal key v1" ‖ user id).
+    ///
+    /// Each device computes it from the key pair; no server ever stores or
+    /// supplies it, so a server can't substitute another key for it.
+    pub fn personal_key(&self, vault_id: Uuid, user_id: Uuid) -> VaultKey {
+        let hk = Hkdf::<Sha256>::new(Some(vault_id.as_bytes()), self.x25519.as_bytes());
+        let mut info = Vec::with_capacity(PERSONAL_KEY_INFO.len() + 16);
+        info.extend_from_slice(PERSONAL_KEY_INFO);
+        info.extend_from_slice(user_id.as_bytes());
+        let mut out = VaultKey::empty();
+        // A 32-byte output is always within HKDF-SHA256's limit.
+        if hk.expand(&info, out.as_mut_bytes()).is_err() {
+            unreachable!("32 bytes is a valid HKDF-SHA256 output length");
+        }
+        out
     }
 
     pub(crate) fn x25519_secret(&self) -> &StaticSecret {
@@ -280,6 +311,40 @@ mod tests {
     const KDF: KdfParams = KdfParams::INSECURE_FOR_TESTS;
 
     #[test]
+    fn the_personal_key_is_derived_and_specific() {
+        let keys = UserKeyPair::generate();
+        let (vault, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let pk = keys.personal_key(vault, user);
+        // Deterministic, and the same on another device holding the same keys.
+        assert_eq!(keys.personal_key(vault, user).as_bytes(), pk.as_bytes());
+        let other_device = UserKeyPair::from_private_bytes(&keys.private_bytes()).unwrap();
+        assert_eq!(
+            other_device.personal_key(vault, user).as_bytes(),
+            pk.as_bytes()
+        );
+        // Different per vault, per user and per key pair.
+        assert_ne!(
+            keys.personal_key(Uuid::new_v4(), user).as_bytes(),
+            pk.as_bytes()
+        );
+        assert_ne!(
+            keys.personal_key(vault, Uuid::new_v4()).as_bytes(),
+            pk.as_bytes()
+        );
+        assert_ne!(
+            UserKeyPair::generate().personal_key(vault, user).as_bytes(),
+            pk.as_bytes()
+        );
+        // Known answer: HKDF-SHA256(x25519 secret, salt = vault, info ‖ user).
+        let hk = Hkdf::<Sha256>::new(Some(vault.as_bytes()), &keys.private_bytes()[..32]);
+        let mut info = b"halo personal key v1".to_vec();
+        info.extend_from_slice(user.as_bytes());
+        let mut expected = [0u8; 32];
+        hk.expand(&info, &mut expected).unwrap();
+        assert_eq!(pk.as_bytes(), &expected);
+    }
+
+    #[test]
     fn private_bytes_round_trip_and_public_keys_are_stable() {
         let keys = UserKeyPair::generate();
         let bytes = keys.private_bytes();
@@ -293,6 +358,19 @@ mod tests {
             VaultError::Malformed
         );
         assert_eq!(format!("{keys:?}"), "UserKeyPair(***)");
+    }
+
+    #[test]
+    fn signatures_verify_against_the_public_ed25519_key() {
+        use ed25519_dalek::{Signature, VerifyingKey};
+        let keys = UserKeyPair::generate();
+        let sig = keys.sign(b"a message");
+        let vk = VerifyingKey::from_bytes(&keys.public().ed25519).unwrap();
+        let signature = Signature::from_bytes(&sig);
+        assert!(vk.verify_strict(b"a message", &signature).is_ok());
+        assert!(vk.verify_strict(b"another", &signature).is_err());
+        let other = VerifyingKey::from_bytes(&UserKeyPair::generate().public().ed25519).unwrap();
+        assert!(other.verify_strict(b"a message", &signature).is_err());
     }
 
     #[test]
