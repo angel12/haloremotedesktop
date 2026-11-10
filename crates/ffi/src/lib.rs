@@ -23,6 +23,8 @@ mod server_access_tests;
 mod server_account;
 #[cfg(test)]
 mod server_e2e;
+#[cfg(test)]
+mod server_lying_tests;
 mod server_members;
 #[cfg(test)]
 mod server_members_tests;
@@ -37,6 +39,8 @@ mod server_trust;
 mod server_trust_tests;
 mod server_vault;
 mod session;
+#[cfg(test)]
+mod shared_e2e;
 mod sync;
 #[cfg(test)]
 mod sync_e2e;

@@ -22,18 +22,18 @@ use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
 use crate::{CredentialScope, ErrorKind, HaloCore, MemberRole, Position, TrustProblem};
 
 /// Ada's vault with rotations switched on.
-fn rotating_trio() -> Trio {
+pub(crate) fn rotating_trio() -> Trio {
     let t = trio();
     t.ada.follow().pause_rotations(false);
     t
 }
 
-fn vault_of(t: &Trio) -> Uuid {
+pub(crate) fn vault_of(t: &Trio) -> Uuid {
     t.ada_core.header_vault_id().unwrap()
 }
 
 /// Every record the server holds for the vault, as ada pulls them.
-fn server_records(t: &Trio) -> Vec<RecordOut> {
+pub(crate) fn server_records(t: &Trio) -> Vec<RecordOut> {
     let vault = vault_of(t);
     t.ada
         .call(|api, access| async move { api.changes(&access, vault, 0, 500).await })
@@ -41,12 +41,12 @@ fn server_records(t: &Trio) -> Vec<RecordOut> {
         .records
 }
 
-fn key_id_on_server(t: &Trio) -> u32 {
+pub(crate) fn key_id_on_server(t: &Trio) -> u32 {
     t.ada.vault_summary(vault_of(t)).unwrap().grant.key_id
 }
 
 /// How many of the server's live non-overlay records `keys` can open.
-fn readable_with(keys: &VaultKeys, records: &[RecordOut]) -> usize {
+pub(crate) fn readable_with(keys: &VaultKeys, records: &[RecordOut]) -> usize {
     let repo = Repository::with_keys(Store::open_in_memory().unwrap(), keys.clone(), true);
     records
         .iter()
@@ -65,7 +65,7 @@ fn readable_with(keys: &VaultKeys, records: &[RecordOut]) -> usize {
         .count()
 }
 
-fn live_records(records: &[RecordOut]) -> usize {
+pub(crate) fn live_records(records: &[RecordOut]) -> usize {
     records
         .iter()
         .filter(|r| !r.deleted && r.rtype != "overlay")
@@ -73,7 +73,7 @@ fn live_records(records: &[RecordOut]) -> usize {
 }
 
 /// What a member held before a rotation: their keys and the key of each credential.
-fn keys_held(core: &HaloCore, credentials: &[&String]) -> VaultKeys {
+pub(crate) fn keys_held(core: &HaloCore, credentials: &[&String]) -> VaultKeys {
     let ids: Vec<Uuid> = credentials
         .iter()
         .map(|id| Uuid::parse_str(id).unwrap())
@@ -84,7 +84,7 @@ fn keys_held(core: &HaloCore, credentials: &[&String]) -> VaultKeys {
     core.server_keys().unwrap().with_cks(cks)
 }
 
-fn wait_rotated(t: &Trio, key_id: u32) {
+pub(crate) fn wait_rotated(t: &Trio, key_id: u32) {
     eventually("the rotation ended", || {
         key_id_on_server(t) == key_id
             && !t.info().rotation_due
@@ -101,12 +101,12 @@ fn log_kinds(core: &HaloCore) -> Vec<&'static str> {
         .collect()
 }
 
-fn folder(core: &HaloCore, name: &str) -> String {
+pub(crate) fn folder(core: &HaloCore, name: &str) -> String {
     core.create_folder(None, name.into(), Position::End)
         .unwrap()
 }
 
-fn node_name(core: &HaloCore, id: &str) -> Option<String> {
+pub(crate) fn node_name(core: &HaloCore, id: &str) -> Option<String> {
     core.node(id.to_owned()).ok().map(|n| n.name)
 }
 

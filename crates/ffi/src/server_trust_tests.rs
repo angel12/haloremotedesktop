@@ -718,7 +718,7 @@ fn a_locked_moved_vault_is_reframed_at_its_next_unlock() {
 
 /// The next log entry of `vault`, an `add` of an unknown viewer signed by `me`
 /// (the server's store doesn't check signatures; the device does).
-fn signed_add(
+pub(crate) fn signed_add(
     me: &halo_core_vault::UserKeyPair,
     signer: Uuid,
     log: &[halo_vault_log::LogEntry],

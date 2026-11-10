@@ -1,0 +1,185 @@
+# Swift API added by the shared-vault client FFI (slice 3, plan P3, tasks 3-6), on the final slice 2 API
+#   (see 2026-11-08-halo-ffi-server-swift-api.txt for everything before).
+# Generated: `cargo build --locked -p halo-ffi --lib` (debug host build), then
+#   `cargo run --locked -p halo-ffi --bin uniffi-bindgen -- generate --library target/debug/libhalo_ffi.dylib
+#   --language swift --out-dir <dir>` (the command scripts/build-xcframework.sh runs, on the release build),
+#   then grepped for the new declarations. Line numbers are those of that generated halo_ffi.swift (14357 lines).
+#
+# THE APP DOES NOT COMPILE until app/Halo/Core/ServerStore.swift `ServerBridge` (a ServerAccountListener) gets the
+# FOUR new REQUIRED listener methods: membersChanged, rotationProgress, vaultTrustProblem, recordForbidden
+# (the protocol has no default implementations). Switches over ErrorKind need the five new cases.
+#
+# Not generated Swift: semantics the app relies on.
+# Threads and blocking
+# - Every VaultMembers call except myFingerprint() / markVerified / verifyQr (and searchUsers, which still asks the
+#   server) blocks on the network: it fetches and verifies the vault's member log first. Call them from background
+#   tasks, never the main thread. myFingerprint, markVerified and verifyQr are local and cheap; HaloCore.access(),
+#   savedSignIns() and deleteSavedSignIn() are local too (HaloCore calls take the vault's lock briefly).
+# - HaloCore.saveForMe is local and works offline: the member's Personal Key is derived on the device from the
+#   unlocked key pair (HKDF of the X25519 secret with the vault and user ids) when the vault opens, never
+#   fetched from or stored on the server.
+# - Changing a member can run a key rotation. add/change that leaves the derived key (§6.3, an older vault) run it
+#   on the calling thread before posting and can take a while on a big vault (progress is reported). Narrowing a
+#   scope and remove() rotate in the background after they return. Callers must not call add or change on the
+#   main thread: §6.3 rotates on the caller's thread, so the call can take a while (the narrowing and removal
+#   rotations run on Halo's own thread and never block the caller).
+# - ServerAccountListener callbacks arrive on Halo's sync thread (or a short-lived follow/rotation thread of Halo's)
+#   with no lock held. Don't call blocking ServerAccount / VaultMembers / HaloCore methods inside a callback
+#   (blocking ServerAccount calls fail with kind .unexpected); hop to a Task first. Callbacks for one vault are not
+#   ordered against callbacks of another.
+# Shared vaults (members)
+# - ServerAccount.vaultMembers(entryId:) -> VaultMembers needs the account's key pair unlocked (.locked otherwise)
+#   and a server vault entry. Every call but the local ones needs the vault unlocked.
+# - Roles: Viewer reads; Editor reads and edits what the scope allows; Manager manages members and always has
+#   scope All. Scope: .all, .none (computers only, no credentials), .selected(credentialIds:) (those credentials only).
+# - add(userId:role:scope:) wants the person looked up first with searchUsers (that pins their keys on this device);
+#   an unknown user id is .invalid. Show the pin state before adding (KeyTrust.new: "compare fingerprints").
+#   Adding does NOT require the pin to be .verified (trust on first use): .new and .verified are both added, and
+#   only .keyChanged refuses. Comparing fingerprints is up to the person, so the app should encourage it for
+#   anyone who will read credentials, but must not block the add on it.
+# - trust (KeyTrust): .new (pinned on first sight, not compared), .verified (compared by QR/digits via
+#   markVerified or a matching verifyQr), .keyChanged (the server now serves other keys than the ones pinned: show a
+#   red warning; add/change/markVerified refuse with .keyChanged until the person is removed).
+# - FingerprintInfo.digits is six groups of five digits for reading out; qrPayload ("halo-fp:<user id>:<hex>") is
+#   what a QR code carries. verifyQr returns true (and marks the person verified) when the scan matches the key
+#   pinned for that user, false when it doesn't match or the user has no unchanged pin; .invalid if the text isn't a
+#   Halo fingerprint code.
+# - MembersInfo.rotationDue: the server wants a rotation (someone was removed or narrowed); rotating: this device
+#   is rotating now. MemberInfo.departed: removed by an administrator on the server and still to be signed out by
+#   a Manager's device; isMe marks the current user.
+# - credentials() / credentialSharing(credentialId:) / setCredentialSharing(credentialId:userIds:) are the
+#   "Share this credential" screen: sharing posts one change entry per member affected; un-sharing is a narrowing
+#   (rotation follows). Members with scope All are never listed or changed.
+# - leave() signs your own removal; afterwards the server reports vaultGone for this device (offer export, then
+#   registry.remove). The only Manager can't leave (.lastManager).
+# Access and Save for me
+# - HaloCore.access() -> VaultAccess? is nil for a vault that isn't a shared server vault (full access). Otherwise
+#   canEdit / canCreateCredentials drive the UI (a Viewer can't edit; only a member with credential scope .all can
+#   create credentials). It answers offline from the cached log. Calls that the role forbids are still refused by
+#   Rust: creating a credential without the credential key throws .notAllowed.
+# - saveForMe(hostId:credential:) keeps a sign-in only this member can read for one computer (an "overlay"
+#   sealed under the member's Personal Key, which every device of the member derives itself). Connecting
+#   resolves in this order: the computer's own or inherited credential if readable, else the saved sign-in for
+#   that computer, else the usual prompt. It replaces an earlier one for the computer. savedSignIns() lists them; deleteSavedSignIn(hostId:)
+#   forgets one (nothing saved is not an error). Overlays sync like records and are invisible to other members.
+#   Errors: .invalid (not a server vault), .notFound (unknown computer), .notAllowed.
+# Listener order and meaning (ServerAccountListener, the four new REQUIRED methods)
+# - membersChanged(entryId:): reload VaultMembers.list() and HaloCore.access(). It fires after a verified refetch
+#   of the log and grant on every member's device (a member list event or a rekey; a rekey sends both events, so it may
+#   fire more than once), and on the Manager's device when its own rotation ends.
+# - rotationProgress(entryId:done:total:): only on the device that is rotating (a Manager's). Starts at (0, total)
+#   (total counts the live records; 0 until counted), rises as batches are staged, and ends at (total, total) just
+#   before the commit. Order on that device: rotationProgress ..., then membersChanged when it ends. Other members
+#   only hear membersChanged.
+# - vaultTrustProblem(entryId:problem:): a check failed while following the vault live (the vault is NOT closed:
+#   it keeps the keys it had verified and keeps waiting for keys it can trust). Show a blocking notice, and do not
+#   offer to continue until the person has dealt with it. TrustProblem:
+#     .keyChanged(username:) "<name>'s key changed" (a member who signed the log, or one the Manager would seal
+#       to, has other keys than the pinned ones),
+#     .logMismatch "the server's member list was rolled back, forked or is not validly signed",
+#     .keysMismatch "the keys the server holds for you don't match the signed member list".
+#   It is not repeated until the next event; opening the vault later throws the same case as an error
+#   (below), so the notice must also be reachable from the error path.
+#   Two more causes of these notices: .keysMismatch also when the server's records name a key generation the
+#   signed member list never reached (the vault does not stay paused: sync goes on with the keys it has, and the
+#   records it can't open stay aside), and .logMismatch on a Manager's device when the server claims that
+#   Manager was cut off by an administrator while the signed list still has them as a member (their own removal
+#   is never signed on the server's word; membersChanged fires when it names someone else, whose removal a
+#   Manager's device does sign).
+# - recordForbidden(entryId:recordId:): the server refused a change the member made to a record (their role or
+#   scope doesn't allow it). The local copy was already put back to the server's (or dropped) and sync repulls:
+#   reload lists and say "You no longer have permission to edit this" (the slice 2 error table).
+# - Existing: vaultGone(entryId:) also fires for a removed member and for the member who left.
+# Errors (HaloError kinds), by call
+# - Opening a server vault (unlockVault, attachVault, and every VaultMembers call, which verifies first):
+#   .keyChanged (message names the person), .memberLogMismatch (rollback / fork / forged or non-Manager entry),
+#   .keysMismatch (keys that don't match the signed commitments), plus the slice 2 errors. These three REFUSE the
+#   vault: it stays locked (attach: not added); show the blocking notice. They never succeed on a retry unless the
+#   server's data changes. Offline, the cached grant and log are used, and are checked the same way.
+# - attachVault of an older vault (one with no member list yet) is refused with a retryable .invalid ("Open this
+#   vault once on a device that already has it, then try again."): only a device that already has the vault can
+#   check the server's key against it, and that device's owner opens it once to start the member list.
+# - add / change: .notAllowed (not a Manager), .keyChanged, .lastManager (demoting the only Manager),
+#   .invalid (unknown user, a rotation still needed, a rotation already running), .serverUnreachable.
+#   A concurrent change by another Manager (log conflict) is retried once by Rust, then thrown as .unexpected
+#   (retryable) - tell the person to try again.
+# - remove: .notAllowed, .lastManager. leave: .lastManager. markVerified: .keyChanged, .notFound (no pin).
+# - HaloCore credential / member edits: creating a credential without the credential key is .notAllowed.
+# - searchUsers: .keyChanged is not thrown; a changed key shows as KeyTrust.keyChanged on the candidate.
+# What the app must show
+# - A members screen with role, scope, trust (and the fingerprint / QR for comparing) per person; the Manager's
+#   add (search first), change and remove, with "this will rotate the vault's keys" on a narrowing or removal and a
+#   progress bar from rotationProgress; a leave button; a per-credential "share with" picker.
+# - The blocking notices for the three TrustProblem cases, and the same text when opening throws the matching
+#   ErrorKind. A removed person's device gets vaultGone.
+# - VaultAccess in the editors (hide edit / create-credential for Viewers; credential creation for non-.all scopes),
+#   the saved-sign-in list ("Saved for me", delete), and recordForbidden's "no longer have permission" notice.
+# - Keys: a Manager's removal rotates by itself in the background while the app has the vault unlocked; a member
+#   whose device was offline for a rotation catches up on its own at the next connection (no UI beyond status).
+# ErrorKind (enum, changed: the last five cases are new):
+9456: public enum ErrorKind: Equatable, Hashable {
+9516:     case noKeyPair                 (last slice 2 case)
+9522:     case keyChanged
+9528:     case memberLogMismatch
+9533:     case keysMismatch
+9538:     case lastManager
+9543:     case notAllowed
+#
+# ServerAccountListener (foreign protocol; implement in Swift; four new REQUIRED methods):
+3044: public protocol ServerAccountListener: AnyObject, Sendable {
+3073:     func membersChanged(entryId: String)
+3080:     func rotationProgress(entryId: String, done: UInt32, total: UInt32)
+3087:     func vaultTrustProblem(entryId: String, problem: TrustProblem)
+3096:     func recordForbidden(entryId: String, recordId: String)
+# (ServerAccountListenerImpl, the Rust-side proxy class, gains the same four at 3213, 3227, 3243, 3260.)
+#
+# ServerAccount addition:
+2553:     func vaultMembers(entryId: String) throws  -> VaultMembers
+2914: open func vaultMembers(entryId: String)throws  -> VaultMembers  {
+#
+# HaloCore additions (existing class):
+1379:     func access()  -> VaultAccess?
+1385:     func deleteSavedSignIn(hostId: String) throws
+1398:     func saveForMe(hostId: String, credential: CredentialInput) throws
+1404:     func savedSignIns() throws  -> [SavedSignIn]
+2038: open func access() -> VaultAccess?
+2051: open func deleteSavedSignIn(hostId: String)throws
+2071: open func saveForMe(hostId: String, credential: CredentialInput)throws
+2085: open func savedSignIns()throws  -> [SavedSignIn]
+#
+# VaultMembers (new object; protocol then class):
+4674: public protocol VaultMembersProtocol: AnyObject, Sendable {
+    func add(userId: String, role: MemberRole, scope: CredentialScope) throws
+    func change(userId: String, role: MemberRole, scope: CredentialScope) throws
+    func credentialSharing(credentialId: String) throws  -> [String]
+    func credentials() throws  -> [CredentialChoice]
+    func leave() throws
+    func list() throws  -> MembersInfo
+    func markVerified(userId: String) throws
+    func myFingerprint()  -> FingerprintInfo
+    func remove(userId: String) throws
+    func searchUsers(query: String) throws  -> [UserCandidate]
+    func setCredentialSharing(credentialId: String, userIds: [String]) throws
+    func verifyQr(payload: String) throws  -> Bool
+4759: open class VaultMembers: VaultMembersProtocol, @unchecked Sendable {
+#
+# Records:
+5873: public struct CredentialChoice: Equatable, Hashable { id: String; name: String }
+6285: public struct FingerprintInfo: Equatable, Hashable { digits: String; qrPayload: String }
+6930: public struct MemberInfo: Equatable, Hashable {
+          userId: String; username: String; role: MemberRole; scope: CredentialScope; trust: KeyTrust;
+          fingerprint: FingerprintInfo; isMe: Bool; departed: Bool }
+7014: public struct MembersInfo: Equatable, Hashable {
+          members: [MemberInfo]; myRole: MemberRole; rotationDue: Bool; rotating: Bool }
+7606: public struct SavedSignIn: Equatable, Hashable { hostId: String; hostName: String; username: String }
+8520: public struct UserCandidate: Equatable, Hashable { userId: String; username: String; trust: KeyTrust;
+          fingerprint: FingerprintInfo }
+8586: public struct VaultAccess: Equatable, Hashable { role: MemberRole; scope: CredentialScope; canEdit: Bool;
+          canCreateCredentials: Bool }
+#
+# Enums:
+9377: public enum CredentialScope: Equatable, Hashable { case all; case none; case selected(credentialIds: [String]) }
+10629: public enum KeyTrust: Equatable, Hashable { case new; case verified; case keyChanged }
+10711: public enum MemberRole: Equatable, Hashable { case viewer; case editor; case manager }
+12517: public enum TrustProblem: Equatable, Hashable { case keyChanged(username: String); case logMismatch;
+          case keysMismatch }

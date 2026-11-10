@@ -20,7 +20,7 @@ use crate::{
     Position, ProtocolTag, SecretInput, Target, VaultAccess,
 };
 
-fn form(user: &str) -> CredentialInput {
+pub(crate) fn form(user: &str) -> CredentialInput {
     CredentialInput {
         name: format!("{user}'s sign-in"),
         username: user.into(),
@@ -32,7 +32,7 @@ fn form(user: &str) -> CredentialInput {
 }
 
 /// A Remote Desktop computer `name` (in `parent`), as `(host, endpoint)`.
-fn rdp_host(core: &HaloCore, parent: Option<String>, name: &str) -> (String, Uuid) {
+pub(crate) fn rdp_host(core: &HaloCore, parent: Option<String>, name: &str) -> (String, Uuid) {
     let host = core
         .create_host(
             parent,
@@ -63,7 +63,7 @@ fn endpoint_of(core: &HaloCore, host: &str) -> Uuid {
 
 /// The user name connecting to the computer would sign in with, as the core
 /// resolves it; `None` when it would prompt.
-fn sign_in_user(core: &HaloCore, host: &str, endpoint: Uuid) -> Option<String> {
+pub(crate) fn sign_in_user(core: &HaloCore, host: &str, endpoint: Uuid) -> Option<String> {
     let host = Uuid::parse_str(host).unwrap();
     core.read(|tree, creds| crate::rdp::resolve_rdp(tree, creds, host, endpoint, false))
         .unwrap()
@@ -85,11 +85,11 @@ fn node_target(id: &str) -> Target {
     Target::Node { id: id.into() }
 }
 
-fn wait_for_node(core: &HaloCore, id: &str) {
+pub(crate) fn wait_for_node(core: &HaloCore, id: &str) {
     eventually("the computer arrived", || core.node(id.into()).is_ok());
 }
 
-fn saved(core: &HaloCore) -> Vec<(String, String)> {
+pub(crate) fn saved(core: &HaloCore) -> Vec<(String, String)> {
     core.saved_sign_ins()
         .unwrap()
         .into_iter()
@@ -97,7 +97,7 @@ fn saved(core: &HaloCore) -> Vec<(String, String)> {
         .collect()
 }
 
-fn pushed(core: &Arc<HaloCore>) {
+pub(crate) fn pushed(core: &Arc<HaloCore>) {
     let sync = core.clone().sync();
     eventually("the changes were sent", || {
         sync.pending_changes(10).unwrap().is_empty()
