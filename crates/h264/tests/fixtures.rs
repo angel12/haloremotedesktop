@@ -161,12 +161,32 @@ fn parameter_sets_notice_the_resize() {
     );
 }
 
-/// Where the platform decoder is the stand-in; Apple's real decoder is in `tests/vt.rs`.
+/// Where the platform decoder is OpenH264; Apple's is in `tests/vt.rs`, and more OpenH264
+/// cases are in `tests/openh264.rs`.
 #[cfg(not(target_vendor = "apple"))]
 #[test]
 fn platform_decoder_decodes_the_fixture() {
     use halo_h264::platform_decoder;
+    let near = |px: &[u8], bgr: [u8; 3]| {
+        px[3] == 255 && px[..3].iter().zip(bgr).all(|(a, e)| a.abs_diff(e) <= 12)
+    };
     let units = access_units(&fixture("solid-320x240.h264"));
-    let results = run(&mut *platform_decoder(), &units);
-    assert!(results.iter().all(|r| r.is_ok()));
+    let mut decoder = platform_decoder();
+    let mut centres = Vec::new();
+    for au in &units {
+        let produced = decoder
+            .decode(au, &mut |frame: DecodedFrame<'_>| {
+                assert_eq!((frame.width, frame.height), (320, 240));
+                assert!(frame.stride >= frame.width as usize * 4);
+                assert_eq!(frame.bgra.len(), frame.stride * frame.height as usize);
+                let at = 120 * frame.stride + 160 * 4;
+                centres.push(frame.bgra[at..at + 4].to_vec());
+            })
+            .unwrap();
+        assert!(produced);
+    }
+    assert_eq!(centres.len(), 12);
+    // Red for the first GOP, blue for the second.
+    assert!(near(&centres[0], [0, 0, 255]), "{:?}", centres[0]);
+    assert!(near(&centres[11], [255, 0, 0]), "{:?}", centres[11]);
 }

@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 
 mod annexb;
+#[cfg(not(target_vendor = "apple"))]
+mod openh264;
 mod sps;
 mod stub;
 #[cfg(target_vendor = "apple")]
@@ -10,6 +12,8 @@ mod stub;
 mod vt;
 
 pub use annexb::{nal_type, nal_units, to_length_prefixed, ParameterSets};
+#[cfg(not(target_vendor = "apple"))]
+pub use openh264::OpenH264Decoder;
 pub use sps::{parse_sps, SpsInfo};
 pub use stub::StubDecoder;
 #[cfg(target_vendor = "apple")]
@@ -54,10 +58,14 @@ pub trait H264Decoder: Send {
     fn reset(&mut self);
 }
 
-/// The best decoder this build has: VideoToolbox on Apple devices, the stand-in elsewhere.
+/// The best decoder this build has: VideoToolbox on Apple devices, OpenH264 elsewhere.
 pub fn platform_decoder() -> Box<dyn H264Decoder> {
     #[cfg(target_vendor = "apple")]
     return Box::new(VtDecoder::new());
     #[cfg(not(target_vendor = "apple"))]
-    Box::new(StubDecoder::new())
+    match OpenH264Decoder::new() {
+        Ok(decoder) => Box::new(decoder),
+        // OpenH264 failing to start is not expected; fall back to the stand-in.
+        Err(_) => Box::new(StubDecoder::new()),
+    }
 }
