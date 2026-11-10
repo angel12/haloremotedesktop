@@ -60,7 +60,7 @@ LDAP, group rules and pending grants (slice 4). Recovery admins, the break-glass
 | Vault Key (VK), `key_id` n | Every record envelope except overlays (existing) | `wrapped_vk`: sealed, purpose `"vault-key"`, ids `vault_id ‖ user_id` (unchanged) |
 | CAK, `cak_key_id` m | Each credential's CK, inside the credential row (slice 1 framing, unchanged) | `wrapped_cak`: sealed, purpose `"cak"`, ids `vault_id ‖ user_id`; only scope All |
 | CK, one per credential | That credential's inner envelope (unchanged) | `wrapped_cks[]`: sealed, purpose `"credential-key"`, ids `vault_id ‖ user_id ‖ credential_id`; only scope Selected, only the chosen ids |
-| Personal Key (PK), per user per vault | That user's `overlay` records | `wrapped_pk`: sealed to the user by themselves, purpose `"personal-key"`, ids `vault_id ‖ user_id` |
+| Personal Key (PK), per user per vault | That user's `overlay` records | Never sent: each device derives it, HKDF-SHA256(ikm = the user's X25519 secret, salt = `vault_id`, info = `"halo personal key v1"` ‖ `user_id`). The server neither stores nor supplies it, so it can't substitute one |
 
 - **The CAK of a shared server vault is random** and lives only in grants. It is never sealed under the VK (a None member holds the VK). New server vaults and Move to Server start with a random CAK (`cak_key_id` 2). Migrated slice 2 vaults keep the derived CAK until §6.3.
 - **`key_id` and `cak_key_id` go up by one per rotation.** The vault's current `key_id` is server state (§5.1). iCloud and Local vaults are unchanged.
@@ -129,7 +129,7 @@ The server replays the log too, as defence in depth, and keeps `grants` in step 
 ### 5.1 Storage (migration v3)
 
 - `vaults` adds `key_id INTEGER NOT NULL DEFAULT 1`, `log_head_seq`, `log_head_hash` (null until a genesis), and `rotation_due INTEGER` (when set, a removal or narrowing awaits rotation).
-- `grants` adds `key_id`, `wrapped_cak` (nullable), `wrapped_pk` (nullable) and `admin_removed_at` (nullable). `role` and `scope` mirror the log.
+- `grants` adds `key_id`, `wrapped_cak` (nullable) and `admin_removed_at` (nullable). `role` and `scope` mirror the log.
 - New `grant_cks (vault_id, user_id, credential_id, sealed_ck, PRIMARY KEY (vault_id, user_id, credential_id))`.
 - New `vault_log (vault_id, seq, bytes, signer, kind, created_at, PRIMARY KEY (vault_id, seq))`.
 - New `rotations (id, vault_id UNIQUE, by_user, new_key_id, base_seq, started_at)` and `staged_records (rotation_id, id, rtype, schema, envelope, deleted, staged_from_seq)`.
@@ -141,13 +141,12 @@ The server replays the log too, as defence in depth, and keeps `grants` in step 
 | Method and path | Purpose |
 |---|---|
 | `GET /users?q=` | Users with a key pair who aren't disabled, whose username starts with `q` (case-insensitive), at most 50: `{ id, username, public_x25519, public_ed25519 }` |
-| `GET /vaults` | As before; each grant adds `key_id`, `cak_key_id`, `wrapped_cak`, `wrapped_cks: [{ credential_id, sealed }]`, `wrapped_pk`, `log_head: { seq, hash }`, `rotation_due` |
+| `GET /vaults` | As before; each grant adds `key_id`, `cak_key_id`, `wrapped_cak`, `wrapped_cks: [{ credential_id, sealed }]`, `log_head: { seq, hash }`, `rotation_due` |
 | `POST /vaults` | `{ id, genesis, wrapped_vk, wrapped_cak }`; the genesis must be signed by the caller and commit to `key_id` 1 and `cak_key_id` 2 |
 | `GET /vaults/{v}/log?after=` | Entries after `seq` (all when absent), as opaque bytes, oldest first |
 | `GET /vaults/{v}/members` | Display data for any member: `{ user_id, username, role, scope, admin_removed, added_at }` and the vault's `rotation_due` |
 | `POST /vaults/{v}/log` | `{ entry, grant? }` for `genesis` (§6.2), `add`, `change` or `remove`. `add`/`change` include the subject's new sealed keys. The log append and the grant update happen in one transaction. A `remove`, or a `change` that narrows, deletes the access and sets `rotation_due` |
 | `POST /vaults/{v}/leave` | `{ entry }`: the caller's own signed `remove` |
-| `PUT /vaults/{v}/me/personal-key` | `{ wrapped_pk }`; only when none is set (409 otherwise) |
 | `POST /vaults/{v}/rotations` | Manager only. `{ new_key_id, base_seq }` → `{ rotation_id }`. 409 `rotation_open` while another is open; an open rotation is abandoned 1 hour after its last request |
 | `PUT /vaults/{v}/rotations/{r}/records` | Staged re-encrypted records `{ id, rtype, schema, from_seq, envelope, deleted }`, at most 200 per request and 16 MiB |
 | `POST /vaults/{v}/rotations/{r}/commit` | `{ entries, grants }` (§5.3) |
@@ -191,7 +190,7 @@ Afterwards the server sends `rekeyed` to every member.
   4. on `changed_since_stage`, pull, reseal those ids, stage them and commit again, up to 5 times; otherwise abandon and retry at the next open. On `rotation_open`, wait for the other Manager's rotation.
 - **Receiving `rekeyed`** (every member): fetch and verify the log and the grant and check commitments; keep the previous VK in memory until the local outbox is resealed; reset the cursor and pull from 0 (every `seq` is new); a push that gets `stale_key` is resealed under the new key and resent. A device that was offline catches up the same way on its next sync.
 - **Save for me:** connecting with no decryptable credential prompts for one, with a **Save for me** switch.
-  - On first use the app creates the PK, seals it to the user and calls `PUT /me/personal-key`.
+  - The PK is derived from the user's key pair (§3.1), so there is nothing to create or fetch: Save for me works whenever the key pair is unlocked, offline included.
   - Each saved sign-in is an `overlay` record `{ host_id, credential }` under the PK (`key_id` 0 on the wire). The server stores and serves it only for its owner.
   - **Resolution order:** the computer's own or inherited credential if decryptable, then the user's overlay entry, then the prompt.
   - Overlays survive rotation, and the server deletes them on leave or removal, after the "Access removed" notice offered an export.
@@ -210,7 +209,7 @@ While a vault's CAK is the derived one (`cak_key_id` 1), anyone with the VK can 
 
 ### 6.4 Crate changes
 
-- **`core-vault`:** commitments, the `"cak"`, `"credential-key"` and `"personal-key"` sealing helpers, fingerprints.
+- **`core-vault`:** commitments, the `"cak"` and `"credential-key"` sealing helpers, the derived Personal Key, fingerprints.
 - **`core-store`:** a repository that reads a credential under a CK opened from a grant (no CAK), the `overlay` record type under the PK, and resealing every record under a new VK and CAK for a rotation. Rows under another `key_id` stay "unreadable, untouched", as today.
 - **`sync-http`:** the new endpoints, `stale_key`, `rekeyed` and `members_changed` handling, the staged rotation upload.
 - **`ffi`:**
@@ -261,7 +260,7 @@ In addition to the slice 2 table:
 | Area | Tests |
 |---|---|
 | `vault-log` | Encoding round trips; property tests rejecting a forged signature, a non-Manager signer, reordered or dropped entries, a broken hash chain, a state with no Manager, a Manager with a narrower scope; rollback and fork detection |
-| `core-vault` | Commitment determinism and separation; CAK, CK and PK sealing round trips; wrong purpose or ids fail; fingerprint digits |
+| `core-vault` | Commitment determinism and separation; CAK and CK sealing round trips; wrong purpose or ids fail; the derived PK is the same on every device and differs per vault and user; fingerprint digits |
 | `core-store` | Credential readable by CK alone; overlay under PK; reseal for rotation keeps every record readable under the new keys only |
 | `server` | Section 2's matrix for reads and writes; `GET /users`; log append rules, `log_conflict`, genesis rules; rotation stage, commit, `changed_since_stage`, `rotation_open`, abandonment; `stale_key`; overlay ownership; admin removal and last-Manager rules; v3 migration of a slice 2 database |
 | `sync-http` end to end | Three users (Manager, Editor with Selected, Viewer with None) and an in-process server: share; filtering; Save for me; removal → rotation, after which the removed user's old keys open nothing new; an offline device catching up after a rotation; a push resealed after `stale_key`; the legacy genesis upgrade; §6.3 before the first None grant |
