@@ -16,13 +16,25 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     private let onStatus: @Sendable () -> Void
     private let onVaultStatus: @Sendable (String) -> Void
     private let onVaultGone: @Sendable (String) -> Void
+    private let onMembers: @Sendable (String) -> Void
+    private let onRotation: @Sendable (String, UInt32, UInt32) -> Void
+    private let onTrustProblem: @Sendable (String, TrustProblem) -> Void
+    private let onForbidden: @Sendable (String, String) -> Void
 
     init(keyStore: VaultKeyStore, onStatus: @escaping @Sendable () -> Void,
-         onVaultStatus: @escaping @Sendable (String) -> Void, onVaultGone: @escaping @Sendable (String) -> Void) {
+         onVaultStatus: @escaping @Sendable (String) -> Void, onVaultGone: @escaping @Sendable (String) -> Void,
+         onMembers: @escaping @Sendable (String) -> Void = { _ in },
+         onRotation: @escaping @Sendable (String, UInt32, UInt32) -> Void = { _, _, _ in },
+         onTrustProblem: @escaping @Sendable (String, TrustProblem) -> Void = { _, _ in },
+         onForbidden: @escaping @Sendable (String, String) -> Void = { _, _ in }) {
         self.keyStore = keyStore
         self.onStatus = onStatus
         self.onVaultStatus = onVaultStatus
         self.onVaultGone = onVaultGone
+        self.onMembers = onMembers
+        self.onRotation = onRotation
+        self.onTrustProblem = onTrustProblem
+        self.onForbidden = onForbidden
     }
 
     /// True only once stored: Rust keeps the new token unused until then and asks again.
@@ -44,6 +56,10 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     func statusChanged(accountId: String) { onStatus() }
     func vaultStatusChanged(entryId: String) { onVaultStatus(entryId) }
     func vaultGone(entryId: String) { onVaultGone(entryId) }
+    func membersChanged(entryId: String) { onMembers(entryId) }
+    func rotationProgress(entryId: String, done: UInt32, total: UInt32) { onRotation(entryId, done, total) }
+    func vaultTrustProblem(entryId: String, problem: TrustProblem) { onTrustProblem(entryId, problem) }
+    func recordForbidden(entryId: String, recordId: String) { onForbidden(entryId, recordId) }
 }
 
 /// One server account (one per server): its sign-in state, its sync status and its
@@ -73,6 +89,12 @@ final class ServerStore: Identifiable {
     @ObservationIgnored var onVaultGone: ((String) -> Void)?
     /// Called after a vault's status changed (a pull may have brought its name).
     @ObservationIgnored var onVaultStatusChange: ((String) -> Void)?
+    /// Shared vaults (spec §7): the member list or the keys changed, a rotation advanced
+    /// (done, total), a trust check failed, the server refused a record change.
+    @ObservationIgnored var onMembersChanged: ((String) -> Void)?
+    @ObservationIgnored var onRotationProgress: ((String, UInt32, UInt32) -> Void)?
+    @ObservationIgnored var onTrustProblem: ((String, TrustProblem) -> Void)?
+    @ObservationIgnored var onRecordForbidden: ((String) -> Void)?
 
     /// Sets the listener first, as `resume` and token rotation need it.
     init(account: ServerAccount, keyStore: VaultKeyStore, passphrases: PassphraseSchedule) {
@@ -87,7 +109,15 @@ final class ServerStore: Identifiable {
             keyStore: keyStore,
             onStatus: { [weak self] in Task { @MainActor in self?.refresh() } },
             onVaultStatus: { [weak self] entry in Task { @MainActor in self?.refreshVault(entry) } },
-            onVaultGone: { [weak self] entry in Task { @MainActor in self?.onVaultGone?(entry) } }
+            onVaultGone: { [weak self] entry in Task { @MainActor in self?.onVaultGone?(entry) } },
+            onMembers: { [weak self] entry in Task { @MainActor in self?.onMembersChanged?(entry) } },
+            onRotation: { [weak self] entry, done, total in
+                Task { @MainActor in self?.onRotationProgress?(entry, done, total) }
+            },
+            onTrustProblem: { [weak self] entry, problem in
+                Task { @MainActor in self?.onTrustProblem?(entry, problem) }
+            },
+            onForbidden: { [weak self] entry, _ in Task { @MainActor in self?.onRecordForbidden?(entry) } }
         )
         self.bridge = bridge
         account.setListener(listener: bridge)
@@ -127,6 +157,13 @@ final class ServerStore: Identifiable {
     func refreshVault(_ entryId: String) {
         vaultStatuses[entryId] = account.vaultStatus(entryId: entryId)
         onVaultStatusChange?(entryId)
+    }
+
+    /// The vault's member list (blocks on the network: runs detached). Nil when it can't be
+    /// read (offline, locked, not a manager's concern): callers keep what they had.
+    func membersInfo(entryId: String) async -> MembersInfo? {
+        let account = account
+        return await Task.detached { try? account.vaultMembers(entryId: entryId).list() }.value
     }
 
     /// Starts syncing with the Keychain's refresh token (nil: none there, so "Sign in

@@ -1,0 +1,289 @@
+import XCTest
+@testable import Halo
+
+/// Slice 3 / P4 task 1: the bridge's new callbacks, a vault's role and its banners.
+@MainActor
+final class SharedVaultStateTests: XCTestCase {
+    private func info(rotationDue: Bool = false, rotating: Bool = false,
+                      role: MemberRole = .manager) -> MembersInfo {
+        MembersInfo(members: [], myRole: role, rotationDue: rotationDue, rotating: rotating)
+    }
+
+    private func localVault() async throws -> VaultStore {
+        let store = try await TestVault.unlockedStore()
+        return try XCTUnwrap(store.vaults.first)
+    }
+
+    // MARK: Bridge
+
+    func testTheBridgeForwardsTheFourSharedVaultCallbacks() {
+        let members = expectation(description: "members")
+        let rotation = expectation(description: "rotation")
+        let trust = expectation(description: "trust")
+        let forbidden = expectation(description: "forbidden")
+        let bridge = ServerBridge(
+            keyStore: EphemeralKeyStore(), onStatus: {}, onVaultStatus: { _ in }, onVaultGone: { _ in },
+            onMembers: { entry in
+                XCTAssertEqual(entry, "e1")
+                members.fulfill()
+            },
+            onRotation: { entry, done, total in
+                XCTAssertEqual([entry, "\(done)/\(total)"], ["e1", "2/5"])
+                rotation.fulfill()
+            },
+            onTrustProblem: { _, problem in
+                XCTAssertEqual(problem, .keyChanged(username: "bob"))
+                trust.fulfill()
+            },
+            onForbidden: { entry, record in
+                XCTAssertEqual([entry, record], ["e1", "r1"])
+                forbidden.fulfill()
+            })
+        bridge.membersChanged(entryId: "e1")
+        bridge.rotationProgress(entryId: "e1", done: 2, total: 5)
+        bridge.vaultTrustProblem(entryId: "e1", problem: .keyChanged(username: "bob"))
+        bridge.recordForbidden(entryId: "e1", recordId: "r1")
+        wait(for: [members, rotation, trust, forbidden], timeout: 5)
+    }
+
+    // MARK: Access
+
+    func testAVaultWithoutARoleIsFullyEditable() async throws {
+        let vault = try await localVault()
+        XCTAssertNil(vault.access)
+        XCTAssertTrue(vault.canEdit)
+        let library = try XCTUnwrap(vault.library)
+        XCTAssertTrue(library.canEdit)
+        XCTAssertTrue(library.canCreateCredentials)
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
+    func testAViewerCannotEditOrCreateItems() async throws {
+        let store = try await TestVault.unlockedStore()
+        let library = try XCTUnwrap(store.library)
+        XCTAssertTrue(store.canCreateItems)
+        library.access = VaultAccess(role: .viewer, scope: .none, canEdit: false, canCreateCredentials: false)
+        XCTAssertFalse(library.canEdit)
+        XCTAssertFalse(library.canCreateCredentials)
+        XCTAssertFalse(store.canCreateItems)
+    }
+
+    func testAnEditorWithSelectedScopeEditsButCreatesNoCredentials() async throws {
+        let vault = try await localVault()
+        let library = try XCTUnwrap(vault.library)
+        library.access = VaultAccess(role: .editor, scope: .selected(credentialIds: ["c1"]), canEdit: true,
+                                     canCreateCredentials: false)
+        XCTAssertTrue(library.canEdit)
+        XCTAssertFalse(library.canCreateCredentials)
+    }
+
+    func testViewerReorderAndTrashAreRefused() async throws {
+        let vault = try await localVault()
+        let library = try XCTUnwrap(vault.library)
+        let folder = try XCTUnwrap(library.newFolder(name: "F", parent: nil))
+        library.access = VaultAccess(role: .viewer, scope: .none, canEdit: false, canCreateCredentials: false)
+        library.selection = .folder(folder)
+        library.trashSelection()
+        XCTAssertEqual(library.children(of: nil).map(\.name), ["F"])
+    }
+
+    func testEveryViewerMutationIsRefusedBeforeItReachesTheCore() async throws {
+        let vault = try await localVault()
+        let library = try XCTUnwrap(vault.library)
+        let folder = try XCTUnwrap(library.newFolder(name: "F", parent: nil))
+        let host = try XCTUnwrap(library.newComputer(name: "H", address: "10.0.0.1", protocols: [.ssh], parent: nil))
+        let endpoint = try XCTUnwrap(library.row(host)?.endpoints.first).id
+        library.trash([host])
+        library.access = VaultAccess(role: .viewer, scope: .none, canEdit: false, canCreateCredentials: false)
+        let tree = library.children(of: nil).map(\.name)
+        let trashed = library.trash().map(\.name)
+        let refused = "Your role doesn't allow this."
+
+        func check(_ what: String, _ attempt: () -> Void, file: StaticString = #filePath, line: UInt = #line) {
+            library.message = nil
+            let before = library.revision
+            attempt()
+            XCTAssertEqual(library.message, refused, what, file: file, line: line)
+            XCTAssertEqual(library.revision, before, "\(what) changed nothing", file: file, line: line)
+        }
+        check("newFolder") { XCTAssertNil(library.newFolder(name: "X", parent: nil)) }
+        check("newComputer") {
+            XCTAssertNil(library.newComputer(name: "X", address: "a", protocols: [.ssh], parent: nil))
+        }
+        check("rename") { XCTAssertFalse(library.rename(folder, to: "Y")) }
+        check("move") { XCTAssertFalse(library.move([host], into: folder)) }
+        check("favorite") { library.setFavorite([folder], true) }
+        check("trash") { library.trash([folder]) }
+        check("restore") { library.restore([host]) }
+        check("emptyTrash") { library.emptyTrash() }
+        check("addEndpoint") { library.addEndpoint(host: host, protocol: .vnc) }
+        check("removeEndpoint") { library.removeEndpoint(host: host, endpoint: endpoint) }
+        check("makeDefault") { library.makeDefault(host: host, endpoint: endpoint) }
+        check("setField") { library.setField(.node(id: host), key: "address", input: .inherit) }
+        check("setCredential") { library.setCredential(.node(id: host), choice: .inherit) }
+        check("setProxmoxGuest") { XCTAssertFalse(library.setProxmoxGuest(host: host, endpoint: endpoint, guest: nil)) }
+        check("trustProxmoxCertificate") {
+            XCTAssertFalse(library.trustProxmoxCertificate(endpoint: endpoint, sha256: "00"))
+        }
+        XCTAssertEqual(library.children(of: nil).map(\.name), tree)
+        XCTAssertEqual(library.trash().map(\.name), trashed)
+    }
+
+    func testAMembersChangeReloadsRotationState() async throws {
+        let vault = try await localVault()
+        vault.membersChanged(info: info(rotationDue: true))
+        XCTAssertEqual(vault.sharedNotices, [.rotationPending])
+        vault.membersChanged(info: info(rotationDue: true, role: .editor))
+        XCTAssertTrue(vault.sharedNotices.isEmpty, "only Managers see Key rotation pending")
+        vault.membersChanged(info: info(rotationDue: false))
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
+    // MARK: Banners
+
+    func testARotationShowsProgressUntilTheMembersChange() async throws {
+        let vault = try await localVault()
+        vault.rotationProgress(done: 0, total: 0)
+        XCTAssertEqual(vault.sharedNotices.first?.title, "Updating keys for \(vault.name)…")
+        guard case .updatingKeys(_, let counting)? = vault.sharedNotices.first else { return XCTFail("no banner") }
+        XCTAssertNil(counting.fraction)
+        vault.rotationProgress(done: 3, total: 4)
+        guard case .updatingKeys(_, let progress)? = vault.sharedNotices.first else { return XCTFail("no banner") }
+        XCTAssertEqual(progress.fraction, 0.75)
+        vault.membersChanged(info: info(rotationDue: true))
+        XCTAssertEqual(vault.sharedNotices, [.rotationPending], "the rotation ended; it is still due")
+    }
+
+    private func changedMember() -> MemberInfo {
+        MemberInfo(userId: "u2", username: "bob", role: .viewer, scope: .none, trust: .keyChanged,
+                   fingerprint: FingerprintInfo(digits: "1", qrPayload: "p"), isMe: false, departed: false)
+    }
+
+    func testAKeyChangedBannerStaysWhileAMemberStillShowsIt() async throws {
+        let vault = try await localVault()
+        vault.report(.keyChanged(username: "bob"))
+        let notice = try XCTUnwrap(vault.sharedNotices.first)
+        XCTAssertEqual(notice.title, "bob's key changed")
+        XCTAssertTrue(notice.isBlocking)
+        vault.membersChanged(info: nil)
+        XCTAssertFalse(vault.sharedNotices.isEmpty, "a failed list read doesn't clear it")
+        vault.membersChanged(info: MembersInfo(members: [changedMember()], myRole: .manager, rotationDue: false,
+                                               rotating: false))
+        XCTAssertFalse(vault.sharedNotices.isEmpty, "a successful list that still shows the change doesn't either")
+        vault.membersChanged(info: MembersInfo(members: [changedMember()], myRole: .manager, rotationDue: false,
+                                               rotating: false), afterVerifiedRefetch: true)
+        XCTAssertFalse(vault.sharedNotices.isEmpty, "not even after Rust's refetch, while the pin shows it")
+        vault.membersChanged(info: info())
+        XCTAssertTrue(vault.sharedNotices.isEmpty, "they were removed: nobody's key is changed")
+    }
+
+    func testAMismatchClearsOnlyAfterAVerifiedRefetch() async throws {
+        let vault = try await localVault()
+        vault.report(.keysMismatch)
+        vault.membersChanged(info: info())
+        XCTAssertEqual(vault.sharedNotices.count, 1, "list() proves nothing about the keys")
+        vault.membersChanged(info: nil, afterVerifiedRefetch: true)
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+        vault.report(.logMismatch)
+        vault.membersChanged(info: info())
+        XCTAssertEqual(vault.sharedNotices.count, 1)
+        vault.membersChanged(info: info(), afterVerifiedRefetch: true)
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
+    func testTheRotationBannerClearsWhenNothingIsRotatingOrTheListIsUnreadable() async throws {
+        let vault = try await localVault()
+        vault.rotationProgress(done: 1, total: 4)
+        vault.membersChanged(info: info(rotating: true))
+        XCTAssertEqual(vault.sharedNotices.count, 1, "still rotating")
+        vault.membersChanged(info: nil)
+        XCTAssertTrue(vault.sharedNotices.isEmpty, "an unreadable list must not leave it stuck")
+        vault.rotationProgress(done: 4, total: 4)
+        vault.membersChanged(info: info(rotating: false))
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
+    func testASlowEarlierMemberListCannotUndoALaterOne() async throws {
+        let store = try await TestVault.unlockedStore()
+        let vault = try XCTUnwrap(store.vaults.first)
+        let late = info(rotationDue: true)
+        let current = info(rotationDue: false)
+        let first = Task {
+            await store.refreshMembers(of: vault) {
+                try? await Task.sleep(for: .milliseconds(300))
+                return late
+            }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        await store.refreshMembers(of: vault) { current }
+        XCTAssertFalse(vault.rotationDue)
+        await first.value
+        XCTAssertFalse(vault.rotationDue, "the slow first answer was dropped")
+    }
+
+    func testAnEventsVerifiedRefetchSurvivesBeingOvertaken() async throws {
+        let store = try await TestVault.unlockedStore()
+        let vault = try XCTUnwrap(store.vaults.first)
+        vault.report(.keysMismatch)
+        let event = Task {
+            await store.refreshMembers(of: vault, afterEvent: true) {
+                try? await Task.sleep(for: .milliseconds(200))
+                return nil
+            }
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        let fresh = info()
+        await store.refreshMembers(of: vault) { fresh }
+        await event.value
+        XCTAssertTrue(vault.sharedNotices.isEmpty, "the newest answer carries the event's verification")
+    }
+
+    func testTheThreeTrustProblemsHaveTheirOwnWords() {
+        let keys = SharedVaultNotice.trust(.keysMismatch, vault: "Work")
+        XCTAssertEqual(keys.title, "This vault's keys don't match its signed member list")
+        let log = SharedVaultNotice.trust(.logMismatch, vault: "Work")
+        XCTAssertTrue(try XCTUnwrap(log.detail).contains(
+            "This server's member list for Work doesn't match what this device saw before"))
+        XCTAssertEqual(Set([keys.identifier, log.identifier,
+                            SharedVaultNotice.trust(.keyChanged(username: "a"), vault: "Work").identifier]).count, 3)
+    }
+
+    func testARefusedEditShowsTheNoticeUntilDismissed() async throws {
+        let vault = try await localVault()
+        vault.recordForbidden()
+        XCTAssertEqual(vault.sharedNotices.map(\.title), ["You no longer have permission to edit this"])
+        XCTAssertFalse(vault.sharedNotices[0].isBlocking)
+        vault.permissionNotice = false
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
+    func testAnOpenErrorBecomesTheBlockingNotice() async throws {
+        let vault = try await localVault()
+        vault.noteOpenError(HaloError.Failed(kind: .keysMismatch, message: "x", retryable: false))
+        XCTAssertEqual(vault.sharedNotices, [.trust(.keysMismatch, vault: vault.name)])
+        vault.noteOpenError(HaloError.Failed(kind: .serverUnreachable, message: "x", retryable: true))
+        XCTAssertEqual(vault.sharedNotices.count, 1)
+    }
+
+    // MARK: Error wording
+
+    func testSharedVaultErrorsMapToTrustProblemsAndWording() {
+        func err(_ kind: ErrorKind, _ text: String = "m") -> HaloError {
+            .Failed(kind: kind, message: text, retryable: false)
+        }
+        XCTAssertEqual(err(.keyChanged, "bob's key changed. Remove them.").trustProblem, .keyChanged(username: "bob"))
+        XCTAssertEqual(err(.memberLogMismatch).trustProblem, .logMismatch)
+        XCTAssertEqual(err(.keysMismatch).trustProblem, .keysMismatch)
+        XCTAssertNil(err(.notAllowed).trustProblem)
+        XCTAssertEqual(presentableMessage(err(.keyChanged, "bob's key changed. Remove them.")),
+                       "bob's key changed. Remove them.")
+        XCTAssertEqual(presentableMessage(err(.keysMismatch)), "This vault's keys don't match its signed member list.")
+        XCTAssertTrue(presentableMessage(err(.lastManager)).contains("at least one Manager"))
+        XCTAssertEqual(presentableMessage(err(.notAllowed)), "Your role doesn't allow this.")
+        XCTAssertEqual(presentableMessage(err(.invalid, "plain")), "plain")
+        for kind in [ErrorKind.keyChanged, .memberLogMismatch, .keysMismatch, .lastManager, .notAllowed] {
+            XCTAssertNotNil(err(kind).title)
+        }
+        XCTAssertNil(err(.invalid).title)
+    }
+}

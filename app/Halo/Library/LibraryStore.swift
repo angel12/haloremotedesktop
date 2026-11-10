@@ -50,6 +50,9 @@ final class LibraryStore {
     /// The last command error, shown as a dismissible banner (or inline in the open sheet).
     var message: String?
     private(set) var credentials: [CredentialRow] = []
+    /// A shared server vault's role and scope for this member (nil: full access). Set by
+    /// the `VaultStore` that owns this library.
+    var access: VaultAccess?
     /// Sidebar folders shown expanded.
     var expandedFolders: Set<String> = []
 
@@ -59,6 +62,15 @@ final class LibraryStore {
         self.workspace = workspace
         refreshCredentials()
     }
+
+    /// False for a Viewer: add, rename, move, delete and the inspector's fields are disabled.
+    var canEdit: Bool { access?.canEdit ?? true }
+
+    /// False for a member whose credential scope isn't All (and for a Viewer).
+    var canCreateCredentials: Bool { access?.canCreateCredentials ?? true }
+
+    /// Makes views reload (after the server undid a change made here).
+    func noteChanged() { revision &+= 1 }
 
     // MARK: Shared UI state
 
@@ -186,40 +198,41 @@ final class LibraryStore {
 
     @discardableResult
     func newFolder(name: String, parent: String?) -> String? {
-        created(perform { try core.createFolder(parent: parent, name: name, position: .end) }, in: parent)
+        created(edit { try core.createFolder(parent: parent, name: name, position: .end) }, in: parent)
     }
 
     @discardableResult
     func newComputer(name: String, address: String, protocols: [ProtocolTag], parent: String?) -> String? {
-        created(perform {
+        created(edit {
             try core.createHost(parent: parent, name: name, address: address, protocols: protocols, position: .end)
         }, in: parent)
     }
 
     @discardableResult
     func rename(_ id: String, to name: String) -> Bool {
-        perform { try core.rename(id: id, name: name) } != nil
+        edit { try core.rename(id: id, name: name) } != nil
     }
 
     @discardableResult
     func move(_ ids: [String], into parent: String?) -> Bool {
-        perform { try core.moveNodes(ids: ids, parent: parent, position: .end) } != nil
+        edit { try core.moveNodes(ids: ids, parent: parent, position: .end) } != nil
     }
 
     /// Applies a List `onMove` to Rust sort keys.
     func reorder(rows: [NodeRow], from: IndexSet, to: Int, parent: String?) {
+        guard canEdit else { return }
         let ids = from.map { rows[$0].id }
         let position: Position = to < rows.count ? .before(id: rows[to].id) : .end
         if case .before(let anchor) = position, ids.contains(anchor) { return }
-        perform { try core.moveNodes(ids: ids, parent: parent, position: position) }
+        edit { try core.moveNodes(ids: ids, parent: parent, position: position) }
     }
 
     func setFavorite(_ ids: [String], _ favorite: Bool) {
-        perform { try core.setFavorite(ids: ids, favorite: favorite) }
+        edit { try core.setFavorite(ids: ids, favorite: favorite) }
     }
 
     func trash(_ ids: [String]) {
-        guard perform({ try core.trashNodes(ids: ids) }) != nil else { return }
+        guard edit({ try core.trashNodes(ids: ids) }) != nil else { return }
         clearSelectionIfGone()
     }
 
@@ -236,6 +249,7 @@ final class LibraryStore {
 
     /// ⌫ on the Mac sidebar: trashes the selected folder or computer (not a connection).
     func trashSelection() {
+        guard canEdit else { return }
         switch selection {
         case .node(let id), .folder(let id): trash([id])
         case .endpoint, .trash, nil: break
@@ -243,32 +257,32 @@ final class LibraryStore {
     }
 
     func restore(_ ids: [String]) {
-        perform { try core.restoreNodes(ids: ids) }
+        edit { try core.restoreNodes(ids: ids) }
     }
 
     func emptyTrash() {
-        perform { try core.emptyTrash() }
+        edit { try core.emptyTrash() }
     }
 
     // MARK: Connections and inspector
 
     func addEndpoint(host: String, protocol tag: ProtocolTag) {
-        perform { try core.addEndpoint(host: host, protocol: tag) }
+        edit { try core.addEndpoint(host: host, protocol: tag) }
     }
 
     func removeEndpoint(host: String, endpoint: String) {
-        guard perform({ try core.removeEndpoint(host: host, endpoint: endpoint) }) != nil else { return }
+        guard edit({ try core.removeEndpoint(host: host, endpoint: endpoint) }) != nil else { return }
         if selection == .endpoint(host: host, endpoint: endpoint) { selection = .node(host) }
     }
 
     func makeDefault(host: String, endpoint: String) {
-        perform { try core.setDefaultEndpoint(host: host, endpoint: endpoint) }
+        edit { try core.setDefaultEndpoint(host: host, endpoint: endpoint) }
     }
 
     /// Chooses (or with nil clears) the guest a Proxmox connection opens.
     @discardableResult
     func setProxmoxGuest(host: String, endpoint: String, guest: ProxmoxGuestRecord?) -> Bool {
-        perform { try core.setProxmoxGuest(host: host, endpoint: endpoint, guest: guest) } != nil
+        edit { try core.setProxmoxGuest(host: host, endpoint: endpoint, guest: guest) } != nil
     }
 
     /// The guests of a Proxmox connection's server, for the picker. Throws
@@ -279,15 +293,15 @@ final class LibraryStore {
 
     /// Pins the certificate the picker was just shown, if it's still the one the server presented.
     func trustProxmoxCertificate(endpoint: String, sha256: String) -> Bool {
-        perform { try core.trustProxmoxCertificate(endpointId: endpoint, sha256: sha256) } != nil
+        edit { try core.trustProxmoxCertificate(endpointId: endpoint, sha256: sha256) } != nil
     }
 
     func setField(_ target: Target, key: String, input: FieldInput) {
-        perform { try core.setField(target: target, key: key, value: input) }
+        edit { try core.setField(target: target, key: key, value: input) }
     }
 
     func setCredential(_ target: Target, choice: CredChoice) {
-        perform { try core.setCredential(target: target, choice: choice) }
+        edit { try core.setCredential(target: target, choice: choice) }
     }
 
     /// Clears an override. Credentials have their own command; Rust rejects `setField` on them.
@@ -408,6 +422,16 @@ final class LibraryStore {
         let ok = perform(body) != nil
         refreshCredentials()
         return ok
+    }
+
+    /// A change to the vault's computers and folders: refused for a Viewer, before it reaches Rust.
+    @discardableResult
+    private func edit<T>(_ body: () throws -> T) -> T? {
+        guard canEdit else {
+            message = SharedVaultWording.message(for: .notAllowed, detail: "")
+            return nil
+        }
+        return perform(body)
     }
 
     @discardableResult

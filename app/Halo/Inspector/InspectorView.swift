@@ -33,13 +33,16 @@ struct InspectorView: View {
                     Section(section.title) {
                         ForEach(section.fields, id: \.key) { FieldRow(target: target, field: $0) }
                     }
+                    .disabled(!library.canEdit)
                     // After the address, port and credential: the guest (spec §8).
                     if index == 0, let ids = proxmoxEndpoint {
                         ProxmoxGuestSection(host: ids.host, endpoint: ids.endpoint, choosing: $choosingGuest)
+                            .disabled(!library.canEdit)
                     }
                 }
                 if case .node(let id) = target, let row = library.row(id), !row.isFolder {
                     EndpointsSection(row: row)
+                        .disabled(!library.canEdit)
                 }
                 if !model.links.isEmpty {
                     Section(linksTitle) {

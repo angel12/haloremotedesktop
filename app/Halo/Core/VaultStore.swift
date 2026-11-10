@@ -82,6 +82,22 @@ final class VaultStore: Identifiable {
     /// A vault moved to a server from this device whose iCloud zone is still there
     /// (Delete iCloud Copy… offers to remove it).
     private(set) var hasICloudCopy = false
+    /// False for a Viewer of a shared vault (a vault with no role is fully editable).
+    var canEdit: Bool { access?.canEdit ?? true }
+
+    /// A shared server vault's role and scope for this member; nil for every other vault
+    /// (full access) and while locked. Refreshed on unlock and on `membersChanged`.
+    private(set) var access: VaultAccess? {
+        didSet { library?.access = access }
+    }
+    /// While this device rotates the vault's keys: records done of the total counted.
+    private(set) var rotation: RotationProgress?
+    /// A Manager's vault whose server still wants a key rotation ("Key rotation pending").
+    private(set) var rotationDue = false
+    /// A failed trust check, from the live follower or from opening: a blocking notice.
+    private(set) var trustProblem: TrustProblem?
+    /// The server refused a change made here: "You no longer have permission to edit this".
+    var permissionNotice = false
 
     /// Nil when the database couldn't be opened (`phase` is `.failed`).
     @ObservationIgnored private(set) var core: HaloCore?
@@ -119,6 +135,7 @@ final class VaultStore: Identifiable {
         }
         guard case .success(let core) = opened else { return }
         self.core = core
+        if phase == .unlocked { access = core.access() }
         if entry.kind == .icloud {
             sync = SyncController(core: core, containerID: cloudContainer, key: key)
         }
@@ -148,8 +165,82 @@ final class VaultStore: Identifiable {
     /// Reads the core's state again (after a change, an unlock or a lock).
     func refreshPhase() {
         guard let core else { return }
-        phase = Self.phase(of: core)
+        let next = Self.phase(of: core)
+        // Before `phase` changes, so the library made for it already knows its role.
+        access = next == .unlocked ? core.access() : nil
+        if next != .unlocked {
+            rotation = nil
+            rotationDue = false
+        }
+        phase = next
         refreshStatus()
+    }
+
+    /// A vault's role refreshed from the cached member log (works offline).
+    func refreshAccess() {
+        access = phase == .unlocked ? core?.access() : nil
+    }
+
+    // MARK: Shared vaults
+
+    struct RotationProgress: Equatable {
+        var done: UInt32
+        var total: UInt32
+
+        /// 0...1, or nil while the records are still being counted.
+        var fraction: Double? { total == 0 ? nil : min(1, Double(done) / Double(total)) }
+    }
+
+    /// `membersChanged`: the member list or the keys changed (a rotation, when this device
+    /// ran it, has ended). `info` is `VaultMembers.list()`, nil when it couldn't be read.
+    /// `afterVerifiedRefetch` is true only for Rust's own event, which fires after it verified
+    /// the log and grant again; a plain `list()` proves nothing about the keys.
+    func membersChanged(info: MembersInfo?, afterVerifiedRefetch: Bool = false) {
+        refreshAccess()
+        // The rotation ended, or there is none: never leave the progress banner up.
+        if info?.rotating != true { rotation = nil }
+        if afterVerifiedRefetch {
+            switch trustProblem {
+            case .logMismatch?, .keysMismatch?: trustProblem = nil
+            default: break
+            }
+        }
+        guard let info else { return }
+        // A changed key stays a blocking warning while anyone's pin still shows it.
+        if case .keyChanged? = trustProblem, !info.members.contains(where: { $0.trust == .keyChanged }) {
+            trustProblem = nil
+        }
+        rotationDue = info.rotationDue && info.myRole == .manager
+    }
+
+    /// `rotationProgress` (only on the rotating device).
+    func rotationProgress(done: UInt32, total: UInt32) {
+        rotation = RotationProgress(done: done, total: total)
+    }
+
+    /// `vaultTrustProblem`, or an open that failed with the matching error.
+    func report(_ problem: TrustProblem) { trustProblem = problem }
+
+    /// An error that opened nothing: a trust problem becomes the blocking notice.
+    func noteOpenError(_ error: Error) {
+        if let problem = (error as? HaloError)?.trustProblem { trustProblem = problem }
+    }
+
+    /// `recordForbidden`: the local copy was put back to the server's; lists are reloaded.
+    func recordForbidden() {
+        permissionNotice = true
+        library?.refreshCredentials()
+        library?.noteChanged()
+    }
+
+    /// The banners a shared vault shows, in order (spec §7, §8).
+    var sharedNotices: [SharedVaultNotice] {
+        var notices: [SharedVaultNotice] = []
+        if let rotation { notices.append(.updatingKeys(vault: name, progress: rotation)) }
+        else if rotationDue { notices.append(.rotationPending) }
+        if let trustProblem { notices.append(.trust(trustProblem, vault: name)) }
+        if permissionNotice { notices.append(.noPermission) }
+        return notices
     }
 
     func updateEntry(_ entry: VaultEntry) { self.entry = entry }
@@ -218,7 +309,13 @@ final class VaultStore: Identifiable {
     func unlock(fromGrantOf account: ServerAccount) async throws {
         guard core != nil else { throw Self.noCore }
         let id = id
-        _ = try await Task.detached { try account.unlockVault(entryId: id) }.value
+        do {
+            _ = try await Task.detached { try account.unlockVault(entryId: id) }.value
+        } catch {
+            noteOpenError(error)
+            throw error
+        }
+        trustProblem = nil
         refreshPhase()
         snapshotIfDue()
     }
@@ -381,6 +478,7 @@ final class VaultStore: Identifiable {
         if phase == .unlocked {
             if library == nil, let core {
                 let library = LibraryStore(core: core, vaultId: id, workspace: workspace)
+                library.access = access
                 self.library = library
                 onLibrary?(library)
             }
@@ -390,6 +488,50 @@ final class VaultStore: Identifiable {
             // Nothing may act on a locked vault, nor be hosted in another vault's library.
             if workspace.sheet?.vault == id { workspace.sheet = nil }
             if workspace.selection?.vault == id { workspace.selection = nil }
+        }
+    }
+}
+
+/// A banner of a shared vault (server spec §7).
+enum SharedVaultNotice: Equatable {
+    case updatingKeys(vault: String, progress: VaultStore.RotationProgress)
+    case rotationPending
+    case trust(TrustProblem, vault: String)
+    case noPermission
+
+    var title: String {
+        switch self {
+        case .updatingKeys(let vault, _): "Updating keys for \(vault)…"
+        case .rotationPending: "Key rotation pending"
+        case .trust(let problem, let vault): SharedVaultWording.message(for: problem, vault: vault).title
+        case .noPermission: "You no longer have permission to edit this"
+        }
+    }
+
+    var detail: String? {
+        switch self {
+        case .updatingKeys: nil
+        case .rotationPending:
+            "Halo will try again the next time this vault opens. Members who were removed are already cut off."
+        case .trust(let problem, let vault): SharedVaultWording.message(for: problem, vault: vault).detail
+        case .noPermission: "Your change was undone. Ask a Manager if you need to edit here."
+        }
+    }
+
+    /// Blocking: the person has to deal with it (it can't be dismissed).
+    var isBlocking: Bool {
+        if case .trust = self { return true }
+        return false
+    }
+
+    var identifier: String {
+        switch self {
+        case .updatingKeys: "rotationProgress"
+        case .rotationPending: "rotationPending"
+        case .trust(.keyChanged, _): "trustKeyChanged"
+        case .trust(.logMismatch, _): "trustLogMismatch"
+        case .trust(.keysMismatch, _): "trustKeysMismatch"
+        case .noPermission: "noPermission"
         }
     }
 }

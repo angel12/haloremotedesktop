@@ -98,6 +98,14 @@ struct VaultHeader: View {
             Image(systemName: VaultKindLabel.symbol(vault.entry.kind))
                 .accessibilityLabel(VaultKindLabel.name(vault.entry.kind))
             Text(vault.name)
+            if vault.access?.canEdit == false {
+                Text("View only")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .background(.quaternary, in: Capsule())
+                    .accessibilityIdentifier("viewOnly-\(vault.name)")
+            }
             if let server = store.server(of: vault), let summary = ServerStatusSummary(server.status(ofVault: vault.id)) {
                 Text(summary.title)
                     .font(.caption2)
@@ -131,6 +139,7 @@ struct VaultHeader: View {
                     newName = vault.name
                     renaming = true
                 }
+                .disabled(!vault.canEdit)
                 .accessibilityIdentifier("renameVault")
                 Button("Vault Settings…", systemImage: "gearshape") {
                     store.settingsVaultId = vault.id

@@ -24,6 +24,9 @@ struct ServerBanners: View {
             }
             .accessibilityIdentifier("serverSignedOut-\(vault.name)")
         }
+        ForEach(vault.sharedNotices, id: \.identifier) { notice in
+            SharedVaultNoticeRow(notice: notice) { vault.permissionNotice = false }
+        }
         if vault.gone {
             VStack(alignment: .leading, spacing: 6) {
                 Label("\(vault.name) was deleted on \(server.host), or your access to it was removed.",
@@ -38,6 +41,59 @@ struct ServerBanners: View {
                     .accessibilityIdentifier("removeGoneVault-\(vault.name)")
             }
             .sheet(isPresented: $removing) { RemoveVaultSheet(vault: vault) }
+        }
+    }
+}
+
+/// One shared-vault banner (server spec §7): rotation progress, a pending rotation, a
+/// blocking trust problem, or a refused edit (the only one the person can dismiss).
+struct SharedVaultNoticeRow: View {
+    let notice: SharedVaultNotice
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top) {
+                Label(notice.title, systemImage: symbol)
+                    .foregroundStyle(color)
+                if case .noPermission = notice {
+                    Spacer()
+                    Button("Dismiss", systemImage: "xmark", action: dismiss)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                }
+            }
+            if case .updatingKeys(_, let progress) = notice {
+                if let fraction = progress.fraction {
+                    ProgressView(value: fraction)
+                } else {
+                    ProgressView()
+                }
+            }
+            if let detail = notice.detail {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sharedNotice-\(notice.identifier)")
+    }
+
+    private var symbol: String {
+        switch notice {
+        case .updatingKeys: "key.horizontal"
+        case .rotationPending: "clock.badge.exclamationmark"
+        case .trust: "exclamationmark.shield"
+        case .noPermission: "lock"
+        }
+    }
+
+    private var color: Color {
+        switch notice {
+        case .updatingKeys: .secondary
+        case .rotationPending, .noPermission: .orange
+        case .trust: .red
         }
     }
 }
