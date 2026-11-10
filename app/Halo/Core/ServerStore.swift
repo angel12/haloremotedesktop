@@ -159,6 +159,12 @@ final class ServerStore: Identifiable {
         onVaultStatusChange?(entryId)
     }
 
+    /// The vault's members object for the Members sheet (needs the key pair unlocked).
+    func vaultMembers(entryId: String) async throws -> VaultMembers {
+        let account = account
+        return try await Task.detached { try account.vaultMembers(entryId: entryId) }.value
+    }
+
     /// The vault's member list (blocks on the network: runs detached). Nil when it can't be
     /// read (offline, locked, not a manager's concern): callers keep what they had.
     func membersInfo(entryId: String) async -> MembersInfo? {
