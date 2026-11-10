@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use halo_ffi::{
-    FieldInput, FieldValue, HaloCore, NodeKindTag, NodeRow, Position, ProtocolTag, Target,
-    VaultEntry, VaultKind, VaultRegistry, VaultState,
+    FieldInput, FieldValue, HaloCore, NodeKindTag, NodeRow, Position, ProtocolTag,
+    ProxmoxGuestRecord, Target, VaultEntry, VaultKind, VaultRegistry, VaultState,
 };
 use iced::widget::{
     button, checkbox, column, container, row, rule, scrollable, space, text, text_input,
@@ -15,6 +15,7 @@ use iced::widget::{
 use iced::{Element, Fill, Font, Subscription, Task};
 use zeroize::Zeroize;
 
+use crate::guests::{self, GuestMessage, GuestPicker, Outcome};
 use crate::keys::KeyStore;
 use crate::settings::Settings;
 use crate::tabs::{self, Tab, TabMessage};
@@ -181,7 +182,10 @@ enum Pane {
     Node {
         vault: String,
         row: NodeRow,
+        /// Per connection id: what the details show beyond the row.
+        endpoints: HashMap<String, EndpointInfo>,
     },
+    Guests(GuestPicker),
     NewFolder {
         vault: String,
         parent: Option<String>,
@@ -206,6 +210,7 @@ impl Pane {
             | Pane::Node { vault, .. }
             | Pane::NewFolder { vault, .. }
             | Pane::NewHost { vault, .. } => Some(vault),
+            Pane::Guests(picker) => Some(&picker.vault),
         }
     }
 }
@@ -293,6 +298,15 @@ pub enum Message {
     },
     WindowSize(iced::Size),
     Scale(f32),
+    /// Open the guest picker for a Proxmox connection.
+    ChooseGuest {
+        vault: String,
+        host: String,
+        endpoint: String,
+    },
+    Guests(GuestMessage),
+    /// The screen on show has a new frame; the redraw after any message draws it.
+    Frame,
     SelectTab(Option<u64>),
     CloseTab(u64),
     Tab(u64, TabMessage),
@@ -345,7 +359,15 @@ impl App {
             iced::window::Event::Rescaled(scale) => Some(Message::Scale(scale)),
             _ => None,
         });
-        Subscription::batch([sessions, window])
+        // Only the screen on show redraws when its frames arrive.
+        let frames = self
+            .active
+            .and_then(|id| self.tab(id))
+            .and_then(Tab::frame_watch)
+            .map(|watch| {
+                Subscription::run_with(watch, crate::screen::frames).map(|_| Message::Frame)
+            });
+        Subscription::batch([sessions, window].into_iter().chain(frames))
     }
 
     /// What a new graphical session asks for: the area beside the sidebar
@@ -406,8 +428,11 @@ impl App {
             return;
         }
         match (&mut self.pane, core) {
-            (Pane::Node { row, .. }, Some(core)) => match core.node(row.id.clone()) {
-                Ok(fresh) if !fresh.deleted => *row = fresh,
+            (Pane::Node { row, endpoints, .. }, Some(core)) => match core.node(row.id.clone()) {
+                Ok(fresh) if !fresh.deleted => {
+                    *endpoints = endpoint_info(&core, &fresh);
+                    *row = fresh;
+                }
                 _ => self.pane = Pane::Empty,
             },
             (Pane::Unlock { .. }, Some(_)) | (_, None) => self.pane = Pane::Empty,
@@ -419,7 +444,7 @@ impl App {
     /// else at the top level.
     fn insertion_parent(&self, vault_id: &str) -> Option<String> {
         match &self.pane {
-            Pane::Node { vault, row } if vault == vault_id => match row.kind {
+            Pane::Node { vault, row, .. } if vault == vault_id => match row.kind {
                 NodeKindTag::Folder => Some(row.id.clone()),
                 NodeKindTag::Host => row.parent_id.clone(),
             },
@@ -557,8 +582,41 @@ impl App {
                     .vault(&vault)
                     .and_then(|v| v.rows.values().flatten().find(|r| r.id == id))
                     .cloned();
-                if let Some(row) = row {
-                    self.show(Pane::Node { vault, row });
+                let core = self.vault(&vault).and_then(|v| v.unlocked_core().cloned());
+                if let (Some(row), Some(core)) = (row, core) {
+                    let endpoints = endpoint_info(&core, &row);
+                    self.show(Pane::Node {
+                        vault,
+                        row,
+                        endpoints,
+                    });
+                }
+            }
+            Message::ChooseGuest {
+                vault,
+                host,
+                endpoint,
+            } => {
+                let Some(core) = self.vault(&vault).and_then(|v| v.unlocked_core().cloned()) else {
+                    return Task::none();
+                };
+                let host_name = core.node(host.clone()).map(|r| r.name).unwrap_or_default();
+                let (picker, task) = GuestPicker::open(vault, host, host_name, endpoint, core);
+                self.show(Pane::Guests(picker));
+                return task.map(Message::Guests);
+            }
+            Message::Guests(message) => {
+                let Pane::Guests(picker) = &mut self.pane else {
+                    return Task::none();
+                };
+                let (task, outcome) = picker.update(message);
+                match outcome {
+                    Outcome::Stay => return task.map(Message::Guests),
+                    Outcome::Picked | Outcome::Cancelled => {
+                        let (vault, id) = (picker.vault.clone(), picker.host.clone());
+                        self.refresh(&vault);
+                        return self.update(Message::SelectNode { vault, id });
+                    }
                 }
             }
             Message::NewFolder(vault) => {
@@ -712,6 +770,7 @@ impl App {
             }
 
             Message::WindowSize(size) => self.window = size,
+            Message::Frame => {}
             Message::Scale(scale) => self.scale = scale,
             Message::Connect {
                 vault,
@@ -1152,7 +1211,12 @@ impl App {
                 }
                 centered(form)
             }
-            Pane::Node { vault, row } => node_view(vault, row),
+            Pane::Node {
+                vault,
+                row,
+                endpoints,
+            } => node_view(vault, row, endpoints),
+            Pane::Guests(picker) => picker.view().map(Message::Guests),
             Pane::NewFolder { name, .. } => form(
                 "New Folder",
                 column![text_input("Name", name)
@@ -1271,7 +1335,50 @@ fn recovery_view(code: &str) -> Element<'_, Message> {
     )
 }
 
-fn node_view<'a>(vault: &'a str, row: &'a NodeRow) -> Element<'a, Message> {
+/// What a computer's details show about one connection beyond its row.
+#[derive(Debug, Clone, Default)]
+struct EndpointInfo {
+    port: Option<i64>,
+    /// Proxmox VE: the guest it opens, once chosen.
+    guest: Option<ProxmoxGuestRecord>,
+}
+
+fn endpoint_info(core: &HaloCore, row: &NodeRow) -> HashMap<String, EndpointInfo> {
+    row.endpoints
+        .iter()
+        .map(|e| {
+            let target = Target::Endpoint {
+                host: row.id.clone(),
+                endpoint: e.id.clone(),
+            };
+            let port = core.inspector(target).ok().and_then(|model| {
+                model
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.fields)
+                    .find(|f| f.key == "port")
+                    .and_then(|f| match f.value {
+                        FieldValue::Integer { value } => Some(value),
+                        _ => None,
+                    })
+            });
+            let guest = (e.protocol == ProtocolTag::Proxmox)
+                .then(|| {
+                    core.proxmox_guest(row.id.clone(), e.id.clone())
+                        .ok()
+                        .flatten()
+                })
+                .flatten();
+            (e.id.clone(), EndpointInfo { port, guest })
+        })
+        .collect()
+}
+
+fn node_view<'a>(
+    vault: &'a str,
+    row: &'a NodeRow,
+    info: &'a HashMap<String, EndpointInfo>,
+) -> Element<'a, Message> {
     let mut details = column![text(row.name.as_str()).size(26)].spacing(10);
     match row.kind {
         NodeKindTag::Folder => details = details.push(text("Folder").size(13)),
@@ -1279,40 +1386,56 @@ fn node_view<'a>(vault: &'a str, row: &'a NodeRow) -> Element<'a, Message> {
             details = details.push(text(row.address.as_deref().unwrap_or("No address")));
             let mut endpoints = column![text("Connections").size(13)].spacing(6);
             for e in &row.endpoints {
+                let extra = info.get(&e.id).cloned().unwrap_or_default();
                 let mut line = protocol_name(e.protocol).to_owned();
                 if let Some(label) = &e.label {
                     line = format!("{line} — {label}");
                 }
+                if let Some(port) = extra.port {
+                    line = format!("{line}, port {port}");
+                }
                 if e.is_default {
                     line.push_str("  (default)");
                 }
-                let connectable = matches!(
-                    e.protocol,
-                    ProtocolTag::Ssh
-                        | ProtocolTag::Rdp
-                        | ProtocolTag::Vnc
-                        | ProtocolTag::ScreenSharing
-                );
+                let proxmox = e.protocol == ProtocolTag::Proxmox;
+                // A Proxmox connection opens a guest's console: it needs one chosen.
+                let connectable = !proxmox || extra.guest.is_some();
                 let connect = connectable.then(|| Message::Connect {
                     vault: vault.to_owned(),
                     endpoint: e.id.clone(),
-                    host_name: row.name.clone(),
+                    host_name: match &extra.guest {
+                        Some(g) => g.name.clone().unwrap_or_else(|| row.name.clone()),
+                        None => row.name.clone(),
+                    },
                     protocol: e.protocol,
                 });
-                let label = if connect.is_some() {
-                    "Connect"
-                } else {
-                    "Coming soon"
-                };
-                endpoints = endpoints.push(
-                    row![
-                        text(line).width(Fill),
-                        button(text(label).size(13))
-                            .style(button::secondary)
-                            .on_press_maybe(connect),
-                    ]
-                    .align_y(iced::Center),
+                let mut line_row = row![text(line).width(Fill)]
+                    .spacing(8)
+                    .align_y(iced::Center);
+                if proxmox {
+                    line_row = line_row.push(
+                        button(text("Choose Guest…").size(13))
+                            .style(button::text)
+                            .on_press(Message::ChooseGuest {
+                                vault: vault.to_owned(),
+                                host: row.id.clone(),
+                                endpoint: e.id.clone(),
+                            }),
+                    );
+                }
+                line_row = line_row.push(
+                    button(text("Connect").size(13))
+                        .style(button::secondary)
+                        .on_press_maybe(connect),
                 );
+                endpoints = endpoints.push(line_row);
+                if proxmox {
+                    let guest = extra
+                        .guest
+                        .as_ref()
+                        .map_or_else(|| "No guest chosen".to_owned(), guests::label);
+                    endpoints = endpoints.push(text(format!("Guest: {guest}")).size(13));
+                }
             }
             if row.endpoints.is_empty() {
                 endpoints = endpoints.push(text("None yet"));

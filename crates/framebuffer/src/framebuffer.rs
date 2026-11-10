@@ -1,4 +1,5 @@
 use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::buffer::Buffer;
 use crate::rect::Rect;
@@ -452,6 +453,30 @@ impl Framebuffer {
     pub fn damage_all(&self) {
         let mut state = self.state();
         state.damage = vec![Rect::new(0, 0, state.current.width, state.current.height)];
+        drop(state);
+        self.cond.notify_all();
+    }
+
+    /// Waits until there is damage no reader has taken yet, or `timeout`
+    /// passes; returns whether there is. Lets a UI sleep until a frame arrives
+    /// instead of redrawing on a timer.
+    pub fn wait_for_damage(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state();
+        loop {
+            if !state.damage.is_empty() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            state = self
+                .cond
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 }
 
@@ -489,6 +514,33 @@ mod tests {
         std::thread::spawn(move || writer.write(|_| ()))
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn waiting_for_damage_wakes_when_a_writer_finishes() {
+        let fb = Arc::new(Framebuffer::new(4, 4));
+        assert!(
+            fb.wait_for_damage(Duration::ZERO),
+            "a new framebuffer is damaged"
+        );
+        fb.read(MAX_DAMAGE, |_| ());
+        assert!(
+            !fb.wait_for_damage(Duration::from_millis(20)),
+            "nothing new yet"
+        );
+
+        let writer = fb.clone();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            writer.write(|p| p.fill(Rect::new(0, 0, 1, 1), [1, 1, 1, 255]));
+        });
+        assert!(fb.wait_for_damage(Duration::from_secs(5)));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "woken by the write, not the timeout"
+        );
+        handle.join().unwrap();
     }
 
     #[test]

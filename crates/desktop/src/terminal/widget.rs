@@ -46,6 +46,8 @@ pub enum Action {
 pub struct TerminalView<'a, Message> {
     terminal: &'a Terminal,
     font_size: f32,
+    /// The session is over: no cursor, since nothing typed goes anywhere.
+    ended: bool,
     on_action: Box<dyn Fn(Action) -> Message + 'a>,
 }
 
@@ -54,8 +56,14 @@ impl<'a, Message> TerminalView<'a, Message> {
         Self {
             terminal,
             font_size: 14.0,
+            ended: false,
             on_action: Box::new(on_action),
         }
+    }
+
+    pub fn ended(mut self, ended: bool) -> Self {
+        self.ended = ended;
+        self
     }
 }
 
@@ -334,7 +342,7 @@ where
         let colors = content.colors;
         let cursor = content.cursor;
         let selection = content.selection;
-        let show_cursor = cursor.shape != CursorShape::Hidden && offset == 0;
+        let show_cursor = cursor.shape != CursorShape::Hidden && offset == 0 && !self.ended;
         let origin_x = bounds.x + PAD;
         let origin_y = bounds.y + PAD;
         let font_size = self.font_size;

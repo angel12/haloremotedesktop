@@ -140,11 +140,16 @@ Signed builds for daily use and TestFlight go through `scripts/archive.sh`; see
 
 `crates/desktop` is an [iced](https://iced.rs) app over the same `halo-ffi` API the
 SwiftUI app uses, linked as a Rust library. It creates and unlocks vaults, edits the tree
-of folders and computers, and opens SSH (a terminal built on `alacritty_terminal`), RDP,
-VNC and Screen Sharing connections in tabs. A remote screen is drawn with wgpu from the
-session's framebuffer. Proxmox and GL.iNet / PiKVM aren't connectable yet. With
-Settings › Remember Vault Keys on, vault keys are kept in the system keyring (Secret
-Service on Linux, Credential Manager on Windows).
+of folders and computers, and opens every connection type in tabs: SSH (a terminal built
+on `alacritty_terminal`), RDP (with sound, through cpal), VNC, Screen Sharing, Proxmox VE
+consoles (with a guest picker) and GL.iNet / PiKVM (H.264 decoded by OpenH264 off Apple
+platforms). A remote screen is drawn with wgpu from the session's framebuffer, with the
+remote pointer, and redrawn only when a frame arrives. With Settings › Remember Vault
+Keys on, vault keys are kept in the system keyring (Secret Service on Linux, Credential
+Manager on Windows).
+
+Building it on Linux needs ALSA's headers (`libasound2-dev` on Debian and Ubuntu,
+`alsa-lib` on Arch) and a C++ compiler for OpenH264.
 
 ```bash
 cargo run -p halo-desktop
@@ -155,6 +160,29 @@ another folder and leave the keyring alone:
 
 ```bash
 HALO_DATA_DIR=/tmp/halo-try HALO_NO_KEYRING=1 cargo run -p halo-desktop
+```
+
+`HALO_MUTE=1` keeps RDP sound off (`test-rdpd` plays a test tone), and
+`HALO_DEBUG_EVENTS=1` prints each session event to stderr.
+
+H.264 (GL.iNet / PiKVM) is decoded by the first of these that works:
+
+1. Cisco's prebuilt OpenH264, if `HALO_OPENH264_LIB` names one (such as
+   `libopenh264-2.7.0-linux64.8.so` from `ciscobinary.openh264.org`). It loads only if
+   its SHA-256 is one of Cisco's published 2.6.0 or 2.7.0 builds.
+2. On Linux, the system's FFmpeg (`libavcodec` 58–63, FFmpeg 4–9), loaded at run time:
+   Halo doesn't link or ship it. A distribution whose FFmpeg has no H.264 (Fedora's
+   default) falls through to the next. `HALO_H264_DECODER=openh264` skips it.
+3. OpenH264 compiled into the app.
+
+H.264 is covered by patents, whatever the code's license: Cisco's patent license
+applies only to its own binaries, and a distribution's FFmpeg is the distribution's
+call. The `halo-h264` tests check FFmpeg and Cisco's library decode exactly as the
+built-in code does; the FFmpeg tests skip without FFmpeg, and Cisco's run when
+`HALO_OPENH264_LIB` is set:
+
+```bash
+HALO_OPENH264_LIB=/path/to/libopenh264-2.7.0-linux64.8.so cargo test -p halo-h264
 ```
 
 ## Local test servers

@@ -13,6 +13,12 @@ jobs:
         with:
           toolchain: 1.94.0
       - uses: Swatinem/rust-cache@v2
+      # The desktop app's sound (cpal) builds against ALSA's headers.
+      - name: ALSA headers
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends libasound2-dev pkg-config
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -30,6 +36,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The desktop app's sound (cpal) builds against ALSA's headers, and halo-h264's
+      # FFmpeg decoder is tested against the system's libavcodec (loaded at run time).
+      - name: ALSA headers and FFmpeg
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends libasound2-dev pkg-config libavcodec-dev
       - name: Temp dir on tmpfs
         # The store tests commit to SQLite row by row; on the container's disk every fsync is
         # slow, which made halo-core-store and halo-ffi take minutes instead of seconds.

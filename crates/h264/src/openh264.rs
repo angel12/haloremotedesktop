@@ -1,9 +1,13 @@
 //! A software H.264 decoder for platforms without VideoToolbox, built on Cisco's OpenH264.
-use openh264::decoder::Decoder;
+use std::path::PathBuf;
+
+use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::formats::YUVSource;
+use openh264::OpenH264API;
 
 use crate::annexb::{nal_type, nal_units, ParameterSets, NAL_IDR, NAL_SLICE};
 use crate::sps::parse_sps;
+use crate::yuv::{self, Planes};
 use crate::{DecodeError, DecodedFrame, H264Decoder};
 
 /// Decodes Annex-B access units in software with OpenH264, to BGRA.
@@ -18,52 +22,71 @@ use crate::{DecodeError, DecodedFrame, H264Decoder};
 /// first slice after OpenH264 reports a corrupt stream. An access unit with no slices
 /// produces no picture and no error.
 pub struct OpenH264Decoder {
+    library: Library,
     decoder: Decoder,
     params: ParameterSets,
     seen_idr: bool,
     pixels: Vec<u8>,
 }
 
+/// Where the OpenH264 code comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Library {
+    /// Compiled into this program from source.
+    Builtin,
+    /// Cisco's prebuilt shared library at this path (`libopenh264-2.7.0-linux64.8.so`,
+    /// `openh264-2.7.0-win64.dll`, …). It loads only if its SHA-256 is one of the
+    /// builds Cisco published, as the `openh264` crate lists them (2.6.0 and 2.7.0).
+    /// Cisco's patent licence covers this binary when the user's machine downloads
+    /// it from Cisco, which the built-in code doesn't get.
+    Cisco(PathBuf),
+}
+
+impl Library {
+    /// Cisco's library if `HALO_OPENH264_LIB` names one, else the built-in code.
+    pub fn from_env() -> Self {
+        match std::env::var_os("HALO_OPENH264_LIB") {
+            Some(path) if !path.is_empty() => Self::Cisco(path.into()),
+            _ => Self::Builtin,
+        }
+    }
+}
+
 impl OpenH264Decoder {
-    /// Creates a decoder, or fails if OpenH264 can't initialise.
+    /// Creates a decoder with the built-in OpenH264, or fails if it can't initialise.
     pub fn new() -> Result<Self, DecodeError> {
+        Self::with_library(Library::Builtin)
+    }
+
+    /// Creates a decoder with `library`; fails if it can't be loaded or initialised.
+    pub fn with_library(library: Library) -> Result<Self, DecodeError> {
         Ok(Self {
-            decoder: new_decoder()?,
+            decoder: new_decoder(&library)?,
+            library,
             params: ParameterSets::new(),
             seen_idr: false,
             pixels: Vec::new(),
         })
     }
-}
 
-fn new_decoder() -> Result<Decoder, DecodeError> {
-    Decoder::new().map_err(|e| DecodeError::Unsupported(format!("OpenH264 failed to start: {e}")))
-}
-
-fn clamp(v: i32) -> u8 {
-    v.clamp(0, 255) as u8
-}
-
-/// Converts BT.601 limited-range I420 to BGRA with opaque alpha, into `out`.
-fn yuv_to_bgra(yuv: &impl YUVSource, out: &mut [u8]) {
-    let (width, height) = yuv.dimensions();
-    let (ys, us, vs) = yuv.strides();
-    let (y_plane, u_plane, v_plane) = (yuv.y(), yuv.u(), yuv.v());
-    for row in 0..height {
-        let y_row = &y_plane[row * ys..row * ys + width];
-        let u_row = &u_plane[(row / 2) * us..];
-        let v_row = &v_plane[(row / 2) * vs..];
-        let dst = &mut out[row * width * 4..(row + 1) * width * 4];
-        for (x, (px, &y)) in dst.as_chunks_mut::<4>().0.iter_mut().zip(y_row).enumerate() {
-            let c = (y as i32 - 16) * 298;
-            let d = u_row[x / 2] as i32 - 128;
-            let e = v_row[x / 2] as i32 - 128;
-            px[0] = clamp((c + 516 * d + 128) >> 8);
-            px[1] = clamp((c - 100 * d - 208 * e + 128) >> 8);
-            px[2] = clamp((c + 409 * e + 128) >> 8);
-            px[3] = 255;
-        }
+    /// The library this decoder runs on.
+    pub fn library(&self) -> &Library {
+        &self.library
     }
+}
+
+fn new_decoder(library: &Library) -> Result<Decoder, DecodeError> {
+    let api = match library {
+        Library::Builtin => OpenH264API::from_source(),
+        Library::Cisco(path) => OpenH264API::from_blob_path(path).map_err(|e| {
+            DecodeError::Unsupported(format!(
+                "Cisco's OpenH264 library at {} can't be used: {e}",
+                path.display()
+            ))
+        })?,
+    };
+    Decoder::with_api_config(api, DecoderConfig::new())
+        .map_err(|e| DecodeError::Unsupported(format!("OpenH264 failed to start: {e}")))
 }
 
 impl H264Decoder for OpenH264Decoder {
@@ -121,7 +144,22 @@ impl H264Decoder for OpenH264Decoder {
             return Err(DecodeError::Corrupt("the picture is empty"));
         }
         self.pixels.resize(width * height * 4, 0);
-        yuv_to_bgra(&yuv, &mut self.pixels);
+        let (ys, us, vs) = yuv.strides();
+        let planes = Planes {
+            width,
+            height,
+            y: yuv.y(),
+            u: yuv.u(),
+            v: yuv.v(),
+            y_stride: ys,
+            u_stride: us,
+            v_stride: vs,
+            full_range: false,
+        };
+        if !planes.complete() {
+            return Err(DecodeError::Corrupt("OpenH264 returned short planes"));
+        }
+        yuv::to_bgra(&planes, &mut self.pixels);
         f(DecodedFrame {
             width: width as u32,
             height: height as u32,
@@ -134,7 +172,7 @@ impl H264Decoder for OpenH264Decoder {
     fn reset(&mut self) {
         self.params.clear();
         self.seen_idr = false;
-        if let Ok(decoder) = new_decoder() {
+        if let Ok(decoder) = new_decoder(&self.library) {
             self.decoder = decoder;
         }
     }

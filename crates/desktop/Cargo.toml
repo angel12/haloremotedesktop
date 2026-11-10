@@ -21,12 +21,16 @@ alacritty_terminal = "0.26"
 serde.workspace = true
 serde_json.workspace = true
 directories = "6"
+# RDP sound: ALSA (and PipeWire through it) on Linux, WASAPI on Windows.
+cpal = "0.18"
 zeroize.workspace = true
 
 [dev-dependencies]
 halo-ssh-testserver.workspace = true
 halo-vnc-testserver.workspace = true
 halo-rdp-testserver.workspace = true
+halo-proxmox-testserver.workspace = true
+halo-pikvm-testserver.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 tempfile.workspace = true
 

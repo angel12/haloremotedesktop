@@ -3,7 +3,7 @@
 mod common;
 
 use common::{access_units, fixture};
-use halo_h264::{nal_type, nal_units, DecodeError, H264Decoder, OpenH264Decoder};
+use halo_h264::{nal_type, nal_units, DecodeError, H264Decoder, Library, OpenH264Decoder};
 
 fn decode(decoder: &mut OpenH264Decoder, au: &[u8]) -> Result<bool, DecodeError> {
     decoder.decode(au, &mut |_| {})
@@ -86,4 +86,94 @@ fn follows_a_resolution_change() {
     }
     assert_eq!(&sizes[..4], &[(160, 120); 4]);
     assert_eq!(&sizes[4..], &[(168, 100); 4]);
+}
+
+/// Cisco's prebuilt library, when `HALO_OPENH264_LIB` names one. These tests
+/// skip without it: CI doesn't download Cisco's binary.
+fn cisco() -> Option<Library> {
+    match Library::from_env() {
+        Library::Builtin => {
+            eprintln!("HALO_OPENH264_LIB isn't set: skipping the test with Cisco's library");
+            None
+        }
+        cisco => Some(cisco),
+    }
+}
+
+/// Every picture of a fixture, as (width, height, BGRA rows without padding).
+fn pictures(decoder: &mut OpenH264Decoder, name: &str) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    for au in access_units(&fixture(name)) {
+        decoder
+            .decode(&au, &mut |f| {
+                let row = f.width as usize * 4;
+                let pixels = f
+                    .bgra
+                    .chunks(f.stride)
+                    .flat_map(|r| &r[..row])
+                    .copied()
+                    .collect();
+                out.push((f.width, f.height, pixels));
+            })
+            .unwrap();
+    }
+    out
+}
+
+#[test]
+fn a_library_that_isnt_one_of_ciscos_builds_is_refused() {
+    let missing = Library::Cisco("/nonexistent/libopenh264.so".into());
+    let Err(DecodeError::Unsupported(message)) = OpenH264Decoder::with_library(missing) else {
+        panic!("a missing library loaded");
+    };
+    assert!(message.contains("can't be used"), "{message}");
+
+    // A real file whose SHA-256 isn't one Cisco published: never loaded.
+    let stranger = format!(
+        "{}/tests/fixtures/solid-320x240.h264",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let Err(DecodeError::Unsupported(message)) =
+        OpenH264Decoder::with_library(Library::Cisco(stranger.into()))
+    else {
+        panic!("a file with an unknown hash loaded");
+    };
+    assert!(message.contains("hash"), "{message}");
+}
+
+#[test]
+fn ciscos_library_decodes_exactly_like_the_built_in_code() {
+    let Some(cisco) = cisco() else { return };
+    for name in ["solid-320x240.h264", "resize-160x120-to-168x100.h264"] {
+        let mut builtin = OpenH264Decoder::new().unwrap();
+        let mut theirs = OpenH264Decoder::with_library(cisco.clone()).unwrap();
+        assert_eq!(theirs.library(), &cisco);
+        let (a, b) = (pictures(&mut builtin, name), pictures(&mut theirs, name));
+        assert!(!a.is_empty(), "{name} decoded");
+        assert_eq!(a.len(), b.len(), "{name}: the same number of pictures");
+        // H.264 decoding is exact: the same stream gives the same pixels.
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert!(x == y, "{name}: picture {i} differs");
+        }
+    }
+}
+
+#[test]
+fn ciscos_library_keeps_the_key_frame_rules() {
+    let Some(cisco) = cisco() else { return };
+    let units = solid();
+    let mut decoder = OpenH264Decoder::with_library(cisco).unwrap();
+    assert_eq!(
+        decode(&mut decoder, &units[1]),
+        Err(DecodeError::NeedKeyframe)
+    );
+    assert_eq!(decode(&mut decoder, &units[0]), Ok(true));
+    assert_eq!(decode(&mut decoder, &units[1]), Ok(true));
+    // `reset` reloads the same library and needs a key frame again.
+    decoder.reset();
+    assert_eq!(
+        decode(&mut decoder, &units[2]),
+        Err(DecodeError::NeedKeyframe)
+    );
+    assert_eq!(decode(&mut decoder, &units[0]), Ok(true));
 }

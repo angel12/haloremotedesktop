@@ -87,8 +87,8 @@ pub use halo_core::{
     ChangeSet, CoreListener, CoreStatus, HaloCore, KeyHandoff, NewVaultInfo, VaultState,
 };
 pub use inspector::{
-    ChoiceOption, CredChoice, FieldInput, FieldKind, FieldModel, FieldValue, InspectorLink,
-    InspectorModel, InspectorSection, OriginModel, Target,
+    ChoiceOption, CredChoice, FieldInput, FieldKind, FieldModel, FieldValue, GuestKindRecord,
+    InspectorLink, InspectorModel, InspectorSection, OriginModel, ProxmoxGuestRecord, Target,
 };
 pub use keys::SshPublicKeyInfo;
 pub use pikvm::pikvm_untypable_characters;
@@ -114,7 +114,7 @@ pub use server_recovery_vault::{VaultRecovery, VaultRecoveryState};
 pub use server_rotation::TrustProblem;
 pub use server_rules::{DirectoryGroupInfo, GroupRuleInfo};
 pub use session::{
-    CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
+    CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, GuestPower, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,
 };
 pub use sync::{

@@ -3,6 +3,9 @@
 #![deny(unsafe_code)]
 
 mod annexb;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod ffmpeg;
 #[cfg(not(target_vendor = "apple"))]
 mod openh264;
 mod sps;
@@ -10,10 +13,14 @@ mod stub;
 #[cfg(target_vendor = "apple")]
 #[allow(unsafe_code)]
 mod vt;
+#[cfg(not(target_vendor = "apple"))]
+mod yuv;
 
 pub use annexb::{nal_type, nal_units, to_length_prefixed, ParameterSets};
+#[cfg(target_os = "linux")]
+pub use ffmpeg::FfmpegDecoder;
 #[cfg(not(target_vendor = "apple"))]
-pub use openh264::OpenH264Decoder;
+pub use openh264::{Library, OpenH264Decoder};
 pub use sps::{parse_sps, SpsInfo};
 pub use stub::StubDecoder;
 #[cfg(target_vendor = "apple")]
@@ -58,14 +65,34 @@ pub trait H264Decoder: Send {
     fn reset(&mut self);
 }
 
-/// The best decoder this build has: VideoToolbox on Apple devices, OpenH264 elsewhere.
+/// The best decoder this build has. On Apple devices, VideoToolbox. Elsewhere, the
+/// first of these that works:
+/// 1. Cisco's OpenH264 library, if `HALO_OPENH264_LIB` names one;
+/// 2. on Linux, the system's FFmpeg, unless `HALO_H264_DECODER=openh264`;
+/// 3. the OpenH264 code built into Halo.
 pub fn platform_decoder() -> Box<dyn H264Decoder> {
     #[cfg(target_vendor = "apple")]
     return Box::new(VtDecoder::new());
     #[cfg(not(target_vendor = "apple"))]
-    match OpenH264Decoder::new() {
-        Ok(decoder) => Box::new(decoder),
-        // OpenH264 failing to start is not expected; fall back to the stand-in.
-        Err(_) => Box::new(StubDecoder::new()),
+    {
+        let library = Library::from_env();
+        if library != Library::Builtin {
+            match OpenH264Decoder::with_library(library) {
+                Ok(decoder) => return Box::new(decoder),
+                Err(e) => eprintln!("halo: {e}; using another decoder"),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if std::env::var("HALO_H264_DECODER").as_deref() != Ok("openh264") {
+            // No FFmpeg, or one without H.264, isn't worth a message: OpenH264 is next.
+            if let Ok(decoder) = FfmpegDecoder::new() {
+                return Box::new(decoder);
+            }
+        }
+        match OpenH264Decoder::new() {
+            Ok(decoder) => Box::new(decoder),
+            // OpenH264 failing to start is not expected; fall back to the stand-in.
+            Err(_) => Box::new(StubDecoder::new()),
+        }
     }
 }

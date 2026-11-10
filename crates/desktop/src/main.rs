@@ -4,10 +4,14 @@
 //! Environment overrides, for development and tests:
 //! - `HALO_DATA_DIR`: the root folder (holds `vaults.json` and one folder per vault).
 //! - `HALO_NO_KEYRING`: never touch the system keyring, whatever the settings say.
+//! - `HALO_MUTE`: don't play RDP sound (`test-rdpd` plays a test tone).
+//! - `HALO_DEBUG_EVENTS`: print session events and prompt answers to stderr.
 
 #![forbid(unsafe_code)]
 
 mod app;
+mod audio;
+mod guests;
 mod keys;
 mod screen;
 mod settings;

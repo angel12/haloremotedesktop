@@ -17,9 +17,17 @@ use iced::widget::{button, checkbox, column, container, row, shader, text, text_
 use iced::{Element, Fill, Font, Size, Task};
 use zeroize::Zeroize;
 
-use crate::screen::{self, Screen};
+use crate::screen::{self, FrameWatch, RemoteCursor, Screen};
 use crate::terminal::{self, Effect, Terminal, TerminalView};
 use crate::worker::blocking;
+
+/// `HALO_DEBUG_EVENTS` prints every session event and prompt answer to stderr.
+/// They never carry secrets: passwords travel only in answers, which print
+/// as accept or cancel.
+fn debug_events() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HALO_DEBUG_EVENTS").is_some())
+}
 
 /// How long a window size has to hold before the remote desktop is resized.
 const RESIZE_SETTLE: Duration = Duration::from_millis(300);
@@ -56,11 +64,14 @@ pub enum Prompt {
         port: u16,
         kind: InsecureKind,
     },
+    /// Start a stopped Proxmox guest before connecting?
+    StartGuest { id: u64, name: String },
     Credential {
         id: u64,
         title: String,
         /// `None`: no user name is asked for (a key passphrase, a VNC password).
         username: Option<String>,
+        username_label: &'static str,
         secret_label: &'static str,
         secret: String,
         save: bool,
@@ -150,6 +161,9 @@ struct ScreenState {
     resize_generation: u64,
     /// False while a KVM reports no video.
     video: bool,
+    /// The remote pointer, once the session sends one.
+    cursor: Option<Arc<RemoteCursor>>,
+    cursor_serial: u64,
 }
 
 pub struct Tab {
@@ -191,6 +205,8 @@ pub enum TabMessage {
     Answer(bool),
     /// Retry now while reconnecting; open a new session once closed.
     Reconnect,
+    /// Start the Proxmox guest (it's off).
+    StartGuest,
 }
 
 fn close_message(reason: &CloseReason, host: &str, certificates: bool) -> String {
@@ -286,10 +302,16 @@ fn open_session(
     Ok(match protocol {
         // 0×0: the terminal hasn't been laid out; it reports its size once it is.
         ProtocolTag::Ssh => Session::Ssh(core.clone().open_ssh(endpoint.to_owned(), 0, 0)?),
-        _ => Session::Graphical(
-            core.clone()
-                .open_graphical(endpoint.to_owned(), open.clone())?,
-        ),
+        _ => {
+            let session = core
+                .clone()
+                .open_graphical(endpoint.to_owned(), open.clone())?;
+            // Only RDP has sound; for it, `next_audio` ends with the session.
+            if protocol == ProtocolTag::Rdp {
+                crate::audio::play(session.clone());
+            }
+            Session::Graphical(session)
+        }
     })
 }
 
@@ -314,6 +336,8 @@ impl Tab {
                 view: None,
                 resize_generation: 0,
                 video: true,
+                cursor: None,
+                cursor_serial: 0,
             }),
         };
         Ok(Self {
@@ -339,6 +363,22 @@ impl Tab {
             generation: self.generation,
             session: self.session.clone(),
         }
+    }
+
+    /// The screen's frame watcher while it's on show (no prompt over it).
+    pub fn frame_watch(&self) -> Option<FrameWatch> {
+        match (&self.body, &self.prompt) {
+            (Body::Screen(s), None) => Some(FrameWatch {
+                key: self.texture_key(),
+                fb: s.fb.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Each session's framebuffer gets its own texture.
+    fn texture_key(&self) -> u64 {
+        (self.id << 16) | (self.generation & 0xffff)
     }
 
     pub fn title(&self) -> &str {
@@ -448,7 +488,17 @@ impl Tab {
                     }
                 }
             }
-            TabMessage::Answer(accept) => self.answer(accept),
+            TabMessage::Answer(accept) => {
+                if debug_events() {
+                    eprintln!("[tab {}] answer {accept}", self.id);
+                }
+                self.answer(accept)
+            }
+            TabMessage::StartGuest => {
+                if let Some(g) = self.graphical() {
+                    g.power(halo_ffi::PowerActionRecord::Start);
+                }
+            }
             TabMessage::Reconnect => {
                 if self.closed.is_some() {
                     self.reopen();
@@ -537,6 +587,7 @@ impl Tab {
                         s.fb = g.framebuffer();
                         s.pressed.clear();
                         s.video = true;
+                        s.cursor = None;
                     }
                     _ => {}
                 }
@@ -546,6 +597,9 @@ impl Tab {
     }
 
     fn handle(&mut self, event: SessionEvent) -> Task<TabMessage> {
+        if debug_events() {
+            eprintln!("[tab {}] {event:?}", self.id);
+        }
         match event {
             SessionEvent::State { state } => {
                 if state == SessionState::Connected {
@@ -642,28 +696,31 @@ impl Tab {
                 message,
                 ..
             } => {
-                let (title, username, secret_label) = match kind {
+                let (title, username, username_label, secret_label) = match kind {
                     CredentialPromptKind::UsernamePassword { username_hint } => (
                         "Sign In".to_owned(),
                         Some(username_hint.unwrap_or_default()),
+                        "User name",
                         "Password",
                     ),
                     CredentialPromptKind::KeyPassphrase { key_name } => {
-                        (format!("Passphrase for {key_name}"), None, "Passphrase")
+                        (format!("Passphrase for {key_name}"), None, "", "Passphrase")
                     }
                     CredentialPromptKind::PasswordOnly { .. } => {
-                        ("Sign In".to_owned(), None, "Password")
+                        ("Sign In".to_owned(), None, "", "Password")
                     }
-                    // Proxmox API tokens aren't connectable here yet.
-                    CredentialPromptKind::ApiToken { .. } => {
-                        self.session.answer_credential(prompt_id, None);
-                        return Task::none();
-                    }
+                    CredentialPromptKind::ApiToken { id_hint } => (
+                        "Proxmox VE API Token".to_owned(),
+                        Some(id_hint.unwrap_or_default()),
+                        "Token ID (user@realm!name)",
+                        "Secret",
+                    ),
                 };
                 self.prompt = Some(Prompt::Credential {
                     id: prompt_id,
                     title,
                     username,
+                    username_label,
                     secret_label,
                     secret: String::new(),
                     save: can_save,
@@ -688,13 +745,15 @@ impl Tab {
             }
             SessionEvent::Closed { reason } => {
                 self.prompt = None;
-                let certificates = self.protocol == ProtocolTag::Rdp;
+                let certificates = matches!(self.protocol, ProtocolTag::Rdp | ProtocolTag::Proxmox);
                 self.closed = Some(close_message(&reason, &self.host_name, certificates));
             }
             SessionEvent::Notice { message } => self.notice = Some(message),
-            // Proxmox only; its guests aren't connectable here yet.
-            SessionEvent::StartGuestPrompt { prompt_id, .. } => {
-                self.session.answer_trust(prompt_id, false);
+            SessionEvent::StartGuestPrompt { prompt_id, name } => {
+                self.prompt = Some(Prompt::StartGuest {
+                    id: prompt_id,
+                    name,
+                });
             }
             SessionEvent::Clipboard { text } => return iced::clipboard::write(text),
             SessionEvent::VideoSignal { online } => {
@@ -702,10 +761,29 @@ impl Tab {
                     s.video = online;
                 }
             }
-            // The framebuffer follows the desktop by itself; the remote pointer
-            // isn't drawn yet (the local one shows instead).
+            SessionEvent::Cursor {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            } => {
+                if let Body::Screen(s) = &mut self.body {
+                    if s.capabilities.cursor_overlay {
+                        s.cursor_serial += 1;
+                        s.cursor = Some(Arc::new(RemoteCursor {
+                            serial: s.cursor_serial,
+                            width,
+                            height,
+                            hotspot_x,
+                            hotspot_y,
+                            rgba,
+                        }));
+                    }
+                }
+            }
+            // The framebuffer follows the desktop by itself.
             SessionEvent::DesktopResized { .. }
-            | SessionEvent::Cursor { .. }
             | SessionEvent::Bell
             | SessionEvent::GuestStatus { .. } => {}
         }
@@ -719,7 +797,8 @@ impl Tab {
         match &prompt {
             Prompt::Trust { id, .. }
             | Prompt::Certificate { id, .. }
-            | Prompt::Insecure { id, .. } => self.session.answer_trust(*id, accept),
+            | Prompt::Insecure { id, .. }
+            | Prompt::StartGuest { id, .. } => self.session.answer_trust(*id, accept),
             Prompt::Credential {
                 id,
                 username,
@@ -755,7 +834,8 @@ impl Tab {
             } => Some(format!(
                 "Connection lost. Reconnecting in {next_retry_secs}s (attempt {attempt})…"
             )),
-            SessionState::Connected | SessionState::GuestOff => match &self.body {
+            SessionState::GuestOff => Some(format!("{} is off.", self.host_name)),
+            SessionState::Connected => match &self.body {
                 Body::Screen(s) if !s.video => Some("No video from the computer.".into()),
                 _ => None,
             },
@@ -776,6 +856,9 @@ impl Tab {
         if let Some(n) = &self.notice {
             bar = bar.push(text(n.as_str()).size(13).width(Fill));
         }
+        if self.state == SessionState::GuestOff && self.closed.is_none() {
+            bar = bar.push(button("Start").on_press(TabMessage::StartGuest));
+        }
         let reconnecting = matches!(self.state, SessionState::Reconnecting { .. });
         if self.closed.is_some() || reconnecting {
             bar = bar.push(
@@ -792,14 +875,17 @@ impl Tab {
                 .center(Fill)
                 .padding(24)
                 .into(),
-            (None, Body::Terminal(term)) => TerminalView::new(term, TabMessage::Terminal).into(),
+            (None, Body::Terminal(term)) => TerminalView::new(term, TabMessage::Terminal)
+                .ended(self.closed.is_some())
+                .into(),
             (None, Body::Screen(s)) => {
-                // Each session's framebuffer gets its own texture.
-                let texture = (self.id << 16) | (self.generation & 0xffff);
-                shader(Screen::new(texture, s.fb.clone(), TabMessage::Screen))
-                    .width(Fill)
-                    .height(Fill)
-                    .into()
+                let screen = Screen::new(
+                    self.texture_key(),
+                    s.fb.clone(),
+                    s.cursor.clone(),
+                    TabMessage::Screen,
+                );
+                shader(screen).width(Fill).height(Fill).into()
             }
         };
         if status.is_none() && self.notice.is_none() {
@@ -819,7 +905,7 @@ impl Tab {
 
 /// A colon-separated fingerprint (`3F:9D:…`, 32 bytes for SHA-256) on lines of
 /// 16 bytes, since text wraps only at spaces.
-fn fingerprint_lines(hex: &str) -> String {
+pub fn fingerprint_lines(hex: &str) -> String {
     let bytes: Vec<&str> = hex.split(':').collect();
     if bytes.len() <= 16 {
         return hex.to_owned();
@@ -944,9 +1030,16 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
             ]
             .spacing(12)
         }
+        Prompt::StartGuest { name, .. } => column![
+            text(format!("{name} is off")).size(22),
+            text("Start it and connect to its console?"),
+            buttons("Cancel", "Start"),
+        ]
+        .spacing(12),
         Prompt::Credential {
             title,
             username,
+            username_label,
             secret_label,
             secret,
             save,
@@ -964,7 +1057,7 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
                 ));
             }
             if let Some(u) = username {
-                c = c.push(text_input("User name", u).on_input(TabMessage::Username));
+                c = c.push(text_input(username_label, u).on_input(TabMessage::Username));
             }
             c = c.push(
                 text_input(secret_label, secret)
@@ -1012,7 +1105,7 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use halo_ffi::{FieldInput, FieldValue, Position, Target, VaultRegistry};
@@ -1025,20 +1118,32 @@ mod tests {
 
     /// Feeds the tab its own events until `done` says so, answering prompts the
     /// way a user would: trust, connect anyway, sign in as `halo`.
-    async fn run_until(tab: &mut Tab, password: &str, mut done: impl FnMut(&Tab) -> bool) {
+    async fn run_until(tab: &mut Tab, password: &str, done: impl FnMut(&Tab) -> bool) {
+        run_until_as(tab, "halo", password, done).await;
+    }
+
+    async fn run_until_as(
+        tab: &mut Tab,
+        user: &str,
+        password: &str,
+        mut done: impl FnMut(&Tab) -> bool,
+    ) {
         let mut events = Box::pin(events(&tab.watch()));
         while !done(tab) {
             let (_, message) = events.next().await.expect("the session's events ended");
             let _ = tab.update(message, 1.0);
             match &tab.prompt {
                 Some(
-                    Prompt::Trust { .. } | Prompt::Certificate { .. } | Prompt::Insecure { .. },
+                    Prompt::Trust { .. }
+                    | Prompt::Certificate { .. }
+                    | Prompt::Insecure { .. }
+                    | Prompt::StartGuest { .. },
                 ) => {
                     let _ = tab.update(TabMessage::Answer(true), 1.0);
                 }
                 Some(Prompt::Credential { username, .. }) => {
                     if username.is_some() {
-                        let _ = tab.update(TabMessage::Username("halo".into()), 1.0);
+                        let _ = tab.update(TabMessage::Username(user.into()), 1.0);
                     }
                     let _ = tab.update(TabMessage::Secret(password.into()), 1.0);
                     let _ = tab.update(TabMessage::Save(false), 1.0);
@@ -1051,7 +1156,7 @@ mod tests {
 
     /// A vault with one computer on 127.0.0.1:`port`; returns its core and the
     /// connection's endpoint id.
-    fn computer(
+    pub(crate) fn computer(
         dir: &tempfile::TempDir,
         protocol: ProtocolTag,
         port: u16,
@@ -1307,6 +1412,158 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         tab.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxmox_tab_opens_the_chosen_guests_console() {
+        use halo_proxmox_testserver::{Script, TestPveServer};
+
+        let server = TestPveServer::start(Script::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (core, endpoint) = computer(&dir, ProtocolTag::Proxmox, server.port());
+        crate::guests::tests::choose(&core, &endpoint, "web-01").await;
+
+        let mut tab = Tab::open(
+            1,
+            "web-01".into(),
+            endpoint,
+            ProtocolTag::Proxmox,
+            core,
+            unsized_open(),
+        )
+        .unwrap();
+        let Body::Screen(screen) = &tab.body else {
+            panic!("a Proxmox tab has a screen");
+        };
+        let fb = screen.fb.clone();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            run_until(&mut tab, "unused", |t| t.state == SessionState::Connected).await;
+        })
+        .await
+        .expect("the console took too long");
+        wait_for(
+            || patterned(&fb),
+            "the console never showed the test pattern",
+        )
+        .await;
+        tab.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_guest_is_started_when_the_user_agrees() {
+        use halo_proxmox_testserver::{Power, Script, TestPveServer};
+
+        let server = TestPveServer::start(Script::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (core, endpoint) = computer(&dir, ProtocolTag::Proxmox, server.port());
+        crate::guests::tests::choose(&core, &endpoint, "db-01").await;
+        assert_eq!(server.power(101), Some(Power::Stopped));
+
+        let mut tab = Tab::open(
+            1,
+            "db-01".into(),
+            endpoint,
+            ProtocolTag::Proxmox,
+            core,
+            unsized_open(),
+        )
+        .unwrap();
+        // Driven by hand rather than `run_until`, to see the prompt before answering it.
+        let mut asked = false;
+        let mut events = Box::pin(events(&tab.watch()));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while tab.state != SessionState::Connected {
+                let (_, message) = events.next().await.expect("the session's events ended");
+                let _ = tab.update(message, 1.0);
+                if matches!(tab.prompt, Some(Prompt::StartGuest { .. })) {
+                    assert_eq!(
+                        server.power(101),
+                        Some(Power::Stopped),
+                        "not started unasked"
+                    );
+                    asked = true;
+                    let _ = tab.update(TabMessage::Answer(true), 1.0);
+                }
+            }
+        })
+        .await
+        .expect("the console took too long");
+        assert!(asked, "the tab asked before starting the guest");
+        assert_eq!(server.power(101), Some(Power::Running));
+        tab.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pikvm_tab_decodes_the_kvms_video() {
+        use halo_pikvm_testserver::{Script, TestKvmd};
+
+        let server = TestKvmd::start(Script::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (core, endpoint) = computer(&dir, ProtocolTag::PiKvm, server.port());
+        let mut tab = Tab::open(
+            1,
+            "kvm".into(),
+            endpoint,
+            ProtocolTag::PiKvm,
+            core,
+            unsized_open(),
+        )
+        .unwrap();
+        let Body::Screen(screen) = &tab.body else {
+            panic!("a PiKVM tab has a screen");
+        };
+        let fb = screen.fb.clone();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            run_until_as(&mut tab, "admin", "halo-test-password", |t| {
+                t.state == SessionState::Connected
+            })
+            .await;
+        })
+        .await
+        .expect("the KVM took too long");
+        // The clip fades from red to blue: a decoded frame is one of them, not
+        // the stand-in decoder's flat grey-blue or the first black frame.
+        let center = |fb: &Framebuffer| {
+            fb.read(1, |f| {
+                if (f.width, f.height) != (320, 240) {
+                    return None;
+                }
+                let at = 120 * f.stride + 160 * 4;
+                Some([f.pixels[at], f.pixels[at + 1], f.pixels[at + 2]])
+            })
+        };
+        wait_for(
+            || center(&fb).is_some_and(|[b, _, r]| r > 150 || b > 150),
+            "the KVM's video never decoded",
+        )
+        .await;
+        assert_ne!(
+            center(&fb).map(|[b, g, r]| [b, g, r, 0xFF]),
+            // `halo_h264::StubDecoder`'s fill.
+            Some([0x40, 0x80, 0xC0, 0xFF]),
+            "decoded by OpenH264, not the stand-in"
+        );
+        tab.close();
+    }
+
+    /// Not every pixel of the framebuffer is the same.
+    fn patterned(fb: &Framebuffer) -> bool {
+        fb.read(1, |f| {
+            let first = &f.pixels[..4];
+            (0..f.height as usize).any(|y| {
+                f.pixels[y * f.stride..y * f.stride + f.width as usize * 4]
+                    .chunks(4)
+                    .any(|p| p != first)
+            })
+        })
+    }
+
+    async fn wait_for(mut done: impl FnMut() -> bool, failure: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{failure}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[test]
