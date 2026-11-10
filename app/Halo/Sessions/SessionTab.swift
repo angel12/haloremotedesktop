@@ -1,5 +1,10 @@
 import Foundation
 import Observation
+import os
+
+/// Session lifecycle (connects, reconnect attempts, closes), so a reconnect
+/// storm can be traced afterwards with `log show`. Never logs secrets.
+let sessionLog = Logger(subsystem: "com.spencermcguire.halord", category: "session")
 
 /// One tab: a connection, its terminal or remote desktop view, and (while
 /// connected) its Rust session. The view outlives sessions, so Reconnect keeps
@@ -264,10 +269,13 @@ final class SessionTab: Identifiable {
     func apply(_ event: SessionEvent) {
         switch event {
         case .state(let state):
+            let proto = String(describing: endpointProtocol), what = String(describing: state)
+            sessionLog.notice("\(self.hostId, privacy: .public) \(proto, privacy: .public): \(what, privacy: .public)")
             phase = TabPhase(state)
         case .output(let bytes):
             terminal?.feed(bytes)
         case .reconnected(let atMs):
+            sessionLog.notice("\(self.hostId, privacy: .public): reconnected")
             let time = Date(timeIntervalSince1970: TimeInterval(atMs) / 1000)
             terminal?.feedMarker("reconnected \(time.formatted(date: .omitted, time: .shortened))")
         case .trustPrompt(let id, let host, let port, let keyType, let fingerprint, let kind):
@@ -306,6 +314,7 @@ final class SessionTab: Identifiable {
         case .videoSignal(let online):
             videoSignal = online
         case .closed(let reason):
+            sessionLog.notice("\(self.hostId, privacy: .public): closed, \(String(describing: reason), privacy: .public)")
             prompt = nil
             videoSignal = true
             session = nil

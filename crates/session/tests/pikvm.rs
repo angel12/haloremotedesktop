@@ -313,14 +313,11 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// Lets a reconnect go ahead at once instead of after its backoff.
+/// Any attempt: a reconnect that drops at once carries on the same backoff.
 async fn reconnecting_then_connected(h: &SessionHandle) {
-    wait_for_state(
-        h,
-        SessionState::Reconnecting {
-            attempt: 1,
-            next_retry_secs: 1,
-        },
-    )
+    wait_for(h, "reconnecting", |e| {
+        matches!(e, SessionEvent::State(SessionState::Reconnecting { .. })).then_some(())
+    })
     .await;
     h.reconnect();
     wait_for_state(h, SessionState::Connected).await;

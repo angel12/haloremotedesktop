@@ -125,6 +125,26 @@ async fn the_first_frame_and_pointer_arrive() {
     assert_eq!(&rgba[..4], &[0xff, 0, 0, 0xff], "red, as straight RGBA");
 }
 
+/// A phone-sized desktop's first paint is hundreds of PDUs at once; the
+/// session must take them at its own pace rather than end.
+#[tokio::test]
+async fn a_large_first_paint_does_not_end_the_session() {
+    let mut s = start(TestRdpConfig::default(), |p| {
+        p.desktop = DisplayRequest::fit(1206, 2622, 100);
+    })
+    .await;
+    let lost = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let RdpEvent::Lost(e) = s.reader.next().await {
+                return e;
+            }
+        }
+    })
+    .await;
+    assert!(lost.is_err(), "the session ended: {lost:?}");
+    shows_pattern(&s.fb, 1206, 2622).await;
+}
+
 #[tokio::test]
 async fn a_resize_reactivates_at_the_new_size_and_scale() {
     let mut s = start(TestRdpConfig::default(), |_| {}).await;
