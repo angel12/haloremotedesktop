@@ -1411,6 +1411,7 @@ index 1806a465ba27242d01b3705d214191b53867380e..4f78931faa17cf499288c411097b6320
 +        Some(SyncState::UpdateRequired { server }) if server.major == 3
      ));
  }
+ 
 ````
 
 - [ ] **Step 2: Run the gate**
