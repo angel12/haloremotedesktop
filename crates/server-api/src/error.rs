@@ -106,11 +106,14 @@ pub enum ErrorCode {
     /// 409: another rotation of this vault is open.
     RotationOpen,
     /// 409: a rotation commit where live records are missing from the staged
-    /// set or changed since staging; the body's `ids` lists them.
+    /// set or changed since staging, or a staging request naming ids that are
+    /// not live non-overlay records of the vault; the body's `ids` lists them.
     ChangedSinceStage,
     /// 404: the user is not a member of the vault.
     NotAMember,
-    /// 413: request body over [`crate::MAX_BODY_BYTES`].
+    /// 413: request body over [`crate::MAX_BODY_BYTES`], or a rotation
+    /// staging more envelope bytes in total than it may (the larger of 256 MiB
+    /// and twice the vault's live envelope bytes).
     PayloadTooLarge,
     /// 429: too many failures from this address or for this username.
     Throttled,

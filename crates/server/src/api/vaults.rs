@@ -211,6 +211,21 @@ pub async fn changes(
     Ok(Json(page))
 }
 
+/// A record id and type within the limits every record obeys.
+pub(super) fn check_id_and_type(id: &str, rtype: &str) -> Result<(), Failure> {
+    if id.is_empty() || id.len() > MAX_RECORD_ID {
+        return Err(Failure::bad_request(format!(
+            "record ids must be 1-{MAX_RECORD_ID} bytes"
+        )));
+    }
+    if rtype.is_empty() || rtype.len() > MAX_RECORD_TYPE {
+        return Err(Failure::bad_request(format!(
+            "record types must be 1-{MAX_RECORD_TYPE} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn check_batch(req: &PushRequest) -> Result<(), Failure> {
     if req.records.len() > MAX_BATCH_RECORDS {
         return Err(Failure::new(
@@ -218,19 +233,9 @@ fn check_batch(req: &PushRequest) -> Result<(), Failure> {
             format!("at most {MAX_BATCH_RECORDS} records per request"),
         ));
     }
-    for record in &req.records {
-        if record.id.is_empty() || record.id.len() > MAX_RECORD_ID {
-            return Err(Failure::bad_request(format!(
-                "record ids must be 1-{MAX_RECORD_ID} bytes"
-            )));
-        }
-        if record.rtype.is_empty() || record.rtype.len() > MAX_RECORD_TYPE {
-            return Err(Failure::bad_request(format!(
-                "record types must be 1-{MAX_RECORD_TYPE} bytes"
-            )));
-        }
-    }
-    Ok(())
+    req.records
+        .iter()
+        .try_for_each(|record| check_id_and_type(&record.id, &record.rtype))
 }
 
 /// `POST /vaults/{v}/records`: per record `ok(seq)`, `conflict(server copy)`,

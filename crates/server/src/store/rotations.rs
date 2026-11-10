@@ -174,6 +174,56 @@ pub fn stage_records(
     Ok(())
 }
 
+/// The least a rotation may stage in total: 256 MiB of envelopes.
+pub const MIN_STAGED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Which of the `records` to be staged (those not marked `deleted`) are not a
+/// live, non-overlay record of the vault right now. Ascending, no repeats.
+pub fn unstageable_ids(
+    conn: &Connection,
+    vault_id: Uuid,
+    records: &[StagedRecord],
+) -> Result<Vec<String>, StoreError> {
+    let mut live = conn.prepare_cached(
+        "SELECT 1 FROM records
+         WHERE vault_id = ?1 AND id = ?2 AND deleted = 0 AND rtype <> ?3",
+    )?;
+    let mut unknown = std::collections::BTreeSet::new();
+    for record in records.iter().filter(|r| !r.deleted) {
+        if !live.exists(params![vault_id, record.id, RTYPE_OVERLAY])? {
+            unknown.insert(record.id.clone());
+        }
+    }
+    Ok(unknown.into_iter().collect())
+}
+
+/// The envelope bytes the rotation has staged, each id counted once.
+pub fn staged_bytes(conn: &Connection, rotation_id: Uuid) -> Result<u64, StoreError> {
+    let bytes: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(LENGTH(envelope)), 0) FROM staged_records WHERE rotation_id = ?1",
+        [rotation_id],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(bytes).unwrap_or(0))
+}
+
+/// The most envelope bytes a rotation of the vault may stage: the larger of
+/// [`MIN_STAGED_BYTES`] and twice the envelope bytes of the vault's live
+/// non-overlay records.
+pub fn staging_cap(conn: &Connection, vault_id: Uuid) -> Result<u64, StoreError> {
+    let live: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(LENGTH(envelope)), 0) FROM records
+         WHERE vault_id = ?1 AND deleted = 0 AND rtype <> ?2",
+        params![vault_id, RTYPE_OVERLAY],
+        |row| row.get(0),
+    )?;
+    Ok(cap_for(u64::try_from(live).unwrap_or(0)))
+}
+
+fn cap_for(live_bytes: u64) -> u64 {
+    MIN_STAGED_BYTES.max(live_bytes.saturating_mul(2))
+}
+
 /// How many records the rotation has staged.
 pub fn staged_count(conn: &Connection, rotation_id: Uuid) -> Result<u64, StoreError> {
     let count: i64 = conn.query_row(
@@ -576,5 +626,82 @@ mod tests {
             commit_staged_rotation(&conn, &rotation, 21).unwrap(),
             StagedCommit::Committed { records: 4, .. }
         ));
+    }
+
+    #[test]
+    fn only_live_non_overlay_records_may_be_staged() {
+        let (conn, vault, ada) = setup();
+        let manager = Caller::manager(ada);
+        let push = |records: &[RecordIn]| {
+            apply_push(&conn, vault, &manager, records, 1).unwrap();
+        };
+        push(&[rec("live", "host", 0, 1), rec("gone", "host", 0, 1)]);
+        let gone = changes(&conn, vault, &manager, 0, 100)
+            .unwrap()
+            .records
+            .into_iter()
+            .find(|r| r.id == "gone")
+            .unwrap();
+        push(&[RecordIn {
+            deleted: true,
+            envelope: Blob::default(),
+            ..rec("gone", "host", gone.seq, 1)
+        }]);
+        let unknown = unstageable_ids(
+            &conn,
+            vault,
+            &[
+                staged("live", 1, 1),
+                staged("gone", 1, 1),
+                staged("never", 1, 1),
+                staged("never", 1, 2),
+                StagedRecord {
+                    deleted: true,
+                    ..staged("unstage-only", 1, 1)
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(unknown, vec!["gone".to_string(), "never".to_string()]);
+        // Another vault's live record is not this vault's.
+        let other = Uuid::new_v4();
+        create_vault(&conn, other, ada, &[1], 0).unwrap();
+        assert_eq!(
+            unstageable_ids(&conn, other, &[staged("live", 1, 1)]).unwrap(),
+            vec!["live".to_string()]
+        );
+    }
+
+    #[test]
+    fn staged_bytes_count_each_id_once_and_the_cap_has_a_floor_and_scales() {
+        let (conn, vault, ada) = setup();
+        let rotation = open(&conn, vault, ada, 1);
+        assert_eq!(staged_bytes(&conn, rotation.id).unwrap(), 0);
+        stage_records(&conn, rotation.id, &[staged("a", 1, 1), staged("b", 1, 1)]).unwrap();
+        assert_eq!(staged_bytes(&conn, rotation.id).unwrap(), 6);
+        stage_records(&conn, rotation.id, &[staged("a", 1, 2)]).unwrap();
+        assert_eq!(staged_bytes(&conn, rotation.id).unwrap(), 6);
+        // A small vault has the 256 MiB floor; a large one twice its bytes.
+        assert_eq!(staging_cap(&conn, vault).unwrap(), 256 * 1024 * 1024);
+        assert_eq!(cap_for(0), MIN_STAGED_BYTES);
+        assert_eq!(cap_for(MIN_STAGED_BYTES / 2), MIN_STAGED_BYTES);
+        assert_eq!(cap_for(MIN_STAGED_BYTES), 2 * MIN_STAGED_BYTES);
+        assert_eq!(cap_for(u64::MAX), u64::MAX);
+        // A live record's bytes count toward it (far under the floor here).
+        let manager = Caller::manager(ada);
+        let big = |id: &str, rtype: &str| RecordIn {
+            envelope: Blob(vec![1; 1024]),
+            ..rec(id, rtype, 0, 1)
+        };
+        apply_push(&conn, vault, &manager, &[big("x", "host")], 1).unwrap();
+        let live: i64 = conn
+            .query_row(
+                "SELECT SUM(LENGTH(envelope)) FROM records WHERE vault_id = ?1",
+                [vault],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, 1024);
+        assert_eq!(staging_cap(&conn, vault).unwrap(), MIN_STAGED_BYTES);
     }
 }

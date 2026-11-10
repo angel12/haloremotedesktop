@@ -5,13 +5,14 @@ mod auth;
 mod error;
 pub mod extract;
 mod members;
+mod rotations;
 pub mod stream;
 mod vaults;
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use halo_server_api::{ErrorCode, API_VERSION, MAX_BODY_BYTES};
 
@@ -42,6 +43,19 @@ fn api_routes() -> Router<AppState> {
         )
         .route("/vaults/{vault}/members", get(members::members))
         .route("/vaults/{vault}/leave", post(members::leave))
+        .route("/vaults/{vault}/rotations", post(rotations::start))
+        .route(
+            "/vaults/{vault}/rotations/{rotation}",
+            delete(rotations::abandon),
+        )
+        .route(
+            "/vaults/{vault}/rotations/{rotation}/records",
+            put(rotations::stage),
+        )
+        .route(
+            "/vaults/{vault}/rotations/{rotation}/commit",
+            post(rotations::commit),
+        )
 }
 
 /// The whole app. Equivalent to `app_with(state, Router::new())`.

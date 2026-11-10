@@ -39,8 +39,8 @@ pub use members::{
 pub use records::{apply_push, changes, vault_head, PushOutcome};
 pub use rotations::{
     abandon_rotation, abandon_stale_rotation, commit_staged_rotation, create_rotation,
-    find_rotation, open_rotation, stage_records, staged_count, touch_rotation, Rotation,
-    StagedCommit, ROTATION_IDLE_SECS,
+    find_rotation, open_rotation, stage_records, staged_bytes, staged_count, staging_cap,
+    touch_rotation, unstageable_ids, Rotation, StagedCommit, MIN_STAGED_BYTES, ROTATION_IDLE_SECS,
 };
 pub use settings::{
     get_settings, new_store_epoch, set_settings, store_epoch, ServerSettings,

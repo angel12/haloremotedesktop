@@ -163,6 +163,17 @@ impl AppState {
         );
     }
 
+    /// Tells the members' streams the vault was rekeyed to `key_id`.
+    pub fn rekeyed(&self, vault_id: Uuid, key_id: u32, members: &[Uuid]) {
+        self.inner.hub.notify_users(
+            members,
+            &StreamEvent::Rekeyed {
+                rekeyed: vault_id,
+                key_id,
+            },
+        );
+    }
+
     /// Tells the members' streams the vault is gone.
     pub fn vault_gone(&self, vault_id: Uuid, members: &[Uuid]) {
         self.inner.hub.notify_users(

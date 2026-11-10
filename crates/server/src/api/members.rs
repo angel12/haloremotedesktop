@@ -44,7 +44,7 @@ pub(super) fn scope_from_log(scope: &vlog::Scope) -> api::Scope {
 
 /// A log error as the API reports it: `NoManager` is `last_manager`, every
 /// other error `log_invalid` naming it.
-fn log_failure(err: LogError) -> Failure {
+pub(super) fn log_failure(err: LogError) -> Failure {
     match err {
         LogError::NoManager => Failure::new(
             ErrorCode::LastManager,
@@ -54,7 +54,7 @@ fn log_failure(err: LogError) -> Failure {
     }
 }
 
-fn log_conflict(head: StoredHead) -> Failure {
+pub(super) fn log_conflict(head: StoredHead) -> Failure {
     Failure(ApiError {
         log_head: Some(Box::new(api::LogHead {
             seq: head.seq,
@@ -67,25 +67,36 @@ fn log_conflict(head: StoredHead) -> Failure {
     })
 }
 
-fn forbidden(message: &str) -> Failure {
+pub(super) fn forbidden(message: &str) -> Failure {
     Failure::new(ErrorCode::Forbidden, message)
 }
 
-fn decode_entry(blob: &api::Blob) -> Result<LogEntry, Failure> {
+pub(super) fn decode_entry(blob: &api::Blob) -> Result<LogEntry, Failure> {
     LogEntry::from_bytes(blob.as_bytes()).map_err(log_failure)
 }
 
-/// The vault's stored log, decoded. A stored entry that no longer decodes is
-/// a server fault, not the caller's.
-fn stored_log(conn: &Connection, vault_id: Uuid) -> Result<Vec<LogEntry>, Failure> {
-    store::load_log(conn, vault_id)?
+/// The vault's stored log replayed, or `None` while it has no genesis. A
+/// stored log that no longer decodes or replays is a server fault, not the
+/// caller's.
+pub(super) fn replay_stored(
+    conn: &Connection,
+    vault_id: Uuid,
+) -> Result<Option<LogState>, Failure> {
+    let entries: Vec<LogEntry> = store::load_log(conn, vault_id)?
         .iter()
         .map(|bytes| LogEntry::from_bytes(bytes))
         .collect::<Result<_, _>>()
         .map_err(|err| {
             tracing::error!("stored log of {vault_id} doesn't decode: {err}");
             Failure::internal()
-        })
+        })?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    vlog::replay(vault_id, &entries).map(Some).map_err(|err| {
+        tracing::error!("stored log of {vault_id} doesn't replay: {err}");
+        Failure::internal()
+    })
 }
 
 /// Fails with `key_mismatch` unless `keys` are the server's keys for `user`.
@@ -147,7 +158,7 @@ pub(super) fn check_genesis(
 }
 
 /// A sealed key within the size every wrapped key obeys.
-fn sealed(blob: &api::Blob, what: &str) -> Result<Vec<u8>, Failure> {
+pub(super) fn sealed(blob: &api::Blob, what: &str) -> Result<Vec<u8>, Failure> {
     if blob.is_empty() || blob.len() > MAX_WRAPPED_KEY {
         return Err(Failure::bad_request(format!(
             "{what} must be 1-{MAX_WRAPPED_KEY} bytes"
@@ -166,7 +177,7 @@ fn sealed(blob: &api::Blob, what: &str) -> Result<Vec<u8>, Failure> {
 /// - None needs nothing.
 ///
 /// Anything a scope doesn't need and `grant` still carries is refused.
-fn build_keys(
+pub(super) fn build_keys(
     scope: &vlog::Scope,
     cak_key_id: u32,
     grant: Option<&api::GrantKeys>,
@@ -243,6 +254,54 @@ fn check_derived_cak(cak_key_id: u32, scope: &vlog::Scope) -> Result<(), Failure
     Ok(())
 }
 
+/// The rules every appended entry obeys, on `/log` and in a rotation's
+/// commit: it follows the state's head (409 `log_conflict`), its signer is a
+/// manager unless they are leaving (403), an `add` carries the server's keys
+/// for that user (409 `key_mismatch`), and it replays (400 `log_invalid`,
+/// 409 `last_manager`). On success `state` includes the entry.
+pub(super) fn apply_entry(
+    conn: &Connection,
+    state: &mut LogState,
+    entry: &LogEntry,
+) -> Result<(), Failure> {
+    if entry.unsigned().prev_hash != state.head_hash {
+        return Err(log_conflict(StoredHead {
+            seq: state.head_seq,
+            hash: state.head_hash,
+        }));
+    }
+    let signer = entry.signer();
+    let leaving = matches!(entry.body(), EntryBody::Remove { user } if *user == signer);
+    if !state.is_manager(signer) && !leaving {
+        return Err(forbidden("only a manager can change the members"));
+    }
+    if let EntryBody::Add { user, keys, .. } = entry.body() {
+        check_keys(conn, *user, keys)?;
+    }
+    state.apply(entry).map_err(log_failure)
+}
+
+/// A member's new grant at the state's key ids, holding exactly the keys
+/// their scope needs from `grant`.
+pub(super) fn fresh_grant(
+    user: Uuid,
+    role: vlog::Role,
+    scope: &vlog::Scope,
+    key_id: u32,
+    cak_key_id: u32,
+    grant: &api::GrantKeys,
+) -> Result<NewGrant, Failure> {
+    Ok(NewGrant {
+        user_id: user,
+        role: role_from_log(role),
+        scope: scope_from_log(scope),
+        key_id,
+        cak_key_id,
+        wrapped_vk: sealed(&grant.wrapped_vk, "wrapped_vk")?,
+        keys: build_keys(scope, cak_key_id, Some(grant), None)?,
+    })
+}
+
 /// What an appended entry changed, for the pokes after the commit.
 struct Appended {
     head: StoredHead,
@@ -311,33 +370,14 @@ fn append_entry(
     if entry.signer() != caller {
         return Err(forbidden("entries must be signed by you"));
     }
-    let stored = stored_log(tx, vault_id)?;
-    let Some(last) = stored.last() else {
+    let Some(mut state) = replay_stored(tx, vault_id)? else {
         return append_genesis(tx, vault_id, vault.owner_id, caller, entry, now);
     };
-    let head = StoredHead {
-        seq: last.seq(),
-        hash: last.hash(),
-    };
-    if entry.unsigned().prev_hash != head.hash {
-        return Err(log_conflict(head));
-    }
-    let mut state = vlog::replay(vault_id, &stored).map_err(|err| {
-        tracing::error!("stored log of {vault_id} doesn't replay: {err}");
-        Failure::internal()
-    })?;
-    let leaving = matches!(entry.body(), EntryBody::Remove { user } if *user == caller);
-    if !state.is_manager(caller) && !leaving {
-        return Err(forbidden("only a manager can change the members"));
-    }
-    if let EntryBody::Add { user, keys, .. } = entry.body() {
-        check_keys(tx, *user, keys)?;
-    }
     let before = match entry.body() {
         EntryBody::Change { user, .. } => state.member(*user).cloned(),
         _ => None,
     };
-    state.apply(entry).map_err(log_failure)?;
+    apply_entry(tx, &mut state, entry)?;
 
     let mut gone = None;
     match entry.body() {
@@ -351,20 +391,8 @@ fn append_entry(
             let grant = grant
                 .filter(|g| g.user_id == *user)
                 .ok_or_else(|| Failure::bad_request("an add needs that member's sealed keys"))?;
-            store::insert_grant(
-                tx,
-                vault_id,
-                &NewGrant {
-                    user_id: *user,
-                    role: role_from_log(*role),
-                    scope: scope_from_log(scope),
-                    key_id: state.key_id,
-                    cak_key_id: state.cak_key_id,
-                    wrapped_vk: sealed(&grant.wrapped_vk, "wrapped_vk")?,
-                    keys: build_keys(scope, state.cak_key_id, Some(grant), None)?,
-                },
-                now,
-            )?;
+            let new = fresh_grant(*user, *role, scope, state.key_id, state.cak_key_id, grant)?;
+            store::insert_grant(tx, vault_id, &new, now)?;
         }
         EntryBody::Change {
             user, role, scope, ..
