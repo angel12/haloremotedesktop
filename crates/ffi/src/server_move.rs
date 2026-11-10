@@ -2,14 +2,20 @@
 //!
 //! On the moving device:
 //! 1. [`ServerAccount::move_vault_to_server`] creates the vault on the server
-//!    with the **same vault id** and the VK sealed to the user (a 409 for a
-//!    vault this user already owns means an earlier move was interrupted: it
-//!    resumes), uploads every record in batches of 200 (progress is saved, so
-//!    a new call resumes), then sets `moved_to` in the vault settings, which
-//!    the iCloud driver pushes like any edit.
+//!    with the **same vault id**, the same VK and a new random CAK (key 2),
+//!    with a signed genesis committing to both (a 409 for a vault this user
+//!    already owns means an earlier move was interrupted: it resumes), uploads
+//!    every record in batches of 200 (progress is saved, so a new call
+//!    resumes), then sets `moved_to` in the vault settings, which the iCloud
+//!    driver pushes like any edit. Credentials are uploaded **re-framed under
+//!    the new CAK** (their CKs are kept); the local copy keeps its derived-CAK
+//!    frames, which iCloud peers can still read, until the vault switches to
+//!    the server (step 2) or is next unlocked as a server vault.
 //! 2. Once that push went out, [`ServerAccount::finish_move_to_server`]
 //!    switches the engine to the server and the registry entry to
-//!    `VaultKind::Server` in place (same id, folder, tabs and selection). The
+//!    `VaultKind::Server` in place (same id, folder, tabs and selection); an
+//!    unlocked vault takes the new keys and re-frames its credentials (a
+//!    locked one does at its next unlock; this needs the key pair). The
 //!    iCloud data stays as a backup until "Delete iCloud Copy" (Swift and
 //!    CloudKit; [`HaloCore::has_icloud_copy`] says whether to offer it).
 //!
@@ -21,10 +27,9 @@
 use std::sync::Arc;
 
 use halo_core_store::RecordRow;
-use halo_core_vault::{open_vault_key, seal_vault_key, VaultKey};
-use halo_server_api::{
-    Blob, CreateVaultRequest, ErrorCode, PushRequest, PushResult, RecordIn, MAX_BATCH_RECORDS,
-};
+use halo_core_store::VaultKeys;
+use halo_core_vault::{derive_cak, open_vault_key, VaultKey, CAK_DERIVED_KEY_ID};
+use halo_server_api::{Blob, ErrorCode, PushRequest, PushResult, RecordIn, MAX_BATCH_RECORDS};
 use halo_sync_http::{ClientError, ServerUrl};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -32,7 +37,10 @@ use uuid::Uuid;
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{ChangeSet, HaloCore, Phase};
 use crate::registry::{VaultEntry, VaultKind};
+#[cfg(test)]
+use crate::server_account::placeholder_key_pair;
 use crate::server_account::{from_client, ServerAccount};
+use crate::server_trust::{new_server_vault, FIRST_KEY_ID};
 use crate::sync::{META_MOVED_TO, META_SERVER_MOVE};
 
 /// Set on the device that moved the vault, until "Delete iCloud Copy".
@@ -67,12 +75,12 @@ fn st(e: halo_core_store::StoreError) -> HaloError {
 }
 
 impl HaloCore {
-    fn meta(&self, key: &str) -> Result<Option<Vec<u8>>, HaloError> {
+    pub(crate) fn meta(&self, key: &str) -> Result<Option<Vec<u8>>, HaloError> {
         self.with_vault_store(|store| store.meta_get(key).map_err(st))
             .map(Option::flatten)
     }
 
-    fn set_meta(&self, key: &str, value: Option<&[u8]>) -> Result<(), HaloError> {
+    pub(crate) fn set_meta(&self, key: &str, value: Option<&[u8]>) -> Result<(), HaloError> {
         let mut inner = self.lock_inner()?;
         let store = match &mut inner.phase {
             Phase::Locked { store, .. } => store,
@@ -149,7 +157,7 @@ impl HaloCore {
     }
 
     /// Proves `key` is this vault's (locked or unlocked).
-    fn verify_vault_key(&self, key: &VaultKey) -> Result<(), HaloError> {
+    pub(crate) fn verify_vault_key(&self, key: &VaultKey) -> Result<(), HaloError> {
         match &self.lock_inner()?.phase {
             Phase::Locked { header, .. } | Phase::Unlocked { header, .. } => {
                 header.verify_key(key).map_err(HaloError::from_vault)
@@ -181,6 +189,7 @@ fn record_in(row: &RecordRow) -> RecordIn {
         base_seq: 0,
         envelope: Blob(row.envelope.clone()),
         deleted: false,
+        key_id: FIRST_KEY_ID,
     }
 }
 
@@ -197,21 +206,19 @@ impl ServerAccount {
         Ok((entry, core))
     }
 
-    /// Creates the vault on the server, or finds it there from an earlier
-    /// attempt (`vault_exists`: resume, once its grant is shown to open to
-    /// this vault's key). Returns true when resuming.
+    /// Creates the vault on the server (a genesis committing to `vk` and a new
+    /// random CAK), or finds it there from an earlier attempt (`vault_exists`:
+    /// resume, once its grant is shown to open to this vault's key). Returns
+    /// true when resuming.
     fn create_or_resume(
         &self,
         vault: Uuid,
-        grant: &[u8],
         vk: &VaultKey,
+        me: &halo_core_vault::UserKeyPair,
     ) -> Result<bool, HaloError> {
-        let request = CreateVaultRequest {
-            id: vault,
-            wrapped_vk: Blob(grant.to_vec()),
-        };
+        let new = new_server_vault(me, self.user_id(), vault, vk, &VaultKey::generate())?;
         let created = self.call_raw(|api, access| {
-            let request = request.clone();
+            let request = new.request.clone();
             async move { api.create_vault(&access, &request).await }
         })?;
         let error = match created {
@@ -233,8 +240,7 @@ impl ServerAccount {
                             .ok_or_else(HaloError::not_found)?
                     }
                 };
-                let keys = self.keys_copy()?;
-                let same = open_vault_key(&keys, vault, self.user_id(), &existing)
+                let same = open_vault_key(me, vault, self.user_id(), &existing)
                     .is_ok_and(|k| k.as_bytes() == vk.as_bytes());
                 if same {
                     Ok(true)
@@ -257,14 +263,35 @@ impl ServerAccount {
         }
     }
 
+    /// Uploads the vault's records, credentials re-framed under `keys`' CAK
+    /// (in memory: the local rows are left as they are, see the module docs).
     fn upload(
         &self,
         core: &HaloCore,
         vault: Uuid,
+        keys: &VaultKeys,
         progress: &mut MoveProgress,
     ) -> Result<(u32, u32), HaloError> {
-        let mut rows =
-            core.with_unlocked(|repo, _, _, _| repo.store().all_records().map_err(st))?;
+        let (mut rows, reframed) = core.with_unlocked(|repo, _, _, _| {
+            let rows = repo.store().all_records().map_err(st)?;
+            let reframed = match &keys.cak {
+                Some((id, cak)) if *id != CAK_DERIVED_KEY_ID => repo
+                    .reframed_credentials(
+                        (CAK_DERIVED_KEY_ID, &derive_cak(repo.key(), vault)),
+                        (*id, cak),
+                    )
+                    .map_err(HaloError::from_repo)?,
+                _ => Vec::new(),
+            };
+            Ok((rows, reframed))
+        })?;
+        let mut by_id: std::collections::HashMap<Uuid, RecordRow> =
+            reframed.into_iter().map(|r| (r.id, r)).collect();
+        for row in &mut rows {
+            if let Some(new) = by_id.remove(&row.id) {
+                *row = new;
+            }
+        }
         rows.retain(|r| !r.deleted);
         rows.sort_by_key(|r| r.id.to_string());
         let total = rows.len() as u32;
@@ -303,7 +330,10 @@ impl ServerAccount {
             let matches = reply.results.len() == batch.len()
                 && reply.results.iter().zip(batch).all(|(result, row)| {
                     let id = match result {
-                        PushResult::Ok { id, .. } | PushResult::Conflict { id, .. } => id,
+                        PushResult::Ok { id, .. }
+                        | PushResult::Conflict { id, .. }
+                        | PushResult::StaleKey { id, .. }
+                        | PushResult::Forbidden { id } => id,
                     };
                     *id == row.id.to_string()
                 });
@@ -356,6 +386,13 @@ impl ServerAccount {
                 "Waiting for iCloud to receive the move. Try again once iCloud has synced.",
                 true,
             ));
+        }
+        // An unlocked vault takes the server keys now, so nothing it sends
+        // is framed under the derived CAK; a locked one does so at its unlock.
+        if core.state() == crate::VaultState::Unlocked {
+            let me = self.keys_copy()?;
+            let verified = core.verified_from_cache(&me, &self.pins()?)?;
+            core.adopt_server_keys(verified.keys)?;
         }
         core.set_meta(META_ICLOUD_COPY, Some(b"1"))?;
         if last == FinishStep::MarkCopy {
@@ -446,10 +483,13 @@ impl ServerAccount {
             ..MoveProgress::default()
         });
         let vk = core.vault_key()?;
-        let user = self.user_id();
-        let grant = seal_vault_key(&self.keys_public()?, vault, user, &vk)
-            .map_err(HaloError::from_vault)?;
-        let resumed = self.create_or_resume(vault, &grant, &vk)?;
+        if core.server_key_id() != Some(FIRST_KEY_ID) {
+            return Err(HaloError::invalid(
+                "This vault's key was changed and can't move to a server.",
+            ));
+        }
+        let me = self.keys_copy()?;
+        let resumed = self.create_or_resume(vault, &vk, &me)?;
         drop(vk);
         if !resumed {
             // A fresh vault on the server: whatever an old attempt recorded is moot.
@@ -457,8 +497,10 @@ impl ServerAccount {
             progress.uploaded = false;
         }
         core.save_move_progress(&progress)?;
-        core.save_server_grant(&grant, user)?;
-        let (uploaded, total) = self.upload(&core, vault, &mut progress)?;
+        // What the server now holds, verified and cached (pins included).
+        let fetched = self.fetch_trust(vault, &core.stored_trust()?, Some(&core), &me)?;
+        core.save_trust_cache(&fetched.cache, self.user_id())?;
+        let (uploaded, total) = self.upload(&core, vault, &fetched.verified.keys, &mut progress)?;
         core.set_moved_to(&url)?;
         progress.uploaded = true;
         core.save_move_progress(&progress)?;
@@ -526,31 +568,12 @@ impl ServerAccount {
         let vault = core
             .header_vault_id()
             .ok_or_else(|| HaloError::invalid("No vault exists yet."))?;
-        let list = self.call(|api, access| async move { api.vaults(&access).await })?;
-        let summary = list
-            .vaults
-            .into_iter()
-            .find(|v| v.id == vault)
-            .ok_or_else(|| {
-                HaloError::new(
-                    ErrorKind::NotFound,
-                    "This vault isn't on the server for this account.",
-                    false,
-                )
-            })?;
-        let grant = summary.grant.wrapped_vk.into_bytes();
-        let user = self.user_id();
-        let keys = self.keys_copy()?;
-        let vk = open_vault_key(&keys, vault, user, &grant).map_err(|_| {
-            HaloError::new(
-                ErrorKind::WrongVaultKey,
-                "Your server key doesn't open this vault.",
-                false,
-            )
-        })?;
-        core.verify_vault_key(&vk)?;
-        drop(vk);
-        core.save_server_grant(&grant, user)?;
+        let me = self.keys_copy()?;
+        // The vault's member list and grant, verified; the key must be this
+        // vault's (its own header's check).
+        let fetched = self.fetch_trust(vault, &core.stored_trust()?, Some(&core), &me)?;
+        core.verify_vault_key(&fetched.verified.keys.vk)?;
+        core.save_trust_cache(&fetched.cache, self.user_id())?;
         core.clone().sync().enable_server(&self.sync_label())?;
         let switched = self.registry()?.switch_to_server(
             &entry.id,
@@ -558,7 +581,9 @@ impl ServerAccount {
             &self.account_id(),
         )?;
         if core.state() == crate::VaultState::Locked {
-            core.unlock_with_grant(&keys)?;
+            core.unlock_with_grant(&me, &self.pins()?)?;
+        } else {
+            core.adopt_server_keys(fetched.verified.keys)?;
         }
         self.attach(&entry.id, &core)?;
         Ok(switched)
@@ -689,17 +714,16 @@ mod tests {
         b.unlock_key_pair("pw".into()).unwrap();
         let (other_entry, other) = icloud_vault(&phone, 1);
         let other_id = other.header_vault_id().unwrap();
-        let grant = seal_vault_key(
-            &b.keys_public().unwrap(),
-            other_id,
+        let other_vk = VaultKey::generate();
+        let request = new_server_vault(
+            &b.keys_copy().unwrap(),
             b.user_id(),
+            other_id,
+            &other_vk,
             &VaultKey::generate(),
         )
-        .unwrap();
-        let request = CreateVaultRequest {
-            id: other_id,
-            wrapped_vk: Blob(grant),
-        };
+        .unwrap()
+        .request;
         b.call(|api, access| {
             let request = request.clone();
             async move { api.create_vault(&access, &request).await }
@@ -792,14 +816,7 @@ mod tests {
             .map(|r| r.id.to_string())
             .collect();
         ids.sort();
-        let grant = seal_vault_key(
-            &a.keys_public().unwrap(),
-            vault,
-            a.user_id(),
-            &core.vault_key().unwrap(),
-        )
-        .unwrap();
-        a.create_or_resume(vault, &grant, &core.vault_key().unwrap())
+        a.create_or_resume(vault, &core.vault_key().unwrap(), &a.keys_copy().unwrap())
             .unwrap();
         core.save_move_progress(&MoveProgress {
             url: h.server.url(),
@@ -847,14 +864,19 @@ mod tests {
                 },
             }))
             .unwrap();
-        h.admin(api.create_vault(
-            &signed.access,
-            &CreateVaultRequest {
-                id: vault,
-                wrapped_vk: Blob(vec![1; 80]),
-            },
-        ))
-        .unwrap();
+        let bobs_keys = halo_core_vault::UserKeyPair::generate();
+        h.admin(api.put_key_pair(&signed.access, &placeholder_key_pair(&bobs_keys)))
+            .unwrap();
+        let request = new_server_vault(
+            &bobs_keys,
+            signed.user_id,
+            vault,
+            &VaultKey::generate(),
+            &VaultKey::generate(),
+        )
+        .unwrap()
+        .request;
+        h.admin(api.create_vault(&signed.access, &request)).unwrap();
         let err = a.move_vault_to_server(entry.id.clone()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Invalid);
         assert!(err.to_string().contains("already has a vault"));

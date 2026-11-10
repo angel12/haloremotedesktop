@@ -17,12 +17,13 @@ use std::path::{Path, PathBuf};
 use halo_core_store::{
     check_backup, list_snapshots, prune_daily_snapshots, snapshot_stamp, sync_keys,
 };
-use halo_core_vault::VaultHeader;
+use halo_core_vault::{derive_cak, VaultHeader, CAK_DERIVED_KEY_ID};
 use zeroize::Zeroizing;
 
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{now_ms, HaloCore, Phase, META_HEADER};
 use crate::server_move::META_ICLOUD_COPY;
+use crate::server_trust::{META_SERVER_CHECKPOINT, META_SERVER_LOG};
 use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
 use crate::sync::{META_MOVED_TO, META_SERVER_MOVE};
 
@@ -134,9 +135,9 @@ fn stored_header(store: &halo_core_store::Store) -> Result<VaultHeader, HaloErro
 }
 
 /// `meta` a server vault's backup leaves out (with its sync phase set to
-/// off): the server account, its sync and engine state, the cached grant and
-/// any Move to Server progress. Added with Add Backup, the copy then doesn't
-/// offer to resume syncing.
+/// off): the server account, its sync and engine state, the cached grant, the
+/// verified member log and its checkpoint, and any Move to Server progress.
+/// Added with Add Backup, the copy then doesn't offer to resume syncing.
 const SERVER_ONLY_META: &[&str] = &[
     sync_keys::ACCOUNT,
     sync_keys::ENGINE_STATE,
@@ -147,6 +148,8 @@ const SERVER_ONLY_META: &[&str] = &[
     sync_keys::NOTICE,
     META_SERVER_GRANT,
     META_SERVER_USER,
+    META_SERVER_LOG,
+    META_SERVER_CHECKPOINT,
     META_SERVER_MOVE,
     META_MOVED_TO,
     META_ICLOUD_COPY,
@@ -293,11 +296,24 @@ impl HaloCore {
     ) -> Result<String, HaloError> {
         let passphrase = Zeroizing::new(passphrase);
         self.reject_live_path(Path::new(&path))?;
-        let (header, key, kdf) = {
+        let (header, key, kdf, reframed) = {
             let inner = self.lock_inner()?;
             match &inner.phase {
                 Phase::Unlocked { repo, header, .. } => {
-                    (header.clone(), repo.key().clone(), inner.kdf)
+                    // A shared vault's credentials are framed under its
+                    // random CAK, which a Local vault opened with the vault
+                    // key alone doesn't have: the copy gets them re-framed
+                    // under the derived CAK, as every Local vault has.
+                    let reframed = match &repo.keys().cak {
+                        Some((id, cak)) if *id != CAK_DERIVED_KEY_ID => repo
+                            .reframed_credentials(
+                                (*id, cak),
+                                (CAK_DERIVED_KEY_ID, &derive_cak(repo.key(), header.vault_id)),
+                            )
+                            .map_err(HaloError::from_repo)?,
+                        _ => Vec::new(),
+                    };
+                    (header.clone(), repo.key().clone(), inner.kdf, reframed)
                 }
                 Phase::Locked { .. } => {
                     return Err(HaloError::invalid("Unlock the vault to export it."))
@@ -331,7 +347,18 @@ impl HaloCore {
             changes.extend(SERVER_ONLY_META.iter().map(|key| (*key, None)));
             store
                 .copy_to_with_meta(Path::new(&path), &changes)
-                .map_err(HaloError::from_store)
+                .map_err(HaloError::from_store)?;
+            if reframed.is_empty() {
+                return Ok(());
+            }
+            let write = || -> Result<(), halo_core_store::StoreError> {
+                let mut copy = halo_core_store::Store::open(Path::new(&path))?;
+                reframed.iter().try_for_each(|row| copy.put_remote(row))
+            };
+            write().map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                HaloError::from_store(e)
+            })
         })?
         .ok_or_else(|| HaloError::invalid("There is no vault to back up yet."))?;
         Ok(recovery.display())

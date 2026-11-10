@@ -17,14 +17,30 @@ mod pikvm;
 mod proxmox;
 mod rdp;
 mod registry;
+mod server_access;
+#[cfg(test)]
+mod server_access_tests;
 mod server_account;
 #[cfg(test)]
 mod server_e2e;
+#[cfg(test)]
+mod server_lying_tests;
+mod server_members;
+#[cfg(test)]
+mod server_members_tests;
 mod server_move;
+mod server_rotation;
+#[cfg(test)]
+mod server_rotation_tests;
 #[cfg(test)]
 mod server_testing;
+mod server_trust;
+#[cfg(test)]
+mod server_trust_tests;
 mod server_vault;
 mod session;
+#[cfg(test)]
+mod shared_e2e;
 mod sync;
 #[cfg(test)]
 mod sync_e2e;
@@ -49,11 +65,17 @@ pub use keys::SshPublicKeyInfo;
 pub use pikvm::pikvm_untypable_characters;
 pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, ServerCertificate};
 pub use registry::{BackupAdd, VaultEntry, VaultKind, VaultRegistry};
+pub use server_access::{SavedSignIn, VaultAccess};
 pub use server_account::{
     server_invite_info, KeyPairSetup, ServerAccount, ServerAccountInfo, ServerAccountListener,
     ServerInvite, ServerSignIn, ServerSignedIn, ServerStatus, ServerVaultInfo,
 };
+pub use server_members::{
+    CredentialChoice, CredentialScope, FingerprintInfo, KeyTrust, MemberInfo, MemberRole,
+    MembersInfo, UserCandidate, VaultMembers,
+};
 pub use server_move::ServerMoveProgress;
+pub use server_rotation::TrustProblem;
 pub use session::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, InsecureKind,
     KbdQuestion, NetworkKind, PromptReason, SessionEvent, SessionState, SshSession, TrustKind,

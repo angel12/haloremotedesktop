@@ -44,7 +44,16 @@ impl Failure {
 }
 
 impl From<StoreError> for Failure {
+    /// A busy or locked database is `unavailable` (503): try again. A full
+    /// membership log is `log_invalid`. Everything else is a server fault.
     fn from(err: StoreError) -> Self {
+        if err.is_busy() {
+            tracing::warn!("database busy: {err}");
+            return Failure::new(ErrorCode::Unavailable, "the database is busy; try again");
+        }
+        if matches!(err, StoreError::LogFull) {
+            return Failure::new(ErrorCode::LogInvalid, err.to_string());
+        }
         tracing::error!("store error: {err}");
         Failure::internal()
     }
@@ -62,5 +71,36 @@ impl IntoResponse for Failure {
             }
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sqlite(code: i32) -> StoreError {
+        StoreError::Sql(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ))
+    }
+
+    #[test]
+    fn busy_and_locked_databases_are_unavailable_not_internal() {
+        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+            let failure = Failure::from(sqlite(code));
+            assert_eq!(failure.code(), ErrorCode::Unavailable);
+            assert_eq!(failure.0.code.http_status(), 503);
+        }
+        // Another failure stays a server fault.
+        let failure = Failure::from(sqlite(rusqlite::ffi::SQLITE_CORRUPT));
+        assert_eq!(failure.code(), ErrorCode::Internal);
+    }
+
+    #[test]
+    fn a_full_log_is_log_invalid_with_its_message() {
+        let failure = Failure::from(StoreError::LogFull);
+        assert_eq!(failure.code(), ErrorCode::LogInvalid);
+        assert_eq!(failure.0.message, "the member log is full");
     }
 }

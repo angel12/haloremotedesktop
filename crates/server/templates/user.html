@@ -1,0 +1,41 @@
+{% extends "admin.html" %}
+{% block title %}{{ username }}{% endblock %}
+{% block content %}
+<h1>{{ username }}{% if is_admin %} <span class="badge">admin</span>{% endif %}</h1>
+<p class="muted"><a href="/admin/users">All users</a></p>
+<section>
+<dl>
+<dt>Status</dt>
+<dd>{{ status }}</dd>
+<dt>Created</dt>
+<dd>{{ created }}</dd>
+</dl>
+</section>
+<section>
+<h2>Vaults</h2>
+{% if vaults.is_empty() %}
+<p class="muted">Not a member of any vault.</p>
+{% else %}
+<table>
+<thead><tr><th>Vault</th><th>Role</th></tr></thead>
+<tbody>
+{% for vault in vaults %}
+<tr>
+<td><a href="/admin/vaults/{{ vault.id }}"><code>{{ vault.short_id }}</code></a></td>
+<td>{{ vault.role }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+<section>
+<h2>Key fingerprint</h2>
+{% if let Some(fingerprint) = fingerprint %}
+<p><code>{{ fingerprint }}</code></p>
+<p class="muted">For reference. Compare fingerprints in Halo, not here.</p>
+{% else %}
+<p class="muted">No key pair yet</p>
+{% endif %}
+</section>
+{% endblock %}

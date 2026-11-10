@@ -2,12 +2,13 @@
 
 mod common;
 
-use common::{client, expect_error, sign_in};
+use common::{client, create_vault_response_at, expect_error, sign_in};
 use halo_server::testing::{TestServer, TestUser};
 use halo_server::StoreError;
 use halo_server_api::{
     Blob, ChangesResponse, CreateVaultRequest, ErrorCode, PushRequest, PushResponse, PushResult,
-    RecordIn, Role, Scope, VaultList, VaultSummary, MAX_BODY_BYTES, MAX_CHANGES_BYTES,
+    RecordIn, Role, Scope, SignInResponse, VaultList, VaultSummary, MAX_BODY_BYTES,
+    MAX_CHANGES_BYTES,
 };
 use reqwest::StatusCode;
 use uuid::Uuid;
@@ -15,27 +16,21 @@ use uuid::Uuid;
 struct Client {
     server_api: String,
     access: String,
+    session: SignInResponse,
 }
 
 impl Client {
     async fn new(server: &TestServer, user: &TestUser) -> Client {
+        let session = sign_in(server, user).await;
         Client {
             server_api: server.api(""),
-            access: sign_in(server, user).await.access,
+            access: session.access.clone(),
+            session,
         }
     }
 
     async fn create(&self, id: Uuid) -> reqwest::Response {
-        client()
-            .post(format!("{}/vaults", self.server_api))
-            .bearer_auth(&self.access)
-            .json(&CreateVaultRequest {
-                id,
-                wrapped_vk: Blob(vec![7; 80]),
-            })
-            .send()
-            .await
-            .unwrap()
+        create_vault_response_at(&self.server_api, &self.session, id).await
     }
 
     async fn list(&self) -> VaultList {
@@ -99,6 +94,7 @@ fn record(id: &str, base_seq: u64, body: u8) -> RecordIn {
         base_seq,
         envelope: Blob(vec![body; 16]),
         deleted: false,
+        key_id: 1,
     }
 }
 
@@ -122,7 +118,7 @@ async fn create_lists_my_vault_with_an_owner_grant() {
     assert_eq!(created.id, id);
     assert_eq!(created.grant.role, Role::Manager);
     assert_eq!(created.grant.scope, Scope::All);
-    assert_eq!(created.grant.wrapped_vk, Blob(vec![7; 80]));
+    assert_eq!(created.grant.wrapped_vk, Blob(vec![1; 32]));
     assert_eq!(ada.list().await.vaults, vec![created.clone()]);
     assert!(bob.list().await.vaults.is_empty());
     // Mine and live: "resume" with what the server has.
@@ -136,7 +132,9 @@ async fn create_lists_my_vault_with_an_owner_grant() {
         .bearer_auth(&ada.access)
         .json(&CreateVaultRequest {
             id: Uuid::new_v4(),
+            genesis: Blob(Vec::new()),
             wrapped_vk: Blob::default(),
+            wrapped_cak: Blob(Vec::new()),
         })
         .send()
         .await
@@ -352,12 +350,11 @@ async fn other_users_see_nothing_and_only_the_owner_deletes() {
         })
         .unwrap();
     assert_eq!(bob.changes_ok(vault, "").await.records.len(), 1);
-    expect_error(
-        bob.push(vault, vec![record("a", 1, 2)]).await,
-        403,
-        ErrorCode::Forbidden,
-    )
-    .await;
+    // A viewer's push is refused per record, not as a request.
+    assert_eq!(
+        bob.push_ok(vault, vec![record("a", 1, 2)]).await,
+        [PushResult::Forbidden { id: "a".into() }]
+    );
     expect_error(
         bob.delete(&vault.to_string()).await,
         403,
@@ -516,4 +513,53 @@ async fn a_delete_racing_pushes_leaves_nothing_behind() {
         .unwrap();
     assert_eq!(left, 0);
     expect_error(ada.changes(vault, "").await, 404, ErrorCode::NotFound).await;
+}
+
+#[tokio::test]
+async fn listing_and_changes_report_the_stored_key_ids_and_log_head() {
+    let server = TestServer::start().await;
+    let (ada, _bob) = two_users(&server).await;
+    let vault = Uuid::new_v4();
+    ada.create(vault).await;
+    ada.push_ok(vault, vec![record("b", 0, 1)]).await;
+    server
+        .state
+        .db()
+        .run_blocking(move |conn| halo_server::store::set_vault_key_id(conn, vault, 3))
+        .unwrap();
+    let mut under_key_3 = record("a", 0, 1);
+    under_key_3.key_id = 3;
+    ada.push_ok(vault, vec![under_key_3]).await;
+    let page = ada.changes_ok(vault, "").await;
+    let keys: Vec<(&str, u32)> = page
+        .records
+        .iter()
+        .map(|r| (r.id.as_str(), r.key_id))
+        .collect();
+    assert_eq!(keys, [("b", 1), ("a", 3)]);
+
+    server
+        .state
+        .db()
+        .run_blocking(move |conn| -> Result<usize, StoreError> {
+            Ok(conn.execute(
+                "UPDATE grants SET key_id = 4, cak_key_id = 2, wrapped_cak = x'0c'
+                 WHERE vault_id = ?1",
+                [vault],
+            )? + conn.execute("UPDATE vaults SET rotation_due = 9 WHERE id = ?1", [vault])?)
+        })
+        .unwrap();
+    let listed = ada.list().await.vaults.remove(0);
+    assert_eq!((listed.grant.key_id, listed.grant.cak_key_id), (4, 2));
+    assert_eq!(listed.grant.wrapped_cak, Some(Blob(vec![0x0c])));
+    assert!(listed.rotation_due);
+    // The head is the genesis the vault was created with.
+    let genesis = common::genesis_for(ada.session.user_id, vault, 2);
+    assert_eq!(
+        listed.log_head,
+        Some(halo_server_api::LogHead {
+            seq: 0,
+            hash: Blob(genesis.hash().to_vec()),
+        })
+    );
 }

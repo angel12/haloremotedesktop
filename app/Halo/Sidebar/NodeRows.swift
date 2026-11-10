@@ -71,7 +71,9 @@ struct NodeActions: ViewModifier {
         content.contextMenu {
             if row.isFolder {
                 Button("New Computer Here", systemImage: "desktopcomputer") { library.sheet = .newComputer(parent: row.id) }
+                    .disabled(!library.canEdit)
                 Button("New Folder Here", systemImage: "folder.badge.plus") { library.sheet = .newFolder(parent: row.id) }
+                    .disabled(!library.canEdit)
                 Divider()
             } else {
                 if let endpoint = SessionStore.defaultEndpoint(of: row), SessionStore.canConnect(endpoint) {
@@ -101,23 +103,27 @@ struct NodeActions: ViewModifier {
                         Button(tag.title, systemImage: tag.symbol) { library.addEndpoint(host: row.id, protocol: tag) }
                     }
                 }
+                .disabled(!library.canEdit)
                 Divider()
             }
             Button("Rename…", systemImage: "pencil") { library.sheet = .rename(id: row.id, name: row.name) }
+                .disabled(!library.canEdit)
             Button("Move to…", systemImage: "folder") { library.sheet = .move(ids: [row.id]) }
+                .disabled(!library.canEdit)
             let others = store.vaults.filter { $0.id != library.vaultId && $0.core != nil }
             if !others.isEmpty {
                 Menu("Move to Vault", systemImage: "arrow.right.square") {
                     ForEach(others) { vault in
                         Button(vault.name) { transfer(to: vault, copy: false) }
-                            .disabled(vault.phase != .unlocked)
+                            .disabled(vault.phase != .unlocked || !vault.canEdit)
                             .accessibilityIdentifier("moveToVault-\(vault.name)")
                     }
                 }
+                .disabled(!library.canEdit)
                 Menu("Copy to Vault", systemImage: "doc.on.doc") {
                     ForEach(others) { vault in
                         Button(vault.name) { transfer(to: vault, copy: true) }
-                            .disabled(vault.phase != .unlocked)
+                            .disabled(vault.phase != .unlocked || !vault.canEdit)
                             .accessibilityIdentifier("copyToVault-\(vault.name)")
                     }
                 }
@@ -126,8 +132,10 @@ struct NodeActions: ViewModifier {
                    systemImage: row.favorite ? "star.slash" : "star") {
                 library.setFavorite([row.id], !row.favorite)
             }
+            .disabled(!library.canEdit)
             Divider()
             Button("Move to Trash", systemImage: "trash", role: .destructive) { library.trash([row.id]) }
+                .disabled(!library.canEdit)
         }
     }
 }
@@ -230,7 +238,7 @@ struct TrashRow: View {
                 .accessibilityIdentifier("trashRow")
                 .dropDestination(for: String.self) { items, _ in
                     let ids = NodeDrag.parse(items).filter { $0.vault == library.vaultId }.map(\.node)
-                    guard !ids.isEmpty else { return false }
+                    guard !ids.isEmpty, library.canEdit else { return false }
                     library.trash(ids)
                     return true
                 }

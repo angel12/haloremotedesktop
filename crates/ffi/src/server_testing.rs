@@ -9,7 +9,7 @@ use halo_core_vault::KdfParams;
 use halo_server::testing::{TestServer, TestUser};
 use halo_sync_http::Timing;
 
-use crate::{ServerAccountListener, ServerSignIn, ServerSignedIn, VaultRegistry};
+use crate::{ServerAccountListener, ServerSignIn, ServerSignedIn, TrustProblem, VaultRegistry};
 
 pub(crate) struct Harness {
     pub(crate) server: TestServer,
@@ -27,14 +27,35 @@ impl Harness {
     }
 
     pub(crate) fn sign_in_form(&self, device: &str) -> ServerSignIn {
+        self.sign_in_form_for(&self.user, device)
+    }
+
+    pub(crate) fn sign_in_form_for(&self, user: &TestUser, device: &str) -> ServerSignIn {
         ServerSignIn {
             url: self.server.url(),
-            username: "ada".into(),
-            password: "password-1".into(),
-            totp: self.server.totp(&self.user),
+            username: user.username.clone(),
+            password: user.password.clone(),
+            totp: self.server.totp(user),
             device_name: device.into(),
             platform: "test".into(),
         }
+    }
+
+    /// Another user of the server.
+    pub(crate) fn add_user(&self, username: &str) -> TestUser {
+        self.rt
+            .block_on(self.server.add_user(username, "password-1"))
+    }
+
+    /// `user` signs in on `device`.
+    pub(crate) fn sign_in_as(&self, user: &TestUser, device: &Device) -> ServerSignedIn {
+        let signed = device
+            .registry
+            .clone()
+            .sign_in_to_server(self.sign_in_form_for(user, &device.name))
+            .unwrap();
+        signed.account.set_listener(Some(device.listener.clone()));
+        signed
     }
 
     pub(crate) fn sign_in(&self, device: &Device) -> ServerSignedIn {
@@ -59,6 +80,14 @@ pub(crate) struct Recorder {
     pub(crate) status: Mutex<u32>,
     pub(crate) vault_status: Mutex<Vec<String>>,
     pub(crate) gone: Mutex<Vec<String>>,
+    pub(crate) members_changed: Mutex<Vec<String>>,
+    /// `(entry id, done, total)` in the order reported.
+    pub(crate) progress: Mutex<Vec<(String, u32, u32)>>,
+    pub(crate) trust: Mutex<Vec<(String, TrustProblem)>>,
+    /// `(entry id, record id)` of each refused change.
+    pub(crate) forbidden: Mutex<Vec<(String, String)>>,
+    /// `(entry id, usernames)` of each removal signed on the server's word.
+    pub(crate) admin_removed: Mutex<Vec<(String, Vec<String>)>>,
 }
 
 impl ServerAccountListener for Recorder {
@@ -74,6 +103,24 @@ impl ServerAccountListener for Recorder {
     }
     fn vault_gone(&self, entry_id: String) {
         self.gone.lock().unwrap().push(entry_id);
+    }
+    fn members_changed(&self, entry_id: String) {
+        self.members_changed.lock().unwrap().push(entry_id);
+    }
+    fn rotation_progress(&self, entry_id: String, done: u32, total: u32) {
+        self.progress.lock().unwrap().push((entry_id, done, total));
+    }
+    fn vault_trust_problem(&self, entry_id: String, problem: TrustProblem) {
+        self.trust.lock().unwrap().push((entry_id, problem));
+    }
+    fn record_forbidden(&self, entry_id: String, record_id: String) {
+        self.forbidden.lock().unwrap().push((entry_id, record_id));
+    }
+    fn members_removed_by_admin(&self, entry_id: String, usernames: Vec<String>) {
+        self.admin_removed
+            .lock()
+            .unwrap()
+            .push((entry_id, usernames));
     }
 }
 
@@ -91,7 +138,9 @@ pub(crate) fn quick() -> Timing {
         backoff_initial: Duration::from_millis(100),
         backoff_max: Duration::from_millis(400),
         ready_timeout: Duration::from_secs(5),
-        stream_idle: Duration::from_secs(5),
+        // Longer than the test server's 30 s pings, or an idle stream
+        // would be dropped and reopened over and over.
+        stream_idle: Duration::from_secs(45),
     }
 }
 

@@ -106,6 +106,9 @@ struct CredentialEditor: View {
                     PublicKeySection(credentialId: existing.id)
                 }
                 if let existing {
+                    CredentialSharedWithSection(credentialId: existing.id)
+                }
+                if let existing {
                     Section("Used by") {
                         let users = library.credentialUsage(existing.id)
                         if users.isEmpty {
@@ -125,7 +128,7 @@ struct CredentialEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save", action: save)
-                        .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || (isEditing && !library.canEdit))
                         .accessibilityIdentifier("credSave")
                 }
             }

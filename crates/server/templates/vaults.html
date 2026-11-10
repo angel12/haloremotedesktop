@@ -8,12 +8,13 @@
 <p class="muted">No vaults yet.</p>
 {% else %}
 <table>
-<thead><tr><th>Owner</th><th>Id</th><th>Records</th><th>Size</th><th>Last change</th><th>Delete</th></tr></thead>
+<thead><tr><th>Owner</th><th>Id</th><th>Members</th><th>Records</th><th>Size</th><th>Last change</th><th>Delete</th></tr></thead>
 <tbody>
 {% for row in rows %}
 <tr id="vault-{{ row.id }}">
 <td>{% if let Some(owner) = row.owner %}{{ owner }}{% else %}<span class="muted">deleted user</span>{% endif %}</td>
-<td><code>{{ row.short_id }}</code></td>
+<td><a href="/admin/vaults/{{ row.id }}"><code>{{ row.short_id }}</code></a></td>
+<td>{{ row.members }}</td>
 <td>{{ row.records }}</td>
 <td>{{ row.size }}</td>
 <td>{{ row.last_change }}</td>

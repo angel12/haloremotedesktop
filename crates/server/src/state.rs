@@ -23,6 +23,8 @@ pub struct ServerParts {
     pub password_params: PasswordParams,
     /// `/stream` ping interval; `api::stream::PING_INTERVAL` in production.
     pub ping_interval: Duration,
+    /// The least a rotation may stage; `store::MIN_STAGED_BYTES` in production.
+    pub min_staged_bytes: u64,
 }
 
 /// Cheap to clone; one per server.
@@ -42,6 +44,7 @@ struct Inner {
     sign_in_gate: Arc<SignInGate>,
     hub: Arc<Hub>,
     ping_interval: Duration,
+    min_staged_bytes: u64,
 }
 
 impl AppState {
@@ -60,6 +63,7 @@ impl AppState {
                 sign_in_gate: SignInGate::new(),
                 hub: Hub::new(),
                 ping_interval: parts.ping_interval,
+                min_staged_bytes: parts.min_staged_bytes,
             }),
         })
     }
@@ -132,6 +136,11 @@ impl AppState {
         self.inner.ping_interval
     }
 
+    /// The least a rotation may stage, whatever the vault's size.
+    pub fn min_staged_bytes(&self) -> u64 {
+        self.inner.min_staged_bytes
+    }
+
     /// Sends `signed_out` to the device's open stream and closes it.
     pub fn device_signed_out(&self, device_id: Uuid, reason: SignOutReason) {
         self.inner.hub.sign_out_device(device_id, reason);
@@ -149,6 +158,27 @@ impl AppState {
             &StreamEvent::Changed {
                 changed: vault_id,
                 seq,
+            },
+        );
+    }
+
+    /// Tells the members' streams the vault's member list changed.
+    pub fn members_changed(&self, vault_id: Uuid, members: &[Uuid]) {
+        self.inner.hub.notify_users(
+            members,
+            &StreamEvent::MembersChanged {
+                members_changed: vault_id,
+            },
+        );
+    }
+
+    /// Tells the members' streams the vault was rekeyed to `key_id`.
+    pub fn rekeyed(&self, vault_id: Uuid, key_id: u32, members: &[Uuid]) {
+        self.inner.hub.notify_users(
+            members,
+            &StreamEvent::Rekeyed {
+                rekeyed: vault_id,
+                key_id,
             },
         );
     }

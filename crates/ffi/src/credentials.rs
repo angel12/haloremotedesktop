@@ -114,6 +114,23 @@ impl SecretInput {
     }
 }
 
+impl CredentialInput {
+    /// The credential this form describes, with a new id.
+    pub(crate) fn into_credential(self) -> Result<Credential, HaloError> {
+        let mut credential = Credential {
+            id: Uuid::new_v4(),
+            name: clean(&self.name, "Enter a name.")?,
+            username: self.username.trim().to_owned(),
+            domain: clean_domain(self.domain),
+            secret: self.secret.into_secret()?,
+        };
+        if matches!(credential.secret, CredentialSecret::ApiToken { .. }) {
+            credential.domain = None;
+        }
+        Ok(credential)
+    }
+}
+
 fn clean_domain(domain: Option<String>) -> Option<String> {
     domain
         .map(|d| d.trim().to_owned())
@@ -261,16 +278,7 @@ impl HaloCore {
     }
 
     pub fn create_credential(&self, input: CredentialInput) -> Result<String, HaloError> {
-        let mut credential = Credential {
-            id: Uuid::new_v4(),
-            name: clean(&input.name, "Enter a name.")?,
-            username: input.username.trim().to_owned(),
-            domain: clean_domain(input.domain),
-            secret: input.secret.into_secret()?,
-        };
-        if matches!(credential.secret, CredentialSecret::ApiToken { .. }) {
-            credential.domain = None;
-        }
+        let credential = input.into_credential()?;
         self.write(move |repo, _, credentials, now| {
             repo.save_credential(&credential, now)
                 .map_err(HaloError::from_repo)?;

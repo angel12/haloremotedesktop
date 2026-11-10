@@ -1360,14 +1360,14 @@ mod tests {
     fn a_server_vaults_backup_opens_as_a_local_vault() {
         let src = tempfile::tempdir().unwrap();
         let core = HaloCore::open_with_kdf(src.path(), KDF).unwrap();
-        let vault_id = Uuid::new_v4();
-        core.create_server_vault(
+        let (vault_id, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let (keys, cache) = crate::server_trust::test_vault(
+            &halo_core_vault::UserKeyPair::generate(),
+            user,
             vault_id,
-            halo_core_vault::VaultKey::generate(),
-            b"sealed grant",
-            Uuid::new_v4(),
-        )
-        .unwrap();
+        );
+        core.create_server_vault(vault_id, keys, &cache, user)
+            .unwrap();
         add_credential(&core, "On the server");
         let backup = src.path().join("server.halobackup");
         let path = backup.to_str().unwrap().to_string();
@@ -1442,9 +1442,8 @@ mod tests {
             .unwrap();
         let core = reg.core(entry.id.clone()).unwrap();
         let keys = halo_core_vault::UserKeyPair::generate();
-        let vk = halo_core_vault::VaultKey::generate();
-        let grant = halo_core_vault::seal_vault_key(&keys.public(), vault_id, user, &vk).unwrap();
-        core.create_server_vault(vault_id, vk, &grant, user)
+        let (vault_keys, cache) = crate::server_trust::test_vault(&keys, user, vault_id);
+        core.create_server_vault(vault_id, vault_keys, &cache, user)
             .unwrap();
         add_credential(&core, "On the server");
         core.clone()
@@ -1477,6 +1476,11 @@ mod tests {
         let path = v.backup.to_str().unwrap().to_string();
         let grant = meta_of(&v.core, META_SERVER_GRANT);
         let user = meta_of(&v.core, META_SERVER_USER);
+        let (log, checkpoint) = (
+            meta_of(&v.core, "server_log"),
+            meta_of(&v.core, "server_checkpoint"),
+        );
+        assert!(log.is_some() && checkpoint.is_some());
         let account = meta_of(&v.core, sync_keys::ACCOUNT);
         assert!(grant.is_some() && user.is_some());
         let BackupAdd::AlreadyRegistered { existing_id } =
@@ -1496,9 +1500,12 @@ mod tests {
         );
         assert_eq!(meta_of(&v.core, META_SERVER_GRANT), grant);
         assert_eq!(meta_of(&v.core, META_SERVER_USER), user);
+        assert_eq!(meta_of(&v.core, "server_log"), log);
+        assert_eq!(meta_of(&v.core, "server_checkpoint"), checkpoint);
         assert_eq!(meta_of(&v.core, sync_keys::ACCOUNT), account);
         assert!(v.core.clone().sync().is_server_mode().unwrap());
-        v.core.unlock_with_grant(&v.keys).unwrap();
+        let pins = crate::server_trust::PinStore::new(v._dir.path(), "account");
+        v.core.unlock_with_grant(&v.keys, &pins).unwrap();
         assert_eq!(v.core.credentials().unwrap()[0].name, "On the server");
         assert!(v.core.clone().sync().is_server_mode().unwrap());
         assert_eq!(
@@ -1544,7 +1551,8 @@ mod tests {
             core.clone().sync().status().unwrap().phase,
             SyncPhase::AwaitingFirstFetch
         );
-        core.unlock_with_grant(&keys).unwrap();
+        let pins = crate::server_trust::PinStore::new(dir.path(), "account");
+        core.unlock_with_grant(&keys, &pins).unwrap();
         assert_eq!(core.credentials().unwrap()[0].name, "On the server");
     }
 
@@ -1558,9 +1566,11 @@ mod tests {
         use halo_core_store::sync_keys;
 
         let v = server_vault_with_backup();
-        let server_keys: [(&str, &[u8]); 6] = [
+        let server_keys: [(&str, &[u8]); 8] = [
             (META_SERVER_GRANT, b"old grant"),
             (META_SERVER_USER, b"old user"),
+            ("server_log", b"old log"),
+            ("server_checkpoint", b"old checkpoint"),
             ("server_move", b"{}"),
             ("server_icloud_copy", b"1"),
             (sync_keys::ACCOUNT, b"server:https://halo.test#account"),
@@ -1621,14 +1631,14 @@ mod tests {
 
         let src = tempfile::tempdir().unwrap();
         let core = HaloCore::open_with_kdf(src.path(), KDF).unwrap();
-        let vault_id = Uuid::new_v4();
-        core.create_server_vault(
+        let (vault_id, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let (keys, cache) = crate::server_trust::test_vault(
+            &halo_core_vault::UserKeyPair::generate(),
+            user,
             vault_id,
-            halo_core_vault::VaultKey::generate(),
-            b"sealed grant",
-            Uuid::new_v4(),
-        )
-        .unwrap();
+        );
+        core.create_server_vault(vault_id, keys, &cache, user)
+            .unwrap();
         add_credential(&core, "On the server");
         core.clone()
             .sync()
@@ -1675,6 +1685,8 @@ mod tests {
         for key in [
             META_SERVER_GRANT,
             META_SERVER_USER,
+            "server_log",
+            "server_checkpoint",
             "server_move",
             "server_icloud_copy",
             sync_keys::ACCOUNT,
@@ -1855,7 +1867,7 @@ mod tests {
     }
 
     fn snapshot(core: &HaloCore) -> (Tree, BTreeMap<Uuid, Credential>) {
-        core.read(|t, c| Ok((t.clone(), c.clone()))).unwrap()
+        core.read(|t, c| Ok((t.clone(), (**c).clone()))).unwrap()
     }
 
     /// The values a host's endpoints connect with: settings and the secret

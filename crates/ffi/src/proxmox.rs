@@ -20,7 +20,7 @@ use halo_session::{EnvError, SaveOffer};
 use uuid::Uuid;
 
 use crate::error::{ErrorKind, HaloError};
-use crate::halo_core::{ChangeSet, HaloCore};
+use crate::halo_core::{ChangeSet, Creds, HaloCore};
 use crate::inspector::GuestKindRecord;
 use crate::rdp::{find_pin, store_pin};
 use crate::session::{
@@ -151,7 +151,7 @@ fn api_token(c: &Credential) -> Option<ApiToken> {
 /// token is the resolved credential, inherited or not.
 pub(crate) fn resolve_proxmox(
     tree: &Tree,
-    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    credentials: &Creds<'_>,
     host: Uuid,
     endpoint: Uuid,
 ) -> Result<hs::ProxmoxTarget, HaloError> {
@@ -162,7 +162,8 @@ pub(crate) fn resolve_proxmox(
     let token = match eff.credential.value {
         CredRef::Saved(id) => credentials.get(&id).and_then(api_token),
         _ => None,
-    };
+    }
+    .or_else(|| credentials.overlay(host).as_ref().and_then(api_token));
     let own = own_credential(eff.credential.origin, eff.credential.value)
         .and_then(|id| credentials.get(&id));
     Ok(hs::ProxmoxTarget {
@@ -543,7 +544,9 @@ mod tests {
                 repo.save_node(&node, now).unwrap();
                 tree.upsert(node);
                 assert_eq!(
-                    resolve_proxmox(tree, creds, host, endpoint)?.save.replaces,
+                    resolve_proxmox(tree, &Creds::of(creds), host, endpoint)?
+                        .save
+                        .replaces,
                     matches!(sharing, "exclusive" | "endpoint"),
                     "{sharing}"
                 );

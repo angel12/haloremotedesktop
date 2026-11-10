@@ -20,6 +20,10 @@ pub enum StoreError {
     UsernameTaken,
     #[error("invalid setting: {0}")]
     InvalidSetting(&'static str),
+    #[error("a log entry doesn't extend the stored log")]
+    LogOutOfOrder,
+    #[error("the member log is full")]
+    LogFull,
     #[error("corrupt row: {0}")]
     Corrupt(&'static str),
     #[error("database worker failed: {0}")]
@@ -30,6 +34,21 @@ pub enum StoreError {
         "A Halo server is still using the database. Stop it first (docker compose stop halo), then run restore again."
     )]
     DatabaseInUse,
+}
+
+impl StoreError {
+    /// Whether SQLite gave up waiting for another connection (busy or
+    /// locked): a moment later the same request may succeed.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            StoreError::Sql(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    }
 }
 
 /// Errors loading `config.toml`.

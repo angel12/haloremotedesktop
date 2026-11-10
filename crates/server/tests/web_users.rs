@@ -4,10 +4,10 @@
 mod common;
 
 use common::browser::Browser;
-use common::{client, sign_in};
+use common::{client, create_vault_response, sign_in};
 use halo_server::admin;
 use halo_server::testing::{TestServer, TestUser};
-use halo_server_api::{Blob, CreateVaultRequest};
+use halo_server_api::SignInResponse;
 use halo_server_auth::{totp_at, TotpSecret};
 use uuid::Uuid;
 
@@ -52,18 +52,9 @@ async fn signed_in_admin(server: &TestServer) -> (TestUser, Browser, String) {
     (root, browser, csrf)
 }
 
-async fn new_vault(server: &TestServer, access: &str) -> Uuid {
+async fn new_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
     let id = Uuid::new_v4();
-    let resp = client()
-        .post(server.api("/vaults"))
-        .bearer_auth(access)
-        .json(&CreateVaultRequest {
-            id,
-            wrapped_vk: Blob(vec![1; 32]),
-        })
-        .send()
-        .await
-        .unwrap();
+    let resp = create_vault_response(server, session, id).await;
     assert_eq!(resp.status(), 201);
     id
 }
@@ -423,8 +414,8 @@ async fn deleting_a_user_asks_about_their_vaults() {
     let ada = server.add_user("ada", "password-2").await;
     let bob = server.add_user("bob", "password-3").await;
     let cy = server.add_user("cy", "password-4").await;
-    let ada_vault = new_vault(&server, &sign_in(&server, &ada).await.access).await;
-    let bob_vault = new_vault(&server, &sign_in(&server, &bob).await.access).await;
+    let ada_vault = new_vault(&server, &sign_in(&server, &ada).await).await;
+    let bob_vault = new_vault(&server, &sign_in(&server, &bob).await).await;
     let live = || async {
         admin::list_vaults(&server.state)
             .await
@@ -439,7 +430,7 @@ async fn deleting_a_user_asks_about_their_vaults() {
         .await;
     page.assert_status(200)
         .assert_contains("<h1>Delete ada</h1>")
-        .assert_contains("ada owns 1 vault.")
+        .assert_contains("ada is the only member of 1 vault.")
         .assert_contains("value=\"delete\"")
         .assert_contains("value=\"keep\"");
     // No choice: asked again, nothing deleted.

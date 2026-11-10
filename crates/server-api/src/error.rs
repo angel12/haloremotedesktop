@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-use crate::VaultSummary;
+use crate::{LogHead, VaultSummary};
 
 /// Every error body: `{ "code": "...", "message": "..." }`, plus a field
 /// some codes carry: `retry_after` (seconds) when throttled or locked out,
-/// `head` with `cursor_ahead`, `vault` with `vault_exists`.
+/// `head` with `cursor_ahead`, `vault` with `vault_exists`, `log_head` with
+/// `log_conflict`, `ids` with `changed_since_stage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
     pub code: ErrorCode,
@@ -19,6 +20,14 @@ pub struct ApiError {
     /// would have returned it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<Box<VaultSummary>>,
+    /// With `log_conflict`: the log's current head. (Not `head`, which
+    /// `cursor_ahead` already uses for a record `seq`.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_head: Option<Box<LogHead>>,
+    /// With `changed_since_stage`: the records that are missing from the
+    /// staged set or changed since they were staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
 }
 
 impl ApiError {
@@ -29,6 +38,8 @@ impl ApiError {
             retry_after: None,
             head: None,
             vault: None,
+            log_head: None,
+            ids: None,
         }
     }
 }
@@ -76,7 +87,33 @@ pub enum ErrorCode {
     /// server was restored from a backup). The body's `head` is the latest
     /// `seq`; reset the cursor to 0 and pull everything again.
     CursorAhead,
-    /// 413: request body over [`crate::MAX_BODY_BYTES`].
+    /// 409: a log append whose `seq` or previous hash doesn't continue the
+    /// log; the body's `log_head` is the current head. Fetch the log, redo.
+    LogConflict,
+    /// 409: the log has entries the server cannot find (a gap or a backup
+    /// restored to an older state).
+    LogMissing,
+    /// 400: the entry or log doesn't verify; the message names the
+    /// `halo-vault-log` error.
+    LogInvalid,
+    /// 409: an entry's public keys differ from the server's keys for that user.
+    KeyMismatch,
+    /// 409: the change would leave a vault with members but no Manager.
+    LastManager,
+    /// 409: the credentials-all key is still derived from the vault key and
+    /// the change asks for `Selected` or `None`: rotate first.
+    RotationRequired,
+    /// 409: another rotation of this vault is open.
+    RotationOpen,
+    /// 409: a rotation commit where live records are missing from the staged
+    /// set or changed since staging, or a staging request naming ids that are
+    /// not live non-overlay records of the vault; the body's `ids` lists them.
+    ChangedSinceStage,
+    /// 404: the user is not a member of the vault.
+    NotAMember,
+    /// 413: request body over [`crate::MAX_BODY_BYTES`], or a rotation
+    /// staging more envelope bytes in total than it may (the larger of 256 MiB
+    /// and twice the vault's live envelope bytes).
     PayloadTooLarge,
     /// 429: too many failures from this address or for this username.
     Throttled,
@@ -95,7 +132,10 @@ impl ErrorCode {
     /// The HTTP status the server sends with this code.
     pub fn http_status(self) -> u16 {
         match self {
-            ErrorCode::BadRequest | ErrorCode::WeakPassword | ErrorCode::TooManyRecords => 400,
+            ErrorCode::BadRequest
+            | ErrorCode::WeakPassword
+            | ErrorCode::TooManyRecords
+            | ErrorCode::LogInvalid => 400,
             ErrorCode::InvalidCredentials
             | ErrorCode::Unauthorized
             | ErrorCode::InvalidToken
@@ -103,11 +143,18 @@ impl ErrorCode {
             | ErrorCode::DeviceRevoked
             | ErrorCode::IdleExpired => 401,
             ErrorCode::UserDisabled | ErrorCode::Forbidden => 403,
-            ErrorCode::NotFound | ErrorCode::InviteInvalid => 404,
+            ErrorCode::NotFound | ErrorCode::InviteInvalid | ErrorCode::NotAMember => 404,
             ErrorCode::Conflict
             | ErrorCode::VaultExists
             | ErrorCode::VaultIdUnavailable
-            | ErrorCode::CursorAhead => 409,
+            | ErrorCode::CursorAhead
+            | ErrorCode::LogConflict
+            | ErrorCode::LogMissing
+            | ErrorCode::KeyMismatch
+            | ErrorCode::LastManager
+            | ErrorCode::RotationRequired
+            | ErrorCode::RotationOpen
+            | ErrorCode::ChangedSinceStage => 409,
             ErrorCode::PayloadTooLarge => 413,
             ErrorCode::Throttled | ErrorCode::TotpLocked => 429,
             ErrorCode::Internal | ErrorCode::Unknown => 500,
@@ -169,6 +216,15 @@ mod tests {
             (ErrorCode::VaultExists, "vault_exists", 409),
             (ErrorCode::VaultIdUnavailable, "vault_id_unavailable", 409),
             (ErrorCode::CursorAhead, "cursor_ahead", 409),
+            (ErrorCode::LogConflict, "log_conflict", 409),
+            (ErrorCode::LogMissing, "log_missing", 409),
+            (ErrorCode::LogInvalid, "log_invalid", 400),
+            (ErrorCode::KeyMismatch, "key_mismatch", 409),
+            (ErrorCode::LastManager, "last_manager", 409),
+            (ErrorCode::RotationRequired, "rotation_required", 409),
+            (ErrorCode::RotationOpen, "rotation_open", 409),
+            (ErrorCode::ChangedSinceStage, "changed_since_stage", 409),
+            (ErrorCode::NotAMember, "not_a_member", 404),
             (ErrorCode::PayloadTooLarge, "payload_too_large", 413),
             (ErrorCode::Throttled, "throttled", 429),
             (ErrorCode::TotpLocked, "totp_locked", 429),
@@ -204,8 +260,14 @@ mod tests {
             grant: crate::Grant {
                 role: crate::Role::Manager,
                 scope: crate::Scope::All,
+                key_id: 1,
+                cak_key_id: 1,
                 wrapped_vk: crate::Blob(vec![7; 4]),
+                wrapped_cak: None,
+                wrapped_cks: vec![],
             },
+            log_head: None,
+            rotation_due: false,
         };
         let exists = ApiError {
             vault: Some(Box::new(summary)),
@@ -216,6 +278,29 @@ mod tests {
         assert_eq!(value["vault"]["grant"]["role"], "manager");
         assert!(value.get("head").is_none());
         assert_eq!(serde_json::from_value::<ApiError>(value).unwrap(), exists);
+    }
+
+    #[test]
+    fn log_conflict_and_changed_since_stage_bodies() {
+        let conflict = ApiError {
+            log_head: Some(Box::new(LogHead {
+                seq: 4,
+                hash: crate::Blob(vec![1; 32]),
+            })),
+            ..ApiError::new(ErrorCode::LogConflict, "the log moved")
+        };
+        let value = serde_json::to_value(&conflict).unwrap();
+        assert_eq!(value["log_head"]["seq"], 4);
+        assert!(value.get("head").is_none() && value.get("ids").is_none());
+        assert_eq!(serde_json::from_value::<ApiError>(value).unwrap(), conflict);
+
+        let changed = ApiError {
+            ids: Some(vec!["a".into(), "b".into()]),
+            ..ApiError::new(ErrorCode::ChangedSinceStage, "records changed")
+        };
+        let value = serde_json::to_value(&changed).unwrap();
+        assert_eq!(value["ids"], serde_json::json!(["a", "b"]));
+        assert_eq!(serde_json::from_value::<ApiError>(value).unwrap(), changed);
     }
 
     #[test]

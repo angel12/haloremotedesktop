@@ -2,14 +2,12 @@
 
 mod common;
 
-use common::{client, expect_error, sign_in};
+use common::{client, create_vault_response, expect_error, sign_in};
 use halo_server::admin::{self, AdminError, SetupTarget, VaultDisposition};
 use halo_server::store::ServerSettings;
 use halo_server::testing::{TestServer, TestUser};
 use halo_server::StoreError;
-use halo_server_api::{
-    Blob, CreateVaultRequest, ErrorCode, SignInResponse, SignOutReason, StreamEvent,
-};
+use halo_server_api::{ErrorCode, SignInResponse, SignOutReason, StreamEvent};
 use halo_server_auth::{totp_at, TotpSecret, INVITE_TTL_SECS};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -29,16 +27,7 @@ fn token_of(url: &str) -> &str {
 
 async fn new_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
     let id = Uuid::new_v4();
-    let resp = client()
-        .post(server.api("/vaults"))
-        .bearer_auth(&session.access)
-        .json(&CreateVaultRequest {
-            id,
-            wrapped_vk: Blob(vec![1; 32]),
-        })
-        .send()
-        .await
-        .unwrap();
+    let resp = create_vault_response(server, session, id).await;
     assert_eq!(resp.status(), 201);
     id
 }
@@ -490,7 +479,7 @@ async fn vaults_are_listed_with_sizes_and_deleted() {
         .post(server.api(&format!("/vaults/{vault}/records")))
         .bearer_auth(&session.access)
         .json(&serde_json::json!({ "records": [
-            { "id": "a", "rtype": "host", "schema": 1, "base_seq": 0, "envelope": "AQIDBA" }
+            { "id": "a", "rtype": "host", "schema": 1, "base_seq": 0, "envelope": "AQIDBA", "key_id": 1 }
         ]}))
         .send()
         .await

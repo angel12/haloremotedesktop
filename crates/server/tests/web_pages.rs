@@ -4,11 +4,10 @@
 mod common;
 
 use common::browser::Browser;
-use common::{client, sign_in};
+use common::{client, create_vault_response, sign_in};
 use halo_server::admin;
 use halo_server::store::ServerSettings;
 use halo_server::testing::{TestServer, TestUser};
-use halo_server_api::{Blob, CreateVaultRequest};
 use uuid::Uuid;
 
 async fn signed_in_admin(server: &TestServer) -> (TestUser, Browser, String) {
@@ -75,23 +74,16 @@ async fn vaults_are_deleted_only_by_typing_the_short_id() {
     let ada = server.add_user("ada", "password-2").await;
     let session = sign_in(&server, &ada).await;
     let id = Uuid::new_v4();
-    let resp = client()
-        .post(server.api("/vaults"))
-        .bearer_auth(&session.access)
-        .json(&CreateVaultRequest {
-            id,
-            wrapped_vk: Blob(vec![1; 32]),
-        })
-        .send()
-        .await
-        .unwrap();
+    let resp = create_vault_response(&server, &session, id).await;
     assert_eq!(resp.status(), 201);
     let short = id.simple().to_string()[..8].to_string();
 
     let page = browser.get("/admin/vaults").await;
     page.assert_status(200)
         .assert_contains("<td>ada</td>")
-        .assert_contains(&format!("<td><code>{short}</code></td>"))
+        .assert_contains(&format!(
+            "<td><a href=\"/admin/vaults/{id}\"><code>{short}</code></a></td>\n<td>1</td>"
+        ))
         .assert_contains("<td>never</td>");
     let delete = format!("/admin/vaults/{id}/delete");
     browser

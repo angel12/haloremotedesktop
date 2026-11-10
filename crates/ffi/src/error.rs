@@ -41,6 +41,23 @@ pub enum ErrorKind {
     KeyPairExists,
     /// The account has no key pair yet: set one up.
     NoKeyPair,
+    /// A member's key differs from the one this device pinned for them. The
+    /// message names them. Blocking: remove them and add them again after
+    /// checking their fingerprint.
+    KeyChanged,
+    /// The server's member list for a vault is older than, or differs from,
+    /// what this device already verified (a rollback or a fork), or isn't
+    /// validly signed. The vault stays closed until the server's log matches.
+    MemberLogMismatch,
+    /// The keys the server holds for this member don't match the commitments
+    /// in the vault's signed member list. The vault does not open.
+    KeysMismatch,
+    /// The change would leave the vault without a Manager (removing, demoting
+    /// or leaving as the only one). Make someone else a Manager first.
+    LastManager,
+    /// This member's role doesn't allow that (the server or the vault's
+    /// access rules refused it).
+    NotAllowed,
 }
 
 /// The only error type that crosses into Swift. `message` is user-presentable.
@@ -53,6 +70,10 @@ pub enum HaloError {
         retryable: bool,
     },
 }
+
+/// What follows the username in a [`HaloError::key_changed`] message.
+const KEY_CHANGED_TAIL: &str =
+    "'s key changed. Remove them and add them again after checking with them.";
 
 impl HaloError {
     pub(crate) fn new(kind: ErrorKind, message: impl Into<String>, retryable: bool) -> Self {
@@ -75,6 +96,55 @@ impl HaloError {
 
     pub(crate) fn not_found() -> Self {
         Self::new(ErrorKind::NotFound, "That item no longer exists.", false)
+    }
+
+    /// A pinned key changed. The username is in the message.
+    pub(crate) fn key_changed(username: &str) -> Self {
+        Self::new(
+            ErrorKind::KeyChanged,
+            format!("{username}{KEY_CHANGED_TAIL}"),
+            false,
+        )
+    }
+
+    /// The username a [`Self::key_changed`] error names.
+    pub(crate) fn key_changed_username(&self) -> Option<String> {
+        match self {
+            Self::Failed {
+                kind: ErrorKind::KeyChanged,
+                message,
+                ..
+            } => message.strip_suffix(KEY_CHANGED_TAIL).map(str::to_owned),
+            Self::Failed { .. } => None,
+        }
+    }
+
+    pub(crate) fn log_mismatch() -> Self {
+        Self::new(
+            ErrorKind::MemberLogMismatch,
+            "This server's member list for this vault doesn't match what this device saw before.",
+            false,
+        )
+    }
+
+    pub(crate) fn keys_mismatch() -> Self {
+        Self::new(
+            ErrorKind::KeysMismatch,
+            "This vault's keys don't match its signed member list.",
+            false,
+        )
+    }
+
+    pub(crate) fn last_manager() -> Self {
+        Self::new(
+            ErrorKind::LastManager,
+            "A vault needs at least one Manager. Make someone else a Manager first.",
+            false,
+        )
+    }
+
+    pub(crate) fn not_allowed(message: &str) -> Self {
+        Self::new(ErrorKind::NotAllowed, message, false)
     }
 
     pub(crate) fn in_use(message: String) -> Self {
@@ -183,6 +253,13 @@ impl HaloError {
             RepoError::Json(_) => {
                 Self::new(ErrorKind::Corrupt, "A record couldn't be read.", false)
             }
+            RepoError::NeedsAllCredentials => {
+                Self::not_allowed("Your access to this vault doesn't let you create credentials.")
+            }
+            RepoError::NoPersonalKey => Self::not_allowed(
+                "Your personal key for this vault isn't available on this device.",
+            ),
+            RepoError::Unresealable(_) => Self::unexpected("A record couldn't be re-encrypted."),
         }
     }
 }

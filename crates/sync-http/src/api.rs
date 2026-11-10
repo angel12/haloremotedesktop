@@ -5,10 +5,12 @@
 use std::time::Duration;
 
 use halo_server_api::{
-    ApiError, ApiVersion, ChangePasswordRequest, ChangesResponse, CreateVaultRequest, DeviceRename,
-    ErrorCode, InviteInfo, KeyPair, PassphraseUpdate, PushRequest, PushResponse, RefreshRequest,
-    RefreshResponse, SignInRequest, SignInResponse, VaultList, VaultSummary, API_VERSION,
-    API_VERSION_HEADER,
+    ApiError, ApiVersion, AppendLogRequest, AppendLogResponse, ChangePasswordRequest,
+    ChangesResponse, CommitRotationRequest, CommitRotationResponse, CreateVaultRequest,
+    DeviceRename, ErrorCode, InviteInfo, KeyPair, LeaveRequest, LogResponse, MembersResponse,
+    PassphraseUpdate, PushRequest, PushResponse, RefreshRequest, RefreshResponse, SignInRequest,
+    SignInResponse, StageRequest, StartRotationRequest, StartRotationResponse, UsersResponse,
+    VaultList, VaultSummary, API_VERSION, API_VERSION_HEADER,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
@@ -27,6 +29,20 @@ use crate::{ClientError, ServerUrl};
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Largest reply accepted (a full `/changes` page is far smaller).
 const MAX_REPLY: usize = 64 * 1024 * 1024;
+
+/// Percent-encodes `value` for a query string (everything but unreserved
+/// characters, byte by byte).
+fn query_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
 /// Aborts the connection task when the request is dropped.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -323,6 +339,146 @@ impl ApiClient {
             &format!("/vaults/{vault}/records"),
             Some(access),
             Some(request),
+        )
+        .await
+    }
+
+    /// `GET /users?q=`: members of the server whose name starts with `query`
+    /// (case-insensitive, at most 50, only users who have a key pair).
+    pub async fn users(&self, access: &str, query: &str) -> Result<UsersResponse, ClientError> {
+        self.json(
+            Method::GET,
+            &format!("/users?q={}", query_escape(query)),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `GET /vaults/{v}/log`: the membership log's signed entries, in order.
+    /// With `after`, only those with a `seq` above it.
+    pub async fn log(
+        &self,
+        access: &str,
+        vault: Uuid,
+        after: Option<u64>,
+    ) -> Result<LogResponse, ClientError> {
+        let route = match after {
+            Some(seq) => format!("/vaults/{vault}/log?after={seq}"),
+            None => format!("/vaults/{vault}/log"),
+        };
+        self.json(Method::GET, &route, Some(access), None::<&()>)
+            .await
+    }
+
+    /// `GET /vaults/{v}/members`.
+    pub async fn members(&self, access: &str, vault: Uuid) -> Result<MembersResponse, ClientError> {
+        self.json(
+            Method::GET,
+            &format!("/vaults/{vault}/members"),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `POST /vaults/{v}/log`: appends one signed entry, with the new
+    /// member's sealed keys for an `add` or a widening `change`. A stale
+    /// entry is `log_conflict` ([`ClientError::log_head`] is the server's head).
+    pub async fn append_log(
+        &self,
+        access: &str,
+        vault: Uuid,
+        request: &AppendLogRequest,
+    ) -> Result<AppendLogResponse, ClientError> {
+        self.json(
+            Method::POST,
+            &format!("/vaults/{vault}/log"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `POST /vaults/{v}/leave`: the caller's own signed `remove`.
+    pub async fn leave(
+        &self,
+        access: &str,
+        vault: Uuid,
+        request: &LeaveRequest,
+    ) -> Result<(), ClientError> {
+        self.empty(
+            Method::POST,
+            &format!("/vaults/{vault}/leave"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `POST /vaults/{v}/rotations`: opens a staged key rotation.
+    pub async fn start_rotation(
+        &self,
+        access: &str,
+        vault: Uuid,
+        request: &StartRotationRequest,
+    ) -> Result<StartRotationResponse, ClientError> {
+        self.json(
+            Method::POST,
+            &format!("/vaults/{vault}/rotations"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `PUT /vaults/{v}/rotations/{r}/records`: stages resealed records.
+    pub async fn stage_records(
+        &self,
+        access: &str,
+        vault: Uuid,
+        rotation: Uuid,
+        request: &StageRequest,
+    ) -> Result<(), ClientError> {
+        self.empty(
+            Method::PUT,
+            &format!("/vaults/{vault}/rotations/{rotation}/records"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `POST /vaults/{v}/rotations/{r}/commit`. `changed_since_stage` carries
+    /// the stale ids ([`ClientError::ids`]).
+    pub async fn commit_rotation(
+        &self,
+        access: &str,
+        vault: Uuid,
+        rotation: Uuid,
+        request: &CommitRotationRequest,
+    ) -> Result<CommitRotationResponse, ClientError> {
+        self.json(
+            Method::POST,
+            &format!("/vaults/{vault}/rotations/{rotation}/commit"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `DELETE /vaults/{v}/rotations/{r}`: abandons the rotation.
+    pub async fn abandon_rotation(
+        &self,
+        access: &str,
+        vault: Uuid,
+        rotation: Uuid,
+    ) -> Result<(), ClientError> {
+        self.empty(
+            Method::DELETE,
+            &format!("/vaults/{vault}/rotations/{rotation}"),
+            Some(access),
+            None::<&()>,
         )
         .await
     }

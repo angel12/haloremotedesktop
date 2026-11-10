@@ -17,8 +17,8 @@ use super::devices::{DeviceRow, DevicesPage};
 use super::invite::{InviteDonePage, InvitePage};
 use super::settings::{BackupView, SettingsPage};
 use super::setup::{SetupPage, SignInPage, RESET_DONE, SETUP_DONE};
-use super::users::{DeletePage, LinkView, UserRow, UsersPage};
-use super::vaults::{VaultRow, VaultsPage};
+use super::users::{DeletePage, LinkView, UserPage, UserRow, UserVaultRow, UsersPage};
+use super::vaults::{MemberView, VaultPage, VaultRow, VaultsPage};
 use super::{MessagePage, Nav};
 
 /// Set to `1` to rewrite the golden files instead of comparing.
@@ -249,7 +249,7 @@ fn user_delete() {
             nav: nav("users"),
             id: id(2),
             username: "bob".into(),
-            owned_vaults: 1,
+            solo_vaults: 1,
         },
     );
     assert_snapshot(
@@ -258,7 +258,7 @@ fn user_delete() {
             nav: nav("users"),
             id: id(1),
             username: "ada".into(),
-            owned_vaults: 0,
+            solo_vaults: 0,
         },
     );
 }
@@ -344,6 +344,7 @@ fn vaults() {
             id: id(6),
             owner: Some("ada".into()),
             short_id: "00000006".into(),
+            members: 3,
             records: 42,
             size: "18.3 KiB".into(),
             last_change: "2023-11-15 09:30 UTC".into(),
@@ -352,6 +353,7 @@ fn vaults() {
             id: id(7),
             owner: None,
             short_id: "00000007".into(),
+            members: 0,
             records: 0,
             size: "0 B".into(),
             last_change: "never".into(),
@@ -367,6 +369,85 @@ fn vaults() {
             rows: Vec::new(),
         },
     );
+}
+
+fn member(n: u8, name: &str, role: &'static str, scope: &str, removed: bool) -> MemberView {
+    MemberView {
+        user_id: id(n),
+        username: name.into(),
+        role,
+        scope: scope.into(),
+        added: "2023-11-14 22:13 UTC".into(),
+        admin_removed: removed,
+    }
+}
+
+#[test]
+fn vault() {
+    let page = |rotation_due: Option<&str>, members| VaultPage {
+        nav: nav("vaults"),
+        id: id(6),
+        short_id: "00000006".into(),
+        owner: Some("ada".into()),
+        created: "2023-11-14 22:13 UTC".into(),
+        rotation_due: rotation_due.map(str::to_string),
+        log_entries: 4,
+        members,
+    };
+    assert_snapshot(
+        "vault",
+        &page(
+            None,
+            vec![
+                member(1, "ada", "Manager", "All", false),
+                member(2, "bob", "Editor", "3 of 12 credentials", false),
+                member(3, "cy", "Viewer", "None", false),
+            ],
+        ),
+    );
+    assert_snapshot(
+        "vault_rotation_pending",
+        &page(
+            Some("2023-11-16 08:00 UTC"),
+            vec![
+                member(1, "ada", "Manager", "All", false),
+                member(2, "bob<b>", "Editor", "All", true),
+                member(3, "(deleted user)", "Viewer", "None", true),
+            ],
+        ),
+    );
+}
+
+#[test]
+fn user() {
+    let page = |fingerprint: Option<&str>, vaults| UserPage {
+        nav: nav("users"),
+        username: "bob".into(),
+        status: "Active",
+        is_admin: false,
+        created: "2023-11-14 22:13 UTC".into(),
+        vaults,
+        fingerprint: fingerprint.map(str::to_string),
+    };
+    assert_snapshot(
+        "user",
+        &page(
+            Some("12345 67890 01234 56789 00042 99999"),
+            vec![
+                UserVaultRow {
+                    id: id(6),
+                    short_id: "00000006".into(),
+                    role: "Manager",
+                },
+                UserVaultRow {
+                    id: id(7),
+                    short_id: "00000007".into(),
+                    role: "Viewer",
+                },
+            ],
+        ),
+    );
+    assert_snapshot("user_no_keys", &page(None, Vec::new()));
 }
 
 #[test]

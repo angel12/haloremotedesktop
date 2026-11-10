@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::HaloError;
-use crate::halo_core::{ChangeSet, HaloCore};
+use crate::halo_core::{ChangeSet, Creds, HaloCore};
 use crate::pikvm::{resolve_pikvm, PiKvmEnv};
 use crate::proxmox::{resolve_proxmox, PowerActionRecord, ProxmoxEnv};
 use crate::rdp::{resolve_rdp, RdpEnv};
@@ -256,7 +256,7 @@ pub(crate) fn vnc_credential(c: &Credential) -> Option<VncCredential> {
 /// Resolves one VNC or Screen Sharing connection. Runs under the core lock.
 fn resolve_target(
     tree: &Tree,
-    credentials: &std::collections::BTreeMap<Uuid, Credential>,
+    credentials: &Creds<'_>,
     host: Uuid,
     endpoint: Uuid,
 ) -> Result<(VncTarget, Protocol), HaloError> {
@@ -304,7 +304,9 @@ fn resolve_target(
             kind,
             sign_in,
             view_only,
-            credential: cred.and_then(vnc_credential),
+            credential: cred
+                .and_then(vnc_credential)
+                .or_else(|| credentials.overlay(host).as_ref().and_then(vnc_credential)),
             save: SaveOffer {
                 can_save: true,
                 replaces: is_password(own),

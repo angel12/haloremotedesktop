@@ -1,9 +1,11 @@
 //! Vaults and grants.
 
 use halo_server_api::{Role, Scope};
+use halo_vault_log::{EntryBody, LogEntry};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
+use super::log::{append_log, head_from_columns, StoredHead};
 use crate::StoreError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +16,12 @@ pub struct Vault {
     /// Set when the vault was deleted (its records are gone; only its owner
     /// can use the id again).
     pub deleted_at: Option<i64>,
+    /// The vault key generation (1 until a rotation).
+    pub key_id: u32,
+    /// When a removal or narrowing began awaiting a rotation, if one does.
+    pub rotation_due: Option<i64>,
+    /// The membership log's head; `None` while the log is empty.
+    pub log_head: Option<StoredHead>,
 }
 
 /// What [`create_vault`] did.
@@ -38,6 +46,13 @@ pub struct GrantRow {
     pub scope: Scope,
     pub wrapped_vk: Vec<u8>,
     pub created_at: i64,
+    /// The vault key generation `wrapped_vk` belongs to.
+    pub key_id: u32,
+    /// The credentials-all key generation; 1 is derived from the vault key.
+    pub cak_key_id: u32,
+    pub wrapped_cak: Option<Vec<u8>>,
+    /// `(credential id, sealed credential key)`, ascending by id.
+    pub wrapped_cks: Vec<(Uuid, Vec<u8>)>,
 }
 
 impl std::fmt::Debug for GrantRow {
@@ -66,9 +81,11 @@ pub struct VaultStats {
     pub size_bytes: u64,
     /// Latest record write, if any.
     pub last_change: Option<i64>,
+    /// Members with access (administrator-removed ones excluded).
+    pub member_count: u32,
 }
 
-fn role_text(role: Role) -> &'static str {
+pub(super) fn role_text(role: Role) -> &'static str {
     match role {
         Role::Viewer => "viewer",
         Role::Editor => "editor",
@@ -76,7 +93,7 @@ fn role_text(role: Role) -> &'static str {
     }
 }
 
-fn role_from_text(text: &str) -> Option<Role> {
+pub(super) fn role_from_text(text: &str) -> Option<Role> {
     match text {
         "viewer" => Some(Role::Viewer),
         "editor" => Some(Role::Editor),
@@ -85,7 +102,7 @@ fn role_from_text(text: &str) -> Option<Role> {
     }
 }
 
-fn corrupt(index: usize, what: &'static str) -> rusqlite::Error {
+pub(super) fn corrupt(index: usize, what: &'static str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
         index,
         rusqlite::types::Type::Text,
@@ -103,7 +120,27 @@ fn grant_from_row(row: &Row<'_>, at: usize) -> rusqlite::Result<GrantRow> {
         scope: serde_json::from_str(&scope).map_err(|_| corrupt(at + 3, "grant scope"))?,
         wrapped_vk: row.get(at + 4)?,
         created_at: row.get(at + 5)?,
+        key_id: row.get(at + 6)?,
+        cak_key_id: row.get(at + 7)?,
+        wrapped_cak: row.get(at + 8)?,
+        wrapped_cks: Vec::new(),
     })
+}
+
+pub(super) fn scope_text(scope: &Scope) -> Result<String, StoreError> {
+    serde_json::to_string(scope).map_err(|_| StoreError::Corrupt("scope"))
+}
+
+fn fill_cks(conn: &Connection, grant: &mut GrantRow) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT credential_id, sealed_ck FROM grant_cks
+         WHERE vault_id = ?1 AND user_id = ?2 ORDER BY credential_id",
+    )?;
+    let rows = stmt.query_map(params![grant.vault_id, grant.user_id], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    grant.wrapped_cks = rows.collect::<Result<_, _>>()?;
+    Ok(())
 }
 
 fn vault_from_row(row: &Row<'_>) -> rusqlite::Result<Vault> {
@@ -112,10 +149,16 @@ fn vault_from_row(row: &Row<'_>) -> rusqlite::Result<Vault> {
         owner_id: row.get(1)?,
         created_at: row.get(2)?,
         deleted_at: row.get(3)?,
+        key_id: row.get(4)?,
+        rotation_due: row.get(5)?,
+        log_head: head_from_columns(row.get(6)?, row.get(7)?)?,
     })
 }
 
-const GRANT_COLUMNS: &str = "g.vault_id, g.user_id, g.role, g.scope, g.wrapped_vk, g.created_at";
+const VAULT_COLUMNS: &str = "v.id, v.owner_id, v.created_at, v.deleted_at, v.key_id,
+     v.rotation_due, v.log_head_seq, v.log_head_hash";
+const GRANT_COLUMNS: &str = "g.vault_id, g.user_id, g.role, g.scope, g.wrapped_vk, g.created_at,
+     g.key_id, g.cak_key_id, g.wrapped_cak";
 
 /// Creates the vault, its sequence counter and the owner's self-grant
 /// (Manager, All), or re-creates the owner's own deleted vault (keeping its
@@ -153,7 +196,7 @@ pub fn create_vault(
             CreateVault::Recreated
         }
     };
-    let scope = serde_json::to_string(&Scope::All).map_err(|_| StoreError::Corrupt("scope"))?;
+    let scope = scope_text(&Scope::All)?;
     conn.execute(
         "INSERT INTO grants (vault_id, user_id, role, scope, wrapped_vk, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -173,29 +216,34 @@ pub fn create_vault(
 pub fn get_vault(conn: &Connection, id: Uuid) -> Result<Option<Vault>, StoreError> {
     Ok(conn
         .query_row(
-            "SELECT id, owner_id, created_at, deleted_at FROM vaults WHERE id = ?1",
+            &format!("SELECT {VAULT_COLUMNS} FROM vaults v WHERE v.id = ?1"),
             [id],
             vault_from_row,
         )
         .optional()?)
 }
 
-/// The user's grant on a live vault.
+/// The user's grant on a live vault. A member an administrator removed (who
+/// awaits the rotation) has none.
 pub fn grant_for(
     conn: &Connection,
     vault_id: Uuid,
     user_id: Uuid,
 ) -> Result<Option<GrantRow>, StoreError> {
-    Ok(conn
+    let grant = conn
         .query_row(
             &format!(
                 "SELECT {GRANT_COLUMNS} FROM grants g JOIN vaults v ON v.id = g.vault_id
-                 WHERE g.vault_id = ?1 AND g.user_id = ?2 AND v.deleted_at IS NULL"
+                 WHERE g.vault_id = ?1 AND g.user_id = ?2 AND v.deleted_at IS NULL
+                   AND g.admin_removed_at IS NULL"
             ),
             params![vault_id, user_id],
             |row| grant_from_row(row, 0),
         )
-        .optional()?)
+        .optional()?;
+    grant
+        .map(|mut grant| fill_cks(conn, &mut grant).map(|()| grant))
+        .transpose()
 }
 
 /// Live vaults the user holds a grant on, oldest first.
@@ -204,20 +252,28 @@ pub fn vaults_for_user(
     user_id: Uuid,
 ) -> Result<Vec<(Vault, GrantRow)>, StoreError> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT v.id, v.owner_id, v.created_at, v.deleted_at, {GRANT_COLUMNS}
+        "SELECT {VAULT_COLUMNS}, {GRANT_COLUMNS}
          FROM grants g JOIN vaults v ON v.id = g.vault_id
-         WHERE g.user_id = ?1 AND v.deleted_at IS NULL
+         WHERE g.user_id = ?1 AND v.deleted_at IS NULL AND g.admin_removed_at IS NULL
          ORDER BY v.created_at, v.id"
     ))?;
     let rows = stmt.query_map([user_id], |row| {
-        Ok((vault_from_row(row)?, grant_from_row(row, 4)?))
+        Ok((vault_from_row(row)?, grant_from_row(row, 8)?))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut out: Vec<(Vault, GrantRow)> = rows.collect::<Result<_, _>>()?;
+    for (_, grant) in &mut out {
+        fill_cks(conn, grant)?;
+    }
+    Ok(out)
 }
 
-/// Users holding a grant on the vault (whom to poke).
+/// Users with access to the vault (whom to poke): its grants, except those of
+/// members an administrator removed.
 pub fn vault_members(conn: &Connection, vault_id: Uuid) -> Result<Vec<Uuid>, StoreError> {
-    let mut stmt = conn.prepare("SELECT user_id FROM grants WHERE vault_id = ?1")?;
+    let mut stmt = conn.prepare(
+        "SELECT user_id FROM grants WHERE vault_id = ?1 AND admin_removed_at IS NULL
+         ORDER BY user_id",
+    )?;
     let rows = stmt.query_map([vault_id], |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -249,7 +305,80 @@ pub fn delete_vault(
     let members = vault_members(conn, id)?;
     conn.execute("DELETE FROM records WHERE vault_id = ?1", [id])?;
     conn.execute("DELETE FROM grants WHERE vault_id = ?1", [id])?;
+    // A re-created vault starts over: no log, no rotation, key generation 1.
+    conn.execute("DELETE FROM vault_log WHERE vault_id = ?1", [id])?;
+    conn.execute("DELETE FROM rotations WHERE vault_id = ?1", [id])?;
+    conn.execute(
+        "UPDATE vaults SET key_id = 1, rotation_due = NULL,
+                log_head_seq = NULL, log_head_hash = NULL WHERE id = ?1",
+        [id],
+    )?;
     Ok(Some(members))
+}
+
+/// What a vault with a genesis log entry needs to start.
+///
+/// Like [`create_vault`], but the vault is created (or re-created) together
+/// with its log: the genesis (signed by the creator, who becomes the owner)
+/// is appended, and the creator's self-grant (Manager, All) takes the
+/// genesis's `key_id` and `cak_key_id` and the sealed `wrapped_cak`. Nothing
+/// is written unless the vault is created. Run inside a write transaction.
+pub fn create_vault_with_genesis(
+    conn: &Connection,
+    genesis: &LogEntry,
+    wrapped_vk: &[u8],
+    wrapped_cak: &[u8],
+    now: i64,
+) -> Result<CreateVault, StoreError> {
+    let EntryBody::Genesis {
+        key_id, cak_key_id, ..
+    } = genesis.body()
+    else {
+        return Err(StoreError::LogOutOfOrder);
+    };
+    let (vault_id, creator) = (genesis.vault_id(), genesis.signer());
+    let outcome = create_vault(conn, vault_id, creator, wrapped_vk, now)?;
+    if matches!(outcome, CreateVault::Created | CreateVault::Recreated) {
+        append_log(conn, vault_id, std::slice::from_ref(genesis), now)?;
+        conn.execute(
+            "UPDATE vaults SET key_id = ?2 WHERE id = ?1",
+            params![vault_id, key_id],
+        )?;
+        conn.execute(
+            "UPDATE grants SET key_id = ?3, cak_key_id = ?4, wrapped_cak = ?5
+             WHERE vault_id = ?1 AND user_id = ?2",
+            params![vault_id, creator, key_id, cak_key_id, wrapped_cak],
+        )?;
+    }
+    Ok(outcome)
+}
+
+/// Sets the vault key generation (a committed rotation).
+pub fn set_vault_key_id(conn: &Connection, vault_id: Uuid, key_id: u32) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE vaults SET key_id = ?2 WHERE id = ?1",
+        params![vault_id, key_id],
+    )?;
+    Ok(())
+}
+
+/// Marks the vault as awaiting a rotation, keeping the earlier time if it
+/// already does.
+pub fn set_rotation_due(conn: &Connection, vault_id: Uuid, now: i64) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE vaults SET rotation_due = COALESCE(rotation_due, ?2) WHERE id = ?1",
+        params![vault_id, now],
+    )?;
+    Ok(())
+}
+
+/// Clears the pending-rotation mark.
+pub fn clear_rotation_due(conn: &Connection, vault_id: Uuid) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE vaults SET rotation_due = NULL WHERE id = ?1",
+        [vault_id],
+    )?;
+    Ok(())
 }
 
 /// Every live vault with its owner, record count, size and last change.
@@ -258,7 +387,9 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
         "SELECT v.id, v.owner_id, u.username, v.created_at,
                 COALESCE(SUM(CASE WHEN r.deleted = 0 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(LENGTH(r.envelope)), 0),
-                MAX(r.updated_at)
+                MAX(r.updated_at),
+                (SELECT COUNT(*) FROM grants g
+                 WHERE g.vault_id = v.id AND g.admin_removed_at IS NULL)
          FROM vaults v
          LEFT JOIN users u ON u.id = v.owner_id
          LEFT JOIN records r ON r.vault_id = v.id
@@ -275,6 +406,7 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
             record_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
             size_bytes: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
             last_change: row.get(6)?,
+            member_count: row.get(7)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -363,5 +495,134 @@ mod tests {
         assert_eq!(stats[0].owner_username, None);
         assert_eq!(stats[0].owner_id, ada.id);
         assert!(vault_members(&conn, id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_vault_created_with_a_genesis_has_its_log_and_keys() {
+        use crate::store::fixtures::genesis;
+        use crate::store::log_head;
+        let conn = test_conn();
+        let ada = create_user(&conn, "ada", false, 0).unwrap();
+        let id = Uuid::new_v4();
+        let g = genesis(id, ada.id);
+        assert_eq!(
+            create_vault_with_genesis(&conn, &g, &[5; 40], &[6; 40], 10).unwrap(),
+            CreateVault::Created
+        );
+        let grant = grant_for(&conn, id, ada.id).unwrap().unwrap();
+        assert_eq!(
+            (grant.role, grant.scope.clone()),
+            (Role::Manager, Scope::All)
+        );
+        assert_eq!((grant.key_id, grant.cak_key_id), (1, 2));
+        assert_eq!(grant.wrapped_cak, Some(vec![6; 40]));
+        assert_eq!(grant.wrapped_cks, vec![]);
+        let vault = get_vault(&conn, id).unwrap().unwrap();
+        assert_eq!(vault.key_id, 1);
+        assert_eq!(vault.log_head, log_head(&conn, id).unwrap());
+        assert_eq!(vault.log_head.unwrap().hash, g.hash());
+        // A repeat changes nothing, and neither does someone else's id.
+        assert_eq!(
+            create_vault_with_genesis(&conn, &g, &[7], &[7], 11).unwrap(),
+            CreateVault::ExistsLive
+        );
+        let bob = create_user(&conn, "bob", false, 0).unwrap();
+        assert_eq!(
+            create_vault_with_genesis(&conn, &genesis(id, bob.id), &[7], &[7], 11).unwrap(),
+            CreateVault::Unavailable
+        );
+        assert_eq!(crate::store::load_log(&conn, id).unwrap().len(), 1);
+        // Not a genesis at all.
+        let add = crate::store::fixtures::add(&g, ada.id, bob.id);
+        assert!(matches!(
+            create_vault_with_genesis(&conn, &add, &[7], &[7], 11),
+            Err(StoreError::LogOutOfOrder)
+        ));
+    }
+
+    #[test]
+    fn grants_of_a_vault_reach_the_summary_with_their_keys() {
+        use crate::store::{insert_grant, GrantKeys, NewGrant};
+        let conn = test_conn();
+        let ada = create_user(&conn, "ada", false, 0).unwrap();
+        let bob = create_user(&conn, "bob", false, 0).unwrap();
+        let id = Uuid::new_v4();
+        create_vault(&conn, id, ada.id, &[1], 1).unwrap();
+        let (c1, c2) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        insert_grant(
+            &conn,
+            id,
+            &NewGrant {
+                user_id: bob.id,
+                role: Role::Viewer,
+                scope: Scope::Selected(vec![c1, c2]),
+                key_id: 3,
+                cak_key_id: 2,
+                wrapped_vk: vec![9],
+                keys: GrantKeys {
+                    wrapped_cak: None,
+                    wrapped_cks: vec![(c2, vec![2]), (c1, vec![1])],
+                },
+            },
+            2,
+        )
+        .unwrap();
+        let mine = vaults_for_user(&conn, bob.id).unwrap();
+        let grant = &mine[0].1;
+        assert_eq!((grant.key_id, grant.cak_key_id), (3, 2));
+        assert_eq!(grant.wrapped_cks, vec![(c1, vec![1]), (c2, vec![2])]);
+        assert_eq!(
+            grant_for(&conn, id, bob.id).unwrap().unwrap().wrapped_cks,
+            grant.wrapped_cks
+        );
+        // The owner's grant is untouched by the other's keys.
+        assert!(vaults_for_user(&conn, ada.id).unwrap()[0]
+            .1
+            .wrapped_cks
+            .is_empty());
+    }
+
+    #[test]
+    fn rotation_due_keeps_its_first_time_until_cleared() {
+        let conn = test_conn();
+        let ada = create_user(&conn, "ada", false, 0).unwrap();
+        let id = Uuid::new_v4();
+        create_vault(&conn, id, ada.id, &[1], 1).unwrap();
+        assert_eq!(get_vault(&conn, id).unwrap().unwrap().rotation_due, None);
+        set_rotation_due(&conn, id, 10).unwrap();
+        set_rotation_due(&conn, id, 20).unwrap();
+        assert_eq!(
+            get_vault(&conn, id).unwrap().unwrap().rotation_due,
+            Some(10)
+        );
+        clear_rotation_due(&conn, id).unwrap();
+        assert_eq!(get_vault(&conn, id).unwrap().unwrap().rotation_due, None);
+        set_vault_key_id(&conn, id, 4).unwrap();
+        assert_eq!(get_vault(&conn, id).unwrap().unwrap().key_id, 4);
+    }
+
+    #[test]
+    fn deleting_a_vault_resets_its_log_rotation_and_keys() {
+        use crate::store::fixtures::genesis;
+        use crate::store::{create_rotation, load_log, open_rotation};
+        let conn = test_conn();
+        let ada = create_user(&conn, "ada", false, 0).unwrap();
+        let id = Uuid::new_v4();
+        let g = genesis(id, ada.id);
+        create_vault_with_genesis(&conn, &g, &[1], &[2], 1).unwrap();
+        set_rotation_due(&conn, id, 2).unwrap();
+        set_vault_key_id(&conn, id, 2).unwrap();
+        assert!(create_rotation(&conn, id, Uuid::new_v4(), ada.id, 3, 0, 3).unwrap());
+        delete_vault(&conn, id, 4).unwrap();
+        assert!(load_log(&conn, id).unwrap().is_empty());
+        assert!(open_rotation(&conn, id).unwrap().is_none());
+        // The owner can start the id over, with a new genesis.
+        assert_eq!(
+            create_vault_with_genesis(&conn, &g, &[1], &[2], 5).unwrap(),
+            CreateVault::Recreated
+        );
+        let vault = get_vault(&conn, id).unwrap().unwrap();
+        assert_eq!((vault.key_id, vault.rotation_due), (1, None));
+        assert_eq!(vault.log_head.unwrap().seq, 0);
     }
 }

@@ -12,6 +12,15 @@ pub struct Credential {
     pub secret: CredentialSecret,
 }
 
+/// A member's private sign-in for one host ("Save for me"). Stored as an
+/// overlay record sealed under the member's Personal Key, so no other member can read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayEntry {
+    /// The host (a node id) this sign-in is for.
+    pub host_id: Uuid,
+    pub credential: Credential,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CredentialSecret {

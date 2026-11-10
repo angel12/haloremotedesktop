@@ -9,7 +9,9 @@
 //! { "version": 1, "accounts": [{ account_id, url, username, user_id, device_id }] }
 //! ```
 //!
-//! `account_id` is the server's user id. Secrets never touch the disk here:
+//! `account_id` is the server's user id. The keys pinned for the account's
+//! members live in `pins.json` beside it (see [`crate::server_trust`]).
+//! Secrets never touch the disk here:
 //! the refresh token and the private key bytes are handed to Swift for the
 //! Keychain ([`ServerAccountListener::save_refresh_token`], [`KeyHandoff`])
 //! and given back on launch ([`ServerAccount::resume`]).
@@ -24,17 +26,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
-use halo_core_vault::{
-    create_user_keys, open_vault_key, seal_vault_key, RecoveryKey, UserKeyPair, UserPublicKeys,
-    VaultKey,
-};
+use halo_core_store::VaultKeys;
+use halo_core_vault::{create_user_keys, RecoveryKey, UserKeyPair, UserPublicKeys, VaultKey};
 use halo_server_api::{
-    Blob, ChangePasswordRequest, CreateVaultRequest, DeviceInfo, ErrorCode, KeyPair,
-    PassphraseUpdate, SignInRequest, MAX_CHANGES_LIMIT,
+    Blob, ChangePasswordRequest, DeviceInfo, ErrorCode, KeyPair, PassphraseUpdate, SignInRequest,
 };
 use halo_sync_http::{
     ApiClient, ClientError, ServerSync, ServerUrl, Session, SyncObserver, SyncState, Timing,
-    TokenSink,
+    TokenSink, VaultEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
@@ -44,7 +43,23 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{HaloCore, KeyHandoff};
 use crate::registry::{VaultEntry, VaultRegistry};
-use crate::server_vault::ServerEngine;
+use crate::server_rotation::{Follow, TrustProblem};
+use crate::server_trust::{new_server_vault, refuses_vault, Fetched, StoredTrust, TrustCache};
+use crate::server_vault::{EngineHooks, ServerEngine};
+use crate::KeyTrust;
+
+/// The server-side record of `keys`' public halves, wrapped by placeholders:
+/// enough for the server to accept their genesis and list them.
+#[cfg(test)]
+pub(crate) fn placeholder_key_pair(keys: &UserKeyPair) -> KeyPair {
+    let public = keys.public();
+    KeyPair {
+        public_x25519: Blob(public.x25519.to_vec()),
+        public_ed25519: Blob(public.ed25519.to_vec()),
+        wrapped_by_passphrase: Blob(vec![3; 120]),
+        wrapped_by_recovery: Blob(vec![4; 120]),
+    }
+}
 
 const ACCOUNTS_FILE: &str = "servers.json";
 const ACCOUNTS_VERSION: u32 = 1;
@@ -259,6 +274,21 @@ pub struct ServerVaultInfo {
     pub created_at: i64,
     /// The registry entry syncing it on this device, if any.
     pub entry_id: Option<String>,
+    /// For a vault not on this device that someone shared with this user: the
+    /// username of the member who added them (the signer of their newest `add`
+    /// or `change` entry), else the vault's creator; the name this device pinned
+    /// for them if it has one, else the server's. Display data read from the
+    /// server's member list and unverified log; nothing is trusted until the
+    /// vault is added, which verifies the log and pins keys. `None` for the
+    /// user's own vaults, vaults already here, and when the server won't say.
+    pub shared_by: Option<String>,
+    /// The sharer's user id, when `shared_by` is set.
+    pub shared_by_id: Option<String>,
+    /// `Some(KeyChanged)` when this device pinned that person's keys and the pin shows a
+    /// change: a warning is safe to show on unverified data. `None` otherwise, including
+    /// for a person pinned and verified: the vault's log has not been checked yet, so no
+    /// trust badge may show until it is added.
+    pub shared_by_trust: Option<KeyTrust>,
 }
 
 /// An invite link's details (`GET /invite/{token}`).
@@ -282,6 +312,30 @@ pub trait ServerAccountListener: Send + Sync {
     /// The vault was deleted on the server or access to it was removed:
     /// offer an export, then remove the local copy.
     fn vault_gone(&self, entry_id: String);
+    /// The vault's members, roles or scopes may have changed (a member list
+    /// event arrived and was verified, or a rotation ended): reload
+    /// `VaultMembers.list()`.
+    fn members_changed(&self, entry_id: String);
+    /// A key rotation this device runs (as a Manager) staged `done` of `total`
+    /// records. `total` is 0 until the records are counted; `done == total`
+    /// once everything was staged, just before the commit.
+    fn rotation_progress(&self, entry_id: String, done: u32, total: u32);
+    /// Following the vault's member list or keys failed a check: the vault
+    /// stays as it was (a re-keyed vault keeps waiting for its new keys) and
+    /// the app should show the blocking notice for `problem`.
+    fn vault_trust_problem(&self, entry_id: String, problem: TrustProblem);
+    /// The server refused to store a change this member made to a record
+    /// (`record_id`, a node, credential or trust record id) because their
+    /// role or credential scope doesn't allow it. The local copy was already
+    /// put back to the server's (or dropped, when the server never had it):
+    /// reload the lists and tell the person their change wasn't kept.
+    fn record_forbidden(&self, entry_id: String, record_id: String);
+    /// This device, as a Manager, signed the removal of members a server
+    /// administrator cut off (their usernames), and the rotation that goes
+    /// with it landed. The removal was signed on the server's word alone
+    /// (shared-vault spec §5.4): show a notice for each, such as "bob was
+    /// removed by the server administrator".
+    fn members_removed_by_admin(&self, entry_id: String, usernames: Vec<String>);
 }
 
 // --- errors ----------------------------------------------------------------------
@@ -354,37 +408,32 @@ pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
             ErrorCode::WeakPassword | ErrorCode::BadRequest => {
                 HaloError::new(K::Invalid, error.message, false)
             }
-            ErrorCode::NotFound | ErrorCode::InviteInvalid => {
+            ErrorCode::NotFound | ErrorCode::InviteInvalid | ErrorCode::NotAMember => {
                 HaloError::new(K::NotFound, error.message, false)
             }
+            ErrorCode::Forbidden => {
+                HaloError::not_allowed("Your role in this vault doesn't allow that.")
+            }
+            ErrorCode::LastManager => HaloError::last_manager(),
+            ErrorCode::RotationRequired => HaloError::new(
+                K::Invalid,
+                "This vault's keys must be rotated before that change.",
+                false,
+            ),
+            ErrorCode::LogConflict => HaloError::new(
+                K::Unexpected,
+                "The vault's member list changed meanwhile. Try again.",
+                true,
+            ),
+            // The server's keys for the person differ from the ones signed.
+            ErrorCode::KeyMismatch => HaloError::new(
+                K::KeyChanged,
+                "That person's key differs from the one the server holds. Look them up again.",
+                false,
+            ),
             _ => HaloError::new(K::Unexpected, error.message, true),
         },
     }
-}
-
-/// True when the page is empty or at least one live record decrypts with
-/// `vk` (records sealed under per-credential keys don't count either way).
-fn first_page_opens(vk: &VaultKey, records: &[halo_server_api::RecordOut]) -> bool {
-    use halo_core_vault::{open, Envelope, RecordAad};
-    let mut tried = false;
-    for r in records.iter().filter(|r| !r.deleted) {
-        let (Ok(id), Ok(env)) = (
-            Uuid::parse_str(&r.id),
-            Envelope::from_bytes(r.envelope.as_bytes()),
-        ) else {
-            continue;
-        };
-        tried = true;
-        let aad = RecordAad {
-            record_id: id,
-            record_type: &r.rtype,
-            schema_version: r.schema,
-        };
-        if open(vk, env.key_id, &aad, &env).is_ok() {
-            return true;
-        }
-    }
-    !tried
 }
 
 fn vault_error(e: halo_core_vault::VaultError) -> HaloError {
@@ -405,7 +454,7 @@ struct Inner {
     vault_entries: HashMap<Uuid, String>,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     registry: Weak<VaultRegistry>,
     root: PathBuf,
     url: ServerUrl,
@@ -413,6 +462,8 @@ struct Shared {
     inner: Mutex<Inner>,
     listener: Mutex<Option<Arc<dyn ServerAccountListener>>>,
     timing: Timing,
+    /// Rotations and rekeys in flight (see [`crate::server_rotation`]).
+    follow: Follow,
 }
 
 /// A signed-in (or signed-out) account on one server. Get it from the
@@ -496,6 +547,24 @@ impl SyncObserver for Observer {
         if let Some(l) = shared.listener() {
             l.vault_gone(entry);
         }
+    }
+
+    fn vault_event(&self, vault: Uuid, event: VaultEvent) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        crate::server_rotation::follow_in_background(
+            Arc::new(ServerAccount { shared }),
+            vault,
+            event,
+        );
+    }
+
+    fn stream_ready(&self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        crate::server_rotation::catch_up_in_background(Arc::new(ServerAccount { shared }));
     }
 }
 
@@ -586,8 +655,35 @@ impl Shared {
         let Some(driver) = inner.sync.as_ref() else {
             return Ok(());
         };
-        driver.add_vault(vault, Arc::new(ServerEngine { sync }));
         let weak = Arc::downgrade(self);
+        let forbidden = {
+            let (weak, entry) = (weak.clone(), entry_id.to_owned());
+            Arc::new(move |record: &str| {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(l) = shared.listener() {
+                    l.record_forbidden(entry.clone(), record.to_owned());
+                }
+                // The server's copy comes back with a pull from the start.
+                let inner = lock(&shared.inner);
+                if let Some(driver) = inner.sync.as_ref() {
+                    driver.repull(vault);
+                }
+            })
+        };
+        let ignored_key = {
+            let weak = weak.clone();
+            Arc::new(move |key_id: u32| {
+                weak.upgrade()
+                    .is_some_and(|shared| shared.follow.ignores(vault, key_id))
+            })
+        };
+        let hooks = EngineHooks {
+            forbidden,
+            ignored_key,
+        };
+        driver.add_vault(vault, Arc::new(ServerEngine::new(sync).with_hooks(hooks)));
         core.set_server_hook(Some(Arc::new(move || {
             if let Some(shared) = weak.upgrade() {
                 if let Some(driver) = lock(&shared.inner).sync.as_ref() {
@@ -668,14 +764,6 @@ impl Shared {
             async move { api.sign_out(&access).await }
         }));
         matches!(result, Ok(Ok(())) | Ok(Err(ClientError::SignedOut(_))))
-    }
-
-    fn keys_public(&self) -> Result<UserPublicKeys, HaloError> {
-        lock(&self.inner)
-            .keys
-            .as_ref()
-            .map(UserKeyPair::public)
-            .ok_or_else(locked_keys)
     }
 
     fn with_keys<R>(&self, f: impl FnOnce(&UserKeyPair) -> R) -> Result<R, HaloError> {
@@ -759,6 +847,7 @@ impl ServerAccount {
                 }),
                 listener: Mutex::new(None),
                 timing,
+                follow: Follow::default(),
             }),
         }))
     }
@@ -775,6 +864,13 @@ impl ServerAccount {
 
     pub(crate) fn account_id(&self) -> String {
         self.shared.account_id()
+    }
+
+    /// Another handle on the same account, for objects that outlive a call.
+    pub(crate) fn handle(&self) -> Arc<ServerAccount> {
+        Arc::new(ServerAccount {
+            shared: self.shared.clone(),
+        })
     }
 
     /// Stops syncing a vault that is about to be removed or locked for good.
@@ -802,16 +898,84 @@ impl ServerAccount {
         self.shared.registry()
     }
 
-    pub(crate) fn keys_public(&self) -> Result<UserPublicKeys, HaloError> {
-        self.shared.keys_public()
-    }
-
     pub(crate) fn keys_copy(&self) -> Result<UserKeyPair, HaloError> {
         self.shared.keys_copy()
     }
 
     pub(crate) fn attach(&self, entry_id: &str, core: &Arc<HaloCore>) -> Result<(), HaloError> {
         self.shared.attach_sync(entry_id, core)
+    }
+
+    pub(crate) fn listener(&self) -> Option<Arc<dyn ServerAccountListener>> {
+        self.shared.listener()
+    }
+
+    pub(crate) fn timing(&self) -> Timing {
+        self.shared.timing
+    }
+
+    /// The rotations and rekeys in flight.
+    pub(crate) fn follow(&self) -> &Follow {
+        &self.shared.follow
+    }
+
+    pub(crate) fn entry_for_vault(&self, vault: Uuid) -> Option<String> {
+        self.shared.entry_for_vault(vault)
+    }
+
+    /// This account's vaults on this device, but those reported gone.
+    pub(crate) fn live_cores(&self) -> Vec<Arc<HaloCore>> {
+        let Ok(registry) = self.shared.registry() else {
+            return Vec::new();
+        };
+        let gone = lock(&self.shared.inner).gone.clone();
+        self.shared
+            .entries()
+            .into_iter()
+            .filter(|e| !gone.contains(&e.id))
+            .filter_map(|e| registry.core(e.id).ok())
+            .collect()
+    }
+
+    /// True while the vault syncs through a running driver: background work
+    /// for it ends when it doesn't (signed out, detached, gone).
+    pub(crate) fn is_syncing(&self, vault: Uuid) -> bool {
+        let inner = lock(&self.shared.inner);
+        inner
+            .sync
+            .as_ref()
+            .is_some_and(|d| d.vaults().contains(&vault))
+    }
+
+    /// Runs `f` with the sync driver, when there is one.
+    pub(crate) fn with_driver<R>(&self, f: impl FnOnce(&ServerSync) -> R) -> Option<R> {
+        lock(&self.shared.inner).sync.as_ref().map(f)
+    }
+
+    /// Pulls the vault now, on the calling thread (a Manager catching up
+    /// before a rotation).
+    pub(crate) fn pull_vault(&self, core: &Arc<HaloCore>) -> Result<(), HaloError> {
+        use halo_sync_http::SyncError;
+        let vault = core.header_vault_id().ok_or_else(HaloError::not_found)?;
+        let session = self.shared.session()?;
+        let engine = ServerEngine::new(core.clone().sync());
+        match block_on(halo_sync_http::pull(&session, vault, &engine))? {
+            Ok(_) => Ok(()),
+            Err(SyncError::Client(e)) => Err(from_client(e, &self.host())),
+            Err(SyncError::VaultGone) => Err(HaloError::not_found()),
+            Err(SyncError::NewKey { .. }) => Err(HaloError::new(
+                ErrorKind::Invalid,
+                "The vault's keys changed meanwhile. Try again.",
+                true,
+            )),
+            Err(SyncError::Engine(e)) => Err(HaloError::unexpected(&e.to_string())),
+        }
+    }
+
+    /// The account key pair became available: vaults that couldn't follow a
+    /// rekey without it try again.
+    fn keys_ready(&self) {
+        crate::server_rotation::resume_parked(&self.handle());
     }
 
     /// An authenticated call; errors mapped for Swift.
@@ -880,6 +1044,7 @@ impl ServerAccount {
             let keys = UserKeyPair::from_private_bytes(&bytes)
                 .map_err(|_| HaloError::invalid("A server key is 64 bytes."))?;
             lock(&self.shared.inner).keys = Some(keys);
+            self.keys_ready();
         }
         if self.shared.session().is_ok() {
             return Ok(());
@@ -952,9 +1117,11 @@ impl ServerAccount {
             Err(e) => return Err(from_client(e, &host)),
         }
         let recovery_code = new.recovery_key.display();
+        let private_key = self.shared.set_keys(new.keys);
+        self.keys_ready();
         Ok(KeyPairSetup {
             recovery_code,
-            private_key: self.shared.set_keys(new.keys),
+            private_key,
         })
     }
 
@@ -969,7 +1136,9 @@ impl ServerAccount {
             &public,
         )
         .map_err(vault_error)?;
-        Ok(self.shared.set_keys(keys))
+        let handoff = self.shared.set_keys(keys);
+        self.keys_ready();
+        Ok(handoff)
     }
 
     /// "Use Recovery Key instead". Slow.
@@ -984,7 +1153,9 @@ impl ServerAccount {
             &public,
         )
         .map_err(vault_error)?;
-        Ok(self.shared.set_keys(keys))
+        let handoff = self.shared.set_keys(keys);
+        self.keys_ready();
+        Ok(handoff)
     }
 
     /// Re-wraps the private keys under a new Halo passphrase (the old one
@@ -1051,7 +1222,8 @@ impl ServerAccount {
     /// on drop) and nothing else. Sync keeps running and unlocked vaults stay
     /// as they are; opening a vault from its grant, creating or attaching one
     /// needs `unlock_key_pair` (or `resume` with the Keychain's private key)
-    /// again. Cheap; safe anywhere.
+    /// again, and so does following a vault's rekey or member change (it waits
+    /// for the key pair). Cheap; safe anywhere.
     pub fn lock_key_pair(&self) {
         let keys = lock(&self.shared.inner).keys.take();
         drop(keys);
@@ -1075,37 +1247,52 @@ impl ServerAccount {
             .shared
             .call(|api, access| async move { api.vaults(&access).await })?;
         let registry = self.shared.registry()?;
+        let me = self.shared.user_id();
         let mut out = Vec::new();
         for v in list.vaults {
+            let entry_id = registry.entry_for_vault(v.id)?.map(|e| e.id);
+            let sharer = match entry_id {
+                None if v.owner_id != me => self.sharer_of(v.id, v.owner_id, me),
+                _ => None,
+            };
             out.push(ServerVaultInfo {
                 vault_id: v.id.to_string(),
                 created_at: v.created_at,
-                entry_id: registry.entry_for_vault(v.id)?.map(|e| e.id),
+                entry_id,
+                shared_by: sharer.as_ref().map(|s| s.0.clone()),
+                shared_by_id: sharer.as_ref().map(|s| s.1.to_string()),
+                shared_by_trust: sharer.and_then(|s| s.2),
             });
         }
         Ok(out)
     }
 
-    /// Creates a server vault named `name` and registers it, unlocked and syncing.
+    /// Creates a server vault named `name` and registers it, unlocked and
+    /// syncing. It starts with a random credentials-all key (generation 2),
+    /// which the vault's own repository uses from the start, and a signed
+    /// genesis committing to both keys.
     pub fn create_vault(&self, name: String) -> Result<VaultEntry, HaloError> {
-        let public = self.shared.keys_public()?;
         let (vault, user) = (Uuid::new_v4(), self.shared.user_id());
-        let vk = VaultKey::generate();
-        let grant = seal_vault_key(&public, vault, user, &vk).map_err(vault_error)?;
-        let request = CreateVaultRequest {
-            id: vault,
-            wrapped_vk: Blob(grant.clone()),
-        };
+        let me = self.shared.keys_copy()?;
+        let (vk, cak) = (VaultKey::generate(), VaultKey::generate());
+        let new = new_server_vault(&me, user, vault, &vk, &cak)?;
         self.shared.call(|api, access| {
-            let request = request.clone();
+            let request = new.request.clone();
             async move { api.create_vault(&access, &request).await }
         })?;
-        self.register(vault, vk, &grant, &name, true)
+        let keys = self.verified_keys_of(vault, &me, &new.cache)?;
+        self.register(vault, keys, &new.cache, &name, true)
     }
 
     /// Adds an existing server vault to this device (`list_vaults`), unlocked
     /// and syncing. Its name arrives with the first pull: call
     /// `VaultRegistry.set_cached_name` with `HaloCore.vault_name()` then.
+    ///
+    /// The vault's signed member list is fetched and verified, the members'
+    /// keys are pinned on this device, and the keys in the grant must match
+    /// the list's commitments: `KeyChanged`, `MemberLogMismatch` and
+    /// `KeysMismatch` refuse it. (A slice 2 vault with no list yet gets its
+    /// genesis from its owner here; anyone else is told to ask the owner.)
     pub fn attach_vault(&self, vault_id: String) -> Result<VaultEntry, HaloError> {
         let vault = Uuid::parse_str(&vault_id).map_err(|_| HaloError::not_found())?;
         let registry = self.shared.registry()?;
@@ -1115,49 +1302,67 @@ impl ServerAccount {
                 existing.name
             )));
         }
-        let list = self
-            .shared
-            .call(|api, access| async move { api.vaults(&access).await })?;
-        let summary = list
-            .vaults
-            .into_iter()
-            .find(|v| v.id == vault)
-            .ok_or_else(HaloError::not_found)?;
-        let grant = summary.grant.wrapped_vk.into_bytes();
-        let user = self.shared.user_id();
-        let vk = self
-            .shared
-            .with_keys(|keys| open_vault_key(keys, vault, user, &grant))?
-            .map_err(|_| {
-                HaloError::new(
-                    ErrorKind::WrongVaultKey,
-                    "Your server key doesn't open this vault.",
-                    false,
-                )
-            })?;
-        // Until grants are signed (slice 3) a new device trusts the server's
-        // grant. The cheap check: the key must open the vault's own records.
-        let page = self.shared.call(|api, access| async move {
-            api.changes(&access, vault, 0, MAX_CHANGES_LIMIT).await
-        })?;
-        if !first_page_opens(&vk, &page.records) {
-            return Err(HaloError::new(
-                ErrorKind::WrongVaultKey,
-                "The server's key for this vault doesn't open its records.",
-                false,
-            ));
-        }
-        self.register(vault, vk, &grant, "Halo", false)
+        let me = self.shared.keys_copy()?;
+        let Fetched { verified, cache } =
+            self.fetch_trust(vault, &StoredTrust::default(), None, &me)?;
+        self.register(vault, verified.keys, &cache, "Halo", false)
     }
 
-    /// Unlocks one of this account's vaults with the key pair (offline too).
-    /// Returns the vault key, which Swift may keep like any other vault's.
+    /// Unlocks one of this account's vaults with the key pair. Returns the
+    /// vault key, which Swift may keep like any other vault's.
+    ///
+    /// Online it first refreshes the vault's grant and member list (verified
+    /// as for `attach_vault`, and the cache and checkpoint updated); a
+    /// failed check (`KeyChanged`, `MemberLogMismatch`, `KeysMismatch`,
+    /// `WrongVaultKey`) refuses the vault. When the server can't be reached
+    /// or the sign-in is gone, it unlocks from the cached grant and member
+    /// list, with the same checks. The first unlock of a slice 2 vault by its
+    /// owner posts the vault's genesis. A vault that was re-keyed while it was
+    /// locked opens and moves to the new keys (the returned key is the new
+    /// one). A Manager's unlock starts a rotation in the background when one
+    /// is due (`rotation_progress`, `MembersInfo.rotating`).
     pub fn unlock_vault(&self, entry_id: String) -> Result<KeyHandoff, HaloError> {
-        let core = self.shared.registry()?.core(entry_id)?;
+        let core = self.shared.registry()?.core(entry_id.clone())?;
         // A copy, so no account lock is held while the core unlocks (its
         // outbox hook takes that lock).
-        let keys = self.shared.keys_copy()?;
-        core.unlock_with_grant(&keys)
+        let me = self.shared.keys_copy()?;
+        let pins = self.pins()?;
+        let rotated = if core.state() == crate::VaultState::Locked {
+            self.refresh_locked(&core, &me, &pins)?
+        } else {
+            None
+        };
+        let vault = core.header_vault_id();
+        let key_lock = vault.map(|v| self.shared.follow.key_lock(v));
+        let handoff = {
+            // The vault opens and moves to its newest keys with nothing else
+            // storing a grant or log meanwhile.
+            let _held = key_lock.as_ref().map(|l| lock(l));
+            let mut handoff = core.unlock_with_grant(&me, &pins)?;
+            if let Some(fetched) = rotated {
+                // Re-keyed while this device had the vault locked: it opened
+                // with the keys it last cached, and now moves to the new ones.
+                let vk = fetched.verified.keys.vk.as_bytes().to_vec();
+                core.adopt_rekey(
+                    fetched.verified.keys,
+                    &HashMap::new(),
+                    &fetched.cache,
+                    self.shared.user_id(),
+                )?;
+                handoff = KeyHandoff { bytes: vk };
+            }
+            if let Some(vault) = vault {
+                // A grant that widened while the vault was locked (stored by
+                // `refresh_locked` above) shows records the cursor passed.
+                self.settle_coverage(&core, vault);
+            }
+            handoff
+        };
+        if let (Some(vault), Some(driver)) = (vault, lock(&self.shared.inner).sync.as_ref()) {
+            driver.keys_changed(vault);
+        }
+        crate::server_rotation::rotate_if_due(&self.handle(), &core, &entry_id);
+        Ok(handoff)
     }
 }
 
@@ -1166,6 +1371,23 @@ impl ServerAccount {
     #[cfg(test)]
     pub(crate) fn sign_out_locally_for_tests(&self) {
         self.shared.stop();
+    }
+
+    /// Stops the sync driver and its stream, keeping the session and keys:
+    /// the server's events go nowhere until [`Self::restart_sync_for_tests`].
+    #[cfg(test)]
+    pub(crate) fn stop_sync_for_tests(&self) {
+        let driver = lock(&self.shared.inner).sync.take();
+        if let Some(d) = driver {
+            d.stop();
+        }
+    }
+
+    /// Starts the sync driver again with the same session: its stream connects anew.
+    #[cfg(test)]
+    pub(crate) fn restart_sync_for_tests(&self) {
+        let session = self.shared.session().unwrap();
+        self.shared.start(session).unwrap();
     }
 
     /// Sets up the key pair, or unlocks it when it exists; the private bytes (tests).
@@ -1190,12 +1412,67 @@ impl ServerAccount {
             .unwrap_or_default()
     }
 
+    /// The locked vault's refresh of its cached grant and member list before
+    /// it opens. Failing checks propagate; any other failure (offline, signed
+    /// out) leaves the cache as it is. A vault that was re-keyed since its
+    /// cache was written is not cached yet. Its records, header and cache
+    /// still belong together under the old keys, so it opens with them first,
+    /// and the caller moves it to the returned new state
+    /// ([`HaloCore::adopt_rekey`]).
+    fn refresh_locked(
+        &self,
+        core: &Arc<HaloCore>,
+        me: &UserKeyPair,
+        pins: &crate::server_trust::PinStore,
+    ) -> Result<Option<Fetched>, HaloError> {
+        let Some(vault) = core.header_vault_id() else {
+            return Ok(None);
+        };
+        // Fetching and storing are one step: a slower fetch can't be stored
+        // over what another path stored since.
+        let key_lock = self.shared.follow.key_lock(vault);
+        let _held = lock(&key_lock);
+        let stored = core.stored_trust()?;
+        let fetched = match self.fetch_trust(vault, &stored, Some(core), me) {
+            Ok(fetched) => fetched,
+            Err(e) if refuses_vault(&e) => return Err(e),
+            // Offline and the like: the cache decides, with the same checks.
+            Err(_) => return Ok(None),
+        };
+        if let Ok(cached) = core.verified_from_cache(me, pins) {
+            if fetched.verified.state.key_id > cached.state.key_id {
+                return Ok(Some(fetched));
+            }
+        }
+        core.save_trust_cache(&fetched.cache, self.shared.user_id())?;
+        Ok(None)
+    }
+
+    /// The keys a freshly built cache opens to (so creating a vault takes the
+    /// same path as opening one, pins included).
+    fn verified_keys_of(
+        &self,
+        vault: Uuid,
+        me: &UserKeyPair,
+        cache: &TrustCache,
+    ) -> Result<VaultKeys, HaloError> {
+        let pins = self.pins()?;
+        let who = crate::server_trust::Who {
+            vault,
+            user: self.shared.user_id(),
+            me,
+            pins: &pins,
+        };
+        crate::server_trust::verify(&who, &cache.log, None, &cache.grant, &Default::default())
+            .map(|v| v.keys)
+    }
+
     /// Registers a vault, makes its core a server vault and starts syncing.
     fn register(
         &self,
         vault: Uuid,
-        vk: VaultKey,
-        grant: &[u8],
+        keys: VaultKeys,
+        cache: &TrustCache,
         name: &str,
         set_name: bool,
     ) -> Result<VaultEntry, HaloError> {
@@ -1204,7 +1481,7 @@ impl ServerAccount {
         let entry = registry.add_server_entry(vault, &url, &self.account_id(), name)?;
         let result = (|| {
             let core = registry.core(entry.id.clone())?;
-            core.create_server_vault(vault, vk, grant, self.shared.user_id())?;
+            core.create_server_vault(vault, keys, cache, self.shared.user_id())?;
             core.clone().sync().enable_server(&self.sync_label())?;
             if set_name {
                 core.set_vault_name(entry.name.clone())?;
@@ -1793,67 +2070,6 @@ mod tests {
             kind(account.resume(String::new(), None)),
             ErrorKind::SignedOut
         );
-    }
-
-    #[test]
-    fn a_grant_that_doesnt_open_the_vaults_records_is_refused() {
-        let h = Harness::new();
-        let (mac, phone) = (Device::new("Mac"), Device::new("iPhone"));
-        let a = h.sign_in(&mac).account;
-        a.setup_key_pair("pw".into()).unwrap();
-        let entry = a.create_vault("Real".into()).unwrap();
-        let core = mac.registry.core(entry.id.clone()).unwrap();
-        core.create_folder(None, "Lab".into(), Position::End)
-            .unwrap();
-        // A second vault whose grant seals a different key, filled with the
-        // first vault's records (what a hostile server could serve).
-        let rows = core
-            .with_unlocked(|repo, _, _, _| {
-                repo.store().all_records().map_err(HaloError::from_store)
-            })
-            .unwrap();
-        let forged = Uuid::new_v4();
-        let public = a.shared.keys_public().unwrap();
-        let grant =
-            seal_vault_key(&public, forged, a.shared.user_id(), &VaultKey::generate()).unwrap();
-        let request = CreateVaultRequest {
-            id: forged,
-            wrapped_vk: Blob(grant),
-        };
-        a.shared
-            .call(|api, access| {
-                let request = request.clone();
-                async move { api.create_vault(&access, &request).await }
-            })
-            .unwrap();
-        let push = halo_server_api::PushRequest {
-            records: rows
-                .iter()
-                .map(|r| halo_server_api::RecordIn {
-                    id: r.id.to_string(),
-                    rtype: r.rtype.clone(),
-                    schema: r.schema,
-                    base_seq: 0,
-                    envelope: Blob(r.envelope.clone()),
-                    deleted: false,
-                })
-                .collect(),
-        };
-        a.shared
-            .call(|api, access| {
-                let push = push.clone();
-                async move { api.push(&access, forged, &push).await }
-            })
-            .unwrap();
-        let b = h.sign_in(&phone).account;
-        b.unlock_key_pair("pw".into()).unwrap();
-        assert_eq!(
-            kind(b.attach_vault(forged.to_string())),
-            ErrorKind::WrongVaultKey
-        );
-        assert!(phone.registry.vaults().is_empty());
-        // The real one attaches.
-        assert!(b.attach_vault(entry.id).is_ok());
     }
 }
 

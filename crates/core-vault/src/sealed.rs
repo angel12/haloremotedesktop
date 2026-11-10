@@ -33,6 +33,11 @@ const INFO: &[u8] = b"halo sealed box v1";
 
 /// The purpose of a vault key sealed to a member (ids: vault id, user id).
 pub const PURPOSE_VAULT_KEY: &str = "vault-key";
+/// The purpose of a CAK sealed to a member (ids: vault id, user id; spec 2026-11-09 §3.1).
+pub const PURPOSE_CAK: &str = "cak";
+/// The purpose of one credential's key sealed to a member
+/// (ids: vault id, user id, credential id; spec 2026-11-09 §3.1).
+pub const PURPOSE_CREDENTIAL_KEY: &str = "credential-key";
 
 fn aad(purpose: &str, ids: &[Uuid]) -> Result<Vec<u8>, VaultError> {
     let purpose_len = u16::try_from(purpose.len()).map_err(|_| VaultError::Malformed)?;
@@ -165,6 +170,61 @@ pub fn open_vault_key(
     VaultKey::from_slice(&plain)
 }
 
+/// Seals the CAK to a member (purpose `"cak"`, ids `vault_id ‖ user_id`).
+pub fn seal_cak(
+    recipient: &UserPublicKeys,
+    vault_id: Uuid,
+    user_id: Uuid,
+    cak: &VaultKey,
+) -> Result<Vec<u8>, VaultError> {
+    seal_to(recipient, PURPOSE_CAK, &[vault_id, user_id], cak.as_bytes())
+}
+
+/// Opens a CAK sealed by [`seal_cak`].
+pub fn open_cak(
+    keys: &UserKeyPair,
+    vault_id: Uuid,
+    user_id: Uuid,
+    sealed: &[u8],
+) -> Result<VaultKey, VaultError> {
+    let plain = open_sealed(keys, PURPOSE_CAK, &[vault_id, user_id], sealed)?;
+    VaultKey::from_slice(&plain)
+}
+
+/// Seals one credential's key to a member (purpose `"credential-key"`, ids
+/// `vault_id ‖ user_id ‖ credential_id`).
+pub fn seal_credential_key(
+    recipient: &UserPublicKeys,
+    vault_id: Uuid,
+    user_id: Uuid,
+    credential_id: Uuid,
+    ck: &VaultKey,
+) -> Result<Vec<u8>, VaultError> {
+    seal_to(
+        recipient,
+        PURPOSE_CREDENTIAL_KEY,
+        &[vault_id, user_id, credential_id],
+        ck.as_bytes(),
+    )
+}
+
+/// Opens a credential key sealed by [`seal_credential_key`].
+pub fn open_credential_key(
+    keys: &UserKeyPair,
+    vault_id: Uuid,
+    user_id: Uuid,
+    credential_id: Uuid,
+    sealed: &[u8],
+) -> Result<VaultKey, VaultError> {
+    let plain = open_sealed(
+        keys,
+        PURPOSE_CREDENTIAL_KEY,
+        &[vault_id, user_id, credential_id],
+        sealed,
+    )?;
+    VaultKey::from_slice(&plain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +265,76 @@ mod tests {
         assert_eq!(
             open_vault_key(&keys, v, Uuid::new_v4(), &sealed).unwrap_err(),
             VaultError::Decrypt
+        );
+    }
+
+    #[test]
+    fn cak_and_credential_key_boxes_round_trip() {
+        let keys = UserKeyPair::generate();
+        let (v, u, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let k = VaultKey::generate();
+
+        let cak = seal_cak(&keys.public(), v, u, &k).unwrap();
+        assert_eq!(
+            open_cak(&keys, v, u, &cak).unwrap().as_bytes(),
+            k.as_bytes()
+        );
+        let ck = seal_credential_key(&keys.public(), v, u, c, &k).unwrap();
+        assert_eq!(
+            open_credential_key(&keys, v, u, c, &ck).unwrap().as_bytes(),
+            k.as_bytes()
+        );
+    }
+
+    #[test]
+    fn purposes_do_not_cross() {
+        let keys = UserKeyPair::generate();
+        let (v, u, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let k = VaultKey::generate();
+        let cak = seal_cak(&keys.public(), v, u, &k).unwrap();
+        let vk = seal_vault_key(&keys.public(), v, u, &k).unwrap();
+        let ck = seal_credential_key(&keys.public(), v, u, c, &k).unwrap();
+        let denied = VaultError::Decrypt;
+
+        assert_eq!(open_vault_key(&keys, v, u, &cak).unwrap_err(), denied);
+        assert_eq!(open_cak(&keys, v, u, &vk).unwrap_err(), denied);
+        assert_eq!(open_cak(&keys, v, u, &ck).unwrap_err(), denied);
+        assert_eq!(
+            open_credential_key(&keys, v, u, c, &cak).unwrap_err(),
+            denied
+        );
+    }
+
+    #[test]
+    fn wrong_ids_fail_to_open() {
+        let keys = UserKeyPair::generate();
+        let (v, u, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let k = VaultKey::generate();
+        let denied = VaultError::Decrypt;
+
+        let cak = seal_cak(&keys.public(), v, u, &k).unwrap();
+        assert_eq!(open_cak(&keys, u, v, &cak).unwrap_err(), denied);
+        assert_eq!(
+            open_cak(&keys, v, Uuid::new_v4(), &cak).unwrap_err(),
+            denied
+        );
+        let ck = seal_credential_key(&keys.public(), v, u, c, &k).unwrap();
+        assert_eq!(
+            open_credential_key(&keys, v, u, Uuid::new_v4(), &ck).unwrap_err(),
+            denied
+        );
+        assert_eq!(
+            open_credential_key(&keys, v, Uuid::new_v4(), c, &ck).unwrap_err(),
+            denied
+        );
+        assert_eq!(
+            open_credential_key(&keys, Uuid::new_v4(), u, c, &ck).unwrap_err(),
+            denied
+        );
+        // Another user's key doesn't open it either.
+        assert_eq!(
+            open_cak(&UserKeyPair::generate(), v, u, &cak).unwrap_err(),
+            denied
         );
     }
 

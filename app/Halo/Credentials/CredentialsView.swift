@@ -33,10 +33,15 @@ struct CredentialsView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("credential-\(c.name)")
                     .contextMenu {
-                        Button("Delete", systemImage: "trash", role: .destructive) { pendingDelete = c }
+                        // Deleting a shared credential needs every credential (scope All).
+                        if library.canCreateCredentials {
+                            Button("Delete", systemImage: "trash", role: .destructive) { pendingDelete = c }
+                        }
                     }
                     .swipeActions {
-                        Button("Delete", role: .destructive) { pendingDelete = c }
+                        if library.canCreateCredentials {
+                            Button("Delete", role: .destructive) { pendingDelete = c }
+                        }
                     }
                 }
             }
@@ -46,16 +51,18 @@ struct CredentialsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }.accessibilityIdentifier("credentialsDone")
                 }
-                ToolbarItem(placement: Self.addPlacement) {
-                    Menu {
-                        Button("Password, Key or Token…", systemImage: "key") { adding = true }
-                            .accessibilityIdentifier("addPasswordOrKey")
-                        Button("Generate SSH Key…", systemImage: "key.horizontal") { generating = true }
-                            .accessibilityIdentifier("generateSshKey")
-                    } label: {
-                        Label("Add", systemImage: "plus")
+                if library.canCreateCredentials {
+                    ToolbarItem(placement: Self.addPlacement) {
+                        Menu {
+                            Button("Password, Key or Token…", systemImage: "key") { adding = true }
+                                .accessibilityIdentifier("addPasswordOrKey")
+                            Button("Generate SSH Key…", systemImage: "key.horizontal") { generating = true }
+                                .accessibilityIdentifier("generateSshKey")
+                        } label: {
+                            Label("Add", systemImage: "plus")
+                        }
+                        .accessibilityIdentifier("addCredential")
                     }
-                    .accessibilityIdentifier("addCredential")
                 }
             }
             .sheet(isPresented: $adding) { CredentialEditor(existing: nil) }

@@ -133,6 +133,67 @@ pub const MIGRATIONS: &[&str] = &[
     INSERT OR IGNORE INTO server_settings (key, value)
         VALUES ('store_epoch', lower(hex(randomblob(16))));
     "#,
+    // v3: shared vaults (slice 3, spec §5.1). Every slice 2 grant was an
+    // owner's self-grant, so it becomes Manager with scope All on key
+    // generation 1, with the credentials-all key derived from the vault key
+    // (`cak_key_id` 1, no `wrapped_cak`). Existing logs are empty (legacy
+    // vaults); existing records are on key generation 1.
+    //
+    // `rotation_due` and `admin_removed_at` hold the time they were set.
+    // `rotations.touched_at` is the last request on the rotation, which is
+    // abandoned an hour later.
+    r#"
+    ALTER TABLE vaults ADD COLUMN key_id INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE vaults ADD COLUMN log_head_seq INTEGER;
+    ALTER TABLE vaults ADD COLUMN log_head_hash BLOB;
+    ALTER TABLE vaults ADD COLUMN rotation_due INTEGER;
+
+    ALTER TABLE grants ADD COLUMN key_id INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE grants ADD COLUMN cak_key_id INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE grants ADD COLUMN wrapped_cak BLOB;
+    ALTER TABLE grants ADD COLUMN admin_removed_at INTEGER;
+    UPDATE grants SET role = 'manager', scope = '"all"';
+
+    ALTER TABLE records ADD COLUMN owner_id BLOB;
+    ALTER TABLE records ADD COLUMN key_id INTEGER NOT NULL DEFAULT 1;
+    CREATE INDEX records_owner ON records(vault_id, owner_id) WHERE owner_id IS NOT NULL;
+
+    CREATE TABLE grant_cks (
+        vault_id BLOB NOT NULL,
+        user_id BLOB NOT NULL,
+        credential_id BLOB NOT NULL,
+        sealed_ck BLOB NOT NULL,
+        PRIMARY KEY (vault_id, user_id, credential_id),
+        FOREIGN KEY (vault_id, user_id) REFERENCES grants(vault_id, user_id) ON DELETE CASCADE
+    );
+    CREATE TABLE vault_log (
+        vault_id BLOB NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        bytes BLOB NOT NULL,
+        signer BLOB NOT NULL,
+        kind TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (vault_id, seq)
+    );
+    CREATE TABLE rotations (
+        id BLOB PRIMARY KEY,
+        vault_id BLOB NOT NULL UNIQUE REFERENCES vaults(id) ON DELETE CASCADE,
+        by_user BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        new_key_id INTEGER NOT NULL,
+        base_seq INTEGER NOT NULL,
+        started_at INTEGER NOT NULL,
+        touched_at INTEGER NOT NULL
+    );
+    CREATE TABLE staged_records (
+        rotation_id BLOB NOT NULL REFERENCES rotations(id) ON DELETE CASCADE,
+        id TEXT NOT NULL,
+        rtype TEXT NOT NULL,
+        schema INTEGER NOT NULL,
+        envelope BLOB NOT NULL,
+        staged_from_seq INTEGER NOT NULL,
+        PRIMARY KEY (rotation_id, id)
+    );
+    "#,
 ];
 
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
@@ -333,15 +394,19 @@ mod tests {
             "access_tokens",
             "admin_sessions",
             "devices",
+            "grant_cks",
             "grants",
             "invites",
             "records",
             "refresh_history",
+            "rotations",
             "server_settings",
             "setup_tokens",
+            "staged_records",
             "throttle",
             "user_keys",
             "users",
+            "vault_log",
             "vault_seq",
             "vaults",
         ] {
@@ -410,6 +475,122 @@ mod tests {
                 .unwrap(),
             epoch
         );
+    }
+
+    #[test]
+    fn a_slice_2_database_migrates_to_v3_keeping_its_vaults_grants_and_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        let (ada, vault) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        {
+            // A database left at v2, with one vault, its owner's grant and
+            // two records.
+            let conn = open_connection(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, created_at) VALUES (?1, 'ada', 1)",
+                [ada],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vaults (id, owner_id, created_at) VALUES (?1, ?2, 2)",
+                rusqlite::params![vault, ada],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vault_seq (vault_id, next_seq) VALUES (?1, 3)",
+                [vault],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO grants (vault_id, user_id, role, scope, wrapped_vk, created_at)
+                 VALUES (?1, ?2, 'manager', '\"all\"', x'0a0b', 2)",
+                rusqlite::params![vault, ada],
+            )
+            .unwrap();
+            for (id, seq) in [("a", 1), ("b", 2)] {
+                conn.execute(
+                    "INSERT INTO records
+                     (vault_id, id, rtype, schema, seq, envelope, deleted, updated_at)
+                     VALUES (?1, ?2, 'host', 1, ?3, x'ff', 0, 3)",
+                    rusqlite::params![vault, id, seq],
+                )
+                .unwrap();
+            }
+        }
+        let db = Db::open(&path).unwrap();
+        db.run_blocking(|conn| -> Result<(), StoreError> {
+            let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(version, MIGRATIONS.len() as u32);
+
+            let vault_row = crate::store::get_vault(conn, vault)?.unwrap();
+            assert_eq!(
+                (
+                    vault_row.owner_id,
+                    vault_row.created_at,
+                    vault_row.deleted_at
+                ),
+                (ada, 2, None)
+            );
+            assert_eq!(
+                (vault_row.key_id, vault_row.rotation_due, vault_row.log_head),
+                (1, None, None)
+            );
+            assert_eq!(crate::store::vault_head(conn, vault)?, 2);
+
+            let grant = crate::store::grant_for(conn, vault, ada)?.unwrap();
+            assert_eq!(
+                (grant.role, grant.scope.clone()),
+                (halo_server_api::Role::Manager, halo_server_api::Scope::All)
+            );
+            assert_eq!(grant.wrapped_vk, vec![0x0a, 0x0b]);
+            assert_eq!((grant.key_id, grant.cak_key_id), (1, 1));
+            assert_eq!((grant.wrapped_cak, grant.wrapped_cks), (None, vec![]));
+            let removed: Option<i64> = conn.query_row(
+                "SELECT admin_removed_at FROM grants WHERE vault_id = ?1",
+                [vault],
+                |r| r.get(0),
+            )?;
+            assert_eq!(removed, None);
+
+            let page = crate::store::changes(
+                conn,
+                vault,
+                &crate::access::Caller::manager(uuid::Uuid::nil()),
+                0,
+                10,
+            )?;
+            let view: Vec<_> = page
+                .records
+                .iter()
+                .map(|r| {
+                    (
+                        r.id.as_str(),
+                        r.seq,
+                        r.key_id,
+                        r.envelope.as_bytes().to_vec(),
+                    )
+                })
+                .collect();
+            assert_eq!(view, [("a", 1, 1, vec![0xff]), ("b", 2, 1, vec![0xff])]);
+            let owners: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM records WHERE owner_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(owners, 0);
+
+            assert!(crate::store::load_log(conn, vault)?.is_empty());
+            for table in ["vault_log", "grant_cks", "rotations", "staged_records"] {
+                let rows: i64 =
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+                assert_eq!(rows, 0, "{table}");
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

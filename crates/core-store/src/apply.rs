@@ -156,7 +156,7 @@ impl Repository {
                 Merged::Changed
             });
         }
-        let mut row = self.seal_payload(remote.id, &remote.rtype, &merged)?;
+        let mut row = self.seal_merged(&remote_row, &merged)?;
         row.version = Some(remote.version.clone());
         self.store_mut().put_remote(&row)?;
         self.store_mut().requeue(remote.id, now_ms)?;
@@ -183,7 +183,7 @@ impl Repository {
         // which remove their inbox marker. A retry (or restart) finishes cleanup.
         let mut intent = report.clone();
         for entry in &entries {
-            if is_vault_record(&entry.rtype) || entry.rtype == RTYPE_DELETED_MARKER {
+            if is_synced_record(&entry.rtype) || entry.rtype == RTYPE_DELETED_MARKER {
                 intent.changed.push(entry.id);
                 intent.types.insert(if entry.rtype == RTYPE_DELETED_MARKER {
                     self.store()
@@ -207,7 +207,7 @@ impl Repository {
                         .insert(rtype.unwrap_or_else(|| RTYPE_NODE.to_owned()));
                     continue;
                 }
-                if !is_vault_record(&entry.rtype) {
+                if !is_synced_record(&entry.rtype) {
                     if entry.rtype == RTYPE_VAULT_HEADER {
                         continue;
                     }
@@ -522,7 +522,13 @@ impl Repository {
 /// The vault header's record type; the sync engine handles those rows.
 const RTYPE_VAULT_HEADER: &str = "vault_header";
 
-/// Records that belong to the vault (not the header).
+/// Records the sync engine merges: the vault's records and this member's overlays.
+fn is_synced_record(rtype: &str) -> bool {
+    is_vault_record(rtype) || rtype == crate::RTYPE_OVERLAY
+}
+
+/// Records that belong to the vault (not the header). Overlays are the
+/// member's own, so a vault copy or restore carries them over unchanged.
 fn is_vault_record(rtype: &str) -> bool {
     [
         RTYPE_NODE,

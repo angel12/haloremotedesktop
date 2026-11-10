@@ -5,9 +5,9 @@
 <section>
 <form method="post" action="/admin/users/{{ id }}/delete">
 <input type="hidden" name="csrf" value="{{ nav.csrf }}">
-<p>{{ username }} is signed out everywhere and can no longer sign in. This can't be undone.</p>
-{% if owned_vaults > 0 %}
-<p>{{ username }} owns {{ owned_vaults }} {% if owned_vaults == 1 %}vault{% else %}vaults{% endif %}. What should happen to {% if owned_vaults == 1 %}it{% else %}them{% endif %}?</p>
+<p>{{ username }} is signed out everywhere and can no longer sign in. This can't be undone. In vaults shared with others, {{ username }} is removed as by an admin and a key rotation becomes due.</p>
+{% if solo_vaults > 0 %}
+<p>{{ username }} is the only member of {{ solo_vaults }} {% if solo_vaults == 1 %}vault{% else %}vaults{% endif %}. What should happen to {% if solo_vaults == 1 %}it{% else %}them{% endif %}?</p>
 <label class="inline"><input type="radio" name="vaults" value="delete" required> Delete their vaults</label><br>
 <label class="inline"><input type="radio" name="vaults" value="keep" required> Keep them (unreachable until ownership can be transferred)</label><br>
 {% endif %}

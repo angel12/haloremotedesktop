@@ -1603,6 +1603,7 @@ dependencies = [
  "halo-session",
  "halo-ssh-testserver",
  "halo-sync-http",
+ "halo-vault-log",
  "halo-vnc-testserver",
  "rusqlite",
  "serde",
@@ -1798,10 +1799,12 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "halo-core-vault",
  "halo-server",
  "halo-server-api",
  "halo-server-auth",
  "halo-tls",
+ "halo-vault-log",
  "ipnet",
  "qrcode",
  "rcgen",
@@ -1849,10 +1852,12 @@ dependencies = [
 name = "halo-server-testserver"
 version = "0.1.0"
 dependencies = [
+ "halo-core-vault",
  "halo-server",
  "halo-server-api",
  "halo-server-auth",
  "halo-sync-http",
+ "reqwest",
  "tempfile",
  "tokio",
 ]
@@ -1894,8 +1899,10 @@ name = "halo-sync-http"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "halo-core-vault",
  "halo-server",
  "halo-server-api",
+ "halo-vault-log",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1924,6 +1931,17 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "x509-cert 0.2.5",
+]
+
+[[package]]
+name = "halo-vault-log"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "proptest",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

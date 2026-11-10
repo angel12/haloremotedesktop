@@ -15,6 +15,7 @@ struct TrashView: View {
                     NodeLabel(row: row)
                     Button("Restore") { library.restore([row.id]) }
                         .buttonStyle(.borderless)
+                        .disabled(!library.canEdit)
                         .accessibilityIdentifier("restore-\(row.name)")
                 }
             }
@@ -22,7 +23,7 @@ struct TrashView: View {
         .navigationTitle("Trash")
         .toolbar {
             Button("Empty Trash", role: .destructive) { confirmEmpty = true }
-                .disabled(rows.isEmpty)
+                .disabled(rows.isEmpty || !library.canEdit)
                 .accessibilityIdentifier("emptyTrash")
         }
         .confirmationDialog("Permanently delete everything in the Trash?", isPresented: $confirmEmpty) {

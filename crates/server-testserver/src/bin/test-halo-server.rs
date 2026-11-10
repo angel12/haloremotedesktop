@@ -1,9 +1,11 @@
 //! TEST-ONLY Halo server for the app's UI tests:
 //! `test-halo-server [--port N]` (default 8787, or `HALO_TEST_SERVER_PORT`).
 //! Listens on 127.0.0.1 only, in a temporary folder deleted on exit.
-//! Sign in with user `ada`, password `halo-test-password`, and a code from
-//! the code port (N + 1): each connection gets a TOTP code the server hasn't
-//! accepted yet (waiting up to 30 s for the next one). Read it for every sign-in.
+//! Users `ada`, `bea` and `cy` all have password `halo-test-password`. `bea`
+//! and `cy` have key pairs (passphrase `halo-test-passphrase`); `ada` has none.
+//! Sign in with a code from the code port (N + 1): each connection gets a TOTP
+//! code unused for all three users (waiting up to 30 s for the next one).
+//! Read it for every sign-in.
 //! TOTP secret (base32): JBQWY3ZAORSXG5BAKRHVIUBANNSXSIJB.
 
 use halo_server_testserver::{TestHaloServer, DEFAULT_PORT};

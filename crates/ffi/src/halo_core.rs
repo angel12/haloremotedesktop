@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use halo_core_model::{Credential, Tree, VaultSettings};
-use halo_core_store::{Repository, Store, SNAPSHOT_PREFIX};
+use halo_core_store::{Repository, Store, VaultKeys, SNAPSHOT_PREFIX};
 use halo_core_vault::{
     create_vault_with_id, derive_cak, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey,
+    CAK_DERIVED_KEY_ID,
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -100,6 +101,41 @@ pub(crate) enum Phase {
     Swapping,
 }
 
+/// The credentials a read sees: the vault's own (those this device can
+/// decrypt; an unreadable one is simply absent) and, behind them, the member's
+/// private "Save for me" sign-ins ([`Creds::overlay`]). Derefs to the map of
+/// the vault's own credentials.
+pub(crate) struct Creds<'a> {
+    shared: &'a BTreeMap<Uuid, Credential>,
+    repo: Option<&'a Repository>,
+}
+
+impl<'a> Creds<'a> {
+    /// A view with no overlays (a plain map of credentials), for tests.
+    #[cfg(test)]
+    pub(crate) fn of(shared: &'a BTreeMap<Uuid, Credential>) -> Self {
+        Self { shared, repo: None }
+    }
+
+    /// The member's saved sign-in for `host`, if they saved one and the vault
+    /// holds their Personal Key (derived when the vault opens). Read on demand,
+    /// so it is always current.
+    pub(crate) fn overlay(&self, host: Uuid) -> Option<Credential> {
+        self.repo?
+            .overlay_for_host(host)
+            .ok()
+            .flatten()
+            .map(|entry| entry.credential)
+    }
+}
+
+impl std::ops::Deref for Creds<'_> {
+    type Target = BTreeMap<Uuid, Credential>;
+    fn deref(&self) -> &Self::Target {
+        self.shared
+    }
+}
+
 pub(crate) struct Inner {
     pub(crate) phase: Phase,
     pub(crate) kdf: KdfParams,
@@ -123,6 +159,8 @@ pub struct HaloCore {
     /// Told when the outbox may have new entries, for server vaults: the
     /// Rust sync driver pushes them (Swift's listener may be set too).
     pub(crate) server_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// The member's role and scope as last read from the cached member log.
+    pub(crate) access_memo: Mutex<crate::server_access::AccessMemo>,
 }
 
 /// The header changed while a slow header update was running; retryable.
@@ -154,6 +192,10 @@ const MIGRATE_BATCH: usize = 50;
 /// the next unlock retries. Returns how many credentials were queued.
 pub(crate) fn migrate_credentials_best_effort(repo: &mut Repository, now: i64) -> usize {
     use halo_core_store::sync_keys::{PHASE, PHASE_AWAITING};
+    // A Viewer's rewrites would be refused by the server.
+    if crate::server_access::read_only(repo.store()) {
+        return 0;
+    }
     match repo.store().meta_get(PHASE) {
         Ok(Some(p)) if p == PHASE_AWAITING => return 0,
         Ok(_) => {}
@@ -169,6 +211,30 @@ pub(crate) fn migrate_credentials_best_effort(repo: &mut Repository, now: i64) -
                 }
             }
             Err(_) => return total,
+        }
+    }
+}
+
+/// Re-frames the credentials still under the derived CAK (key id 1) under the
+/// repository's own CAK, for a vault that left the derived one (a moved
+/// vault's first open as a server vault). Rows are written without queueing:
+/// their content is unchanged, and peers still on the derived CAK mustn't
+/// be sent frames they can't read. Best effort: what isn't re-framed stays
+/// as it is (unreadable until the next open retries).
+pub(crate) fn reframe_from_derived(repo: &mut Repository, vault_id: Uuid) {
+    let Some((cak_id, cak)) = repo.keys().cak.clone() else {
+        return;
+    };
+    if cak_id == CAK_DERIVED_KEY_ID {
+        return;
+    }
+    let derived = derive_cak(repo.key(), vault_id);
+    let Ok(rows) = repo.reframed_credentials((CAK_DERIVED_KEY_ID, &derived), (cak_id, &cak)) else {
+        return;
+    };
+    for row in rows {
+        if repo.store_mut().put_remote(&row).is_err() {
+            return;
         }
     }
 }
@@ -207,6 +273,7 @@ impl HaloCore {
             sync_listener: Mutex::new(None),
             proxmox_seen: Mutex::new(HashMap::new()),
             server_hook: Mutex::new(None),
+            access_memo: Mutex::default(),
         }))
     }
 
@@ -324,6 +391,26 @@ impl HaloCore {
 
     /// Installs a key already verified against `header` and loads the tree.
     pub(crate) fn install(&self, header: &VaultHeader, key: VaultKey) -> Result<(), HaloError> {
+        self.install_with(
+            header,
+            move |current| {
+                let cak = derive_cak(&key, current.vault_id);
+                VaultKeys::new(key, current.key_id).with_derived_cak(cak)
+            },
+            false,
+        )
+    }
+
+    /// [`Self::install`] with the key material `keys` builds for the stored
+    /// header. A server vault (`server`) whose CAK isn't the derived one has
+    /// its credentials still framed under the derived CAK (a moved vault)
+    /// re-framed under it first, without queueing them for sync.
+    pub(crate) fn install_with(
+        &self,
+        header: &VaultHeader,
+        keys: impl FnOnce(&VaultHeader) -> VaultKeys,
+        server: bool,
+    ) -> Result<(), HaloError> {
         {
             let mut inner = self.lock_inner()?;
             let (store, current) = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
@@ -336,8 +423,10 @@ impl HaloCore {
                     return Err(HaloError::invalid("The vault changed while unlocking."));
                 }
             };
-            let cak = derive_cak(&key, current.vault_id);
-            let mut repo = Repository::new_verified(store, key, current.key_id).with_cak(cak);
+            let mut repo = Repository::with_keys(store, keys(&current), true);
+            if server {
+                reframe_from_derived(&mut repo, current.vault_id);
+            }
             let now = now_ms();
             let mut current = current;
             if let Err(e) = crate::sync::on_unlock(&mut repo, &mut current, now) {
@@ -409,12 +498,21 @@ impl HaloCore {
     /// `HaloCore` (that would deadlock).
     pub(crate) fn read<R>(
         &self,
-        f: impl FnOnce(&Tree, &BTreeMap<Uuid, Credential>) -> Result<R, HaloError>,
+        f: impl FnOnce(&Tree, &Creds<'_>) -> Result<R, HaloError>,
     ) -> Result<R, HaloError> {
         match &self.lock_inner()?.phase {
             Phase::Unlocked {
-                tree, credentials, ..
-            } => f(tree, credentials),
+                tree,
+                credentials,
+                repo,
+                ..
+            } => f(
+                tree,
+                &Creds {
+                    shared: credentials,
+                    repo: Some(repo),
+                },
+            ),
             _ => Err(HaloError::locked()),
         }
     }

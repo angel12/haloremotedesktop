@@ -58,9 +58,12 @@ struct AddMenu: View {
             .disabled(!store.canCreateItems)
             .accessibilityIdentifier("newFolder")
             let unlocked = store.vaults.filter { $0.phase == .unlocked }
-            if unlocked.count > 1 {
+            // Offered whenever there is a choice of vaults, listing only those that can be edited:
+            // one editable vault beside a View-only one is still worth targeting.
+            let editable = unlocked.filter(\.canEdit)
+            if unlocked.count > 1, !editable.isEmpty {
                 Menu("New Computer in", systemImage: "desktopcomputer") {
-                    ForEach(unlocked) { vault in
+                    ForEach(editable) { vault in
                         Button(vault.name) { vault.library?.sheet = .newComputer(parent: nil) }
                             .accessibilityIdentifier("newComputerIn-\(vault.name)")
                     }

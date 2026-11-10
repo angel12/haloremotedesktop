@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>bob · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users" class="active">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+
+
+<h1>bob</h1>
+<p class="muted"><a href="/admin/users">All users</a></p>
+<section>
+<dl>
+<dt>Status</dt>
+<dd>Active</dd>
+<dt>Created</dt>
+<dd>2023-11-14 22:13 UTC</dd>
+</dl>
+</section>
+<section>
+<h2>Vaults</h2>
+
+<table>
+<thead><tr><th>Vault</th><th>Role</th></tr></thead>
+<tbody>
+
+<tr>
+<td><a href="/admin/vaults/00000006-0000-4000-8000-000000000006"><code>00000006</code></a></td>
+<td>Manager</td>
+</tr>
+
+<tr>
+<td><a href="/admin/vaults/00000007-0000-4000-8000-000000000007"><code>00000007</code></a></td>
+<td>Viewer</td>
+</tr>
+
+</tbody>
+</table>
+
+</section>
+<section>
+<h2>Key fingerprint</h2>
+
+<p><code>12345 67890 01234 56789 00042 99999</code></p>
+<p class="muted">For reference. Compare fingerprints in Halo, not here.</p>
+
+</section>
+
+</main>
+</body>
+</html>

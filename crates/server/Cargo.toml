@@ -16,6 +16,8 @@ path = "src/main.rs"
 [dependencies]
 halo-server-api.workspace = true
 halo-server-auth.workspace = true
+halo-core-vault.workspace = true
+halo-vault-log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

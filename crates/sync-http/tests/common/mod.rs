@@ -5,10 +5,18 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use halo_core_vault::UserKeyPair;
 use halo_server::testing::{TestServer, TestUser};
-use halo_server_api::{Blob, CreateVaultRequest, DeviceInfo, SignInRequest, SignInResponse};
+use halo_server_api::{
+    AppendLogRequest, AppendLogResponse, Blob, CommitRotationRequest, CreateVaultRequest,
+    DeviceInfo, GrantKeys, KeyPair, SignInRequest, SignInResponse, StageRequest, StagedRecord,
+    StartRotationRequest,
+};
 use halo_sync_http::{
     ApiClient, Engine, EngineError, Incoming, Outgoing, ServerUrl, Session, TokenSink,
+};
+use halo_vault_log::{
+    genesis_entry, replay, EntryBody, LogEntry, LogState, PublicKeys, Role, Scope, UnsignedEntry,
 };
 use uuid::Uuid;
 
@@ -40,6 +48,18 @@ pub struct Inner {
     pub generation: u64,
     pub conflicts: Vec<String>,
     pub fail: bool,
+    /// The `key_id` sent with pushed records (`None`: 1).
+    pub key_id: Option<u32>,
+    /// The newest key generation held (`None`: every one, so no pause).
+    pub held: Option<u32>,
+    /// `stale_key` reports: (id, the server's key_id).
+    pub stale: Vec<(String, u32)>,
+    pub forbidden: Vec<String>,
+    /// Every id given to `apply_remote`, in order.
+    pub applied: Vec<String>,
+    pub rtype: Option<String>,
+    /// Every state given to `save_state`, in order.
+    pub saved: Vec<Vec<u8>>,
 }
 
 /// Merges by keeping the local copy when it has unsent edits (and queuing
@@ -84,6 +104,25 @@ impl FakeEngine {
             .map(|r| r.envelope.clone())
     }
 
+    /// Seals pushed records under key generation `key_id`.
+    pub fn set_key_id(&self, key_id: u32) {
+        self.inner.lock().unwrap().key_id = Some(key_id);
+    }
+
+    /// Holds keys up to generation `key_id` (what `holds_key` answers from).
+    pub fn hold_key(&self, key_id: u32) {
+        self.inner.lock().unwrap().held = Some(key_id);
+    }
+
+    /// Pushes records as this `rtype` (default `node`).
+    pub fn set_rtype(&self, rtype: &str) {
+        self.inner.lock().unwrap().rtype = Some(rtype.to_owned());
+    }
+
+    pub fn applied(&self) -> Vec<String> {
+        self.inner.lock().unwrap().applied.clone()
+    }
+
     pub fn pending_count(&self) -> usize {
         self.inner.lock().unwrap().dirty.len()
     }
@@ -102,7 +141,9 @@ impl Engine for FakeEngine {
         Ok(self.inner.lock().unwrap().state.clone())
     }
     fn save_state(&self, state: Vec<u8>) -> Result<(), EngineError> {
-        self.inner.lock().unwrap().state = Some(state);
+        let mut i = self.inner.lock().unwrap();
+        i.saved.push(state.clone());
+        i.state = Some(state);
         Ok(())
     }
     fn pending(&self, limit: u32, excluded: &[String]) -> Result<Vec<String>, EngineError> {
@@ -122,18 +163,20 @@ impl Engine for FakeEngine {
         };
         Ok(Some(Outgoing {
             id: id.to_owned(),
-            rtype: "node".into(),
+            rtype: i.rtype.clone().unwrap_or_else(|| "node".into()),
             schema: 2,
             version: r.version.clone(),
             envelope: r.envelope.clone(),
             deleted: r.deleted,
             generation: *g,
+            key_id: i.key_id.unwrap_or(1),
         }))
     }
     fn apply_remote(&self, records: Vec<Incoming>) -> Result<(), EngineError> {
         let mut i = self.inner.lock().unwrap();
         check(&i)?;
         for r in records {
+            i.applied.push(r.id.clone());
             if i.dirty.contains_key(&r.id) {
                 if let Some(local) = i.records.get_mut(&r.id) {
                     local.version = Some(r.version);
@@ -197,6 +240,21 @@ impl Engine for FakeEngine {
         }
         Ok(())
     }
+    fn stale_key(&self, id: &str, server_key_id: u32) -> Result<(), EngineError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .stale
+            .push((id.to_owned(), server_key_id));
+        Ok(())
+    }
+    fn forbidden(&self, id: &str) -> Result<(), EngineError> {
+        self.inner.lock().unwrap().forbidden.push(id.to_owned());
+        Ok(())
+    }
+    fn holds_key(&self, key_id: u32) -> bool {
+        self.inner.lock().unwrap().held.is_none_or(|h| h >= key_id)
+    }
     fn resolve_conflict(&self, id: &str, server: Incoming) -> Result<(), EngineError> {
         let mut i = self.inner.lock().unwrap();
         i.conflicts.push(id.to_owned());
@@ -239,18 +297,51 @@ pub async fn session(
     (Arc::new(s), resp)
 }
 
-pub async fn create_vault(server: &TestServer, access: &str) -> Uuid {
+/// Creates a server vault for the signed-in user, with a real genesis signed
+/// by a key pair derived from their id (uploaded first when they have none).
+pub async fn create_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
     let id = Uuid::new_v4();
-    client(server)
-        .create_vault(
-            access,
-            &CreateVaultRequest {
-                id,
-                wrapped_vk: Blob(vec![7; 80]),
+    let api = client(server);
+    let keys = UserKeyPair::from_private_bytes(&session.user_id.as_bytes().repeat(4)).unwrap();
+    let public = keys.public();
+    // A second vault for the same user finds the pair already there (409).
+    let _ = api
+        .put_key_pair(
+            &session.access,
+            &KeyPair {
+                public_x25519: Blob(public.x25519.to_vec()),
+                public_ed25519: Blob(public.ed25519.to_vec()),
+                wrapped_by_passphrase: Blob(vec![3; 120]),
+                wrapped_by_recovery: Blob(vec![4; 120]),
             },
         )
-        .await
-        .unwrap();
+        .await;
+    let unsigned = genesis_entry(
+        id,
+        0,
+        session.user_id,
+        PublicKeys {
+            x25519: public.x25519,
+            ed25519: public.ed25519,
+        },
+        1,
+        [1; 32],
+        2,
+        [2; 32],
+    );
+    let signature = keys.sign(&unsigned.signing_message().unwrap());
+    let genesis = unsigned.into_signed(signature).unwrap();
+    api.create_vault(
+        &session.access,
+        &CreateVaultRequest {
+            id,
+            genesis: Blob(genesis.to_bytes().to_vec()),
+            wrapped_vk: Blob(vec![7; 80]),
+            wrapped_cak: Blob(vec![8; 80]),
+        },
+    )
+    .await
+    .unwrap();
     id
 }
 
@@ -260,6 +351,9 @@ pub struct Observer {
     pub server: Mutex<Vec<halo_sync_http::SyncState>>,
     pub vaults: Mutex<Vec<(Uuid, halo_sync_http::SyncState)>>,
     pub gone: Mutex<Vec<Uuid>>,
+    pub events: Mutex<Vec<(Uuid, halo_sync_http::VaultEvent)>>,
+    /// How many times the stream became ready.
+    pub ready: std::sync::atomic::AtomicUsize,
 }
 
 impl halo_sync_http::SyncObserver for Observer {
@@ -272,9 +366,19 @@ impl halo_sync_http::SyncObserver for Observer {
     fn vault_gone(&self, vault: Uuid) {
         self.gone.lock().unwrap().push(vault);
     }
+    fn vault_event(&self, vault: Uuid, event: halo_sync_http::VaultEvent) {
+        self.events.lock().unwrap().push((vault, event));
+    }
+    fn stream_ready(&self) {
+        self.ready.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Observer {
+    pub fn events(&self) -> Vec<halo_sync_http::VaultEvent> {
+        self.events.lock().unwrap().iter().map(|e| e.1).collect()
+    }
+
     pub fn last_server(&self) -> Option<halo_sync_http::SyncState> {
         self.server.lock().unwrap().last().cloned()
     }
@@ -301,7 +405,9 @@ pub fn quick() -> halo_sync_http::Timing {
         backoff_initial: Duration::from_millis(100),
         backoff_max: Duration::from_millis(400),
         ready_timeout: Duration::from_secs(5),
-        stream_idle: Duration::from_secs(5),
+        // Longer than the test server's 30 s pings, or an idle stream
+        // would be dropped and reopened over and over.
+        stream_idle: Duration::from_secs(45),
     }
 }
 
@@ -373,4 +479,239 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         self.accept.abort();
     }
+}
+
+// ---- shared vaults: members with real signing keys ----
+
+/// The key pair the helpers derive for `user` (the same on every call).
+pub fn keys_for(user: Uuid) -> UserKeyPair {
+    UserKeyPair::from_private_bytes(&user.as_bytes().repeat(4)).unwrap()
+}
+
+pub fn log_keys(keys: &UserKeyPair) -> PublicKeys {
+    let public = keys.public();
+    PublicKeys {
+        x25519: public.x25519,
+        ed25519: public.ed25519,
+    }
+}
+
+/// A signed-in user with their key pair uploaded, who builds signed log
+/// entries and posts them through [`ApiClient`]. Sealed keys are dummy bytes:
+/// the server stores them without opening them.
+pub struct Member {
+    pub api: ApiClient,
+    pub resp: SignInResponse,
+    pub keys: UserKeyPair,
+}
+
+impl Member {
+    pub async fn new(server: &TestServer, name: &str) -> Member {
+        let user = server.add_user(name, "password-1").await;
+        let resp = sign_in(server, &user, "Mac").await;
+        let keys = keys_for(resp.user_id);
+        let public = keys.public();
+        let api = client(server);
+        api.put_key_pair(
+            &resp.access,
+            &KeyPair {
+                public_x25519: Blob(public.x25519.to_vec()),
+                public_ed25519: Blob(public.ed25519.to_vec()),
+                wrapped_by_passphrase: Blob(vec![3; 120]),
+                wrapped_by_recovery: Blob(vec![4; 120]),
+            },
+        )
+        .await
+        .unwrap();
+        Member { api, resp, keys }
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.resp.user_id
+    }
+
+    pub fn access(&self) -> &str {
+        &self.resp.access
+    }
+
+    /// A session for this member's sign-in (for the loops and the driver).
+    pub fn session(&self, server: &TestServer) -> Arc<Session> {
+        Arc::new(Session::signed_in(
+            client(server),
+            &self.resp,
+            Arc::new(Sink::default()),
+        ))
+    }
+
+    /// The vault's state, replayed from the server's log.
+    pub async fn state(&self, vault: Uuid) -> LogState {
+        let log = self.api.log(self.access(), vault, None).await.unwrap();
+        let entries: Vec<LogEntry> = log
+            .entries
+            .iter()
+            .map(|b| LogEntry::from_bytes(b.as_bytes()).unwrap())
+            .collect();
+        replay(vault, &entries).unwrap()
+    }
+
+    pub fn sign(&self, unsigned: UnsignedEntry) -> LogEntry {
+        let signature = self.keys.sign(&unsigned.signing_message().unwrap());
+        unsigned.into_signed(signature).unwrap()
+    }
+
+    /// The entry for `body` that follows the server's log, signed by this member.
+    pub async fn entry(&self, vault: Uuid, body: EntryBody) -> LogEntry {
+        let state = self.state(vault).await;
+        self.sign(state.next_entry(self.id(), 1_700_000_100, body))
+    }
+
+    /// Creates a vault with a real genesis (`key_id` 1, `cak_key_id` 2).
+    pub async fn create_vault(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        let genesis = self.sign(genesis_entry(
+            id,
+            1_700_000_000,
+            self.id(),
+            log_keys(&self.keys),
+            1,
+            [1; 32],
+            2,
+            [2; 32],
+        ));
+        self.api
+            .create_vault(
+                self.access(),
+                &CreateVaultRequest {
+                    id,
+                    genesis: blob(&genesis),
+                    wrapped_vk: Blob(vec![1; 32]),
+                    wrapped_cak: Blob(vec![2; 32]),
+                },
+            )
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Adds `other` as a Viewer with scope All (a CAK is sealed for them).
+    pub async fn add_viewer(&self, vault: Uuid, other: &Member) -> AppendLogResponse {
+        let body = EntryBody::Add {
+            user: other.id(),
+            keys: log_keys(&other.keys),
+            role: Role::Viewer,
+            scope: Scope::All,
+            ck_commits: Vec::new(),
+        };
+        let entry = self.entry(vault, body).await;
+        self.api
+            .append_log(
+                self.access(),
+                vault,
+                &AppendLogRequest {
+                    entry: blob(&entry),
+                    grant: Some(GrantKeys {
+                        user_id: other.id(),
+                        wrapped_vk: Blob(vec![11; 48]),
+                        wrapped_cak: Some(Blob(vec![12; 48])),
+                        wrapped_cks: Vec::new(),
+                    }),
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Opens a rotation to the next key generation on the current head.
+    pub async fn start_rotation(&self, vault: Uuid) -> Uuid {
+        let state = self.state(vault).await;
+        self.api
+            .start_rotation(
+                self.access(),
+                vault,
+                &StartRotationRequest {
+                    new_key_id: state.key_id + 1,
+                    base_seq: state.head_seq,
+                },
+            )
+            .await
+            .unwrap()
+            .rotation_id
+    }
+
+    /// Stages every live record as the server sent it (dummy new envelopes).
+    pub async fn stage_live(&self, vault: Uuid, rotation: Uuid) {
+        let live = self
+            .api
+            .changes(self.access(), vault, 0, 1000)
+            .await
+            .unwrap()
+            .records;
+        let records = live
+            .iter()
+            .filter(|r| !r.deleted)
+            .map(|r| StagedRecord {
+                id: r.id.clone(),
+                rtype: r.rtype.clone(),
+                schema: r.schema,
+                from_seq: r.seq,
+                envelope: Blob(vec![7; 8]),
+                deleted: false,
+            })
+            .collect();
+        self.api
+            .stage_records(self.access(), vault, rotation, &StageRequest { records })
+            .await
+            .unwrap();
+    }
+
+    /// The commit body: a signed `remove` for each of `remove`, then the
+    /// rotate, with a grant (VK and CAK) for every member left.
+    pub async fn commit_request(&self, vault: Uuid, remove: &[Uuid]) -> CommitRotationRequest {
+        let mut state = self.state(vault).await;
+        let mut bodies: Vec<EntryBody> = remove
+            .iter()
+            .map(|user| EntryBody::Remove { user: *user })
+            .collect();
+        bodies.push(EntryBody::Rotate {
+            key_id: state.key_id + 1,
+            vk_commit: [21; 32],
+            cak_key_id: state.cak_key_id + 1,
+            cak_commit: [22; 32],
+            members: Vec::new(),
+        });
+        let mut entries = Vec::new();
+        for body in bodies {
+            let entry = self.sign(state.next_entry(self.id(), 1_700_000_200, body));
+            state.apply(&entry).unwrap();
+            entries.push(blob(&entry));
+        }
+        let grants = state
+            .members
+            .keys()
+            .map(|user| GrantKeys {
+                user_id: *user,
+                wrapped_vk: Blob(vec![11; 48]),
+                wrapped_cak: Some(Blob(vec![12; 48])),
+                wrapped_cks: Vec::new(),
+            })
+            .collect();
+        CommitRotationRequest { entries, grants }
+    }
+
+    /// A whole rotation as the Manager (members must all have scope All):
+    /// start, stage, commit, removing `remove`. Returns the new key generation.
+    pub async fn rotate(&self, vault: Uuid, remove: &[Uuid]) -> u32 {
+        let rotation = self.start_rotation(vault).await;
+        self.stage_live(vault, rotation).await;
+        let request = self.commit_request(vault, remove).await;
+        self.api
+            .commit_rotation(self.access(), vault, rotation, &request)
+            .await
+            .unwrap()
+            .key_id
+    }
+}
+
+pub fn blob(entry: &LogEntry) -> Blob {
+    Blob(entry.to_bytes().to_vec())
 }

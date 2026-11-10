@@ -13,8 +13,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::flash::Flash;
-use super::format::when;
+use super::format::{short_id, when};
 use super::session::{AdminAuth, AdminPost, NoFields};
+use super::vaults::role_label;
 use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav};
 use crate::admin::{self, AdminError, Link, UserSummary, VaultDisposition};
 use crate::AppState;
@@ -295,17 +296,81 @@ action_handler!(
     "`POST /admin/users/{id}/sign-out`: revokes all the user's devices."
 );
 
+/// A vault on the user page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserVaultRow {
+    pub id: Uuid,
+    pub short_id: String,
+    pub role: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "user.html")]
+pub(crate) struct UserPage {
+    pub nav: Nav,
+    pub username: String,
+    pub status: &'static str,
+    pub is_admin: bool,
+    pub created: String,
+    pub vaults: Vec<UserVaultRow>,
+    /// Six groups of five digits, or `None` without a key pair.
+    pub fingerprint: Option<String>,
+}
+
+/// `GET /admin/users/{id}`: the user's vaults and roles and their key
+/// fingerprint.
+pub async fn detail(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(id): Path<String>,
+    auth: AdminAuth,
+) -> Response {
+    let (nav, _) = Nav::with_flash(&state, &flashes, &auth, "users");
+    let found = match user_id(&id) {
+        Ok(id) => admin::user_detail(&state, id).await,
+        Err(err) => Err(err),
+    };
+    match found {
+        Ok(detail) => render(
+            StatusCode::OK,
+            &UserPage {
+                nav,
+                username: detail.user.username.clone(),
+                status: if detail.user.disabled {
+                    "Disabled"
+                } else {
+                    "Active"
+                },
+                is_admin: detail.user.is_admin,
+                created: when(detail.user.created_at),
+                vaults: detail
+                    .vaults
+                    .iter()
+                    .map(|(id, role)| UserVaultRow {
+                        id: *id,
+                        short_id: short_id(*id),
+                        role: role_label(*role),
+                    })
+                    .collect(),
+                fingerprint: detail.fingerprint,
+            },
+        ),
+        Err(err) => service_error_page(&err),
+    }
+}
+
 #[derive(Template)]
 #[template(path = "user_delete.html")]
 pub(crate) struct DeletePage {
     pub nav: Nav,
     pub id: Uuid,
     pub username: String,
-    pub owned_vaults: u32,
+    /// Vaults in which they are the only member.
+    pub solo_vaults: u32,
 }
 
 /// `GET /admin/users/{id}/delete`: asks for confirmation, and what to do
-/// with the user's vaults.
+/// with the vaults they hold alone.
 pub async fn confirm_delete(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
@@ -328,7 +393,7 @@ pub async fn confirm_delete(
                     nav,
                     id: summary.user.id,
                     username: summary.user.username,
-                    owned_vaults: summary.owned_vaults,
+                    solo_vaults: summary.solo_vaults,
                 },
             )
         }
@@ -343,7 +408,9 @@ pub struct DeleteForm {
 }
 
 /// `POST /admin/users/{id}/delete`: `vaults` is `delete` or `keep`; it's
-/// required when the user owns vaults (otherwise back to the confirmation).
+/// required when the user is the only member of vaults (otherwise back to
+/// the confirmation). Refused while they are the last Manager of a vault
+/// with other members.
 pub async fn delete(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
@@ -361,7 +428,7 @@ pub async fn delete(
             return Ok(Some(Flash::error(NOT_YOURSELF)));
         }
         let summary = summary(&state, uid).await?;
-        let disposition = match (disposition, summary.owned_vaults) {
+        let disposition = match (disposition, summary.solo_vaults) {
             (Some(d), _) => d,
             (None, 0) => VaultDisposition::Keep,
             (None, _) => return Ok(None),

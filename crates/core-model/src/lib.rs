@@ -44,7 +44,7 @@ pub const CREDENTIAL_KEYED_SCHEMA_VERSION: u32 = 6;
 /// schema is above its own `SCHEMA_VERSION` untouched.
 pub const VAULT_SETTINGS_SCHEMA_VERSION: u32 = 6;
 
-pub use credential::{Credential, CredentialSecret};
+pub use credential::{Credential, CredentialSecret, OverlayEntry};
 pub use inherit::{CredRef, Inheritable, Origin, Resolved};
 pub use node::{node_schema, Endpoint, Folder, Host, Node, NodeKind};
 pub use pin::pin_inherited;

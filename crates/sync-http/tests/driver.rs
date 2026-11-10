@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use common::{
@@ -22,7 +23,7 @@ async fn pokes_pull_and_local_edits_push_after_a_quiet_period() {
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
     let (phone, _) = session(&server, &ada, "iPhone").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let (a, b) = (
         Arc::new(FakeEngine::default()),
         Arc::new(FakeEngine::default()),
@@ -74,7 +75,7 @@ async fn a_dropped_stream_falls_back_to_polling_then_reconnects() {
         Arc::new(Sink::default()),
     ));
     let (mac, mac_resp) = session(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &mac_resp.access).await;
+    let vault = create_vault(&server, &mac_resp).await;
     let (a, b) = (
         Arc::new(FakeEngine::default()),
         Arc::new(FakeEngine::default()),
@@ -83,6 +84,7 @@ async fn a_dropped_stream_falls_back_to_polling_then_reconnects() {
     let sb = start(phone, &ob);
     sb.add_vault(vault, b.clone());
     eventually("stream ready", || sb.state() == SyncState::Synced).await;
+    eventually("told it is ready", || ob.ready.load(Ordering::SeqCst) == 1).await;
 
     proxy.cut_streams();
     eventually("offline", || {
@@ -102,6 +104,12 @@ async fn a_dropped_stream_falls_back_to_polling_then_reconnects() {
 
     proxy.allow_streams();
     eventually("reconnected", || sb.state() == SyncState::Synced).await;
+    // Events sent while it was down are lost: the observer hears it is
+    // ready again, to catch up.
+    eventually("told it is ready again", || {
+        ob.ready.load(Ordering::SeqCst) == 2
+    })
+    .await;
     a.edit("r2", b"after");
     halo_sync_http::push(&mac, vault, a.as_ref()).await.unwrap();
     eventually("poked again", || b.envelope("r2").is_some()).await;
@@ -112,7 +120,7 @@ async fn a_revoked_device_stops_with_signed_out() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let a = Arc::new(FakeEngine::default());
     let oa = Arc::new(Observer::default());
     let sa = start(mac.clone(), &oa);
@@ -142,7 +150,7 @@ async fn an_idle_device_is_signed_out_at_its_next_refresh() {
         resp.refresh.clone(),
         Arc::new(Sink::default()),
     ));
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     server.clock.advance(31 * 86_400);
     let oa = Arc::new(Observer::default());
     let sa = start(mac, &oa);
@@ -155,7 +163,7 @@ async fn a_deleted_vault_is_reported_gone_once() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let oa = Arc::new(Observer::default());
     let sa = start(mac, &oa);
     let engine: Arc<dyn Engine> = Arc::new(FakeEngine::default());
@@ -184,7 +192,7 @@ async fn a_newer_server_pauses_with_update_required() {
                 let _ = s.read(&mut buf).await;
                 let _ = s
                     .write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nHalo-Api: 2.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        b"HTTP/1.1 400 Bad Request\r\nHalo-Api: 3.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await;
             });
@@ -200,14 +208,14 @@ async fn a_newer_server_pauses_with_update_required() {
     .await;
     assert!(matches!(
         s.halted(),
-        Some(SyncState::UpdateRequired { server }) if server.major == 2
+        Some(SyncState::UpdateRequired { server }) if server.major == 3
     ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_stream_is_dropped_and_reopened() {
     use futures_util::{SinkExt, StreamExt};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tokio_tungstenite::tungstenite::Message;
     // A stream endpoint that accepts the token, says ready, then goes silent.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -267,7 +275,7 @@ async fn a_failed_sync_is_retried_without_a_poke() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let (mac, resp) = session(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let a = Arc::new(FakeEngine::default());
     let oa = Arc::new(Observer::default());
     let sa = start(mac, &oa);
@@ -296,7 +304,7 @@ async fn a_token_that_cant_be_saved_shows_as_an_error() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let resp = sign_in(&server, &ada, "Mac").await;
-    let vault = create_vault(&server, &resp.access).await;
+    let vault = create_vault(&server, &resp).await;
     let mac = Arc::new(Session::signed_in(
         common::client(&server),
         &resp,

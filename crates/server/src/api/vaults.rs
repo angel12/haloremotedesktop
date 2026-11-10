@@ -5,15 +5,19 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use halo_server_api::{
-    ApiError, ChangesQuery, ChangesResponse, CreateVaultRequest, ErrorCode, Grant, PushRequest,
-    PushResponse, VaultList, VaultSummary, MAX_BATCH_RECORDS, MAX_CHANGES_LIMIT,
+    ApiError, ChangesQuery, ChangesResponse, CreateVaultRequest, ErrorCode, Grant, LogHead,
+    PushRequest, PushResponse, SealedCk, VaultList, VaultSummary, MAX_BATCH_RECORDS,
+    MAX_CHANGES_LIMIT,
 };
+use halo_vault_log::LogEntry;
 use rusqlite::TransactionBehavior;
 use uuid::Uuid;
 
 use super::auth::MAX_WRAPPED_KEY;
 use super::extract::{ApiJson, Authed};
+use super::members::check_genesis;
 use super::Failure;
+use crate::access::Caller;
 use crate::store::{self, CreateVault, GrantRow, Vault};
 use crate::{AppState, StoreError};
 
@@ -29,17 +33,33 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
         grant: Grant {
             role: grant.role,
             scope: grant.scope,
+            key_id: grant.key_id,
+            cak_key_id: grant.cak_key_id,
             wrapped_vk: grant.wrapped_vk.into(),
+            wrapped_cak: grant.wrapped_cak.map(Into::into),
+            wrapped_cks: grant
+                .wrapped_cks
+                .into_iter()
+                .map(|(credential_id, sealed)| SealedCk {
+                    credential_id,
+                    sealed: sealed.into(),
+                })
+                .collect(),
         },
+        log_head: vault.log_head.map(|head| LogHead {
+            seq: head.seq,
+            hash: head.hash.to_vec().into(),
+        }),
+        rotation_due: vault.rotation_due.is_some(),
     }
 }
 
 /// A vault id from the path; anything unparsable is simply not found.
-fn vault_id(raw: &str) -> Result<Uuid, Failure> {
+pub(super) fn vault_id(raw: &str) -> Result<Uuid, Failure> {
     Uuid::parse_str(raw).map_err(|_| Failure::not_found())
 }
 
-fn no_vault() -> Failure {
+pub(super) fn no_vault() -> Failure {
     Failure::new(ErrorCode::NotFound, "no such vault")
 }
 
@@ -57,7 +77,9 @@ pub async fn list(State(state): State<AppState>, auth: Authed) -> Result<Json<Va
 /// `POST /vaults`: creates the vault with my self-grant (Manager, All), or
 /// re-creates one of my deleted vaults under the same id. 409
 /// `vault_exists` (with my vault in the body) if I already have it live,
-/// 409 `vault_id_unavailable` if the id is someone else's.
+/// 409 `vault_id_unavailable` if the id is someone else's. The genesis must
+/// be the caller's, for this vault, `key_id` 1 and `cak_key_id` 2, signed,
+/// with the caller's own public keys (409 `key_mismatch` otherwise).
 pub async fn create(
     State(state): State<AppState>,
     auth: Authed,
@@ -68,17 +90,32 @@ pub async fn create(
             "wrapped_vk must be 1-{MAX_WRAPPED_KEY} bytes"
         )));
     }
+    if req.wrapped_cak.is_empty() || req.wrapped_cak.len() > MAX_WRAPPED_KEY {
+        return Err(Failure::bad_request(format!(
+            "wrapped_cak must be 1-{MAX_WRAPPED_KEY} bytes"
+        )));
+    }
+    let genesis = LogEntry::from_bytes(req.genesis.as_bytes())
+        .map_err(|err| Failure::new(ErrorCode::LogInvalid, err.to_string()))?;
     let now = state.now();
     let (outcome, existing) = state
         .db()
         .run(
-            move |conn| -> Result<(CreateVault, Option<VaultSummary>), StoreError> {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let outcome =
-                    store::create_vault(&tx, req.id, auth.user_id, req.wrapped_vk.as_bytes(), now)?;
+            move |conn| -> Result<(CreateVault, Option<VaultSummary>), Failure> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(StoreError::from)?;
+                check_genesis(&tx, req.id, auth.user_id, &genesis, 2)?;
+                let outcome = store::create_vault_with_genesis(
+                    &tx,
+                    &genesis,
+                    req.wrapped_vk.as_bytes(),
+                    req.wrapped_cak.as_bytes(),
+                    now,
+                )?;
                 let vault = store::get_vault(&tx, req.id)?;
                 let grant = store::grant_for(&tx, req.id, auth.user_id)?;
-                tx.commit()?;
+                tx.commit().map_err(StoreError::from)?;
                 Ok((outcome, vault.zip(grant).map(|(v, g)| summary(v, g))))
             },
         )
@@ -135,7 +172,8 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /vaults/{v}/changes?cursor=&limit=`.
+/// `GET /vaults/{v}/changes?cursor=&limit=`: the records my grant may read
+/// (spec §2); the others only advance the cursor.
 pub async fn changes(
     State(state): State<AppState>,
     auth: Authed,
@@ -154,10 +192,9 @@ pub async fn changes(
         .run(move |conn| -> Result<ChangesResponse, Failure> {
             // One read transaction: the grant check and the page see the same snapshot.
             let tx = conn.transaction().map_err(StoreError::from)?;
-            if store::grant_for(&tx, id, auth.user_id)?.is_none() {
-                return Err(no_vault());
-            }
-            let page = store::changes(&tx, id, cursor, limit)?;
+            let grant = store::grant_for(&tx, id, auth.user_id)?.ok_or_else(no_vault)?;
+            let caller = Caller::new(auth.user_id, grant.role, grant.scope);
+            let page = store::changes(&tx, id, &caller, cursor, limit)?;
             tx.commit().map_err(StoreError::from)?;
             if cursor > page.head {
                 return Err(Failure(ApiError {
@@ -174,6 +211,21 @@ pub async fn changes(
     Ok(Json(page))
 }
 
+/// A record id and type within the limits every record obeys.
+pub(super) fn check_id_and_type(id: &str, rtype: &str) -> Result<(), Failure> {
+    if id.is_empty() || id.len() > MAX_RECORD_ID {
+        return Err(Failure::bad_request(format!(
+            "record ids must be 1-{MAX_RECORD_ID} bytes"
+        )));
+    }
+    if rtype.is_empty() || rtype.len() > MAX_RECORD_TYPE {
+        return Err(Failure::bad_request(format!(
+            "record types must be 1-{MAX_RECORD_TYPE} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn check_batch(req: &PushRequest) -> Result<(), Failure> {
     if req.records.len() > MAX_BATCH_RECORDS {
         return Err(Failure::new(
@@ -181,22 +233,13 @@ fn check_batch(req: &PushRequest) -> Result<(), Failure> {
             format!("at most {MAX_BATCH_RECORDS} records per request"),
         ));
     }
-    for record in &req.records {
-        if record.id.is_empty() || record.id.len() > MAX_RECORD_ID {
-            return Err(Failure::bad_request(format!(
-                "record ids must be 1-{MAX_RECORD_ID} bytes"
-            )));
-        }
-        if record.rtype.is_empty() || record.rtype.len() > MAX_RECORD_TYPE {
-            return Err(Failure::bad_request(format!(
-                "record types must be 1-{MAX_RECORD_TYPE} bytes"
-            )));
-        }
-    }
-    Ok(())
+    req.records
+        .iter()
+        .try_for_each(|record| check_id_and_type(&record.id, &record.rtype))
 }
 
-/// `POST /vaults/{v}/records`: per record `ok(seq)` or `conflict(server copy)`.
+/// `POST /vaults/{v}/records`: per record `ok(seq)`, `conflict(server copy)`,
+/// `stale_key` or `forbidden`, as my role and scope allow (spec §2).
 pub async fn push(
     State(state): State<AppState>,
     auth: Authed,
@@ -213,13 +256,8 @@ pub async fn push(
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
             let grant = store::grant_for(&tx, id, auth.user_id)?.ok_or_else(no_vault)?;
-            if !grant.role.can_write() {
-                return Err(Failure::new(
-                    ErrorCode::Forbidden,
-                    "your role can't change this vault",
-                ));
-            }
-            let outcome = store::apply_push(&tx, id, &req.records, now)?;
+            let caller = Caller::new(auth.user_id, grant.role, grant.scope);
+            let outcome = store::apply_push(&tx, id, &caller, &req.records, now)?;
             let members = store::vault_members(&tx, id)?;
             tx.commit().map_err(StoreError::from)?;
             Ok((outcome, members))

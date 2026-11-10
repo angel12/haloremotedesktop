@@ -1,4 +1,4 @@
-use halo_server_api::{ApiError, ApiVersion, ErrorCode};
+use halo_server_api::{ApiError, ApiVersion, ErrorCode, LogHead};
 
 /// Why a call to the server failed. Messages never contain tokens,
 /// passwords or key material.
@@ -36,6 +36,28 @@ impl ClientError {
             ClientError::Api { error, .. } => Some(error.code),
             _ => None,
         }
+    }
+
+    /// With `log_conflict`: the server's current log head.
+    pub fn log_head(&self) -> Option<&LogHead> {
+        match self {
+            ClientError::Api { error, .. } => error.log_head.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// With `changed_since_stage`: the records that changed or are missing.
+    pub fn ids(&self) -> Option<&[String]> {
+        match self {
+            ClientError::Api { error, .. } => error.ids.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The server's database is busy (503 `unavailable`): worth retrying
+    /// with backoff, like a dropped connection.
+    pub fn is_unavailable(&self) -> bool {
+        self.code() == Some(ErrorCode::Unavailable)
     }
 
     pub fn status(&self) -> Option<u16> {

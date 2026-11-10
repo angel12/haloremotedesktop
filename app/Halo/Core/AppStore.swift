@@ -41,6 +41,9 @@ final class AppStore {
     private(set) var vaults: [VaultStore] = []
     /// Server accounts, one per server (server spec §5.1).
     private(set) var servers: [ServerStore] = []
+    /// Per vault: the newest member-list request, and whether one of them came with Rust's event.
+    @ObservationIgnored private var membersGenerations: [String: Int] = [:]
+    @ObservationIgnored private var membersVerified: Set<String> = []
     /// The Server… sheet: Add Vault, Welcome, a `halo://server` link or Sign In Again.
     var serverSignIn: ServerSignInRequest?
     /// The sheet is past its form (signed in, setting up): links are ignored meanwhile.
@@ -352,12 +355,14 @@ final class AppStore {
     /// Sidebar nodes dropped onto `parent` in vault `target`: nodes of that vault move
     /// within it; others move between vaults, or copy with `copy` (⌥ on the Mac).
     func drop(_ drags: [NodeDrag], into target: String, parent: String?, copy: Bool) -> Bool {
-        guard !drags.isEmpty else { return false }
+        guard !drags.isEmpty, vault(target)?.canEdit != false else { return false }
         let here = drags.filter { $0.vault == target }.map(\.node)
         if !here.isEmpty, let library = vault(target)?.library { library.move(here, into: parent) }
         let away = Dictionary(grouping: drags.filter { $0.vault != target }, by: \.vault)
         for (source, nodes) in away {
             let ids = nodes.map(\.node)
+            // A Viewer's vault can't lose items: dragging out of it copies.
+            let copy = copy || vault(source)?.canEdit == false
             Task { await transfer(ids, from: source, to: target, parent: parent, copy: copy) }
         }
         return true
@@ -397,8 +402,10 @@ final class AppStore {
         for vault in locked.compactMap({ self.vault($0.id) }) where vault.phase == .locked {
             if let accountId = vault.serverAccountId {
                 guard unlockedServers.contains(accountId), let server = server(accountId) else { continue }
-                do { try await vault.unlock(fromGrantOf: server.account) }
-                catch { notices.append((vault, presentableMessage(error))) }
+                do {
+                    try await vault.unlock(fromGrantOf: server.account)
+                    noteOpened(vault, on: server)
+                } catch { notices.append((vault, presentableMessage(error))) }
             } else if let own = keys[vault.key.account] {
                 switch await vault.unlock(withKey: own) {
                 case .unlocked: break
@@ -641,7 +648,7 @@ final class AppStore {
     /// New Computer / New Folder are allowed only with a library, no sheet up (menu
     /// commands and iPad keyboard shortcuts stay live under one) and no Recovery Key gate.
     var canCreateItems: Bool {
-        library != nil && workspace.sheet == nil && !recoveryKeyGateShown
+        library != nil && workspace.sheet == nil && !recoveryKeyGateShown && library?.canEdit != false
     }
 
     /// The sheet to present: the workspace's, while its vault has a library. A sheet whose
@@ -752,8 +759,10 @@ final class AppStore {
     func openLockedVaults(of server: ServerStore) async {
         guard server.keyPairUnlocked else { return }
         for vault in vaults where vault.serverAccountId == server.id && vault.phase == .locked {
-            do { try await vault.unlock(fromGrantOf: server.account) }
-            catch { vault.message = presentableMessage(error) }
+            do {
+                try await vault.unlock(fromGrantOf: server.account)
+                noteOpened(vault, on: server)
+            } catch { vault.message = presentableMessage(error) }
         }
         derivePhase()
     }
@@ -1040,7 +1049,42 @@ final class AppStore {
             guard let self, let vault = self.vault(entry) else { return }
             self.adoptName(of: vault)
         }
+        server.onMembersChanged = { [weak self, weak server] entry in
+            guard let self, let server, let vault = self.vault(entry) else { return }
+            vault.refreshAccess()
+            Task { await self.refreshMembers(of: vault, afterEvent: true) { await server.membersInfo(entryId: vault.id) } }
+        }
+        server.onRotationProgress = { [weak self] entry, done, total in
+            self?.vault(entry)?.rotationProgress(done: done, total: total)
+        }
+        server.onTrustProblem = { [weak self] entry, problem in self?.vault(entry)?.report(problem) }
+        server.onRecordForbidden = { [weak self] entry in self?.vault(entry)?.recordForbidden() }
+        server.onMembersRemovedByAdmin = { [weak self] entry, names in
+            self?.vault(entry)?.membersRemovedByAdmin(names)
+        }
         return server
+    }
+
+    /// Reads a shared vault's member list and updates its role, rotation state and notices.
+    /// Only the newest request of a vault is applied: a slow earlier answer can't undo a later one.
+    /// `afterEvent` marks Rust's `membersChanged` (a verified refetch), which survives being
+    /// overtaken by a later plain refresh.
+    func refreshMembers(of vault: VaultStore, afterEvent: Bool = false,
+                        fetch: @escaping () async -> MembersInfo?) async {
+        guard vault.phase == .unlocked else { return }
+        let generation = (membersGenerations[vault.id] ?? 0) + 1
+        membersGenerations[vault.id] = generation
+        if afterEvent { membersVerified.insert(vault.id) }
+        let info = await fetch()
+        guard membersGenerations[vault.id] == generation else { return }
+        let verified = membersVerified.remove(vault.id) != nil
+        vault.membersChanged(info: info, afterVerifiedRefetch: verified)
+    }
+
+    /// After a server vault opened: a Manager's "Key rotation pending" is read from the server.
+    private func noteOpened(_ vault: VaultStore, on server: ServerStore) {
+        guard vault.access?.role == .manager else { return }
+        Task { await refreshMembers(of: vault) { await server.membersInfo(entryId: vault.id) } }
     }
 
     /// The Keychain items the unlock prompt reads for server accounts: the refresh token

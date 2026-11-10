@@ -8,6 +8,7 @@
 mod auth;
 mod blob;
 mod error;
+mod members;
 mod stream;
 mod vaults;
 mod version;
@@ -18,10 +19,17 @@ pub use auth::{
 };
 pub use blob::Blob;
 pub use error::{ApiError, ErrorCode};
+pub use members::{
+    AppendLogRequest, AppendLogResponse, CommitRotationRequest, CommitRotationResponse, GrantKeys,
+    LeaveRequest, LogQuery, LogResponse, MemberOut, MembersResponse, StageRequest, StagedRecord,
+    StartRotationRequest, StartRotationResponse, UserOut, UsersQuery, UsersResponse, MAX_LOG_BYTES,
+    MAX_LOG_ENTRIES,
+};
 pub use stream::{SignOutReason, StreamAuth, StreamEvent};
 pub use vaults::{
-    ChangesQuery, ChangesResponse, CreateVaultRequest, Grant, PushRequest, PushResponse,
-    PushResult, RecordIn, RecordOut, Role, Scope, VaultList, VaultSummary, MAX_BATCH_RECORDS,
-    MAX_BODY_BYTES, MAX_CHANGES_BYTES, MAX_CHANGES_LIMIT,
+    ChangesQuery, ChangesResponse, CreateVaultRequest, Grant, LogHead, PushRequest, PushResponse,
+    PushResult, RecordIn, RecordOut, Role, Scope, SealedCk, VaultList, VaultSummary,
+    MAX_BATCH_RECORDS, MAX_BODY_BYTES, MAX_CHANGES_BYTES, MAX_CHANGES_LIMIT, RTYPE_CREDENTIAL,
+    RTYPE_OVERLAY,
 };
 pub use version::{ApiVersion, API_VERSION, API_VERSION_HEADER};

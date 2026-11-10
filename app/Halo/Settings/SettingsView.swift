@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var quarantineURL: URL?
     @State private var diagnosticsURL: URL?
     @State private var error: String?
+    @State private var membersOf: VaultStore?
     @AppStorage(SessionStore.confirmCloseKey) private var confirmClose = true
 
     private var vault: VaultStore? { store.vault(vaultId) }
@@ -34,6 +35,11 @@ struct SettingsView: View {
                         // No passphrase of its own: the account's key pair opens it.
                         Text("\(vault?.name ?? "This vault") opens with your Halo passphrase for \(server.host).")
                             .foregroundStyle(.secondary)
+                        // Also in the vault header's menu; a header's menu is hard to reach on iPhone.
+                        if let vault, vaultUnlocked {
+                            Button("Members…", systemImage: "person.2") { membersOf = vault }
+                                .accessibilityIdentifier("settingsMembers")
+                        }
                     } else {
                         NavigationLink("Change Passphrase") { ChangePassphraseView(vaultId: vaultId) }
                             .disabled(!vaultUnlocked)
@@ -99,6 +105,9 @@ struct SettingsView: View {
                 autoLock = store.autoLock.timeoutSeconds
                 vaultId = store.settingsVaultId ?? store.focusedVault?.id ?? store.vaults.first?.id
                 store.settingsVaultId = nil
+            }
+            .sheet(item: $membersOf) { vault in
+                if let server = store.server(of: vault) { MembersSheet(vault: vault, server: server) }
             }
             .onChange(of: vaultId) { quarantineURL = nil }
             .onChange(of: autoLock) { _, new in store.autoLock.timeoutSeconds = new }

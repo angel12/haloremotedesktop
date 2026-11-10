@@ -8,6 +8,7 @@ description = "The test-halo-server binary for Halo's UI tests: a seeded Halo se
 
 [dependencies]
 halo-server.workspace = true
+halo-core-vault.workspace = true
 halo-server-auth.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tempfile.workspace = true
@@ -15,6 +16,7 @@ tempfile.workspace = true
 [dev-dependencies]
 halo-sync-http.workspace = true
 halo-server-api.workspace = true
+reqwest.workspace = true
 
 [[bin]]
 name = "test-halo-server"

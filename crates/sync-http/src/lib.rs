@@ -15,7 +15,7 @@ mod url;
 
 pub use api::{ApiClient, REQUEST_TIMEOUT};
 pub use auth::{RefreshTiming, Session, TokenSink};
-pub use driver::{ServerSync, SyncObserver, SyncState, Timing};
+pub use driver::{ServerSync, SyncObserver, SyncState, Timing, VaultEvent};
 pub use engine::{
     seq_to_version, version_to_seq, Engine, EngineError, Incoming, Outgoing, ServerState,
 };

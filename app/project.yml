@@ -44,6 +44,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Halo
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         INFOPLIST_KEY_NSFaceIDUsageDescription: Halo uses Face ID to unlock your vault.
+        INFOPLIST_KEY_NSCameraUsageDescription: Halo uses the camera to scan another member's fingerprint code, and nothing else.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight

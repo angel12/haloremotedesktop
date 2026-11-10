@@ -56,6 +56,21 @@ impl TestServer {
 
     /// Starts with `config.toml` text and a `/stream` ping interval.
     pub async fn start_with(config_toml: &str, ping_interval: Duration) -> TestServer {
+        TestServer::start_with_parts(config_toml, ping_interval, crate::store::MIN_STAGED_BYTES)
+            .await
+    }
+
+    /// Starts with the default config and a smaller floor for a rotation's
+    /// staging cap, so a test can reach the cap without writing 256 MiB.
+    pub async fn start_with_staging_floor(min_staged_bytes: u64) -> TestServer {
+        TestServer::start_with_parts("", PING_INTERVAL, min_staged_bytes).await
+    }
+
+    async fn start_with_parts(
+        config_toml: &str,
+        ping_interval: Duration,
+        min_staged_bytes: u64,
+    ) -> TestServer {
         let dir = tempfile::tempdir().expect("temp dir");
         let data_dir = DataDir(dir.path().to_path_buf());
         let config = Config::parse(config_toml).expect("test config");
@@ -68,6 +83,7 @@ impl TestServer {
             clock: clock.clone(),
             password_params: PasswordParams::INSECURE_FOR_TESTS,
             ping_interval,
+            min_staged_bytes,
         })
         .expect("state");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
