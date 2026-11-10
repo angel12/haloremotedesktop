@@ -101,6 +101,9 @@ final class VaultStore: Identifiable {
     private(set) var trustProblem: TrustProblem?
     /// The server refused a change made here: "You no longer have permission to edit this".
     var permissionNotice = false
+    /// Members a server administrator cut off whose removal this device signed (§5.4), until
+    /// dismissed: "<name> was removed by the server administrator".
+    private(set) var adminRemovals: [String] = []
 
     /// Nil when the database couldn't be opened (`phase` is `.failed`).
     @ObservationIgnored private(set) var core: HaloCore?
@@ -236,6 +239,22 @@ final class VaultStore: Identifiable {
         library?.noteChanged()
     }
 
+    /// `membersRemovedByAdmin`: this device signed these removals on the server's word.
+    func membersRemovedByAdmin(_ usernames: [String]) {
+        for name in usernames where !adminRemovals.contains(name) {
+            adminRemovals.append(name)
+        }
+    }
+
+    /// Dismisses a banner the person may dismiss (a refused edit, a removal by the administrator).
+    func dismiss(_ notice: SharedVaultNotice) {
+        switch notice {
+        case .noPermission: permissionNotice = false
+        case .removedByAdmin(let username): adminRemovals.removeAll { $0 == username }
+        default: break
+        }
+    }
+
     /// The banners a shared vault shows, in order (spec §7, §8).
     var sharedNotices: [SharedVaultNotice] {
         var notices: [SharedVaultNotice] = []
@@ -243,6 +262,7 @@ final class VaultStore: Identifiable {
         else if rotationDue { notices.append(.rotationPending) }
         if let trustProblem { notices.append(.trust(trustProblem, vault: name)) }
         if permissionNotice { notices.append(.noPermission) }
+        notices += adminRemovals.map { .removedByAdmin(username: $0) }
         return notices
     }
 
@@ -501,6 +521,8 @@ enum SharedVaultNotice: Equatable {
     case rotationPending
     case trust(TrustProblem, vault: String)
     case noPermission
+    /// A Manager's device signed the removal of a member a server administrator cut off.
+    case removedByAdmin(username: String)
 
     var title: String {
         switch self {
@@ -508,6 +530,7 @@ enum SharedVaultNotice: Equatable {
         case .rotationPending: "Key rotation pending"
         case .trust(let problem, let vault): SharedVaultWording.message(for: problem, vault: vault).title
         case .noPermission: "You no longer have permission to edit this"
+        case .removedByAdmin(let username): "\(username) was removed by the server administrator"
         }
     }
 
@@ -518,6 +541,8 @@ enum SharedVaultNotice: Equatable {
             "Halo will try again the next time this vault opens. Members who were removed are already cut off."
         case .trust(let problem, let vault): SharedVaultWording.message(for: problem, vault: vault).detail
         case .noPermission: "Your change was undone. Ask a Manager if you need to edit here."
+        case .removedByAdmin:
+            "Halo signed the removal for this vault and changed its keys. Ask your server's admin if this is unexpected."
         }
     }
 
@@ -525,6 +550,14 @@ enum SharedVaultNotice: Equatable {
     var isBlocking: Bool {
         if case .trust = self { return true }
         return false
+    }
+
+    /// The person can dismiss it.
+    var isDismissible: Bool {
+        switch self {
+        case .noPermission, .removedByAdmin: true
+        default: false
+        }
     }
 
     var identifier: String {
@@ -535,6 +568,7 @@ enum SharedVaultNotice: Equatable {
         case .trust(.logMismatch, _): "trustLogMismatch"
         case .trust(.keysMismatch, _): "trustKeysMismatch"
         case .noPermission: "noPermission"
+        case .removedByAdmin(let username): "removedByAdmin-\(username)"
         }
     }
 }

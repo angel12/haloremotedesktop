@@ -1059,6 +1059,9 @@ final class AppStore {
         }
         server.onTrustProblem = { [weak self] entry, problem in self?.vault(entry)?.report(problem) }
         server.onRecordForbidden = { [weak self] entry in self?.vault(entry)?.recordForbidden() }
+        server.onMembersRemovedByAdmin = { [weak self] entry, names in
+            self?.vault(entry)?.membersRemovedByAdmin(names)
+        }
         return server
     }
 

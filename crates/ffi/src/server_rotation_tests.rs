@@ -440,6 +440,12 @@ fn a_departed_members_rotation_is_signed_by_a_manager_and_the_member_is_removed(
     let after = server_records(&t);
     assert_eq!(readable_with(&bob_before, &after), 0);
     assert!(t.info().members.iter().all(|m| !m.departed));
+    // The removal was signed on the server's word: the app is told, once.
+    assert_eq!(
+        t.d_ada.listener.admin_removed.lock().unwrap().clone(),
+        [(t.entry.id.clone(), vec!["bob".to_owned()])]
+    );
+    assert!(t.d_bob.listener.admin_removed.lock().unwrap().is_empty());
 }
 
 #[test]

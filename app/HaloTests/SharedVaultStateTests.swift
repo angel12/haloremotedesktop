@@ -16,11 +16,12 @@ final class SharedVaultStateTests: XCTestCase {
 
     // MARK: Bridge
 
-    func testTheBridgeForwardsTheFourSharedVaultCallbacks() {
+    func testTheBridgeForwardsTheFiveSharedVaultCallbacks() {
         let members = expectation(description: "members")
         let rotation = expectation(description: "rotation")
         let trust = expectation(description: "trust")
         let forbidden = expectation(description: "forbidden")
+        let adminRemoved = expectation(description: "admin removed")
         let bridge = ServerBridge(
             keyStore: EphemeralKeyStore(), onStatus: {}, onVaultStatus: { _ in }, onVaultGone: { _ in },
             onMembers: { entry in
@@ -38,12 +39,17 @@ final class SharedVaultStateTests: XCTestCase {
             onForbidden: { entry, record in
                 XCTAssertEqual([entry, record], ["e1", "r1"])
                 forbidden.fulfill()
+            },
+            onAdminRemoved: { entry, names in
+                XCTAssertEqual([entry] + names, ["e1", "bob"])
+                adminRemoved.fulfill()
             })
         bridge.membersChanged(entryId: "e1")
         bridge.rotationProgress(entryId: "e1", done: 2, total: 5)
         bridge.vaultTrustProblem(entryId: "e1", problem: .keyChanged(username: "bob"))
         bridge.recordForbidden(entryId: "e1", recordId: "r1")
-        wait(for: [members, rotation, trust, forbidden], timeout: 5)
+        bridge.membersRemovedByAdmin(entryId: "e1", usernames: ["bob"])
+        wait(for: [members, rotation, trust, forbidden, adminRemoved], timeout: 5)
     }
 
     // MARK: Access
@@ -96,6 +102,20 @@ final class SharedVaultStateTests: XCTestCase {
         XCTAssertFalse(library.canManage)
         XCTAssertTrue(library.deleteCredential(id: id))
         XCTAssertTrue(library.credentials.isEmpty)
+    }
+
+    func testARemovalSignedOnTheAdministratorsWordIsANoticeUntilDismissed() async throws {
+        let vault = try await localVault()
+        vault.membersRemovedByAdmin(["bob", "cy"])
+        vault.membersRemovedByAdmin(["bob"])
+        XCTAssertEqual(vault.sharedNotices, [.removedByAdmin(username: "bob"), .removedByAdmin(username: "cy")])
+        let bob = try XCTUnwrap(vault.sharedNotices.first)
+        XCTAssertEqual(bob.title, "bob was removed by the server administrator")
+        XCTAssertEqual(bob.identifier, "removedByAdmin-bob")
+        XCTAssertTrue(bob.isDismissible)
+        XCTAssertFalse(bob.isBlocking)
+        vault.dismiss(bob)
+        XCTAssertEqual(vault.sharedNotices, [.removedByAdmin(username: "cy")])
     }
 
     func testViewerReorderAndTrashAreRefused() async throws {

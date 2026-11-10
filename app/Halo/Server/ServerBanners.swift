@@ -25,7 +25,7 @@ struct ServerBanners: View {
             .accessibilityIdentifier("serverSignedOut-\(vault.name)")
         }
         ForEach(vault.sharedNotices, id: \.identifier) { notice in
-            SharedVaultNoticeRow(notice: notice) { vault.permissionNotice = false }
+            SharedVaultNoticeRow(notice: notice) { vault.dismiss(notice) }
         }
         if vault.gone {
             VStack(alignment: .leading, spacing: 6) {
@@ -46,7 +46,8 @@ struct ServerBanners: View {
 }
 
 /// One shared-vault banner (server spec §7): rotation progress, a pending rotation, a
-/// blocking trust problem, or a refused edit (the only one the person can dismiss).
+/// blocking trust problem, a refused edit or a removal by the administrator (those two can be
+/// dismissed).
 struct SharedVaultNoticeRow: View {
     let notice: SharedVaultNotice
     let dismiss: () -> Void
@@ -56,7 +57,7 @@ struct SharedVaultNoticeRow: View {
             HStack(alignment: .top) {
                 Label(notice.title, systemImage: symbol)
                     .foregroundStyle(color)
-                if case .noPermission = notice {
+                if notice.isDismissible {
                     Spacer()
                     Button("Dismiss", systemImage: "xmark", action: dismiss)
                         .labelStyle(.iconOnly)
@@ -86,6 +87,7 @@ struct SharedVaultNoticeRow: View {
         case .rotationPending: "clock.badge.exclamationmark"
         case .trust: "exclamationmark.shield"
         case .noPermission: "lock"
+        case .removedByAdmin: "person.crop.circle.badge.minus"
         }
     }
 
@@ -94,6 +96,7 @@ struct SharedVaultNoticeRow: View {
         case .updatingKeys: .secondary
         case .rotationPending, .noPermission: .orange
         case .trust: .red
+        case .removedByAdmin: .secondary
         }
     }
 }

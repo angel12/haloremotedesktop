@@ -330,6 +330,12 @@ pub trait ServerAccountListener: Send + Sync {
     /// put back to the server's (or dropped, when the server never had it):
     /// reload the lists and tell the person their change wasn't kept.
     fn record_forbidden(&self, entry_id: String, record_id: String);
+    /// This device, as a Manager, signed the removal of members a server
+    /// administrator cut off (their usernames), and the rotation that goes
+    /// with it landed. The removal was signed on the server's word alone
+    /// (shared-vault spec §5.4): show a notice for each, such as "bob was
+    /// removed by the server administrator".
+    fn members_removed_by_admin(&self, entry_id: String, usernames: Vec<String>);
 }
 
 // --- errors ----------------------------------------------------------------------

@@ -26,7 +26,8 @@
 //!    request body; envelopes travel base64-encoded).
 //! 3. `commit` with a signed `remove` for every departed member (the server
 //!    names them; never the signer themselves, whatever it says: that claim is
-//!    reported as `LogMismatch`), the `rotate`
+//!    reported as `LogMismatch`; once the commit lands each removal signed on
+//!    the server's word is reported, `members_removed_by_admin`), the `rotate`
 //!    entry (it commits to the new keys and to each Selected member's CKs) and
 //!    a fresh grant for everyone left. The Manager seals nothing to a member
 //!    whose pinned key changed: the rotation then stops with `KeyChanged` until
@@ -640,7 +641,34 @@ impl VaultMembers {
         // Offline, the first request below fails the same way.
         let _ = self.account.pull_vault(&self.core);
         let plan = self.plan(&fresh, &departed)?;
-        self.run(&fresh, &plan)
+        let attempt = self.run(&fresh, &plan)?;
+        if attempt == Attempt::Rotated && !departed.is_empty() {
+            // The server's word removed these members: say so (§5.4).
+            if let Some(l) = self.account.listener() {
+                let names = departed
+                    .iter()
+                    .map(|user| self.departed_name(&listed.members, &fresh, *user))
+                    .collect();
+                l.members_removed_by_admin(self.entry_id.clone(), names);
+            }
+        }
+        Ok(attempt)
+    }
+
+    /// What to call a member an administrator cut off: the server's name for
+    /// them, else the one pinned, else their id.
+    fn departed_name(
+        &self,
+        listed: &[halo_server_api::MemberOut],
+        fresh: &Fresh,
+        user: Uuid,
+    ) -> String {
+        listed
+            .iter()
+            .find(|m| m.user_id == user && !m.username.is_empty())
+            .map(|m| m.username.clone())
+            .or_else(|| fresh.pins.get(user).ok().flatten().and_then(|p| p.username))
+            .unwrap_or_else(|| user.to_string())
     }
 
     fn plan(&self, fresh: &Fresh, departed: &[Uuid]) -> Result<Plan, HaloError> {

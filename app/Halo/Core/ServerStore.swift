@@ -20,13 +20,15 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     private let onRotation: @Sendable (String, UInt32, UInt32) -> Void
     private let onTrustProblem: @Sendable (String, TrustProblem) -> Void
     private let onForbidden: @Sendable (String, String) -> Void
+    private let onAdminRemoved: @Sendable (String, [String]) -> Void
 
     init(keyStore: VaultKeyStore, onStatus: @escaping @Sendable () -> Void,
          onVaultStatus: @escaping @Sendable (String) -> Void, onVaultGone: @escaping @Sendable (String) -> Void,
          onMembers: @escaping @Sendable (String) -> Void = { _ in },
          onRotation: @escaping @Sendable (String, UInt32, UInt32) -> Void = { _, _, _ in },
          onTrustProblem: @escaping @Sendable (String, TrustProblem) -> Void = { _, _ in },
-         onForbidden: @escaping @Sendable (String, String) -> Void = { _, _ in }) {
+         onForbidden: @escaping @Sendable (String, String) -> Void = { _, _ in },
+         onAdminRemoved: @escaping @Sendable (String, [String]) -> Void = { _, _ in }) {
         self.keyStore = keyStore
         self.onStatus = onStatus
         self.onVaultStatus = onVaultStatus
@@ -35,6 +37,7 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
         self.onRotation = onRotation
         self.onTrustProblem = onTrustProblem
         self.onForbidden = onForbidden
+        self.onAdminRemoved = onAdminRemoved
     }
 
     /// True only once stored: Rust keeps the new token unused until then and asks again.
@@ -60,6 +63,7 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     func rotationProgress(entryId: String, done: UInt32, total: UInt32) { onRotation(entryId, done, total) }
     func vaultTrustProblem(entryId: String, problem: TrustProblem) { onTrustProblem(entryId, problem) }
     func recordForbidden(entryId: String, recordId: String) { onForbidden(entryId, recordId) }
+    func membersRemovedByAdmin(entryId: String, usernames: [String]) { onAdminRemoved(entryId, usernames) }
 }
 
 /// One server account (one per server): its sign-in state, its sync status and its
@@ -95,6 +99,8 @@ final class ServerStore: Identifiable {
     @ObservationIgnored var onRotationProgress: ((String, UInt32, UInt32) -> Void)?
     @ObservationIgnored var onTrustProblem: ((String, TrustProblem) -> Void)?
     @ObservationIgnored var onRecordForbidden: ((String) -> Void)?
+    /// This device signed the removal of members a server administrator cut off (usernames).
+    @ObservationIgnored var onMembersRemovedByAdmin: ((String, [String]) -> Void)?
 
     /// Sets the listener first, as `resume` and token rotation need it.
     init(account: ServerAccount, keyStore: VaultKeyStore, passphrases: PassphraseSchedule) {
@@ -117,7 +123,10 @@ final class ServerStore: Identifiable {
             onTrustProblem: { [weak self] entry, problem in
                 Task { @MainActor in self?.onTrustProblem?(entry, problem) }
             },
-            onForbidden: { [weak self] entry, _ in Task { @MainActor in self?.onRecordForbidden?(entry) } }
+            onForbidden: { [weak self] entry, _ in Task { @MainActor in self?.onRecordForbidden?(entry) } },
+            onAdminRemoved: { [weak self] entry, names in
+                Task { @MainActor in self?.onMembersRemovedByAdmin?(entry, names) }
+            }
         )
         self.bridge = bridge
         account.setListener(listener: bridge)

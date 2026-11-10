@@ -214,3 +214,13 @@
 #   deleting a shared credential, which the server allows only with scope .all.
 # - Rust side, no API change: a Viewer's device (or one no longer a member, by its stored log) no longer purges
 #   old Trash or re-frames old-format credentials on unlock, since the server refuses those writes.
+#
+# --- Added by the final-review fixes (finding 5): a removal signed on the administrator's word ---
+# ONE new REQUIRED listener method:
+#   func membersRemovedByAdmin(entryId: String, usernames: [String])
+# - Called on the Manager's device whose rotation signed the `remove` of members a server administrator cut off
+#   (spec 5.4: the server's `admin_removed`), once that rotation's commit landed. usernames are the server's names
+#   for them (else the pinned name, else the user id). Show a dismissible notice per name, e.g. "bob was removed by
+#   the server administrator". Nothing else changes: the removal and rotation already happened.
+# - Implemented by ServerBridge (onAdminRemoved), routed to VaultStore.membersRemovedByAdmin, shown as
+#   SharedVaultNotice.removedByAdmin(username:) (accessibility id "sharedNotice-removedByAdmin-<name>").

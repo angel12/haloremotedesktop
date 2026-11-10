@@ -86,6 +86,8 @@ pub(crate) struct Recorder {
     pub(crate) trust: Mutex<Vec<(String, TrustProblem)>>,
     /// `(entry id, record id)` of each refused change.
     pub(crate) forbidden: Mutex<Vec<(String, String)>>,
+    /// `(entry id, usernames)` of each removal signed on the server's word.
+    pub(crate) admin_removed: Mutex<Vec<(String, Vec<String>)>>,
 }
 
 impl ServerAccountListener for Recorder {
@@ -113,6 +115,12 @@ impl ServerAccountListener for Recorder {
     }
     fn record_forbidden(&self, entry_id: String, record_id: String) {
         self.forbidden.lock().unwrap().push((entry_id, record_id));
+    }
+    fn members_removed_by_admin(&self, entry_id: String, usernames: Vec<String>) {
+        self.admin_removed
+            .lock()
+            .unwrap()
+            .push((entry_id, usernames));
     }
 }
 
