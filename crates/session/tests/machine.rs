@@ -394,6 +394,71 @@ async fn backs_off_then_gives_up_after_five_minutes() {
         .all(|l| l == "connect 80x24 reconnect=true"));
 }
 
+/// Waits out the reconnect that follows a loss and returns its attempt and
+/// delay, once the session is connected again.
+async fn reconnects(h: &SessionHandle) -> (u32, u32) {
+    let SessionEvent::State(SessionState::Reconnecting {
+        attempt,
+        next_retry_secs,
+    }) = next_state(h).await
+    else {
+        panic!("expected Reconnecting");
+    };
+    assert!(matches!(
+        next_state(h).await,
+        SessionEvent::Reconnected { .. }
+    ));
+    assert_eq!(next_state(h).await, connected());
+    (attempt, next_retry_secs)
+}
+
+/// A server that drops every connection right after it is made (Windows on
+/// its lock screen behind MFA) must not be signed in to again and again:
+/// each silent sign-in can be an MFA prompt, and enough of them lock the
+/// account. The backoff keeps growing across such drops, and the second one
+/// in a row ends the session.
+#[tokio::test(start_paused = true)]
+async fn connections_that_keep_dropping_at_once_stop_reconnecting() {
+    let m = manager();
+    let world = World::new(&[Attempt::Ok, Attempt::Ok, Attempt::Ok, Attempt::Ok]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    world.feed(ReadEvent::Lost);
+    assert_eq!(reconnects(&h).await, (1, 1));
+    world.feed(ReadEvent::Lost);
+    assert_eq!(reconnects(&h).await, (2, 2));
+    world.feed(ReadEvent::Lost);
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::Closed(CloseReason::RemoteClosed {
+            exit_status: None,
+            message: Some(
+                "The connection kept dropping right after reconnecting, so Halo stopped trying."
+                    .into()
+            ),
+        })
+    );
+    assert_eq!(world.connects(), 3);
+}
+
+/// A reconnect that stays up a while counts as recovered: the next loss
+/// starts a fresh backoff, however many times that happens.
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_that_stays_up_starts_over_on_the_next_loss() {
+    let m = manager();
+    let world = World::new(&vec![Attempt::Ok; 6]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        world.feed(ReadEvent::Lost);
+        assert_eq!(reconnects(&h).await, (1, 1));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_reconnect_announces_itself() {
     let m = manager();
