@@ -319,6 +319,16 @@ final class LibraryStore {
         credentials = (try? core.credentials()) ?? []
     }
 
+    /// Keeps `credential` for this member only, for one computer. Returns an error message, or nil.
+    func saveForMe(hostId: String, credential: CredentialInput) -> String? {
+        do {
+            try core.saveForMe(hostId: hostId, credential: credential)
+            return nil
+        } catch {
+            return presentableMessage(error)
+        }
+    }
+
     func createCredential(_ input: CredentialInput) -> Bool {
         credentialCommand { try core.createCredential(input: input) }
     }

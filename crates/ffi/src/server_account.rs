@@ -46,6 +46,7 @@ use crate::registry::{VaultEntry, VaultRegistry};
 use crate::server_rotation::{Follow, TrustProblem};
 use crate::server_trust::{new_server_vault, refuses_vault, Fetched, StoredTrust, TrustCache};
 use crate::server_vault::{EngineHooks, ServerEngine};
+use crate::KeyTrust;
 
 /// The server-side record of `keys`' public halves, wrapped by placeholders:
 /// enough for the server to accept their genesis and list them.
@@ -273,6 +274,21 @@ pub struct ServerVaultInfo {
     pub created_at: i64,
     /// The registry entry syncing it on this device, if any.
     pub entry_id: Option<String>,
+    /// For a vault not on this device that someone shared with this user: the
+    /// username of the member who added them (the signer of their newest `add`
+    /// or `change` entry), else the vault's creator; the name this device pinned
+    /// for them if it has one, else the server's. Display data read from the
+    /// server's member list and unverified log; nothing is trusted until the
+    /// vault is added, which verifies the log and pins keys. `None` for the
+    /// user's own vaults, vaults already here, and when the server won't say.
+    pub shared_by: Option<String>,
+    /// The sharer's user id, when `shared_by` is set.
+    pub shared_by_id: Option<String>,
+    /// `Some(KeyChanged)` when this device pinned that person's keys and the pin shows a
+    /// change: a warning is safe to show on unverified data. `None` otherwise, including
+    /// for a person pinned and verified: the vault's log has not been checked yet, so no
+    /// trust badge may show until it is added.
+    pub shared_by_trust: Option<KeyTrust>,
 }
 
 /// An invite link's details (`GET /invite/{token}`).
@@ -1204,12 +1220,21 @@ impl ServerAccount {
             .shared
             .call(|api, access| async move { api.vaults(&access).await })?;
         let registry = self.shared.registry()?;
+        let me = self.shared.user_id();
         let mut out = Vec::new();
         for v in list.vaults {
+            let entry_id = registry.entry_for_vault(v.id)?.map(|e| e.id);
+            let sharer = match entry_id {
+                None if v.owner_id != me => self.sharer_of(v.id, v.owner_id, me),
+                _ => None,
+            };
             out.push(ServerVaultInfo {
                 vault_id: v.id.to_string(),
                 created_at: v.created_at,
-                entry_id: registry.entry_for_vault(v.id)?.map(|e| e.id),
+                entry_id,
+                shared_by: sharer.as_ref().map(|s| s.0.clone()),
+                shared_by_id: sharer.as_ref().map(|s| s.1.to_string()),
+                shared_by_trust: sharer.and_then(|s| s.2),
             });
         }
         Ok(out)

@@ -286,3 +286,94 @@ final class UserSearchModel {
         searching = false
     }
 }
+
+/// "Shared by *name*" in "Vault from *host*…". It rests on the server's unverified data, so the
+/// only badge it can carry is the warning "Key changed"; "Verified" and "New" wait until the
+/// vault is added and its log checked.
+struct SharerSummary: Equatable {
+    let name: String
+    /// `.keyChanged` or nil.
+    let badge: MemberPresentation.Badge?
+
+    var line: String { "Shared by \(name)" }
+
+    /// Nil for a vault the person made, or already has on this device.
+    init?(_ info: ServerVaultInfo) {
+        guard let name = info.sharedBy, !name.isEmpty else { return nil }
+        self.name = name
+        badge = info.sharedByTrust == .keyChanged ? .keyChanged : nil
+    }
+}
+
+/// A credential's "Shared with" (Managers, server spec §7): the members who hold it by scope
+/// All, and the Selected members the Manager can tick.
+@MainActor
+@Observable
+final class CredentialSharingModel {
+    private(set) var loaded = false
+    private(set) var saving = false
+    var error: String?
+    /// Members with scope All (they hold every credential; never changed here).
+    private(set) var allAccess: [MemberInfo] = []
+    /// Members with scope Selected (the ones this screen can share with or take away from).
+    private(set) var selectable: [MemberInfo] = []
+    /// Their ids ticked now.
+    var shared: Set<String> = []
+    @ObservationIgnored private var original: Set<String> = []
+    @ObservationIgnored let members: any VaultMembersProtocol
+    @ObservationIgnored let credentialId: String
+
+    init(members: any VaultMembersProtocol, credentialId: String) {
+        self.members = members
+        self.credentialId = credentialId
+    }
+
+    /// Un-sharing is a narrowing: the vault's keys rotate afterwards.
+    var narrows: Bool { !original.subtracting(shared).isEmpty }
+    var changed: Bool { shared != original }
+
+    /// "All-access members", then the Selected members holding it, by name.
+    var summary: String { Self.summary(allAccess: allAccess, sharedWith: selectable.filter { shared.contains($0.userId) }) }
+
+    static func summary(allAccess: [MemberInfo], sharedWith: [MemberInfo]) -> String {
+        var parts: [String] = []
+        if !allAccess.isEmpty { parts.append("All-access members") }
+        parts += sharedWith.map(\.username)
+        return parts.isEmpty ? "No one" : parts.joined(separator: ", ")
+    }
+
+    func load() async {
+        let (members, id) = (members, credentialId)
+        do {
+            let (info, holders) = try await Task.detached {
+                (try members.list(), try members.credentialSharing(credentialId: id))
+            }.value
+            let live = info.members.filter { !$0.departed }
+            allAccess = live.filter { $0.scope == .all }
+            selectable = live.filter { if case .selected = $0.scope { true } else { false } }
+            let held = Set(holders)
+            shared = Set(selectable.map(\.userId)).intersection(held)
+            original = shared
+            error = nil
+        } catch {
+            self.error = presentableMessage(error)
+        }
+        loaded = true
+    }
+
+    /// Posts one change per member affected. True when it went through.
+    func save() async -> Bool {
+        let (members, id, ids) = (members, credentialId, shared.sorted())
+        saving = true
+        defer { saving = false }
+        do {
+            try await Task.detached { try members.setCredentialSharing(credentialId: id, userIds: ids) }.value
+            original = shared
+            error = nil
+            return true
+        } catch {
+            self.error = presentableMessage(error)
+            return false
+        }
+    }
+}

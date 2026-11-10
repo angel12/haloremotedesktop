@@ -183,3 +183,24 @@
 10711: public enum MemberRole: Equatable, Hashable { case viewer; case editor; case manager }
 12517: public enum TrustProblem: Equatable, Hashable { case keyChanged(username: String); case logMismatch;
           case keysMismatch }
+#
+# --- Added by P4 task 4: "Shared by" in "Vault from <host>..." ---
+# ServerVaultInfo (record; three optional fields appended; Swift memberwise init gains them, in this order):
+#   public struct ServerVaultInfo: Equatable, Hashable {
+#       vaultId: String; createdAt: Int64; entryId: String?;
+#       sharedBy: String?; sharedById: String?; sharedByTrust: KeyTrust? }
+# - Set by ServerAccount.listVaults() only for a vault that is NOT on this device (entryId == nil) and that the user
+#   did not create. sharedBy is the username of the signer of the user's newest `add` or `change` entry in the
+#   (unverified) membership log, else the vault's creator; the name is the pinned one, else the one from
+#   GET /vaults/{v}/members. All three are nil for the user's own vaults, vaults already here, and when the
+#   server can't say (best effort; listVaults still succeeds). No server or wire change: it reads the two existing
+#   GET endpoints (members and log) that any member may call.
+# - Display data only; nothing is trusted until attachVault verifies the log and pins keys. sharedBy is the name this
+#   device pinned for that person if it has one, else the server's. sharedByTrust is .keyChanged ONLY when this
+#   device pinned that person's keys and the pin shows a change (a warning is safe to show on unverified data);
+#   it is nil otherwise, including for a person pinned and verified: the app must not show Verified or New before
+#   the vault is added. attachVault itself throws .keyChanged for a changed key.
+# - If the log can't be fetched the creator is named; if the entries don't decode, or the member list can't be
+#   fetched, all three fields are nil.
+# - Cost: two extra requests per not-yet-added shared vault, each time the list is loaded. Call it from a
+#   background task, as before.

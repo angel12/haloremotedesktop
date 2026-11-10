@@ -20,6 +20,8 @@ final class SessionTab: Identifiable {
             graphics?.live = phase == .connected
             // Starting lasts until the guest's console connects, or the start fails.
             if phase.isLive == false || phase == .connected || phase == .guestOff { starting = false }
+            if phase == .connected { commitSaveForMe() }
+            if phase.isLive == false { pendingSaveForMe = nil }
         }
     }
     /// Proxmox: Start was pressed on the off screen; the overlay says "Starting…".
@@ -93,6 +95,12 @@ final class SessionTab: Identifiable {
     @ObservationIgnored var onBell: (() -> Void)?
     /// Whether the tab is the one on screen (iOS takes the remote's clipboard only then).
     @ObservationIgnored var isFront: () -> Bool = { true }
+    /// The vault's role for this member (nil: not a shared vault). Read when a prompt shows.
+    @ObservationIgnored var accessProvider: () -> VaultAccess? = { nil }
+    /// Keeps a sign-in for this computer for this member only (`saveForMe`); returns an error message.
+    @ObservationIgnored var saveForMeHandler: ((CredentialInput) -> String?)?
+    /// A sign-in the person asked to keep with Save for me, saved once the connection succeeds.
+    @ObservationIgnored private var pendingSaveForMe: CredentialInput?
 
     var title: String { "\(hostName) · \(protocolTitle)" }
 
@@ -265,6 +273,7 @@ final class SessionTab: Identifiable {
         case .trustPrompt(let id, let host, let port, let keyType, let fingerprint, let kind):
             prompt = .trust(promptId: id, host: host, port: port, keyType: keyType, fingerprint: fingerprint, kind: kind)
         case .credentialPrompt(let id, let kind, let reason, let canSave, let savingReplaces, let message):
+            pendingSaveForMe = nil
             prompt = .credential(promptId: id, kind: kind, reason: reason, canSave: canSave,
                                  savingReplaces: savingReplaces, message: message)
         case .kbdInteractivePrompt(let id, let name, let instructions, let prompts):
@@ -321,10 +330,19 @@ final class SessionTab: Identifiable {
     }
 
     /// `nil` cancels, which ends the connection attempt.
-    func answerCredential(_ answer: CredentialAnswer?) {
+    /// With `saveForMe`, the sign-in is also kept for this member after the connection works.
+    func answerCredential(_ answer: CredentialAnswer?, saveForMe: CredentialInput? = nil) {
         guard case .credential(let id, _, _, _, _, _)? = prompt else { return }
         prompt = nil
+        pendingSaveForMe = answer == nil ? nil : saveForMe
         session?.answerCredential(promptId: id, answer: answer)
+    }
+
+    /// Save for me, once the sign-in worked: a failed or rejected attempt keeps nothing.
+    private func commitSaveForMe() {
+        guard let input = pendingSaveForMe else { return }
+        pendingSaveForMe = nil
+        if let message = saveForMeHandler?(input) { notice = message }
     }
 
     func answerKbd(_ answers: [String]?) {

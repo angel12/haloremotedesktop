@@ -196,7 +196,7 @@ pub(crate) fn public_of(keys: &PublicKeys) -> UserPublicKeys {
     }
 }
 
-fn trust_of(pin: Option<&Pin>) -> KeyTrust {
+pub(crate) fn trust_of(pin: Option<&Pin>) -> KeyTrust {
     match pin {
         Some(p) if p.changed.is_some() => KeyTrust::KeyChanged,
         Some(p) if p.verified => KeyTrust::Verified,

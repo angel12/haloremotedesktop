@@ -20,7 +20,11 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
 
     func add(userId: String, role: MemberRole, scope: CredentialScope) throws { try record("add \(userId) \(role) \(scope)") }
     func change(userId: String, role: MemberRole, scope: CredentialScope) throws { try record("change \(userId) \(role) \(scope)") }
-    func credentialSharing(credentialId: String) throws -> [String] { [] }
+    var holders: [String] = []
+    func credentialSharing(credentialId: String) throws -> [String] {
+        try record("sharing \(credentialId)")
+        return holders
+    }
     func credentials() throws -> [CredentialChoice] { [CredentialChoice(id: "c1", name: "Root")] }
     func leave() throws { try record("leave") }
     func list() throws -> MembersInfo { try record("list"); return info }
@@ -31,7 +35,9 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
         lock.withLock { _queries.append(query) }
         return candidates.filter { $0.username.hasPrefix(query) }
     }
-    func setCredentialSharing(credentialId: String, userIds: [String]) throws {}
+    func setCredentialSharing(credentialId: String, userIds: [String]) throws {
+        try record("share \(credentialId) \(userIds)")
+    }
     var qrMatches = true
     func verifyQr(payload: String) throws -> Bool {
         try record("verifyQr \(payload)")

@@ -106,6 +106,9 @@ struct CredentialEditor: View {
                     PublicKeySection(credentialId: existing.id)
                 }
                 if let existing {
+                    CredentialSharedWithSection(credentialId: existing.id)
+                }
+                if let existing {
                     Section("Used by") {
                         let users = library.credentialUsage(existing.id)
                         if users.isEmpty {

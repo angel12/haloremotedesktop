@@ -76,6 +76,7 @@ use uuid::Uuid;
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::HaloCore;
 use crate::server_account::{from_client, ServerAccount};
+use crate::KeyTrust;
 
 /// Meta key: the verified log, each entry as `len (u32 BE) ‖ bytes`.
 pub(crate) const META_SERVER_LOG: &str = "server_log";
@@ -756,14 +757,75 @@ pub(crate) struct Fetched {
     pub cache: TrustCache,
 }
 
-fn decode_entries(blobs: Vec<Blob>) -> Result<Vec<LogEntry>, HaloError> {
+pub(crate) fn decode_entries(blobs: Vec<Blob>) -> Result<Vec<LogEntry>, HaloError> {
     blobs
         .into_iter()
         .map(|b| LogEntry::from_bytes(b.as_bytes()).map_err(log_error))
         .collect()
 }
 
+/// Who signed the newest `add` or `change` of `me` in a vault's log, for "Shared by":
+/// `log` is the unverified entries, or `None` when they couldn't be fetched (then the
+/// vault's creator, the one name the server's summary gives). Entries that don't decode
+/// say nothing (`None`), and a log without an entry for `me` falls back to the creator.
+pub(crate) fn pick_sharer(me: Uuid, owner: Uuid, log: Option<Vec<Blob>>) -> Option<Uuid> {
+    use halo_vault_log::EntryBody;
+    let Some(blobs) = log else {
+        return Some(owner);
+    };
+    let entries = decode_entries(blobs).ok()?;
+    Some(
+        entries
+            .iter()
+            .rev()
+            .find(|e| {
+                matches!(e.body(),
+                    EntryBody::Add { user, .. } | EntryBody::Change { user, .. } if *user == me)
+            })
+            .map_or(owner, |e| e.signer()),
+    )
+}
+
 impl ServerAccount {
+    /// Who shared `vault` with `me`, for the "Vault from <host>" list, from the server's
+    /// member list and unverified log: `(name, user id, trust)`. Display data only, so the
+    /// trust is `Some(KeyChanged)` when this device's pin of that person shows a change and
+    /// `None` otherwise: nothing may look verified before the vault's log has been checked.
+    /// A name this device pinned wins over the server's. Best effort: any failure is `None`.
+    pub(crate) fn sharer_of(
+        &self,
+        vault: Uuid,
+        owner: Uuid,
+        me: Uuid,
+    ) -> Option<(String, Uuid, Option<KeyTrust>)> {
+        let members = self
+            .call(|api, access| async move { api.members(&access, vault).await })
+            .ok()?;
+        let log = self
+            .call(|api, access| async move { api.log(&access, vault, None).await })
+            .ok()
+            .map(|log| log.entries);
+        let signer = pick_sharer(me, owner, log)?;
+        let pin = self.pins().ok()?.get(signer).ok()?;
+        let name = pin
+            .as_ref()
+            .and_then(|p| p.username.clone())
+            .filter(|n| !n.is_empty())
+            .or_else(|| {
+                members
+                    .members
+                    .iter()
+                    .find(|m| m.user_id == signer)
+                    .map(|m| m.username.clone())
+                    .filter(|n| !n.is_empty())
+            })?;
+        let trust = match crate::server_members::trust_of(pin.as_ref()) {
+            KeyTrust::KeyChanged => Some(KeyTrust::KeyChanged),
+            KeyTrust::New | KeyTrust::Verified => None,
+        };
+        Some((name, signer, trust))
+    }
+
     pub(crate) fn pins(&self) -> Result<PinStore, HaloError> {
         Ok(PinStore::new(self.registry()?.root(), &self.account_id()))
     }

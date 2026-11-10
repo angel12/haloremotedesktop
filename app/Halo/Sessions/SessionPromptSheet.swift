@@ -252,6 +252,10 @@ struct CredentialPromptView: View {
     @State private var username = ""
     @State private var secret = ""
     @State private var save = false
+    @State private var saveForMe = false
+
+    private var access: VaultAccess? { tab.accessProvider() }
+    private var offersSaveForMe: Bool { SaveForMe.isOffered(access: access, kind: kind) }
 
     private var isPassphrase: Bool {
         if case .keyPassphrase = kind { return true }
@@ -329,8 +333,11 @@ struct CredentialPromptView: View {
                     SecureField("Secret", text: $secret)
                         .accessibilityIdentifier("promptSecret")
                 }
-                if canSave {
+                if SaveForMe.offersSaveToComputer(canSave: canSave, access: access) {
                     Toggle(saveLabel, isOn: $save).accessibilityIdentifier("promptSave")
+                }
+                if offersSaveForMe {
+                    Toggle("Save for me", isOn: $saveForMe).accessibilityIdentifier("promptSaveForMe")
                 }
             }
             if isToken {
@@ -380,8 +387,11 @@ struct CredentialPromptView: View {
         guard canConnect else { return }
         let answer = CredentialAnswer(username: normalizedUsername,
                                       secret: secret, save: save)
+        let mine = offersSaveForMe && saveForMe
+            ? SaveForMe.input(hostName: tab.hostName, kind: kind, username: normalizedUsername, secret: secret)
+            : nil
         secret = ""
-        tab.answerCredential(answer)
+        tab.answerCredential(answer, saveForMe: mine)
     }
 }
 

@@ -675,3 +675,136 @@ fn a_widening_seen_first_by_list_pulls_the_hidden_credential() {
     });
     assert_eq!(cy_core.status().unwrap().unreadable, 0);
 }
+
+#[test]
+fn the_vault_list_says_who_shared_a_vault_and_what_is_known_of_them() {
+    let t = trio();
+    let ada_id = Trio::id(&t.ada);
+    // Nothing shared yet: bob sees no vaults, and ada's own vault names no sharer.
+    t.bob.unlock_key_pair("pw".into()).unwrap();
+    assert!(t.bob.list_vaults().unwrap().is_empty());
+    let own = t.ada.list_vaults().unwrap();
+    assert_eq!(own.len(), 1);
+    assert_eq!(
+        (
+            own[0].shared_by.clone(),
+            own[0].shared_by_id.clone(),
+            own[0].shared_by_trust
+        ),
+        (None, None, None)
+    );
+
+    t.add(&t.bob, MemberRole::Viewer, CredentialScope::None)
+        .unwrap();
+    let listed = t.bob.list_vaults().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].entry_id, None);
+    assert_eq!(listed[0].shared_by.as_deref(), Some("ada"));
+    assert_eq!(listed[0].shared_by_id.as_deref(), Some(ada_id.as_str()));
+    assert_eq!(
+        listed[0].shared_by_trust, None,
+        "nothing looks verified before the vault is added"
+    );
+
+    // Once the vault is on this device it isn't "shared" any more in the list.
+    t.bob.attach_vault(t.entry.id.clone()).unwrap();
+    let after = t.bob.list_vaults().unwrap();
+    assert!(after[0].entry_id.is_some());
+    assert_eq!(after[0].shared_by, None);
+}
+
+#[test]
+fn the_sharer_is_whoever_signed_my_add_not_always_the_creator() {
+    let t = trio();
+    t.add(&t.bob, MemberRole::Manager, all()).unwrap();
+    let bob_entry = t.bob.attach_vault(t.entry.id.clone()).unwrap();
+    let bob_m = t.bob.vault_members(bob_entry.id).unwrap();
+    bob_m.search_users("cy".into()).unwrap();
+    bob_m
+        .add(Trio::id(&t.cy), MemberRole::Viewer, CredentialScope::None)
+        .unwrap();
+    t.cy.unlock_key_pair("pw".into()).unwrap();
+    let listed = t.cy.list_vaults().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].shared_by.as_deref(), Some("bob"));
+    assert_eq!(
+        listed[0].shared_by_id.as_deref(),
+        Some(Trio::id(&t.bob).as_str())
+    );
+}
+
+fn fake_keys(byte: u8) -> halo_vault_log::PublicKeys {
+    halo_vault_log::PublicKeys {
+        x25519: [byte; 32],
+        ed25519: [byte.wrapping_add(1); 32],
+    }
+}
+
+fn pin_ada_as(t: &Trio, name: &str, keys: halo_vault_log::PublicKeys) {
+    let mut seen = BTreeMap::new();
+    seen.insert(t.ada.user_id(), keys);
+    let mut names = HashMap::new();
+    names.insert(t.ada.user_id(), name.to_owned());
+    t.bob.pins().unwrap().observe_all(&seen, &names).unwrap();
+}
+
+#[test]
+fn a_verified_sharer_shows_no_trust_before_the_vault_is_added() {
+    let t = trio();
+    t.add(&t.bob, MemberRole::Viewer, CredentialScope::None)
+        .unwrap();
+    t.bob.unlock_key_pair("pw".into()).unwrap();
+    pin_ada_as(&t, "ada-as-pinned", fake_keys(1));
+    t.bob
+        .pins()
+        .unwrap()
+        .set_verified(t.ada.user_id(), true)
+        .unwrap();
+    let listed = t.bob.list_vaults().unwrap();
+    assert_eq!(
+        listed[0].shared_by.as_deref(),
+        Some("ada-as-pinned"),
+        "the pinned name wins over the server's"
+    );
+    assert_eq!(
+        listed[0].shared_by_trust, None,
+        "verified is never shown here"
+    );
+}
+
+#[test]
+fn a_changed_pin_of_the_sharer_is_a_key_changed_warning() {
+    let t = trio();
+    t.add(&t.bob, MemberRole::Viewer, CredentialScope::None)
+        .unwrap();
+    t.bob.unlock_key_pair("pw".into()).unwrap();
+    pin_ada_as(&t, "ada", fake_keys(1));
+    pin_ada_as(&t, "ada", fake_keys(7));
+    let listed = t.bob.list_vaults().unwrap();
+    assert_eq!(listed[0].shared_by.as_deref(), Some("ada"));
+    assert_eq!(listed[0].shared_by_trust, Some(KeyTrust::KeyChanged));
+}
+
+#[test]
+fn the_sharer_falls_back_to_the_creator_without_a_log_and_to_nobody_on_a_bad_one() {
+    use crate::server_trust::pick_sharer;
+    use halo_server_api::Blob;
+    let t = trio();
+    t.add(&t.bob, MemberRole::Viewer, CredentialScope::None)
+        .unwrap();
+    let (ada, bob) = (t.ada.user_id(), t.bob.user_id());
+    let vault: Uuid = t.entry.id.parse().unwrap();
+    let log = t
+        .bob
+        .call(|api, access| async move { api.log(&access, vault, None).await })
+        .unwrap()
+        .entries;
+    assert_eq!(pick_sharer(bob, ada, Some(log.clone())), Some(ada));
+    // The creator signed the genesis only, so a user without an entry falls back to them too.
+    let cy = t.cy.user_id();
+    assert_eq!(pick_sharer(cy, ada, Some(log)), Some(ada));
+    // The log couldn't be fetched: the creator, from the vault summary.
+    assert_eq!(pick_sharer(bob, ada, None), Some(ada));
+    // Bytes that aren't entries say nothing.
+    assert_eq!(pick_sharer(bob, ada, Some(vec![Blob(vec![1, 2, 3])])), None);
+}

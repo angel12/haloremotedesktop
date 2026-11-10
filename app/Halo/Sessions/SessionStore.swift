@@ -257,6 +257,8 @@ final class SessionStore {
         if endpoint.protocol == .proxmox {
             tab.guest = library?.proxmoxGuest(host: hostId, endpoint: endpoint.id)
         }
+        tab.accessProvider = { [weak library] in library?.access }
+        tab.saveForMeHandler = { [weak library] input in library?.saveForMe(hostId: hostId, credential: input) }
         tab.onBell = { [weak self, weak tab] in
             guard let self, let tab, tab.id != self.selectedId else { return }
             tab.bell = true

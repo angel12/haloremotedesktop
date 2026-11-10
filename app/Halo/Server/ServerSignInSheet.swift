@@ -491,6 +491,19 @@ struct ServerVaultRow: View {
                 Text("Created \(Date(timeIntervalSince1970: TimeInterval(info.createdAt)).formatted(date: .abbreviated, time: .omitted))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let sharer = SharerSummary(info) {
+                    HStack(spacing: 6) {
+                        Text(sharer.line).font(.caption)
+                        if let badge = sharer.badge {
+                            Text(badge.title)
+                                .font(.caption2)
+                                .foregroundStyle(badge.isWarning ? Color.red : Color.secondary)
+                                .accessibilityIdentifier("sharerTrust-\(Self.shortId(info.vaultId))")
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("sharedBy-\(Self.shortId(info.vaultId))")
+                }
             }
             Spacer()
             if info.entryId != nil {
