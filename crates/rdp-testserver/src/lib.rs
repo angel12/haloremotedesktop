@@ -64,6 +64,9 @@ pub struct TestRdpConfig {
     /// The desktop size when a client asks for none it can have.
     pub width: u16,
     pub height: u16,
+    /// Prints a line to stderr when each connection opens and ends, with how
+    /// it ended, so a UI test that loses its session can tell who hung up.
+    pub trace: bool,
 }
 
 impl Default for TestRdpConfig {
@@ -73,6 +76,7 @@ impl Default for TestRdpConfig {
             codec: Codec::Bitmap,
             width: 1024,
             height: 768,
+            trace: false,
         }
     }
 }
@@ -353,6 +357,13 @@ async fn close_gently(tcp: &mut tokio::net::TcpStream) {
     .await;
 }
 
+/// Seconds since the first server started, for trace lines.
+fn since_start() -> String {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    format!("[{:9.3}]", start.elapsed().as_secs_f64())
+}
+
 /// The server's thread: accepts connections and obeys `commands`.
 fn serve(
     listener: std::net::TcpListener,
@@ -365,6 +376,7 @@ fn serve(
     else {
         return;
     };
+    let _ = since_start();
     let local = LocalSet::new();
     let sessions: Sessions = Rc::new(RefCell::new(Vec::new()));
     local.block_on(&rt, async move {
@@ -374,13 +386,27 @@ fn serve(
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    let Ok((mut tcp, _)) = accepted else { continue };
+                    let Ok((mut tcp, peer)) = accepted else { continue };
                     let _ = tcp.set_nodelay(true);
                     let Some(mut server) = build_server(&shared) else { continue };
-                    lock(&shared.log).connections += 1;
+                    let id = {
+                        let mut log = lock(&shared.log);
+                        log.connections += 1;
+                        log.connections
+                    };
+                    let trace = shared.config.trace;
+                    if trace {
+                        eprintln!("{} connection {id} opened from {peer}", since_start());
+                    }
                     let events = server.event_sender().clone();
                     let task = tokio::task::spawn_local(async move {
-                        let _ = server.run_connection(&mut tcp).await;
+                        let result = server.run_connection(&mut tcp).await;
+                        if trace {
+                            match &result {
+                                Ok(()) => eprintln!("{} connection {id} ended", since_start()),
+                                Err(e) => eprintln!("{} connection {id} failed: {e:#}", since_start()),
+                            }
+                        }
                         close_gently(&mut tcp).await;
                     });
                     sessions.borrow_mut().push(Session { abort: task.abort_handle(), events });

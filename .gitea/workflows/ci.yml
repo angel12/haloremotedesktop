@@ -259,20 +259,25 @@ jobs:
         # The app's own log (subsystem com.spencermcguire.halord: session states, reconnects,
         # closes) is streamed from each simulator as it boots into build/sim-<udid>.log, kept
         # with the artifact on failure. The clones are deleted when testing ends, taking their
-        # logs with them, so it can't be read afterwards.
+        # logs with them, so it can't be read afterwards. They live in Xcode's own device set
+        # (`--set testing`), which a plain `simctl list` doesn't show.
         timeout-minutes: 25
         run: |
           (
             seen=" "
             while true; do
-              for udid in $(xcrun simctl list devices booted -j | python3 -c '
+              for set in default testing; do
+                if [ "$set" = default ]; then sim=(xcrun simctl); else sim=(xcrun simctl --set testing); fi
+                for udid in $("${sim[@]}" list devices booted -j 2>/dev/null | python3 -c '
           import json, sys
           for devs in json.load(sys.stdin)["devices"].values():
               for d in devs: print(d["udid"])'); do
-                case "$seen" in *" $udid "*) continue ;; esac
-                seen="$seen$udid "
-                xcrun simctl spawn "$udid" log stream --style compact --level debug \
-                  --predicate 'subsystem == "com.spencermcguire.halord"' > "build/sim-$udid.log" 2>&1 &
+                  case "$seen" in *" $udid "*) continue ;; esac
+                  seen="$seen$udid "
+                  echo "streaming Halo's log from $set simulator $udid"
+                  "${sim[@]}" spawn "$udid" log stream --style compact --level debug \
+                    --predicate 'subsystem == "com.spencermcguire.halord"' > "build/sim-$udid.log" 2>&1 &
+                done
               done
               sleep 2
             done
