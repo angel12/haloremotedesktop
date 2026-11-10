@@ -268,7 +268,7 @@ In addition to the slice 2 table:
 | Web admin | Snapshot tests of the vault members page and user page; Remove with and without CSRF; last-Manager refusal; user deletion rules |
 | `test-halo-server` | Seeds `ada`, `bea` and `cy` with fixed public passwords and the shared TOTP secret (the code port serves all three) |
 | App UI tests | `ada` shares a vault with `bea` as Viewer with None; `bea` signs in, sees the vault, can't edit, and uses Save for me when connecting; `ada` removes `bea`, whose vault shows "Access removed" |
-| Manual | QR verification between a Mac and an iPhone; a rotation while a member is offline, who then catches up |
+| Manual | §11 |
 
 ## 10. Plans
 
@@ -280,3 +280,57 @@ In addition to the slice 2 table:
 | **P4: app** | Members sheet, Add Member, Verify, credential sharing, View only, banners, UI tests | P3 |
 
 P2 and P3 can run in parallel (P3's end-to-end tests need P2's server before they finish).
+
+## 11. Manual checklist
+
+Run once before release, with a real server, a Mac and an iPhone, and two users who each have a key pair:
+
+- **QR verification:** in a shared vault on the Mac, open Members…, choose Verify… on the other user, and on the iPhone (signed in as that user) open Verify… on the Mac's user. Scan Their Code on the iPhone reads the Mac's code: both sides' digits match what the other shows, the scan shows Verified, and the badge turns Verified on the iPhone. Scan a code shown for a third user: "That code belongs to someone else", nothing is marked. Deny camera access in Settings: the sheet says camera access is off and offers the digits instead. On the Mac, Mark as Verified after reading the digits aloud.
+- **A rotation while a member is offline:** put the iPhone (an Editor with scope Selected) in Airplane Mode with an unsent edit to a computer. On the Mac, remove a third member: the banner shows "Updating keys for *vault*…" with progress, then clears. Bring the iPhone back: it verifies the new log, moves to the new keys, sends its edit, and the Mac shows it. The removed member's device shows "Access removed" and offers an export.
+- **Save for me offline:** as a Viewer with scope None, connect to a computer, turn on Save for me and connect. Turn on Airplane Mode, relaunch, unlock: My saved sign-ins still lists it, and connecting on a local network uses it without a prompt.
+- **A lying server** isn't checked by hand: `crates/ffi/src/server_lying_tests.rs` swaps a grant's sealed VK, injects an `add` signed by a non-Manager or with a forged key, drops a `remove` and replaces public keys against the in-process server, and each is refused; `server_trust_tests.rs` covers rollbacks and forks.
+
+## 12. Changes made while planning and building P1–P4
+
+Decision made after the P3 review:
+
+- **The Personal Key is derived on each device** (§3.1). Earlier drafts had the server store a sealed Personal Key per member, which let a lying server choose a key it knew. Nothing about the Personal Key reaches the server now, and Save for me works offline.
+
+Plan P1 (log and keys):
+
+- **An empty Selected scope changing to None isn't narrowing;** both cover no credentials, so no rotation is due.
+- **A signer who isn't a member is `NotAuthorized`,** the same as a member who isn't a Manager.
+- **Replay doesn't judge narrowing,** and the log checks commitment ids, not values: the server and the app decide rotations with `Scope::narrowed_by`, and each member's app checks commitment values against the keys it unseals.
+- **`Fingerprint::parse_qr` is strict:** exactly what `qr_payload` produces.
+
+Plan P2 (server):
+
+- **A push is never refused whole for a role:** each record answers `ok`, `conflict`, `stale_key` or a new per-record `forbidden`. A conflict on a record the caller can't read answers `forbidden`, so the server copy never leaks.
+- **Error codes the spec left open:** `forbidden`, `not_a_member`, `bad_request`, `log_invalid` (also a full log: 10,000 entries or 64 MiB), `log_conflict` with the head as `log_head`, `changed_since_stage` with `ids`, `not_found` for non-members on the rotation endpoints, and 503 `unavailable` for a busy database.
+- **Record types:** `vault_settings` and `vault_header` are Manager only, as is changing a live record's type; a tombstone keeps its type, and no row turns into or out of an overlay.
+- **`/changes` scans up to 5,000 rows a page;** hidden rows still advance the cursor, so a page may be empty with `more: true`.
+- **Rotation:** any Manager may stage, commit or abandon an open rotation, and the commit's entries must be signed by the committer. A commit may combine `change` entries with the `rotate` (how §6.3 moves a legacy vault in one step). Staging accepts only live non-overlay ids, and is capped at max(256 MiB, 2× the vault's live envelope bytes). The one-hour abandonment counts from the last successful request.
+- **Departed members** are any log member without a live grant: an admin removal or a deleted user. A rotation commit must remove every one of them.
+- **`rotation_due` and `admin_removed_at` are timestamps,** for the web admin's "pending since". The web admin refuses to remove a vault's only member.
+- **`test-halo-server`:** `bea` and `cy` have key pairs under `halo-test-passphrase`; `ada` has none. The code port serves a code later than any user's last, so three sign-ins in a row take about a minute.
+
+Plan P3 (client):
+
+- **A rollback or fork refuses the vault** rather than opening it read-only.
+- **Role and scope come from the replayed log,** not the grant or `GET /members`.
+- **A changed key blocks a vault only if that user signed an entry;** otherwise the member shows Key changed.
+- **A legacy vault's genesis is signed only for a key the device can check:** a device attaching a legacy vault for the first time refuses until the owner opens it on a device that has it.
+- **Backups of a server vault re-frame credentials under the derived CAK** so the Local copy can read them.
+- **§6.3 runs synchronously** before the add or change that needs it; rotations after a removal or narrowing run in the background. Staging batches are 200 records or 8 MiB.
+- **Fresh credential keys** go to every credential someone who lost access could read since the last rotate, from the log, so a member added and removed in between counts.
+- **A forbidden push** drops the local change (or the record, if the server never had it), re-pulls, and tells the app.
+- **`ServerAccountListener` gains four required methods:** `members_changed`, `rotation_progress`, `vault_trust_problem` and `record_forbidden`.
+
+Plan P4 (app):
+
+- **"Shared by"** in "Vault from *host*…" is the signer of the user's newest `add` or `change`, read before the log is verified. It is display data only: it never shows Verified (a pinned sharer's own username is used), only a Key changed warning, and attaching verifies everything. Listing costs two extra requests per shared vault not yet added.
+- **Save for me** is offered to members whose scope isn't All, on username-and-password and API-token prompts, and saves only after the connection succeeds. Viewers aren't offered Save to this computer.
+- **A scanned code is checked against the person being verified** before it reaches the core.
+- **Members… is also in Settings,** because the vault header's menu can't be reached on iPhone.
+- **"Key rotation pending"** is read when a Manager opens the vault and on each member change, not polled. `KeyChanged` keeps the core's message, which names the person.
+- **Viewers can drag a computer out of a shared vault** (a copy) but not into it; `LibraryStore` refuses every edit in a Viewer vault, not only the controls.
