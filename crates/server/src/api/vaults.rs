@@ -17,6 +17,7 @@ use super::auth::MAX_WRAPPED_KEY;
 use super::extract::{ApiJson, Authed};
 use super::members::check_genesis;
 use super::Failure;
+use crate::access::Caller;
 use crate::store::{self, CreateVault, GrantRow, Vault};
 use crate::{AppState, StoreError};
 
@@ -171,7 +172,8 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /vaults/{v}/changes?cursor=&limit=`.
+/// `GET /vaults/{v}/changes?cursor=&limit=`: the records my grant may read
+/// (spec §2); the others only advance the cursor.
 pub async fn changes(
     State(state): State<AppState>,
     auth: Authed,
@@ -190,10 +192,9 @@ pub async fn changes(
         .run(move |conn| -> Result<ChangesResponse, Failure> {
             // One read transaction: the grant check and the page see the same snapshot.
             let tx = conn.transaction().map_err(StoreError::from)?;
-            if store::grant_for(&tx, id, auth.user_id)?.is_none() {
-                return Err(no_vault());
-            }
-            let page = store::changes(&tx, id, cursor, limit)?;
+            let grant = store::grant_for(&tx, id, auth.user_id)?.ok_or_else(no_vault)?;
+            let caller = Caller::new(auth.user_id, grant.role, grant.scope);
+            let page = store::changes(&tx, id, &caller, cursor, limit)?;
             tx.commit().map_err(StoreError::from)?;
             if cursor > page.head {
                 return Err(Failure(ApiError {
@@ -232,7 +233,8 @@ fn check_batch(req: &PushRequest) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `POST /vaults/{v}/records`: per record `ok(seq)` or `conflict(server copy)`.
+/// `POST /vaults/{v}/records`: per record `ok(seq)`, `conflict(server copy)`,
+/// `stale_key` or `forbidden`, as my role and scope allow (spec §2).
 pub async fn push(
     State(state): State<AppState>,
     auth: Authed,
@@ -249,13 +251,8 @@ pub async fn push(
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
             let grant = store::grant_for(&tx, id, auth.user_id)?.ok_or_else(no_vault)?;
-            if !grant.role.can_write() {
-                return Err(Failure::new(
-                    ErrorCode::Forbidden,
-                    "your role can't change this vault",
-                ));
-            }
-            let outcome = store::apply_push(&tx, id, &req.records, now)?;
+            let caller = Caller::new(auth.user_id, grant.role, grant.scope);
+            let outcome = store::apply_push(&tx, id, &caller, &req.records, now)?;
             let members = store::vault_members(&tx, id)?;
             tx.commit().map_err(StoreError::from)?;
             Ok((outcome, members))

@@ -273,6 +273,7 @@ pub fn delete_overlays(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::Caller;
     use crate::store::fixtures::user_with_keys;
     use crate::store::{apply_push, changes, create_vault, grant_for, test_conn, vault_members};
     use halo_server_api::RecordIn;
@@ -536,36 +537,34 @@ mod tests {
         let (conn, vault, ada, bob) = setup();
         let mk = |id: &str, rtype: &str| RecordIn {
             rtype: rtype.into(),
+            key_id: u32::from(rtype != "overlay"),
             ..rec(id)
         };
         apply_push(
             &conn,
             vault,
-            &[
-                mk("o1", "overlay"),
-                mk("o2", "overlay"),
-                mk("o3", "overlay"),
-                mk("h", "host"),
-            ],
+            &Caller::manager(ada),
+            &[mk("o1", "overlay"), mk("o2", "overlay"), mk("h", "host")],
             0,
         )
         .unwrap();
-        for (id, owner) in [("o1", ada), ("o2", ada), ("o3", bob)] {
-            conn.execute(
-                "UPDATE records SET owner_id = ?3 WHERE vault_id = ?1 AND id = ?2",
-                params![vault, id, owner],
-            )
-            .unwrap();
-        }
+        apply_push(
+            &conn,
+            vault,
+            &Caller::manager(bob),
+            &[mk("o3", "overlay")],
+            0,
+        )
+        .unwrap();
         assert_eq!(delete_overlays(&conn, vault, ada).unwrap(), 2);
         assert_eq!(delete_overlays(&conn, vault, ada).unwrap(), 0);
-        let ids: Vec<String> = changes(&conn, vault, 0, 10)
+        let ids: Vec<String> = changes(&conn, vault, &Caller::manager(bob), 0, 10)
             .unwrap()
             .records
             .into_iter()
             .map(|r| r.id)
             .collect();
-        assert_eq!(ids, ["o3", "h"]);
+        assert_eq!(ids, ["h", "o3"]);
     }
 
     fn rec(id: &str) -> RecordIn {

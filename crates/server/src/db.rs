@@ -555,7 +555,13 @@ mod tests {
             )?;
             assert_eq!(removed, None);
 
-            let page = crate::store::changes(conn, vault, 0, 10)?;
+            let page = crate::store::changes(
+                conn,
+                vault,
+                &crate::access::Caller::manager(uuid::Uuid::nil()),
+                0,
+                10,
+            )?;
             let view: Vec<_> = page
                 .records
                 .iter()

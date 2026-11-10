@@ -350,12 +350,11 @@ async fn other_users_see_nothing_and_only_the_owner_deletes() {
         })
         .unwrap();
     assert_eq!(bob.changes_ok(vault, "").await.records.len(), 1);
-    expect_error(
-        bob.push(vault, vec![record("a", 1, 2)]).await,
-        403,
-        ErrorCode::Forbidden,
-    )
-    .await;
+    // A viewer's push is refused per record, not as a request.
+    assert_eq!(
+        bob.push_ok(vault, vec![record("a", 1, 2)]).await,
+        [PushResult::Forbidden { id: "a".into() }]
+    );
     expect_error(
         bob.delete(&vault.to_string()).await,
         403,
@@ -522,17 +521,22 @@ async fn listing_and_changes_report_the_stored_key_ids_and_log_head() {
     let (ada, _bob) = two_users(&server).await;
     let vault = Uuid::new_v4();
     ada.create(vault).await;
+    ada.push_ok(vault, vec![record("b", 0, 1)]).await;
+    server
+        .state
+        .db()
+        .run_blocking(move |conn| halo_server::store::set_vault_key_id(conn, vault, 3))
+        .unwrap();
     let mut under_key_3 = record("a", 0, 1);
     under_key_3.key_id = 3;
-    ada.push_ok(vault, vec![under_key_3, record("b", 0, 1)])
-        .await;
+    ada.push_ok(vault, vec![under_key_3]).await;
     let page = ada.changes_ok(vault, "").await;
     let keys: Vec<(&str, u32)> = page
         .records
         .iter()
         .map(|r| (r.id.as_str(), r.key_id))
         .collect();
-    assert_eq!(keys, [("a", 3), ("b", 1)]);
+    assert_eq!(keys, [("b", 1), ("a", 3)]);
 
     server
         .state

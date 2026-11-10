@@ -276,6 +276,7 @@ pub fn commit_staged_rotation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::Caller;
     use crate::store::{
         apply_push, changes, create_user, create_vault, get_vault, test_conn, vault_head,
     };
@@ -297,7 +298,7 @@ mod tests {
             base_seq,
             envelope: Blob(vec![body; 3]),
             deleted: false,
-            key_id: 1,
+            key_id: u32::from(rtype != "overlay"),
         }
     }
 
@@ -401,6 +402,7 @@ mod tests {
         apply_push(
             &conn,
             vault,
+            &Caller::manager(Uuid::nil()),
             &[
                 rec("b", "host", 0, 1),
                 rec("a", "host", 0, 1),
@@ -415,7 +417,7 @@ mod tests {
             deleted: true,
             ..rec("gone", "host", 3, 0)
         };
-        apply_push(&conn, vault, &[tomb], 1).unwrap();
+        apply_push(&conn, vault, &Caller::manager(Uuid::nil()), &[tomb], 1).unwrap();
         let head = vault_head(&conn, vault).unwrap();
         assert_eq!(head, 5);
         let rotation = open(&conn, vault, ada, 10);
@@ -431,7 +433,7 @@ mod tests {
                 last_seq: Some(7)
             }
         );
-        let page = changes(&conn, vault, 0, 100).unwrap();
+        let page = changes(&conn, vault, &Caller::manager(Uuid::nil()), 0, 100).unwrap();
         let view: Vec<_> = page
             .records
             .iter()
@@ -450,7 +452,7 @@ mod tests {
         assert_eq!(
             view,
             [
-                ("ov", 4, 1, 1, 1),
+                ("ov", 4, 0, 1, 1),
                 ("gone", 5, 1, 1, 0),
                 ("a", 6, 2, 2, 8),
                 ("b", 7, 2, 2, 7)
@@ -488,6 +490,7 @@ mod tests {
         apply_push(
             &conn,
             vault,
+            &Caller::manager(Uuid::nil()),
             &[
                 rec("a", "host", 0, 1),
                 rec("b", "host", 0, 1),
@@ -515,10 +518,18 @@ mod tests {
         )
         .unwrap();
         // b changes after staging, c is deleted; e was never staged.
-        apply_push(&conn, vault, &[rec("b", "host", 2, 2)], 11).unwrap();
         apply_push(
             &conn,
             vault,
+            &Caller::manager(Uuid::nil()),
+            &[rec("b", "host", 2, 2)],
+            11,
+        )
+        .unwrap();
+        apply_push(
+            &conn,
+            vault,
+            &Caller::manager(Uuid::nil()),
             &[RecordIn {
                 deleted: true,
                 ..rec("c", "host", 3, 0)
@@ -526,13 +537,20 @@ mod tests {
             11,
         )
         .unwrap();
-        let before = changes(&conn, vault, 0, 100).unwrap().records;
+        let before = changes(&conn, vault, &Caller::manager(Uuid::nil()), 0, 100)
+            .unwrap()
+            .records;
 
         assert_eq!(
             commit_staged_rotation(&conn, &rotation, 20).unwrap(),
             StagedCommit::ChangedSinceStage(["b", "c", "e", "ov", "zz"].map(String::from).to_vec())
         );
-        assert_eq!(changes(&conn, vault, 0, 100).unwrap().records, before);
+        assert_eq!(
+            changes(&conn, vault, &Caller::manager(Uuid::nil()), 0, 100)
+                .unwrap()
+                .records,
+            before
+        );
         assert_eq!(get_vault(&conn, vault).unwrap().unwrap().key_id, 1);
         assert!(open_rotation(&conn, vault).unwrap().is_some());
         assert_eq!(staged_count(&conn, rotation.id).unwrap(), 6);

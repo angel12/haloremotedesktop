@@ -4,6 +4,7 @@
 //! The web admin ([`web`]) is mounted next to the API with [`app_with`].
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod admin;
 pub mod api;
 pub mod backup;
