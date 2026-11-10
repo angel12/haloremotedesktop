@@ -33,12 +33,13 @@ struct CredentialsView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("credential-\(c.name)")
                     .contextMenu {
-                        if library.canEdit {
+                        // Deleting a shared credential needs every credential (scope All).
+                        if library.canCreateCredentials {
                             Button("Delete", systemImage: "trash", role: .destructive) { pendingDelete = c }
                         }
                     }
                     .swipeActions {
-                        if library.canEdit {
+                        if library.canCreateCredentials {
                             Button("Delete", role: .destructive) { pendingDelete = c }
                         }
                     }

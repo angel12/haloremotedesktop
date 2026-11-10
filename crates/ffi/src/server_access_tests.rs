@@ -112,6 +112,7 @@ fn overlay_rows(core: &HaloCore) -> usize {
 
 fn access(role: MemberRole, scope: CredentialScope, edit: bool, create: bool) -> VaultAccess {
     VaultAccess {
+        can_manage: role == MemberRole::Manager,
         role,
         scope,
         can_edit: edit,
@@ -582,7 +583,108 @@ fn a_change_the_server_refuses_is_reverted_and_reported() {
 }
 
 #[test]
+fn a_viewer_leaves_old_trash_alone_on_unlock() {
+    let t = trio();
+    let folder = t
+        .ada_core
+        .create_folder(None, "Old".into(), Position::End)
+        .unwrap();
+    // Ada trashed it more than 30 days ago.
+    let id = Uuid::parse_str(&folder).unwrap();
+    t.ada_core
+        .write(move |repo, tree, _, now| {
+            crate::tree::update_node(repo, tree, id, now, |n| {
+                n.deleted_at = Some(now - 31 * 24 * 60 * 60 * 1000);
+                Ok(())
+            })?;
+            Ok((
+                (),
+                crate::halo_core::ChangeSet {
+                    nodes: vec![id.to_string()],
+                    structure: true,
+                    ..Default::default()
+                },
+            ))
+        })
+        .unwrap();
+    pushed(&t.ada_core);
+    t.add(&t.bob, MemberRole::Viewer, all()).unwrap();
+    let (entry, bob) = t.attach(&t.bob, &t.d_bob, &["db login", "root login"]);
+    let in_trash = |core: &HaloCore| core.trash().unwrap().iter().any(|n| n.id == folder);
+    eventually("bob has it in the Trash", || in_trash(&bob));
+
+    // Bob unlocks again: his device doesn't purge what the server won't let
+    // him delete, so nothing is sent or refused.
+    bob.lock();
+    t.bob.unlock_vault(entry.id).unwrap();
+    assert!(in_trash(&bob));
+    assert!(bob.clone().sync().pending_changes(10).unwrap().is_empty());
+    assert!(t.d_bob.listener.forbidden.lock().unwrap().is_empty());
+    assert_eq!(bob.access().map(|a| a.can_manage), Some(false));
+    assert_eq!(t.ada_core.access().map(|a| a.can_manage), Some(true));
+}
+
+#[test]
 fn a_plain_credential_map_has_no_saved_sign_ins() {
     let map: BTreeMap<Uuid, Credential> = BTreeMap::new();
     assert!(Creds::of(&map).overlay(Uuid::new_v4()).is_none());
+}
+
+#[test]
+fn a_viewer_store_leaves_old_format_credentials_for_a_member_who_can_write() {
+    use halo_core_model::{CredentialSecret, SecretText};
+    use halo_core_store::{Repository, Store};
+
+    let me = UserKeyPair::generate();
+    let (ada, vault) = (Uuid::new_v4(), Uuid::new_v4());
+    let (keys, cache) = test_vault(&me, ada, vault);
+    let mut log = cache.log.clone();
+    log.push(crate::server_trust_tests::signed_add(
+        &me, ada, &log, vault, 21,
+    ));
+    let viewer = Uuid::from_u128(21);
+    // The store of `user`'s device, with one credential in the old format.
+    let store_of = |user: Uuid| {
+        let mut old = Repository::new_verified(
+            Store::open_in_memory().unwrap(),
+            keys.vk.clone(),
+            keys.key_id,
+        );
+        old.save_credential(
+            &Credential {
+                id: Uuid::new_v4(),
+                name: "old".into(),
+                username: "root".into(),
+                domain: None,
+                secret: CredentialSecret::Password {
+                    password: SecretText::new("pw"),
+                },
+            },
+            1,
+        )
+        .unwrap();
+        let mut store = old.into_store();
+        store
+            .meta_set(crate::server_vault::META_SERVER_USER, user.as_bytes())
+            .unwrap();
+        store
+            .meta_set(
+                crate::server_trust::META_SERVER_LOG,
+                &crate::server_trust::encode_log(&log),
+            )
+            .unwrap();
+        Repository::with_keys(store, keys.clone(), true)
+    };
+    let mut repo = store_of(viewer);
+    assert!(crate::server_access::read_only(repo.store()));
+    assert_eq!(
+        crate::halo_core::migrate_credentials_best_effort(&mut repo, 2),
+        0
+    );
+    let mut repo = store_of(ada);
+    assert!(!crate::server_access::read_only(repo.store()));
+    assert_eq!(
+        crate::halo_core::migrate_credentials_best_effort(&mut repo, 2),
+        1
+    );
 }

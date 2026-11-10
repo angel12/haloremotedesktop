@@ -412,7 +412,8 @@ fn best_effort(store: &mut Store, result: Result<(), HaloError>) {
     }
 }
 
-/// Runs inside `HaloCore::install`, before the tree loads: purges old Trash,
+/// Runs inside `HaloCore::install`, before the tree loads: purges old Trash
+/// (not in a shared vault this member can't write to),
 /// adopts a verified remote header that arrived while locked, and merges
 /// remote records that waited for the key.
 pub(crate) fn on_unlock(
@@ -431,11 +432,15 @@ pub(crate) fn on_unlock(
         repo.reseal_all(None, now, &[(META_RESTAMP_PENDING, None)])
             .map_err(HaloError::from_repo)?;
     }
-    let purged = repo
-        .purge_trash(now)
-        .map(|_| ())
-        .map_err(HaloError::from_repo);
-    best_effort(repo.store_mut(), purged);
+    // A Viewer's device can't delete anything on the server: the purge is
+    // left to a member who can (the server would refuse each tombstone).
+    if !crate::server_access::read_only(repo.store()) {
+        let purged = repo
+            .purge_trash(now)
+            .map(|_| ())
+            .map_err(HaloError::from_repo);
+        best_effort(repo.store_mut(), purged);
+    }
     if !enabled(repo.store()).map_err(st)? {
         return Ok(());
     }

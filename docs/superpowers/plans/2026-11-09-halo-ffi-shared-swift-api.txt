@@ -204,3 +204,13 @@
 #   fetched, all three fields are nil.
 # - Cost: two extra requests per not-yet-added shared vault, each time the list is loaded. Call it from a
 #   background task, as before.
+#
+# --- Added by the final-review fixes (finding 4): VaultAccess.canManage ---
+# VaultAccess (record; one field appended; the Swift memberwise init gains it last):
+#   public struct VaultAccess: Equatable, Hashable { role: MemberRole; scope: CredentialScope; canEdit: Bool;
+#       canCreateCredentials: Bool; canManage: Bool }
+# - canManage is true for a Manager only. Gate the vault's settings on it (Rename Vault: the server allows the
+#   vault_settings record to Managers only). canCreateCredentials (Editor or Manager with scope .all) also gates
+#   deleting a shared credential, which the server allows only with scope .all.
+# - Rust side, no API change: a Viewer's device (or one no longer a member, by its stored log) no longer purges
+#   old Trash or re-frames old-format credentials on unlock, since the server refuses those writes.

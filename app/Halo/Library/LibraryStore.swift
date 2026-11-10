@@ -66,8 +66,12 @@ final class LibraryStore {
     /// False for a Viewer: add, rename, move, delete and the inspector's fields are disabled.
     var canEdit: Bool { access?.canEdit ?? true }
 
-    /// False for a member whose credential scope isn't All (and for a Viewer).
+    /// False for a member whose credential scope isn't All (and for a Viewer): they can neither
+    /// create nor delete a shared credential.
     var canCreateCredentials: Bool { access?.canCreateCredentials ?? true }
+
+    /// False unless a Manager of a shared vault: the vault's settings and members.
+    var canManage: Bool { access?.canManage ?? true }
 
     /// Makes views reload (after the server undid a change made here).
     func noteChanged() { revision &+= 1 }
@@ -337,8 +341,14 @@ final class LibraryStore {
         credentialCommand { try core.updateCredential(id: id, update: update) }
     }
 
+    /// Refused, before it reaches Rust, for a member without every credential: the server only lets
+    /// a member with scope All delete one.
     func deleteCredential(id: String) -> Bool {
-        credentialCommand { try core.deleteCredential(id: id) }
+        guard canCreateCredentials else {
+            message = SharedVaultWording.message(for: .notAllowed, detail: "")
+            return false
+        }
+        return credentialCommand { try core.deleteCredential(id: id) }
     }
 
     /// A new Ed25519 key credential; returns its id.

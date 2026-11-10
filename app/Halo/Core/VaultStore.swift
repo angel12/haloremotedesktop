@@ -84,6 +84,9 @@ final class VaultStore: Identifiable {
     private(set) var hasICloudCopy = false
     /// False for a Viewer of a shared vault (a vault with no role is fully editable).
     var canEdit: Bool { access?.canEdit ?? true }
+    /// False unless a Manager of a shared vault (a vault with no role is the owner's): renaming
+    /// the vault is a vault setting, which the server allows Managers only.
+    var canManage: Bool { access?.canManage ?? true }
 
     /// A shared server vault's role and scope for this member; nil for every other vault
     /// (full access) and while locked. Refreshed on unlock and on `membersChanged`.

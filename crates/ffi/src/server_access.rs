@@ -28,6 +28,7 @@
 //! absent, never an error), then the member's overlay for the computer, then
 //! the usual "needs a credential" prompt.
 
+use halo_core_store::Store;
 use halo_vault_log::{replay, LogEntry, Role, Scope};
 use uuid::Uuid;
 
@@ -35,7 +36,7 @@ use crate::credentials::CredentialInput;
 use crate::error::HaloError;
 use crate::halo_core::{ChangeSet, HaloCore};
 use crate::server_members::{role_out, scope_out, CredentialScope, MemberRole};
-use crate::server_trust::META_SERVER_CHECKPOINT;
+use crate::server_trust::{decode_log, META_SERVER_CHECKPOINT, META_SERVER_LOG};
 use crate::server_vault::META_SERVER_USER;
 use crate::tree::parse_id;
 
@@ -49,6 +50,8 @@ pub struct VaultAccess {
     pub can_edit: bool,
     /// Editor or Manager with scope All: create and delete shared credentials.
     pub can_create_credentials: bool,
+    /// Manager: the vault's settings (its name) and its members.
+    pub can_manage: bool,
 }
 
 /// One sign-in the member saved for themselves.
@@ -75,8 +78,33 @@ fn access_of(vault: Uuid, user: Uuid, log: &[LogEntry]) -> VaultAccess {
         role: role_out(role),
         can_edit,
         can_create_credentials: can_edit && scope == Scope::All,
+        can_manage: role == Role::Manager,
         scope: scope_out(&scope),
     }
+}
+
+/// True when the store is a shared server vault this device's member can't
+/// write to as the stored member list says: a Viewer, or no longer a member.
+/// Housekeeping that writes on its own (purging old Trash, re-framing old
+/// credentials) skips such a vault, since the server refuses every write and
+/// each refusal would be reported again at every unlock.
+pub(crate) fn read_only(store: &Store) -> bool {
+    let Ok(Some(user)) = store.meta_get(META_SERVER_USER) else {
+        return false;
+    };
+    let Ok(user) = Uuid::from_slice(&user) else {
+        return false;
+    };
+    let log = store
+        .meta_get(META_SERVER_LOG)
+        .ok()
+        .flatten()
+        .and_then(|b| decode_log(&b))
+        .unwrap_or_default();
+    let Some(vault) = log.first().map(LogEntry::vault_id) else {
+        return false;
+    };
+    replay(vault, &log).is_ok_and(|state| state.member(user).is_none_or(|m| m.role == Role::Viewer))
 }
 
 impl HaloCore {

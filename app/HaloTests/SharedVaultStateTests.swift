@@ -62,7 +62,8 @@ final class SharedVaultStateTests: XCTestCase {
         let store = try await TestVault.unlockedStore()
         let library = try XCTUnwrap(store.library)
         XCTAssertTrue(store.canCreateItems)
-        library.access = VaultAccess(role: .viewer, scope: .none, canEdit: false, canCreateCredentials: false)
+        library.access = VaultAccess(role: .viewer, scope: .none, canEdit: false, canCreateCredentials: false,
+                                     canManage: false)
         XCTAssertFalse(library.canEdit)
         XCTAssertFalse(library.canCreateCredentials)
         XCTAssertFalse(store.canCreateItems)
@@ -72,16 +73,37 @@ final class SharedVaultStateTests: XCTestCase {
         let vault = try await localVault()
         let library = try XCTUnwrap(vault.library)
         library.access = VaultAccess(role: .editor, scope: .selected(credentialIds: ["c1"]), canEdit: true,
-                                     canCreateCredentials: false)
+                                     canCreateCredentials: false, canManage: false)
         XCTAssertTrue(library.canEdit)
         XCTAssertFalse(library.canCreateCredentials)
+    }
+
+    func testOnlyAMemberWithEveryCredentialDeletesOneAndOnlyAManagerManages() async throws {
+        let vault = try await localVault()
+        XCTAssertTrue(vault.canManage, "a vault with no role is the owner's")
+        let library = try XCTUnwrap(vault.library)
+        XCTAssertTrue(library.createCredential(CredentialInput(
+            name: "db", username: "root", domain: nil, secret: .password(password: "pw"))))
+        let id = try XCTUnwrap(library.credentials.first { $0.name == "db" }).id
+        library.access = VaultAccess(role: .editor, scope: .selected(credentialIds: [id]), canEdit: true,
+                                     canCreateCredentials: false, canManage: false)
+        XCTAssertFalse(library.canManage)
+        XCTAssertFalse(library.deleteCredential(id: id))
+        XCTAssertEqual(library.message, "Your role doesn't allow this.")
+        XCTAssertEqual(library.credentials.map(\.name), ["db"])
+        library.access = VaultAccess(role: .editor, scope: .all, canEdit: true, canCreateCredentials: true,
+                                     canManage: false)
+        XCTAssertFalse(library.canManage)
+        XCTAssertTrue(library.deleteCredential(id: id))
+        XCTAssertTrue(library.credentials.isEmpty)
     }
 
     func testViewerReorderAndTrashAreRefused() async throws {
         let vault = try await localVault()
         let library = try XCTUnwrap(vault.library)
         let folder = try XCTUnwrap(library.newFolder(name: "F", parent: nil))
-        library.access = VaultAccess(role: .viewer, scope: .none, canEdit: false, canCreateCredentials: false)
+        library.access = VaultAccess(role: .viewer, scope: .none, canEdit: false, canCreateCredentials: false,
+                                     canManage: false)
         library.selection = .folder(folder)
         library.trashSelection()
         XCTAssertEqual(library.children(of: nil).map(\.name), ["F"])
@@ -94,7 +116,8 @@ final class SharedVaultStateTests: XCTestCase {
         let host = try XCTUnwrap(library.newComputer(name: "H", address: "10.0.0.1", protocols: [.ssh], parent: nil))
         let endpoint = try XCTUnwrap(library.row(host)?.endpoints.first).id
         library.trash([host])
-        library.access = VaultAccess(role: .viewer, scope: .none, canEdit: false, canCreateCredentials: false)
+        library.access = VaultAccess(role: .viewer, scope: .none, canEdit: false, canCreateCredentials: false,
+                                     canManage: false)
         let tree = library.children(of: nil).map(\.name)
         let trashed = library.trash().map(\.name)
         let refused = "Your role doesn't allow this."

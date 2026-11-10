@@ -140,7 +140,7 @@ struct VaultHeader: View {
                     newName = vault.name
                     renaming = true
                 }
-                .disabled(!vault.canEdit)
+                .disabled(!vault.canManage)
                 .accessibilityIdentifier("renameVault")
                 Button("Vault Settings…", systemImage: "gearshape") {
                     store.settingsVaultId = vault.id

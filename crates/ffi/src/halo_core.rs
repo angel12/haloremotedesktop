@@ -192,6 +192,10 @@ const MIGRATE_BATCH: usize = 50;
 /// the next unlock retries. Returns how many credentials were queued.
 pub(crate) fn migrate_credentials_best_effort(repo: &mut Repository, now: i64) -> usize {
     use halo_core_store::sync_keys::{PHASE, PHASE_AWAITING};
+    // A Viewer's rewrites would be refused by the server.
+    if crate::server_access::read_only(repo.store()) {
+        return 0;
+    }
     match repo.store().meta_get(PHASE) {
         Ok(Some(p)) if p == PHASE_AWAITING => return 0,
         Ok(_) => {}

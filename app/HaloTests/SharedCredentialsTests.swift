@@ -4,7 +4,8 @@ import XCTest
 @MainActor
 final class SharedCredentialsTests: XCTestCase {
     private func access(_ role: MemberRole, _ scope: CredentialScope, edit: Bool = true) -> VaultAccess {
-        VaultAccess(role: role, scope: scope, canEdit: edit, canCreateCredentials: scope == .all && edit)
+        VaultAccess(role: role, scope: scope, canEdit: edit, canCreateCredentials: scope == .all && edit,
+                    canManage: role == .manager)
     }
 
     // MARK: Save for me
