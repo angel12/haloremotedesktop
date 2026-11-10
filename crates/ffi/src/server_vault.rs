@@ -490,7 +490,11 @@ mod tests {
             &access,
             &CreateVaultRequest {
                 id: vault,
+                // Real genesis entries arrive with the shared-vault client; the
+                // server ignores both until then.
+                genesis: Blob(Vec::new()),
                 wrapped_vk: Blob(grant),
+                wrapped_cak: Blob(Vec::new()),
             },
         ))
         .unwrap();

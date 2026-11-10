@@ -24,6 +24,11 @@ pub enum StreamEvent {
     Changed { changed: Uuid, seq: u64 },
     /// `{ "vault_gone": vault_id }`: the vault was deleted or access removed.
     VaultGone { vault_gone: Uuid },
+    /// `{ "members_changed": vault_id }`: refresh the member list and the log.
+    MembersChanged { members_changed: Uuid },
+    /// `{ "rekeyed": vault_id, "key_id": n }`: the vault key was rotated;
+    /// pull the new grant and everything again.
+    Rekeyed { rekeyed: Uuid, key_id: u32 },
     /// `{ "signed_out": reason }`: the server closes the socket next.
     SignedOut { signed_out: SignOutReason },
     /// `{ "ready": true }`: the access token was accepted and pokes follow.
@@ -65,6 +70,19 @@ mod tests {
             (
                 StreamEvent::VaultGone { vault_gone: id },
                 json!({ "vault_gone": id }),
+            ),
+            (
+                StreamEvent::MembersChanged {
+                    members_changed: id,
+                },
+                json!({ "members_changed": id }),
+            ),
+            (
+                StreamEvent::Rekeyed {
+                    rekeyed: id,
+                    key_id: 2,
+                },
+                json!({ "rekeyed": id, "key_id": 2 }),
             ),
             (
                 StreamEvent::SignedOut {

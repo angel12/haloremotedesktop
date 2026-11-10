@@ -25,7 +25,7 @@ async fn connect(server: &TestServer) -> Socket {
     let (socket, response) = tokio_tungstenite::connect_async(server.stream_url())
         .await
         .unwrap();
-    assert_eq!(response.headers()["halo-api"], "1.0");
+    assert_eq!(response.headers()["halo-api"], "2.0");
     socket
 }
 
@@ -62,7 +62,9 @@ async fn create_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
         .bearer_auth(&session.access)
         .json(&CreateVaultRequest {
             id,
+            genesis: Blob(Vec::new()),
             wrapped_vk: Blob(vec![1; 48]),
+            wrapped_cak: Blob(Vec::new()),
         })
         .send()
         .await
@@ -83,6 +85,7 @@ async fn push_one(server: &TestServer, session: &SignInResponse, vault: Uuid, id
                 base_seq: 0,
                 envelope: Blob(vec![2; 8]),
                 deleted: false,
+                key_id: 1,
             }],
         })
         .send()

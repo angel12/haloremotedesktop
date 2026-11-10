@@ -34,7 +34,9 @@ async fn new_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
         .bearer_auth(&session.access)
         .json(&CreateVaultRequest {
             id,
+            genesis: Blob(Vec::new()),
             wrapped_vk: Blob(vec![1; 32]),
+            wrapped_cak: Blob(Vec::new()),
         })
         .send()
         .await
@@ -490,7 +492,7 @@ async fn vaults_are_listed_with_sizes_and_deleted() {
         .post(server.api(&format!("/vaults/{vault}/records")))
         .bearer_auth(&session.access)
         .json(&serde_json::json!({ "records": [
-            { "id": "a", "rtype": "host", "schema": 1, "base_seq": 0, "envelope": "AQIDBA" }
+            { "id": "a", "rtype": "host", "schema": 1, "base_seq": 0, "envelope": "AQIDBA", "key_id": 1 }
         ]}))
         .send()
         .await

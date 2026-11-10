@@ -30,6 +30,7 @@ fn record_from_row(row: &Row<'_>) -> rusqlite::Result<RecordOut> {
         seq: seq_out(row.get(3)?),
         envelope: Blob(row.get(4)?),
         deleted: row.get(5)?,
+        key_id: 1,
     })
 }
 
@@ -180,6 +181,7 @@ mod tests {
             base_seq,
             envelope: Blob(vec![body; 4]),
             deleted: false,
+            key_id: 1,
         }
     }
 

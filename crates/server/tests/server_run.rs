@@ -56,7 +56,7 @@ async fn serve_starts_answers_and_creates_a_setup_token() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers()["halo-api"], "1.0");
+    assert_eq!(resp.headers()["halo-api"], "2.0");
     let pending: i64 = state
         .db()
         .run_blocking(|conn| -> Result<i64, StoreError> {
@@ -110,7 +110,7 @@ async fn built_in_tls_serves_https() {
     let mut response = String::new();
     tls.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-    assert!(response.contains("halo-api: 1.0"), "{response}");
+    assert!(response.contains("halo-api: 2.0"), "{response}");
     stop.send(()).unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
 }

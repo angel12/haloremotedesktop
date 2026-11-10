@@ -1094,7 +1094,11 @@ impl ServerAccount {
         let grant = seal_vault_key(&public, vault, user, &vk).map_err(vault_error)?;
         let request = CreateVaultRequest {
             id: vault,
+            // Real genesis entries arrive with the shared-vault client; the
+            // server ignores both until then.
+            genesis: Blob(Vec::new()),
             wrapped_vk: Blob(grant.clone()),
+            wrapped_cak: Blob(Vec::new()),
         };
         self.shared.call(|api, access| {
             let request = request.clone();
@@ -1818,7 +1822,11 @@ mod tests {
             seal_vault_key(&public, forged, a.shared.user_id(), &VaultKey::generate()).unwrap();
         let request = CreateVaultRequest {
             id: forged,
+            // Real genesis entries arrive with the shared-vault client; the
+            // server ignores both until then.
+            genesis: Blob(Vec::new()),
             wrapped_vk: Blob(grant),
+            wrapped_cak: Blob(Vec::new()),
         };
         a.shared
             .call(|api, access| {
@@ -1836,6 +1844,7 @@ mod tests {
                     base_seq: 0,
                     envelope: Blob(r.envelope.clone()),
                     deleted: false,
+                    key_id: 1,
                 })
                 .collect(),
         };

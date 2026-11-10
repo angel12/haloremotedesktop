@@ -367,6 +367,8 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
             }
             StreamEvent::Changed { changed, .. } => shared.poke(changed),
             StreamEvent::VaultGone { vault_gone } => shared.gone(vault_gone),
+            // Shared-vault events; the client handles them with P3.
+            StreamEvent::MembersChanged { .. } | StreamEvent::Rekeyed { .. } => {}
             StreamEvent::SignedOut { signed_out } => {
                 if signed_out == SignOutReason::InvalidToken {
                     // The access token expired (or was never accepted): renew it.

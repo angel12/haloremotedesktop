@@ -246,7 +246,9 @@ pub async fn create_vault(server: &TestServer, access: &str) -> Uuid {
             access,
             &CreateVaultRequest {
                 id,
+                genesis: Blob(Vec::new()),
                 wrapped_vk: Blob(vec![7; 80]),
+                wrapped_cak: Blob(Vec::new()),
             },
         )
         .await

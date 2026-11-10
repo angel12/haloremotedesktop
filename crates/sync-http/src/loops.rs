@@ -196,6 +196,8 @@ pub async fn push(
                 base_seq: version_to_seq(out.version.as_deref()),
                 envelope: out.envelope.into(),
                 deleted: out.deleted,
+                // Slice 3 key generations arrive with the shared-vault client.
+                key_id: 1,
             });
         }
         if records.is_empty() {
@@ -223,6 +225,9 @@ pub async fn push(
                         engine.push_succeeded(&id, seq_to_version(seq), generation)?;
                     }
                 }
+                // The server sends these only to shared-vault clients; the
+                // record stays pending and is retried on the next push.
+                PushResult::StaleKey { .. } | PushResult::Forbidden { .. } => {}
                 PushResult::Conflict { id, server } => {
                     report.conflicts += 1;
                     let deleting = meta.get(&id).is_some_and(|m| m.1);

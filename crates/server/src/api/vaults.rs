@@ -29,8 +29,14 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
         grant: Grant {
             role: grant.role,
             scope: grant.scope,
+            key_id: 1,
+            cak_key_id: 1,
             wrapped_vk: grant.wrapped_vk.into(),
+            wrapped_cak: None,
+            wrapped_cks: Vec::new(),
         },
+        log_head: None,
+        rotation_due: false,
     }
 }
 

@@ -181,6 +181,7 @@ fn record_in(row: &RecordRow) -> RecordIn {
         base_seq: 0,
         envelope: Blob(row.envelope.clone()),
         deleted: false,
+        key_id: 1,
     }
 }
 
@@ -208,7 +209,11 @@ impl ServerAccount {
     ) -> Result<bool, HaloError> {
         let request = CreateVaultRequest {
             id: vault,
+            // Real genesis entries arrive with the shared-vault client; the
+            // server ignores both until then.
+            genesis: Blob(Vec::new()),
             wrapped_vk: Blob(grant.to_vec()),
+            wrapped_cak: Blob(Vec::new()),
         };
         let created = self.call_raw(|api, access| {
             let request = request.clone();
@@ -303,7 +308,10 @@ impl ServerAccount {
             let matches = reply.results.len() == batch.len()
                 && reply.results.iter().zip(batch).all(|(result, row)| {
                     let id = match result {
-                        PushResult::Ok { id, .. } | PushResult::Conflict { id, .. } => id,
+                        PushResult::Ok { id, .. }
+                        | PushResult::Conflict { id, .. }
+                        | PushResult::StaleKey { id, .. }
+                        | PushResult::Forbidden { id } => id,
                     };
                     *id == row.id.to_string()
                 });
@@ -698,7 +706,11 @@ mod tests {
         .unwrap();
         let request = CreateVaultRequest {
             id: other_id,
+            // Real genesis entries arrive with the shared-vault client; the
+            // server ignores both until then.
+            genesis: Blob(Vec::new()),
             wrapped_vk: Blob(grant),
+            wrapped_cak: Blob(Vec::new()),
         };
         b.call(|api, access| {
             let request = request.clone();
@@ -851,7 +863,11 @@ mod tests {
             &signed.access,
             &CreateVaultRequest {
                 id: vault,
+                // Real genesis entries arrive with the shared-vault client; the
+                // server ignores both until then.
+                genesis: Blob(Vec::new()),
                 wrapped_vk: Blob(vec![1; 80]),
+                wrapped_cak: Blob(Vec::new()),
             },
         ))
         .unwrap();

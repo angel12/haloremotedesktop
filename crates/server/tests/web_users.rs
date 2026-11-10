@@ -59,7 +59,9 @@ async fn new_vault(server: &TestServer, access: &str) -> Uuid {
         .bearer_auth(access)
         .json(&CreateVaultRequest {
             id,
+            genesis: Blob(Vec::new()),
             wrapped_vk: Blob(vec![1; 32]),
+            wrapped_cak: Blob(Vec::new()),
         })
         .send()
         .await

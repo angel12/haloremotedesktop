@@ -31,7 +31,9 @@ impl Client {
             .bearer_auth(&self.access)
             .json(&CreateVaultRequest {
                 id,
+                genesis: Blob(Vec::new()),
                 wrapped_vk: Blob(vec![7; 80]),
+                wrapped_cak: Blob(Vec::new()),
             })
             .send()
             .await
@@ -99,6 +101,7 @@ fn record(id: &str, base_seq: u64, body: u8) -> RecordIn {
         base_seq,
         envelope: Blob(vec![body; 16]),
         deleted: false,
+        key_id: 1,
     }
 }
 
@@ -136,7 +139,11 @@ async fn create_lists_my_vault_with_an_owner_grant() {
         .bearer_auth(&ada.access)
         .json(&CreateVaultRequest {
             id: Uuid::new_v4(),
+            // Real genesis entries arrive with the shared-vault client; the
+            // server ignores both until then.
+            genesis: Blob(Vec::new()),
             wrapped_vk: Blob::default(),
+            wrapped_cak: Blob(Vec::new()),
         })
         .send()
         .await
