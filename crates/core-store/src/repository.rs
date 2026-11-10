@@ -1,11 +1,13 @@
 use halo_core_model::{
-    node_schema, Credential, InsecureAck, InsecureKind, KnownHost, Node, PinnedCert, Protocol,
-    Tree, VaultSettings, BASE_SCHEMA_VERSION, CREDENTIAL_KEYED_SCHEMA_VERSION, SCHEMA_VERSION,
-    VAULT_SETTINGS_SCHEMA_VERSION,
+    node_schema, Credential, InsecureAck, InsecureKind, KnownHost, Node, OverlayEntry, PinnedCert,
+    Protocol, Tree, VaultSettings, BASE_SCHEMA_VERSION, CREDENTIAL_KEYED_SCHEMA_VERSION,
+    SCHEMA_VERSION, VAULT_SETTINGS_SCHEMA_VERSION,
 };
 use halo_core_sync::{
     stamp, Clock, Hlc, Payload, Rules, CREDENTIAL_RULES, NODE_RULES, SETTINGS_RULES, TRUST_RULES,
 };
+use std::collections::HashMap;
+
 use halo_core_vault::{
     open, seal, unwrap_credential_key, wrap_credential_key, Envelope, RecordAad, VaultError,
     VaultKey, CAK_DERIVED_KEY_ID,
@@ -17,6 +19,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::keyed_credential::{self, KeyedFrame};
+use crate::keys::VaultKeys;
 use crate::sync::{new_device_id, META_DEVICE_ID};
 use crate::{RecordRow, Store, StoreError};
 
@@ -26,6 +29,11 @@ pub const RTYPE_KNOWN_HOST: &str = "known_host";
 pub const RTYPE_INSECURE_ACK: &str = "insecure_ack";
 pub const RTYPE_PINNED_CERT: &str = "pinned_cert";
 pub const RTYPE_VAULT_SETTINGS: &str = "vault_settings";
+/// A member's private sign-in for a host, sealed under their Personal Key.
+pub const RTYPE_OVERLAY: &str = "overlay";
+
+/// The envelope `key_id` of every overlay (the Personal Key has no rotation).
+const OVERLAY_KEY_ID: u32 = 0;
 
 /// The one vault-settings record's fixed id. Every vault has its own store
 /// (and its own sync zone), so a constant is enough; it also makes two
@@ -41,6 +49,8 @@ pub fn rules_for(rtype: &str) -> &'static Rules {
         RTYPE_NODE => &NODE_RULES,
         RTYPE_CREDENTIAL => &CREDENTIAL_RULES,
         RTYPE_VAULT_SETTINGS => &SETTINGS_RULES,
+        // Only the owner writes an overlay: the newest copy wins whole.
+        RTYPE_OVERLAY => &TRUST_RULES,
         _ => &TRUST_RULES,
     }
 }
@@ -70,6 +80,27 @@ pub enum RepoError {
     Json(#[from] serde_json::Error),
     #[error("vault key does not match this store")]
     WrongVaultKey,
+    /// Creating a credential needs the Credentials-All Key to wrap its new key.
+    #[error("creating a credential needs access to all credentials")]
+    NeedsAllCredentials,
+    /// Overlays are sealed under the Personal Key, which this device doesn't hold.
+    #[error("no personal key")]
+    NoPersonalKey,
+    /// A live record that can't be re-encrypted for a rotation (unknown type,
+    /// newer schema, or sealed under a key this device lacks).
+    #[error("record {0} can't be re-encrypted")]
+    Unresealable(Uuid),
+}
+
+/// One record re-encrypted by [`Repository::reseal_for_rotation`], ready to stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResealedRecord {
+    pub id: Uuid,
+    pub rtype: String,
+    pub schema: u32,
+    /// The backend version of the stored row this was resealed from.
+    pub from_version: Option<Vec<u8>>,
+    pub envelope: Vec<u8>,
 }
 
 /// What one [`Repository::migrate_credentials`] batch did.
@@ -120,6 +151,9 @@ pub(crate) fn quarantine_reason(e: &RepoError) -> String {
         RepoError::Clock(_) => "clock exhausted".to_owned(),
         RepoError::Store(_) => "store".to_owned(),
         RepoError::WrongVaultKey => "wrong vault key".to_owned(),
+        RepoError::NeedsAllCredentials => "needs all credentials".to_owned(),
+        RepoError::NoPersonalKey => "no personal key".to_owned(),
+        RepoError::Unresealable(_) => "unresealable".to_owned(),
     }
 }
 
@@ -147,55 +181,76 @@ impl NewRecord<'_> {
 /// Encrypted persistence for model types. Requires an unlocked Vault Key.
 pub struct Repository {
     store: Store,
-    key: VaultKey,
-    key_id: u32,
+    /// Boxed: the key set is large and the repository sits inside enums.
+    keys: Box<VaultKeys>,
     /// True when the key was proven against the vault header (`VaultHeader::verify_key`).
     key_verified: bool,
-    /// The Credentials-All Key (id [`CAK_DERIVED_KEY_ID`]); without it keyed credentials can't be read or written.
-    cak: Option<VaultKey>,
+    /// Built from a bare Vault Key and no CAK yet: credentials are written in
+    /// the old unkeyed format. Any other constructor means keyed credentials only.
+    legacy_unkeyed: bool,
     pub(crate) clock: Clock,
 }
 
 impl Repository {
     /// The key was verified against the vault header, so every decrypt failure is corruption.
+    /// Credentials stay in the old format until [`Self::with_cak`].
     pub fn new_verified(store: Store, key: VaultKey, key_id: u32) -> Self {
-        Self::new(store, key, key_id, true)
+        Self::new(store, VaultKeys::new(key, key_id), true, true)
     }
 
     /// The key is unproven; a load where nothing decrypts is treated as a wrong key.
+    /// Credentials stay in the old format until [`Self::with_cak`].
     pub fn new_unverified(store: Store, key: VaultKey, key_id: u32) -> Self {
-        Self::new(store, key, key_id, false)
+        Self::new(store, VaultKeys::new(key, key_id), false, true)
     }
 
-    fn new(mut store: Store, key: VaultKey, key_id: u32, key_verified: bool) -> Self {
+    /// A repository over the full key material of a (shared) vault. Credentials
+    /// are keyed: creating one needs `keys.cak` ([`RepoError::NeedsAllCredentials`]).
+    pub fn with_keys(store: Store, keys: VaultKeys, key_verified: bool) -> Self {
+        Self::new(store, keys, key_verified, false)
+    }
+
+    fn new(mut store: Store, keys: VaultKeys, key_verified: bool, legacy_unkeyed: bool) -> Self {
         // A clock that can't be read or saved starts from zero with a fresh
         // device id: still correct, only less likely to win ties.
         let clock = load_clock(&mut store)
             .unwrap_or_else(|_| Clock::new(Uuid::new_v4().as_u128() as u32, Hlc::default()));
         Self {
             store,
-            key,
-            key_id,
+            keys: Box::new(keys),
             key_verified,
-            cak: None,
+            legacy_unkeyed,
             clock,
         }
     }
 
-    /// Supplies the Credentials-All Key (`derive_cak`), enabling the keyed credential format.
+    /// Supplies the derived Credentials-All Key (`derive_cak`, id
+    /// [`CAK_DERIVED_KEY_ID`]), enabling the keyed credential format.
     #[must_use]
     pub fn with_cak(mut self, cak: VaultKey) -> Self {
-        self.cak = Some(cak);
+        self.keys.cak = Some((CAK_DERIVED_KEY_ID, cak));
+        self.legacy_unkeyed = false;
         self
     }
 
+    /// Swaps the key material, e.g. after a rotation committed. Stored rows
+    /// must already be sealed under the new keys (see [`Self::reseal_for_rotation`]).
+    pub fn set_keys(&mut self, keys: VaultKeys) {
+        *self.keys = keys;
+        self.legacy_unkeyed = false;
+    }
+
+    pub fn keys(&self) -> &VaultKeys {
+        &self.keys
+    }
+
     pub fn key_id(&self) -> u32 {
-        self.key_id
+        self.keys.key_id
     }
 
     /// The vault key, to verify a header that arrived from another device.
     pub fn key(&self) -> &VaultKey {
-        &self.key
+        &self.keys.vk
     }
 
     /// A clock reading for a local edit, persisted so it never repeats.
@@ -566,75 +621,27 @@ impl Repository {
         Ok(Some(self.seal_payload(id, rtype, &Payload { r, c })?))
     }
 
-    /// Select the schema before sealing: it is authenticated as part of the AAD.
-    fn schema_for(rtype: &str, payload: &Payload) -> u32 {
-        match rtype {
-            RTYPE_NODE => Node::deserialize(&payload.r).map_or(SCHEMA_VERSION, |n| node_schema(&n)),
-            RTYPE_CREDENTIAL => {
-                Credential::deserialize(&payload.r).map_or(SCHEMA_VERSION, |c| match c.secret {
-                    halo_core_model::CredentialSecret::ApiToken { .. } => {
-                        halo_core_model::API_TOKEN_SCHEMA_VERSION
-                    }
-                    _ => BASE_SCHEMA_VERSION,
-                })
-            }
-            // A record naming a protocol an older app doesn't know is stamped
-            // past that app, which then leaves it alone instead of quarantining it.
-            RTYPE_PINNED_CERT => PinnedCert::deserialize(&payload.r)
-                .map_or(SCHEMA_VERSION, |c| protocol_schema(c.protocol)),
-            RTYPE_INSECURE_ACK => InsecureAck::deserialize(&payload.r)
-                .map_or(SCHEMA_VERSION, |a| protocol_schema(a.protocol)),
-            RTYPE_VAULT_SETTINGS => VAULT_SETTINGS_SCHEMA_VERSION,
-            _ => BASE_SCHEMA_VERSION,
-        }
-    }
-
     /// Seals a payload as a row at the schema it needs (no version; the store keeps the old one).
     ///
-    /// With a CAK set, credentials are written in the keyed format (see
-    /// `keyed_credential`), reusing the CK of the stored row when it is keyed.
+    /// Credentials are written in the keyed format (see `keyed_credential`),
+    /// reusing the CK of the stored row when it is keyed. With the CAK the CK
+    /// is wrapped afresh; with only that CK the stored frame is kept as it is.
+    /// A new credential without the CAK is [`RepoError::NeedsAllCredentials`].
+    /// Overlays are sealed under the Personal Key.
     pub fn seal_payload(
         &self,
         id: Uuid,
         rtype: &str,
         payload: &Payload,
     ) -> Result<RecordRow, RepoError> {
-        let plaintext = Zeroizing::new(serde_json::to_vec(payload)?);
-        let cak = self.cak.as_ref().filter(|_| rtype == RTYPE_CREDENTIAL);
-        let schema = if cak.is_some() {
-            CREDENTIAL_KEYED_SCHEMA_VERSION
-        } else {
-            Self::schema_for(rtype, payload)
-        };
-        let aad = RecordAad {
-            record_id: id,
-            record_type: rtype,
-            schema_version: schema,
-        };
-        let envelope = match cak {
-            None => seal(&self.key, self.key_id, &aad, &plaintext)?.to_bytes(),
-            Some(cak) => {
-                let ck = match self.stored_credential_key(id, cak) {
-                    Some(ck) => ck,
-                    None => VaultKey::generate(),
-                };
-                let wrapped = wrap_credential_key(cak, CAK_DERIVED_KEY_ID, id, &ck)?;
-                let inner = seal(&ck, self.key_id, &aad, &plaintext)?.to_bytes();
-                keyed_credential::encode(CAK_DERIVED_KEY_ID, &wrapped, &inner)?
-            }
-        };
-        Ok(RecordRow {
-            id,
-            rtype: rtype.to_owned(),
-            schema,
-            envelope,
-            deleted: false,
-            version: None,
-        })
+        let held = (rtype == RTYPE_CREDENTIAL && !self.legacy_unkeyed)
+            .then(|| self.stored_credential_key(id))
+            .flatten();
+        seal_row(&self.keys, self.legacy_unkeyed, id, rtype, payload, held)
     }
 
-    /// The CK of the stored keyed row for `id`, so edits keep one CK per credential.
-    fn stored_credential_key(&self, id: Uuid, cak: &VaultKey) -> Option<VaultKey> {
+    /// The CK (and its stored frame) of the keyed row for `id`, so edits keep one CK per credential.
+    fn stored_credential_key(&self, id: Uuid) -> Option<HeldCk> {
         let row = self.store.get(id).ok()??;
         if row.deleted
             || row.rtype != RTYPE_CREDENTIAL
@@ -643,37 +650,63 @@ impl Repository {
             return None;
         }
         let frame = KeyedFrame::parse(&row.envelope).ok()?;
-        if frame.cak_key_id != CAK_DERIVED_KEY_ID {
-            return None;
+        let ck = self.credential_key(id, &frame).ok()?;
+        Some(HeldCk {
+            ck,
+            frame: Some((frame.cak_key_id, frame.wrapped_ck.to_vec())),
+        })
+    }
+
+    /// Opens a keyed frame's CK: with our CAK when its id matches the frame's,
+    /// else with the CK we were granted for this credential.
+    pub(crate) fn credential_key(
+        &self,
+        id: Uuid,
+        frame: &KeyedFrame<'_>,
+    ) -> Result<VaultKey, RepoError> {
+        if let Some((cak_id, cak)) = &self.keys.cak {
+            if *cak_id == frame.cak_key_id {
+                return Ok(unwrap_credential_key(
+                    cak,
+                    frame.cak_key_id,
+                    id,
+                    frame.wrapped_ck,
+                )?);
+            }
         }
-        unwrap_credential_key(cak, frame.cak_key_id, id, frame.wrapped_ck).ok()
+        match self.keys.cks.get(&id) {
+            Some(ck) => Ok(ck.clone()),
+            None => Err(VaultError::CredentialKeyUnavailable(frame.cak_key_id).into()),
+        }
     }
 
     /// Opens a row into its record and clocks. Schema-1 rows have no clocks.
     ///
-    /// Keyed credentials need the CAK; without it (or for an unknown CAK id)
-    /// this fails with [`VaultError::CredentialKeyUnavailable`], which loads
-    /// count as unreadable rather than quarantining the row.
+    /// Keyed credentials need the CAK or their CK; without either this fails
+    /// with [`VaultError::CredentialKeyUnavailable`], which loads count as
+    /// unreadable rather than quarantining the row. Overlays need the Personal
+    /// Key and fail the same way (key id 0) without it.
     pub fn payload(&self, row: &RecordRow) -> Result<Payload, RepoError> {
         let aad = RecordAad {
             record_id: row.id,
             record_type: &row.rtype,
             schema_version: row.schema,
         };
-        let plaintext =
-            if row.rtype == RTYPE_CREDENTIAL && row.schema == CREDENTIAL_KEYED_SCHEMA_VERSION {
-                let frame = KeyedFrame::parse(&row.envelope)?;
-                let cak = match &self.cak {
-                    Some(cak) if frame.cak_key_id == CAK_DERIVED_KEY_ID => cak,
-                    _ => return Err(VaultError::CredentialKeyUnavailable(frame.cak_key_id).into()),
-                };
-                let ck = unwrap_credential_key(cak, frame.cak_key_id, row.id, frame.wrapped_ck)?;
-                let inner = Envelope::from_bytes(frame.inner)?;
-                open(&ck, self.key_id, &aad, &inner)?
-            } else {
-                let envelope = Envelope::from_bytes(&row.envelope)?;
-                open(&self.key, self.key_id, &aad, &envelope)?
+        let plaintext = if row.rtype == RTYPE_OVERLAY {
+            let Some(pk) = &self.keys.pk else {
+                return Err(VaultError::CredentialKeyUnavailable(OVERLAY_KEY_ID).into());
             };
+            let envelope = Envelope::from_bytes(&row.envelope)?;
+            open(pk, OVERLAY_KEY_ID, &aad, &envelope)?
+        } else if row.rtype == RTYPE_CREDENTIAL && row.schema == CREDENTIAL_KEYED_SCHEMA_VERSION {
+            let frame = KeyedFrame::parse(&row.envelope)?;
+            let ck = self.credential_key(row.id, &frame)?;
+            let inner = Envelope::from_bytes(frame.inner)?;
+            open(&ck, self.keys.key_id, &aad, &inner)?
+        } else {
+            let envelope = Envelope::from_bytes(&row.envelope)?;
+            open(&self.keys.vk, self.keys.key_id, &aad, &envelope)?
+        };
         if row.schema < 2 {
             Ok(Payload {
                 r: serde_json::from_slice(&plaintext)?,
@@ -684,6 +717,149 @@ impl Repository {
         }
     }
 
+    /// Saves the sign-in this member keeps for `host_id`. An existing entry for
+    /// the host is replaced; a new one gets a random record id (record ids are
+    /// shared by the whole vault, so they must not be guessable from the host).
+    /// Needs the Personal Key ([`RepoError::NoPersonalKey`]).
+    pub fn save_overlay(
+        &mut self,
+        host_id: Uuid,
+        credential: &Credential,
+        now_ms: i64,
+    ) -> Result<(), RepoError> {
+        if self.keys.pk.is_none() {
+            return Err(RepoError::NoPersonalKey);
+        }
+        let id = self
+            .overlays_for_host(host_id)?
+            .first()
+            .map_or_else(Uuid::new_v4, |(id, _)| *id);
+        let entry = OverlayEntry {
+            host_id,
+            credential: credential.clone(),
+        };
+        self.put(id, RTYPE_OVERLAY, &entry, now_ms)
+    }
+
+    /// Every sign-in this member saved. Empty without the Personal Key.
+    pub fn load_overlays(&self) -> Result<Vec<OverlayEntry>, RepoError> {
+        Ok(self
+            .overlay_rows()?
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .collect())
+    }
+
+    /// The sign-in this member saved for `host_id`, if any.
+    pub fn overlay_for_host(&self, host_id: Uuid) -> Result<Option<OverlayEntry>, RepoError> {
+        Ok(self
+            .overlays_for_host(host_id)?
+            .into_iter()
+            .next()
+            .map(|(_, entry)| entry))
+    }
+
+    /// Deletes the sign-in saved for `host_id` (every entry for it, should two
+    /// devices have created one each). Nothing saved is not an error.
+    pub fn delete_overlay(&mut self, host_id: Uuid, now_ms: i64) -> Result<(), RepoError> {
+        for (id, _) in self.overlays_for_host(host_id)? {
+            self.delete_record(id, RTYPE_OVERLAY, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// The live overlay entries for a host, newest first, with their record ids.
+    fn overlays_for_host(&self, host_id: Uuid) -> Result<Vec<(Uuid, OverlayEntry)>, RepoError> {
+        Ok(self
+            .overlay_rows()?
+            .into_iter()
+            .filter(|(_, _, entry)| entry.host_id == host_id)
+            .map(|(id, _, entry)| (id, entry))
+            .collect())
+    }
+
+    /// Readable live overlays as `(record id, clock, entry)`, newest first. Rows
+    /// that can't be opened (no Personal Key, corrupt) are skipped.
+    fn overlay_rows(&self) -> Result<Vec<(Uuid, Hlc, OverlayEntry)>, RepoError> {
+        if self.keys.pk.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for row in self.store.list_by_type(RTYPE_OVERLAY)? {
+            if row.deleted || row.schema > SCHEMA_VERSION {
+                continue;
+            }
+            let Ok(payload) = self.payload(&row) else {
+                continue;
+            };
+            let Ok(entry) = OverlayEntry::deserialize(&payload.r) else {
+                continue;
+            };
+            let at = payload.c.values().copied().max().unwrap_or_default();
+            found.push((row.id, at, entry));
+        }
+        found.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+        Ok(found)
+    }
+
+    /// Re-encrypts every live non-overlay record for a rotation: under `new`'s
+    /// VK and key id, with credentials keyed under `new`'s CAK. A credential gets
+    /// its CK from `new_cks` when present (a fresh CK for what the departed
+    /// could read), else keeps its CK. Content and clocks are unchanged and the
+    /// store is not touched; stage the result, then [`Self::set_keys`] once the
+    /// commit lands. Overlays and tombstones are skipped.
+    ///
+    /// Needs the CAK in both key sets ([`RepoError::NeedsAllCredentials`] for
+    /// `new`), and fails with [`RepoError::Unresealable`] on a live record it
+    /// can't read or doesn't understand: rotating must never drop data.
+    pub fn reseal_for_rotation(
+        &self,
+        new: &VaultKeys,
+        new_cks: &HashMap<Uuid, VaultKey>,
+    ) -> Result<Vec<ResealedRecord>, RepoError> {
+        if new.cak.is_none() {
+            return Err(RepoError::NeedsAllCredentials);
+        }
+        let mut out = Vec::new();
+        for row in self.store.all_records()? {
+            if row.deleted || row.rtype == RTYPE_OVERLAY {
+                continue;
+            }
+            if row.schema > SCHEMA_VERSION || !is_resealable(&row.rtype) {
+                return Err(RepoError::Unresealable(row.id));
+            }
+            let payload = match self.payload(&row) {
+                Ok(p) => p,
+                Err(RepoError::Vault(
+                    VaultError::CredentialKeyUnavailable(_) | VaultError::UnsupportedVersion(_),
+                )) => return Err(RepoError::Unresealable(row.id)),
+                Err(e) => return Err(e),
+            };
+            let held = if row.rtype == RTYPE_CREDENTIAL {
+                let ck = match new_cks.get(&row.id) {
+                    Some(ck) => Some(ck.clone()),
+                    None if row.schema == CREDENTIAL_KEYED_SCHEMA_VERSION => {
+                        let frame = KeyedFrame::parse(&row.envelope)?;
+                        Some(self.credential_key(row.id, &frame)?)
+                    }
+                    None => None,
+                };
+                ck.map(|ck| HeldCk { ck, frame: None })
+            } else {
+                None
+            };
+            let sealed = seal_row(new, false, row.id, &row.rtype, &payload, held)?;
+            out.push(ResealedRecord {
+                id: row.id,
+                rtype: row.rtype,
+                schema: sealed.schema,
+                from_version: row.version,
+                envelope: sealed.envelope,
+            });
+        }
+        Ok(out)
+    }
+
     /// Re-seals up to `limit` readable, live, old-format credentials into the keyed
     /// format and queues them for sync. The record and its clocks are unchanged.
     /// Call again until `remaining` is 0. Needs a CAK; idempotent.
@@ -692,7 +868,7 @@ impl Repository {
         now_ms: i64,
         limit: usize,
     ) -> Result<MigrateReport, RepoError> {
-        if self.cak.is_none() {
+        if self.keys.cak.is_none() {
             return Err(VaultError::CredentialKeyUnavailable(CAK_DERIVED_KEY_ID).into());
         }
         let mut pending = Vec::new();
@@ -720,6 +896,106 @@ impl Repository {
         Ok(T::deserialize(&payload.r)?)
     }
 }
+/// Select the schema before sealing: it is authenticated as part of the AAD.
+fn schema_for(rtype: &str, payload: &Payload) -> u32 {
+    match rtype {
+        RTYPE_NODE => Node::deserialize(&payload.r).map_or(SCHEMA_VERSION, |n| node_schema(&n)),
+        RTYPE_CREDENTIAL => {
+            Credential::deserialize(&payload.r).map_or(SCHEMA_VERSION, |c| match c.secret {
+                halo_core_model::CredentialSecret::ApiToken { .. } => {
+                    halo_core_model::API_TOKEN_SCHEMA_VERSION
+                }
+                _ => BASE_SCHEMA_VERSION,
+            })
+        }
+        // A record naming a protocol an older app doesn't know is stamped
+        // past that app, which then leaves it alone instead of quarantining it.
+        RTYPE_PINNED_CERT => PinnedCert::deserialize(&payload.r)
+            .map_or(SCHEMA_VERSION, |c| protocol_schema(c.protocol)),
+        RTYPE_INSECURE_ACK => InsecureAck::deserialize(&payload.r)
+            .map_or(SCHEMA_VERSION, |a| protocol_schema(a.protocol)),
+        RTYPE_VAULT_SETTINGS => VAULT_SETTINGS_SCHEMA_VERSION,
+        _ => BASE_SCHEMA_VERSION,
+    }
+}
+
+/// A credential's existing CK, and the wrapped copy a CK-only holder must keep.
+struct HeldCk {
+    ck: VaultKey,
+    /// The stored frame's `(cak_key_id, wrapped CK)`.
+    frame: Option<(u32, Vec<u8>)>,
+}
+
+/// Seals one record under `keys`. See [`Repository::seal_payload`]; `held` is
+/// the credential's CK when it already has one. `legacy_unkeyed` writes
+/// credentials in the old format under the VK.
+fn seal_row(
+    keys: &VaultKeys,
+    legacy_unkeyed: bool,
+    id: Uuid,
+    rtype: &str,
+    payload: &Payload,
+    held: Option<HeldCk>,
+) -> Result<RecordRow, RepoError> {
+    let plaintext = Zeroizing::new(serde_json::to_vec(payload)?);
+    let keyed = rtype == RTYPE_CREDENTIAL && !legacy_unkeyed;
+    let schema = if keyed {
+        CREDENTIAL_KEYED_SCHEMA_VERSION
+    } else {
+        schema_for(rtype, payload)
+    };
+    let aad = RecordAad {
+        record_id: id,
+        record_type: rtype,
+        schema_version: schema,
+    };
+    let envelope = if rtype == RTYPE_OVERLAY {
+        let pk = keys.pk.as_ref().ok_or(RepoError::NoPersonalKey)?;
+        seal(pk, OVERLAY_KEY_ID, &aad, &plaintext)?.to_bytes()
+    } else if keyed {
+        let (cak_key_id, wrapped, ck) = match (&keys.cak, held) {
+            (Some((cak_key_id, cak)), held) => {
+                let ck = held.map_or_else(VaultKey::generate, |h| h.ck);
+                let wrapped = wrap_credential_key(cak, *cak_key_id, id, &ck)?;
+                (*cak_key_id, wrapped, ck)
+            }
+            (
+                None,
+                Some(HeldCk {
+                    ck,
+                    frame: Some((cak_key_id, wrapped)),
+                }),
+            ) => (cak_key_id, wrapped, ck),
+            (None, _) => return Err(RepoError::NeedsAllCredentials),
+        };
+        let inner = seal(&ck, keys.key_id, &aad, &plaintext)?.to_bytes();
+        keyed_credential::encode(cak_key_id, &wrapped, &inner)?
+    } else {
+        seal(&keys.vk, keys.key_id, &aad, &plaintext)?.to_bytes()
+    };
+    Ok(RecordRow {
+        id,
+        rtype: rtype.to_owned(),
+        schema,
+        envelope,
+        deleted: false,
+        version: None,
+    })
+}
+
+/// The record types a rotation re-encrypts under the new Vault Key.
+fn is_resealable(rtype: &str) -> bool {
+    [
+        RTYPE_NODE,
+        RTYPE_CREDENTIAL,
+        RTYPE_KNOWN_HOST,
+        RTYPE_INSECURE_ACK,
+        RTYPE_PINNED_CERT,
+        RTYPE_VAULT_SETTINGS,
+    ]
+    .contains(&rtype)
+}
+
 /// The schema an app must have to know `protocol`.
 fn protocol_schema(protocol: Protocol) -> u32 {
     match protocol {
@@ -1675,7 +1951,7 @@ mod keyed_credential_tests {
         let row = r.store().get(id).unwrap().unwrap();
         let frame = KeyedFrame::parse(&row.envelope).unwrap();
         unwrap_credential_key(
-            r.cak.as_ref().unwrap(),
+            &r.keys.cak.as_ref().unwrap().1,
             frame.cak_key_id,
             id,
             frame.wrapped_ck,

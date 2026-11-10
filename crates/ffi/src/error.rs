@@ -183,6 +183,12 @@ impl HaloError {
             RepoError::Json(_) => {
                 Self::new(ErrorKind::Corrupt, "A record couldn't be read.", false)
             }
+            // The app doesn't reach these until the shared-vault wiring lands.
+            RepoError::NeedsAllCredentials => {
+                Self::unexpected("This vault doesn't let you create credentials.")
+            }
+            RepoError::NoPersonalKey => Self::unexpected("This device has no personal key."),
+            RepoError::Unresealable(_) => Self::unexpected("A record couldn't be re-encrypted."),
         }
     }
 }
