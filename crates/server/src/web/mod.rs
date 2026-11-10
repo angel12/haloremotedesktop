@@ -95,6 +95,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/setup", get(setup::setup_page).post(setup::setup))
         .route("/admin/setup/done", get(setup::setup_done))
         .route("/admin/users", get(users::list).post(users::add))
+        .route("/admin/users/{id}", get(users::detail))
         .route("/admin/users/{id}/invite", post(users::reissue))
         .route("/admin/users/{id}/disable", post(users::disable))
         .route("/admin/users/{id}/enable", post(users::enable))
@@ -109,7 +110,12 @@ pub fn router() -> Router<AppState> {
         .route("/admin/devices", get(devices::list))
         .route("/admin/devices/{id}/revoke", post(devices::revoke))
         .route("/admin/vaults", get(vaults::list))
+        .route("/admin/vaults/{id}", get(vaults::detail))
         .route("/admin/vaults/{id}/delete", post(vaults::delete))
+        .route(
+            "/admin/vaults/{id}/members/{user}/remove",
+            post(vaults::remove_member),
+        )
         .route("/admin/settings", get(settings::page))
         .route("/admin/settings/sessions", post(settings::save_sessions))
         .route("/admin/settings/backup", post(settings::backup_now))
@@ -276,7 +282,11 @@ pub(crate) fn error_status(err: &AdminError) -> StatusCode {
         | AdminError::NoSuchDevice
         | AdminError::NoSuchVault
         | AdminError::InvalidLink => StatusCode::NOT_FOUND,
-        AdminError::LastAdmin | AdminError::AdminExists => StatusCode::CONFLICT,
+        AdminError::NotAMember => StatusCode::NOT_FOUND,
+        AdminError::LastAdmin
+        | AdminError::LastManager
+        | AdminError::OnlyMember
+        | AdminError::AdminExists => StatusCode::CONFLICT,
         AdminError::Store(StoreError::UsernameTaken) => StatusCode::CONFLICT,
         AdminError::NotAdmin(_)
         | AdminError::WrongCode
@@ -327,6 +337,10 @@ mod tests {
         assert_eq!(
             error_text(&AdminError::LastAdmin),
             "The server must keep at least one admin."
+        );
+        assert_eq!(
+            error_text(&AdminError::OnlyMember),
+            "This is the vault's only member. Delete the vault instead."
         );
         assert_eq!(
             error_text(&AdminError::Store(StoreError::UsernameTaken)),

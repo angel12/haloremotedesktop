@@ -6,13 +6,16 @@
 //! change affects open streams. None of them check who is asking: the
 //! admin UI's session and CSRF checks (S2) come first.
 
+use std::collections::HashSet;
 use std::fmt;
 
-use halo_server_api::SignOutReason;
+use halo_core_vault::{fingerprint, UserPublicKeys};
+use halo_server_api::{Role, Scope, SignOutReason};
 use halo_server_auth::{
     check_password_strength, hash_token, invite_is_usable, new_token, verify_totp, AuthError,
     TotpSecret, INVITE_TTL_SECS,
 };
+use halo_vault_log as vlog;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
@@ -35,6 +38,12 @@ pub enum AdminError {
     NoSuchVault,
     #[error("the server must keep at least one admin")]
     LastAdmin,
+    #[error("make another member a Manager in Halo first, or delete the vault")]
+    LastManager,
+    #[error("this is the vault's only member. Delete the vault instead")]
+    OnlyMember,
+    #[error("that user is not a member of this vault")]
+    NotAMember,
     #[error("{0} is not an admin")]
     NotAdmin(String),
     #[error("an admin already exists")]
@@ -105,8 +114,11 @@ pub struct UserSummary {
     pub user: User,
     /// Devices not revoked.
     pub live_devices: u32,
-    /// Live vaults the user owns (deleting asks what to do with them).
+    /// Live vaults the user owns.
     pub owned_vaults: u32,
+    /// Live vaults in which the user is the only member (deleting asks what
+    /// to do with them).
+    pub solo_vaults: u32,
     /// An unused, unexpired invite is outstanding.
     pub invite_pending: bool,
 }
@@ -118,13 +130,65 @@ pub struct DeviceSummary {
     pub username: String,
 }
 
-/// What deleting a user does with the vaults they own.
+/// What deleting a user does with the vaults they hold alone. In vaults with
+/// other members they are removed instead, as by [`remove_member`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultDisposition {
-    /// Delete them (members get `vault_gone`).
+    /// Delete them.
     Delete,
-    /// Keep them, unreachable until slice 3 can transfer ownership.
+    /// Keep them, unreachable until ownership can be transferred.
     Keep,
+}
+
+/// What a member's scope covers, for display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeView {
+    All,
+    None,
+    /// Selected credentials: how many of them are live records of the vault.
+    Selected {
+        covered: usize,
+    },
+}
+
+/// A member of a vault, as the vault page lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberDetail {
+    pub user_id: Uuid,
+    /// `None` for a member whose user was deleted.
+    pub username: Option<String>,
+    pub role: Role,
+    pub scope: ScopeView,
+    pub added_at: i64,
+    /// Departed: the log still lists them but they hold no live grant (an
+    /// administrator removed them, or their user was deleted); the rotation
+    /// that completes it is pending.
+    pub admin_removed: bool,
+}
+
+/// The vault page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultDetail {
+    pub id: Uuid,
+    pub owner_username: Option<String>,
+    pub created_at: i64,
+    /// When a key rotation became due, if one is pending.
+    pub rotation_due: Option<i64>,
+    /// Entries in the membership log.
+    pub log_entries: u64,
+    /// Live credential records, the denominator of a Selected scope.
+    pub credentials: usize,
+    pub members: Vec<MemberDetail>,
+}
+
+/// The user page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDetail {
+    pub user: User,
+    /// Live vaults the user can access, with their role.
+    pub vaults: Vec<(Uuid, Role)>,
+    /// The key fingerprint as six groups of five digits; `None` without a key pair.
+    pub fingerprint: Option<String>,
 }
 
 /// What a setup token is for.
@@ -282,35 +346,110 @@ pub async fn sign_out_all(state: &AppState, user_id: Uuid) -> Result<usize, Admi
     Ok(devices.len())
 }
 
-/// Deletes a user (never the last admin), first deleting or keeping the
-/// vaults they own.
+/// Removes `user_id` from the vault as an administrator: they lose access at
+/// once (the grant is marked, with its sealed keys and overlays gone) and a
+/// key rotation becomes due. Refused for the last Manager while other members
+/// remain, and for a vault's only live member ([`AdminError::OnlyMember`]:
+/// the vault is deleted instead; [`delete_user`] decides about a user's solo
+/// vaults itself and never gets here for them). Returns the members who
+/// remain, to be told. Run in a transaction.
+fn remove_in_tx(
+    conn: &Connection,
+    vault_id: Uuid,
+    user_id: Uuid,
+    now: i64,
+) -> Result<Vec<Uuid>, AdminError> {
+    let live: Vec<_> = store::list_members(conn, vault_id)?
+        .into_iter()
+        .filter(|m| !m.admin_removed)
+        .collect();
+    let target = live
+        .iter()
+        .find(|m| m.user_id == user_id)
+        .ok_or(AdminError::NotAMember)?;
+    let others: Vec<_> = live.iter().filter(|m| m.user_id != user_id).collect();
+    if others.is_empty() {
+        return Err(AdminError::OnlyMember);
+    }
+    if target.role == Role::Manager
+        && !others.is_empty()
+        && !others.iter().any(|m| m.role == Role::Manager)
+    {
+        return Err(AdminError::LastManager);
+    }
+    store::mark_admin_removed(conn, vault_id, user_id, now)?;
+    store::delete_overlays(conn, vault_id, user_id)?;
+    store::set_rotation_due(conn, vault_id, now)?;
+    Ok(others.iter().map(|m| m.user_id).collect())
+}
+
+/// Removes a member from a vault (the web admin's Remove). The member's
+/// streams get `vault_gone` and the others `members_changed`.
+pub async fn remove_member(
+    state: &AppState,
+    vault_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), AdminError> {
+    let now = state.now();
+    let remaining = db(state, move |conn| {
+        let tx = write_tx(conn)?;
+        store::get_vault(&tx, vault_id)?
+            .filter(|v| v.deleted_at.is_none())
+            .ok_or(AdminError::NoSuchVault)?;
+        let remaining = remove_in_tx(&tx, vault_id, user_id, now)?;
+        tx.commit()?;
+        tracing::info!(vault = %vault_id, %user_id, "member removed by an admin");
+        Ok(remaining)
+    })
+    .await?;
+    state.vault_gone(vault_id, &[user_id]);
+    state.members_changed(vault_id, &remaining);
+    Ok(())
+}
+
+/// Deletes a user (never the last admin). Refused while they are the last
+/// Manager of a vault with other members. In vaults with other members they
+/// are removed as by [`remove_member`]; the vaults they hold alone are
+/// deleted or kept as `vaults` says.
 pub async fn delete_user(
     state: &AppState,
     user_id: Uuid,
     vaults: VaultDisposition,
 ) -> Result<(), AdminError> {
     let now = state.now();
-    let gone = db(state, move |conn| {
+    let (gone, removed) = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
         guard_last_admin(&tx, &user)?;
         let mut gone = Vec::new();
-        if vaults == VaultDisposition::Delete {
-            for vault in store::vaults_owned_by(&tx, user_id)? {
-                if let Some(members) = store::delete_vault(&tx, vault, now)? {
-                    gone.push((vault, members));
+        let mut removed = Vec::new();
+        for (vault, _) in store::vaults_for_user(&tx, user_id)? {
+            let others = store::vault_members(&tx, vault.id)?
+                .into_iter()
+                .filter(|member| *member != user_id)
+                .count();
+            if others > 0 {
+                let remaining = remove_in_tx(&tx, vault.id, user_id, now)?;
+                removed.push((vault.id, remaining));
+            } else if vaults == VaultDisposition::Delete {
+                if let Some(members) = store::delete_vault(&tx, vault.id, now)? {
+                    gone.push((vault.id, members));
                 }
             }
         }
         store::delete_user(&tx, user_id)?;
         tx.commit()?;
         tracing::info!(user = %user.username, ?vaults, "user deleted");
-        Ok::<_, AdminError>(gone)
+        Ok::<_, AdminError>((gone, removed))
     })
     .await?;
     state.user_signed_out(user_id, SignOutReason::Deleted);
     for (vault, members) in gone {
         state.vault_gone(vault, &members);
+    }
+    for (vault, remaining) in removed {
+        state.vault_gone(vault, &[user_id]);
+        state.members_changed(vault, &remaining);
     }
     Ok(())
 }
@@ -322,18 +461,24 @@ pub async fn list_users(state: &AppState) -> Result<Vec<UserSummary>, AdminError
             let users = store::list_users(conn)?;
             let mut out = Vec::with_capacity(users.len());
             for user in users {
-                let (live_devices, owned_vaults, invite_pending): (u32, u32, bool) = conn.query_row(
+                let (live_devices, owned_vaults, solo_vaults, invite_pending): (u32, u32, u32, bool) = conn.query_row(
                     "SELECT
                         (SELECT COUNT(*) FROM devices WHERE user_id = ?1 AND revoked_at IS NULL),
                         (SELECT COUNT(*) FROM vaults WHERE owner_id = ?1 AND deleted_at IS NULL),
+                        (SELECT COUNT(*) FROM grants g JOIN vaults v ON v.id = g.vault_id
+                         WHERE g.user_id = ?1 AND g.admin_removed_at IS NULL AND v.deleted_at IS NULL
+                           AND NOT EXISTS (SELECT 1 FROM grants o
+                                           WHERE o.vault_id = g.vault_id AND o.user_id <> g.user_id
+                                             AND o.admin_removed_at IS NULL)),
                         EXISTS (SELECT 1 FROM invites WHERE user_id = ?1 AND used_at IS NULL AND expires_at > ?2)",
                     rusqlite::params![user.id, now],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )?;
                 out.push(UserSummary {
                     user,
                     live_devices,
                     owned_vaults,
+                    solo_vaults,
                     invite_pending,
                 });
             }
@@ -376,6 +521,110 @@ pub async fn revoke_device(state: &AppState, device_id: Uuid) -> Result<(), Admi
 /// Live vaults with owner, record count, size and last change.
 pub async fn list_vaults(state: &AppState) -> Result<Vec<VaultStats>, AdminError> {
     db(state, |conn| Ok(store::vault_stats(conn)?)).await
+}
+
+/// The members of the vault's replayed membership log (empty without a log).
+fn log_members(
+    conn: &Connection,
+    vault_id: Uuid,
+) -> Result<std::collections::BTreeMap<Uuid, vlog::Member>, AdminError> {
+    let corrupt = |_| AdminError::Store(StoreError::Corrupt("membership log"));
+    let entries = store::load_log(conn, vault_id)?
+        .iter()
+        .map(|bytes| vlog::LogEntry::from_bytes(bytes))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(corrupt)?;
+    if entries.is_empty() {
+        return Ok(Default::default());
+    }
+    Ok(vlog::replay(vault_id, &entries).map_err(corrupt)?.members)
+}
+
+/// One vault's members, key-rotation state and log size, for its page.
+pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetail, AdminError> {
+    db(state, move |conn| {
+        let vault = store::get_vault(conn, vault_id)?
+            .filter(|v| v.deleted_at.is_none())
+            .ok_or(AdminError::NoSuchVault)?;
+        let live: HashSet<Uuid> = store::live_credential_ids(conn, vault_id)?
+            .iter()
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect();
+        let covered = |ids: &[Uuid]| ids.iter().filter(|id| live.contains(id)).count();
+        let mut members: Vec<MemberDetail> = store::list_members(conn, vault_id)?
+            .into_iter()
+            .map(|m| MemberDetail {
+                scope: match &m.scope {
+                    Scope::All => ScopeView::All,
+                    Scope::None => ScopeView::None,
+                    Scope::Selected(ids) => ScopeView::Selected {
+                        covered: covered(ids),
+                    },
+                },
+                user_id: m.user_id,
+                username: Some(m.username),
+                role: m.role,
+                added_at: m.added_at,
+                admin_removed: m.admin_removed,
+            })
+            .collect();
+        // Log members with no grant row: their user was deleted.
+        for (user, member) in log_members(conn, vault_id)? {
+            if members.iter().any(|m| m.user_id == user) {
+                continue;
+            }
+            members.push(MemberDetail {
+                user_id: user,
+                username: store::get_user(conn, user)?.map(|u| u.username),
+                role: match member.role {
+                    vlog::Role::Viewer => Role::Viewer,
+                    vlog::Role::Editor => Role::Editor,
+                    vlog::Role::Manager => Role::Manager,
+                },
+                scope: match &member.scope {
+                    vlog::Scope::All => ScopeView::All,
+                    vlog::Scope::None => ScopeView::None,
+                    vlog::Scope::Selected(ids) => ScopeView::Selected {
+                        covered: covered(ids),
+                    },
+                },
+                added_at: 0,
+                admin_removed: true,
+            });
+        }
+        Ok(VaultDetail {
+            id: vault.id,
+            owner_username: store::get_user(conn, vault.owner_id)?.map(|u| u.username),
+            created_at: vault.created_at,
+            rotation_due: vault.rotation_due,
+            log_entries: store::log_len(conn, vault_id)?,
+            credentials: live.len(),
+            members,
+        })
+    })
+    .await
+}
+
+/// A user's vaults and roles and their key fingerprint, for their page.
+pub async fn user_detail(state: &AppState, user_id: Uuid) -> Result<UserDetail, AdminError> {
+    db(state, move |conn| {
+        let user = require_user(conn, user_id)?;
+        let vaults = store::vaults_for_user(conn, user_id)?
+            .into_iter()
+            .map(|(vault, grant)| (vault.id, grant.role))
+            .collect();
+        let fingerprint = store::get_key_pair(conn, user_id)?
+            .and_then(|pair| {
+                UserPublicKeys::from_slices(&pair.public_x25519, &pair.public_ed25519).ok()
+            })
+            .map(|keys| fingerprint(&keys).display());
+        Ok(UserDetail {
+            user,
+            vaults,
+            fingerprint,
+        })
+    })
+    .await
 }
 
 /// Deletes a vault (members get `vault_gone`).

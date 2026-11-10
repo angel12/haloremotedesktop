@@ -99,6 +99,20 @@ pub(super) fn replay_stored(
     })
 }
 
+/// The members of the replayed log who hold no live grant: those an
+/// administrator removed (their grant row waits for the rotation) and those
+/// whose user was deleted (no row at all). Each still needs a `remove` in
+/// the log.
+pub(super) fn departed_members(conn: &Connection, state: &LogState) -> Result<Vec<Uuid>, Failure> {
+    let live = store::vault_members(conn, state.vault_id)?;
+    Ok(state
+        .members
+        .keys()
+        .filter(|user| !live.contains(user))
+        .copied()
+        .collect())
+}
+
 /// Fails with `key_mismatch` unless `keys` are the server's keys for `user`.
 fn check_keys(conn: &Connection, user: Uuid, keys: &PublicKeys) -> Result<(), Failure> {
     let stored = store::get_key_pair(conn, user)?;
@@ -534,8 +548,9 @@ pub async fn log(
     }))
 }
 
-/// `GET /vaults/{v}/members`: any member sees everyone, including members an
-/// administrator removed whose rotation is pending.
+/// `GET /vaults/{v}/members`: any member sees everyone, including departed
+/// members (an administrator removed them, or their user was deleted) whose
+/// `remove` is still owed to the log.
 pub async fn members(
     State(state): State<AppState>,
     auth: Authed,
@@ -550,7 +565,7 @@ pub async fn members(
                 return Err(no_vault());
             }
             let vault = store::get_vault(&tx, id)?.ok_or_else(no_vault)?;
-            let members = store::list_members(&tx, id)?
+            let mut members: Vec<api::MemberOut> = store::list_members(&tx, id)?
                 .into_iter()
                 .map(|m| api::MemberOut {
                     user_id: m.user_id,
@@ -561,6 +576,24 @@ pub async fn members(
                     added_at: m.added_at,
                 })
                 .collect();
+            // Log members with no grant row (their user was deleted).
+            if let Some(log) = replay_stored(&tx, id)? {
+                for (user, member) in &log.members {
+                    if members.iter().any(|m| m.user_id == *user) {
+                        continue;
+                    }
+                    members.push(api::MemberOut {
+                        user_id: *user,
+                        username: store::get_user(&tx, *user)?
+                            .map(|u| u.username)
+                            .unwrap_or_default(),
+                        role: role_from_log(member.role),
+                        scope: scope_from_log(&member.scope),
+                        admin_removed: true,
+                        added_at: 0,
+                    });
+                }
+            }
             Ok(api::MembersResponse {
                 members,
                 rotation_due: vault.rotation_due.is_some(),

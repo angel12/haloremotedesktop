@@ -1,0 +1,50 @@
+{% extends "admin.html" %}
+{% block title %}Vault {{ short_id }}{% endblock %}
+{% block content %}
+<h1>Vault <code>{{ short_id }}</code></h1>
+<p class="muted"><a href="/admin/vaults">All vaults</a></p>
+<section>
+<dl>
+<dt>Owner</dt>
+<dd>{% if let Some(owner) = owner %}{{ owner }}{% else %}<span class="muted">deleted user</span>{% endif %}</dd>
+<dt>Created</dt>
+<dd>{{ created }}</dd>
+<dt>Membership log</dt>
+<dd>{{ log_entries }} {% if log_entries == 1 %}entry{% else %}entries{% endif %}</dd>
+{% if let Some(since) = rotation_due %}
+<dt>Key rotation</dt>
+<dd>Key rotation pending since {{ since }}</dd>
+{% endif %}
+</dl>
+</section>
+<section>
+<h2>Members</h2>
+{% if members.is_empty() %}
+<p class="muted">No members.</p>
+{% else %}
+<table>
+<thead><tr><th>Username</th><th>Role</th><th>Scope</th><th>Added</th><th>Remove</th></tr></thead>
+<tbody>
+{% for member in members %}
+<tr id="member-{{ member.user_id }}">
+<td>{{ member.username }}</td>
+<td>{{ member.role }}</td>
+<td>{{ member.scope }}</td>
+<td>{{ member.added }}</td>
+<td class="actions">
+{% if member.admin_removed %}
+<span class="muted">Removed by an admin, rotation pending</span>
+{% else %}
+<form method="post" action="/admin/vaults/{{ id }}/members/{{ member.user_id }}/remove" data-confirm="Remove {{ member.username }} from vault {{ short_id }}? They lose access at once and the vault's keys must be rotated.">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<button class="small danger" type="submit">Remove</button>
+</form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+{% endblock %}

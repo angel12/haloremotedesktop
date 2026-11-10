@@ -81,6 +81,8 @@ pub struct VaultStats {
     pub size_bytes: u64,
     /// Latest record write, if any.
     pub last_change: Option<i64>,
+    /// Members with access (administrator-removed ones excluded).
+    pub member_count: u32,
 }
 
 pub(super) fn role_text(role: Role) -> &'static str {
@@ -385,7 +387,9 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
         "SELECT v.id, v.owner_id, u.username, v.created_at,
                 COALESCE(SUM(CASE WHEN r.deleted = 0 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(LENGTH(r.envelope)), 0),
-                MAX(r.updated_at)
+                MAX(r.updated_at),
+                (SELECT COUNT(*) FROM grants g
+                 WHERE g.vault_id = v.id AND g.admin_removed_at IS NULL)
          FROM vaults v
          LEFT JOIN users u ON u.id = v.owner_id
          LEFT JOIN records r ON r.vault_id = v.id
@@ -402,6 +406,7 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
             record_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
             size_bytes: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
             last_change: row.get(6)?,
+            member_count: row.get(7)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Vault 00000006 · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults" class="active">Vaults</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+
+
+<h1>Vault <code>00000006</code></h1>
+<p class="muted"><a href="/admin/vaults">All vaults</a></p>
+<section>
+<dl>
+<dt>Owner</dt>
+<dd>ada</dd>
+<dt>Created</dt>
+<dd>2023-11-14 22:13 UTC</dd>
+<dt>Membership log</dt>
+<dd>4 entries</dd>
+
+</dl>
+</section>
+<section>
+<h2>Members</h2>
+
+<table>
+<thead><tr><th>Username</th><th>Role</th><th>Scope</th><th>Added</th><th>Remove</th></tr></thead>
+<tbody>
+
+<tr id="member-00000001-0000-4000-8000-000000000001">
+<td>ada</td>
+<td>Manager</td>
+<td>All</td>
+<td>2023-11-14 22:13 UTC</td>
+<td class="actions">
+
+<form method="post" action="/admin/vaults/00000006-0000-4000-8000-000000000006/members/00000001-0000-4000-8000-000000000001/remove" data-confirm="Remove ada from vault 00000006? They lose access at once and the vault's keys must be rotated.">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="small danger" type="submit">Remove</button>
+</form>
+
+</td>
+</tr>
+
+<tr id="member-00000002-0000-4000-8000-000000000002">
+<td>bob</td>
+<td>Editor</td>
+<td>3 of 12 credentials</td>
+<td>2023-11-14 22:13 UTC</td>
+<td class="actions">
+
+<form method="post" action="/admin/vaults/00000006-0000-4000-8000-000000000006/members/00000002-0000-4000-8000-000000000002/remove" data-confirm="Remove bob from vault 00000006? They lose access at once and the vault's keys must be rotated.">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="small danger" type="submit">Remove</button>
+</form>
+
+</td>
+</tr>
+
+<tr id="member-00000003-0000-4000-8000-000000000003">
+<td>cy</td>
+<td>Viewer</td>
+<td>None</td>
+<td>2023-11-14 22:13 UTC</td>
+<td class="actions">
+
+<form method="post" action="/admin/vaults/00000006-0000-4000-8000-000000000006/members/00000003-0000-4000-8000-000000000003/remove" data-confirm="Remove cy from vault 00000006? They lose access at once and the vault's keys must be rotated.">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="small danger" type="submit">Remove</button>
+</form>
+
+</td>
+</tr>
+
+</tbody>
+</table>
+
+</section>
+
+</main>
+</body>
+</html>

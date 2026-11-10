@@ -55,11 +55,15 @@ pub struct LogResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberOut {
     pub user_id: Uuid,
+    /// Empty for a member whose user was deleted.
     pub username: String,
     pub role: Role,
     pub scope: Scope,
-    /// A server admin cut this member off; the log still lists them.
+    /// The member is *departed*: the log still lists them but they hold no
+    /// live grant, because a server admin cut them off or their user was
+    /// deleted. A Manager's app signs their `remove`.
     pub admin_removed: bool,
+    /// When the grant was made; 0 for a deleted user (no grant remains).
     pub added_at: i64,
 }
 

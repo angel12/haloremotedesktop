@@ -430,7 +430,7 @@ async fn deleting_a_user_asks_about_their_vaults() {
         .await;
     page.assert_status(200)
         .assert_contains("<h1>Delete ada</h1>")
-        .assert_contains("ada owns 1 vault.")
+        .assert_contains("ada is the only member of 1 vault.")
         .assert_contains("value=\"delete\"")
         .assert_contains("value=\"keep\"");
     // No choice: asked again, nothing deleted.

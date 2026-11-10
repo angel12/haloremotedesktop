@@ -80,6 +80,17 @@ pub fn changes(
     )
 }
 
+/// The ids of the vault's live credential records (tombstones excluded).
+pub fn live_credential_ids(conn: &Connection, vault_id: Uuid) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM records
+         WHERE vault_id = ?1 AND rtype = 'credential' AND deleted = 0
+         ORDER BY id",
+    )?;
+    let rows = stmt.query_map([vault_id], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 fn changes_within(
     conn: &Connection,
     vault_id: Uuid,

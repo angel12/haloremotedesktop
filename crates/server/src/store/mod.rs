@@ -31,12 +31,12 @@ pub use devices::{
 };
 pub use invites::{create_invite, delete_invites_for, find_invite, mark_invite_used, Invite};
 pub use keys::{get_key_pair, insert_key_pair, update_passphrase_wrap, StoredKeyPair};
-pub use log::{append_log, load_log, load_log_after, log_head, StoredHead};
+pub use log::{append_log, load_log, load_log_after, log_head, log_len, StoredHead};
 pub use members::{
     admin_removed_members, delete_grant, delete_overlays, insert_grant, list_members,
     mark_admin_removed, replace_grants, update_grant, GrantKeys, MemberRow, NewGrant,
 };
-pub use records::{apply_push, changes, vault_head, PushOutcome};
+pub use records::{apply_push, changes, live_credential_ids, vault_head, PushOutcome};
 pub use rotations::{
     abandon_rotation, abandon_stale_rotation, commit_staged_rotation, create_rotation,
     find_rotation, open_rotation, stage_records, staged_bytes, staged_count, staging_cap,

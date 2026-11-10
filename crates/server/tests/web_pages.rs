@@ -81,7 +81,9 @@ async fn vaults_are_deleted_only_by_typing_the_short_id() {
     let page = browser.get("/admin/vaults").await;
     page.assert_status(200)
         .assert_contains("<td>ada</td>")
-        .assert_contains(&format!("<td><code>{short}</code></td>"))
+        .assert_contains(&format!(
+            "<td><a href=\"/admin/vaults/{id}\"><code>{short}</code></a></td>\n<td>1</td>"
+        ))
         .assert_contains("<td>never</td>");
     let delete = format!("/admin/vaults/{id}/delete");
     browser

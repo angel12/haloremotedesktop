@@ -1008,6 +1008,57 @@ async fn every_admin_removed_member_must_be_removed_by_the_entries() {
     assert!(members.members.iter().all(|m| m.user_id != bea));
 }
 
+/// Deletes bea through the admin service: no grant row remains, but the log
+/// still lists her.
+async fn delete_bea(w: &World) {
+    admin::delete_user(&w.server.state, w.bea.id(), admin::VaultDisposition::Keep)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_deleted_user_is_departed_and_the_commit_must_remove_them() {
+    let w = world().await;
+    let (vault, bea) = (w.vault, w.bea.id());
+    delete_bea(&w).await;
+    let members = w.ada.members(vault).await;
+    assert!(members.rotation_due);
+    let departed = members.members.iter().find(|m| m.user_id == bea).unwrap();
+    assert!(departed.admin_removed);
+    assert_eq!(departed.username, "");
+    assert_eq!(departed.added_at, 0);
+    assert_eq!(departed.role, halo_server_api::Role::Editor);
+
+    let rotation = w.start().await;
+    w.stage_all(rotation).await;
+    let log_len = w.ada.log(vault).await.len();
+    let records = w.live().await;
+    let (entries, state) = w.build(&w.ada, Vec::new()).await;
+    let resp = w.commit(rotation, entries, w.grants(&state)).await;
+    error_of(resp, 400, ErrorCode::LogInvalid).await;
+    w.assert_unchanged(rotation, log_len, &records).await;
+
+    let (entries, state) = w.build(&w.ada, vec![EntryBody::Remove { user: bea }]).await;
+    w.commit_ok(rotation, entries, &state).await;
+    let members = w.ada.members(vault).await;
+    assert!(!members.rotation_due);
+    assert!(members.members.iter().all(|m| m.user_id != bea));
+}
+
+#[tokio::test]
+async fn a_manager_can_post_the_remove_of_a_deleted_user() {
+    let w = world().await;
+    let (vault, bea) = (w.vault, w.bea.id());
+    delete_bea(&w).await;
+    w.ada
+        .append_ok(vault, EntryBody::Remove { user: bea }, None)
+        .await;
+    let members = w.ada.members(vault).await;
+    assert!(members.members.iter().all(|m| m.user_id != bea));
+    // The rotation is still owed.
+    assert!(members.rotation_due);
+}
+
 #[tokio::test]
 async fn grants_must_be_one_per_remaining_member_with_matching_keys() {
     let w = world().await;

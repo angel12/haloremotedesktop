@@ -24,7 +24,8 @@ use uuid::Uuid;
 
 use super::extract::{ApiJson, Authed};
 use super::members::{
-    apply_entry, decode_entry, forbidden, fresh_grant, log_conflict, replay_stored,
+    apply_entry, decode_entry, departed_members, forbidden, fresh_grant, log_conflict,
+    replay_stored,
 };
 use super::vaults::{check_id_and_type, no_vault, vault_id};
 use super::Failure;
@@ -332,8 +333,8 @@ fn commit_rotation(
         .collect::<Result<Vec<_>, _>>()?;
     check_entry_shape(&entries, rotation.new_key_id)?;
     let mut before = store::vault_members(conn, vault_id)?;
-    let admin_removed = store::admin_removed_members(conn, vault_id)?;
-    before.extend(&admin_removed);
+    let departed = departed_members(conn, &state)?;
+    before.extend(&departed);
     for entry in &entries {
         if entry.signer() != caller {
             return Err(forbidden("entries must be signed by you"));
@@ -346,13 +347,13 @@ fn commit_rotation(
             "the rotate entry's key_id is not the rotation's",
         ));
     }
-    if let Some(kept) = admin_removed
+    if let Some(kept) = departed
         .iter()
         .find(|user| state.members.contains_key(user))
     {
         return Err(Failure::new(
             ErrorCode::LogInvalid,
-            format!("{kept} was removed by an administrator: the entries must remove them"),
+            format!("{kept} no longer has access (removed by an administrator or deleted): the entries must remove them"),
         ));
     }
     let grants = grants_for(&state, &req.grants)?;
