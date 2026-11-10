@@ -5,11 +5,11 @@
 **Goal:** the cryptographic foundation of shared vaults, which both the server (Plan P2) and the client (Plan P3) build on:
 - the membership log's signed entry format;
 - the rules for replaying a log from its genesis, plus rollback and fork checks;
-- key commitments, sealing helpers for the CAK, credential keys and Personal Key, Ed25519 signing with a user's key pair, and key fingerprints.
+- key commitments, sealing helpers for the CAK and credential keys, the derived Personal Key, Ed25519 signing with a user's key pair, and key fingerprints.
 
 **Architecture:**
 - **`halo-vault-log`** (new crate, `crates/vault-log`) owns the log. It encodes entries to one canonical byte string, signs them over `"halo vault log v1" ‖ bytes`, chains them by SHA-256, and replays them into a `LogState` (members, roles, scopes, public keys, key ids, commitments). It depends only on ed25519-dalek, sha2, uuid and thiserror, and knows nothing about stores, HTTP or `core-vault`, so the server can verify logs without any client crypto.
-- **`halo-core-vault`** gains the client side of the keys: HKDF commitments that bind a vault key, CAK or CK to its id, sealed-box helpers for the new purposes, `UserKeyPair::sign`, and `Fingerprint`. It does not depend on `halo-vault-log`; `halo-ffi` (Plan P3) converts `UserPublicKeys` to `halo_vault_log::PublicKeys`.
+- **`halo-core-vault`** gains the client side of the keys: HKDF commitments that bind a vault key, CAK or CK to its id, sealed-box helpers for the new purposes, `UserKeyPair::sign`, `UserKeyPair::personal_key`, and `Fingerprint`. It does not depend on `halo-vault-log`; `halo-ffi` (Plan P3) converts `UserPublicKeys` to `halo_vault_log::PublicKeys`.
 
 **Tech Stack:** ed25519-dalek 3 (`verify_strict`), sha2 0.10, hkdf 0.12, x25519-dalek 3, proptest 1. All of them were already linked into the workspace, so `ThirdPartyNotices.txt` doesn't change.
 
@@ -18,7 +18,7 @@
 **Builds on:** the slice 2 result (Plans S1–S4), as merged on `claude/vault-server-core-spec`.
 
 **Provenance:** every diff in this plan was written and run before the plan, on the throwaway branch `draft/shared-p1`, one task per commit, with the gate passing after each.
-- `cargo test --workspace` totals after each task: 1371, 1393 and 1406.
+- `cargo test --workspace` totals after each task: 1371, 1393 and 1407.
 - An independent review found nothing critical or important. Its minor findings were fixed inside their tasks:
   - wrong spec section references;
   - `check_checkpoint` now says it compares hashes only and must follow a replay;
@@ -52,6 +52,7 @@ Apply the diffs exactly. If one doesn't apply, something doesn't compile, or a t
 - **A signer who isn't a member is `NotAuthorized`,** the same as a member who isn't a Manager (Task 2).
 - **Replay doesn't judge narrowing.** Whether a `change` needs a rotation is the server's and the app's decision, using `Scope::narrowed_by`. The log only records the new scope (Task 2).
 - **The log checks commitment ids, not values.** It never sees keys. A member's app checks each value against the key it unseals (Tasks 2, 3).
+- **The Personal Key is derived, not sealed** (a decision made after the P3 review): `UserKeyPair::personal_key` computes it on each device, so no server stores or supplies it and a server can't substitute one. The spec was updated to match (Task 3).
 - **`Fingerprint::parse_qr` is strict.** It accepts exactly what `qr_payload` produces: a lowercase, hyphenated UUID and 64 lowercase hex digits (Task 3).
 
 ## File Structure
@@ -63,9 +64,9 @@ Apply the diffs exactly. If one doesn't apply, something doesn't compile, or a t
 | `crates/vault-log/src/replay.rs` | `LogState`, `Member`, `replay`, `genesis_entry`, `next_entry`, `Checkpoint`, `check_checkpoint` |
 | `crates/vault-log/src/error.rs` | `LogError` |
 | `crates/core-vault/src/commitment.rs` | `commit_vault_key`, `commit_cak`, `commit_credential_key` |
-| `crates/core-vault/src/sealed.rs` | `seal_/open_` `cak`, `credential_key`, `personal_key`, and the `PURPOSE_*` constants |
+| `crates/core-vault/src/sealed.rs` | `seal_/open_` `cak` and `credential_key`, and the `PURPOSE_*` constants |
 | `crates/core-vault/src/fingerprint.rs` | `Fingerprint`, `fingerprint` |
-| `crates/core-vault/src/user_keys.rs` | `UserKeyPair::sign` |
+| `crates/core-vault/src/user_keys.rs` | `UserKeyPair::sign`, `UserKeyPair::personal_key` |
 
 ---
 
@@ -2970,9 +2971,9 @@ MSG
 - Consumes: the existing `seal_to` / `open_sealed`, `UserKeyPair`, `UserPublicKeys`, `VaultKey`.
 - Produces (`halo_core_vault`):
   - `commit_vault_key(&VaultKey, vault_id, key_id: u32) -> [u8; 32]`, `commit_cak(&VaultKey, vault_id, cak_key_id: u32) -> [u8; 32]`, `commit_credential_key(&VaultKey, vault_id, credential_id) -> [u8; 32]`: HKDF-SHA256(ikm = key, salt = vault id, info = `"halo key commit v1"` ‖ `"vk"`/`"cak"` ‖ key id u32 BE, or `"ck"` ‖ credential id);
-  - `PURPOSE_CAK = "cak"`, `PURPOSE_CREDENTIAL_KEY = "credential-key"`, `PURPOSE_PERSONAL_KEY = "personal-key"`;
-  - `seal_cak` / `open_cak(keys, vault_id, user_id, sealed) -> Result<VaultKey, VaultError>`; `seal_credential_key` / `open_credential_key(keys, vault_id, user_id, credential_id, sealed)`; `seal_personal_key` / `open_personal_key(keys, vault_id, user_id, sealed)`;
-  - `UserKeyPair::sign(&self, message: &[u8]) -> [u8; 64]` (Ed25519);
+  - `PURPOSE_CAK = "cak"`, `PURPOSE_CREDENTIAL_KEY = "credential-key"`;
+  - `seal_cak` / `open_cak(keys, vault_id, user_id, sealed) -> Result<VaultKey, VaultError>`; `seal_credential_key` / `open_credential_key(keys, vault_id, user_id, credential_id, sealed)`;
+  - `UserKeyPair::sign(&self, message: &[u8]) -> [u8; 64]` (Ed25519); `UserKeyPair::personal_key(&self, vault_id: Uuid, user_id: Uuid) -> VaultKey` = HKDF-SHA256(ikm = the X25519 secret, salt = vault id, info = `"halo personal key v1"` ‖ user id), never sent anywhere;
   - `Fingerprint(pub [u8; 32])` = SHA-256(x25519 ‖ ed25519) via `fingerprint(&UserPublicKeys)`, with `digit_groups() -> [String; 6]` (group i = bytes 5i..5i+5 as a big-endian 40-bit number mod 100000, zero-padded), `display()`, `qr_payload(user_id) -> "halo-fp:<uuid>:<64 hex>"`, `parse_qr(&str) -> Option<(Uuid, Fingerprint)>`.
 
 **Tests:** Commitments are deterministic and separated by key, vault, key id, credential id and kind; every seal/open pair round-trips, purposes don't cross and wrong ids fail; `sign` verifies with ed25519-dalek; fingerprint digits match an independent computation and the literal `25873 60152 08055 20003 97610 98233` for the all-zero key pair; QR payloads round-trip and malformed ones (uppercase, simple-form UUIDs, wrong lengths, extra text) are refused.
@@ -3269,7 +3270,7 @@ index 0000000000000000000000000000000000000000..8bf065116865b4acc56fd43d2ba66bbc
 +    }
 +}
 diff --git a/crates/core-vault/src/lib.rs b/crates/core-vault/src/lib.rs
-index 600a156c918c1ed66f68f00f970e84a31bfe4dda..a8e820656e01632716779b371a9bdda0e8a078eb 100644
+index 600a156c918c1ed66f68f00f970e84a31bfe4dda..99cda5c5523461b59020a3798d1736a67d3d11b2 100644
 --- a/crates/core-vault/src/lib.rs
 +++ b/crates/core-vault/src/lib.rs
 @@ -1,26 +1,32 @@
@@ -3300,17 +3301,17 @@ index 600a156c918c1ed66f68f00f970e84a31bfe4dda..a8e820656e01632716779b371a9bdda0
  pub use recovery::RecoveryKey;
  pub use sealed::{
 -    open_sealed, open_vault_key, seal_to, seal_vault_key, PURPOSE_VAULT_KEY, SEALED_VERSION,
-+    open_cak, open_credential_key, open_personal_key, open_sealed, open_vault_key, seal_cak,
-+    seal_credential_key, seal_personal_key, seal_to, seal_vault_key, PURPOSE_CAK,
-+    PURPOSE_CREDENTIAL_KEY, PURPOSE_PERSONAL_KEY, PURPOSE_VAULT_KEY, SEALED_VERSION,
++    open_cak, open_credential_key, open_sealed, open_vault_key, seal_cak, seal_credential_key,
++    seal_to, seal_vault_key, PURPOSE_CAK, PURPOSE_CREDENTIAL_KEY, PURPOSE_VAULT_KEY,
++    SEALED_VERSION,
  };
  pub use user_keys::{
      create_user_keys, NewUserKeys, UserKeyPair, UserPublicKeys, USER_PRIVATE_KEY_LEN,
 diff --git a/crates/core-vault/src/sealed.rs b/crates/core-vault/src/sealed.rs
-index d437798d344c5e2ce10c204b7aff301bbc1ec720..810a838baa35e3bbbe5688aeb8a15a68343f7062 100644
+index d437798d344c5e2ce10c204b7aff301bbc1ec720..654ffff357076bc8cefd64bb7f1071fb03b06fb0 100644
 --- a/crates/core-vault/src/sealed.rs
 +++ b/crates/core-vault/src/sealed.rs
-@@ -33,6 +33,13 @@ const INFO: &[u8] = b"halo sealed box v1";
+@@ -33,6 +33,11 @@ const INFO: &[u8] = b"halo sealed box v1";
  
  /// The purpose of a vault key sealed to a member (ids: vault id, user id).
  pub const PURPOSE_VAULT_KEY: &str = "vault-key";
@@ -3319,12 +3320,10 @@ index d437798d344c5e2ce10c204b7aff301bbc1ec720..810a838baa35e3bbbe5688aeb8a15a68
 +/// The purpose of one credential's key sealed to a member
 +/// (ids: vault id, user id, credential id; spec 2026-11-09 §3.1).
 +pub const PURPOSE_CREDENTIAL_KEY: &str = "credential-key";
-+/// The purpose of a personal key sealed to a member (ids: vault id, user id; spec 2026-11-09 §3.1).
-+pub const PURPOSE_PERSONAL_KEY: &str = "personal-key";
  
  fn aad(purpose: &str, ids: &[Uuid]) -> Result<Vec<u8>, VaultError> {
      let purpose_len = u16::try_from(purpose.len()).map_err(|_| VaultError::Malformed)?;
-@@ -165,6 +172,87 @@ pub fn open_vault_key(
+@@ -165,6 +170,61 @@ pub fn open_vault_key(
      VaultKey::from_slice(&plain)
  }
  
@@ -3383,41 +3382,15 @@ index d437798d344c5e2ce10c204b7aff301bbc1ec720..810a838baa35e3bbbe5688aeb8a15a68
 +    VaultKey::from_slice(&plain)
 +}
 +
-+/// Seals a personal key to a member (purpose `"personal-key"`, ids `vault_id ‖ user_id`).
-+pub fn seal_personal_key(
-+    recipient: &UserPublicKeys,
-+    vault_id: Uuid,
-+    user_id: Uuid,
-+    pk: &VaultKey,
-+) -> Result<Vec<u8>, VaultError> {
-+    seal_to(
-+        recipient,
-+        PURPOSE_PERSONAL_KEY,
-+        &[vault_id, user_id],
-+        pk.as_bytes(),
-+    )
-+}
-+
-+/// Opens a personal key sealed by [`seal_personal_key`].
-+pub fn open_personal_key(
-+    keys: &UserKeyPair,
-+    vault_id: Uuid,
-+    user_id: Uuid,
-+    sealed: &[u8],
-+) -> Result<VaultKey, VaultError> {
-+    let plain = open_sealed(keys, PURPOSE_PERSONAL_KEY, &[vault_id, user_id], sealed)?;
-+    VaultKey::from_slice(&plain)
-+}
-+
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -208,6 +296,88 @@ mod tests {
+@@ -208,6 +268,76 @@ mod tests {
          );
      }
  
 +    #[test]
-+    fn cak_credential_and_personal_key_boxes_round_trip() {
++    fn cak_and_credential_key_boxes_round_trip() {
 +        let keys = UserKeyPair::generate();
 +        let (v, u, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 +        let k = VaultKey::generate();
@@ -3432,11 +3405,6 @@ index d437798d344c5e2ce10c204b7aff301bbc1ec720..810a838baa35e3bbbe5688aeb8a15a68
 +            open_credential_key(&keys, v, u, c, &ck).unwrap().as_bytes(),
 +            k.as_bytes()
 +        );
-+        let pk = seal_personal_key(&keys.public(), v, u, &k).unwrap();
-+        assert_eq!(
-+            open_personal_key(&keys, v, u, &pk).unwrap().as_bytes(),
-+            k.as_bytes()
-+        );
 +    }
 +
 +    #[test]
@@ -3446,16 +3414,11 @@ index d437798d344c5e2ce10c204b7aff301bbc1ec720..810a838baa35e3bbbe5688aeb8a15a68
 +        let k = VaultKey::generate();
 +        let cak = seal_cak(&keys.public(), v, u, &k).unwrap();
 +        let vk = seal_vault_key(&keys.public(), v, u, &k).unwrap();
-+        let pk = seal_personal_key(&keys.public(), v, u, &k).unwrap();
 +        let ck = seal_credential_key(&keys.public(), v, u, c, &k).unwrap();
 +        let denied = VaultError::Decrypt;
 +
 +        assert_eq!(open_vault_key(&keys, v, u, &cak).unwrap_err(), denied);
-+        assert_eq!(open_personal_key(&keys, v, u, &cak).unwrap_err(), denied);
 +        assert_eq!(open_cak(&keys, v, u, &vk).unwrap_err(), denied);
-+        assert_eq!(open_cak(&keys, v, u, &pk).unwrap_err(), denied);
-+        assert_eq!(open_vault_key(&keys, v, u, &pk).unwrap_err(), denied);
-+        assert_eq!(open_personal_key(&keys, v, u, &vk).unwrap_err(), denied);
 +        assert_eq!(open_cak(&keys, v, u, &ck).unwrap_err(), denied);
 +        assert_eq!(
 +            open_credential_key(&keys, v, u, c, &cak).unwrap_err(),
@@ -3476,8 +3439,6 @@ index d437798d344c5e2ce10c204b7aff301bbc1ec720..810a838baa35e3bbbe5688aeb8a15a68
 +            open_cak(&keys, v, Uuid::new_v4(), &cak).unwrap_err(),
 +            denied
 +        );
-+        let pk = seal_personal_key(&keys.public(), v, u, &k).unwrap();
-+        assert_eq!(open_personal_key(&keys, u, v, &pk).unwrap_err(), denied);
 +        let ck = seal_credential_key(&keys.public(), v, u, c, &k).unwrap();
 +        assert_eq!(
 +            open_credential_key(&keys, v, u, Uuid::new_v4(), &ck).unwrap_err(),
@@ -3502,19 +3463,31 @@ index d437798d344c5e2ce10c204b7aff301bbc1ec720..810a838baa35e3bbbe5688aeb8a15a68
      fn short_and_unknown_versions_are_refused() {
          let keys = UserKeyPair::generate();
 diff --git a/crates/core-vault/src/user_keys.rs b/crates/core-vault/src/user_keys.rs
-index 42e1d6ee9fca4f4869beadc5b40464f1e725d422..ddf2a19325db5c92afa81bbc454907c923fa447e 100644
+index 42e1d6ee9fca4f4869beadc5b40464f1e725d422..5d24dcf80a8285a17f59f01057eb6c9190c0bc46 100644
 --- a/crates/core-vault/src/user_keys.rs
 +++ b/crates/core-vault/src/user_keys.rs
-@@ -19,7 +19,7 @@ use std::fmt;
+@@ -19,13 +19,18 @@ use std::fmt;
  
  use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
  use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 -use ed25519_dalek::SigningKey;
 +use ed25519_dalek::{Signer, SigningKey};
++use hkdf::Hkdf;
  use rand::RngCore;
++use sha2::Sha256;
++use uuid::Uuid;
  use x25519_dalek::{PublicKey, StaticSecret};
  use zeroize::Zeroizing;
-@@ -122,6 +122,12 @@ impl UserKeyPair {
+ 
+ use crate::header::{derive_kek, normalize, normalize_new, random_salt};
+-use crate::{KdfParams, RecoveryKey, VaultError};
++use crate::{KdfParams, RecoveryKey, VaultError, VaultKey};
++
++const PERSONAL_KEY_INFO: &[u8] = b"halo personal key v1";
+ 
+ /// Length of [`UserKeyPair::private_bytes`].
+ pub const USER_PRIVATE_KEY_LEN: usize = 64;
+@@ -122,6 +127,32 @@ impl UserKeyPair {
          }
      }
  
@@ -3524,10 +3497,71 @@ index 42e1d6ee9fca4f4869beadc5b40464f1e725d422..ddf2a19325db5c92afa81bbc454907c9
 +        self.ed25519.sign(message).to_bytes()
 +    }
 +
++    /// This user's Personal Key in one vault (it seals their `overlay`
++    /// records, "Save for me"):
++    /// HKDF-SHA256(ikm = X25519 secret, salt = vault id,
++    /// info = "halo personal key v1" ‖ user id).
++    ///
++    /// Each device computes it from the key pair; no server ever stores or
++    /// supplies it, so a server can't substitute another key for it.
++    pub fn personal_key(&self, vault_id: Uuid, user_id: Uuid) -> VaultKey {
++        let hk = Hkdf::<Sha256>::new(Some(vault_id.as_bytes()), self.x25519.as_bytes());
++        let mut info = Vec::with_capacity(PERSONAL_KEY_INFO.len() + 16);
++        info.extend_from_slice(PERSONAL_KEY_INFO);
++        info.extend_from_slice(user_id.as_bytes());
++        let mut out = VaultKey::empty();
++        // A 32-byte output is always within HKDF-SHA256's limit.
++        if hk.expand(&info, out.as_mut_bytes()).is_err() {
++            unreachable!("32 bytes is a valid HKDF-SHA256 output length");
++        }
++        out
++    }
++
      pub(crate) fn x25519_secret(&self) -> &StaticSecret {
          &self.x25519
      }
-@@ -295,6 +301,19 @@ mod tests {
+@@ -279,6 +310,40 @@ mod tests {
+ 
+     const KDF: KdfParams = KdfParams::INSECURE_FOR_TESTS;
+ 
++    #[test]
++    fn the_personal_key_is_derived_and_specific() {
++        let keys = UserKeyPair::generate();
++        let (vault, user) = (Uuid::new_v4(), Uuid::new_v4());
++        let pk = keys.personal_key(vault, user);
++        // Deterministic, and the same on another device holding the same keys.
++        assert_eq!(keys.personal_key(vault, user).as_bytes(), pk.as_bytes());
++        let other_device = UserKeyPair::from_private_bytes(&keys.private_bytes()).unwrap();
++        assert_eq!(
++            other_device.personal_key(vault, user).as_bytes(),
++            pk.as_bytes()
++        );
++        // Different per vault, per user and per key pair.
++        assert_ne!(
++            keys.personal_key(Uuid::new_v4(), user).as_bytes(),
++            pk.as_bytes()
++        );
++        assert_ne!(
++            keys.personal_key(vault, Uuid::new_v4()).as_bytes(),
++            pk.as_bytes()
++        );
++        assert_ne!(
++            UserKeyPair::generate().personal_key(vault, user).as_bytes(),
++            pk.as_bytes()
++        );
++        // Known answer: HKDF-SHA256(x25519 secret, salt = vault, info ‖ user).
++        let hk = Hkdf::<Sha256>::new(Some(vault.as_bytes()), &keys.private_bytes()[..32]);
++        let mut info = b"halo personal key v1".to_vec();
++        info.extend_from_slice(user.as_bytes());
++        let mut expected = [0u8; 32];
++        hk.expand(&info, &mut expected).unwrap();
++        assert_eq!(pk.as_bytes(), &expected);
++    }
++
+     #[test]
+     fn private_bytes_round_trip_and_public_keys_are_stable() {
+         let keys = UserKeyPair::generate();
+@@ -295,6 +360,19 @@ mod tests {
          assert_eq!(format!("{keys:?}"), "UserKeyPair(***)");
      }
  
@@ -3561,7 +3595,9 @@ git commit -m "$(cat <<'MSG'
 feat(vault): add key commitments, grant sealing helpers and fingerprints
 
 Adds HKDF key commitments for the membership log, seal/open helpers for
-CAK, credential and personal keys, Ed25519 signing on UserKeyPair, and
+CAK and credential keys, the Personal Key derived from a UserKeyPair
+(HKDF of the X25519 secret with the vault and user ids; no server ever
+holds or supplies it), Ed25519 signing on UserKeyPair, and
 fingerprints with digit groups and a QR payload (spec §3).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

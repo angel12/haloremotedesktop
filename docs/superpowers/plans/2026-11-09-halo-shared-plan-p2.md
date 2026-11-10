@@ -24,7 +24,7 @@
 **Builds on:** Plan P1 (`docs/superpowers/plans/2026-11-09-halo-shared-plan-p1.md`), applied first.
 
 **Provenance:** every diff in this plan was written and run before the plan, on the throwaway branch `draft/shared-p2`, one task per commit, with the full gate re-run on every commit after the review fixes were folded in.
-- `cargo test --workspace` totals after each task: 1413, 1437, 1470, 1495, 1518, 1529 and 1530 (1406 before).
+- `cargo test --workspace` totals after each task: 1415, 1438, 1470, 1495, 1518, 1529 and 1530 (1407 before).
 - An independent review found nothing critical. It found three important issues, all fixed inside their tasks:
   - a non-Manager could overwrite a tombstone with another record type (even an overlay), hiding a delete from other members;
   - rotation staging had no size cap and accepted unknown ids;
@@ -58,6 +58,7 @@ Apply the diffs exactly. If one doesn't apply, something doesn't compile, or a t
 
 ## Deviations from the spec
 
+- **No Personal Key on the server:** the Personal Key is derived on each device (Plan P1), so there is no `grants.wrapped_pk`, no `wrapped_pk` in a grant and no `PUT /vaults/{v}/me/personal-key`. A grant carrying an old `wrapped_pk` still parses, and the field is dropped (Tasks 1–3).
 - **Error bodies:** `log_conflict` carries the head as `log_head` (`head` stays `cursor_ahead`'s seq), and `changed_since_stage` carries `ids` (Task 1).
 - **Per-record results:** a push is never refused whole for a role. Each record answers `ok`, `conflict`, `stale_key` or the new per-record `forbidden` (Tasks 1, 4).
 - **`rotations.touched_at`:** the one-hour abandonment counts from the last *successful* request (Tasks 2, 5).
@@ -123,11 +124,11 @@ Apply the diffs exactly. If one doesn't apply, something doesn't compile, or a t
 - Produces (`halo_server_api`):
   - `API_VERSION` 2.0;
   - `Scope::Selected(Vec<Uuid>)`, `SealedCk { credential_id, sealed }`, `LogHead { seq, hash }`;
-  - `Grant { role, scope, key_id, cak_key_id, wrapped_vk, wrapped_cak?, wrapped_cks, wrapped_pk? }`, `VaultSummary { .., log_head?, rotation_due }`, `CreateVaultRequest { id, genesis, wrapped_vk, wrapped_cak }`;
+  - `Grant { role, scope, key_id, cak_key_id, wrapped_vk, wrapped_cak?, wrapped_cks }`, `VaultSummary { .., log_head?, rotation_due }`, `CreateVaultRequest { id, genesis, wrapped_vk, wrapped_cak }`;
   - `RecordIn`/`RecordOut` with `key_id`; `PushResult::{Ok, Conflict, StaleKey { id, key_id }, Forbidden { id }}`; `RTYPE_OVERLAY`, `RTYPE_CREDENTIAL`;
-  - in `members.rs`: `UserOut`, `UsersQuery`, `UsersResponse`, `LogQuery`, `LogResponse`, `MemberOut`, `MembersResponse`, `GrantKeys`, `AppendLogRequest`, `AppendLogResponse`, `LeaveRequest`, `PersonalKeyRequest`, `StartRotationRequest`, `StartRotationResponse`, `StagedRecord`, `StageRequest`, `CommitRotationRequest`, `CommitRotationResponse`;
+  - in `members.rs`: `UserOut`, `UsersQuery`, `UsersResponse`, `LogQuery`, `LogResponse`, `MemberOut`, `MembersResponse`, `GrantKeys`, `AppendLogRequest`, `AppendLogResponse`, `LeaveRequest`, `StartRotationRequest`, `StartRotationResponse`, `StagedRecord`, `StageRequest`, `CommitRotationRequest`, `CommitRotationResponse`;
   - `StreamEvent::{MembersChanged { members_changed }, Rekeyed { rekeyed, key_id }}`;
-  - `ErrorCode::{LogConflict, LogMissing, LogInvalid, KeyMismatch, LastManager, RotationRequired, RotationOpen, ChangedSinceStage, PersonalKeyExists, NotAMember}`, with the error body's `log_head` and `ids`.
+  - `ErrorCode::{LogConflict, LogMissing, LogInvalid, KeyMismatch, LastManager, RotationRequired, RotationOpen, ChangedSinceStage, NotAMember}`, with the error body's `log_head` and `ids`.
 - Behaviour is unchanged: the server fills the new fields with slice 2 values (key 1, derived CAK id 1), and clients send `key_id` 1.
 
 **Tests:** Every new type round-trips with its JSON shape pinned; optional fields are skipped when empty; the new error codes have their HTTP statuses; existing server, sync-http and ffi tests pass with the new fields; the sync-http "newer major" tests use 3.0.
@@ -250,7 +251,7 @@ index 732da1c625ee124c8ff6c85e71b7895d3b4d853c..c190450bb57e4f9eb1b0a15eda1216f1
          ))
          .unwrap();
 diff --git a/crates/server-api/src/error.rs b/crates/server-api/src/error.rs
-index 816015394f3b03053b5e19426fc29aee22b9c49e..0c3bbd249e3f4d2217885392c50072bc5ad16987 100644
+index 816015394f3b03053b5e19426fc29aee22b9c49e..286e9b207c4bb2986ea450d1aeca069c47a8c6b6 100644
 --- a/crates/server-api/src/error.rs
 +++ b/crates/server-api/src/error.rs
 @@ -1,10 +1,11 @@
@@ -291,7 +292,7 @@ index 816015394f3b03053b5e19426fc29aee22b9c49e..0c3bbd249e3f4d2217885392c50072bc
          }
      }
  }
-@@ -76,6 +87,31 @@ pub enum ErrorCode {
+@@ -76,6 +87,29 @@ pub enum ErrorCode {
      /// server was restored from a backup). The body's `head` is the latest
      /// `seq`; reset the cursor to 0 and pull everything again.
      CursorAhead,
@@ -316,14 +317,12 @@ index 816015394f3b03053b5e19426fc29aee22b9c49e..0c3bbd249e3f4d2217885392c50072bc
 +    /// 409: a rotation commit where live records are missing from the staged
 +    /// set or changed since staging; the body's `ids` lists them.
 +    ChangedSinceStage,
-+    /// 409: the member already has a Personal Key set.
-+    PersonalKeyExists,
 +    /// 404: the user is not a member of the vault.
 +    NotAMember,
      /// 413: request body over [`crate::MAX_BODY_BYTES`].
      PayloadTooLarge,
      /// 429: too many failures from this address or for this username.
-@@ -95,7 +131,10 @@ impl ErrorCode {
+@@ -95,7 +129,10 @@ impl ErrorCode {
      /// The HTTP status the server sends with this code.
      pub fn http_status(self) -> u16 {
          match self {
@@ -335,7 +334,7 @@ index 816015394f3b03053b5e19426fc29aee22b9c49e..0c3bbd249e3f4d2217885392c50072bc
              ErrorCode::InvalidCredentials
              | ErrorCode::Unauthorized
              | ErrorCode::InvalidToken
-@@ -103,11 +142,19 @@ impl ErrorCode {
+@@ -103,11 +140,18 @@ impl ErrorCode {
              | ErrorCode::DeviceRevoked
              | ErrorCode::IdleExpired => 401,
              ErrorCode::UserDisabled | ErrorCode::Forbidden => 403,
@@ -352,12 +351,11 @@ index 816015394f3b03053b5e19426fc29aee22b9c49e..0c3bbd249e3f4d2217885392c50072bc
 +            | ErrorCode::LastManager
 +            | ErrorCode::RotationRequired
 +            | ErrorCode::RotationOpen
-+            | ErrorCode::ChangedSinceStage
-+            | ErrorCode::PersonalKeyExists => 409,
++            | ErrorCode::ChangedSinceStage => 409,
              ErrorCode::PayloadTooLarge => 413,
              ErrorCode::Throttled | ErrorCode::TotpLocked => 429,
              ErrorCode::Internal | ErrorCode::Unknown => 500,
-@@ -169,6 +216,16 @@ mod tests {
+@@ -169,6 +213,15 @@ mod tests {
              (ErrorCode::VaultExists, "vault_exists", 409),
              (ErrorCode::VaultIdUnavailable, "vault_id_unavailable", 409),
              (ErrorCode::CursorAhead, "cursor_ahead", 409),
@@ -369,12 +367,11 @@ index 816015394f3b03053b5e19426fc29aee22b9c49e..0c3bbd249e3f4d2217885392c50072bc
 +            (ErrorCode::RotationRequired, "rotation_required", 409),
 +            (ErrorCode::RotationOpen, "rotation_open", 409),
 +            (ErrorCode::ChangedSinceStage, "changed_since_stage", 409),
-+            (ErrorCode::PersonalKeyExists, "personal_key_exists", 409),
 +            (ErrorCode::NotAMember, "not_a_member", 404),
              (ErrorCode::PayloadTooLarge, "payload_too_large", 413),
              (ErrorCode::Throttled, "throttled", 429),
              (ErrorCode::TotpLocked, "totp_locked", 429),
-@@ -204,8 +261,15 @@ mod tests {
+@@ -204,8 +257,14 @@ mod tests {
              grant: crate::Grant {
                  role: crate::Role::Manager,
                  scope: crate::Scope::All,
@@ -383,14 +380,13 @@ index 816015394f3b03053b5e19426fc29aee22b9c49e..0c3bbd249e3f4d2217885392c50072bc
                  wrapped_vk: crate::Blob(vec![7; 4]),
 +                wrapped_cak: None,
 +                wrapped_cks: vec![],
-+                wrapped_pk: None,
              },
 +            log_head: None,
 +            rotation_due: false,
          };
          let exists = ApiError {
              vault: Some(Box::new(summary)),
-@@ -218,6 +282,29 @@ mod tests {
+@@ -218,6 +277,29 @@ mod tests {
          assert_eq!(serde_json::from_value::<ApiError>(value).unwrap(), exists);
      }
  
@@ -421,7 +417,7 @@ index 816015394f3b03053b5e19426fc29aee22b9c49e..0c3bbd249e3f4d2217885392c50072bc
      fn unknown_codes_from_a_newer_server_still_parse() {
          let err: ApiError = serde_json::from_str(r#"{"code":"brand_new","message":"x"}"#).unwrap();
 diff --git a/crates/server-api/src/lib.rs b/crates/server-api/src/lib.rs
-index de7023fece150ca4bee66fc1a6ef0d8469b2abc4..cee5cae0ae899e988103426ef8076af087314299 100644
+index de7023fece150ca4bee66fc1a6ef0d8469b2abc4..4e5e2ec7f9951377df369f6f3cf53bfed2280529 100644
 --- a/crates/server-api/src/lib.rs
 +++ b/crates/server-api/src/lib.rs
 @@ -8,6 +8,7 @@
@@ -432,15 +428,14 @@ index de7023fece150ca4bee66fc1a6ef0d8469b2abc4..cee5cae0ae899e988103426ef8076af0
  mod stream;
  mod vaults;
  mod version;
-@@ -18,10 +19,17 @@ pub use auth::{
+@@ -18,10 +19,16 @@ pub use auth::{
  };
  pub use blob::Blob;
  pub use error::{ApiError, ErrorCode};
 +pub use members::{
 +    AppendLogRequest, AppendLogResponse, CommitRotationRequest, CommitRotationResponse, GrantKeys,
-+    LeaveRequest, LogQuery, LogResponse, MemberOut, MembersResponse, PersonalKeyRequest,
-+    StageRequest, StagedRecord, StartRotationRequest, StartRotationResponse, UserOut, UsersQuery,
-+    UsersResponse,
++    LeaveRequest, LogQuery, LogResponse, MemberOut, MembersResponse, StageRequest, StagedRecord,
++    StartRotationRequest, StartRotationResponse, UserOut, UsersQuery, UsersResponse,
 +};
  pub use stream::{SignOutReason, StreamAuth, StreamEvent};
  pub use vaults::{
@@ -455,12 +450,12 @@ index de7023fece150ca4bee66fc1a6ef0d8469b2abc4..cee5cae0ae899e988103426ef8076af0
  pub use version::{ApiVersion, API_VERSION, API_VERSION_HEADER};
 diff --git a/crates/server-api/src/members.rs b/crates/server-api/src/members.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8d8da6409c60fc133367a5ee2e7d7f3c00939cfa
+index 0000000000000000000000000000000000000000..5da5a2c967aa54989801021205185c94e93d69e5
 --- /dev/null
 +++ b/crates/server-api/src/members.rs
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,277 @@
 +//! Wire types of the shared-vault endpoints: user search, the membership log,
-+//! members, the personal key and key rotation.
++//! members and key rotation.
 +
 +use serde::{Deserialize, Serialize};
 +use uuid::Uuid;
@@ -556,12 +551,6 @@ index 0000000000000000000000000000000000000000..8d8da6409c60fc133367a5ee2e7d7f3c
 +#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 +pub struct LeaveRequest {
 +    pub entry: Blob,
-+}
-+
-+/// `PUT /vaults/{v}/me/personal-key` → 204; 409 `personal_key_exists` if set.
-+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-+pub struct PersonalKeyRequest {
-+    pub wrapped_pk: Blob,
 +}
 +
 +/// `POST /vaults/{v}/rotations` (managers only).
@@ -708,9 +697,6 @@ index 0000000000000000000000000000000000000000..8d8da6409c60fc133367a5ee2e7d7f3c
 +        round_trip(&LeaveRequest {
 +            entry: Blob(vec![1]),
 +        });
-+        round_trip(&PersonalKeyRequest {
-+            wrapped_pk: Blob(vec![4]),
-+        });
 +    }
 +
 +    #[test]
@@ -782,7 +768,7 @@ index 89084b5a4d51a33eb0da9ea00a826e1dc9995ba3..0138a00fe61b7ae4290ef5344cadea94
                  StreamEvent::SignedOut {
                      signed_out: SignOutReason::Revoked,
 diff --git a/crates/server-api/src/vaults.rs b/crates/server-api/src/vaults.rs
-index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986dc6dac95 100644
+index aa5f867c207431dc9942e4770abd0ae659202fe7..8392f03fccc86bc74f8fe97861065419b6f1f000 100644
 --- a/crates/server-api/src/vaults.rs
 +++ b/crates/server-api/src/vaults.rs
 @@ -14,7 +14,7 @@ pub const MAX_CHANGES_LIMIT: u32 = 500;
@@ -832,7 +818,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
  }
  
  /// The caller's grant on a vault.
-@@ -44,8 +64,22 @@ pub enum Scope {
+@@ -44,8 +64,19 @@ pub enum Scope {
  pub struct Grant {
      pub role: Role,
      pub scope: Scope,
@@ -849,13 +835,10 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
 +    /// The credential keys of a `Scope::Selected` member.
 +    #[serde(default, skip_serializing_if = "Vec::is_empty")]
 +    pub wrapped_cks: Vec<SealedCk>,
-+    /// The member's own Personal Key, sealed to themselves.
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    pub wrapped_pk: Option<Blob>,
  }
  
  /// One entry of `GET /vaults`.
-@@ -55,6 +89,12 @@ pub struct VaultSummary {
+@@ -55,6 +86,12 @@ pub struct VaultSummary {
      pub owner_id: Uuid,
      pub created_at: i64,
      pub grant: Grant,
@@ -868,7 +851,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
  }
  
  /// `GET /vaults` → 200.
-@@ -71,7 +111,12 @@ pub struct VaultList {
+@@ -71,7 +108,12 @@ pub struct VaultList {
  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
  pub struct CreateVaultRequest {
      pub id: Uuid,
@@ -881,7 +864,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
  }
  
  /// Query of `GET /vaults/{v}/changes`. `cursor` defaults to 0 (everything),
-@@ -95,6 +140,8 @@ pub struct RecordOut {
+@@ -95,6 +137,8 @@ pub struct RecordOut {
      pub seq: u64,
      pub envelope: Blob,
      pub deleted: bool,
@@ -890,7 +873,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
  }
  
  /// `GET /vaults/{v}/changes` → 200: records with `seq > cursor`, ascending.
-@@ -127,6 +174,8 @@ pub struct RecordIn {
+@@ -127,6 +171,8 @@ pub struct RecordIn {
      pub envelope: Blob,
      #[serde(default)]
      pub deleted: bool,
@@ -899,7 +882,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
  }
  
  /// `POST /vaults/{v}/records`.
-@@ -137,12 +186,30 @@ pub struct PushRequest {
+@@ -137,12 +183,30 @@ pub struct PushRequest {
  
  /// Outcome for one pushed record.
  /// Wire form: `{ "result": "ok", "id", "seq" }` or
@@ -933,7 +916,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
  }
  
  /// `POST /vaults/{v}/records` → 200: one result per record, in request order.
-@@ -164,6 +231,7 @@ mod tests {
+@@ -164,6 +228,7 @@ mod tests {
              seq: 7,
              envelope: Blob(vec![1, 2, 3]),
              deleted: false,
@@ -941,7 +924,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
          }
      }
  
-@@ -177,8 +245,15 @@ mod tests {
+@@ -177,8 +242,14 @@ mod tests {
                  grant: Grant {
                      role: Role::Manager,
                      scope: Scope::All,
@@ -950,14 +933,13 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
                      wrapped_vk: Blob(vec![7; 8]),
 +                    wrapped_cak: None,
 +                    wrapped_cks: vec![],
-+                    wrapped_pk: None,
                  },
 +                log_head: None,
 +                rotation_due: false,
              }],
          };
          let value = serde_json::to_value(&list).unwrap();
-@@ -191,8 +266,8 @@ mod tests {
+@@ -191,8 +262,8 @@ mod tests {
      fn scopes_have_a_stable_wire_form() {
          assert_eq!(serde_json::to_value(Scope::None).unwrap(), json!("none"));
          assert_eq!(
@@ -968,7 +950,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
          );
          assert!(Role::Editor.can_write() && !Role::Viewer.can_write());
      }
-@@ -221,7 +296,7 @@ mod tests {
+@@ -221,7 +292,7 @@ mod tests {
      #[test]
      fn push_round_trips_with_tagged_results() {
          let req: PushRequest = serde_json::from_value(json!({ "records": [
@@ -977,7 +959,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
          ]}))
          .unwrap();
          assert!(!req.records[0].deleted);
-@@ -235,6 +310,11 @@ mod tests {
+@@ -235,6 +306,11 @@ mod tests {
                      id: "host-1".into(),
                      server: record(),
                  },
@@ -989,7 +971,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
              ],
          };
          let value = serde_json::to_value(&resp).unwrap();
-@@ -244,10 +324,20 @@ mod tests {
+@@ -244,10 +320,20 @@ mod tests {
          );
          assert_eq!(value["results"][1]["result"], json!("conflict"));
          assert_eq!(value["results"][1]["server"]["seq"], json!(7));
@@ -1010,10 +992,30 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
          };
          let text = serde_json::to_string(&create).unwrap();
          assert_eq!(
-@@ -255,4 +345,54 @@ mod tests {
+@@ -255,4 +341,73 @@ mod tests {
              create
          );
      }
++
++    /// The Personal Key is derived on each device now; a grant that still
++    /// carries the old `wrapped_pk` field parses, and the field is dropped.
++    #[test]
++    fn a_grant_with_the_old_wrapped_pk_field_parses_without_it() {
++        let grant: Grant = serde_json::from_value(json!({
++            "role": "viewer",
++            "scope": "none",
++            "key_id": 1,
++            "cak_key_id": 1,
++            "wrapped_vk": "Bw",
++            "wrapped_pk": "BA",
++        }))
++        .unwrap();
++        assert_eq!(grant.wrapped_vk, Blob(vec![7]));
++        assert!(serde_json::to_value(&grant)
++            .unwrap()
++            .get("wrapped_pk")
++            .is_none());
++    }
 +
 +    #[test]
 +    fn a_full_grant_and_summary_round_trip() {
@@ -1032,7 +1034,6 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
 +                    credential_id: Uuid::from_u128(5),
 +                    sealed: Blob(vec![3]),
 +                }],
-+                wrapped_pk: Some(Blob(vec![4])),
 +            },
 +            log_head: Some(LogHead {
 +                seq: 6,
@@ -1048,7 +1049,7 @@ index aa5f867c207431dc9942e4770abd0ae659202fe7..6afa1871df31de4e2925d900c317b986
 +            value["grant"]["wrapped_cks"][0],
 +            json!({ "credential_id": Uuid::from_u128(5), "sealed": "Aw" })
 +        );
-+        assert_eq!(value["grant"]["wrapped_pk"], json!("BA"));
++        assert!(value["grant"].get("wrapped_pk").is_none());
 +        assert_eq!(value["log_head"]["seq"], json!(6));
 +        assert_eq!(value["rotation_due"], json!(true));
 +        assert_eq!(
@@ -1101,10 +1102,10 @@ index 579bee26d4f7e92b990a925ee691c1913617cc56..a8297c375df8db9d46f127d3a2fe1dc9
          assert!(!API_VERSION.is_compatible_with(newer_major));
      }
 diff --git a/crates/server/src/api/vaults.rs b/crates/server/src/api/vaults.rs
-index 58166ad9842cd9df666f8cd7a070c37ae3d0f283..e866ee3d164d0dfe4086b6fd8b3c4b200b8329a9 100644
+index 58166ad9842cd9df666f8cd7a070c37ae3d0f283..678f68330921c8aaec792c64cec68686eef363b3 100644
 --- a/crates/server/src/api/vaults.rs
 +++ b/crates/server/src/api/vaults.rs
-@@ -29,8 +29,15 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
+@@ -29,8 +29,14 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
          grant: Grant {
              role: grant.role,
              scope: grant.scope,
@@ -1113,7 +1114,6 @@ index 58166ad9842cd9df666f8cd7a070c37ae3d0f283..e866ee3d164d0dfe4086b6fd8b3c4b20
              wrapped_vk: grant.wrapped_vk.into(),
 +            wrapped_cak: None,
 +            wrapped_cks: Vec::new(),
-+            wrapped_pk: None,
          },
 +        log_head: None,
 +        rotation_due: false,
@@ -1427,14 +1427,14 @@ feat(server-api): add the shared-vault wire types and move to API 2.0
 API_VERSION is now 2.0. New in halo-server-api: SealedCk, LogHead,
 RTYPE_OVERLAY/RTYPE_CREDENTIAL, and a members module (UserOut, UsersQuery,
 UsersResponse, LogQuery, LogResponse, MemberOut, MembersResponse,
-GrantKeys, AppendLogRequest/Response, LeaveRequest, PersonalKeyRequest,
+GrantKeys, AppendLogRequest/Response, LeaveRequest,
 StartRotationRequest/Response, StagedRecord, StageRequest,
 CommitRotationRequest/Response). Scope::Selected now holds Vec<Uuid>.
 Grant, VaultSummary, CreateVaultRequest, RecordIn and RecordOut gain the
 slice 3 fields; PushResult gains StaleKey and Forbidden; StreamEvent gains
-MembersChanged and Rekeyed; ten new ErrorCodes (log_conflict, log_missing,
+MembersChanged and Rekeyed; nine new ErrorCodes (log_conflict, log_missing,
 log_invalid, key_mismatch, last_manager, rotation_required, rotation_open,
-changed_since_stage, personal_key_exists, not_a_member). ApiError gains
+changed_since_stage, not_a_member). ApiError gains
 log_head (boxed, for log_conflict) and ids (for changed_since_stage).
 
 Behaviour does not change yet. The server fills the new fields with slice 2
@@ -1472,8 +1472,8 @@ MSG
 - Consumes: `halo_vault_log::{LogEntry, Hash, GENESIS_PREV_HASH}`, Task 1's types.
 - Produces (`halo_server::store`, all on `&Connection` so a transaction can compose them):
   - `log.rs`: `StoredHead { seq, hash }`, `log_head`, `load_log`, `load_log_after`, `append_log(conn, vault, &[LogEntry], now) -> StoredHead` (checks seq and prev_hash only);
-  - `vaults.rs`: `create_vault_with_genesis`, `set_vault_key_id`, `set_rotation_due`, `clear_rotation_due`; `Vault` gains `key_id`, `rotation_due`, `log_head`; `GrantRow` gains `key_id`, `cak_key_id`, `wrapped_cak`, `wrapped_pk`, `wrapped_cks`;
-  - `members.rs`: `GrantKeys`, `NewGrant`, `MemberRow`, `insert_grant`, `update_grant`, `delete_grant`, `replace_grants`, `list_members`, `mark_admin_removed`, `admin_removed_members`, `set_personal_key`, `delete_overlays`;
+  - `vaults.rs`: `create_vault_with_genesis`, `set_vault_key_id`, `set_rotation_due`, `clear_rotation_due`; `Vault` gains `key_id`, `rotation_due`, `log_head`; `GrantRow` gains `key_id`, `cak_key_id`, `wrapped_cak`, `wrapped_cks`;
+  - `members.rs`: `GrantKeys`, `NewGrant`, `MemberRow`, `insert_grant`, `update_grant`, `delete_grant`, `replace_grants`, `list_members`, `mark_admin_removed`, `admin_removed_members`, `delete_overlays`;
   - `users.rs`: `UserWithKeys`, `MAX_USER_SEARCH` (50), `search_users`;
   - `rotations.rs`: `ROTATION_IDLE_SECS`, `Rotation`, `StagedCommit::{Committed, ChangedSinceStage}`, `create_rotation`, `open_rotation`, `find_rotation`, `touch_rotation`, `abandon_stale_rotation`, `abandon_rotation`, `stage_records`, `staged_count`, `commit_staged_rotation`.
 - Migration v3 (spec §5.1, plus `grants.cak_key_id` and `rotations.touched_at`): existing grants become Manager, All, key 1, derived CAK id 1.
@@ -1510,7 +1510,7 @@ index ec46f799dc30d02faefecfbd3340398331be2b42..0d3bf9cd8248ecc2356b5e33a7ec7cff
  serde_json.workspace = true
  uuid.workspace = true
 diff --git a/crates/server/src/api/vaults.rs b/crates/server/src/api/vaults.rs
-index e866ee3d164d0dfe4086b6fd8b3c4b200b8329a9..f773030b35c65524b9b050c929186e12bf9cea77 100644
+index 678f68330921c8aaec792c64cec68686eef363b3..5a6174bb78879ba99b0efc4d82ad8ae138019080 100644
 --- a/crates/server/src/api/vaults.rs
 +++ b/crates/server/src/api/vaults.rs
 @@ -5,8 +5,9 @@ use axum::extract::{Path, Query, State};
@@ -1525,7 +1525,7 @@ index e866ee3d164d0dfe4086b6fd8b3c4b200b8329a9..f773030b35c65524b9b050c929186e12
  };
  use rusqlite::TransactionBehavior;
  use uuid::Uuid;
-@@ -29,15 +30,25 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
+@@ -29,14 +30,24 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
          grant: Grant {
              role: grant.role,
              scope: grant.scope,
@@ -1536,7 +1536,6 @@ index e866ee3d164d0dfe4086b6fd8b3c4b200b8329a9..f773030b35c65524b9b050c929186e12
              wrapped_vk: grant.wrapped_vk.into(),
 -            wrapped_cak: None,
 -            wrapped_cks: Vec::new(),
--            wrapped_pk: None,
 +            wrapped_cak: grant.wrapped_cak.map(Into::into),
 +            wrapped_cks: grant
 +                .wrapped_cks
@@ -1546,7 +1545,6 @@ index e866ee3d164d0dfe4086b6fd8b3c4b200b8329a9..f773030b35c65524b9b050c929186e12
 +                    sealed: sealed.into(),
 +                })
 +                .collect(),
-+            wrapped_pk: grant.wrapped_pk.map(Into::into),
          },
 -        log_head: None,
 -        rotation_due: false,
@@ -1559,10 +1557,10 @@ index e866ee3d164d0dfe4086b6fd8b3c4b200b8329a9..f773030b35c65524b9b050c929186e12
  }
  
 diff --git a/crates/server/src/db.rs b/crates/server/src/db.rs
-index 3080b8aac9f9a1e4bd423851c00e23046e9f97dd..f61eb1962967a81e4c5378716138f21360abff2f 100644
+index 3080b8aac9f9a1e4bd423851c00e23046e9f97dd..985d4ce8975ed4709a33c79647b6d7000090bb5c 100644
 --- a/crates/server/src/db.rs
 +++ b/crates/server/src/db.rs
-@@ -133,6 +133,68 @@ pub const MIGRATIONS: &[&str] = &[
+@@ -133,6 +133,67 @@ pub const MIGRATIONS: &[&str] = &[
      INSERT OR IGNORE INTO server_settings (key, value)
          VALUES ('store_epoch', lower(hex(randomblob(16))));
      "#,
@@ -1584,7 +1582,6 @@ index 3080b8aac9f9a1e4bd423851c00e23046e9f97dd..f61eb1962967a81e4c5378716138f213
 +    ALTER TABLE grants ADD COLUMN key_id INTEGER NOT NULL DEFAULT 1;
 +    ALTER TABLE grants ADD COLUMN cak_key_id INTEGER NOT NULL DEFAULT 1;
 +    ALTER TABLE grants ADD COLUMN wrapped_cak BLOB;
-+    ALTER TABLE grants ADD COLUMN wrapped_pk BLOB;
 +    ALTER TABLE grants ADD COLUMN admin_removed_at INTEGER;
 +    UPDATE grants SET role = 'manager', scope = '"all"';
 +
@@ -1631,7 +1628,7 @@ index 3080b8aac9f9a1e4bd423851c00e23046e9f97dd..f61eb1962967a81e4c5378716138f213
  ];
  
  /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
-@@ -333,15 +395,19 @@ mod tests {
+@@ -333,15 +394,19 @@ mod tests {
              "access_tokens",
              "admin_sessions",
              "devices",
@@ -1651,7 +1648,7 @@ index 3080b8aac9f9a1e4bd423851c00e23046e9f97dd..f61eb1962967a81e4c5378716138f213
              "vault_seq",
              "vaults",
          ] {
-@@ -412,6 +478,119 @@ mod tests {
+@@ -412,6 +477,116 @@ mod tests {
          );
      }
  
@@ -1725,10 +1722,7 @@ index 3080b8aac9f9a1e4bd423851c00e23046e9f97dd..f61eb1962967a81e4c5378716138f213
 +            );
 +            assert_eq!(grant.wrapped_vk, vec![0x0a, 0x0b]);
 +            assert_eq!((grant.key_id, grant.cak_key_id), (1, 1));
-+            assert_eq!(
-+                (grant.wrapped_cak, grant.wrapped_pk, grant.wrapped_cks),
-+                (None, None, vec![])
-+            );
++            assert_eq!((grant.wrapped_cak, grant.wrapped_cks), (None, vec![]));
 +            let removed: Option<i64> = conn.query_row(
 +                "SELECT admin_removed_at FROM grants WHERE vault_id = ?1",
 +                [vault],
@@ -2001,10 +1995,10 @@ index 0000000000000000000000000000000000000000..9fe865b854c7ac9baa42aa8ebca775ca
 +}
 diff --git a/crates/server/src/store/members.rs b/crates/server/src/store/members.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d87b2d6ff922a5dce29d4d4a67ac8a49213ee1cc
+index 0000000000000000000000000000000000000000..699cc4fe80db679c28a922d1e28e711f1af0f661
 --- /dev/null
 +++ b/crates/server/src/store/members.rs
-@@ -0,0 +1,617 @@
+@@ -0,0 +1,582 @@
 +//! Grant changes and member listings of shared vaults. Each function is one
 +//! step; callers combine them with [`append_log`](super::append_log) in a
 +//! single transaction so the log and the grants never disagree.
@@ -2116,8 +2110,8 @@ index 0000000000000000000000000000000000000000..d87b2d6ff922a5dce29d4d4a67ac8a49
 +
 +/// A member's new role and scope with the complete set of their other keys:
 +/// `keys` replaces their `wrapped_cak` and credential keys (so narrowing
-+/// drops what is no longer wanted). The vault key, personal key and
-+/// `created_at` stay. Returns false if the member has no grant.
++/// drops what is no longer wanted). The vault key and `created_at`
++/// stay. Returns false if the member has no grant.
 +pub fn update_grant(
 +    conn: &Connection,
 +    vault_id: Uuid,
@@ -2159,7 +2153,7 @@ index 0000000000000000000000000000000000000000..d87b2d6ff922a5dce29d4d4a67ac8a49
 +
 +/// Replaces the vault's grants with `grants` (a committed rotation): every
 +/// other grant is deleted, including those of administrator-removed
-+/// members; a member who keeps one keeps their personal key and
++/// members; a member who keeps one keeps their
 +/// `created_at`, and gets all of the new keys.
 +pub fn replace_grants(
 +    conn: &Connection,
@@ -2261,22 +2255,6 @@ index 0000000000000000000000000000000000000000..d87b2d6ff922a5dce29d4d4a67ac8a49
 +    )?;
 +    let rows = stmt.query_map([vault_id], |row| row.get(0))?;
 +    Ok(rows.collect::<Result<_, _>>()?)
-+}
-+
-+/// Stores the member's Personal Key only if none is set. Returns false when
-+/// one is already set (or the member has no usable grant).
-+pub fn set_personal_key(
-+    conn: &Connection,
-+    vault_id: Uuid,
-+    user_id: Uuid,
-+    wrapped_pk: &[u8],
-+) -> Result<bool, StoreError> {
-+    Ok(conn.execute(
-+        "UPDATE grants SET wrapped_pk = ?3
-+         WHERE vault_id = ?1 AND user_id = ?2 AND wrapped_pk IS NULL
-+           AND admin_removed_at IS NULL",
-+        params![vault_id, user_id, wrapped_pk],
-+    )? == 1)
 +}
 +
 +/// Deletes the user's overlay records in the vault outright (no tombstone:
@@ -2430,10 +2408,9 @@ index 0000000000000000000000000000000000000000..d87b2d6ff922a5dce29d4d4a67ac8a49
 +        assert!(!mark_admin_removed(&conn, vault, bob, 10).unwrap());
 +        assert!(list_members(&conn, vault).unwrap()[1].admin_removed);
 +        assert_eq!(admin_removed_members(&conn, vault).unwrap(), vec![bob]);
-+        // No access, no poke, no personal key; but the row remains.
++        // No access and no poke; but the row remains.
 +        assert!(grant_for(&conn, vault, bob).unwrap().is_none());
 +        assert_eq!(vault_members(&conn, vault).unwrap(), vec![ada]);
-+        assert!(!set_personal_key(&conn, vault, bob, &[1]).unwrap());
 +        assert!(crate::store::vaults_for_user(&conn, bob)
 +            .unwrap()
 +            .is_empty());
@@ -2470,20 +2447,7 @@ index 0000000000000000000000000000000000000000..d87b2d6ff922a5dce29d4d4a67ac8a49
 +    }
 +
 +    #[test]
-+    fn the_personal_key_is_set_once() {
-+        let (conn, vault, ada, bob) = setup();
-+        assert!(set_personal_key(&conn, vault, ada, &[1, 2]).unwrap());
-+        assert!(!set_personal_key(&conn, vault, ada, &[3]).unwrap());
-+        assert_eq!(
-+            grant_for(&conn, vault, ada).unwrap().unwrap().wrapped_pk,
-+            Some(vec![1, 2])
-+        );
-+        // Not a member.
-+        assert!(!set_personal_key(&conn, vault, bob, &[1]).unwrap());
-+    }
-+
-+    #[test]
-+    fn replacing_grants_swaps_keys_drops_the_rest_and_keeps_personal_keys() {
++    fn replacing_grants_swaps_keys_and_drops_the_rest() {
 +        let (conn, vault, ada, bob) = setup();
 +        let cy = user_with_keys(&conn, "cy");
 +        let dee = user_with_keys(&conn, "dee");
@@ -2506,8 +2470,6 @@ index 0000000000000000000000000000000000000000..d87b2d6ff922a5dce29d4d4a67ac8a49
 +            6,
 +        )
 +        .unwrap();
-+        set_personal_key(&conn, vault, ada, &[7]).unwrap();
-+        set_personal_key(&conn, vault, bob, &[8]).unwrap();
 +        mark_admin_removed(&conn, vault, cy, 7).unwrap();
 +
 +        let new_keys = GrantKeys {
@@ -2551,16 +2513,13 @@ index 0000000000000000000000000000000000000000..d87b2d6ff922a5dce29d4d4a67ac8a49
 +            (a.key_id, a.cak_key_id, a.wrapped_vk.clone()),
 +            (2, 3, vec![100])
 +        );
-+        assert_eq!(
-+            (a.wrapped_cak.clone(), a.wrapped_pk.clone(), a.created_at),
-+            (Some(vec![101]), Some(vec![7]), 1)
-+        );
++        assert_eq!((a.wrapped_cak.clone(), a.created_at), (Some(vec![101]), 1));
 +        let b = grant_for(&conn, vault, bob).unwrap().unwrap();
 +        assert_eq!(b.scope, Scope::Selected(vec![C2]));
 +        assert_eq!(b.wrapped_cks, vec![(C2, vec![21])]);
-+        assert_eq!((b.wrapped_pk.clone(), b.created_at), (Some(vec![8]), 5));
++        assert_eq!(b.created_at, 5);
 +        let d = grant_for(&conn, vault, dee).unwrap().unwrap();
-+        assert_eq!((d.created_at, d.wrapped_pk.clone()), (50, None));
++        assert_eq!(d.created_at, 50);
 +        // The removed member's row is gone.
 +        assert!(admin_removed_members(&conn, vault).unwrap().is_empty());
 +        assert_eq!(list_members(&conn, vault).unwrap().len(), 3);
@@ -2623,7 +2582,7 @@ index 0000000000000000000000000000000000000000..d87b2d6ff922a5dce29d4d4a67ac8a49
 +    }
 +}
 diff --git a/crates/server/src/store/mod.rs b/crates/server/src/store/mod.rs
-index 9ee3535491be851690c2737225452320a817cf6f..dc86f1155d354421625326d6eb7dfb619014740b 100644
+index 9ee3535491be851690c2737225452320a817cf6f..5fb6ea9e0e8e9325cda6f824be7ae3a827bf20b7 100644
 --- a/crates/server/src/store/mod.rs
 +++ b/crates/server/src/store/mod.rs
 @@ -8,7 +8,10 @@ mod admin_sessions;
@@ -2637,15 +2596,14 @@ index 9ee3535491be851690c2737225452320a817cf6f..dc86f1155d354421625326d6eb7dfb61
  mod settings;
  mod setup;
  mod throttle;
-@@ -28,7 +31,18 @@ pub use devices::{
+@@ -28,7 +31,17 @@ pub use devices::{
  };
  pub use invites::{create_invite, delete_invites_for, find_invite, mark_invite_used, Invite};
  pub use keys::{get_key_pair, insert_key_pair, update_passphrase_wrap, StoredKeyPair};
 +pub use log::{append_log, load_log, load_log_after, log_head, StoredHead};
 +pub use members::{
 +    admin_removed_members, delete_grant, delete_overlays, insert_grant, list_members,
-+    mark_admin_removed, replace_grants, set_personal_key, update_grant, GrantKeys, MemberRow,
-+    NewGrant,
++    mark_admin_removed, replace_grants, update_grant, GrantKeys, MemberRow, NewGrant,
 +};
  pub use records::{apply_push, changes, vault_head, PushOutcome};
 +pub use rotations::{
@@ -2656,7 +2614,7 @@ index 9ee3535491be851690c2737225452320a817cf6f..dc86f1155d354421625326d6eb7dfb61
  pub use settings::{
      get_settings, new_store_epoch, set_settings, store_epoch, ServerSettings,
      ACCESS_TTL_RANGE_SECS, DEFAULT_ACCESS_TTL_SECS, DEFAULT_IDLE_LIMIT_DAYS,
-@@ -40,11 +54,13 @@ pub use setup::{
+@@ -40,11 +53,13 @@ pub use setup::{
  pub use throttle::{clear_throttle, get_throttle, put_throttle};
  pub use users::{
      accept_totp_step, count_admins, create_user, delete_user, find_user_by_name, get_user,
@@ -2673,7 +2631,7 @@ index 9ee3535491be851690c2737225452320a817cf6f..dc86f1155d354421625326d6eb7dfb61
      vaults_owned_by, CreateVault, GrantRow, Vault, VaultStats,
  };
  
-@@ -55,3 +71,71 @@ pub(crate) fn test_conn() -> rusqlite::Connection {
+@@ -55,3 +70,71 @@ pub(crate) fn test_conn() -> rusqlite::Connection {
      crate::db::migrate(&mut conn).unwrap();
      conn
  }
@@ -3505,7 +3463,7 @@ index bd4d0e69e1acab12804291e795ac1f5303f40720..605ea5a9ec19d0abdc7e4e4105a97bc1
 +    }
  }
 diff --git a/crates/server/src/store/vaults.rs b/crates/server/src/store/vaults.rs
-index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0cb820299 100644
+index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..29d2524d0eda1b155baf0b271c341693c7c58d55 100644
 --- a/crates/server/src/store/vaults.rs
 +++ b/crates/server/src/store/vaults.rs
 @@ -1,9 +1,11 @@
@@ -3533,7 +3491,7 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
  }
  
  /// What [`create_vault`] did.
-@@ -38,6 +46,14 @@ pub struct GrantRow {
+@@ -38,6 +46,13 @@ pub struct GrantRow {
      pub scope: Scope,
      pub wrapped_vk: Vec<u8>,
      pub created_at: i64,
@@ -3542,13 +3500,12 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
 +    /// The credentials-all key generation; 1 is derived from the vault key.
 +    pub cak_key_id: u32,
 +    pub wrapped_cak: Option<Vec<u8>>,
-+    pub wrapped_pk: Option<Vec<u8>>,
 +    /// `(credential id, sealed credential key)`, ascending by id.
 +    pub wrapped_cks: Vec<(Uuid, Vec<u8>)>,
  }
  
  impl std::fmt::Debug for GrantRow {
-@@ -68,7 +84,7 @@ pub struct VaultStats {
+@@ -68,7 +83,7 @@ pub struct VaultStats {
      pub last_change: Option<i64>,
  }
  
@@ -3557,7 +3514,7 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
      match role {
          Role::Viewer => "viewer",
          Role::Editor => "editor",
-@@ -76,7 +92,7 @@ fn role_text(role: Role) -> &'static str {
+@@ -76,7 +91,7 @@ fn role_text(role: Role) -> &'static str {
      }
  }
  
@@ -3566,7 +3523,7 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
      match text {
          "viewer" => Some(Role::Viewer),
          "editor" => Some(Role::Editor),
-@@ -85,7 +101,7 @@ fn role_from_text(text: &str) -> Option<Role> {
+@@ -85,7 +100,7 @@ fn role_from_text(text: &str) -> Option<Role> {
      }
  }
  
@@ -3575,14 +3532,13 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
      rusqlite::Error::FromSqlConversionFailure(
          index,
          rusqlite::types::Type::Text,
-@@ -103,19 +119,46 @@ fn grant_from_row(row: &Row<'_>, at: usize) -> rusqlite::Result<GrantRow> {
+@@ -103,19 +118,45 @@ fn grant_from_row(row: &Row<'_>, at: usize) -> rusqlite::Result<GrantRow> {
          scope: serde_json::from_str(&scope).map_err(|_| corrupt(at + 3, "grant scope"))?,
          wrapped_vk: row.get(at + 4)?,
          created_at: row.get(at + 5)?,
 +        key_id: row.get(at + 6)?,
 +        cak_key_id: row.get(at + 7)?,
 +        wrapped_cak: row.get(at + 8)?,
-+        wrapped_pk: row.get(at + 9)?,
 +        wrapped_cks: Vec::new(),
      })
  }
@@ -3619,11 +3575,11 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
 +const VAULT_COLUMNS: &str = "v.id, v.owner_id, v.created_at, v.deleted_at, v.key_id,
 +     v.rotation_due, v.log_head_seq, v.log_head_hash";
 +const GRANT_COLUMNS: &str = "g.vault_id, g.user_id, g.role, g.scope, g.wrapped_vk, g.created_at,
-+     g.key_id, g.cak_key_id, g.wrapped_cak, g.wrapped_pk";
++     g.key_id, g.cak_key_id, g.wrapped_cak";
  
  /// Creates the vault, its sequence counter and the owner's self-grant
  /// (Manager, All), or re-creates the owner's own deleted vault (keeping its
-@@ -153,7 +196,7 @@ pub fn create_vault(
+@@ -153,7 +194,7 @@ pub fn create_vault(
              CreateVault::Recreated
          }
      };
@@ -3632,7 +3588,7 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
      conn.execute(
          "INSERT INTO grants (vault_id, user_id, role, scope, wrapped_vk, created_at)
           VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-@@ -173,29 +216,34 @@ pub fn create_vault(
+@@ -173,29 +214,34 @@ pub fn create_vault(
  pub fn get_vault(conn: &Connection, id: Uuid) -> Result<Option<Vault>, StoreError> {
      Ok(conn
          .query_row(
@@ -3672,7 +3628,7 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
  }
  
  /// Live vaults the user holds a grant on, oldest first.
-@@ -204,20 +252,28 @@ pub fn vaults_for_user(
+@@ -204,20 +250,28 @@ pub fn vaults_for_user(
      user_id: Uuid,
  ) -> Result<Vec<(Vault, GrantRow)>, StoreError> {
      let mut stmt = conn.prepare(&format!(
@@ -3707,7 +3663,7 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
      let rows = stmt.query_map([vault_id], |row| row.get(0))?;
      Ok(rows.collect::<Result<_, _>>()?)
  }
-@@ -249,9 +305,82 @@ pub fn delete_vault(
+@@ -249,9 +303,82 @@ pub fn delete_vault(
      let members = vault_members(conn, id)?;
      conn.execute("DELETE FROM records WHERE vault_id = ?1", [id])?;
      conn.execute("DELETE FROM grants WHERE vault_id = ?1", [id])?;
@@ -3790,7 +3746,7 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
  /// Every live vault with its owner, record count, size and last change.
  pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
      let mut stmt = conn.prepare(
-@@ -364,4 +493,133 @@ mod tests {
+@@ -364,4 +491,133 @@ mod tests {
          assert_eq!(stats[0].owner_id, ada.id);
          assert!(vault_members(&conn, id).unwrap().is_empty());
      }
@@ -3814,7 +3770,7 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
 +        );
 +        assert_eq!((grant.key_id, grant.cak_key_id), (1, 2));
 +        assert_eq!(grant.wrapped_cak, Some(vec![6; 40]));
-+        assert_eq!((grant.wrapped_pk, grant.wrapped_cks), (None, vec![]));
++        assert_eq!(grant.wrapped_cks, vec![]);
 +        let vault = get_vault(&conn, id).unwrap().unwrap();
 +        assert_eq!(vault.key_id, 1);
 +        assert_eq!(vault.log_head, log_head(&conn, id).unwrap());
@@ -3925,10 +3881,10 @@ index 17d1aaf3f3218df27ffee08d3a314c10240dcfb5..dd4e78f16d864f1c2e2098ee4e9476e0
 +    }
  }
 diff --git a/crates/server/tests/api_vaults.rs b/crates/server/tests/api_vaults.rs
-index 86957ba77e5c93a2f81ce55c1a921bc05a79a570..082159f61327a817adc22c960fa6beecad0e1dfb 100644
+index 86957ba77e5c93a2f81ce55c1a921bc05a79a570..05bbc5160b5292ae2dba02ec9e5e6997b5c4555a 100644
 --- a/crates/server/tests/api_vaults.rs
 +++ b/crates/server/tests/api_vaults.rs
-@@ -524,3 +524,40 @@ async fn a_delete_racing_pushes_leaves_nothing_behind() {
+@@ -524,3 +524,39 @@ async fn a_delete_racing_pushes_leaves_nothing_behind() {
      assert_eq!(left, 0);
      expect_error(ada.changes(vault, "").await, 404, ErrorCode::NotFound).await;
  }
@@ -3956,7 +3912,7 @@ index 86957ba77e5c93a2f81ce55c1a921bc05a79a570..082159f61327a817adc22c960fa6beec
 +        .db()
 +        .run_blocking(move |conn| -> Result<usize, StoreError> {
 +            Ok(conn.execute(
-+                "UPDATE grants SET key_id = 4, cak_key_id = 2, wrapped_cak = x'0c', wrapped_pk = x'0d'
++                "UPDATE grants SET key_id = 4, cak_key_id = 2, wrapped_cak = x'0c'
 +                 WHERE vault_id = ?1",
 +                [vault],
 +            )? + conn.execute("UPDATE vaults SET rotation_due = 9 WHERE id = ?1", [vault])?)
@@ -3965,7 +3921,6 @@ index 86957ba77e5c93a2f81ce55c1a921bc05a79a570..082159f61327a817adc22c960fa6beec
 +    let listed = ada.list().await.vaults.remove(0);
 +    assert_eq!((listed.grant.key_id, listed.grant.cak_key_id), (4, 2));
 +    assert_eq!(listed.grant.wrapped_cak, Some(Blob(vec![0x0c])));
-+    assert_eq!(listed.grant.wrapped_pk, Some(Blob(vec![0x0d])));
 +    assert!(listed.rotation_due);
 +    assert_eq!(listed.log_head, None);
 +}
@@ -3983,8 +3938,8 @@ git commit -m "$(cat <<'MSG'
 feat(server): add storage for membership logs, grants and rotations
 
 Migration v3 adds the shared-vault schema: key generations, the log head
-and the pending-rotation mark on vaults; key ids, wrapped CAK and personal
-key and the admin-removal mark on grants; grant_cks, vault_log, rotations
+and the pending-rotation mark on vaults; key ids, wrapped CAK and the
+admin-removal mark on grants; grant_cks, vault_log, rotations
 and staged_records; and owner and key ids on records. Slice 2 grants become
 Manager with scope All on key generation 1, with the credentials-all key
 derived (cak_key_id 1).
@@ -3993,7 +3948,7 @@ The store gains the steps the shared-vault endpoints compose in one
 transaction: appending log entries (checked to extend the head) next to
 grant inserts, updates, replacement and deletes; loading the log and its
 head; member listings with usernames; user search by username prefix;
-setting the personal key once; deleting a user's overlays; marking and
+deleting a user's overlays; marking and
 clearing rotation_due; creating a vault together with its genesis; and
 creating, touching, abandoning, staging and committing rotations, with the
 coverage check naming the offending record ids. Deleting a vault now resets
@@ -4041,7 +3996,7 @@ MSG
 **Interfaces:**
 - Consumes: Task 2's store API; `halo_vault_log::{replay, LogState, LogEntry, Scope}`; `halo_core_vault` (tests only, for real signatures).
 - Produces:
-  - routes in `crates/server/src/api/members.rs`: `GET /users`, `GET /vaults/{v}/log`, `GET /vaults/{v}/members`, `POST /vaults/{v}/log`, `POST /vaults/{v}/leave`, `PUT /vaults/{v}/me/personal-key`;
+  - routes in `crates/server/src/api/members.rs`: `GET /users`, `GET /vaults/{v}/log`, `GET /vaults/{v}/members`, `POST /vaults/{v}/log`, `POST /vaults/{v}/leave`;
   - `POST /vaults` requires a genesis (the caller as creator, key 1, CAK id 2, the caller's own keys) and `wrapped_cak`;
   - `AppState::members_changed`;
   - log caps `MAX_LOG_ENTRIES` (10,000) and `MAX_LOG_BYTES` (64 MiB) in `halo_server_api`;
@@ -4058,7 +4013,7 @@ MSG
 - `rotation_required` while the CAK is derived;
 - last-Manager refusals;
 - leave;
-- personal key once;
+- the server keeps no personal key (the old route is gone);
 - user search;
 - stream events;
 - disabled users can't be added;
@@ -4397,20 +4352,21 @@ index c190450bb57e4f9eb1b0a15eda1216f103884156..157fe81cfecda57b01cc32f9d7818e3c
          sa.enable_server("test#ada").unwrap();
          let folder = a.create_folder(None, "Lab".into(), Position::End).unwrap();
 diff --git a/crates/server-api/src/lib.rs b/crates/server-api/src/lib.rs
-index cee5cae0ae899e988103426ef8076af087314299..a17ec5642e6c6d558537194ddde1c648d04e4955 100644
+index 4e5e2ec7f9951377df369f6f3cf53bfed2280529..5d89dd456bea96e27eac457050918dc375ce4a28 100644
 --- a/crates/server-api/src/lib.rs
 +++ b/crates/server-api/src/lib.rs
-@@ -23,7 +23,7 @@ pub use members::{
+@@ -22,7 +22,8 @@ pub use error::{ApiError, ErrorCode};
+ pub use members::{
      AppendLogRequest, AppendLogResponse, CommitRotationRequest, CommitRotationResponse, GrantKeys,
-     LeaveRequest, LogQuery, LogResponse, MemberOut, MembersResponse, PersonalKeyRequest,
-     StageRequest, StagedRecord, StartRotationRequest, StartRotationResponse, UserOut, UsersQuery,
--    UsersResponse,
-+    UsersResponse, MAX_LOG_BYTES, MAX_LOG_ENTRIES,
+     LeaveRequest, LogQuery, LogResponse, MemberOut, MembersResponse, StageRequest, StagedRecord,
+-    StartRotationRequest, StartRotationResponse, UserOut, UsersQuery, UsersResponse,
++    StartRotationRequest, StartRotationResponse, UserOut, UsersQuery, UsersResponse, MAX_LOG_BYTES,
++    MAX_LOG_ENTRIES,
  };
  pub use stream::{SignOutReason, StreamAuth, StreamEvent};
  pub use vaults::{
 diff --git a/crates/server-api/src/members.rs b/crates/server-api/src/members.rs
-index 8d8da6409c60fc133367a5ee2e7d7f3c00939cfa..279b146b425f6c6c352561c08a4e2995ae61536c 100644
+index 5da5a2c967aa54989801021205185c94e93d69e5..0a93abd600abda53e85083b46ecec190d36a0312 100644
 --- a/crates/server-api/src/members.rs
 +++ b/crates/server-api/src/members.rs
 @@ -6,6 +6,15 @@ use uuid::Uuid;
@@ -4499,14 +4455,13 @@ index 36d9bb254a156ed68e71c4ee7f6bc51f14d4038a..e68d4ffc87597d1f0995f89717bf9d6a
 +}
 diff --git a/crates/server/src/api/members.rs b/crates/server/src/api/members.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b90fbe5b2116c7c856a574f78cb85209eaadd100
+index 0000000000000000000000000000000000000000..f06793b14b8e5a9e4aa96e28ae4e4b35c3189fa1
 --- /dev/null
 +++ b/crates/server/src/api/members.rs
-@@ -0,0 +1,602 @@
+@@ -0,0 +1,569 @@
 +//! `GET /users`, `GET /vaults/{v}/log`, `GET /vaults/{v}/members`,
-+//! `POST /vaults/{v}/log`, `POST /vaults/{v}/leave` and
-+//! `PUT /vaults/{v}/me/personal-key` (spec §4.6, §5.2, §6.2), plus the genesis
-+//! checks `POST /vaults` shares with the legacy genesis.
++//! `POST /vaults/{v}/log` and `POST /vaults/{v}/leave` (spec §4.6, §5.2, §6.2),
++//! plus the genesis checks `POST /vaults` shares with the legacy genesis.
 +//!
 +//! Every append replays the stored log with `halo-vault-log` and applies the
 +//! new entry to it, then updates the grants in the same transaction so the
@@ -5049,38 +5004,6 @@ index 0000000000000000000000000000000000000000..b90fbe5b2116c7c856a574f78cb85209
 +    Ok(Json(response))
 +}
 +
-+/// `PUT /vaults/{v}/me/personal-key`: stores the caller's Personal Key for
-+/// this vault, once. 409 `personal_key_exists` after that.
-+pub async fn personal_key(
-+    State(state): State<AppState>,
-+    auth: Authed,
-+    Path(raw): Path<String>,
-+    ApiJson(req): ApiJson<api::PersonalKeyRequest>,
-+) -> Result<StatusCode, Failure> {
-+    let id = vault_id(&raw)?;
-+    let wrapped = sealed(&req.wrapped_pk, "wrapped_pk")?;
-+    state
-+        .db()
-+        .run(move |conn| -> Result<(), Failure> {
-+            let tx = conn
-+                .transaction_with_behavior(TransactionBehavior::Immediate)
-+                .map_err(StoreError::from)?;
-+            if store::grant_for(&tx, id, auth.user_id)?.is_none() {
-+                return Err(no_vault());
-+            }
-+            if !store::set_personal_key(&tx, id, auth.user_id, &wrapped)? {
-+                return Err(Failure::new(
-+                    ErrorCode::PersonalKeyExists,
-+                    "a personal key is already set for this vault",
-+                ));
-+            }
-+            tx.commit().map_err(StoreError::from)?;
-+            Ok(())
-+        })
-+        .await?;
-+    Ok(StatusCode::NO_CONTENT)
-+}
-+
 +/// `GET /users?q=`: users with a key pair who aren't disabled and whose
 +/// username starts with `q`, for the member picker.
 +pub async fn users(
@@ -5106,10 +5029,10 @@ index 0000000000000000000000000000000000000000..b90fbe5b2116c7c856a574f78cb85209
 +    }))
 +}
 diff --git a/crates/server/src/api/mod.rs b/crates/server/src/api/mod.rs
-index 9cade9502cd8fe1dbbffb40891f7bdde33c85904..3b58d520be0481e4cec8f36cf75a60a3aa91eea0 100644
+index 9cade9502cd8fe1dbbffb40891f7bdde33c85904..4a2f6d237a2f7b650d07223a11db74e6094189cb 100644
 --- a/crates/server/src/api/mod.rs
 +++ b/crates/server/src/api/mod.rs
-@@ -4,13 +4,14 @@
+@@ -4,6 +4,7 @@
  mod auth;
  mod error;
  pub mod extract;
@@ -5117,15 +5040,7 @@ index 9cade9502cd8fe1dbbffb40891f7bdde33c85904..3b58d520be0481e4cec8f36cf75a60a3
  pub mod stream;
  mod vaults;
  
- use axum::extract::{DefaultBodyLimit, State};
- use axum::http::{HeaderName, HeaderValue, StatusCode};
- use axum::response::{IntoResponse, Response};
--use axum::routing::{delete, get, patch, post};
-+use axum::routing::{delete, get, patch, post, put};
- use axum::Router;
- use halo_server_api::{ErrorCode, API_VERSION, MAX_BODY_BYTES};
- 
-@@ -30,10 +31,21 @@ fn api_routes() -> Router<AppState> {
+@@ -30,10 +31,17 @@ fn api_routes() -> Router<AppState> {
          .route("/me/keypair", get(auth::get_keypair).put(auth::put_keypair))
          .route("/me/keypair/passphrase", post(auth::update_passphrase))
          .route("/stream", get(stream::stream))
@@ -5140,15 +5055,11 @@ index 9cade9502cd8fe1dbbffb40891f7bdde33c85904..3b58d520be0481e4cec8f36cf75a60a3
 +        )
 +        .route("/vaults/{vault}/members", get(members::members))
 +        .route("/vaults/{vault}/leave", post(members::leave))
-+        .route(
-+            "/vaults/{vault}/me/personal-key",
-+            put(members::personal_key),
-+        )
  }
  
  /// The whole app. Equivalent to `app_with(state, Router::new())`.
 diff --git a/crates/server/src/api/vaults.rs b/crates/server/src/api/vaults.rs
-index f773030b35c65524b9b050c929186e12bf9cea77..3ce8c7f0d8ede0e47c38d50321180a99b988f7a3 100644
+index 5a6174bb78879ba99b0efc4d82ad8ae138019080..4759e7a5e89f7159e2181ca9db35bf52029f774b 100644
 --- a/crates/server/src/api/vaults.rs
 +++ b/crates/server/src/api/vaults.rs
 @@ -9,11 +9,13 @@ use halo_server_api::{
@@ -5165,7 +5076,7 @@ index f773030b35c65524b9b050c929186e12bf9cea77..3ce8c7f0d8ede0e47c38d50321180a99
  use super::Failure;
  use crate::store::{self, CreateVault, GrantRow, Vault};
  use crate::{AppState, StoreError};
-@@ -53,11 +55,11 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
+@@ -52,11 +54,11 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
  }
  
  /// A vault id from the path; anything unparsable is simply not found.
@@ -5179,7 +5090,7 @@ index f773030b35c65524b9b050c929186e12bf9cea77..3ce8c7f0d8ede0e47c38d50321180a99
      Failure::new(ErrorCode::NotFound, "no such vault")
  }
  
-@@ -75,7 +77,9 @@ pub async fn list(State(state): State<AppState>, auth: Authed) -> Result<Json<Va
+@@ -74,7 +76,9 @@ pub async fn list(State(state): State<AppState>, auth: Authed) -> Result<Json<Va
  /// `POST /vaults`: creates the vault with my self-grant (Manager, All), or
  /// re-creates one of my deleted vaults under the same id. 409
  /// `vault_exists` (with my vault in the body) if I already have it live,
@@ -5190,7 +5101,7 @@ index f773030b35c65524b9b050c929186e12bf9cea77..3ce8c7f0d8ede0e47c38d50321180a99
  pub async fn create(
      State(state): State<AppState>,
      auth: Authed,
-@@ -86,17 +90,32 @@ pub async fn create(
+@@ -85,17 +89,32 @@ pub async fn create(
              "wrapped_vk must be 1-{MAX_WRAPPED_KEY} bytes"
          )));
      }
@@ -5452,11 +5363,11 @@ index e1b03be043613c35fda0042620d657f0d78d61cd..5ef6d3491316964c904a5541409f43e3
  }
 diff --git a/crates/server/tests/api_members.rs b/crates/server/tests/api_members.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fc4f5c9737d213b9ab6e2d47774b948c21aa3141
+index 0000000000000000000000000000000000000000..9e78c2042d99d4eb5458ad59e45c826e840d75f8
 --- /dev/null
 +++ b/crates/server/tests/api_members.rs
-@@ -0,0 +1,1113 @@
-+//! The membership log, members, users, leave and personal-key endpoints, and
+@@ -0,0 +1,1095 @@
++//! The membership log, members, users, leave endpoints, and
 +//! `POST /vaults` with its genesis, against an in-process server.
 +
 +mod common;
@@ -6535,39 +6446,21 @@ index 0000000000000000000000000000000000000000..fc4f5c9737d213b9ab6e2d47774b948c
 +
 +// ---- Personal key
 +
++/// The Personal Key is derived on each device; the server has no route for it.
 +#[tokio::test]
-+async fn a_personal_key_is_set_once_per_member() {
-+    let (_server, ada, bob, vault) = setup().await;
-+    add(&ada, vault, &bob, Role::Viewer, Scope::All).await;
-+    assert_eq!(grant_of(&ada, vault).await.wrapped_pk, None);
-+
-+    assert_eq!(ada.set_personal_key(vault, vec![7; 60]).await.status(), 204);
-+    assert_eq!(
-+        grant_of(&ada, vault).await.wrapped_pk,
-+        Some(Blob(vec![7; 60]))
++async fn the_server_keeps_no_personal_key() {
++    let (_server, ada, _bob, vault) = setup().await;
++    let resp = ada
++        .put(
++            &format!("/vaults/{vault}/me/personal-key"),
++            &serde_json::json!({ "wrapped_pk": "Bw" }),
++        )
++        .await;
++    assert!(
++        resp.status() == 404 || resp.status() == 405,
++        "{}",
++        resp.status()
 +    );
-+    let again = ada.set_personal_key(vault, vec![8; 60]).await;
-+    expect_error(again, 409, ErrorCode::PersonalKeyExists).await;
-+    assert_eq!(
-+        grant_of(&ada, vault).await.wrapped_pk,
-+        Some(Blob(vec![7; 60]))
-+    );
-+    // Bob's is his own.
-+    assert_eq!(grant_of(&bob, vault).await.wrapped_pk, None);
-+    assert_eq!(bob.set_personal_key(vault, vec![9; 60]).await.status(), 204);
-+    // The key can't be empty or huge.
-+    let empty = bob.set_personal_key(vault, Vec::new()).await;
-+    expect_error(empty, 400, ErrorCode::BadRequest).await;
-+    let huge = bob.set_personal_key(vault, vec![1; 5000]).await;
-+    expect_error(huge, 400, ErrorCode::BadRequest).await;
-+}
-+
-+#[tokio::test]
-+async fn only_members_set_a_personal_key() {
-+    let (server, _ada, _bob, vault) = setup().await;
-+    let cy = Account::new(&server, "cy").await;
-+    let resp = cy.set_personal_key(vault, vec![7; 60]).await;
-+    expect_error(resp, 404, ErrorCode::NotFound).await;
 +}
 diff --git a/crates/server/tests/api_stream.rs b/crates/server/tests/api_stream.rs
 index 0caa11beeb27a978ad26ed3abb489fb249e2dba7..89e92adcdebacbc8fd73d6708279bd0b5605e377 100644
@@ -6609,7 +6502,7 @@ index 0caa11beeb27a978ad26ed3abb489fb249e2dba7..89e92adcdebacbc8fd73d6708279bd0b
      id
  }
 diff --git a/crates/server/tests/api_vaults.rs b/crates/server/tests/api_vaults.rs
-index 082159f61327a817adc22c960fa6beecad0e1dfb..03ac83119e4c44a3b13826daffb235897ab02d09 100644
+index 05bbc5160b5292ae2dba02ec9e5e6997b5c4555a..85d9d412f4003b6439ffca0fc538efee8c683137 100644
 --- a/crates/server/tests/api_vaults.rs
 +++ b/crates/server/tests/api_vaults.rs
 @@ -2,12 +2,13 @@
@@ -6681,9 +6574,9 @@ index 082159f61327a817adc22c960fa6beecad0e1dfb..03ac83119e4c44a3b13826daffb23589
              genesis: Blob(Vec::new()),
              wrapped_vk: Blob::default(),
              wrapped_cak: Blob(Vec::new()),
-@@ -559,5 +550,13 @@ async fn listing_and_changes_report_the_stored_key_ids_and_log_head() {
+@@ -558,5 +549,13 @@ async fn listing_and_changes_report_the_stored_key_ids_and_log_head() {
+     assert_eq!((listed.grant.key_id, listed.grant.cak_key_id), (4, 2));
      assert_eq!(listed.grant.wrapped_cak, Some(Blob(vec![0x0c])));
-     assert_eq!(listed.grant.wrapped_pk, Some(Blob(vec![0x0d])));
      assert!(listed.rotation_due);
 -    assert_eq!(listed.log_head, None);
 +    // The head is the genesis the vault was created with.
@@ -6822,10 +6715,10 @@ index f769fd761ab4d16038ba5b4a515a362d5e6b49f3..cf4647ced3f0322421227b189c551779
 +}
 diff --git a/crates/server/tests/common/shared.rs b/crates/server/tests/common/shared.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a2ef186d5363da52d38bf3c4574c97ef6127960f
+index 0000000000000000000000000000000000000000..0da4c8fcb1262a2d489e6057534d032d0c944fc7
 --- /dev/null
 +++ b/crates/server/tests/common/shared.rs
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,287 @@
 +//! Shared-vault helpers: an account with real signing keys that builds and
 +//! posts signed log entries. The sealed keys it sends are dummy bytes: the
 +//! server stores them without opening them.
@@ -6838,8 +6731,8 @@ index 0000000000000000000000000000000000000000..a2ef186d5363da52d38bf3c4574c97ef
 +use halo_server::testing::TestServer;
 +use halo_server_api::{
 +    AppendLogRequest, AppendLogResponse, Blob, GrantKeys, LeaveRequest, LogResponse,
-+    MembersResponse, PersonalKeyRequest, SealedCk, SignInResponse, StreamEvent, UserOut,
-+    UsersResponse, VaultList, VaultSummary,
++    MembersResponse, SealedCk, SignInResponse, StreamEvent, UserOut, UsersResponse, VaultList,
++    VaultSummary,
 +};
 +use halo_vault_log::{CkCommitment, EntryBody, LogEntry, LogState, Role, Scope};
 +use reqwest::Response;
@@ -7011,16 +6904,6 @@ index 0000000000000000000000000000000000000000..a2ef186d5363da52d38bf3c4574c97ef
 +        let resp = self.get(&format!("/vaults/{vault}/members")).await;
 +        assert_eq!(resp.status(), 200);
 +        resp.json().await.unwrap()
-+    }
-+
-+    pub async fn set_personal_key(&self, vault: Uuid, wrapped: Vec<u8>) -> Response {
-+        self.put(
-+            &format!("/vaults/{vault}/me/personal-key"),
-+            &PersonalKeyRequest {
-+                wrapped_pk: Blob(wrapped),
-+            },
-+        )
-+        .await
 +    }
 +
 +    pub async fn search(&self, query: &str) -> Vec<UserOut> {
@@ -7457,8 +7340,7 @@ git commit -m "$(cat <<'MSG'
 feat(server): add membership log, member and user endpoints
 
 Adds GET /users, GET /vaults/{v}/log, GET /vaults/{v}/members,
-POST /vaults/{v}/log, POST /vaults/{v}/leave and
-PUT /vaults/{v}/me/personal-key. Every append replays the stored log
+POST /vaults/{v}/log and POST /vaults/{v}/leave. Every append replays the stored log
 with halo-vault-log, applies the new entry and updates the grants in
 the same transaction. NoManager maps to last_manager, other replay
 errors to log_invalid, a stale prev_hash to log_conflict (with the
@@ -7969,7 +7851,7 @@ index 0000000000000000000000000000000000000000..7d6c9caeced3cba20b7e86944c735ce5
 +    }
 +}
 diff --git a/crates/server/src/api/vaults.rs b/crates/server/src/api/vaults.rs
-index 3ce8c7f0d8ede0e47c38d50321180a99b988f7a3..8d1416ec71bdb6da34d604ff6febe7d99a785606 100644
+index 4759e7a5e89f7159e2181ca9db35bf52029f774b..d2b92f76cdc79f730e04304cedfb491c82bf496b 100644
 --- a/crates/server/src/api/vaults.rs
 +++ b/crates/server/src/api/vaults.rs
 @@ -17,6 +17,7 @@ use super::auth::MAX_WRAPPED_KEY;
@@ -7980,7 +7862,7 @@ index 3ce8c7f0d8ede0e47c38d50321180a99b988f7a3..8d1416ec71bdb6da34d604ff6febe7d9
  use crate::store::{self, CreateVault, GrantRow, Vault};
  use crate::{AppState, StoreError};
  
-@@ -172,7 +173,8 @@ pub async fn delete(
+@@ -171,7 +172,8 @@ pub async fn delete(
      Ok(StatusCode::NO_CONTENT)
  }
  
@@ -7990,7 +7872,7 @@ index 3ce8c7f0d8ede0e47c38d50321180a99b988f7a3..8d1416ec71bdb6da34d604ff6febe7d9
  pub async fn changes(
      State(state): State<AppState>,
      auth: Authed,
-@@ -191,10 +193,9 @@ pub async fn changes(
+@@ -190,10 +192,9 @@ pub async fn changes(
          .run(move |conn| -> Result<ChangesResponse, Failure> {
              // One read transaction: the grant check and the page see the same snapshot.
              let tx = conn.transaction().map_err(StoreError::from)?;
@@ -8004,7 +7886,7 @@ index 3ce8c7f0d8ede0e47c38d50321180a99b988f7a3..8d1416ec71bdb6da34d604ff6febe7d9
              tx.commit().map_err(StoreError::from)?;
              if cursor > page.head {
                  return Err(Failure(ApiError {
-@@ -233,7 +234,8 @@ fn check_batch(req: &PushRequest) -> Result<(), Failure> {
+@@ -232,7 +233,8 @@ fn check_batch(req: &PushRequest) -> Result<(), Failure> {
      Ok(())
  }
  
@@ -8014,7 +7896,7 @@ index 3ce8c7f0d8ede0e47c38d50321180a99b988f7a3..8d1416ec71bdb6da34d604ff6febe7d9
  pub async fn push(
      State(state): State<AppState>,
      auth: Authed,
-@@ -250,13 +252,8 @@ pub async fn push(
+@@ -249,13 +251,8 @@ pub async fn push(
                  .transaction_with_behavior(TransactionBehavior::Immediate)
                  .map_err(StoreError::from)?;
              let grant = store::grant_for(&tx, id, auth.user_id)?.ok_or_else(no_vault)?;
@@ -8031,10 +7913,10 @@ index 3ce8c7f0d8ede0e47c38d50321180a99b988f7a3..8d1416ec71bdb6da34d604ff6febe7d9
              tx.commit().map_err(StoreError::from)?;
              Ok((outcome, members))
 diff --git a/crates/server/src/db.rs b/crates/server/src/db.rs
-index f61eb1962967a81e4c5378716138f21360abff2f..413e4c50f3da79667030d77cce7d518c088a8db7 100644
+index 985d4ce8975ed4709a33c79647b6d7000090bb5c..61c0a6dc8a8405ef893fe2dae704f433d14bfc22 100644
 --- a/crates/server/src/db.rs
 +++ b/crates/server/src/db.rs
-@@ -559,7 +559,13 @@ mod tests {
+@@ -555,7 +555,13 @@ mod tests {
              )?;
              assert_eq!(removed, None);
  
@@ -8062,10 +7944,10 @@ index af4fcdc20144c392e0226c09ea8f9577594d21ce..47fee6bf2bbdfe818c2f2fc8b51a39e0
  pub mod api;
  pub mod backup;
 diff --git a/crates/server/src/store/members.rs b/crates/server/src/store/members.rs
-index d87b2d6ff922a5dce29d4d4a67ac8a49213ee1cc..5062a161822016a0cd191953d0369bd641edf957 100644
+index 699cc4fe80db679c28a922d1e28e711f1af0f661..f6acbc818376c02f3cb45fa32150b8481315d0c7 100644
 --- a/crates/server/src/store/members.rs
 +++ b/crates/server/src/store/members.rs
-@@ -289,6 +289,7 @@ pub fn delete_overlays(
+@@ -273,6 +273,7 @@ pub fn delete_overlays(
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -8073,7 +7955,7 @@ index d87b2d6ff922a5dce29d4d4a67ac8a49213ee1cc..5062a161822016a0cd191953d0369bd6
      use crate::store::fixtures::user_with_keys;
      use crate::store::{apply_push, changes, create_vault, grant_for, test_conn, vault_members};
      use halo_server_api::RecordIn;
-@@ -571,36 +572,34 @@ mod tests {
+@@ -536,36 +537,34 @@ mod tests {
          let (conn, vault, ada, bob) = setup();
          let mk = |id: &str, rtype: &str| RecordIn {
              rtype: rtype.into(),
@@ -9462,7 +9344,7 @@ index 0000000000000000000000000000000000000000..7c989a50c6863a99ad3f69ebbbd3fce8
 +    );
 +}
 diff --git a/crates/server/tests/api_vaults.rs b/crates/server/tests/api_vaults.rs
-index 03ac83119e4c44a3b13826daffb235897ab02d09..e5311246110509cfab26a396c813870abc563890 100644
+index 85d9d412f4003b6439ffca0fc538efee8c683137..d5ccc1688b19d4901aeb30409730f99f73b99e35 100644
 --- a/crates/server/tests/api_vaults.rs
 +++ b/crates/server/tests/api_vaults.rs
 @@ -350,12 +350,11 @@ async fn other_users_see_nothing_and_only_the_owner_deletes() {
@@ -9582,10 +9464,10 @@ Save the diff below to a file, run `git apply <file>`, then delete the file.
 
 ````diff
 diff --git a/crates/server-api/src/error.rs b/crates/server-api/src/error.rs
-index 0c3bbd249e3f4d2217885392c50072bc5ad16987..4b217f3dbc5c7e46a4bf4981d6fc0342240bc73a 100644
+index 286e9b207c4bb2986ea450d1aeca069c47a8c6b6..4d91f747fdfdb1d0bb7ee90fd35978f5d134292c 100644
 --- a/crates/server-api/src/error.rs
 +++ b/crates/server-api/src/error.rs
-@@ -106,13 +106,16 @@ pub enum ErrorCode {
+@@ -106,11 +106,14 @@ pub enum ErrorCode {
      /// 409: another rotation of this vault is open.
      RotationOpen,
      /// 409: a rotation commit where live records are missing from the staged
@@ -9593,8 +9475,6 @@ index 0c3bbd249e3f4d2217885392c50072bc5ad16987..4b217f3dbc5c7e46a4bf4981d6fc0342
 +    /// set or changed since staging, or a staging request naming ids that are
 +    /// not live non-overlay records of the vault; the body's `ids` lists them.
      ChangedSinceStage,
-     /// 409: the member already has a Personal Key set.
-     PersonalKeyExists,
      /// 404: the user is not a member of the vault.
      NotAMember,
 -    /// 413: request body over [`crate::MAX_BODY_BYTES`].
@@ -9605,10 +9485,10 @@ index 0c3bbd249e3f4d2217885392c50072bc5ad16987..4b217f3dbc5c7e46a4bf4981d6fc0342
      /// 429: too many failures from this address or for this username.
      Throttled,
 diff --git a/crates/server/src/api/members.rs b/crates/server/src/api/members.rs
-index b90fbe5b2116c7c856a574f78cb85209eaadd100..09ca2bc1908814665a47df65fe26f1a4dd5e9283 100644
+index f06793b14b8e5a9e4aa96e28ae4e4b35c3189fa1..4cdd3dcd8122c32aecb236fd5b592b95621bbfcf 100644
 --- a/crates/server/src/api/members.rs
 +++ b/crates/server/src/api/members.rs
-@@ -45,7 +45,7 @@ pub(super) fn scope_from_log(scope: &vlog::Scope) -> api::Scope {
+@@ -44,7 +44,7 @@ pub(super) fn scope_from_log(scope: &vlog::Scope) -> api::Scope {
  
  /// A log error as the API reports it: `NoManager` is `last_manager`, every
  /// other error `log_invalid` naming it.
@@ -9617,7 +9497,7 @@ index b90fbe5b2116c7c856a574f78cb85209eaadd100..09ca2bc1908814665a47df65fe26f1a4
      match err {
          LogError::NoManager => Failure::new(
              ErrorCode::LastManager,
-@@ -55,7 +55,7 @@ fn log_failure(err: LogError) -> Failure {
+@@ -54,7 +54,7 @@ fn log_failure(err: LogError) -> Failure {
      }
  }
  
@@ -9626,7 +9506,7 @@ index b90fbe5b2116c7c856a574f78cb85209eaadd100..09ca2bc1908814665a47df65fe26f1a4
      Failure(ApiError {
          log_head: Some(Box::new(api::LogHead {
              seq: head.seq,
-@@ -68,25 +68,36 @@ fn log_conflict(head: StoredHead) -> Failure {
+@@ -67,25 +67,36 @@ fn log_conflict(head: StoredHead) -> Failure {
      })
  }
  
@@ -9670,7 +9550,7 @@ index b90fbe5b2116c7c856a574f78cb85209eaadd100..09ca2bc1908814665a47df65fe26f1a4
  }
  
  /// Fails with `key_mismatch` unless `keys` are the server's keys for `user`.
-@@ -148,7 +159,7 @@ pub(super) fn check_genesis(
+@@ -147,7 +158,7 @@ pub(super) fn check_genesis(
  }
  
  /// A sealed key within the size every wrapped key obeys.
@@ -9679,7 +9559,7 @@ index b90fbe5b2116c7c856a574f78cb85209eaadd100..09ca2bc1908814665a47df65fe26f1a4
      if blob.is_empty() || blob.len() > MAX_WRAPPED_KEY {
          return Err(Failure::bad_request(format!(
              "{what} must be 1-{MAX_WRAPPED_KEY} bytes"
-@@ -167,7 +178,7 @@ fn sealed(blob: &api::Blob, what: &str) -> Result<Vec<u8>, Failure> {
+@@ -166,7 +177,7 @@ fn sealed(blob: &api::Blob, what: &str) -> Result<Vec<u8>, Failure> {
  /// - None needs nothing.
  ///
  /// Anything a scope doesn't need and `grant` still carries is refused.
@@ -9688,7 +9568,7 @@ index b90fbe5b2116c7c856a574f78cb85209eaadd100..09ca2bc1908814665a47df65fe26f1a4
      scope: &vlog::Scope,
      cak_key_id: u32,
      grant: Option<&api::GrantKeys>,
-@@ -244,6 +255,54 @@ fn check_derived_cak(cak_key_id: u32, scope: &vlog::Scope) -> Result<(), Failure
+@@ -243,6 +254,54 @@ fn check_derived_cak(cak_key_id: u32, scope: &vlog::Scope) -> Result<(), Failure
      Ok(())
  }
  
@@ -9743,7 +9623,7 @@ index b90fbe5b2116c7c856a574f78cb85209eaadd100..09ca2bc1908814665a47df65fe26f1a4
  /// What an appended entry changed, for the pokes after the commit.
  struct Appended {
      head: StoredHead,
-@@ -312,33 +371,14 @@ fn append_entry(
+@@ -311,33 +370,14 @@ fn append_entry(
      if entry.signer() != caller {
          return Err(forbidden("entries must be signed by you"));
      }
@@ -9779,7 +9659,7 @@ index b90fbe5b2116c7c856a574f78cb85209eaadd100..09ca2bc1908814665a47df65fe26f1a4
  
      let mut gone = None;
      match entry.body() {
-@@ -352,20 +392,8 @@ fn append_entry(
+@@ -351,20 +391,8 @@ fn append_entry(
              let grant = grant
                  .filter(|g| g.user_id == *user)
                  .ok_or_else(|| Failure::bad_request("an add needs that member's sealed keys"))?;
@@ -9803,10 +9683,10 @@ index b90fbe5b2116c7c856a574f78cb85209eaadd100..09ca2bc1908814665a47df65fe26f1a4
          EntryBody::Change {
              user, role, scope, ..
 diff --git a/crates/server/src/api/mod.rs b/crates/server/src/api/mod.rs
-index 3b58d520be0481e4cec8f36cf75a60a3aa91eea0..b462c664dd57260d67068e41db05e6f548130ce3 100644
+index 4a2f6d237a2f7b650d07223a11db74e6094189cb..eee53ff67f51f77a017989716625afcda6caeeee 100644
 --- a/crates/server/src/api/mod.rs
 +++ b/crates/server/src/api/mod.rs
-@@ -5,6 +5,7 @@ mod auth;
+@@ -5,13 +5,14 @@ mod auth;
  mod error;
  pub mod extract;
  mod members;
@@ -9814,10 +9694,18 @@ index 3b58d520be0481e4cec8f36cf75a60a3aa91eea0..b462c664dd57260d67068e41db05e6f5
  pub mod stream;
  mod vaults;
  
-@@ -46,6 +47,19 @@ fn api_routes() -> Router<AppState> {
-             "/vaults/{vault}/me/personal-key",
-             put(members::personal_key),
+ use axum::extract::{DefaultBodyLimit, State};
+ use axum::http::{HeaderName, HeaderValue, StatusCode};
+ use axum::response::{IntoResponse, Response};
+-use axum::routing::{delete, get, patch, post};
++use axum::routing::{delete, get, patch, post, put};
+ use axum::Router;
+ use halo_server_api::{ErrorCode, API_VERSION, MAX_BODY_BYTES};
+ 
+@@ -42,6 +43,19 @@ fn api_routes() -> Router<AppState> {
          )
+         .route("/vaults/{vault}/members", get(members::members))
+         .route("/vaults/{vault}/leave", post(members::leave))
 +        .route("/vaults/{vault}/rotations", post(rotations::start))
 +        .route(
 +            "/vaults/{vault}/rotations/{rotation}",
@@ -10288,10 +10176,10 @@ index 0000000000000000000000000000000000000000..ae5b6d17146ea3aaefb48314e6f781e2
 +    }))
 +}
 diff --git a/crates/server/src/api/vaults.rs b/crates/server/src/api/vaults.rs
-index 8d1416ec71bdb6da34d604ff6febe7d99a785606..c2a64c8fe2dc279ef9e585f68b9dd5ada244bc96 100644
+index d2b92f76cdc79f730e04304cedfb491c82bf496b..210e46533f98816154144701322602347c8fea47 100644
 --- a/crates/server/src/api/vaults.rs
 +++ b/crates/server/src/api/vaults.rs
-@@ -212,6 +212,21 @@ pub async fn changes(
+@@ -211,6 +211,21 @@ pub async fn changes(
      Ok(Json(page))
  }
  
@@ -10313,7 +10201,7 @@ index 8d1416ec71bdb6da34d604ff6febe7d99a785606..c2a64c8fe2dc279ef9e585f68b9dd5ad
  fn check_batch(req: &PushRequest) -> Result<(), Failure> {
      if req.records.len() > MAX_BATCH_RECORDS {
          return Err(Failure::new(
-@@ -219,19 +234,9 @@ fn check_batch(req: &PushRequest) -> Result<(), Failure> {
+@@ -218,19 +233,9 @@ fn check_batch(req: &PushRequest) -> Result<(), Failure> {
              format!("at most {MAX_BATCH_RECORDS} records per request"),
          ));
      }
@@ -10359,10 +10247,10 @@ index df33a70ff13abec69a3aab4a256c69be2930bccd..8fda7f85f6675539f7f045249013249b
      pub fn vault_gone(&self, vault_id: Uuid, members: &[Uuid]) {
          self.inner.hub.notify_users(
 diff --git a/crates/server/src/store/mod.rs b/crates/server/src/store/mod.rs
-index dc86f1155d354421625326d6eb7dfb619014740b..9d59d482eebbbc25f01131fb3a5846d353cd27ad 100644
+index 5fb6ea9e0e8e9325cda6f824be7ae3a827bf20b7..da16f758ffa31f9766f1751e6b8dd3e2f0398665 100644
 --- a/crates/server/src/store/mod.rs
 +++ b/crates/server/src/store/mod.rs
-@@ -40,8 +40,8 @@ pub use members::{
+@@ -39,8 +39,8 @@ pub use members::{
  pub use records::{apply_push, changes, vault_head, PushOutcome};
  pub use rotations::{
      abandon_rotation, abandon_stale_rotation, commit_staged_rotation, create_rotation,
@@ -11875,7 +11763,7 @@ Save the diff below to a file, run `git apply <file>`, then delete the file.
 
 ````diff
 diff --git a/crates/server-api/src/members.rs b/crates/server-api/src/members.rs
-index 279b146b425f6c6c352561c08a4e2995ae61536c..43aad1d10e5a135ac7694ad53f6705d116fba545 100644
+index 0a93abd600abda53e85083b46ecec190d36a0312..54bfab8947c78a7e5cb3c78722326fe410002133 100644
 --- a/crates/server-api/src/members.rs
 +++ b/crates/server-api/src/members.rs
 @@ -55,11 +55,15 @@ pub struct LogResponse {
@@ -12293,10 +12181,10 @@ index 0f78f9fc5862efb8704b79ee5455f1d402be4eb6..d54069c24bed4ec039349aade7b7a8b6
  pub async fn delete_vault(state: &AppState, vault_id: Uuid) -> Result<(), AdminError> {
      let now = state.now();
 diff --git a/crates/server/src/api/members.rs b/crates/server/src/api/members.rs
-index 09ca2bc1908814665a47df65fe26f1a4dd5e9283..2235ce5fa53f8d8a6f69d0ac097ae9fb8d5e30e4 100644
+index 4cdd3dcd8122c32aecb236fd5b592b95621bbfcf..0ebf98bc8ea846b52cb2db29ae462e1ef68fa654 100644
 --- a/crates/server/src/api/members.rs
 +++ b/crates/server/src/api/members.rs
-@@ -100,6 +100,20 @@ pub(super) fn replay_stored(
+@@ -99,6 +99,20 @@ pub(super) fn replay_stored(
      })
  }
  
@@ -12317,7 +12205,7 @@ index 09ca2bc1908814665a47df65fe26f1a4dd5e9283..2235ce5fa53f8d8a6f69d0ac097ae9fb
  /// Fails with `key_mismatch` unless `keys` are the server's keys for `user`.
  fn check_keys(conn: &Connection, user: Uuid, keys: &PublicKeys) -> Result<(), Failure> {
      let stored = store::get_key_pair(conn, user)?;
-@@ -535,8 +549,9 @@ pub async fn log(
+@@ -534,8 +548,9 @@ pub async fn log(
      }))
  }
  
@@ -12329,7 +12217,7 @@ index 09ca2bc1908814665a47df65fe26f1a4dd5e9283..2235ce5fa53f8d8a6f69d0ac097ae9fb
  pub async fn members(
      State(state): State<AppState>,
      auth: Authed,
-@@ -551,7 +566,7 @@ pub async fn members(
+@@ -550,7 +565,7 @@ pub async fn members(
                  return Err(no_vault());
              }
              let vault = store::get_vault(&tx, id)?.ok_or_else(no_vault)?;
@@ -12338,7 +12226,7 @@ index 09ca2bc1908814665a47df65fe26f1a4dd5e9283..2235ce5fa53f8d8a6f69d0ac097ae9fb
                  .into_iter()
                  .map(|m| api::MemberOut {
                      user_id: m.user_id,
-@@ -562,6 +577,24 @@ pub async fn members(
+@@ -561,6 +576,24 @@ pub async fn members(
                      added_at: m.added_at,
                  })
                  .collect();
@@ -12405,10 +12293,10 @@ index ae5b6d17146ea3aaefb48314e6f781e2782b4877..b1f950144181878f1415de0ed15adf75
      }
      let grants = grants_for(&state, &req.grants)?;
 diff --git a/crates/server/src/store/mod.rs b/crates/server/src/store/mod.rs
-index 9d59d482eebbbc25f01131fb3a5846d353cd27ad..cfaf75a596ebeaf055fe10b5e3dc4d93586b74c1 100644
+index da16f758ffa31f9766f1751e6b8dd3e2f0398665..898341a1bc54bb845b7b5b00cc7fe3c24abdf1fd 100644
 --- a/crates/server/src/store/mod.rs
 +++ b/crates/server/src/store/mod.rs
-@@ -31,13 +31,13 @@ pub use devices::{
+@@ -31,12 +31,12 @@ pub use devices::{
  };
  pub use invites::{create_invite, delete_invites_for, find_invite, mark_invite_used, Invite};
  pub use keys::{get_key_pair, insert_key_pair, update_passphrase_wrap, StoredKeyPair};
@@ -12416,8 +12304,7 @@ index 9d59d482eebbbc25f01131fb3a5846d353cd27ad..cfaf75a596ebeaf055fe10b5e3dc4d93
 +pub use log::{append_log, load_log, load_log_after, log_head, log_len, StoredHead};
  pub use members::{
      admin_removed_members, delete_grant, delete_overlays, insert_grant, list_members,
-     mark_admin_removed, replace_grants, set_personal_key, update_grant, GrantKeys, MemberRow,
-     NewGrant,
+     mark_admin_removed, replace_grants, update_grant, GrantKeys, MemberRow, NewGrant,
  };
 -pub use records::{apply_push, changes, vault_head, PushOutcome};
 +pub use records::{apply_push, changes, live_credential_ids, vault_head, PushOutcome};
@@ -12447,10 +12334,10 @@ index 7b5f1be162b6703adb97077f270b4aac3d8e4c20..c2c511b40c7e15d5fe6a4ccd6630d2d8
      conn: &Connection,
      vault_id: Uuid,
 diff --git a/crates/server/src/store/vaults.rs b/crates/server/src/store/vaults.rs
-index dd4e78f16d864f1c2e2098ee4e9476e0cb820299..81db8fff87b7b53c78edce259ed8634b29c42287 100644
+index 29d2524d0eda1b155baf0b271c341693c7c58d55..5b564f5cefc5a53e4a9cdceb22c2d0581598a91e 100644
 --- a/crates/server/src/store/vaults.rs
 +++ b/crates/server/src/store/vaults.rs
-@@ -82,6 +82,8 @@ pub struct VaultStats {
+@@ -81,6 +81,8 @@ pub struct VaultStats {
      pub size_bytes: u64,
      /// Latest record write, if any.
      pub last_change: Option<i64>,
@@ -12459,7 +12346,7 @@ index dd4e78f16d864f1c2e2098ee4e9476e0cb820299..81db8fff87b7b53c78edce259ed8634b
  }
  
  pub(super) fn role_text(role: Role) -> &'static str {
-@@ -387,7 +389,9 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
+@@ -385,7 +387,9 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
          "SELECT v.id, v.owner_id, u.username, v.created_at,
                  COALESCE(SUM(CASE WHEN r.deleted = 0 THEN 1 ELSE 0 END), 0),
                  COALESCE(SUM(LENGTH(r.envelope)), 0),
@@ -12470,7 +12357,7 @@ index dd4e78f16d864f1c2e2098ee4e9476e0cb820299..81db8fff87b7b53c78edce259ed8634b
           FROM vaults v
           LEFT JOIN users u ON u.id = v.owner_id
           LEFT JOIN records r ON r.vault_id = v.id
-@@ -404,6 +408,7 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
+@@ -402,6 +406,7 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
              record_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
              size_bytes: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
              last_change: row.get(6)?,
