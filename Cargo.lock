@@ -1852,10 +1852,12 @@ dependencies = [
 name = "halo-server-testserver"
 version = "0.1.0"
 dependencies = [
+ "halo-core-vault",
  "halo-server",
  "halo-server-api",
  "halo-server-auth",
  "halo-sync-http",
+ "reqwest",
  "tempfile",
  "tokio",
 ]

@@ -1,29 +1,37 @@
-//! TEST-ONLY Halo server for the app's UI tests (spec 2026-11-08 §7).
+//! TEST-ONLY Halo server for the app's UI tests (spec 2026-11-08 §7, and the
+//! shared-vault slice 3 spec §10).
 //!
 //! A real `halo-server` (system clock, default password hashing) in a
-//! temporary data folder, listening on `127.0.0.1` only, seeded with one
-//! user whose password and TOTP secret are fixed and public:
+//! temporary data folder, listening on `127.0.0.1` only, seeded with three
+//! users whose password, TOTP secret and passphrase are fixed and public:
 //!
 //! | | |
 //! |---|---|
-//! | username | [`USERNAME`] (`ada`) |
-//! | password | [`PASSWORD`] (`halo-test-password`) |
-//! | TOTP secret (base32) | [`TOTP_SECRET_BASE32`] |
+//! | usernames | [`USERNAMES`]: [`USERNAME`] (`ada`, the user the app signs in as), [`BEA`] (`bea`), [`CY`] (`cy`) |
+//! | password (all three) | [`PASSWORD`] (`halo-test-password`) |
+//! | TOTP secret (all three, base32) | [`TOTP_SECRET_BASE32`] |
+//! | key pair of `bea` and `cy` | made by `create_user_keys` with [`PASSPHRASE`] (`halo-test-passphrase`) and the app's default Argon2 parameters (`KdfParams::DEFAULT`), so they show up in `GET /users` and can be added to vaults; their Recovery Keys are discarded |
+//! | key pair of `ada` | none: the app creates it on first sign-in |
 //!
 //! UI tests get a six-digit code from the **code port** (the API port + 1):
 //! every connection receives a code and a newline, then is closed
-//! (`nc 127.0.0.1 8788`). The server accepts each code only once, so the
-//! port hands out only a code the server hasn't accepted yet: when the
-//! current one was used, it waits for the next 30-second step (up to 30 s).
-//! **Read the port again for every sign-in** (and every password change).
-//! Computing codes from the secret (RFC 6238, HMAC-SHA1, 30-second steps,
-//! 6 digits) works too, with the same once-per-step rule.
+//! (`nc 127.0.0.1 8788`). The server accepts a code only once per user (it
+//! stores the last accepted 30-second step for each user), so the port hands
+//! out a code for a step that is later than the last step accepted for **any**
+//! of the three users: a code that is unused for all of them, whoever signs
+//! in next. When the current step isn't past all of those, it waits for the
+//! next step (up to 30 s per sign-in; three sign-ins one after another take up
+//! to a minute). This is deliberately simple, and a code never depends on
+//! which user will use it. **Read the port again for every sign-in** (and every
+//! password change). Computing codes from the secret (RFC 6238, HMAC-SHA1,
+//! 30-second steps, 6 digits) works too, with the same once-per-step rule per user.
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use halo_core_vault::{create_user_keys, KdfParams};
 use halo_server::state::ServerParts;
 use halo_server::{api, serve, store, AppState, Config, DataDir, Db, SystemClock};
 use halo_server_auth::{totp_at, PasswordParams, TotpSecret, TOTP_STEP_SECS};
@@ -31,7 +39,17 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+/// The user the app signs in as; has no key pair.
 pub const USERNAME: &str = "ada";
+/// A second user with a key pair.
+pub const BEA: &str = "bea";
+/// A third user with a key pair.
+pub const CY: &str = "cy";
+/// All seeded users, `ada` first.
+pub const USERNAMES: [&str; 3] = [USERNAME, BEA, CY];
+/// The passphrase that opens the wrapped key pair of [`BEA`] and [`CY`].
+pub const PASSPHRASE: &str = "halo-test-passphrase";
+/// The password of every seeded user.
 pub const PASSWORD: &str = "halo-test-password";
 /// 20 bytes: "Halo test TOTP key!!".
 pub const TOTP_SECRET_BASE32: &str = "JBQWY3ZAORSXG5BAKRHVIUBANNSXSIJB";
@@ -69,20 +87,26 @@ fn code_at(step: u64) -> String {
     )
 }
 
-/// A code for [`USERNAME`] that the server hasn't accepted yet: the current
-/// step's, or (when that one was used) the next step's, after waiting for it.
+/// A code that is unused for every seeded user: the current step's, or, when
+/// that step isn't later than the last one any of them used, the step after
+/// the latest used one, after waiting for it.
 pub async fn next_code(state: &AppState) -> String {
     let last = state
         .db()
         .run(|conn| -> Result<Option<u64>, halo_server::StoreError> {
-            Ok(store::user_secrets_by_name(conn, USERNAME)?.and_then(|s| s.totp_last_step))
+            let mut latest = None;
+            for name in USERNAMES {
+                let step = store::user_secrets_by_name(conn, name)?.and_then(|s| s.totp_last_step);
+                latest = latest.max(step);
+            }
+            Ok(latest)
         })
         .await
         .ok()
         .flatten();
     let mut step = now_secs() / TOTP_STEP_SECS;
-    if last.is_some_and(|used| step <= used) {
-        step = last.unwrap_or(step) + 1;
+    if let Some(used) = last.filter(|used| step <= *used) {
+        step = used + 1;
         let wait = (step * TOTP_STEP_SECS).saturating_sub(now_secs());
         tokio::time::sleep(Duration::from_secs(wait)).await;
     }
@@ -180,14 +204,36 @@ async fn seed(state: &AppState) -> Result<(), StartError> {
         .map_err(|e| fail("TOTP secret")(e.to_string()))?
         .as_bytes()
         .to_vec();
+    // Two Argon2 derivations each at the real cost: off the async threads.
+    let mut pairs = Vec::new();
+    for name in [BEA, CY] {
+        let keys = tokio::task::spawn_blocking(|| create_user_keys(PASSPHRASE, KdfParams::DEFAULT))
+            .await
+            .map_err(|e| fail("key pair")(e.to_string()))?
+            .map_err(|e| fail("key pair")(e.to_string()))?;
+        pairs.push((name, keys));
+    }
     let now = state.now();
     state
         .db()
         .run(move |conn| -> Result<(), halo_server::StoreError> {
-            let user = store::create_user(conn, USERNAME, false, now)?;
-            store::set_credentials(conn, user.id, Some(&hash), Some(&secret))?;
+            for name in USERNAMES {
+                let user = store::create_user(conn, name, false, now)?;
+                store::set_credentials(conn, user.id, Some(&hash), Some(&secret))?;
+                if let Some((_, keys)) = pairs.iter().find(|(n, _)| *n == name) {
+                    let public = keys.keys.public();
+                    let stored = store::StoredKeyPair {
+                        public_x25519: public.x25519.to_vec(),
+                        public_ed25519: public.ed25519.to_vec(),
+                        wrapped_by_passphrase: keys.wrapped_by_passphrase.clone(),
+                        wrapped_by_recovery: keys.wrapped_by_recovery.clone(),
+                        updated_at: now,
+                    };
+                    store::insert_key_pair(conn, user.id, &stored, now)?;
+                }
+            }
             Ok(())
         })
         .await
-        .map_err(|e| fail("seed the user")(e.to_string()))
+        .map_err(|e| fail("seed the users")(e.to_string()))
 }
