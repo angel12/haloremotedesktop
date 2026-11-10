@@ -1,0 +1,703 @@
+use ed25519_dalek::{Signer, SigningKey};
+use proptest::prelude::*;
+
+use super::*;
+use crate::GENESIS_PREV_HASH;
+
+fn id(n: u8) -> Uuid {
+    Uuid::from_bytes([n; 16])
+}
+
+fn key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn keys(n: u8) -> PublicKeys {
+    PublicKeys {
+        x25519: [n; 32],
+        ed25519: [n.wrapping_add(1); 32],
+    }
+}
+
+fn commit(n: u8, c: u8) -> CkCommitment {
+    CkCommitment {
+        credential_id: id(n),
+        commitment: [c; 32],
+    }
+}
+
+fn unsigned(body: EntryBody) -> UnsignedEntry {
+    UnsignedEntry {
+        vault_id: id(0xA0),
+        seq: 7,
+        prev_hash: [9; 32],
+        time: -1_700_000_000,
+        signer: id(0xB0),
+        body,
+    }
+}
+
+fn sign(sk: &SigningKey, u: UnsignedEntry) -> LogEntry {
+    let sig = sk.sign(&u.signing_message().unwrap()).to_bytes();
+    u.into_signed(sig).unwrap()
+}
+
+fn all_bodies() -> Vec<EntryBody> {
+    vec![
+        EntryBody::Genesis {
+            creator: id(1),
+            keys: keys(2),
+            key_id: 1,
+            vk_commit: [3; 32],
+            cak_key_id: 1,
+            cak_commit: [4; 32],
+        },
+        EntryBody::Add {
+            user: id(5),
+            keys: keys(6),
+            role: Role::Editor,
+            scope: Scope::Selected(vec![id(1), id(2)]),
+            ck_commits: vec![commit(1, 10), commit(2, 11)],
+        },
+        EntryBody::Add {
+            user: id(5),
+            keys: keys(6),
+            role: Role::Manager,
+            scope: Scope::All,
+            ck_commits: vec![],
+        },
+        EntryBody::Change {
+            user: id(5),
+            role: Role::Viewer,
+            scope: Scope::None,
+            ck_commits: vec![],
+        },
+        EntryBody::Change {
+            user: id(5),
+            role: Role::Viewer,
+            scope: Scope::Selected(vec![]),
+            ck_commits: vec![],
+        },
+        EntryBody::Remove { user: id(7) },
+        EntryBody::Rotate {
+            key_id: 2,
+            vk_commit: [8; 32],
+            cak_key_id: 2,
+            cak_commit: [9; 32],
+            members: vec![
+                MemberCks {
+                    user: id(1),
+                    ck_commits: vec![commit(3, 1), commit(4, 2)],
+                },
+                MemberCks {
+                    user: id(2),
+                    ck_commits: vec![],
+                },
+            ],
+        },
+        EntryBody::Rotate {
+            key_id: 2,
+            vk_commit: [8; 32],
+            cak_key_id: 2,
+            cak_commit: [9; 32],
+            members: vec![],
+        },
+    ]
+}
+
+#[test]
+fn every_kind_round_trips() {
+    let sk = key(1);
+    for body in all_bodies() {
+        let name = body.kind_name();
+        let entry = sign(&sk, unsigned(body.clone()));
+        let back = LogEntry::from_bytes(entry.to_bytes()).unwrap();
+        assert_eq!(back, entry, "{name}");
+        assert_eq!(back.body(), &body);
+        assert_eq!(back.seq(), 7);
+        assert_eq!(back.signer(), id(0xB0));
+        assert_eq!(back.vault_id(), id(0xA0));
+        assert_eq!(back.signature(), entry.signature());
+        assert_eq!(back.unsigned(), entry.unsigned());
+        assert_eq!(back.hash(), entry.hash());
+    }
+}
+
+#[test]
+fn kind_names() {
+    let names: Vec<_> = all_bodies().iter().map(EntryBody::kind_name).collect();
+    assert_eq!(
+        names,
+        ["genesis", "add", "add", "change", "change", "remove", "rotate", "rotate"]
+    );
+}
+
+#[test]
+fn encoding_layout_is_as_documented() {
+    let u = UnsignedEntry {
+        vault_id: id(1),
+        seq: 0x0102_0304_0506_0708,
+        prev_hash: GENESIS_PREV_HASH,
+        time: 0x1112_1314_1516_1718,
+        signer: id(2),
+        body: EntryBody::Remove { user: id(3) },
+    };
+    let bytes = u.encode().unwrap();
+    let mut want = vec![1u8];
+    want.extend_from_slice(&[1; 16]);
+    want.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    want.extend_from_slice(&[0; 32]);
+    want.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
+    want.extend_from_slice(&[2; 16]);
+    want.push(4);
+    want.extend_from_slice(&16u32.to_be_bytes());
+    want.extend_from_slice(&[3; 16]);
+    assert_eq!(bytes, want);
+    let mut msg = SIGNING_CONTEXT.to_vec();
+    msg.extend_from_slice(&want);
+    assert_eq!(u.signing_message().unwrap(), msg);
+    let signed = u.into_signed([0xEE; 64]).unwrap();
+    let mut full = want;
+    full.extend_from_slice(&[0xEE; 64]);
+    assert_eq!(signed.to_bytes(), full);
+}
+
+/// Header ‖ kind ‖ body_len ‖ body ‖ signature, bypassing every canonical check.
+fn raw(version: u8, kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut w = vec![version];
+    w.extend_from_slice(&[1; 16]);
+    w.extend_from_slice(&0u64.to_be_bytes());
+    w.extend_from_slice(&[0; 32]);
+    w.extend_from_slice(&0i64.to_be_bytes());
+    w.extend_from_slice(&[2; 16]);
+    w.push(kind);
+    w.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    w.extend_from_slice(body);
+    w.extend_from_slice(&[0; 64]);
+    w
+}
+
+fn change_body(role: u8, scope: &[u8], commits: &[u8]) -> Vec<u8> {
+    let mut b = vec![5u8; 16];
+    b.push(role);
+    b.extend_from_slice(scope);
+    b.extend_from_slice(commits);
+    b
+}
+
+fn scope_selected(ids: &[u8]) -> Vec<u8> {
+    let mut s = vec![2];
+    s.extend_from_slice(&(ids.len() as u32).to_be_bytes());
+    for n in ids {
+        s.extend_from_slice(&[*n; 16]);
+    }
+    s
+}
+
+fn commits(entries: &[u8]) -> Vec<u8> {
+    let mut s = (entries.len() as u32).to_be_bytes().to_vec();
+    for n in entries {
+        s.extend_from_slice(&[*n; 16]);
+        s.extend_from_slice(&[0xCC; 32]);
+    }
+    s
+}
+
+#[test]
+fn raw_helper_builds_decodable_entries() {
+    let body = change_body(2, &scope_selected(&[1, 2]), &commits(&[1, 2]));
+    let e = LogEntry::from_bytes(&raw(1, 3, &body)).unwrap();
+    assert!(matches!(
+        e.body(),
+        EntryBody::Change {
+            role: Role::Editor,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn decode_rejects_non_canonical_bodies() {
+    let none = [1u8];
+    let all = [0u8];
+    let cases: Vec<(&str, u8, Vec<u8>)> = vec![
+        (
+            "unsorted selected ids",
+            3,
+            change_body(2, &scope_selected(&[2, 1]), &commits(&[2, 1])),
+        ),
+        (
+            "duplicate selected ids",
+            3,
+            change_body(2, &scope_selected(&[1, 1]), &commits(&[1, 1])),
+        ),
+        (
+            "unsorted commits only",
+            3,
+            change_body(2, &scope_selected(&[1, 2]), &commits(&[2, 1])),
+        ),
+        (
+            "selected ids differ from commit ids",
+            3,
+            change_body(2, &scope_selected(&[1, 2]), &commits(&[1, 3])),
+        ),
+        (
+            "selected with fewer commits",
+            3,
+            change_body(2, &scope_selected(&[1, 2]), &commits(&[1])),
+        ),
+        (
+            "selected with no commits",
+            3,
+            change_body(2, &scope_selected(&[1]), &commits(&[])),
+        ),
+        ("all with commits", 3, change_body(3, &all, &commits(&[1]))),
+        (
+            "none with commits",
+            3,
+            change_body(1, &none, &commits(&[1])),
+        ),
+        ("unknown scope tag", 3, change_body(2, &[3], &commits(&[]))),
+        ("role zero", 3, change_body(0, &all, &commits(&[]))),
+        ("role four", 3, change_body(4, &all, &commits(&[]))),
+        ("kind zero", 0, vec![5; 16]),
+        ("unknown kind", 6, vec![5; 16]),
+        ("remove with extra body", 4, vec![5; 17]),
+        ("remove short body", 4, vec![5; 15]),
+        ("huge scope count", 3, {
+            let mut s = vec![2];
+            s.extend_from_slice(&u32::MAX.to_be_bytes());
+            change_body(2, &s, &commits(&[]))
+        }),
+        ("huge commit count", 3, {
+            change_body(2, &all, &u32::MAX.to_be_bytes())
+        }),
+        ("trailing byte inside body", 3, {
+            let mut b = change_body(2, &all, &commits(&[]));
+            b.push(0);
+            b
+        }),
+    ];
+    for (name, kind, body) in cases {
+        assert_eq!(
+            LogEntry::from_bytes(&raw(1, kind, &body)),
+            Err(LogError::Malformed),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn decode_rejects_non_canonical_rotate() {
+    let rotate = |members: &[(u8, &[u8])]| {
+        let mut b = 2u32.to_be_bytes().to_vec();
+        b.extend_from_slice(&[8; 32]);
+        b.extend_from_slice(&2u32.to_be_bytes());
+        b.extend_from_slice(&[9; 32]);
+        b.extend_from_slice(&(members.len() as u32).to_be_bytes());
+        for (user, cks) in members {
+            b.extend_from_slice(&[*user; 16]);
+            b.extend_from_slice(&commits(cks));
+        }
+        raw(1, 5, &b)
+    };
+    assert!(LogEntry::from_bytes(&rotate(&[(1, &[1]), (2, &[])])).is_ok());
+    for (name, members) in [
+        ("unsorted members", vec![(2, &[][..]), (1, &[][..])]),
+        ("duplicate members", vec![(1, &[][..]), (1, &[][..])]),
+        ("unsorted commits", vec![(1, &[2, 1][..])]),
+        ("duplicate commits", vec![(1, &[1, 1][..])]),
+    ] {
+        assert_eq!(
+            LogEntry::from_bytes(&rotate(&members)),
+            Err(LogError::Malformed),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn encode_rejects_non_canonical_entries() {
+    let add = |scope, ck_commits| {
+        unsigned(EntryBody::Add {
+            user: id(5),
+            keys: keys(6),
+            role: Role::Viewer,
+            scope,
+            ck_commits,
+        })
+    };
+    let bad = [
+        add(
+            Scope::Selected(vec![id(2), id(1)]),
+            vec![commit(2, 1), commit(1, 1)],
+        ),
+        add(
+            Scope::Selected(vec![id(1), id(1)]),
+            vec![commit(1, 1), commit(1, 1)],
+        ),
+        add(Scope::Selected(vec![id(1)]), vec![commit(2, 1)]),
+        add(Scope::Selected(vec![id(1)]), vec![]),
+        add(Scope::All, vec![commit(1, 1)]),
+        add(Scope::None, vec![commit(1, 1)]),
+        unsigned(EntryBody::Rotate {
+            key_id: 1,
+            vk_commit: [0; 32],
+            cak_key_id: 1,
+            cak_commit: [0; 32],
+            members: vec![
+                MemberCks {
+                    user: id(2),
+                    ck_commits: vec![],
+                },
+                MemberCks {
+                    user: id(1),
+                    ck_commits: vec![],
+                },
+            ],
+        }),
+        unsigned(EntryBody::Rotate {
+            key_id: 1,
+            vk_commit: [0; 32],
+            cak_key_id: 1,
+            cak_commit: [0; 32],
+            members: vec![MemberCks {
+                user: id(1),
+                ck_commits: vec![commit(2, 0), commit(1, 0)],
+            }],
+        }),
+    ];
+    for u in bad {
+        assert_eq!(u.encode(), Err(LogError::Malformed));
+        assert_eq!(u.signing_message(), Err(LogError::Malformed));
+        assert_eq!(u.into_signed([0; 64]), Err(LogError::Malformed));
+    }
+}
+
+#[test]
+fn decode_rejects_bad_framing() {
+    let entry = sign(&key(1), unsigned(all_bodies()[1].clone()));
+    let good = entry.to_bytes().to_vec();
+
+    let mut v = good.clone();
+    v[0] = 2;
+    assert_eq!(LogEntry::from_bytes(&v), Err(LogError::UnsupportedVersion));
+    v[0] = 0;
+    assert_eq!(LogEntry::from_bytes(&v), Err(LogError::UnsupportedVersion));
+
+    let mut v = good.clone();
+    v.push(0);
+    assert_eq!(LogEntry::from_bytes(&v), Err(LogError::Malformed));
+
+    // body_len off by one in either direction.
+    for delta in [1i64, -1] {
+        let mut v = good.clone();
+        let len = i64::from(u32::from_be_bytes(v[82..86].try_into().unwrap())) + delta;
+        v[82..86].copy_from_slice(&(len as u32).to_be_bytes());
+        assert_eq!(LogEntry::from_bytes(&v), Err(LogError::Malformed));
+    }
+
+    // Every strict prefix, including the empty one.
+    for n in 0..good.len() {
+        assert!(LogEntry::from_bytes(&good[..n]).is_err(), "prefix {n}");
+    }
+    assert_eq!(LogEntry::from_bytes(&[]), Err(LogError::Malformed));
+}
+
+#[test]
+fn size_limits() {
+    // Just under the limit: one Selected id costs 16 bytes in the scope and 48 in
+    // the commits, so build a Rotate with many members.
+    let member = |n: u32| MemberCks {
+        user: Uuid::from_u128(u128::from(n)),
+        ck_commits: vec![],
+    };
+    let rotate = |count: u32| {
+        unsigned(EntryBody::Rotate {
+            key_id: 1,
+            vk_commit: [0; 32],
+            cak_key_id: 1,
+            cak_commit: [0; 32],
+            members: (0..count).map(member).collect(),
+        })
+    };
+    // Fixed part: header 86 + 4+32+4+32+4 body + 64 signature; each member 20 bytes.
+    let fixed = HEADER_LEN + 76 + SIGNATURE_LEN;
+    let fit = u32::try_from((MAX_ENTRY_LEN - fixed) / 20).unwrap();
+    let ok = rotate(fit).into_signed([0; 64]).unwrap();
+    assert!(ok.to_bytes().len() <= MAX_ENTRY_LEN);
+    assert_eq!(LogEntry::from_bytes(ok.to_bytes()).unwrap(), ok);
+    assert_eq!(rotate(fit + 1).encode(), Err(LogError::TooLarge));
+    assert_eq!(
+        LogEntry::from_bytes(&vec![0; MAX_ENTRY_LEN + 1]),
+        Err(LogError::TooLarge)
+    );
+}
+
+#[test]
+fn signature_verifies_and_wrong_key_fails() {
+    let sk = key(3);
+    let entry = sign(&sk, unsigned(all_bodies()[5].clone()));
+    let pk = sk.verifying_key().to_bytes();
+    assert_eq!(entry.verify_signature(&pk), Ok(()));
+    let other = key(4).verifying_key().to_bytes();
+    assert_eq!(entry.verify_signature(&other), Err(LogError::BadSignature));
+    // A key that is not a valid point also fails rather than panicking.
+    assert_eq!(
+        entry.verify_signature(&[0xFF; 32]),
+        Err(LogError::BadSignature)
+    );
+}
+
+#[test]
+fn signature_covers_the_context() {
+    let sk = key(3);
+    let u = unsigned(all_bodies()[5].clone());
+    // Signing the bare encoding, without the context, must not verify.
+    let sig = sk.sign(&u.encode().unwrap()).to_bytes();
+    let entry = u.into_signed(sig).unwrap();
+    assert_eq!(
+        entry.verify_signature(&sk.verifying_key().to_bytes()),
+        Err(LogError::BadSignature)
+    );
+}
+
+#[test]
+fn every_flipped_byte_fails_decode_or_signature() {
+    let sk = key(5);
+    let pk = sk.verifying_key().to_bytes();
+    for body in all_bodies() {
+        let entry = sign(&sk, unsigned(body));
+        for i in 0..entry.to_bytes().len() {
+            let mut bytes = entry.to_bytes().to_vec();
+            bytes[i] ^= 0x01;
+            if let Ok(e) = LogEntry::from_bytes(&bytes) {
+                assert_eq!(
+                    e.verify_signature(&pk),
+                    Err(LogError::BadSignature),
+                    "byte {i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hash_is_sha256_and_changes_with_any_byte() {
+    let entry = sign(&key(5), unsigned(all_bodies()[6].clone()));
+    let want: Hash = Sha256::digest(entry.to_bytes()).into();
+    assert_eq!(entry.hash(), want);
+    for i in 0..entry.to_bytes().len() {
+        let mut bytes = entry.to_bytes().to_vec();
+        bytes[i] ^= 0x80;
+        let digest: Hash = Sha256::digest(&bytes).into();
+        assert_ne!(digest, entry.hash(), "byte {i}");
+        if let Ok(e) = LogEntry::from_bytes(&bytes) {
+            assert_ne!(e.hash(), entry.hash(), "byte {i}");
+        }
+    }
+}
+
+#[test]
+fn scope_covers() {
+    assert!(Scope::All.covers(id(1)));
+    assert!(!Scope::None.covers(id(1)));
+    let s = Scope::Selected(vec![id(1), id(3)]);
+    assert!(s.covers(id(1)) && s.covers(id(3)) && !s.covers(id(2)));
+    assert!(!Scope::Selected(vec![]).covers(id(1)));
+}
+
+#[test]
+fn narrowed_by_truth_table() {
+    let sel = |ids: &[u8]| Scope::Selected(ids.iter().map(|n| id(*n)).collect());
+    let cases: Vec<(Scope, Scope, bool)> = vec![
+        (Scope::All, Scope::All, false),
+        (Scope::All, Scope::None, true),
+        (Scope::All, sel(&[1]), true),
+        (Scope::All, sel(&[]), true),
+        (Scope::None, Scope::All, false),
+        (Scope::None, Scope::None, false),
+        (Scope::None, sel(&[1]), false),
+        (sel(&[1, 2]), Scope::All, false),
+        (sel(&[1, 2]), Scope::None, true),
+        (sel(&[1, 2]), sel(&[1, 2]), false),
+        (sel(&[1, 2]), sel(&[1, 2, 3]), false),
+        (sel(&[1, 2]), sel(&[1]), true),
+        (sel(&[1, 2]), sel(&[1, 3]), true),
+        (sel(&[1, 2]), sel(&[]), true),
+        (sel(&[]), Scope::None, false),
+        (sel(&[]), sel(&[1]), false),
+        (sel(&[]), Scope::All, false),
+    ];
+    for (old, new, want) in cases {
+        assert_eq!(old.narrowed_by(&new), want, "{old:?} -> {new:?}");
+    }
+}
+
+#[test]
+fn role_order_and_write() {
+    assert!(Role::Viewer < Role::Editor && Role::Editor < Role::Manager);
+    assert!(!Role::Viewer.can_write());
+    assert!(Role::Editor.can_write() && Role::Manager.can_write());
+}
+
+fn arb_uuid() -> impl Strategy<Value = Uuid> {
+    any::<[u8; 16]>().prop_map(Uuid::from_bytes)
+}
+
+fn arb_keys() -> impl Strategy<Value = PublicKeys> {
+    (any::<[u8; 32]>(), any::<[u8; 32]>())
+        .prop_map(|(x25519, ed25519)| PublicKeys { x25519, ed25519 })
+}
+
+fn arb_role() -> impl Strategy<Value = Role> {
+    prop_oneof![Just(Role::Viewer), Just(Role::Editor), Just(Role::Manager)]
+}
+
+fn arb_commits() -> impl Strategy<Value = Vec<CkCommitment>> {
+    prop::collection::btree_map(any::<[u8; 16]>(), any::<[u8; 32]>(), 0..5).prop_map(|m| {
+        m.into_iter()
+            .map(|(id, commitment)| CkCommitment {
+                credential_id: Uuid::from_bytes(id),
+                commitment,
+            })
+            .collect()
+    })
+}
+
+/// A canonical (scope, ck_commits) pair.
+fn arb_scope() -> impl Strategy<Value = (Scope, Vec<CkCommitment>)> {
+    prop_oneof![
+        Just((Scope::All, vec![])),
+        Just((Scope::None, vec![])),
+        arb_commits().prop_map(|c| (
+            Scope::Selected(c.iter().map(|x| x.credential_id).collect()),
+            c
+        )),
+    ]
+}
+
+fn arb_body() -> impl Strategy<Value = EntryBody> {
+    prop_oneof![
+        (
+            arb_uuid(),
+            arb_keys(),
+            any::<u32>(),
+            any::<[u8; 32]>(),
+            any::<u32>(),
+            any::<[u8; 32]>()
+        )
+            .prop_map(
+                |(creator, keys, key_id, vk_commit, cak_key_id, cak_commit)| {
+                    EntryBody::Genesis {
+                        creator,
+                        keys,
+                        key_id,
+                        vk_commit,
+                        cak_key_id,
+                        cak_commit,
+                    }
+                }
+            ),
+        (arb_uuid(), arb_keys(), arb_role(), arb_scope()).prop_map(
+            |(user, keys, role, (scope, ck_commits))| {
+                EntryBody::Add {
+                    user,
+                    keys,
+                    role,
+                    scope,
+                    ck_commits,
+                }
+            }
+        ),
+        (arb_uuid(), arb_role(), arb_scope()).prop_map(|(user, role, (scope, ck_commits))| {
+            EntryBody::Change {
+                user,
+                role,
+                scope,
+                ck_commits,
+            }
+        }),
+        arb_uuid().prop_map(|user| EntryBody::Remove { user }),
+        (
+            any::<u32>(),
+            any::<[u8; 32]>(),
+            any::<u32>(),
+            any::<[u8; 32]>(),
+            prop::collection::btree_map(any::<[u8; 16]>(), arb_commits(), 0..4),
+        )
+            .prop_map(|(key_id, vk_commit, cak_key_id, cak_commit, members)| {
+                EntryBody::Rotate {
+                    key_id,
+                    vk_commit,
+                    cak_key_id,
+                    cak_commit,
+                    members: members
+                        .into_iter()
+                        .map(|(user, ck_commits)| MemberCks {
+                            user: Uuid::from_bytes(user),
+                            ck_commits,
+                        })
+                        .collect(),
+                }
+            }),
+    ]
+}
+
+fn arb_unsigned() -> impl Strategy<Value = UnsignedEntry> {
+    (
+        arb_uuid(),
+        any::<u64>(),
+        any::<[u8; 32]>(),
+        any::<i64>(),
+        arb_uuid(),
+        arb_body(),
+    )
+        .prop_map(
+            |(vault_id, seq, prev_hash, time, signer, body)| UnsignedEntry {
+                vault_id,
+                seq,
+                prev_hash,
+                time,
+                signer,
+                body,
+            },
+        )
+}
+
+proptest! {
+    #[test]
+    fn valid_entries_round_trip(u in arb_unsigned(), seed in any::<[u8; 32]>()) {
+        let sk = SigningKey::from_bytes(&seed);
+        let entry = sign(&sk, u.clone());
+        let back = LogEntry::from_bytes(entry.to_bytes()).unwrap();
+        prop_assert_eq!(back.unsigned(), &u);
+        prop_assert_eq!(back.to_bytes(), entry.to_bytes());
+        prop_assert!(back.verify_signature(&sk.verifying_key().to_bytes()).is_ok());
+    }
+
+    #[test]
+    fn any_flipped_bit_is_rejected(
+        u in arb_unsigned(),
+        seed in any::<[u8; 32]>(),
+        pos in any::<prop::sample::Index>(),
+        bit in 0u8..8,
+    ) {
+        let sk = SigningKey::from_bytes(&seed);
+        let entry = sign(&sk, u);
+        let mut bytes = entry.to_bytes().to_vec();
+        let i = pos.index(bytes.len());
+        bytes[i] ^= 1 << bit;
+        if let Ok(e) = LogEntry::from_bytes(&bytes) {
+            prop_assert_eq!(
+                e.verify_signature(&sk.verifying_key().to_bytes()),
+                Err(LogError::BadSignature)
+            );
+        }
+    }
+
+    #[test]
+    fn decode_never_panics_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..400)) {
+        let _ = LogEntry::from_bytes(&bytes);
+    }
+}

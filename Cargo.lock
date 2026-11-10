@@ -1927,6 +1927,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-vault-log"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "proptest",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "halo-vnc-testserver"
 version = "0.1.0"
 dependencies = [

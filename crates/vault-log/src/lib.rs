@@ -1,0 +1,65 @@
+//! The membership log of a shared vault: entry format, signing message,
+//! verification and hashing (spec 2026-11-09 §4).
+//!
+//! The log is an append-only chain of signed entries. Each entry names its
+//! vault, its sequence number and the SHA-256 of the previous entry, and is
+//! signed by the member who made the change. This crate knows nothing of
+//! stores, HTTP or the vault crypto: it only defines the bytes.
+//!
+//! # Encoding
+//!
+//! All integers are big-endian. An entry is
+//!
+//! ```text
+//! version u8 ‖ vault_id 16 ‖ seq u64 ‖ prev_hash 32 ‖ time i64 ‖ signer 16
+//!   ‖ kind u8 ‖ body_len u32 ‖ body ‖ signature 64
+//! ```
+//!
+//! Bodies by kind:
+//!
+//! ```text
+//! 1 Genesis  creator 16 ‖ x25519 32 ‖ ed25519 32 ‖ key_id u32 ‖ vk_commit 32
+//!              ‖ cak_key_id u32 ‖ cak_commit 32
+//! 2 Add      user 16 ‖ x25519 32 ‖ ed25519 32 ‖ role u8 ‖ scope ‖ ck_commits
+//! 3 Change   user 16 ‖ role u8 ‖ scope ‖ ck_commits
+//! 4 Remove   user 16
+//! 5 Rotate   key_id u32 ‖ vk_commit 32 ‖ cak_key_id u32 ‖ cak_commit 32
+//!              ‖ member_count u32 ‖ (user 16 ‖ ck_commits)*
+//! ```
+//!
+//! `role` is 1 Viewer, 2 Editor, 3 Manager. `scope` is a tag (0 All, 1 None,
+//! 2 Selected) and, for Selected, `count u32 ‖ ids 16*`. `ck_commits` is
+//! `count u32 ‖ (credential_id 16 ‖ commitment 32)*`.
+//!
+//! The encoding is canonical: ids and rotation members are strictly ascending
+//! by their bytes, a Selected scope's ids equal the ids of the entry's
+//! `ck_commits` exactly, and All and None scopes carry no `ck_commits`. Both
+//! [`UnsignedEntry::encode`] and [`LogEntry::from_bytes`] enforce this, so
+//! one entry has one byte string and one hash.
+//!
+//! # Signing
+//!
+//! The signature is Ed25519 over [`SIGNING_CONTEXT`] followed by the encoded
+//! entry without the signature. The entry's hash, which the next entry
+//! chains to, is SHA-256 of the full encoding including the signature.
+
+#![forbid(unsafe_code)]
+
+mod entry;
+mod error;
+mod types;
+
+pub use entry::{EntryBody, LogEntry, UnsignedEntry};
+pub use error::LogError;
+pub use types::{CkCommitment, Commitment, MemberCks, PublicKeys, Role, Scope};
+
+/// The entry format version.
+pub const LOG_VERSION: u8 = 1;
+/// Domain separation prefix of every signature.
+pub const SIGNING_CONTEXT: &[u8] = b"halo vault log v1";
+/// Largest allowed encoded entry, signature included (1 MiB).
+pub const MAX_ENTRY_LEN: usize = 1 << 20;
+/// A SHA-256 entry hash.
+pub type Hash = [u8; 32];
+/// The `prev_hash` of the genesis entry.
+pub const GENESIS_PREV_HASH: Hash = [0; 32];
