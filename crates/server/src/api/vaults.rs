@@ -5,8 +5,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use halo_server_api::{
-    ApiError, ChangesQuery, ChangesResponse, CreateVaultRequest, ErrorCode, Grant, PushRequest,
-    PushResponse, VaultList, VaultSummary, MAX_BATCH_RECORDS, MAX_CHANGES_LIMIT,
+    ApiError, ChangesQuery, ChangesResponse, CreateVaultRequest, ErrorCode, Grant, LogHead,
+    PushRequest, PushResponse, SealedCk, VaultList, VaultSummary, MAX_BATCH_RECORDS,
+    MAX_CHANGES_LIMIT,
 };
 use rusqlite::TransactionBehavior;
 use uuid::Uuid;
@@ -29,14 +30,24 @@ fn summary(vault: Vault, grant: GrantRow) -> VaultSummary {
         grant: Grant {
             role: grant.role,
             scope: grant.scope,
-            key_id: 1,
-            cak_key_id: 1,
+            key_id: grant.key_id,
+            cak_key_id: grant.cak_key_id,
             wrapped_vk: grant.wrapped_vk.into(),
-            wrapped_cak: None,
-            wrapped_cks: Vec::new(),
+            wrapped_cak: grant.wrapped_cak.map(Into::into),
+            wrapped_cks: grant
+                .wrapped_cks
+                .into_iter()
+                .map(|(credential_id, sealed)| SealedCk {
+                    credential_id,
+                    sealed: sealed.into(),
+                })
+                .collect(),
         },
-        log_head: None,
-        rotation_due: false,
+        log_head: vault.log_head.map(|head| LogHead {
+            seq: head.seq,
+            hash: head.hash.to_vec().into(),
+        }),
+        rotation_due: vault.rotation_due.is_some(),
     }
 }
 

@@ -36,6 +36,18 @@ impl fmt::Debug for UserSecrets {
     }
 }
 
+/// A user who has a key pair, as the member picker lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserWithKeys {
+    pub id: Uuid,
+    pub username: String,
+    pub public_x25519: Vec<u8>,
+    pub public_ed25519: Vec<u8>,
+}
+
+/// Most users [`search_users`] returns.
+pub const MAX_USER_SEARCH: usize = 50;
+
 const USER_COLUMNS: &str =
     "id, username, is_admin, disabled, created_at, password_hash, totp_secret, totp_last_step";
 
@@ -219,6 +231,31 @@ pub fn delete_user(conn: &Connection, id: Uuid) -> Result<bool, StoreError> {
     Ok(conn.execute("DELETE FROM users WHERE id = ?1", [id])? == 1)
 }
 
+/// Users with a key pair who aren't disabled and whose username starts with
+/// `prefix` (case-insensitive; every such user for an empty prefix), by
+/// username, at most [`MAX_USER_SEARCH`].
+pub fn search_users(conn: &Connection, prefix: &str) -> Result<Vec<UserWithKeys>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT u.id, u.username, k.public_x25519, k.public_ed25519
+         FROM users u JOIN user_keys k ON k.user_id = u.id
+         WHERE u.disabled = 0 AND substr(u.username, 1, ?2) = ?1 COLLATE NOCASE
+         ORDER BY u.username COLLATE NOCASE
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![prefix, prefix.chars().count(), MAX_USER_SEARCH],
+        |row| {
+            Ok(UserWithKeys {
+                id: row.get(0)?,
+                username: row.get(1)?,
+                public_x25519: row.get(2)?,
+                public_ed25519: row.get(3)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +340,52 @@ mod tests {
         assert!(delete_user(&conn, a.id).unwrap());
         assert!(!delete_user(&conn, a.id).unwrap());
         assert!(!set_disabled(&conn, a.id, false).unwrap());
+    }
+
+    use crate::store::fixtures::user_with_keys;
+
+    #[test]
+    fn search_matches_prefixes_of_enabled_users_with_keys_ignoring_case() {
+        let conn = test_conn();
+        let ada = user_with_keys(&conn, "Ada");
+        let adam = user_with_keys(&conn, "adam.k");
+        let off = user_with_keys(&conn, "adrian");
+        set_disabled(&conn, off, true).unwrap();
+        create_user(&conn, "adele", false, 0).unwrap(); // no key pair
+        user_with_keys(&conn, "bea");
+        let names = |q: &str| -> Vec<String> {
+            search_users(&conn, q)
+                .unwrap()
+                .into_iter()
+                .map(|u| u.username)
+                .collect()
+        };
+        assert_eq!(names("ad"), ["Ada", "adam.k"]);
+        assert_eq!(names("AD"), ["Ada", "adam.k"]);
+        assert_eq!(names("ada"), ["Ada", "adam.k"]);
+        assert_eq!(names("adam"), ["adam.k"]);
+        assert_eq!(names("x"), Vec::<String>::new());
+        assert_eq!(names("").len(), 3);
+        let found = search_users(&conn, "ada").unwrap();
+        assert_eq!(found[0].id, ada);
+        assert_eq!(found[1].id, adam);
+        assert_eq!(
+            (&found[0].public_x25519[..], &found[0].public_ed25519[..]),
+            (&[7u8; 32][..], &[8u8; 32][..])
+        );
+        // Wildcard characters are plain text.
+        assert_eq!(names("%"), Vec::<String>::new());
+        assert_eq!(names("_"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn search_returns_at_most_fifty() {
+        let conn = test_conn();
+        for i in 0..60 {
+            user_with_keys(&conn, &format!("u{i:02}"));
+        }
+        let found = search_users(&conn, "u").unwrap();
+        assert_eq!(found.len(), MAX_USER_SEARCH);
+        assert_eq!(found[0].username, "u00");
     }
 }

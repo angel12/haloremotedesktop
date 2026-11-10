@@ -1802,6 +1802,7 @@ dependencies = [
  "halo-server-api",
  "halo-server-auth",
  "halo-tls",
+ "halo-vault-log",
  "ipnet",
  "qrcode",
  "rcgen",

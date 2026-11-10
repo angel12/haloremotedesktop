@@ -20,6 +20,8 @@ pub enum StoreError {
     UsernameTaken,
     #[error("invalid setting: {0}")]
     InvalidSetting(&'static str),
+    #[error("a log entry doesn't extend the stored log")]
+    LogOutOfOrder,
     #[error("corrupt row: {0}")]
     Corrupt(&'static str),
     #[error("database worker failed: {0}")]

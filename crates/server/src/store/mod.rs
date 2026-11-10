@@ -8,7 +8,10 @@ mod admin_sessions;
 mod devices;
 mod invites;
 mod keys;
+mod log;
+mod members;
 mod records;
+mod rotations;
 mod settings;
 mod setup;
 mod throttle;
@@ -28,7 +31,17 @@ pub use devices::{
 };
 pub use invites::{create_invite, delete_invites_for, find_invite, mark_invite_used, Invite};
 pub use keys::{get_key_pair, insert_key_pair, update_passphrase_wrap, StoredKeyPair};
+pub use log::{append_log, load_log, load_log_after, log_head, StoredHead};
+pub use members::{
+    admin_removed_members, delete_grant, delete_overlays, insert_grant, list_members,
+    mark_admin_removed, replace_grants, update_grant, GrantKeys, MemberRow, NewGrant,
+};
 pub use records::{apply_push, changes, vault_head, PushOutcome};
+pub use rotations::{
+    abandon_rotation, abandon_stale_rotation, commit_staged_rotation, create_rotation,
+    find_rotation, open_rotation, stage_records, staged_count, touch_rotation, Rotation,
+    StagedCommit, ROTATION_IDLE_SECS,
+};
 pub use settings::{
     get_settings, new_store_epoch, set_settings, store_epoch, ServerSettings,
     ACCESS_TTL_RANGE_SECS, DEFAULT_ACCESS_TTL_SECS, DEFAULT_IDLE_LIMIT_DAYS,
@@ -40,11 +53,13 @@ pub use setup::{
 pub use throttle::{clear_throttle, get_throttle, put_throttle};
 pub use users::{
     accept_totp_step, count_admins, create_user, delete_user, find_user_by_name, get_user,
-    list_users, set_admin, set_credentials, set_disabled, set_password_hash, user_secrets,
-    user_secrets_by_name, validate_username, User, UserSecrets,
+    list_users, search_users, set_admin, set_credentials, set_disabled, set_password_hash,
+    user_secrets, user_secrets_by_name, validate_username, User, UserSecrets, UserWithKeys,
+    MAX_USER_SEARCH,
 };
 pub use vaults::{
-    create_vault, delete_vault, get_vault, grant_for, vault_members, vault_stats, vaults_for_user,
+    clear_rotation_due, create_vault, create_vault_with_genesis, delete_vault, get_vault,
+    grant_for, set_rotation_due, set_vault_key_id, vault_members, vault_stats, vaults_for_user,
     vaults_owned_by, CreateVault, GrantRow, Vault, VaultStats,
 };
 
@@ -54,4 +69,72 @@ pub(crate) fn test_conn() -> rusqlite::Connection {
     conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     crate::db::migrate(&mut conn).unwrap();
     conn
+}
+
+/// Entries and users for store tests. Signatures are not checked here (the
+/// store never verifies them), so entries carry a dummy one.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use halo_vault_log::{
+        genesis_entry, EntryBody, LogEntry, PublicKeys, Role, Scope, UnsignedEntry,
+    };
+    use rusqlite::Connection;
+    use uuid::Uuid;
+
+    pub fn keys(n: u8) -> PublicKeys {
+        PublicKeys {
+            x25519: [n; 32],
+            ed25519: [n.wrapping_add(1); 32],
+        }
+    }
+
+    /// A genesis for key generation 1 and credentials-all generation 2.
+    pub fn genesis(vault_id: Uuid, creator: Uuid) -> LogEntry {
+        genesis_entry(vault_id, 0, creator, keys(1), 1, [1; 32], 2, [2; 32])
+            .into_signed([0; 64])
+            .unwrap()
+    }
+
+    /// The entry after `prev`.
+    pub fn follow(prev: &LogEntry, signer: Uuid, body: EntryBody) -> LogEntry {
+        UnsignedEntry {
+            vault_id: prev.vault_id(),
+            seq: prev.seq() + 1,
+            prev_hash: prev.hash(),
+            time: 0,
+            signer,
+            body,
+        }
+        .into_signed([0; 64])
+        .unwrap()
+    }
+
+    /// An `add` of `user` as Editor with scope All.
+    pub fn add(prev: &LogEntry, signer: Uuid, user: Uuid) -> LogEntry {
+        follow(
+            prev,
+            signer,
+            EntryBody::Add {
+                user,
+                keys: keys(9),
+                role: Role::Editor,
+                scope: Scope::All,
+                ck_commits: Vec::new(),
+            },
+        )
+    }
+
+    /// A user with a key pair.
+    pub fn user_with_keys(conn: &Connection, name: &str) -> Uuid {
+        let user = super::create_user(conn, name, false, 0).unwrap();
+        let pair = super::StoredKeyPair {
+            public_x25519: vec![7; 32],
+            public_ed25519: vec![8; 32],
+            wrapped_by_passphrase: vec![1],
+            wrapped_by_recovery: vec![2],
+            updated_at: 0,
+        };
+        assert!(super::insert_key_pair(conn, user.id, &pair, 0).unwrap());
+        user.id
+    }
 }

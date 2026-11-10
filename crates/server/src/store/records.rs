@@ -30,11 +30,11 @@ fn record_from_row(row: &Row<'_>) -> rusqlite::Result<RecordOut> {
         seq: seq_out(row.get(3)?),
         envelope: Blob(row.get(4)?),
         deleted: row.get(5)?,
-        key_id: 1,
+        key_id: row.get(6)?,
     })
 }
 
-const RECORD_COLUMNS: &str = "id, rtype, schema, seq, envelope, deleted";
+const RECORD_COLUMNS: &str = "id, rtype, schema, seq, envelope, deleted, key_id";
 
 /// The vault's latest `seq`: the highest ever assigned, 0 if none.
 pub fn vault_head(conn: &Connection, vault_id: Uuid) -> Result<u64, StoreError> {
@@ -138,12 +138,13 @@ pub fn apply_push(
         let seq = next;
         next += 1;
         conn.execute(
-            "INSERT INTO records (vault_id, id, rtype, schema, seq, envelope, deleted, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO records
+             (vault_id, id, rtype, schema, seq, envelope, deleted, updated_at, key_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (vault_id, id) DO UPDATE SET
                rtype = excluded.rtype, schema = excluded.schema, seq = excluded.seq,
                envelope = excluded.envelope, deleted = excluded.deleted,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at, key_id = excluded.key_id",
             params![
                 vault_id,
                 record.id,
@@ -152,7 +153,8 @@ pub fn apply_push(
                 seq,
                 record.envelope.as_bytes(),
                 record.deleted,
-                now
+                now,
+                record.key_id
             ],
         )?;
         results.push(PushResult::Ok {
@@ -334,5 +336,39 @@ mod tests {
         assert_eq!(page.records.len(), 1);
         assert_eq!((page.head, page.next_cursor), (3, 3));
         assert_eq!(vault_head(&conn, Uuid::new_v4()).unwrap(), 0);
+    }
+
+    #[test]
+    fn records_keep_their_key_id() {
+        let (conn, vault) = setup();
+        let at = |id: &str, key_id: u32| RecordIn {
+            key_id,
+            ..rec(id, 0, 1)
+        };
+        apply_push(&conn, vault, &[at("a", 1), at("b", 0), at("c", 3)], 0).unwrap();
+        let page = changes(&conn, vault, 0, 10).unwrap();
+        let ids: Vec<(&str, u32)> = page
+            .records
+            .iter()
+            .map(|r| (r.id.as_str(), r.key_id))
+            .collect();
+        assert_eq!(ids, [("a", 1), ("b", 0), ("c", 3)]);
+        // An update takes the new key id; a conflict reports the stored one.
+        let out = apply_push(
+            &conn,
+            vault,
+            &[RecordIn {
+                key_id: 5,
+                ..rec("a", 1, 2)
+            }],
+            1,
+        )
+        .unwrap();
+        assert!(matches!(out.results[0], PushResult::Ok { .. }));
+        let out = apply_push(&conn, vault, &[rec("a", 1, 3)], 2).unwrap();
+        match &out.results[0] {
+            PushResult::Conflict { server, .. } => assert_eq!(server.key_id, 5),
+            other => panic!("{other:?}"),
+        }
     }
 }
