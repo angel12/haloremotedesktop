@@ -16,6 +16,8 @@ futures-util.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 rand.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
 
 [dev-dependencies]
 ldap3.workspace = true

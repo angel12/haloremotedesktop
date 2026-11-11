@@ -3,7 +3,8 @@
 //!
 //! A [`Directory`] is the live, mutable directory a test controls (users,
 //! groups, passwords, disabled flags); an [`LdapTestServer`] serves it over
-//! plain LDAP on `127.0.0.1`. Two [`Profile`]s: Active Directory
+//! plain LDAP, LDAPS or LDAP with required StartTLS on `127.0.0.1`; [`TestCa`]
+//! issues the certificates. Two [`Profile`]s: Active Directory
 //! (`sAMAccountName`, 16-byte `objectGUID`, `userAccountControl`, `memberOf`)
 //! and a generic one (`uid`, `entryUUID`, `groupOfNames`).
 //!
@@ -22,6 +23,11 @@ mod codec;
 mod directory;
 mod filter;
 mod server;
+mod tls;
 
 pub use directory::{DirUser, Directory, Profile, SEED_PASSWORD, SERVICE_PASSWORD};
 pub use server::LdapTestServer;
+pub use tls::TestCa;
+
+/// The rustls this crate's TLS types come from.
+pub use tokio_rustls::rustls;

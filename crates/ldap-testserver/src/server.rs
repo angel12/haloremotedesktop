@@ -1,6 +1,7 @@
 //! The listener and the per-connection protocol loop.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
@@ -14,6 +15,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::Framed;
 use tracing::{debug, trace};
 
@@ -27,6 +30,23 @@ pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub(crate) type BoxIo = Box<dyn Io>;
 
+/// The StartTLS extended operation's OID (RFC 4511 section 4.14).
+const OID_STARTTLS: &str = "1.3.6.1.4.1.1466.20037";
+
+/// How long a TLS handshake may take before the connection is dropped.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How a listener treats TLS.
+#[derive(Clone)]
+enum TlsMode {
+    /// Plain LDAP.
+    Plain,
+    /// TLS from the first byte (LDAPS).
+    Implicit(TlsAcceptor),
+    /// Plain LDAP that must upgrade by StartTLS before binding or searching.
+    StartTls(TlsAcceptor),
+}
+
 /// A running in-process LDAP server on `127.0.0.1`. Dropping it stops the
 /// listener and ends every open connection.
 pub struct LdapTestServer {
@@ -34,27 +54,81 @@ pub struct LdapTestServer {
     addr: SocketAddr,
     down: Arc<watch::Sender<bool>>,
     accept: JoinHandle<()>,
+    scheme: &'static str,
+    host: &'static str,
+    starttls_used: Arc<AtomicBool>,
 }
 
 impl LdapTestServer {
     /// Serves `directory` over plain LDAP on `127.0.0.1:0`.
     pub async fn start(directory: Directory) -> std::io::Result<LdapTestServer> {
+        Self::launch(directory, TlsMode::Plain, "ldap", "127.0.0.1").await
+    }
+
+    /// Serves `directory` over LDAPS (TLS from the first byte) on
+    /// `127.0.0.1:0`. The URL names `localhost`, so clients verify the
+    /// certificate's name.
+    pub async fn start_ldaps(
+        directory: Directory,
+        tls: Arc<ServerConfig>,
+    ) -> std::io::Result<LdapTestServer> {
+        let mode = TlsMode::Implicit(TlsAcceptor::from(tls));
+        Self::launch(directory, mode, "ldaps", "localhost").await
+    }
+
+    /// Serves `directory` over plain LDAP with StartTLS offered, on
+    /// `127.0.0.1:0`. StartTLS is required: binds and searches before the
+    /// upgrade get `confidentialityRequired` (13), and a second StartTLS on an
+    /// upgraded connection gets `operationsError` (1).
+    pub async fn start_with_starttls(
+        directory: Directory,
+        tls: Arc<ServerConfig>,
+    ) -> std::io::Result<LdapTestServer> {
+        let mode = TlsMode::StartTls(TlsAcceptor::from(tls));
+        Self::launch(directory, mode, "ldap", "localhost").await
+    }
+
+    async fn launch(
+        directory: Directory,
+        mode: TlsMode,
+        scheme: &'static str,
+        host: &'static str,
+    ) -> std::io::Result<LdapTestServer> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (tx, _rx) = watch::channel(false);
         let down = Arc::new(tx);
-        let accept = tokio::spawn(accept_loop(listener, directory.clone(), down.clone()));
+        let starttls_used = Arc::new(AtomicBool::new(false));
+        let accept = tokio::spawn(accept_loop(
+            listener,
+            directory.clone(),
+            down.clone(),
+            mode,
+            starttls_used.clone(),
+        ));
         Ok(LdapTestServer {
             directory,
             addr,
             down,
             accept,
+            scheme,
+            host,
+            starttls_used,
         })
     }
 
-    /// `ldap://127.0.0.1:<port>`.
+    /// The server's URL: `ldap://127.0.0.1:<port>` for plain LDAP,
+    /// `ldaps://localhost:<port>` for LDAPS, `ldap://localhost:<port>` for
+    /// StartTLS.
     pub fn url(&self) -> String {
-        format!("ldap://127.0.0.1:{}", self.addr.port())
+        format!("{}://{}:{}", self.scheme, self.host, self.addr.port())
+    }
+
+    /// Whether any connection has upgraded with StartTLS. It becomes true when
+    /// the server's handshake completes, which can be just after the client's
+    /// does: assert it after a round trip on the upgraded connection.
+    pub fn starttls_used(&self) -> bool {
+        self.starttls_used.load(Ordering::SeqCst)
     }
 
     /// The directory being served.
@@ -75,7 +149,13 @@ impl Drop for LdapTestServer {
     }
 }
 
-async fn accept_loop(listener: TcpListener, directory: Directory, down: Arc<watch::Sender<bool>>) {
+async fn accept_loop(
+    listener: TcpListener,
+    directory: Directory,
+    down: Arc<watch::Sender<bool>>,
+    mode: TlsMode,
+    used: Arc<AtomicBool>,
+) {
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             return;
@@ -87,7 +167,34 @@ async fn accept_loop(listener: TcpListener, directory: Directory, down: Arc<watc
         }
         let rx = down.subscribe();
         let dir = directory.clone();
-        tokio::spawn(serve_connection(Box::new(stream), dir, rx));
+        let mode = mode.clone();
+        let used = used.clone();
+        tokio::spawn(async move {
+            let mut rx = rx;
+            let (io, tls) = match mode {
+                TlsMode::Plain => (Box::new(stream) as BoxIo, None),
+                TlsMode::StartTls(acceptor) => (Box::new(stream) as BoxIo, Some(acceptor)),
+                TlsMode::Implicit(acceptor) => {
+                    // A handshake that never finishes must not outlive the server.
+                    let hs = tokio::select! {
+                        _ = rx.wait_for(|d| *d) => return,
+                        h = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => h,
+                    };
+                    match hs {
+                        Ok(Ok(t)) => (Box::new(t) as BoxIo, None),
+                        Ok(Err(e)) => {
+                            debug!(%e, "tls handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!("tls handshake timed out");
+                            return;
+                        }
+                    }
+                }
+            };
+            serve_connection(io, dir, rx, tls, used).await;
+        });
     }
 }
 
@@ -115,9 +222,18 @@ fn reply(msgid: i32, op: LdapOp) -> LdapMsg {
     }
 }
 
-async fn serve_connection(io: BoxIo, dir: Directory, mut down: watch::Receiver<bool>) {
+/// Runs one connection. `starttls` is `Some` when this listener requires
+/// StartTLS: it is cleared to a "done" state once the stream is upgraded.
+async fn serve_connection(
+    io: BoxIo,
+    dir: Directory,
+    mut down: watch::Receiver<bool>,
+    starttls: Option<TlsAcceptor>,
+    used: Arc<AtomicBool>,
+) {
     let mut framed = Framed::new(io, crate::codec::Codec::default());
     let mut identity = Identity::Anonymous;
+    let mut upgraded = false;
     loop {
         let msg = tokio::select! {
             // True when the server went down, or was dropped (sender gone).
@@ -128,7 +244,18 @@ async fn serve_connection(io: BoxIo, dir: Directory, mut down: watch::Receiver<b
             },
         };
         let LdapMsg { msgid, op, ctrl } = msg;
-        let replies: Vec<LdapMsg> = if let Some((code, why)) = control_refusal(&ctrl) {
+        let mut upgrade_now = false;
+        let pre_tls = starttls.is_some() && !upgraded;
+        let allowed_pre_tls = matches!(&op, LdapOp::UnbindRequest | LdapOp::AbandonRequest(_))
+            || matches!(&op, LdapOp::ExtendedRequest(r) if r.name == OID_STARTTLS);
+        let replies: Vec<LdapMsg> = if pre_tls && !allowed_pre_tls {
+            vec![refuse_op(
+                msgid,
+                &op,
+                LdapResultCode::ConfidentialityRequired,
+                "StartTLS required",
+            )]
+        } else if let Some((code, why)) = control_refusal(&ctrl) {
             vec![refuse_op(msgid, &op, code, why)]
         } else {
             match op {
@@ -140,6 +267,22 @@ async fn serve_connection(io: BoxIo, dir: Directory, mut down: watch::Receiver<b
                     vec![reply(msgid, LdapOp::BindResponse(res))]
                 }
                 LdapOp::SearchRequest(req) => search(&dir, &identity, msgid, &req),
+                LdapOp::ExtendedRequest(req) if req.name == OID_STARTTLS && starttls.is_some() => {
+                    let (code, why) = if upgraded {
+                        (LdapResultCode::OperationsError, "TLS already established")
+                    } else {
+                        upgrade_now = true;
+                        (LdapResultCode::Success, "")
+                    };
+                    vec![reply(
+                        msgid,
+                        LdapOp::ExtendedResponse(LdapExtendedResponse {
+                            res: result(code, why),
+                            name: upgrade_now.then(|| OID_STARTTLS.to_string()),
+                            value: None,
+                        }),
+                    )]
+                }
                 other => vec![refuse_op(
                     msgid,
                     &other,
@@ -152,6 +295,28 @@ async fn serve_connection(io: BoxIo, dir: Directory, mut down: watch::Receiver<b
             if framed.send(r).await.is_err() {
                 return;
             }
+        }
+        if upgrade_now {
+            let Some(acceptor) = &starttls else { return };
+            let parts = framed.into_parts();
+            // Bytes already buffered behind the StartTLS request would be
+            // plaintext the client never encrypted: refuse and close.
+            if !parts.read_buf.is_empty() {
+                debug!("data after StartTLS request: closing");
+                return;
+            }
+            let hs = tokio::select! {
+                _ = down.wait_for(|d| *d) => return,
+                h = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(parts.io)) => h,
+            };
+            let Ok(Ok(tls)) = hs else {
+                debug!("starttls handshake failed");
+                return;
+            };
+            used.store(true, Ordering::SeqCst);
+            upgraded = true;
+            identity = Identity::Anonymous;
+            framed = Framed::new(Box::new(tls) as BoxIo, crate::codec::Codec::default());
         }
     }
 }
