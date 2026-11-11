@@ -243,6 +243,12 @@ pub struct VaultDetail {
     pub credentials: usize,
     pub members: Vec<MemberDetail>,
     pub rules: Vec<RuleDetail>,
+    /// Whether admins can recover it.
+    pub recovery: store::VaultRecovery,
+    /// "No Manager can manage this vault" (spec §5.7): recovery isn't on
+    /// and every Manager in the log is departed, keys-reset or waiting for a
+    /// recover.
+    pub no_manager: bool,
 }
 
 /// An open recovery request, as the user page shows it.
@@ -1259,6 +1265,30 @@ pub async fn list_rules(state: &AppState) -> Result<Vec<RuleListing>, AdminError
     .await
 }
 
+/// Whether the log has Managers and none of them can manage the vault: each
+/// is departed (no live grant), had their keys reset, or waits for a
+/// recover (spec §5.7).
+fn no_manager_left(
+    conn: &Connection,
+    vault_id: Uuid,
+    logged: &std::collections::BTreeMap<Uuid, vlog::Member>,
+) -> Result<bool, AdminError> {
+    let mut managers = 0;
+    for (user, member) in logged {
+        if member.role != vlog::Role::Manager {
+            continue;
+        }
+        managers += 1;
+        let usable = store::grant_for(conn, vault_id, *user)?.is_some()
+            && store::keys_reset_at(conn, *user)?.is_none()
+            && recovery_store::get_pending_recover(conn, vault_id, *user)?.is_none();
+        if usable {
+            return Ok(false);
+        }
+    }
+    Ok(managers > 0)
+}
+
 /// One vault's members, key-rotation state and log size, for its page.
 pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetail, AdminError> {
     db(state, move |conn| {
@@ -1295,8 +1325,11 @@ pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetai
                 admin_removed: m.admin_removed,
             })
             .collect();
+        let logged = log_members(conn, vault_id)?;
+        let no_manager =
+            vault.recovery != store::VaultRecovery::On && no_manager_left(conn, vault_id, &logged)?;
         // Log members with no grant row: their user was deleted.
-        for (user, member) in log_members(conn, vault_id)? {
+        for (user, member) in logged {
             if members.iter().any(|m| m.user_id == user) {
                 continue;
             }
@@ -1329,6 +1362,8 @@ pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetai
             credentials: live.len(),
             members,
             rules,
+            recovery: vault.recovery,
+            no_manager,
         })
     })
     .await

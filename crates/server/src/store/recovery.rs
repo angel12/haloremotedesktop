@@ -699,6 +699,164 @@ pub fn pending_recovers_for(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// One pending recover: `user` waits to be re-granted in `vault`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingRecoverRow {
+    /// The vault.
+    pub vault_id: Uuid,
+    /// The user whose keys were replaced.
+    pub user_id: Uuid,
+    /// The approved request that created it.
+    pub request_id: Uuid,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+fn pending_from_row(row: &Row<'_>) -> rusqlite::Result<PendingRecoverRow> {
+    Ok(PendingRecoverRow {
+        vault_id: row.get(0)?,
+        user_id: row.get(1)?,
+        request_id: row.get(2)?,
+        created_at: row.get(3)?,
+    })
+}
+
+/// The pending recover of `user` in `vault`, if any.
+pub fn get_pending_recover(
+    conn: &Connection,
+    vault: Uuid,
+    user: Uuid,
+) -> Result<Option<PendingRecoverRow>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT vault_id, user_id, request_id, created_at FROM pending_recovers
+             WHERE vault_id = ?1 AND user_id = ?2",
+            params![vault, user],
+            pending_from_row,
+        )
+        .optional()?)
+}
+
+/// Deletes the pending recover of `user` in `vault`. True if there was one.
+pub fn delete_pending_recover(
+    conn: &Connection,
+    vault: Uuid,
+    user: Uuid,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "DELETE FROM pending_recovers WHERE vault_id = ?1 AND user_id = ?2",
+        params![vault, user],
+    )? == 1)
+}
+
+/// The pending recovers of `vault` whose user still holds a live grant
+/// there, oldest first.
+pub fn pending_recovers_in(
+    conn: &Connection,
+    vault: Uuid,
+) -> Result<Vec<PendingRecoverRow>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.vault_id, p.user_id, p.request_id, p.created_at FROM pending_recovers p
+         JOIN grants g ON g.vault_id = p.vault_id AND g.user_id = p.user_id
+         WHERE p.vault_id = ?1 AND g.admin_removed_at IS NULL
+         ORDER BY p.created_at, p.user_id",
+    )?;
+    let rows = stmt.query_map([vault], pending_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The pending recovers holders complete: those in live vaults with
+/// `recovery = 'on'` whose user still holds a live grant, oldest first.
+pub fn recoverable_pending(conn: &Connection) -> Result<Vec<PendingRecoverRow>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.vault_id, p.user_id, p.request_id, p.created_at FROM pending_recovers p
+         JOIN vaults v ON v.id = p.vault_id
+         JOIN grants g ON g.vault_id = p.vault_id AND g.user_id = p.user_id
+         WHERE v.recovery = 'on' AND v.deleted_at IS NULL AND g.admin_removed_at IS NULL
+         ORDER BY p.created_at, p.vault_id, p.user_id",
+    )?;
+    let rows = stmt.query_map([], pending_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// A vault's escrow: its keys sealed to a recovery key. `Debug` leaves out
+/// the sealed keys.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EscrowRow {
+    /// The vault key generation `sealed_vk` holds.
+    pub key_id: u32,
+    /// The CAK generation `sealed_cak` holds.
+    pub cak_key_id: u32,
+    /// The `recovery_keys` row the keys are sealed to.
+    pub recovery_key_id: i64,
+    /// The vault key sealed to the recovery X25519 key.
+    pub sealed_vk: Vec<u8>,
+    /// The CAK sealed to the recovery X25519 key.
+    pub sealed_cak: Vec<u8>,
+    /// Unix seconds.
+    pub updated_at: i64,
+}
+
+impl std::fmt::Debug for EscrowRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EscrowRow")
+            .field("key_id", &self.key_id)
+            .field("cak_key_id", &self.cak_key_id)
+            .field("recovery_key_id", &self.recovery_key_id)
+            .field("updated_at", &self.updated_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Stores `escrow` as the vault's, replacing any earlier one.
+pub fn put_escrow(conn: &Connection, vault: Uuid, escrow: &EscrowRow) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO vault_escrow (vault_id, key_id, cak_key_id, recovery_key_id, sealed_vk,
+                                   sealed_cak, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (vault_id) DO UPDATE SET
+           key_id = excluded.key_id, cak_key_id = excluded.cak_key_id,
+           recovery_key_id = excluded.recovery_key_id, sealed_vk = excluded.sealed_vk,
+           sealed_cak = excluded.sealed_cak, updated_at = excluded.updated_at",
+        params![
+            vault,
+            escrow.key_id,
+            escrow.cak_key_id,
+            escrow.recovery_key_id,
+            escrow.sealed_vk,
+            escrow.sealed_cak,
+            escrow.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// The vault's escrow, if it has one.
+pub fn get_escrow(conn: &Connection, vault: Uuid) -> Result<Option<EscrowRow>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT key_id, cak_key_id, recovery_key_id, sealed_vk, sealed_cak, updated_at
+             FROM vault_escrow WHERE vault_id = ?1",
+            [vault],
+            |row| {
+                Ok(EscrowRow {
+                    key_id: row.get(0)?,
+                    cak_key_id: row.get(1)?,
+                    recovery_key_id: row.get(2)?,
+                    sealed_vk: row.get(3)?,
+                    sealed_cak: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Deletes the vault's escrow. True if it had one.
+pub fn delete_escrow(conn: &Connection, vault: Uuid) -> Result<bool, StoreError> {
+    Ok(conn.execute("DELETE FROM vault_escrow WHERE vault_id = ?1", [vault])? == 1)
+}
+
 /// The vaults in which `user` owns overlay records.
 pub fn overlay_vaults(conn: &Connection, user: Uuid) -> Result<Vec<Uuid>, StoreError> {
     let mut stmt = conn.prepare(
@@ -931,6 +1089,56 @@ mod tests {
             pending_recovers_for(&conn, ada).unwrap(),
             vec![(vault, second)]
         );
+    }
+
+    #[test]
+    fn escrow_is_replaced_and_pending_recovers_listed_for_live_grants() {
+        use crate::store::{create_vault, mark_admin_removed, set_vault_recovery, VaultRecovery};
+        let conn = test_conn();
+        let ada = user_with_keys(&conn, "ada");
+        let bob = user_with_keys(&conn, "bob");
+        let (on, off) = (Uuid::from_u128(10), Uuid::from_u128(11));
+        create_vault(&conn, on, ada, &[1], 1).unwrap();
+        create_vault(&conn, off, bob, &[1], 1).unwrap();
+        set_vault_recovery(&conn, on, VaultRecovery::On).unwrap();
+
+        assert_eq!(get_escrow(&conn, on).unwrap(), None);
+        let mut escrow = EscrowRow {
+            key_id: 1,
+            cak_key_id: 2,
+            recovery_key_id: 1,
+            sealed_vk: vec![7; 40],
+            sealed_cak: vec![8; 40],
+            updated_at: 5,
+        };
+        put_escrow(&conn, on, &escrow).unwrap();
+        escrow.key_id = 2;
+        escrow.sealed_vk = vec![9; 40];
+        put_escrow(&conn, on, &escrow).unwrap();
+        assert_eq!(get_escrow(&conn, on).unwrap(), Some(escrow.clone()));
+        assert!(!format!("{escrow:?}").contains("[9"));
+        assert!(delete_escrow(&conn, on).unwrap());
+        assert!(!delete_escrow(&conn, on).unwrap());
+
+        let request = Uuid::from_u128(3);
+        insert_pending_recover(&conn, on, ada, request, 20).unwrap();
+        insert_pending_recover(&conn, off, bob, request, 21).unwrap();
+        let mine = get_pending_recover(&conn, on, ada).unwrap().unwrap();
+        assert_eq!((mine.request_id, mine.created_at), (request, 20));
+        assert_eq!(get_pending_recover(&conn, on, bob).unwrap(), None);
+        let listed: Vec<_> = recoverable_pending(&conn)
+            .unwrap()
+            .iter()
+            .map(|p| (p.vault_id, p.user_id))
+            .collect();
+        assert_eq!(listed, vec![(on, ada)]);
+        assert_eq!(pending_recovers_in(&conn, off).unwrap().len(), 1);
+        // A member an administrator cut off is no longer waiting.
+        mark_admin_removed(&conn, off, bob, 22).unwrap();
+        assert!(pending_recovers_in(&conn, off).unwrap().is_empty());
+        assert!(delete_pending_recover(&conn, on, ada).unwrap());
+        assert!(!delete_pending_recover(&conn, on, ada).unwrap());
+        assert!(recoverable_pending(&conn).unwrap().is_empty());
     }
 
     #[test]

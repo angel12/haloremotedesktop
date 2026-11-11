@@ -1,6 +1,7 @@
-//! Vaults: owner, short id, members, record count, size and last change;
-//! deleting one takes typing its short id. A vault's page lists its members
-//! and removes them.
+//! Vaults: owner, short id, members, record count, size, last change and
+//! whether admins can recover it; deleting one takes typing its short id. A
+//! vault's page lists its members and removes them, and flags a vault no
+//! Manager can manage any more.
 
 use askama::Template;
 use axum::extract::{Path, State};
@@ -17,7 +18,7 @@ use super::session::{AdminAuth, AdminPost, NoFields};
 use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav};
 use crate::admin::{self, AdminError, MemberDetail, ScopeView, VaultDetail};
 use crate::api::extract::ClientIp;
-use crate::store::VaultStats;
+use crate::store::{VaultRecovery, VaultStats};
 use crate::AppState;
 use halo_server_api::Role;
 
@@ -30,6 +31,17 @@ pub(crate) struct VaultRow {
     pub records: u64,
     pub size: String,
     pub last_change: String,
+    /// "On", "Off" or "Not set".
+    pub recoverable: &'static str,
+}
+
+/// The "Recoverable" column (spec §7.4).
+fn recoverable_label(recovery: VaultRecovery) -> &'static str {
+    match recovery {
+        VaultRecovery::On => "On",
+        VaultRecovery::Off => "Off",
+        VaultRecovery::Never => "Not set",
+    }
 }
 
 impl VaultRow {
@@ -42,6 +54,7 @@ impl VaultRow {
             records: stats.record_count,
             size: size(stats.size_bytes),
             last_change: when_opt(stats.last_change, "never"),
+            recoverable: recoverable_label(stats.recovery),
         }
     }
 }
@@ -162,6 +175,10 @@ pub(crate) struct VaultPage {
     pub log_entries: u64,
     pub members: Vec<MemberView>,
     pub rules: Vec<RuleView>,
+    /// "On", "Off" or "Not set".
+    pub recoverable: &'static str,
+    /// Shows "No Manager can manage this vault".
+    pub no_manager: bool,
 }
 
 impl VaultPage {
@@ -180,6 +197,8 @@ impl VaultPage {
                 .map(|m| MemberView::new(m, vault.credentials))
                 .collect(),
             rules: vault.rules.iter().map(RuleView::new).collect(),
+            recoverable: recoverable_label(vault.recovery),
+            no_manager: vault.no_manager,
         }
     }
 }

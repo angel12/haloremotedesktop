@@ -56,6 +56,9 @@ fn api_routes() -> Router<AppState> {
         .route("/recovery/requests", get(recovery::requests))
         .route("/recovery/requests/{id}/approve", post(recovery::approve))
         .route("/recovery/requests/{id}/deny", post(recovery::deny))
+        .route("/recovery/pending", get(recovery::pending))
+        .route("/recovery/vaults/{vault}/material", get(recovery::material))
+        .route("/recovery/vaults/{vault}/recover", post(recovery::recover))
         .route("/users/{id}/key-reset", get(recovery::key_reset))
         .route("/stream", get(stream::stream))
         .route("/users", get(members::users))
@@ -68,6 +71,11 @@ fn api_routes() -> Router<AppState> {
             get(members::log).post(members::append),
         )
         .route("/vaults/{vault}/members", get(members::members))
+        .route(
+            "/vaults/{vault}/pending-recovers",
+            get(recovery::manager_pending),
+        )
+        .route("/vaults/{vault}/escrow", put(recovery::put_escrow))
         .route("/vaults/{vault}/rules", get(directory::rules))
         .route(
             "/vaults/{vault}/pending-grants",

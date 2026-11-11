@@ -506,6 +506,7 @@ fn vaults() {
             records: 42,
             size: "18.3 KiB".into(),
             last_change: "2023-11-15 09:30 UTC".into(),
+            recoverable: "On",
         },
         VaultRow {
             id: id(7),
@@ -515,6 +516,17 @@ fn vaults() {
             records: 0,
             size: "0 B".into(),
             last_change: "never".into(),
+            recoverable: "Not set",
+        },
+        VaultRow {
+            id: id(8),
+            owner: Some("bob".into()),
+            short_id: "00000008".into(),
+            members: 2,
+            records: 5,
+            size: "2.0 KiB".into(),
+            last_change: "2023-11-15 10:00 UTC".into(),
+            recoverable: "Off",
         },
     ];
     let mut error = nav("vaults");
@@ -553,6 +565,8 @@ fn vault() {
         log_entries: 4,
         members,
         rules: Vec::new(),
+        recoverable: "On",
+        no_manager: false,
     };
     assert_snapshot(
         "vault",
@@ -565,6 +579,16 @@ fn vault() {
             ],
         ),
     );
+    let mut stuck = page(
+        Some("2023-11-16 08:00 UTC"),
+        vec![
+            member(1, "ada", "Manager", "All", true),
+            member(2, "bob", "Editor", "All", false),
+        ],
+    );
+    stuck.recoverable = "Off";
+    stuck.no_manager = true;
+    assert_snapshot("vault_no_manager", &stuck);
     assert_snapshot(
         "vault_rotation_pending",
         &page(
@@ -611,6 +635,8 @@ fn vault_with_rules() {
             created: "2023-11-14 22:13 UTC".into(),
             rotation_due: None,
             log_entries: 6,
+            recoverable: "Not set",
+            no_manager: false,
             members: vec![member(1, "ada", "Manager", "All", false), dana, eli],
             rules: vec![
                 rule_view(1, "halo-ops", "Editor", "All", false),

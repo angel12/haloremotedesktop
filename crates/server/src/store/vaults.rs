@@ -22,6 +22,45 @@ pub struct Vault {
     pub rotation_due: Option<i64>,
     /// The membership log's head; `None` while the log is empty.
     pub log_head: Option<StoredHead>,
+    /// Whether admins can recover it, mirrored from the log.
+    pub recovery: VaultRecovery,
+}
+
+/// `vaults.recovery`: the log's recovery switch, mirrored where a
+/// `recovery_on` or `recovery_off` is appended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VaultRecovery {
+    /// The log never held `recovery_on` or `recovery_off`.
+    Never,
+    /// The latest switch was `recovery_on`: the vault is recoverable by admins.
+    On,
+    /// The latest switch was `recovery_off`.
+    Off,
+}
+
+impl VaultRecovery {
+    /// The text the column stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VaultRecovery::Never => "never",
+            VaultRecovery::On => "on",
+            VaultRecovery::Off => "off",
+        }
+    }
+
+    fn from_text(text: &str) -> Option<VaultRecovery> {
+        match text {
+            "never" => Some(VaultRecovery::Never),
+            "on" => Some(VaultRecovery::On),
+            "off" => Some(VaultRecovery::Off),
+            _ => None,
+        }
+    }
+}
+
+fn recovery_column(row: &Row<'_>, index: usize) -> rusqlite::Result<VaultRecovery> {
+    let text: String = row.get(index)?;
+    VaultRecovery::from_text(&text).ok_or_else(|| corrupt(index, "vault recovery"))
 }
 
 /// What [`create_vault`] did.
@@ -83,6 +122,8 @@ pub struct VaultStats {
     pub last_change: Option<i64>,
     /// Members with access (administrator-removed ones excluded).
     pub member_count: u32,
+    /// Whether admins can recover it.
+    pub recovery: VaultRecovery,
 }
 
 pub(super) fn role_text(role: Role) -> &'static str {
@@ -152,11 +193,12 @@ fn vault_from_row(row: &Row<'_>) -> rusqlite::Result<Vault> {
         key_id: row.get(4)?,
         rotation_due: row.get(5)?,
         log_head: head_from_columns(row.get(6)?, row.get(7)?)?,
+        recovery: recovery_column(row, 8)?,
     })
 }
 
 const VAULT_COLUMNS: &str = "v.id, v.owner_id, v.created_at, v.deleted_at, v.key_id,
-     v.rotation_due, v.log_head_seq, v.log_head_hash";
+     v.rotation_due, v.log_head_seq, v.log_head_hash, v.recovery";
 const GRANT_COLUMNS: &str = "g.vault_id, g.user_id, g.role, g.scope, g.wrapped_vk, g.created_at,
      g.key_id, g.cak_key_id, g.wrapped_cak";
 
@@ -258,7 +300,7 @@ pub fn vaults_for_user(
          ORDER BY v.created_at, v.id"
     ))?;
     let rows = stmt.query_map([user_id], |row| {
-        Ok((vault_from_row(row)?, grant_from_row(row, 8)?))
+        Ok((vault_from_row(row)?, grant_from_row(row, 9)?))
     })?;
     let mut out: Vec<(Vault, GrantRow)> = rows.collect::<Result<_, _>>()?;
     for (_, grant) in &mut out {
@@ -323,8 +365,11 @@ pub fn delete_vault(
     conn.execute("DELETE FROM vault_rules WHERE vault_id = ?1", [id])?;
     conn.execute("DELETE FROM pending_grants WHERE vault_id = ?1", [id])?;
     conn.execute("DELETE FROM rule_exclusions WHERE vault_id = ?1", [id])?;
+    // Recovery came from the log too.
+    conn.execute("DELETE FROM vault_escrow WHERE vault_id = ?1", [id])?;
+    conn.execute("DELETE FROM pending_recovers WHERE vault_id = ?1", [id])?;
     conn.execute(
-        "UPDATE vaults SET key_id = 1, rotation_due = NULL,
+        "UPDATE vaults SET key_id = 1, rotation_due = NULL, recovery = 'never',
                 log_head_seq = NULL, log_head_hash = NULL WHERE id = ?1",
         [id],
     )?;
@@ -390,6 +435,19 @@ pub fn set_rotation_due(conn: &Connection, vault_id: Uuid, now: i64) -> Result<(
     Ok(())
 }
 
+/// Mirrors the log's recovery switch into `vaults.recovery`.
+pub fn set_vault_recovery(
+    conn: &Connection,
+    vault_id: Uuid,
+    recovery: VaultRecovery,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE vaults SET recovery = ?2 WHERE id = ?1",
+        params![vault_id, recovery.as_str()],
+    )?;
+    Ok(())
+}
+
 /// Clears the pending-rotation mark.
 pub fn clear_rotation_due(conn: &Connection, vault_id: Uuid) -> Result<(), StoreError> {
     conn.execute(
@@ -407,7 +465,8 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
                 COALESCE(SUM(LENGTH(r.envelope)), 0),
                 MAX(r.updated_at),
                 (SELECT COUNT(*) FROM grants g
-                 WHERE g.vault_id = v.id AND g.admin_removed_at IS NULL)
+                 WHERE g.vault_id = v.id AND g.admin_removed_at IS NULL),
+                v.recovery
          FROM vaults v
          LEFT JOIN users u ON u.id = v.owner_id
          LEFT JOIN records r ON r.vault_id = v.id
@@ -425,6 +484,7 @@ pub fn vault_stats(conn: &Connection) -> Result<Vec<VaultStats>, StoreError> {
             size_bytes: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
             last_change: row.get(6)?,
             member_count: row.get(7)?,
+            recovery: recovery_column(row, 8)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

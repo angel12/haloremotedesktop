@@ -26,12 +26,14 @@ use super::auth::user_actor;
 use super::extract::{ApiJson, Authed, ClientIp};
 use super::members::{
     apply_entry, decode_entry, departed_members, forbidden, fresh_grant, log_conflict,
-    replay_stored,
+    replay_stored, PendingNotice,
 };
+use super::recovery::checked_escrow;
 use super::vaults::{check_id_and_type, no_vault, vault_id};
 use super::Failure;
 use crate::audit::{self, AuditActor, AuditEvent};
-use crate::store::{self, NewGrant, Rotation, StagedCommit, StoredHead, Vault};
+use crate::store::recovery as recovery_store;
+use crate::store::{self, NewGrant, Rotation, StagedCommit, StoredHead, Vault, VaultRecovery};
 use crate::{AppState, StoreError};
 
 fn rotation_id(raw: &str) -> Result<Uuid, Failure> {
@@ -318,6 +320,8 @@ struct Committed {
     departed: Vec<Uuid>,
     /// What recomputing the pending grants after the rotation changed.
     rules: crate::rules::RecomputeEffect,
+    /// Set when a removal ended pending recovers.
+    pending: Option<PendingNotice>,
 }
 
 /// The shape a commit's entries must have: any `remove` or `change` entries,
@@ -448,6 +452,24 @@ fn commit_rotation(
         ));
     }
     let grants = grants_for(&state, &req.grants)?;
+    // A recoverable vault's escrow moves to the new keys in the same commit.
+    let escrow = match &state.recovery {
+        Some(recovery) if vault.recovery == VaultRecovery::On => Some(checked_escrow(
+            conn,
+            req.escrow.as_ref(),
+            recovery,
+            state.key_id,
+            state.cak_key_id,
+            now,
+        )?),
+        _ if req.escrow.is_some() => {
+            return Err(Failure::new(
+                ErrorCode::EscrowInvalid,
+                "this vault is not recoverable by admins: send no escrow",
+            ))
+        }
+        _ => None,
+    };
 
     match store::commit_staged_rotation(conn, rotation, now)? {
         StagedCommit::Committed { .. } => {}
@@ -464,12 +486,17 @@ fn commit_rotation(
     let head = store::append_log(conn, vault_id, &entries, actor, now)?;
     store::replace_grants(conn, vault_id, &grants, now)?;
     store::clear_rotation_due(conn, vault_id)?;
+    if let Some(escrow) = &escrow {
+        recovery_store::put_escrow(conn, vault_id, escrow)?;
+    }
     let departed: Vec<Uuid> = before
         .into_iter()
         .filter(|user| !state.members.contains_key(user))
         .collect();
+    let mut ended_recovers = false;
     for user in &departed {
         store::delete_overlays(conn, vault_id, *user)?;
+        ended_recovers |= recovery_store::delete_pending_recover(conn, vault_id, *user)?;
         // A Manager removing a member with live access sticks (like `/log`);
         // removing one the directory or an administrator already cut off
         // is only the log catching up.
@@ -486,8 +513,18 @@ fn commit_rotation(
     );
     store::audit::append(conn, &committed, now)?;
     let rules = crate::rules::recompute(conn, vault_id, now)?;
+    let pending = if ended_recovers {
+        Some(PendingNotice::read(
+            conn,
+            vault_id,
+            vault.recovery == VaultRecovery::On,
+        )?)
+    } else {
+        None
+    };
     Ok(Committed {
         rules,
+        pending,
         key_id: state.key_id,
         head,
         members: state.members.keys().copied().collect(),
@@ -503,8 +540,12 @@ fn commit_rotation(
 /// `changed_since_stage` (with `ids`) when a live record has no up-to-date
 /// staged copy, 400 `log_invalid` for entries that don't replay, don't end in
 /// the rotate or leave an administrator-removed member in, 400 `bad_request`
-/// for grants that aren't one per remaining member with the right keys. A
-/// failed commit changes nothing.
+/// for grants that aren't one per remaining member with the right keys. While
+/// the vault is recoverable by admins the commit carries `escrow` at the new
+/// `key_id` and `cak_key_id` (409 `escrow_required`, 400 `escrow_invalid`),
+/// which replaces the vault's; any other vault takes none (400
+/// `escrow_invalid`). A removed member's pending recover ends. A failed
+/// commit changes nothing.
 ///
 /// Afterwards every remaining member's stream gets `members_changed` and then
 /// `rekeyed` (a rotation re-keys everyone's grant, so the member list is worth
@@ -551,6 +592,9 @@ pub async fn commit(
     state.vault_gone(id, &done.departed);
     state.members_changed(id, &done.members);
     state.rekeyed(id, done.key_id, &done.members);
+    if let Some(pending) = &done.pending {
+        pending.announce(&state);
+    }
     Ok(Json(api::CommitRotationResponse {
         key_id: done.key_id,
         head: api::LogHead {

@@ -2,34 +2,43 @@
 //! `/recovery/key`, `/recovery/successor`, `/recovery/holders`,
 //! `/recovery/seed`, and break-glass challenges (`/recovery/challenge`);
 //! recovery requests (`/me/recovery-request`, `/recovery/requests`) and
-//! `/users/{id}/key-reset`.
+//! `/users/{id}/key-reset`; recovery in vaults: `/recovery/pending`,
+//! `/recovery/vaults/{v}/material`, `/recovery/vaults/{v}/recover`,
+//! `/vaults/{v}/pending-recovers` and `PUT /vaults/{v}/escrow`.
 //!
 //! "Holder" means a confirmed Recovery admin, or an access token that
 //! proved the recovery key by answering a challenge ([`require_holder`]).
 
-use axum::extract::{Path, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use ed25519_dalek::{Signature, VerifyingKey};
 use halo_core_vault::{fingerprint, UserPublicKeys};
 use halo_server_api::{
-    ApproveRequest, Blob, Challenge, ChallengeAnswer, ErrorCode, Holder,
-    HolderState as WireHolderState, MyRecoveryRequest, MySeed, OpenRequest, PostSuccessor,
-    PutRecoveryKey, RecoveryKeyInfo, RecoveryRequestBody, RequestState, ShareSeed,
+    AppendLogResponse, ApproveRequest, Blob, Challenge, ChallengeAnswer, ErrorCode, Escrow, Holder,
+    HolderState as WireHolderState, ManagerPendingRecover, MyRecoveryRequest, MySeed, OpenRequest,
+    PendingRecover, PostSuccessor, PutEscrow, PutRecoveryKey, RecoverRequest, RecoveryKeyInfo,
+    RecoveryMaterial, RecoveryRequestBody, RequestState, Role, ScopeSummary, ShareSeed,
 };
-use halo_vault_log::{PublicKeys, SignedKeyReset, SignedSuccessor};
+use halo_vault_log::{PublicKeys, Scope, SignedKeyReset, SignedSuccessor};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use super::auth::{check_wrapped, user_actor};
 use super::extract::{ApiJson, Authed, ClientIp};
+use super::members::{decode_entry, forbidden, replay_stored, role_from_log, run_append, Appender};
+use super::vaults::{no_vault, vault_id};
 use super::Failure;
 use crate::audit::{self, AuditActor, AuditEvent};
 use crate::recovery::{self as requests, RequestsNotice};
-use crate::store::recovery::{self as recovery_store, HolderState, RecoveryKeyRow, RequestRow};
-use crate::store::{self};
+use crate::store::recovery::{
+    self as recovery_store, EscrowRow, HolderState, RecoveryKeyRow, RequestRow,
+};
+use crate::store::{self, VaultRecovery};
 use crate::{AppState, StoreError};
 
 /// Longest sealed seed accepted (as for wrapped keys).
@@ -37,6 +46,9 @@ pub const MAX_SEALED_SEED: usize = 4096;
 
 /// How long a break-glass challenge can be answered.
 pub const CHALLENGE_TTL_SECS: i64 = 5 * 60;
+
+/// Longest sealed key in an escrow.
+pub const MAX_ESCROW_KEY: usize = 4096;
 
 /// Length of a challenge nonce.
 pub const NONCE_LEN: usize = 32;
@@ -874,6 +886,272 @@ pub async fn key_reset(
     Ok(Json(ApproveRequest {
         statement: Blob(statement),
     }))
+}
+
+fn escrow_invalid(message: impl Into<String>) -> Failure {
+    Failure::new(ErrorCode::EscrowInvalid, message)
+}
+
+/// The escrow to store for a vault at `key_id` and `cak_key_id` whose log
+/// names the recovery key `recovery`: 409 `escrow_required` without one,
+/// 400 `escrow_invalid` at other key ids, with a sealed key outside
+/// 1–[`MAX_ESCROW_KEY`] bytes, or for a key the server never had (any key
+/// of its chain will do: a Manager whose pin is behind writes an earlier
+/// one, and the vault moves at its next open).
+pub(super) fn checked_escrow(
+    conn: &Connection,
+    escrow: Option<&Escrow>,
+    recovery: &PublicKeys,
+    key_id: u32,
+    cak_key_id: u32,
+    now: i64,
+) -> Result<EscrowRow, Failure> {
+    let escrow = escrow.ok_or_else(|| {
+        Failure::new(
+            ErrorCode::EscrowRequired,
+            "this vault is recoverable by admins: send the escrow of its keys",
+        )
+    })?;
+    if escrow.key_id != key_id || escrow.cak_key_id != cak_key_id {
+        return Err(escrow_invalid(format!(
+            "the escrow must hold key_id {key_id} and cak_key_id {cak_key_id}"
+        )));
+    }
+    for blob in [&escrow.sealed_vk, &escrow.sealed_cak] {
+        if blob.is_empty() || blob.len() > MAX_ESCROW_KEY {
+            return Err(escrow_invalid(format!(
+                "escrowed keys must be 1-{MAX_ESCROW_KEY} bytes"
+            )));
+        }
+    }
+    let recovery_key_id = recovery_store::key_chain(conn)?
+        .iter()
+        .find(|k| k.public == *recovery)
+        .map(|k| k.id)
+        .ok_or_else(|| escrow_invalid("the server never had that recovery key"))?;
+    Ok(EscrowRow {
+        key_id,
+        cak_key_id,
+        recovery_key_id,
+        sealed_vk: escrow.sealed_vk.as_bytes().to_vec(),
+        sealed_cak: escrow.sealed_cak.as_bytes().to_vec(),
+        updated_at: now,
+    })
+}
+
+fn no_pending_recover() -> Failure {
+    Failure::new(
+        ErrorCode::NoPendingRecover,
+        "no recovery waits for that member in a recoverable vault",
+    )
+}
+
+fn scope_summary(scope: &Scope) -> ScopeSummary {
+    match scope {
+        Scope::All => ScopeSummary::All,
+        Scope::None => ScopeSummary::None,
+        Scope::Selected(ids) => {
+            ScopeSummary::Selected(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+        }
+    }
+}
+
+/// `GET /recovery/pending` (holder): the pending recovers of recoverable
+/// vaults, oldest first, with the member's role and scope from the log.
+pub async fn pending(
+    State(state): State<AppState>,
+    auth: Authed,
+) -> Result<Json<Vec<PendingRecover>>, Failure> {
+    let now = state.now();
+    let list = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            let tx = conn.transaction().map_err(StoreError::from)?;
+            require_holder(&tx, &auth, &auth.token_hash, now)?;
+            let mut out = Vec::new();
+            for row in recovery_store::recoverable_pending(&tx)? {
+                let Some(log) = replay_stored(&tx, row.vault_id)? else {
+                    continue;
+                };
+                let Some(member) = log.member(row.user_id) else {
+                    continue;
+                };
+                out.push(PendingRecover {
+                    vault_id: row.vault_id,
+                    user_id: row.user_id,
+                    username: store::get_user(&tx, row.user_id)?
+                        .map(|u| u.username)
+                        .unwrap_or_default(),
+                    role: role_from_log(member.role),
+                    scope_summary: scope_summary(&member.scope),
+                });
+            }
+            Ok(out)
+        })
+        .await?;
+    Ok(Json(list))
+}
+
+/// The query of `GET /recovery/vaults/{v}/material`.
+#[derive(Debug, Deserialize)]
+pub struct MaterialQuery {
+    /// The member to recover.
+    pub user: Uuid,
+}
+
+/// `GET /recovery/vaults/{v}/material?user=` (holder): what re-granting a
+/// member takes — the log, the escrow, the user's new public keys and the
+/// signed `key_reset`, and for a Selected member the live credential
+/// records their scope names. Only while the vault is recoverable and the
+/// member's pending recover (approved with a statement) exists; 404
+/// `no_pending_recover` otherwise.
+pub async fn material(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(raw): Path<String>,
+    query: Result<Query<MaterialQuery>, QueryRejection>,
+) -> Result<Json<RecoveryMaterial>, Failure> {
+    let id = vault_id(&raw)?;
+    let Query(query) = query.map_err(|e| Failure::bad_request(e.body_text()))?;
+    let user = query.user;
+    let now = state.now();
+    let material = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            let tx = conn.transaction().map_err(StoreError::from)?;
+            require_holder(&tx, &auth, &auth.token_hash, now)?;
+            let recoverable = store::get_vault(&tx, id)?
+                .is_some_and(|v| v.deleted_at.is_none() && v.recovery == VaultRecovery::On);
+            if !recoverable
+                || recovery_store::get_pending_recover(&tx, id, user)?.is_none()
+                || store::grant_for(&tx, id, user)?.is_none()
+            {
+                return Err(no_pending_recover());
+            }
+            let key_reset =
+                store::key_reset_statement(&tx, user)?.ok_or_else(no_pending_recover)?;
+            let keys = store::get_key_pair(&tx, user)?.ok_or_else(no_pending_recover)?;
+            let escrow = recovery_store::get_escrow(&tx, id)?.ok_or_else(no_pending_recover)?;
+            let log = replay_stored(&tx, id)?.ok_or_else(no_pending_recover)?;
+            let member = log.member(user).ok_or_else(no_pending_recover)?;
+            let credentials = match &member.scope {
+                Scope::Selected(ids) => store::credential_records(&tx, id, ids)?,
+                Scope::All | Scope::None => Vec::new(),
+            };
+            Ok(RecoveryMaterial {
+                log: store::load_log(&tx, id)?.into_iter().map(Blob).collect(),
+                escrow: Escrow {
+                    key_id: escrow.key_id,
+                    cak_key_id: escrow.cak_key_id,
+                    sealed_vk: Blob(escrow.sealed_vk),
+                    sealed_cak: Blob(escrow.sealed_cak),
+                },
+                new_public_x25519: Blob(keys.public_x25519),
+                new_public_ed25519: Blob(keys.public_ed25519),
+                key_reset: Blob(key_reset),
+                credentials,
+            })
+        })
+        .await?;
+    Ok(Json(material))
+}
+
+/// `POST /recovery/vaults/{v}/recover` (holder): a `recover` signed by the
+/// recovery key (400 otherwise), checked and applied exactly as a Manager's
+/// through `/log` (an approved pending recover with the entry's keys, else
+/// 403; the member's new sealed keys), recorded as acting through the
+/// recovery key.
+pub async fn recover(
+    State(state): State<AppState>,
+    auth: Authed,
+    ClientIp(ip): ClientIp,
+    Path(raw): Path<String>,
+    ApiJson(req): ApiJson<RecoverRequest>,
+) -> Result<Json<AppendLogResponse>, Failure> {
+    let id = vault_id(&raw)?;
+    let entry = decode_entry(&req.entry)?;
+    let appender = Appender::Recovery(auth.user_id);
+    let done = run_append(&state, auth, ip, id, appender, entry, Some(req.grant), None).await?;
+    Ok(Json(done.response()))
+}
+
+/// `PUT /vaults/{v}/escrow` (Manager): re-seals the escrow to the key a new
+/// `recovery_on` names, after the recovery key was replaced. The same path
+/// as `POST /vaults/{v}/log`, for a `recovery_on` while recovery is already
+/// on (400 otherwise).
+pub async fn put_escrow(
+    State(state): State<AppState>,
+    auth: Authed,
+    ClientIp(ip): ClientIp,
+    Path(raw): Path<String>,
+    ApiJson(req): ApiJson<PutEscrow>,
+) -> Result<Json<AppendLogResponse>, Failure> {
+    let id = vault_id(&raw)?;
+    let entry = decode_entry(&req.entry)?;
+    let appender = Appender::Reseal(auth.user_id);
+    let done = run_append(
+        &state,
+        auth,
+        ip,
+        id,
+        appender,
+        entry,
+        None,
+        Some(req.escrow),
+    )
+    .await?;
+    Ok(Json(done.response()))
+}
+
+/// `GET /vaults/{v}/pending-recovers` (Manager): the members waiting for a
+/// Manager to re-add them after an approved reset, with their new keys, the
+/// signed `key_reset` (none after a web admin's approval) and who approved
+/// it when. Empty while the vault is recoverable: holders handle those. 404
+/// for a non-member, 403 below Manager.
+pub async fn manager_pending(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(raw): Path<String>,
+) -> Result<Json<Vec<ManagerPendingRecover>>, Failure> {
+    let id = vault_id(&raw)?;
+    let list = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            let tx = conn.transaction().map_err(StoreError::from)?;
+            let grant = store::grant_for(&tx, id, auth.user_id)?.ok_or_else(no_vault)?;
+            if grant.role != Role::Manager {
+                return Err(forbidden("only a manager sees who waits to be re-added"));
+            }
+            let vault = store::get_vault(&tx, id)?.ok_or_else(no_vault)?;
+            if vault.recovery == VaultRecovery::On {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for row in recovery_store::pending_recovers_in(&tx, id)? {
+                let Some(keys) = store::stored_public_keys(&tx, row.user_id)? else {
+                    continue;
+                };
+                let request = recovery_store::get_request(&tx, row.request_id)?;
+                let approver = match request.as_ref().and_then(|r| r.decided_by) {
+                    Some(by) => store::get_user(&tx, by)?.map(|u| u.username),
+                    None => None,
+                };
+                out.push(ManagerPendingRecover {
+                    user_id: row.user_id,
+                    username: store::get_user(&tx, row.user_id)?
+                        .map(|u| u.username)
+                        .unwrap_or_default(),
+                    new_public_x25519: Blob(keys.x25519.to_vec()),
+                    new_public_ed25519: Blob(keys.ed25519.to_vec()),
+                    key_reset: store::key_reset_statement(&tx, row.user_id)?.map(Blob),
+                    approved_at: request.and_then(|r| r.decided_at).unwrap_or(row.created_at),
+                    approved_by_name: approver,
+                });
+            }
+            Ok(out)
+        })
+        .await?;
+    Ok(Json(list))
 }
 
 #[cfg(test)]

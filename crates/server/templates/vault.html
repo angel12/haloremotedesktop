@@ -3,12 +3,15 @@
 {% block content %}
 <h1>Vault <code>{{ short_id }}</code></h1>
 <p class="muted"><a href="/admin/vaults">All vaults</a> · <a href="/admin/audit?vault={{ id }}">Activity</a></p>
+{% if no_manager %}<div class="error" role="alert">No Manager can manage this vault. Every Manager has left, had their keys reset or waits to be re-added, and recovery by admins is off. Its other members keep using it.</div>{% endif %}
 <section>
 <dl>
 <dt>Owner</dt>
 <dd>{% if let Some(owner) = owner %}{{ owner }}{% else %}<span class="muted">deleted user</span>{% endif %}</dd>
 <dt>Created</dt>
 <dd>{{ created }}</dd>
+<dt>Recoverable by admins</dt>
+<dd>{{ recoverable }}</dd>
 <dt>Membership log</dt>
 <dd>{{ log_entries }} {% if log_entries == 1 %}entry{% else %}entries{% endif %}</dd>
 {% if let Some(since) = rotation_due %}

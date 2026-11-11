@@ -49,10 +49,12 @@ pub use keys::{
 pub use log::{append_log, load_log, load_log_after, log_head, log_len, StoredHead};
 pub use members::{
     admin_removed_members, delete_grant, delete_overlays, insert_grant, list_members,
-    mark_admin_removed, mark_departed, replace_grants, set_grant_role, set_via_rules, update_grant,
-    GrantKeys, MemberRow, NewGrant,
+    mark_admin_removed, mark_departed, replace_grant_keys, replace_grants, set_grant_role,
+    set_via_rules, update_grant, GrantKeys, MemberRow, NewGrant,
 };
-pub use records::{apply_push, changes, live_credential_ids, vault_head, PushOutcome};
+pub use records::{
+    apply_push, changes, credential_records, live_credential_ids, vault_head, PushOutcome,
+};
 pub use rotations::{
     abandon_rotation, abandon_stale_rotation, commit_staged_rotation, create_rotation,
     find_rotation, open_rotation, stage_records, staged_bytes, staged_count, staging_cap,
@@ -80,8 +82,9 @@ pub use users::{
 };
 pub use vaults::{
     clear_rotation_due, create_vault, create_vault_with_genesis, delete_vault, get_vault,
-    grant_for, is_manager_anywhere, set_rotation_due, set_vault_key_id, vault_members, vault_stats,
-    vaults_for_user, vaults_owned_by, CreateVault, GrantRow, Vault, VaultStats,
+    grant_for, is_manager_anywhere, set_rotation_due, set_vault_key_id, set_vault_recovery,
+    vault_members, vault_stats, vaults_for_user, vaults_owned_by, CreateVault, GrantRow, Vault,
+    VaultRecovery, VaultStats,
 };
 
 #[cfg(test)]
