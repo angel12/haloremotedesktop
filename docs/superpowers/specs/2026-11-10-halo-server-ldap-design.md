@@ -326,3 +326,49 @@ Run once before release against a real Active Directory, with the server behind 
 - **Disable in AD:** disable the user; within the re-check interval the Mac's server vaults lock with "Sign in again" and the web admin shows "Disabled by directory". Enable them in AD and Sync now: the account is enabled again.
 - **Group rule:** a Manager adds a rule for an AD group; add a user to that group in AD and Sync now; within a minute of the Manager's app being open the user sees the vault. Remove them from the group, Sync now: the vault shows "Access removed" for them and the Manager's app rotates keys.
 - **Admin group:** a member of the admin group signs in to the web admin (with TOTP enrolment on first visit); removing them from the group removes admin at the next sync.
+
+## 12. Changes made while planning and building L1–L4
+
+Plan L1 (directory crates and log):
+
+- **`via_rules` is a list of rule ids, not one id.** Replay checks that an `add` or `change` with rules gives exactly the strongest result (§5.3) of the rules it names, so the log checks several rules without knowing anyone's groups.
+- **Rules hold credential ids only, no CK commitments;** the `add` or `change` that fulfils a Selected rule carries them. Commitments in a rule would go stale at every rotation.
+- **Kinds 6 and 7** are `rule_add` and `rule_remove`; **kinds 8 and 9** carry `add` and `change` with rules, so entries without rules keep their slice 3 bytes.
+- **A removed rule leaves its members in the log;** the server cuts them off and a rotation removes them, or a `change` re-grants them.
+- **`Selected` with no ids beats `None`** in the strongest result.
+- **No paged-results control.** Users are looked up by id in OR filters of at most 50; a directory's own size limit is an error, never a partial answer.
+- **An account AD has disabled can't bind,** so it fails as wrong credentials. Any refused bind other than "busy" or "unavailable" counts as wrong credentials.
+- **Test connection shows the certificate** for LDAPS and StartTLS, through a verifier that delegates every check to rustls's WebPKI verifier. Group search depends only on the connection and the service bind.
+
+Plan L2 (server):
+
+- **One TOTP flow for everyone:** an empty code answers `totp_required` for local users too and isn't counted as a failure. The web admin asks for the code in a second step.
+- **Any directory failure at sign-in** (unreachable, TLS, refused service bind, protocol error) is 503 `directory_unavailable`, logged.
+- **Refresh re-check:** `directory_disabled` only when the stored settings are off; enabled but unusable settings give 503 and sign no one out. A `directory_checked_at` in the future counts as stale.
+- **The admin group is authoritative:** a group admin can't be demoted in the web admin, which says to remove them from the group; "Make admin by hand" hands the flag to Halo. The directory never removes or disables the last enabled admin, and clearing the admin group changes nobody.
+- **The sync brake also counts newly disabled users,** so a wrong required group can't disable everyone. The sync survives panics and discards a run whose settings changed under it.
+- **Narrowing a rule-managed member:** a narrower scope departs the member (reason `directory`) and leaves a pending grant for the narrower result; a narrower role alone updates the server's grant at once and leaves a pending `change`.
+- **Manual removals stick:** a Manager's `remove`, a member leaving, or an administrator's removal records a rule exclusion (migration v5). The user isn't offered again until they stop matching every rule of the vault, or a Manager adds them by hand.
+- **Fulfilment is checked at append:** an `add` or `change` with rules must name exactly the live rules the user matches and carry their result, for an eligible, non-excluded user; otherwise 403 and nothing is written.
+- **Pending grants are recomputed** wherever they can change: append, leave, rotation commit, sync, directory sign-in and refresh (when groups or the account changed), key pair upload, the web admin's disable, enable and delete of a user, rule deletion.
+- **The LDAP form needs the password re-typed** whenever URLs, bind DN, TLS or CA settings differ from the stored ones, so the stored or environment password never reaches a server the admin just typed. With `HALO_LDAP_BIND_PASSWORD` set, the typed one must equal it.
+- **`test-halo-server`'s code port** also answers for a named user (`dana\n`) and her pending enrolment.
+
+Plan L3 (client):
+
+- **The registry remembers each enrolment** (a hash of the token, its server and the username that signed in; the last 8, for 10 minutes); `enrolTotpOnServer` takes no username.
+- **New statuses and errors:** `ErrorKind.directoryUnavailable` at sign-in; `ServerStatus.directoryUnavailable` at renewal; a refresh 503 starts a cool-down so callers don't hammer the directory.
+- **Rules an administrator removed** are signed out by a Manager's device at unlock on the server's word (bounded to removing rules) and announced with `groupRulesRemovedByAdmin`. Exact duplicate rules are refused; a rule without a name takes its group's first RDN value.
+- **Fulfilment** runs in debounced passes on Halo's own thread (pending-grants event, unlock, sync, reconnect, end of a rotation; routine triggers skip an unchanged log). A key is pinned only after every other check. Refusal reasons are fixed client texts, at most five notices per pass. New listener methods: `groupGrantsProgress`, `groupGrantRefused`, `membersLeftGroups`.
+- **An enrolment survives wrong codes** (up to 5, migration v6), and the client keeps its memory of the token on a wrong code or a network failure, so the person retypes the code instead of scanning a new QR code.
+
+Plan L4 (app):
+
+- **The code field appears only after the server asks for one,** for every account.
+- **Group notices:** "Adding *n* members from groups…" (banner), refused grants, members who left their groups, rules an administrator removed; at most 10 per vault.
+- **Editing a rule-managed member by hand** asks first: it makes them a manual member.
+
+Known limits, in addition to §5.6:
+
+- **First enrolment:** whoever holds a directory user's password before that user's first sign-in can set up the user's authenticator. The web admin's Reset TOTP reopens this window. It is the same exposure as an unused invite link for a local account.
+- **Never-seen users** a ruled group admits are pinned on first use; they get exactly that rule's access, never more and never Manager.
