@@ -338,3 +338,61 @@ fn a_server_that_hides_the_rotation_a_signed_remove_needs_still_gets_one() {
         Some("rotate")
     );
 }
+
+#[test]
+fn a_server_that_flags_a_live_rule_gets_only_that_rule_removed() {
+    use halo_vault_log::{Role, Rule, Scope};
+    let t = trio();
+    t.add(&t.bob, MemberRole::Viewer, all()).unwrap();
+    let rule = Uuid::parse_str(
+        &t.m.add_rule(
+            "cn=eng,dc=x".into(),
+            "eng".into(),
+            MemberRole::Editor,
+            all(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let lie = liar(&t);
+    let vault = lie.vault;
+    // No administrator removed it, and the server also invents a rule.
+    let invented = Rule {
+        id: Uuid::new_v4(),
+        group_dn: "cn=made-up,dc=x".into(),
+        group_name: "made-up".into(),
+        role: Role::Viewer,
+        scope: Scope::All,
+    };
+    tamper(&t.h, move |conn| {
+        halo_server::store::insert_rule(conn, vault, &invented, 1_700_000_100)?;
+        halo_server::store::admin_remove_rule(conn, vault, invented.id, 1_700_000_101)?;
+        halo_server::store::admin_remove_rule(conn, vault, rule, 1_700_000_101)?;
+        Ok(())
+    });
+    let members_before = t.info().members; // also refreshes the cached log
+    let before: Vec<&'static str> = log_of(&t.ada_core)
+        .iter()
+        .map(|e| e.body().kind_name())
+        .collect();
+
+    t.ada_core.lock();
+    t.ada.unlock_vault(t.entry.id.clone()).unwrap();
+    eventually("the manager was told", || {
+        !t.d_ada.listener.rules_removed.lock().unwrap().is_empty()
+    });
+    assert_eq!(
+        t.d_ada.listener.rules_removed.lock().unwrap()[0],
+        (t.entry.id.clone(), vec!["eng".to_string()])
+    );
+    t.m.list().unwrap();
+    let after: Vec<&'static str> = log_of(&t.ada_core)
+        .iter()
+        .map(|e| e.body().kind_name())
+        .collect();
+    assert_eq!(after[..before.len()], before[..]);
+    assert_eq!(after[before.len()..], ["rule_remove"]);
+    assert_eq!(t.info().members, members_before);
+    assert!(t.m.rules().unwrap().is_empty());
+    assert!(problems(&t.d_ada).is_empty());
+}

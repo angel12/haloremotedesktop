@@ -90,6 +90,8 @@ pub(crate) struct Recorder {
     pub(crate) forbidden: Mutex<Vec<(String, String)>>,
     /// `(entry id, usernames)` of each removal signed on the server's word.
     pub(crate) admin_removed: Mutex<Vec<(String, Vec<String>)>>,
+    /// `(entry id, group names)` of each rule removal signed on the server's word.
+    pub(crate) rules_removed: Mutex<Vec<(String, Vec<String>)>>,
 }
 
 impl ServerAccountListener for Recorder {
@@ -123,6 +125,12 @@ impl ServerAccountListener for Recorder {
             .lock()
             .unwrap()
             .push((entry_id, usernames));
+    }
+    fn group_rules_removed_by_admin(&self, entry_id: String, group_names: Vec<String>) {
+        self.rules_removed
+            .lock()
+            .unwrap()
+            .push((entry_id, group_names));
     }
 }
 

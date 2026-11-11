@@ -438,6 +438,12 @@ pub trait ServerAccountListener: Send + Sync {
     /// (shared-vault spec §5.4): show a notice for each, such as "bob was
     /// removed by the server administrator".
     fn members_removed_by_admin(&self, entry_id: String, usernames: Vec<String>);
+    /// This device, as a Manager, signed the removal of group rules (their
+    /// group names, from the verified log) that the server reported as
+    /// deleted by an administrator. Called only when at least one was
+    /// signed. The removal was signed on the server's word alone: that is
+    /// bounded to removing rules, which can never grant anyone access.
+    fn group_rules_removed_by_admin(&self, entry_id: String, group_names: Vec<String>);
 }
 
 // --- errors ----------------------------------------------------------------------
@@ -1495,6 +1501,7 @@ impl ServerAccount {
             driver.keys_changed(vault);
         }
         crate::server_rotation::rotate_if_due(&self.handle(), &core, &entry_id);
+        crate::server_rules::sign_admin_removed_in_background(&self.handle(), &entry_id);
         Ok(handoff)
     }
 }
