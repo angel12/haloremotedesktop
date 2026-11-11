@@ -254,6 +254,37 @@ mod tests {
         assert_eq!(granted.load_credential(a.id).unwrap(), Some(a));
     }
 
+    #[test]
+    fn a_stored_frame_gives_up_its_ck_to_the_cak_alone() {
+        // A recovery holder has only the escrowed CAK and the server's copy
+        // of the row: no repository of its own.
+        let (vk, cak) = (VaultKey::generate(), VaultKey::generate());
+        let a = cred("a");
+        let mut owner = repo(
+            Store::open_in_memory().unwrap(),
+            VaultKeys::new(vk, 1).with_cak(2, cak.clone()),
+        );
+        owner.save_credential(&a, 1).unwrap();
+        let envelope = owner.store().get(a.id).unwrap().unwrap().envelope;
+        let ck = ck_of(&owner, a.id);
+        let opened = crate::credential_key_from_envelope(&envelope, a.id, 2, &cak).unwrap();
+        assert_eq!(opened.as_bytes(), ck.as_bytes());
+        // Another CAK generation, another credential, another CAK, or bytes
+        // that aren't a frame: nothing.
+        assert_eq!(
+            crate::credential_key_from_envelope(&envelope, a.id, 3, &cak).err(),
+            Some(VaultError::CredentialKeyUnavailable(2))
+        );
+        assert!(crate::credential_key_from_envelope(&envelope, Uuid::new_v4(), 2, &cak).is_err());
+        assert!(
+            crate::credential_key_from_envelope(&envelope, a.id, 2, &VaultKey::generate()).is_err()
+        );
+        assert_eq!(
+            crate::credential_key_from_envelope(&envelope[..3], a.id, 2, &cak).err(),
+            Some(VaultError::Malformed)
+        );
+    }
+
     fn overlay_repo(vk: &VaultKey, pk: &VaultKey) -> Repository {
         repo(
             Store::open_in_memory().unwrap(),

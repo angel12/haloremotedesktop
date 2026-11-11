@@ -193,6 +193,9 @@ pub(crate) struct Follow {
     ignored: Mutex<HashMap<Uuid, u32>>,
     /// Fulfilment passes of pending group grants (see [`crate::server_grants`]).
     pub(crate) grants: crate::server_grants::GrantPasses,
+    /// Holder passes re-granting recovered members (see
+    /// [`crate::server_recovery_pass`]).
+    pub(crate) holders: crate::server_recovery_pass::HolderPasses,
     /// Tests that look at the members between a change and its rotation.
     #[cfg(test)]
     paused: AtomicBool,

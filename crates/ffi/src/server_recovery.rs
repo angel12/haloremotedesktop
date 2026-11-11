@@ -31,7 +31,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use halo_core_vault::{
-    fingerprint, open_recovery_seed, seal_recovery_seed, RecoverySeed, UserPublicKeys, VaultError,
+    fingerprint, open_recovery_seed, seal_recovery_seed, RecoverySeed, UserKeyPair, UserPublicKeys,
+    VaultError,
 };
 use halo_server_api::{
     Blob, ChallengeAnswer, ErrorCode, Holder, HolderState, PostSuccessor, PutRecoveryKey,
@@ -117,12 +118,44 @@ pub(crate) struct RecoveryMemory {
     break_glass: Option<RecoverySeed>,
     /// A set-up or replacement waiting for its code to be typed back.
     pending: Option<Pending>,
+    /// The key pair of the user's own open recovery request, adopted once a
+    /// Recovery admin approves it ([`crate::server_recovery_requests`]).
+    requested: Option<UserKeyPair>,
 }
 
 impl RecoveryMemory {
     /// Forgets every seed (each is zeroized on drop).
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether a break-glass session is under way.
+    pub(crate) fn in_break_glass(&self) -> bool {
+        self.break_glass.is_some()
+    }
+
+    /// Keeps the key pair of a recovery request just made.
+    pub(crate) fn set_requested(&mut self, keys: UserKeyPair) {
+        self.requested = Some(keys);
+    }
+
+    /// A copy of the requested key pair, if one waits for approval.
+    pub(crate) fn requested(&self) -> Option<UserKeyPair> {
+        let bytes = self.requested.as_ref()?.private_bytes();
+        UserKeyPair::from_private_bytes(&bytes).ok()
+    }
+
+    /// Forgets the requested key pair if it is still `keys` (any one when
+    /// `keys` is `None`).
+    pub(crate) fn forget_requested(&mut self, keys: Option<&UserKeyPair>) {
+        let same = match (&self.requested, keys) {
+            (Some(held), Some(keys)) => held.public() == keys.public(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if same {
+            self.requested = None;
+        }
     }
 }
 
@@ -133,7 +166,7 @@ impl fmt::Debug for RecoveryMemory {
 }
 
 /// Another copy of `seed` (it isn't `Clone`, so copies are deliberate).
-fn copy_seed(seed: &RecoverySeed) -> RecoverySeed {
+pub(crate) fn copy_seed(seed: &RecoverySeed) -> RecoverySeed {
     // Infallible: `as_bytes` is exactly `RECOVERY_SEED_LEN` bytes, and the
     // length is all `from_bytes` checks.
     RecoverySeed::from_bytes(seed.as_bytes()).expect("a seed's own bytes are a seed")
@@ -149,14 +182,14 @@ impl ServerAccount {
 
 // --- keys and errors -------------------------------------------------------------
 
-fn to_user(keys: &PublicKeys) -> UserPublicKeys {
+pub(crate) fn to_user(keys: &PublicKeys) -> UserPublicKeys {
     UserPublicKeys {
         x25519: keys.x25519,
         ed25519: keys.ed25519,
     }
 }
 
-fn keys_of(seed: &RecoverySeed) -> PublicKeys {
+pub(crate) fn keys_of(seed: &RecoverySeed) -> PublicKeys {
     let public = seed.key_pair().public();
     PublicKeys {
         x25519: public.x25519,
@@ -164,7 +197,7 @@ fn keys_of(seed: &RecoverySeed) -> PublicKeys {
     }
 }
 
-fn wire_keys(x25519: &Blob, ed25519: &Blob) -> Option<PublicKeys> {
+pub(crate) fn wire_keys(x25519: &Blob, ed25519: &Blob) -> Option<PublicKeys> {
     let keys = UserPublicKeys::from_slices(x25519.as_bytes(), ed25519.as_bytes()).ok()?;
     Some(PublicKeys {
         x25519: keys.x25519,
@@ -172,7 +205,7 @@ fn wire_keys(x25519: &Blob, ed25519: &Blob) -> Option<PublicKeys> {
     })
 }
 
-fn fingerprint_of(keys: &PublicKeys) -> String {
+pub(crate) fn fingerprint_of(keys: &PublicKeys) -> String {
     fingerprint(&to_user(keys)).display()
 }
 
@@ -223,7 +256,7 @@ fn break_glass_format(e: VaultError) -> HaloError {
     }
 }
 
-fn count(n: usize) -> u32 {
+pub(crate) fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
@@ -291,7 +324,7 @@ pub(crate) fn check_pin(
 /// renewed access token) and the call retried once, but only when the
 /// session's seed is still the server's current, trusted key; a stale seed
 /// is forgotten instead.
-fn holder_call_raw<T, F, Fut>(
+pub(crate) fn holder_call_raw<T, F, Fut>(
     account: &ServerAccount,
     f: F,
 ) -> Result<Result<T, ClientError>, HaloError>
@@ -322,7 +355,7 @@ where
     }
 }
 
-fn holder_call<T, F, Fut>(account: &ServerAccount, f: F) -> Result<T, HaloError>
+pub(crate) fn holder_call<T, F, Fut>(account: &ServerAccount, f: F) -> Result<T, HaloError>
 where
     F: Fn(ApiClient, Zeroizing<String>) -> Fut,
     Fut: std::future::Future<Output = Result<T, ClientError>>,
@@ -359,10 +392,10 @@ fn holders(account: &ServerAccount) -> Result<Vec<Holder>, HaloError> {
 
 /// A seed this account may use now: its keys are the server's current,
 /// trusted recovery key.
-struct Usable {
-    seed: RecoverySeed,
-    keys: PublicKeys,
-    break_glass: bool,
+pub(crate) struct Usable {
+    pub(crate) seed: RecoverySeed,
+    pub(crate) keys: PublicKeys,
+    pub(crate) break_glass: bool,
 }
 
 /// Forgets the break-glass session if it is still `seed`'s.
@@ -381,7 +414,7 @@ fn forget_break_glass(account: &ServerAccount, seed: &RecoverySeed) {
 /// with the unlocked key pair), checked against the server's trusted key.
 /// A break-glass seed for an earlier key ends the session and the holder's
 /// own seed is tried.
-fn usable_seed(account: &ServerAccount) -> Result<Usable, HaloError> {
+pub(crate) fn usable_seed(account: &ServerAccount) -> Result<Usable, HaloError> {
     let server = server_key(account)?.ok_or_else(not_set_up)?;
     if !server.trusted {
         return Err(key_changed(&server.keys));

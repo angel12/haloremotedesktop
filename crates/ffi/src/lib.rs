@@ -39,6 +39,10 @@ mod server_move;
 mod server_recovery;
 #[cfg(test)]
 mod server_recovery_admin_tests;
+mod server_recovery_pass;
+mod server_recovery_requests;
+#[cfg(test)]
+mod server_recovery_requests_tests;
 #[cfg(test)]
 mod server_recovery_tests;
 mod server_rotation;
@@ -92,6 +96,9 @@ pub use server_members::{
 };
 pub use server_move::ServerMoveProgress;
 pub use server_recovery::{HolderInfo, RecoveryRole, RecoveryStatus};
+pub use server_recovery_requests::{
+    RecoveryRequestInfo, RecoveryRequestView, RequestVaultInfo, RequestVaultState,
+};
 pub use server_rotation::TrustProblem;
 pub use server_rules::{DirectoryGroupInfo, GroupRuleInfo};
 pub use session::{

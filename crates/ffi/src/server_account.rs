@@ -33,8 +33,8 @@ use halo_server_api::{
     PassphraseUpdate, RequestState, SignInRequest, SignInResponse,
 };
 use halo_sync_http::{
-    ApiClient, ClientError, ServerSync, ServerUrl, Session, SignInAnswer, SyncObserver, SyncState,
-    Timing, TokenSink, VaultEvent,
+    AccountFlags, ApiClient, ClientError, ServerSync, ServerUrl, Session, SignInAnswer,
+    SyncObserver, SyncState, Timing, TokenSink, VaultEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
@@ -45,6 +45,7 @@ use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{HaloCore, KeyHandoff};
 use crate::registry::{VaultEntry, VaultRegistry};
 use crate::server_recovery::{HolderInfo, RecoveryMemory, RecoveryStatus};
+use crate::server_recovery_requests::{RecoveryRequestInfo, RecoveryRequestView};
 use crate::server_rotation::{Follow, TrustProblem};
 use crate::server_trust::{new_server_vault, refuses_vault, Fetched, StoredTrust, TrustCache};
 use crate::server_vault::{EngineHooks, ServerEngine};
@@ -841,9 +842,14 @@ impl SyncObserver for Observer {
     }
 
     fn recovery_requests(&self, count: u32) {
-        if let Some(l) = self.shared.upgrade().and_then(|s| s.listener()) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        if let Some(l) = shared.listener() {
             l.recovery_requests_changed(count);
         }
+        // Only holders hear this: an approval may have left vaults to re-grant.
+        crate::server_recovery_pass::request(&Arc::new(ServerAccount { shared }));
     }
 
     fn recovery_holders(&self, count: u32) {
@@ -859,6 +865,8 @@ impl SyncObserver for Observer {
         if let (Some(entry), Some(l)) = (shared.entry_for_vault(vault), shared.listener()) {
             l.pending_recovers_changed(entry);
         }
+        // Holders hear it for recoverable vaults (Managers for the others).
+        crate::server_recovery_pass::request_if_holder(&Arc::new(ServerAccount { shared }));
     }
 
     fn recovery_request(&self, state: RequestState) {
@@ -872,13 +880,22 @@ impl SyncObserver for Observer {
         if let Some(l) = shared.listener() {
             l.recovery_request_changed(state.into());
         }
+        let account = ServerAccount { shared };
+        crate::server_recovery_requests::decided(&account, state);
+        if state == RequestState::Approved {
+            crate::server_recovery_requests::check_in_background(&Arc::new(account));
+        }
     }
 
     fn stream_ready(&self) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
-        crate::server_rotation::catch_up_in_background(Arc::new(ServerAccount { shared }));
+        let account = Arc::new(ServerAccount { shared });
+        // Events may have been missed while the stream was down.
+        crate::server_recovery_pass::request_if_holder(&account);
+        crate::server_recovery_requests::check_in_background(&account);
+        crate::server_rotation::catch_up_in_background(account);
     }
 }
 
@@ -1292,6 +1309,41 @@ impl ServerAccount {
     /// rekey without it try again.
     fn keys_ready(&self) {
         crate::server_rotation::resume_parked(&self.handle());
+        // A holder's unlock picks up recoveries other holders left.
+        crate::server_recovery_pass::request_if_holder(&self.handle());
+    }
+
+    /// What the last token response said about the account's recovery state
+    /// (updated by the stream and the recovery calls since).
+    pub(crate) fn flags(&self) -> AccountFlags {
+        lock(&self.shared.inner)
+            .session
+            .as_ref()
+            .and_then(|s| s.last_flags())
+            .unwrap_or_default()
+    }
+
+    /// Updates the recovery state `info()` reports.
+    pub(crate) fn update_flags(&self, f: impl FnOnce(&mut AccountFlags)) {
+        if let Some(session) = lock(&self.shared.inner).session.clone() {
+            session.update_flags(f);
+        }
+    }
+
+    /// `GET /me/keypair` and its public keys.
+    pub(crate) fn fetch_key_pair(&self) -> Result<(KeyPair, UserPublicKeys), HaloError> {
+        self.shared.fetch_key_pair()
+    }
+
+    /// Makes `keys` the account's key pair after an approved recovery: the
+    /// reset is over, and work waiting for the key pair goes on.
+    pub(crate) fn adopt_keys(&self, keys: UserKeyPair) {
+        self.shared.set_keys(keys);
+        self.update_flags(|f| f.keys_reset = false);
+        self.keys_ready();
+        if let Some(l) = self.shared.listener() {
+            l.status_changed(self.shared.account_id());
+        }
     }
 
     /// An authenticated call; errors mapped for Swift.
@@ -1423,6 +1475,13 @@ impl ServerAccount {
     /// `KeyPairExists`: another device was first; use `unlock_key_pair`.
     pub fn setup_key_pair(&self, passphrase: String) -> Result<KeyPairSetup, HaloError> {
         let passphrase = Zeroizing::new(passphrase);
+        if crate::server_recovery_requests::waiting(self) {
+            return Err(HaloError::new(
+                ErrorKind::RecoveryRequestPending,
+                "You asked for recovery. Wait for a Recovery admin, or cancel the request first.",
+                false,
+            ));
+        }
         let kdf = self.shared.registry()?.kdf();
         let new = create_user_keys(&passphrase, kdf).map_err(vault_error)?;
         drop(passphrase);
@@ -1774,6 +1833,60 @@ impl ServerAccount {
     /// with `confirm_break_glass_code`.
     pub fn replace_recovery_key(&self) -> Result<String, HaloError> {
         crate::server_recovery::replace(self)
+    }
+}
+
+/// Lost keys (spec 2026-11-11 §5.2–§5.4); the work is in
+/// `server_recovery_requests.rs` and `server_recovery_pass.rs`.
+#[uniffi::export]
+impl ServerAccount {
+    /// Slow. "I lost my passphrase and Recovery Key": makes a new key pair
+    /// wrapped by `passphrase` and a new Recovery Key, and asks a Recovery
+    /// admin to approve it. Returns the Recovery Key to show (the existing
+    /// screens) and the new private bytes. The old key pair stays the
+    /// account's until the approval: keep `private_key` and save it to the
+    /// Keychain only once `recovery_request_changed(Approved)` arrives or
+    /// `recovery_request_status` says `Approved`; by then the account has
+    /// adopted the new keys itself (`info().key_pair_unlocked`).
+    /// `RecoveryRequestPending` when one is open already.
+    pub fn request_recovery(&self, passphrase: String) -> Result<KeyPairSetup, HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
+        crate::server_recovery_requests::request(self, &passphrase)
+    }
+
+    /// Slow. The user's latest recovery request, with each vault as it comes
+    /// back; `None` when they never asked. Once approved, it also adopts the
+    /// requested key pair on this device if that hasn't happened yet
+    /// (`KeyChanged` when the server holds other keys).
+    pub fn recovery_request_status(&self) -> Result<Option<RecoveryRequestInfo>, HaloError> {
+        crate::server_recovery_requests::status(self)
+    }
+
+    /// Slow. Withdraws the open recovery request (the passphrase turned up);
+    /// the old key pair stays. `NotFound` when none is open.
+    pub fn cancel_recovery_request(&self) -> Result<(), HaloError> {
+        crate::server_recovery_requests::cancel(self)
+    }
+
+    /// Slow. The open recovery requests (holders and break-glass sessions).
+    pub fn recovery_requests(&self) -> Result<Vec<RecoveryRequestView>, HaloError> {
+        crate::server_recovery_requests::list(self)
+    }
+
+    /// Slow. Approves a request after the person was checked: signs the
+    /// key reset with the recovery key, then re-grants their recoverable
+    /// vaults (`recovery_progress`) and returns when that is done. When
+    /// some vault was refused (its recovery copy or member list doesn't
+    /// check out), the request is approved anyway and the error says so
+    /// (`EscrowMismatch`, `RecoveryKeyChanged`, `MemberLogMismatch`).
+    pub fn approve_recovery_request(&self, id: String) -> Result<(), HaloError> {
+        crate::server_recovery_requests::approve(self, &id)
+    }
+
+    /// Slow. Denies a request; the person is told to contact their
+    /// administrator.
+    pub fn deny_recovery_request(&self, id: String) -> Result<(), HaloError> {
+        crate::server_recovery_requests::deny(self, &id)
     }
 }
 
