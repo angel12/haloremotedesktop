@@ -1,0 +1,389 @@
+//! The listener and the per-connection protocol loop.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use futures_util::{SinkExt, StreamExt};
+use ldap3_proto::control::LdapControl;
+use ldap3_proto::proto::{
+    LdapBindCred, LdapBindRequest, LdapBindResponse, LdapExtendedResponse, LdapMsg, LdapOp,
+    LdapPartialAttribute, LdapResult, LdapResultCode, LdapSearchRequest, LdapSearchResultEntry,
+    LdapSearchScope,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_util::codec::Framed;
+use tracing::{debug, trace};
+
+use crate::directory::{norm_dn, Directory, Entry, Profile, SERVICE_PASSWORD};
+use crate::filter;
+
+/// Any byte stream a connection can run over. Boxed so a plain TCP stream can
+/// be swapped for a TLS stream mid-connection (StartTLS) without rewriting the
+/// loop.
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+pub(crate) type BoxIo = Box<dyn Io>;
+
+/// A running in-process LDAP server on `127.0.0.1`. Dropping it stops the
+/// listener and ends every open connection.
+pub struct LdapTestServer {
+    directory: Directory,
+    addr: SocketAddr,
+    down: Arc<watch::Sender<bool>>,
+    accept: JoinHandle<()>,
+}
+
+impl LdapTestServer {
+    /// Serves `directory` over plain LDAP on `127.0.0.1:0`.
+    pub async fn start(directory: Directory) -> std::io::Result<LdapTestServer> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (tx, _rx) = watch::channel(false);
+        let down = Arc::new(tx);
+        let accept = tokio::spawn(accept_loop(listener, directory.clone(), down.clone()));
+        Ok(LdapTestServer {
+            directory,
+            addr,
+            down,
+            accept,
+        })
+    }
+
+    /// `ldap://127.0.0.1:<port>`.
+    pub fn url(&self) -> String {
+        format!("ldap://127.0.0.1:{}", self.addr.port())
+    }
+
+    /// The directory being served.
+    pub fn directory(&self) -> &Directory {
+        &self.directory
+    }
+
+    /// While `down`, new connections are closed at once and open ones are
+    /// dropped. `false` brings the server back.
+    pub fn set_unreachable(&self, down: bool) {
+        self.down.send_replace(down);
+    }
+}
+
+impl Drop for LdapTestServer {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+async fn accept_loop(listener: TcpListener, directory: Directory, down: Arc<watch::Sender<bool>>) {
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            return;
+        };
+        if *down.borrow() {
+            trace!(%peer, "unreachable: closing");
+            drop(stream);
+            continue;
+        }
+        let rx = down.subscribe();
+        let dir = directory.clone();
+        tokio::spawn(serve_connection(Box::new(stream), dir, rx));
+    }
+}
+
+/// Who the connection is bound as.
+#[derive(PartialEq)]
+enum Identity {
+    Anonymous,
+    Bound,
+}
+
+fn result(code: LdapResultCode, message: &str) -> LdapResult {
+    LdapResult {
+        code,
+        matcheddn: String::new(),
+        message: message.to_string(),
+        referral: Vec::new(),
+    }
+}
+
+fn reply(msgid: i32, op: LdapOp) -> LdapMsg {
+    LdapMsg {
+        msgid,
+        op,
+        ctrl: Vec::new(),
+    }
+}
+
+async fn serve_connection(io: BoxIo, dir: Directory, mut down: watch::Receiver<bool>) {
+    let mut framed = Framed::new(io, crate::codec::Codec::default());
+    let mut identity = Identity::Anonymous;
+    loop {
+        let msg = tokio::select! {
+            // True when the server went down, or was dropped (sender gone).
+            _ = down.wait_for(|d| *d) => return,
+            m = framed.next() => match m {
+                Some(Ok(m)) => m,
+                _ => return,
+            },
+        };
+        let LdapMsg { msgid, op, ctrl } = msg;
+        let replies: Vec<LdapMsg> = if let Some((code, why)) = control_refusal(&ctrl) {
+            vec![refuse_op(msgid, &op, code, why)]
+        } else {
+            match op {
+                LdapOp::UnbindRequest => return,
+                LdapOp::AbandonRequest(_) => Vec::new(),
+                LdapOp::BindRequest(req) => {
+                    let (res, now) = bind(&dir, &req);
+                    identity = now;
+                    vec![reply(msgid, LdapOp::BindResponse(res))]
+                }
+                LdapOp::SearchRequest(req) => search(&dir, &identity, msgid, &req),
+                other => vec![refuse_op(
+                    msgid,
+                    &other,
+                    LdapResultCode::UnwillingToPerform,
+                    "operation not supported",
+                )],
+            }
+        };
+        for r in replies {
+            if framed.send(r).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Refuses any request control the server does not deliberately ignore.
+/// Only non-critical ManageDsaIT and PasswordPolicy controls are ignored;
+/// paged results (not offered) and anything else get `unwillingToPerform`,
+/// and a critical or unknown control gets `unavailableCriticalExtension`.
+fn control_refusal(ctrl: &[LdapControl]) -> Option<(LdapResultCode, &'static str)> {
+    use LdapControl as C;
+    let mut refusal = None;
+    for c in ctrl {
+        let r = match c {
+            C::ManageDsaIT { criticality: false }
+            | C::PasswordPolicyRequest { criticality: false } => continue,
+            C::SimplePagedResults { .. } => (
+                LdapResultCode::UnwillingToPerform,
+                "paged results not supported",
+            ),
+            C::Unknown { .. } => (
+                LdapResultCode::UnavailableCriticalExtension,
+                "control not supported",
+            ),
+            C::SyncRequest {
+                criticality: true, ..
+            }
+            | C::ManageDsaIT { criticality: true }
+            | C::PasswordPolicyRequest { criticality: true }
+            | C::SearchOptions {
+                criticality: true, ..
+            }
+            | C::ShowDeleted { criticality: true }
+            | C::SdFlags {
+                criticality: true, ..
+            }
+            | C::ExtendedDn {
+                criticality: true, ..
+            } => (
+                LdapResultCode::UnavailableCriticalExtension,
+                "critical control not supported",
+            ),
+            _ => (LdapResultCode::UnwillingToPerform, "control not supported"),
+        };
+        // A critical refusal wins over an unwilling one.
+        if refusal.is_none() || r.0 == LdapResultCode::UnavailableCriticalExtension {
+            refusal = Some(r);
+        }
+    }
+    refusal
+}
+
+/// The response to an operation we refuse, in the response type that matches.
+fn refuse_op(msgid: i32, op: &LdapOp, code: LdapResultCode, why: &str) -> LdapMsg {
+    let r = result(code, why);
+    let op = match op {
+        LdapOp::ModifyRequest(_) => LdapOp::ModifyResponse(r),
+        LdapOp::AddRequest(_) => LdapOp::AddResponse(r),
+        LdapOp::DelRequest(_) => LdapOp::DelResponse(r),
+        LdapOp::ModifyDNRequest(_) => LdapOp::ModifyDNResponse(r),
+        LdapOp::CompareRequest(_) => LdapOp::CompareResult(r),
+        LdapOp::SearchRequest(_) => LdapOp::SearchResultDone(r),
+        LdapOp::BindRequest(_) => LdapOp::BindResponse(LdapBindResponse {
+            res: r,
+            saslcreds: None,
+        }),
+        // Extended requests (whoami, password modify, and StartTLS until Task 3)
+        // and anything else.
+        _ => LdapOp::ExtendedResponse(LdapExtendedResponse {
+            res: r,
+            name: None,
+            value: None,
+        }),
+    };
+    reply(msgid, op)
+}
+
+fn bind(dir: &Directory, req: &LdapBindRequest) -> (LdapBindResponse, Identity) {
+    let mut s = dir.lock();
+    s.bind_count += 1;
+    let fail = |code: LdapResultCode, dn: &str, msg: &str| {
+        (
+            LdapBindResponse {
+                res: LdapResult {
+                    code,
+                    matcheddn: dn.to_string(),
+                    message: msg.to_string(),
+                    referral: Vec::new(),
+                },
+                saslcreds: None,
+            },
+            Identity::Anonymous,
+        )
+    };
+    if req.version != 3 {
+        return fail(LdapResultCode::ProtocolError, "", "only LDAP version 3");
+    }
+    let password = match &req.cred {
+        LdapBindCred::Simple(p) => p,
+        _ => {
+            return fail(
+                LdapResultCode::AuthMethodNotSupported,
+                "",
+                "simple bind only",
+            )
+        }
+    };
+    // An empty password is an unauthenticated (anonymous) bind: answered with
+    // success, and the connection stays anonymous. Clients must never rely on it.
+    if password.is_empty() {
+        return (LdapBindResponse::new_success(""), Identity::Anonymous);
+    }
+    let ad = s.profile == Profile::ActiveDirectory;
+    let bad = |dn: &str| {
+        let msg = if ad {
+            "80090308: LdapErr: DSID-0C090569, comment: AcceptSecurityContext error, data 52e, v4563"
+        } else {
+            "Invalid credentials"
+        };
+        fail(LdapResultCode::InvalidCredentials, dn, msg)
+    };
+    if norm_dn(&req.dn) == norm_dn(&format!("cn=halo-svc,ou=service,{}", s.base)) {
+        return if password == SERVICE_PASSWORD {
+            (LdapBindResponse::new_success(""), Identity::Bound)
+        } else {
+            bad(&req.dn)
+        };
+    }
+    let Some(user) = s.user_by_dn(&req.dn) else {
+        return bad(&req.dn);
+    };
+    if &user.password != password {
+        return bad(&req.dn);
+    }
+    if user.disabled {
+        let msg = if ad {
+            "80090308: LdapErr: DSID-0C090569, comment: AcceptSecurityContext error, data 533, v4563"
+        } else {
+            "Account locked"
+        };
+        return fail(LdapResultCode::InvalidCredentials, &req.dn, msg);
+    }
+    (LdapBindResponse::new_success(""), Identity::Bound)
+}
+
+fn in_scope(entry_dn: &str, base: &str, scope: &LdapSearchScope) -> bool {
+    let e = norm_dn(entry_dn);
+    let b = norm_dn(base);
+    let under = e.ends_with(&format!(",{b}"));
+    match scope {
+        LdapSearchScope::Base => e == b,
+        LdapSearchScope::OneLevel => under && e[..e.len() - b.len() - 1].split(',').count() == 1,
+        LdapSearchScope::Subtree => e == b || under,
+        LdapSearchScope::Children => under,
+    }
+}
+
+fn search(
+    dir: &Directory,
+    identity: &Identity,
+    msgid: i32,
+    req: &LdapSearchRequest,
+) -> Vec<LdapMsg> {
+    let done = |code: LdapResultCode, msg: &str| {
+        vec![reply(msgid, LdapOp::SearchResultDone(result(code, msg)))]
+    };
+    let profile = dir.profile();
+    if *identity == Identity::Anonymous {
+        return match profile {
+            Profile::ActiveDirectory => done(
+                LdapResultCode::OperationsError,
+                "000004DC: LdapErr: DSID-0C090A5C, comment: In order to perform this operation a successful bind must be completed on the connection., data 0, v4563",
+            ),
+            Profile::Generic => done(
+                LdapResultCode::InsufficentAccessRights,
+                "authentication required",
+            ),
+        };
+    }
+    if let Err(filter::Unsupported(what)) = filter::validate(&req.filter, profile) {
+        debug!(%what, "refusing unsupported filter");
+        return done(
+            LdapResultCode::UnwillingToPerform,
+            &format!("unsupported filter: {what}"),
+        );
+    }
+    let s = dir.lock();
+    let entries = s.entries();
+    if !entries.iter().any(|e| norm_dn(&e.dn) == norm_dn(&req.base)) {
+        return done(LdapResultCode::NoSuchObject, "no such base");
+    }
+    let limit = usize::try_from(req.sizelimit).unwrap_or(0);
+    let mut out = Vec::new();
+    let mut exceeded = false;
+    for e in entries
+        .iter()
+        .filter(|e| in_scope(&e.dn, &req.base, &req.scope))
+        .filter(|e| filter::matches(&s, e, &req.filter))
+    {
+        if limit > 0 && out.len() >= limit {
+            exceeded = true;
+            break;
+        }
+        out.push(reply(
+            msgid,
+            LdapOp::SearchResultEntry(project(e, &req.attrs, req.typesonly)),
+        ));
+    }
+    drop(s);
+    let (code, msg) = if exceeded {
+        (LdapResultCode::SizeLimitExceeded, "size limit exceeded")
+    } else {
+        (LdapResultCode::Success, "")
+    };
+    out.push(reply(msgid, LdapOp::SearchResultDone(result(code, msg))));
+    out
+}
+
+/// The requested attributes: `*` or none = all, `1.1` = none, else by name.
+fn project(e: &Entry, wanted: &[String], types_only: bool) -> LdapSearchResultEntry {
+    let all = wanted.is_empty() || wanted.iter().any(|a| a == "*");
+    let none = !all && wanted.iter().all(|a| a == "1.1");
+    let attributes = e
+        .attrs
+        .iter()
+        .filter(|(n, _)| !none && (all || wanted.iter().any(|w| w.eq_ignore_ascii_case(n))))
+        .map(|(n, v)| LdapPartialAttribute {
+            atype: n.clone(),
+            vals: if types_only { Vec::new() } else { v.clone() },
+        })
+        .collect();
+    LdapSearchResultEntry {
+        dn: e.dn.clone(),
+        attributes,
+    }
+}
