@@ -1331,6 +1331,32 @@ pub async fn complete_invite(
     .await
 }
 
+/// "Verify chain": recomputes the audit log's hash chain and records
+/// `audit.verified` with the outcome (`result` = `intact`, `broken` or
+/// `empty`, plus `events` or the broken `seq`). The scan holds no write
+/// lock; the event is its own transaction afterwards.
+pub async fn verify_audit(
+    state: &AppState,
+    actor: &AuditActor,
+) -> Result<store::audit::Verification, AdminError> {
+    use store::audit::Verification;
+
+    let verdict = state
+        .db()
+        .run(|conn| -> Result<Verification, StoreError> { store::audit::verify(conn) })
+        .await?;
+    let event = AuditEvent::new(actor.clone(), audit::admin::AUDIT_VERIFIED);
+    let event = match verdict {
+        Verification::Intact { events } => {
+            event.detail("result", "intact").detail("events", events)
+        }
+        Verification::Broken { seq } => event.detail("result", "broken").detail("seq", seq),
+        Verification::Empty => event.detail("result", "empty"),
+    };
+    audit::record(state, event).await?;
+    Ok(verdict)
+}
+
 /// "Back up now": writes a backup into `<data>/backups` and prunes to
 /// `backup_keep`, like the nightly run.
 pub async fn backup_now(state: &AppState, actor: &AuditActor) -> Result<BackupInfo, AdminError> {

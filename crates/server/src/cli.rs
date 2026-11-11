@@ -1,9 +1,10 @@
-//! `halo-server [--data <dir>] [serve | backup <path> | restore <backup> | reset-admin <username> | healthcheck | version]`.
+//! `halo-server [--data <dir>] [serve | backup <path> | restore <backup> | reset-admin <username> | audit verify | healthcheck | version]`.
 
 use std::path::PathBuf;
 
 use crate::admin;
 use crate::serve::{self, ServeError};
+use crate::store::audit::Verification;
 use crate::{backup, Config, DataDir, Db};
 
 /// Where data lives when neither `--data` nor `HALO_DATA` says otherwise.
@@ -16,13 +17,14 @@ const RESTORE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 pub const HEALTHCHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub const USAGE: &str =
-    "usage: halo-server [--data <dir>] [serve | backup <path> | restore <backup> | reset-admin <username> | healthcheck | version]
+    "usage: halo-server [--data <dir>] [serve | backup <path> | restore <backup> | reset-admin <username> | audit verify | healthcheck | version]
 
   serve                  run the server (default)
   backup <path>          write a consistent copy of the database to <path>
   restore <backup>       with the server stopped, replace the database with a backup;
                          every device then sends again what the backup lacks
   reset-admin <username> print a link that resets that admin's password and TOTP
+  audit verify           check the audit log's hash chain: exit 0 if intact (or empty), 1 if broken
   healthcheck            exit 0 if the running server answers GET /healthz (for Docker)
   version                print the version
 
@@ -34,6 +36,8 @@ pub enum Command {
     Backup(PathBuf),
     Restore(PathBuf),
     ResetAdmin(String),
+    /// `audit verify`: recompute the audit log's hash chain.
+    AuditVerify,
     Healthcheck,
     Version,
     Help,
@@ -83,6 +87,8 @@ pub fn parse(
         ["restore"] => return Err("restore needs the backup to restore".into()),
         ["reset-admin", name] => Command::ResetAdmin((*name).to_string()),
         ["reset-admin"] => return Err("reset-admin needs a username".into()),
+        ["audit", "verify"] => Command::AuditVerify,
+        ["audit"] => return Err("audit needs a subcommand: verify".into()),
         ["healthcheck"] => Command::Healthcheck,
         ["version"] => Command::Version,
         ["help"] => Command::Help,
@@ -155,6 +161,17 @@ pub async fn run(invocation: Invocation) -> Result<(), ServeError> {
                 link.url
             );
         }
+        Command::AuditVerify => {
+            let db = Db::open(&data.db_path())?;
+            match db.run(|conn| crate::store::audit::verify(conn)).await? {
+                Verification::Intact { events } => println!("audit log intact: {events} events"),
+                Verification::Empty => println!("audit log empty"),
+                Verification::Broken { seq } => {
+                    println!("audit log broken at event {seq}");
+                    return Err(ServeError::AuditBroken(seq));
+                }
+            }
+        }
         Command::Healthcheck => {
             let config = Config::load_existing(&data.0)?;
             serve::healthcheck(&config, HEALTHCHECK_TIMEOUT).await?;
@@ -213,6 +230,16 @@ mod tests {
             parse(args(&["--help"]), None).unwrap().command,
             Command::Help
         );
+        assert_eq!(
+            parse(args(&["audit", "verify"]), None).unwrap().command,
+            Command::AuditVerify
+        );
+        assert_eq!(
+            parse(args(&["--data", "/a", "audit", "verify"]), None)
+                .unwrap()
+                .data_dir,
+            DataDir(PathBuf::from("/a"))
+        );
     }
 
     #[test]
@@ -221,6 +248,9 @@ mod tests {
             &["backup"][..],
             &["restore"],
             &["reset-admin"],
+            &["audit"],
+            &["audit", "verify", "extra"],
+            &["audit", "export"],
             &["--data"],
             &["frobnicate"],
             &["serve", "extra"],

@@ -36,6 +36,7 @@ tokio-rustls.workspace = true
 askama.workspace = true
 qrcode.workspace = true
 serde_urlencoded.workspace = true
+futures-util.workspace = true
 tempfile = { workspace = true, optional = true }
 
 [features]
@@ -48,7 +49,6 @@ halo-server = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true
-futures-util.workspace = true
 rcgen.workspace = true
 halo-tls.workspace = true
 halo-ldap-testserver.workspace = true

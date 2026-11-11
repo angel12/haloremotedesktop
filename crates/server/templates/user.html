@@ -2,7 +2,7 @@
 {% block title %}{{ username }}{% endblock %}
 {% block content %}
 <h1>{{ username }}{% if is_admin %} <span class="badge">admin</span>{% endif %}</h1>
-<p class="muted"><a href="/admin/users">All users</a></p>
+<p class="muted"><a href="/admin/users">All users</a> · <a href="/admin/audit?user={{ id }}">Activity</a></p>
 <section>
 <dl>
 <dt>Source</dt>

@@ -2,7 +2,7 @@
 {% block title %}Vault {{ short_id }}{% endblock %}
 {% block content %}
 <h1>Vault <code>{{ short_id }}</code></h1>
-<p class="muted"><a href="/admin/vaults">All vaults</a></p>
+<p class="muted"><a href="/admin/vaults">All vaults</a> · <a href="/admin/audit?vault={{ id }}">Activity</a></p>
 <section>
 <dl>
 <dt>Owner</dt>

@@ -1,6 +1,7 @@
 //! The HTTP app: `/api/v1`, `/healthz`, the `Halo-Api` header on every
 //! response and the 16 MiB body limit.
 
+mod activity;
 mod auth;
 mod directory;
 mod error;
@@ -30,6 +31,7 @@ fn api_routes() -> Router<AppState> {
         .route("/auth/signout", post(auth::signout))
         .route("/invite/{token}", get(auth::invite))
         .route("/me/password", post(auth::change_password))
+        .route("/me/activity", get(activity::activity))
         .route("/me/device", patch(auth::rename_device))
         .route("/me/keypair", get(auth::get_keypair).put(auth::put_keypair))
         .route("/me/keypair/passphrase", post(auth::update_passphrase))

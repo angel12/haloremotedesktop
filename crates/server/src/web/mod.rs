@@ -11,6 +11,7 @@
 //! Signed-in actions follow post/redirect/get: the POST stores a one-time
 //! flash for the session ([`Flashes`]) and redirects, so a refresh never repeats it.
 
+mod audit;
 mod devices;
 mod flash;
 mod format;
@@ -131,7 +132,12 @@ pub fn router() -> Router<AppState> {
         .route("/admin/ldap/sync/keep", post(ldap::sync_keep))
         .route("/admin/settings", get(settings::page))
         .route("/admin/settings/sessions", post(settings::save_sessions))
+        .route("/admin/settings/audit", post(settings::save_audit))
         .route("/admin/settings/backup", post(settings::backup_now))
+        .route("/admin/audit", get(audit::page))
+        .route("/admin/audit/export.csv", get(audit::export_csv))
+        .route("/admin/audit/export.jsonl", get(audit::export_jsonl))
+        .route("/admin/audit/verify", post(audit::verify))
         .route("/invite/{token}", get(invite::page).post(invite::complete))
         .route("/admin/static/{file}", get(static_file))
         .route("/admin/{*rest}", get(not_found).post(not_found))

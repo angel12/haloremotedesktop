@@ -16,6 +16,10 @@ pub const DEFAULT_IDLE_LIMIT_DAYS: u32 = 30;
 pub const DEFAULT_DIRECTORY_SYNC_SECS: i64 = 3600;
 /// 5 minutes to 24 hours.
 pub const DIRECTORY_SYNC_RANGE_SECS: RangeInclusive<i64> = 300..=86_400;
+/// Events are kept 365 days unless told otherwise.
+pub const DEFAULT_AUDIT_RETENTION_DAYS: u32 = 365;
+/// 30 days to 100 years (empty = Forever).
+pub const AUDIT_RETENTION_RANGE_DAYS: RangeInclusive<u32> = 30..=36_500;
 const IDLE_RANGE_DAYS: RangeInclusive<u32> = 1..=3650;
 const PASSPHRASE_RANGE_DAYS: RangeInclusive<u32> = 1..=365;
 
@@ -31,6 +35,9 @@ pub struct ServerSettings {
     /// How often the directory sync runs (not part of the session policy
     /// sent to clients).
     pub directory_sync_secs: i64,
+    /// How long audit events are kept (spec §6.5); `None` = Forever, stored
+    /// as `0`.
+    pub audit_retention_days: Option<u32>,
 }
 
 impl Default for ServerSettings {
@@ -40,6 +47,7 @@ impl Default for ServerSettings {
             idle_limit_days: Some(DEFAULT_IDLE_LIMIT_DAYS),
             passphrase_every_days: None,
             directory_sync_secs: DEFAULT_DIRECTORY_SYNC_SECS,
+            audit_retention_days: Some(DEFAULT_AUDIT_RETENTION_DAYS),
         }
     }
 }
@@ -70,6 +78,14 @@ impl ServerSettings {
         if !DIRECTORY_SYNC_RANGE_SECS.contains(&self.directory_sync_secs) {
             return Err(StoreError::InvalidSetting(
                 "the directory sync interval must be between 5 minutes and 24 hours",
+            ));
+        }
+        if self
+            .audit_retention_days
+            .is_some_and(|d| !AUDIT_RETENTION_RANGE_DAYS.contains(&d))
+        {
+            return Err(StoreError::InvalidSetting(
+                "audit events are kept 30-36500 days, or Forever",
             ));
         }
         Ok(())
@@ -117,6 +133,21 @@ fn optional_days(text: Option<String>, default: Option<u32>) -> Option<u32> {
     }
 }
 
+/// The audit retention as stored: `"0"` (or `"never"`) is Forever; a number
+/// outside the range falls back to `default`.
+fn retention_days(text: Option<String>, default: Option<u32>) -> Option<u32> {
+    match text.as_deref() {
+        None => default,
+        Some("0") | Some("never") => None,
+        Some(n) => n
+            .parse()
+            .ok()
+            .filter(|d| AUDIT_RETENTION_RANGE_DAYS.contains(d))
+            .map(Some)
+            .unwrap_or(default),
+    }
+}
+
 const STORE_EPOCH: &str = "store_epoch";
 
 /// The random id of this copy of the data (made by migration v2), sent with
@@ -152,6 +183,10 @@ pub fn get_settings(conn: &Connection) -> Result<ServerSettings, StoreError> {
             .and_then(|v| v.parse().ok())
             .filter(|v| DIRECTORY_SYNC_RANGE_SECS.contains(v))
             .unwrap_or(defaults.directory_sync_secs),
+        audit_retention_days: retention_days(
+            read(conn, "audit_retention_days")?,
+            defaults.audit_retention_days,
+        ),
     };
     Ok(settings)
 }
@@ -182,6 +217,11 @@ pub fn set_settings(conn: &Connection, settings: &ServerSettings) -> Result<(), 
         conn,
         "directory_sync_secs",
         &settings.directory_sync_secs.to_string(),
+    )?;
+    write(
+        conn,
+        "audit_retention_days",
+        &settings.audit_retention_days.unwrap_or(0).to_string(),
     )?;
     Ok(())
 }
@@ -215,6 +255,11 @@ pub fn settings_changes(old: &ServerSettings, new: &ServerSettings) -> Map<Strin
         "directory_sync_secs",
         json!(old.directory_sync_secs),
         json!(new.directory_sync_secs),
+    );
+    note(
+        "audit_retention_days",
+        json!(old.audit_retention_days),
+        json!(new.audit_retention_days),
     );
     changes
 }
@@ -286,6 +331,7 @@ mod tests {
             idle_limit_days: None,
             passphrase_every_days: Some(14),
             directory_sync_secs: 7200,
+            audit_retention_days: None,
         };
         set_settings(&conn, &custom).unwrap();
         assert_eq!(get_settings(&conn).unwrap(), custom);
@@ -327,6 +373,14 @@ mod tests {
             },
             ServerSettings {
                 directory_sync_secs: 86_401,
+                ..Default::default()
+            },
+            ServerSettings {
+                audit_retention_days: Some(29),
+                ..Default::default()
+            },
+            ServerSettings {
+                audit_retention_days: Some(36_501),
                 ..Default::default()
             },
         ] {

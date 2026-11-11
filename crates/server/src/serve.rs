@@ -38,6 +38,9 @@ pub enum ServeError {
     Io(#[from] std::io::Error),
     #[error("unhealthy: {0}")]
     Unhealthy(String),
+    /// `audit verify` found the chain broken at this event (already printed).
+    #[error("the audit log's hash chain is broken at event {0}")]
+    AuditBroken(i64),
 }
 
 /// `halo-server healthcheck`: connects to the server on this machine (the

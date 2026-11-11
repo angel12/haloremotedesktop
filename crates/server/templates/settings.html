@@ -22,6 +22,16 @@
 </form>
 </section>
 <section>
+<h2>Audit</h2>
+<form method="post" action="/admin/settings/audit">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<label for="audit_retention_days">Keep events for (days)</label>
+<input class="short" id="audit_retention_days" name="audit_retention_days" type="number" min="30" max="36500" value="{{ audit_retention_days }}">
+<p class="muted">30 to 36500 days; leave empty for Forever. Default 365. The nightly job deletes older events after the backup and records that it did.</p>
+<button type="submit">Save</button>
+</form>
+</section>
+<section>
 <h2>Backups</h2>
 {% if let Some(backup) = backup %}
 <p>Last backup: <code>{{ backup.name }}</code>, {{ backup.size }}, {{ backup.when }}.</p>

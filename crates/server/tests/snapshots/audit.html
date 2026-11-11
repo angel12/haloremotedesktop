@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Audit · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=440cf4734a43f1d9">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/rules">Group rules</a>
+<a href="/admin/ldap">Directory</a>
+<a href="/admin/audit" class="active">Audit</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+
+
+<h1>Audit</h1>
+<section>
+<form method="get" action="/admin/audit">
+<label for="from">From (UTC date)</label>
+<input class="short" id="from" name="from" type="date" value="">
+<label for="to">To (UTC date, inclusive)</label>
+<input class="short" id="to" name="to" type="date" value="">
+<label for="event">Event</label>
+<select id="event" name="event">
+<option value="">All events</option>
+
+<option value="signin.">signin.*</option>
+
+<option value="admin.">admin.*</option>
+
+<option value="user.">user.*</option>
+
+<option value="device.">device.*</option>
+
+<option value="member.">member.*</option>
+
+<option value="rule.">rule.*</option>
+
+<option value="rotation.">rotation.*</option>
+
+<option value="vault.">vault.*</option>
+
+<option value="recovery.">recovery.*</option>
+
+<option value="ldap.">ldap.*</option>
+
+<option value="settings.">settings.*</option>
+
+<option value="server.">server.*</option>
+
+<option value="audit.">audit.*</option>
+
+<option value="backup.">backup.*</option>
+
+<option value="pending_grant.">pending_grant.*</option>
+
+</select>
+<label for="user">User id (actor or target)</label>
+<input id="user" name="user" type="text" value="">
+<label for="vault">Vault id</label>
+<input id="vault" name="vault" type="text" value="">
+<button type="submit">Filter</button>
+</form>
+</section>
+<section>
+<div class="actions">
+<form method="post" action="/admin/audit/verify"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="secondary" type="submit">Verify chain</button></form>
+<a href="/admin/audit/export.csv">Download CSV</a>
+<a href="/admin/audit/export.jsonl">Download JSON Lines</a>
+</div>
+</section>
+<section>
+
+<table>
+<thead><tr><th>Time (UTC)</th><th>Event</th><th>Actor</th><th>Target</th><th>Vault</th><th>IP</th></tr></thead>
+<tbody>
+
+<tr>
+<td>2023-11-16 22:13 UTC</td>
+<td><details><summary>vault.created</summary>
+<pre>{}</pre>
+<p class="muted">seq 12<br>hash <code>abababababababababababababababababababababababababababababababab</code></p>
+</details></td>
+<td>user ada</td>
+<td>vault</td>
+<td><code>00000001</code></td>
+<td></td>
+</tr>
+
+<tr>
+<td>2023-11-15 09:00 UTC</td>
+<td><details><summary>user.created</summary>
+<pre>{
+  &#34;is_admin&#34;: false
+}</pre>
+<p class="muted">seq 11<br>hash <code>cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd</code></p>
+</details></td>
+<td>admin root</td>
+<td>user Zed, &#34;the&#34; &#60;Great&#62;</td>
+<td></td>
+<td>10.0.0.7</td>
+</tr>
+
+<tr>
+<td>2023-11-14 22:13 UTC</td>
+<td><details><summary>signin.ok</summary>
+<pre>{}</pre>
+<p class="muted">seq 10<br>hash <code>efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef</code></p>
+</details></td>
+<td>user ada</td>
+<td>–</td>
+<td></td>
+<td>10.0.0.8</td>
+</tr>
+
+</tbody>
+</table>
+
+<p><a href="/admin/audit?before=10">Older</a></p>
+
+
+</section>
+
+</main>
+</body>
+</html>

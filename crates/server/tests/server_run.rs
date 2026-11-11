@@ -353,3 +353,52 @@ async fn cli_restore_replaces_the_database_with_a_new_epoch() {
         .unwrap();
     assert_ne!(epoch_and_users(&data).0, new_epoch);
 }
+
+#[tokio::test]
+async fn cli_audit_verify_reports_empty_intact_and_broken() {
+    use halo_server::audit::{self, AuditActor, AuditEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), "");
+    let data = DataDir(dir.path().to_path_buf());
+    let verify = || {
+        cli::run(Invocation {
+            command: Command::AuditVerify,
+            data_dir: data.clone(),
+        })
+    };
+    // A new database has no events yet.
+    let state = serve::open_state(&data).unwrap();
+    verify().await.unwrap();
+    let seqs = state
+        .db()
+        .run_blocking(|conn| -> Result<Vec<i64>, StoreError> {
+            (0..3)
+                .map(|_| {
+                    store::audit::append(
+                        conn,
+                        &AuditEvent::new(AuditActor::cli(), audit::server::BACKUP_MADE),
+                        1_700_000_000,
+                    )
+                })
+                .collect()
+        })
+        .unwrap();
+    verify().await.unwrap();
+    state
+        .db()
+        .run_blocking(|conn| -> Result<(), StoreError> {
+            conn.execute(
+                "UPDATE audit_log SET details = '{\"x\":1}' WHERE seq = 2",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err = verify().await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&format!("broken at event {}", seqs[1])),
+        "{err}"
+    );
+}

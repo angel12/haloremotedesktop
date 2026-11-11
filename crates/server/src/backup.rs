@@ -370,9 +370,30 @@ pub async fn record_backup(state: &AppState, info: &BackupInfo) -> Result<i64, S
     audit::record(state, event).await
 }
 
+/// Deletes audit events older than the retention setting (spec §6.5) and
+/// returns how many went. Forever (the setting is `None`) deletes nothing.
+/// [`crate::store::audit::prune`] runs its own transactions and appends
+/// `audit.pruned`, so the audit tailer is woken when anything was written.
+pub async fn prune_audit(state: &AppState) -> Result<u64, StoreError> {
+    let now = state.now();
+    let deleted = state
+        .db()
+        .run(move |conn| -> Result<u64, StoreError> {
+            let Some(days) = crate::store::get_settings(conn)?.audit_retention_days else {
+                return Ok(0);
+            };
+            crate::store::audit::prune(conn, now - i64::from(days) * 86_400, now)
+        })
+        .await?;
+    // `prune` writes its checkpoint only when it deletes, but a resumed cut
+    // can write nothing: waking the tailer is cheap either way.
+    state.audit_written();
+    Ok(deleted)
+}
+
 /// One night's work: removes expired admin sessions and writes a backup into
-/// `<data>/backups`, keeping `backup_keep`, then records `backup.made`.
-/// Failures are logged, not returned.
+/// `<data>/backups`, keeping `backup_keep`, records `backup.made`, then
+/// prunes old audit events. Failures are logged, not returned.
 pub async fn nightly_run(state: &AppState) {
     let keep = state.config().backup_keep as usize;
     match crate::web::session::sweep_expired_sessions(state).await {
@@ -395,6 +416,11 @@ pub async fn nightly_run(state: &AppState) {
         }
         Ok(Err(e)) => tracing::error!("nightly backup failed: {e}"),
         Err(e) => tracing::error!("nightly backup task failed: {e}"),
+    }
+    match prune_audit(state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(events = n, "old audit events deleted"),
+        Err(e) => tracing::error!("pruning the audit log failed: {e}"),
     }
 }
 

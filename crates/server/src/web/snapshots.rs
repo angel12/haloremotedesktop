@@ -13,6 +13,7 @@ use halo_server_auth::TotpSecret;
 use super::qr::TotpView;
 use uuid::Uuid;
 
+use super::audit::{AuditPage, EventRow, GroupOption, EVENT_GROUPS};
 use super::devices::{DeviceRow, DevicesPage};
 use super::invite::{InviteDonePage, InvitePage};
 use super::ldap::{CertView, FormView, LdapPage, ReportView, StepView, SyncView, TestUserView};
@@ -706,6 +707,7 @@ fn settings() {
             idle_limit_days: "30".into(),
             passphrase_every_days: String::new(),
             directory_sync_minutes: "60".into(),
+            audit_retention_days: "365".into(),
             backup: Some(BackupView {
                 name: "halo-20231115-030000.db".into(),
                 size: "96.0 KiB".into(),
@@ -725,6 +727,7 @@ fn settings() {
             idle_limit_days: String::new(),
             passphrase_every_days: "14".into(),
             directory_sync_minutes: "3".into(),
+            audit_retention_days: String::new(),
             backup: None,
             backup_hour: "03".into(),
             backup_keep: 7,
@@ -936,4 +939,98 @@ fn ldap_sync_paused() {
     assert_snapshot("ldap_sync_paused", &page);
     page.sync = Some(sync_view("Failed", Some("directory unreachable"), false));
     assert_snapshot("ldap_sync_failed", &page);
+}
+
+fn audit_rows() -> Vec<EventRow> {
+    vec![
+        EventRow {
+            seq: 12,
+            time: "2023-11-16 22:13 UTC".into(),
+            event: "vault.created".into(),
+            actor: "user ada".into(),
+            target: "vault".into(),
+            vault: "00000001".into(),
+            ip: String::new(),
+            details: "{}".into(),
+            hash: "ab".repeat(32),
+        },
+        EventRow {
+            seq: 11,
+            time: "2023-11-15 09:00 UTC".into(),
+            event: "user.created".into(),
+            actor: "admin root".into(),
+            target: "user Zed, \"the\" <Great>".into(),
+            vault: String::new(),
+            ip: "10.0.0.7".into(),
+            details: "{\n  \"is_admin\": false\n}".into(),
+            hash: "cd".repeat(32),
+        },
+        EventRow {
+            seq: 10,
+            time: "2023-11-14 22:13 UTC".into(),
+            event: "signin.ok".into(),
+            actor: "user ada".into(),
+            target: "–".into(),
+            vault: String::new(),
+            ip: "10.0.0.8".into(),
+            details: "{}".into(),
+            hash: "ef".repeat(32),
+        },
+    ]
+}
+
+fn groups(selected: &str) -> Vec<GroupOption> {
+    EVENT_GROUPS
+        .iter()
+        .map(|value| GroupOption {
+            value,
+            selected: *value == selected,
+        })
+        .collect()
+}
+
+#[test]
+fn audit() {
+    assert_snapshot(
+        "audit",
+        &AuditPage {
+            nav: nav("audit"),
+            from: String::new(),
+            to: String::new(),
+            groups: groups(""),
+            user: String::new(),
+            vault: String::new(),
+            rows: audit_rows(),
+            older: Some("?before=10".into()),
+            export_query: String::new(),
+        },
+    );
+    assert_snapshot(
+        "audit_filtered",
+        &AuditPage {
+            nav: nav("audit"),
+            from: "2023-11-14".into(),
+            to: "2023-11-16".into(),
+            groups: groups("user."),
+            user: id(1).to_string(),
+            vault: String::new(),
+            rows: audit_rows()[1..2].to_vec(),
+            older: None,
+            export_query: "?from=2023-11-14&to=2023-11-16&event=user.".into(),
+        },
+    );
+    assert_snapshot(
+        "audit_empty",
+        &AuditPage {
+            nav: nav("audit"),
+            from: String::new(),
+            to: String::new(),
+            groups: groups(""),
+            user: String::new(),
+            vault: String::new(),
+            rows: Vec::new(),
+            older: None,
+            export_query: String::new(),
+        },
+    );
 }
