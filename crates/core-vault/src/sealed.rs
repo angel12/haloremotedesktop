@@ -22,7 +22,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::user_keys::{UserKeyPair, UserPublicKeys};
-use crate::{VaultError, VaultKey};
+use crate::{RecoverySeed, VaultError, VaultKey};
 
 pub const SEALED_VERSION: u8 = 1;
 const EPHEMERAL_LEN: usize = 32;
@@ -38,6 +38,12 @@ pub const PURPOSE_CAK: &str = "cak";
 /// The purpose of one credential's key sealed to a member
 /// (ids: vault id, user id, credential id; spec 2026-11-09 §3.1).
 pub const PURPOSE_CREDENTIAL_KEY: &str = "credential-key";
+/// The recovery seed sealed to a holder (ids: holder user id).
+pub const PURPOSE_RECOVERY_SEED: &str = "recovery-seed";
+/// A vault key escrowed to the recovery key (ids: vault id).
+pub const PURPOSE_RECOVERY_VAULT_KEY: &str = "recovery-vault-key";
+/// A CAK escrowed to the recovery key (ids: vault id).
+pub const PURPOSE_RECOVERY_CAK: &str = "recovery-cak";
 
 fn aad(purpose: &str, ids: &[Uuid]) -> Result<Vec<u8>, VaultError> {
     let purpose_len = u16::try_from(purpose.len()).map_err(|_| VaultError::Malformed)?;
@@ -225,9 +231,72 @@ pub fn open_credential_key(
     VaultKey::from_slice(&plain)
 }
 
+/// Seals the recovery seed to a holder (purpose `"recovery-seed"`, ids `holder_id`).
+pub fn seal_recovery_seed(
+    holder: &UserPublicKeys,
+    holder_id: Uuid,
+    seed: &RecoverySeed,
+) -> Result<Vec<u8>, VaultError> {
+    seal_to(holder, PURPOSE_RECOVERY_SEED, &[holder_id], seed.as_bytes())
+}
+
+/// Opens a recovery seed sealed by [`seal_recovery_seed`].
+pub fn open_recovery_seed(
+    holder: &UserKeyPair,
+    holder_id: Uuid,
+    sealed: &[u8],
+) -> Result<RecoverySeed, VaultError> {
+    let plain = open_sealed(holder, PURPOSE_RECOVERY_SEED, &[holder_id], sealed)?;
+    RecoverySeed::from_bytes(&plain)
+}
+
+/// Escrows a vault key to the recovery key (purpose `"recovery-vault-key"`, ids `vault_id`).
+pub fn seal_escrow_vault_key(
+    recovery: &UserPublicKeys,
+    vault_id: Uuid,
+    vk: &VaultKey,
+) -> Result<Vec<u8>, VaultError> {
+    seal_to(
+        recovery,
+        PURPOSE_RECOVERY_VAULT_KEY,
+        &[vault_id],
+        vk.as_bytes(),
+    )
+}
+
+/// Opens a vault key escrowed by [`seal_escrow_vault_key`].
+pub fn open_escrow_vault_key(
+    recovery: &UserKeyPair,
+    vault_id: Uuid,
+    sealed: &[u8],
+) -> Result<VaultKey, VaultError> {
+    let plain = open_sealed(recovery, PURPOSE_RECOVERY_VAULT_KEY, &[vault_id], sealed)?;
+    VaultKey::from_slice(&plain)
+}
+
+/// Escrows a CAK to the recovery key (purpose `"recovery-cak"`, ids `vault_id`).
+pub fn seal_escrow_cak(
+    recovery: &UserPublicKeys,
+    vault_id: Uuid,
+    cak: &VaultKey,
+) -> Result<Vec<u8>, VaultError> {
+    seal_to(recovery, PURPOSE_RECOVERY_CAK, &[vault_id], cak.as_bytes())
+}
+
+/// Opens a CAK escrowed by [`seal_escrow_cak`].
+pub fn open_escrow_cak(
+    recovery: &UserKeyPair,
+    vault_id: Uuid,
+    sealed: &[u8],
+) -> Result<VaultKey, VaultError> {
+    let plain = open_sealed(recovery, PURPOSE_RECOVERY_CAK, &[vault_id], sealed)?;
+    VaultKey::from_slice(&plain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RecoverySeed;
     use proptest::prelude::*;
 
     fn ids() -> [Uuid; 2] {
@@ -363,6 +432,104 @@ mod tests {
         assert_eq!(
             open_sealed(&keys, "p", &[], &sealed).unwrap_err(),
             VaultError::Decrypt
+        );
+    }
+
+    #[test]
+    fn escrow_and_seed_boxes_round_trip() {
+        let holder = UserKeyPair::generate();
+        let (v, u) = (Uuid::new_v4(), Uuid::new_v4());
+        let k = VaultKey::generate();
+        let seed = RecoverySeed::generate();
+
+        let s = seal_recovery_seed(&holder.public(), u, &seed).unwrap();
+        assert_eq!(
+            open_recovery_seed(&holder, u, &s).unwrap().as_bytes(),
+            seed.as_bytes()
+        );
+        let e = seal_escrow_vault_key(&holder.public(), v, &k).unwrap();
+        assert_eq!(
+            open_escrow_vault_key(&holder, v, &e).unwrap().as_bytes(),
+            k.as_bytes()
+        );
+        let c = seal_escrow_cak(&holder.public(), v, &k).unwrap();
+        assert_eq!(
+            open_escrow_cak(&holder, v, &c).unwrap().as_bytes(),
+            k.as_bytes()
+        );
+    }
+
+    #[test]
+    fn escrow_purposes_do_not_cross() {
+        let keys = UserKeyPair::generate();
+        let (v, u) = (Uuid::new_v4(), Uuid::new_v4());
+        let k = VaultKey::generate();
+        let denied = VaultError::Decrypt;
+        let esc_vk = seal_escrow_vault_key(&keys.public(), v, &k).unwrap();
+        let esc_cak = seal_escrow_cak(&keys.public(), v, &k).unwrap();
+        let member_vk = seal_vault_key(&keys.public(), v, u, &k).unwrap();
+
+        assert_eq!(open_escrow_cak(&keys, v, &esc_vk).unwrap_err(), denied);
+        assert_eq!(
+            open_escrow_vault_key(&keys, v, &esc_cak).unwrap_err(),
+            denied
+        );
+        assert_eq!(open_vault_key(&keys, v, u, &esc_vk).unwrap_err(), denied);
+        assert_eq!(open_cak(&keys, v, u, &esc_vk).unwrap_err(), denied);
+        assert_eq!(
+            open_escrow_vault_key(&keys, v, &member_vk).unwrap_err(),
+            denied
+        );
+        // A sealed seed is not a vault key escrow, even with a matching id.
+        let seed = seal_recovery_seed(&keys.public(), v, &RecoverySeed::generate()).unwrap();
+        assert_eq!(open_escrow_vault_key(&keys, v, &seed).unwrap_err(), denied);
+    }
+
+    #[test]
+    fn escrow_and_seed_ids_bind() {
+        let keys = UserKeyPair::generate();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let k = VaultKey::generate();
+        let denied = VaultError::Decrypt;
+
+        let e = seal_escrow_vault_key(&keys.public(), a, &k).unwrap();
+        assert_eq!(open_escrow_vault_key(&keys, b, &e).unwrap_err(), denied);
+        let c = seal_escrow_cak(&keys.public(), a, &k).unwrap();
+        assert_eq!(open_escrow_cak(&keys, b, &c).unwrap_err(), denied);
+        let s = seal_recovery_seed(&keys.public(), a, &RecoverySeed::generate()).unwrap();
+        assert_eq!(open_recovery_seed(&keys, b, &s).unwrap_err(), denied);
+    }
+
+    #[test]
+    fn the_wrong_recovery_key_fails() {
+        let right = RecoverySeed::generate().key_pair();
+        let wrong = RecoverySeed::generate().key_pair();
+        let v = Uuid::new_v4();
+        let k = VaultKey::generate();
+        let e = seal_escrow_vault_key(&right.public(), v, &k).unwrap();
+        assert_eq!(
+            open_escrow_vault_key(&wrong, v, &e).unwrap_err(),
+            VaultError::Decrypt
+        );
+        let c = seal_escrow_cak(&right.public(), v, &k).unwrap();
+        assert_eq!(
+            open_escrow_cak(&wrong, v, &c).unwrap_err(),
+            VaultError::Decrypt
+        );
+    }
+
+    #[test]
+    fn escrow_works_through_the_seed_key_pair() {
+        let seed = RecoverySeed::generate();
+        let v = Uuid::new_v4();
+        let k = VaultKey::generate();
+        let e = seal_escrow_vault_key(&seed.key_pair().public(), v, &k).unwrap();
+        let again = RecoverySeed::from_bytes(seed.as_bytes()).unwrap();
+        assert_eq!(
+            open_escrow_vault_key(&again.key_pair(), v, &e)
+                .unwrap()
+                .as_bytes(),
+            k.as_bytes()
         );
     }
 
