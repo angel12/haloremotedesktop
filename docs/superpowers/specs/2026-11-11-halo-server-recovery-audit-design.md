@@ -387,3 +387,15 @@ Run once before release, on a real server, a Mac and an iPhone:
 - **A full recovery:** as a second user on the iPhone, with one recoverable vault they own alone and one recovery-off vault shared by the Mac's user as Manager, choose "I lost my passphrase and Recovery Key…". On the Mac, approve after comparing fingerprints: the recoverable vault returns on the iPhone within a minute; the Mac then prompts to re-add the user to the other vault, and after Re-add it returns too. Both vaults rotate; the iPhone's History shows "Admin recovery gave *user* new keys".
 - **Audit:** the web admin's Audit page shows each step with the right actors; Verify chain passes; `docker logs` shows the same events as JSON lines; download the CSV.
 - **Stolen device:** Reset keys on a user from the web admin: their devices sign out at once and the next sign-in goes to the request flow.
+
+## 13. Changes made while planning and building R1–R4
+
+Plan R1 (keys and log):
+
+- **The seed's sealing ids are the holder's user id only,** not the recovery fingerprint as well; the client checks that an unsealed seed derives the server's recovery public keys, so a seed served for another key is refused.
+- **The break-glass code is 11 groups of 5 (55 characters),** in the Recovery Key's alphabet with its checksum.
+- **The `successor` and `key_reset` statements live in `vault-log`,** beside the entries whose keys they move, not in `core-vault`.
+- **`follow_successors` returns the pin unchanged, without checking the chain, when the pin is already the chain's last key;** otherwise it starts at the link whose old key is the pin, ignores earlier links, and checks every later link's continuity and signature (an empty chain or an unknown pin is `BadSuccession`).
+- **New log errors:** `BadSuccession` (a broken successor chain), `RecoveryNotOn`, `RecoveryKeyUnchanged`, `KeysUnchanged` and `ReservedId`.
+- **The nil user id is refused in the log itself:** an `add` of it, or a genesis naming it as creator, fails replay with `ReservedId`, so it can only ever mean the recovery signer.
+- **`recover` may give a member keys equal to another member's or to the recovery key;** its signer could choose any keys it controls anyway, so replay only requires keys different from the member's own.
