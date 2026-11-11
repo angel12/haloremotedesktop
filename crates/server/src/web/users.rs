@@ -18,6 +18,8 @@ use super::session::{AdminAuth, AdminPost, NoFields};
 use super::vaults::role_label;
 use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav};
 use crate::admin::{self, AdminError, DirectoryCandidate, Link, UserSummary, VaultDisposition};
+use crate::api::extract::ClientIp;
+use crate::audit::AuditActor;
 use crate::store::{DirectoryState, DisabledBy, User};
 use crate::AppState;
 use halo_server_api::AccountSource;
@@ -260,24 +262,26 @@ pub struct AddUser {
 pub async fn add(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<AddUser>,
 ) -> Response {
     let is_admin = form.admin.is_some_and(|v| !v.is_empty());
-    let flash = match admin::create_user(&state, form.username.trim(), is_admin).await {
-        Ok((user, link)) => Flash {
-            link: Some(LinkView::new(
-                &format!("Added {}.", user.username),
-                &user.username,
-                &link,
-            )),
-            ..Flash::default()
-        },
-        Err(err) => Flash {
-            error: Some(error_text(&err)),
-            form: vec![("username".into(), form.username)],
-            ..Flash::default()
-        },
-    };
+    let flash =
+        match admin::create_user(&state, &auth.actor(ip), form.username.trim(), is_admin).await {
+            Ok((user, link)) => Flash {
+                link: Some(LinkView::new(
+                    &format!("Added {}.", user.username),
+                    &user.username,
+                    &link,
+                )),
+                ..Flash::default()
+            },
+            Err(err) => Flash {
+                error: Some(error_text(&err)),
+                form: vec![("username".into(), form.username)],
+                ..Flash::default()
+            },
+        };
     redirect_with(&state, &flashes, &auth, USERS, flash)
 }
 
@@ -293,9 +297,11 @@ pub struct AddDirectoryUser {
 pub async fn add_directory(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<AddDirectoryUser>,
 ) -> Response {
-    let flash = match admin::add_directory_user(&state, form.username.trim()).await {
+    let flash = match admin::add_directory_user(&state, &auth.actor(ip), form.username.trim()).await
+    {
         Ok(user) => Flash::notice(format!(
             "Added {}. They sign in with their directory password.",
             user.username
@@ -329,6 +335,7 @@ pub async fn reissue(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
     Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
     let result = async {
@@ -337,7 +344,7 @@ pub async fn reissue(
             return Ok(Flash::error(NOT_YOURSELF));
         }
         let name = summary(&state, id).await?.user.username;
-        let link = admin::reissue_invite(&state, id).await?;
+        let link = admin::reissue_invite(&state, &auth.actor(ip), id).await?;
         Ok(Flash {
             link: Some(LinkView::new(
                 &format!("New invite for {name}."),
@@ -362,9 +369,14 @@ enum Action {
     ResetTotp,
 }
 
-async fn act(state: &AppState, me: Uuid, id: &str, action: Action) -> Result<Flash, AdminError> {
+async fn act(
+    state: &AppState,
+    actor: &AuditActor,
+    id: &str,
+    action: Action,
+) -> Result<Flash, AdminError> {
     let id = user_id(id)?;
-    if id == me
+    if Some(id) == actor.id
         && matches!(
             action,
             Action::Disable | Action::RemoveAdmin | Action::ResetTotp
@@ -375,27 +387,27 @@ async fn act(state: &AppState, me: Uuid, id: &str, action: Action) -> Result<Fla
     let name = summary(state, id).await?.user.username;
     let text = match action {
         Action::Disable => {
-            admin::set_disabled(state, id, true).await?;
+            admin::set_disabled(state, actor, id, true).await?;
             format!("Disabled {name}.")
         }
         Action::Enable => {
-            admin::set_disabled(state, id, false).await?;
+            admin::set_disabled(state, actor, id, false).await?;
             format!("Enabled {name}.")
         }
         Action::MakeAdmin => {
-            admin::set_admin(state, id, true).await?;
+            admin::set_admin(state, actor, id, true).await?;
             format!("{name} is now an admin.")
         }
         Action::RemoveAdmin => {
-            admin::set_admin(state, id, false).await?;
+            admin::set_admin(state, actor, id, false).await?;
             format!("{name} is no longer an admin.")
         }
         Action::ResetTotp => {
-            admin::reset_totp(state, id).await?;
+            admin::reset_totp(state, actor, id).await?;
             format!("Reset {name}'s authenticator. They set up a new one at their next sign-in.")
         }
         Action::SignOut => {
-            let n = admin::sign_out_all(state, id).await?;
+            let n = admin::sign_out_all(state, actor, id).await?;
             let devices = if n == 1 { "device" } else { "devices" };
             format!("Signed {name} out of {n} {devices}.")
         }
@@ -410,9 +422,10 @@ macro_rules! action_handler {
             State(state): State<AppState>,
             Extension(flashes): Extension<Flashes>,
             Path(id): Path<String>,
+            ClientIp(ip): ClientIp,
             AdminPost { auth, .. }: AdminPost<NoFields>,
         ) -> Response {
-            let result = act(&state, auth.user.id, &id, $action).await;
+            let result = act(&state, &auth.actor(ip), &id, $action).await;
             done(&state, &flashes, &auth, result)
         }
     };
@@ -584,6 +597,7 @@ pub async fn delete(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
     Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<DeleteForm>,
 ) -> Response {
     let disposition = match form.vaults.as_deref() {
@@ -602,7 +616,7 @@ pub async fn delete(
             (None, 0) => VaultDisposition::Keep,
             (None, _) => return Ok(None),
         };
-        admin::delete_user(&state, uid, disposition).await?;
+        admin::delete_user(&state, &auth.actor(ip), uid, disposition).await?;
         Ok::<_, AdminError>(Some(Flash::notice(format!(
             "Deleted {}.",
             summary.user.username

@@ -20,6 +20,7 @@ use halo_vault_log as vlog;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::backup::{self, BackupInfo};
 use crate::store::{self, Device, ServerSettings, User, VaultStats};
 use crate::{AppState, StoreError};
@@ -256,6 +257,12 @@ fn write_tx(conn: &mut Connection) -> Result<Transaction<'_>, AdminError> {
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
 
+/// Appends `event` in the caller's transaction.
+fn log(conn: &Connection, event: AuditEvent, now: i64) -> Result<(), AdminError> {
+    store::audit::append(conn, &event, now)?;
+    Ok(())
+}
+
 fn require_user(conn: &Connection, user_id: Uuid) -> Result<User, AdminError> {
     store::get_user(conn, user_id)?.ok_or(AdminError::NoSuchUser)
 }
@@ -287,30 +294,45 @@ fn new_invite(
 /// Adds a user (no password or TOTP yet) and returns their 7-day invite link.
 pub async fn create_user(
     state: &AppState,
+    actor: &AuditActor,
     username: &str,
     is_admin: bool,
 ) -> Result<(User, Link), AdminError> {
-    let (username, now, url) = (
+    let (username, now, url, actor) = (
         username.to_string(),
         state.now(),
         state.public_url().to_string(),
+        actor.clone(),
     );
-    db(state, move |conn| {
+    let made = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = store::create_user(&tx, &username, is_admin, now)?;
         let link = new_invite(&tx, user.id, &url, now)?;
+        let created = AuditEvent::new(actor.clone(), audit::admin::USER_CREATED)
+            .target_user(user.id, user.username.clone())
+            .detail("is_admin", is_admin);
+        log(&tx, created, now)?;
+        let invited = AuditEvent::new(actor, audit::admin::USER_INVITE_ISSUED)
+            .target_user(user.id, user.username.clone());
+        log(&tx, invited, now)?;
         tx.commit()?;
         tracing::info!(user = %user.username, "user created");
         Ok((user, link))
     })
-    .await
+    .await?;
+    state.audit_written();
+    Ok(made)
 }
 
 /// Clears the user's password and TOTP, signs out all their devices and
 /// admin sessions, and replaces any invite with a fresh one. Refused for the
 /// last enabled admin.
-pub async fn reissue_invite(state: &AppState, user_id: Uuid) -> Result<Link, AdminError> {
-    let (now, url) = (state.now(), state.public_url().to_string());
+pub async fn reissue_invite(
+    state: &AppState,
+    actor: &AuditActor,
+    user_id: Uuid,
+) -> Result<Link, AdminError> {
+    let (now, url, actor) = (state.now(), state.public_url().to_string(), actor.clone());
     let link = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
@@ -324,10 +346,15 @@ pub async fn reissue_invite(state: &AppState, user_id: Uuid) -> Result<Link, Adm
         store::delete_admin_sessions_for(&tx, user_id)?;
         store::delete_invites_for(&tx, user_id)?;
         let link = new_invite(&tx, user_id, &url, now)?;
+        let event = AuditEvent::new(actor, audit::admin::USER_INVITE_ISSUED)
+            .target_user(user_id, user.username)
+            .detail("reissued", true);
+        log(&tx, event, now)?;
         tx.commit()?;
         Ok(link)
     })
     .await?;
+    state.audit_written();
     state.user_signed_out(user_id, SignOutReason::Deleted);
     Ok(link)
 }
@@ -336,10 +363,11 @@ pub async fn reissue_invite(state: &AppState, user_id: Uuid) -> Result<Link, Adm
 /// sessions (its tokens stop working at once); the last admin can't be disabled.
 pub async fn set_disabled(
     state: &AppState,
+    actor: &AuditActor,
     user_id: Uuid,
     disabled: bool,
 ) -> Result<(), AdminError> {
-    let now = state.now();
+    let (now, actor) = (state.now(), actor.clone());
     let rules = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
@@ -352,10 +380,18 @@ pub async fn set_disabled(
         }
         // Only enabled users are offered pending grants.
         let rules = crate::rules::recompute_all(&tx, now)?;
+        let name = if disabled {
+            audit::admin::USER_DISABLED
+        } else {
+            audit::admin::USER_ENABLED
+        };
+        let event = AuditEvent::new(actor, name).target_user(user_id, user.username);
+        log(&tx, event, now)?;
         tx.commit()?;
         Ok::<_, AdminError>(rules)
     })
     .await?;
+    state.audit_written();
     rules.announce(state);
     if disabled {
         state.user_signed_out(user_id, SignOutReason::Disabled);
@@ -367,7 +403,13 @@ pub async fn set_disabled(
 /// is one because of the directory's admin group ([`AdminError::DirectoryAdmin`]). Either way the
 /// flag is now set by hand: a directory user's `admin_from_directory` is
 /// cleared, so the directory's admin group no longer decides it.
-pub async fn set_admin(state: &AppState, user_id: Uuid, is_admin: bool) -> Result<(), AdminError> {
+pub async fn set_admin(
+    state: &AppState,
+    actor: &AuditActor,
+    user_id: Uuid,
+    is_admin: bool,
+) -> Result<(), AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
     db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
@@ -379,23 +421,44 @@ pub async fn set_admin(state: &AppState, user_id: Uuid, is_admin: bool) -> Resul
             store::delete_admin_sessions_for(&tx, user_id)?;
         }
         store::set_admin(&tx, user_id, is_admin)?;
+        let name = if is_admin {
+            audit::admin::USER_ADMIN_GRANTED
+        } else {
+            audit::admin::USER_ADMIN_REVOKED
+        };
+        log(
+            &tx,
+            AuditEvent::new(actor, name).target_user(user_id, user.username),
+            now,
+        )?;
         tx.commit()?;
         Ok(())
     })
-    .await
+    .await?;
+    state.audit_written();
+    Ok(())
 }
 
 /// Revokes all of the user's devices. Returns how many were live.
-pub async fn sign_out_all(state: &AppState, user_id: Uuid) -> Result<usize, AdminError> {
-    let now = state.now();
+pub async fn sign_out_all(
+    state: &AppState,
+    actor: &AuditActor,
+    user_id: Uuid,
+) -> Result<usize, AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
     let devices = db(state, move |conn| {
         let tx = write_tx(conn)?;
-        require_user(&tx, user_id)?;
+        let user = require_user(&tx, user_id)?;
         let devices = store::revoke_user_devices(&tx, user_id, now)?;
+        let event = AuditEvent::new(actor, audit::admin::USER_DEVICES_SIGNED_OUT)
+            .target_user(user_id, user.username)
+            .detail("devices", devices.len());
+        log(&tx, event, now)?;
         tx.commit()?;
         Ok::<_, AdminError>(devices)
     })
     .await?;
+    state.audit_written();
     state.user_signed_out(user_id, SignOutReason::Revoked);
     Ok(devices.len())
 }
@@ -403,8 +466,12 @@ pub async fn sign_out_all(state: &AppState, user_id: Uuid) -> Result<usize, Admi
 /// Forgets a directory user's authenticator and signs out their devices and
 /// admin sessions; they enrol a new one at their next sign-in. Refused for a
 /// local user (re-issue their invite instead).
-pub async fn reset_totp(state: &AppState, user_id: Uuid) -> Result<(), AdminError> {
-    let now = state.now();
+pub async fn reset_totp(
+    state: &AppState,
+    actor: &AuditActor,
+    user_id: Uuid,
+) -> Result<(), AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
     db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
@@ -414,11 +481,15 @@ pub async fn reset_totp(state: &AppState, user_id: Uuid) -> Result<(), AdminErro
         store::clear_totp(&tx, user_id)?;
         store::revoke_user_devices(&tx, user_id, now)?;
         store::delete_admin_sessions_for(&tx, user_id)?;
+        let event = AuditEvent::new(actor, audit::admin::USER_TOTP_RESET)
+            .target_user(user_id, user.username.clone());
+        log(&tx, event, now)?;
         tx.commit()?;
         tracing::info!(user = %user.username, "directory user's authenticator reset");
         Ok(())
     })
     .await?;
+    state.audit_written();
     state.user_signed_out(user_id, SignOutReason::Revoked);
     Ok(())
 }
@@ -498,7 +569,11 @@ pub async fn search_directory_users(
 /// directory id, with their groups cached. Needs provisioning "Only users an
 /// admin added"; refuses a username that is taken, a user outside the
 /// required group and one the directory has disabled.
-pub async fn add_directory_user(state: &AppState, username: &str) -> Result<User, AdminError> {
+pub async fn add_directory_user(
+    state: &AppState,
+    actor: &AuditActor,
+    username: &str,
+) -> Result<User, AdminError> {
     let directory = directory_for_adding(state)?;
     let found = directory
         .find_by_username(username)
@@ -515,8 +590,8 @@ pub async fn add_directory_user(state: &AppState, username: &str) -> Result<User
             "that account is disabled in the directory".into(),
         ));
     }
-    let now = state.now();
-    db(state, move |conn| {
+    let (now, actor) = (state.now(), actor.clone());
+    let user = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = store::create_directory_user(
             &tx,
@@ -526,11 +601,17 @@ pub async fn add_directory_user(state: &AppState, username: &str) -> Result<User
             now,
         )?;
         store::put_user_groups(&tx, user.id, &found.groups)?;
+        let event = AuditEvent::new(actor, audit::admin::USER_CREATED)
+            .target_user(user.id, user.username.clone())
+            .detail("source", "directory");
+        log(&tx, event, now)?;
         tx.commit()?;
         tracing::info!(user = %user.username, "directory user added");
         Ok(user)
     })
-    .await
+    .await?;
+    state.audit_written();
+    Ok(user)
 }
 
 /// Removes `user_id` from the vault as an administrator: they lose access at
@@ -542,6 +623,7 @@ pub async fn add_directory_user(state: &AppState, username: &str) -> Result<User
 /// remain, to be told. Run in a transaction.
 fn remove_in_tx(
     conn: &Connection,
+    actor: &AuditActor,
     vault_id: Uuid,
     user_id: Uuid,
     now: i64,
@@ -569,6 +651,13 @@ fn remove_in_tx(
     store::add_exclusion(conn, vault_id, user_id, now)?;
     store::delete_overlays(conn, vault_id, user_id)?;
     store::set_rotation_due(conn, vault_id, now)?;
+    let name = store::get_user(conn, user_id)?
+        .map(|u| u.username)
+        .unwrap_or_default();
+    let event = AuditEvent::new(actor.clone(), audit::admin::MEMBER_REMOVED_BY_ADMIN)
+        .target_user(user_id, name)
+        .vault(vault_id);
+    log(conn, event, now)?;
     Ok(others.iter().map(|m| m.user_id).collect())
 }
 
@@ -576,21 +665,23 @@ fn remove_in_tx(
 /// streams get `vault_gone` and the others `members_changed`.
 pub async fn remove_member(
     state: &AppState,
+    actor: &AuditActor,
     vault_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AdminError> {
-    let now = state.now();
+    let (now, actor) = (state.now(), actor.clone());
     let remaining = db(state, move |conn| {
         let tx = write_tx(conn)?;
         store::get_vault(&tx, vault_id)?
             .filter(|v| v.deleted_at.is_none())
             .ok_or(AdminError::NoSuchVault)?;
-        let remaining = remove_in_tx(&tx, vault_id, user_id, now)?;
+        let remaining = remove_in_tx(&tx, &actor, vault_id, user_id, now)?;
         tx.commit()?;
         tracing::info!(vault = %vault_id, %user_id, "member removed by an admin");
         Ok(remaining)
     })
     .await?;
+    state.audit_written();
     state.vault_gone(vault_id, &[user_id]);
     state.members_changed(vault_id, &remaining);
     Ok(())
@@ -602,10 +693,11 @@ pub async fn remove_member(
 /// deleted or kept as `vaults` says.
 pub async fn delete_user(
     state: &AppState,
+    actor: &AuditActor,
     user_id: Uuid,
     vaults: VaultDisposition,
 ) -> Result<(), AdminError> {
-    let now = state.now();
+    let (now, actor) = (state.now(), actor.clone());
     let (gone, removed, rules) = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
@@ -618,21 +710,37 @@ pub async fn delete_user(
                 .filter(|member| *member != user_id)
                 .count();
             if others > 0 {
-                let remaining = remove_in_tx(&tx, vault.id, user_id, now)?;
+                let remaining = remove_in_tx(&tx, &actor, vault.id, user_id, now)?;
                 removed.push((vault.id, remaining));
             } else if vaults == VaultDisposition::Delete {
                 if let Some(members) = store::delete_vault(&tx, vault.id, now)? {
+                    let event =
+                        AuditEvent::new(actor.clone(), audit::admin::VAULT_DELETED_BY_ADMIN)
+                            .target_vault(vault.id)
+                            .detail("reason", "owner_deleted");
+                    log(&tx, event, now)?;
                     gone.push((vault.id, members));
                 }
             }
         }
         store::delete_user(&tx, user_id)?;
         let rules = crate::rules::recompute_all(&tx, now)?;
+        let event = AuditEvent::new(actor, audit::admin::USER_DELETED)
+            .target_user(user_id, user.username.clone())
+            .detail(
+                "vaults",
+                match vaults {
+                    VaultDisposition::Delete => "delete",
+                    VaultDisposition::Keep => "keep",
+                },
+            );
+        log(&tx, event, now)?;
         tx.commit()?;
         tracing::info!(user = %user.username, ?vaults, "user deleted");
         Ok::<_, AdminError>((gone, removed, rules))
     })
     .await?;
+    state.audit_written();
     rules.announce(state);
     state.user_signed_out(user_id, SignOutReason::Deleted);
     for (vault, members) in gone {
@@ -697,14 +805,26 @@ pub async fn list_devices(state: &AppState) -> Result<Vec<DeviceSummary>, AdminE
 }
 
 /// Revokes one device and closes its stream.
-pub async fn revoke_device(state: &AppState, device_id: Uuid) -> Result<(), AdminError> {
-    let now = state.now();
+pub async fn revoke_device(
+    state: &AppState,
+    actor: &AuditActor,
+    device_id: Uuid,
+) -> Result<(), AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
     db(state, move |conn| {
-        store::get_device(conn, device_id)?.ok_or(AdminError::NoSuchDevice)?;
-        store::revoke_device(conn, device_id, now)?;
+        let tx = write_tx(conn)?;
+        let device = store::get_device(&tx, device_id)?.ok_or(AdminError::NoSuchDevice)?;
+        store::revoke_device(&tx, device_id, now)?;
+        let event = AuditEvent::new(actor, audit::auth::DEVICE_REVOKED)
+            .target_device(device_id, Some(device.name))
+            .detail("by", "admin")
+            .detail("user_id", device.user_id.to_string());
+        log(&tx, event, now)?;
+        tx.commit()?;
         Ok(())
     })
     .await?;
+    state.audit_written();
     state.device_signed_out(device_id, SignOutReason::Revoked);
     Ok(())
 }
@@ -910,15 +1030,23 @@ pub async fn user_detail(state: &AppState, user_id: Uuid) -> Result<UserDetail, 
 }
 
 /// Deletes a vault (members get `vault_gone`).
-pub async fn delete_vault(state: &AppState, vault_id: Uuid) -> Result<(), AdminError> {
-    let now = state.now();
+pub async fn delete_vault(
+    state: &AppState,
+    actor: &AuditActor,
+    vault_id: Uuid,
+) -> Result<(), AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
     let members = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let members = store::delete_vault(&tx, vault_id, now)?.ok_or(AdminError::NoSuchVault)?;
+        let event =
+            AuditEvent::new(actor, audit::admin::VAULT_DELETED_BY_ADMIN).target_vault(vault_id);
+        log(&tx, event, now)?;
         tx.commit()?;
         Ok(members)
     })
     .await?;
+    state.audit_written();
     state.vault_gone(vault_id, &members);
     Ok(())
 }
@@ -929,8 +1057,61 @@ pub async fn get_settings(state: &AppState) -> Result<ServerSettings, AdminError
 
 /// Validates and stores the session settings. New values apply to the next
 /// token issued.
-pub async fn set_settings(state: &AppState, settings: ServerSettings) -> Result<(), AdminError> {
-    db(state, move |conn| Ok(store::set_settings(conn, &settings)?)).await
+pub async fn set_settings(
+    state: &AppState,
+    actor: &AuditActor,
+    settings: ServerSettings,
+) -> Result<(), AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
+    let wrote = db(state, move |conn| {
+        let tx = write_tx(conn)?;
+        let old = store::get_settings(&tx)?;
+        store::set_settings(&tx, &settings)?;
+        let changes = store::settings_changes(&old, &settings);
+        let wrote = !changes.is_empty();
+        if wrote {
+            let event =
+                AuditEvent::new(actor, audit::admin::SETTINGS_CHANGED).detail("changes", changes);
+            log(&tx, event, now)?;
+        }
+        tx.commit()?;
+        Ok(wrote)
+    })
+    .await?;
+    if wrote {
+        state.audit_written();
+    }
+    Ok(())
+}
+
+/// Stores the directory settings as given (the caller validated them) and
+/// audits what changed; the bind password only as `"changed"`. Nothing is
+/// written when nothing changed.
+pub async fn put_ldap_settings(
+    state: &AppState,
+    actor: &AuditActor,
+    settings: halo_server_ldap::LdapSettings,
+) -> Result<(), AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
+    let wrote = db(state, move |conn| {
+        let tx = write_tx(conn)?;
+        let old = store::get_ldap_settings(&tx)?;
+        store::put_ldap_settings(&tx, &settings)?;
+        let changes = store::ldap_settings_changes(old.as_ref(), &settings);
+        let wrote = !changes.is_empty();
+        if wrote {
+            let event =
+                AuditEvent::new(actor, audit::admin::SETTINGS_CHANGED).detail("changes", changes);
+            log(&tx, event, now)?;
+        }
+        tx.commit()?;
+        Ok(wrote)
+    })
+    .await?;
+    if wrote {
+        state.audit_written();
+    }
+    Ok(())
 }
 
 /// While no admin exists: a fresh single-use setup link (replacing earlier
@@ -960,6 +1141,7 @@ pub async fn ensure_setup_link(state: &AppState) -> Result<Option<Link>, AdminEr
 /// [`RESET_LINK_TTL_SECS`]). Works from the CLI while the server runs.
 pub fn reset_admin_link_blocking(
     conn: &mut Connection,
+    actor: &AuditActor,
     public_url: &str,
     username: &str,
     now: i64,
@@ -972,6 +1154,9 @@ pub fn reset_admin_link_blocking(
     let token = new_token();
     let expires_at = now + RESET_LINK_TTL_SECS;
     store::create_setup_token(&tx, &token.hash, Some(user.id), Some(expires_at))?;
+    let event = AuditEvent::new(actor.clone(), audit::server::SERVER_RESET_ADMIN)
+        .target_user(user.id, user.username.clone());
+    log(&tx, event, now)?;
     tx.commit()?;
     Ok(Link {
         url: setup_url(public_url, &token.token),
@@ -980,16 +1165,23 @@ pub fn reset_admin_link_blocking(
 }
 
 /// [`reset_admin_link_blocking`] on the blocking pool.
-pub async fn reset_admin_link(state: &AppState, username: &str) -> Result<Link, AdminError> {
-    let (url, username, now) = (
+pub async fn reset_admin_link(
+    state: &AppState,
+    actor: &AuditActor,
+    username: &str,
+) -> Result<Link, AdminError> {
+    let (url, username, now, actor) = (
         state.public_url().to_string(),
         username.to_string(),
         state.now(),
+        actor.clone(),
     );
-    db(state, move |conn| {
-        reset_admin_link_blocking(conn, &url, &username, now)
+    let link = db(state, move |conn| {
+        reset_admin_link_blocking(conn, &actor, &url, &username, now)
     })
-    .await
+    .await?;
+    state.audit_written();
+    Ok(link)
 }
 
 fn setup_target(conn: &Connection, token: &str, now: i64) -> Result<SetupTarget, AdminError> {
@@ -1141,7 +1333,12 @@ pub async fn complete_invite(
 
 /// "Back up now": writes a backup into `<data>/backups` and prunes to
 /// `backup_keep`, like the nightly run.
-pub async fn backup_now(state: &AppState) -> Result<BackupInfo, AdminError> {
+pub async fn backup_now(state: &AppState, actor: &AuditActor) -> Result<BackupInfo, AdminError> {
+    audit::record(
+        state,
+        AuditEvent::new(actor.clone(), audit::admin::BACKUP_REQUESTED),
+    )
+    .await?;
     let (db, dir, now, keep) = (
         state.db().clone(),
         state.data_dir().backups_dir(),

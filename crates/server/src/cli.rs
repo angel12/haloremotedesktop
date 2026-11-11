@@ -141,7 +141,13 @@ pub async fn run(invocation: Invocation) -> Result<(), ServeError> {
             let now = crate::Clock::now(&crate::SystemClock);
             let link = db
                 .run(move |conn| {
-                    admin::reset_admin_link_blocking(conn, &config.public_url, &username, now)
+                    admin::reset_admin_link_blocking(
+                        conn,
+                        &crate::audit::AuditActor::cli(),
+                        &config.public_url,
+                        &username,
+                        now,
+                    )
                 })
                 .await?;
             println!(

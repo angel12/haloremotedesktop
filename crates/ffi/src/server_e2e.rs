@@ -119,8 +119,12 @@ fn a_revoked_device_is_signed_out_its_vaults_lock_and_edits_wait() {
     eventually("synced", || name_of(&t.core_b, &folder).is_some());
     // The phone edits while the server is about to revoke it.
     let device = Uuid::parse_str(&t.b.info().device_id).unwrap();
-    t.h.admin(halo_server::admin::revoke_device(&t.h.server.state, device))
-        .unwrap();
+    t.h.admin(halo_server::admin::revoke_device(
+        &t.h.server.state,
+        &halo_server::audit::AuditActor::system(),
+        device,
+    ))
+    .unwrap();
     eventually("signed out", || t.b.status() == ServerStatus::SignedOut);
     assert_eq!(t.core_b.state(), VaultState::Locked);
     assert!(*t.phone.listener.status.lock().unwrap() > 0);
@@ -197,8 +201,12 @@ fn rotated_refresh_tokens_are_saved_before_use_and_survive_a_relaunch() {
 fn a_deleted_vault_is_reported_gone() {
     let t = two_devices();
     let vault = Uuid::parse_str(&t.entry_a.id).unwrap();
-    t.h.admin(halo_server::admin::delete_vault(&t.h.server.state, vault))
-        .unwrap();
+    t.h.admin(halo_server::admin::delete_vault(
+        &t.h.server.state,
+        &halo_server::audit::AuditActor::system(),
+        vault,
+    ))
+    .unwrap();
     eventually("gone on both", || {
         t.mac.listener.gone.lock().unwrap().as_slice() == [t.entry_a.id.clone()]
             && t.phone.listener.gone.lock().unwrap().as_slice() == [t.entry_b.id.clone()]

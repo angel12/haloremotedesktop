@@ -12,6 +12,7 @@ use super::format::when;
 use super::session::{AdminAuth, AdminPost, NoFields};
 use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav};
 use crate::admin::{self, AdminError, DeviceSummary};
+use crate::api::extract::ClientIp;
 use crate::AppState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,11 +75,12 @@ pub async fn revoke(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
     Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
     let result = async {
         let id = Uuid::parse_str(&id).map_err(|_| AdminError::NoSuchDevice)?;
-        admin::revoke_device(&state, id).await
+        admin::revoke_device(&state, &auth.actor(ip), id).await
     }
     .await;
     let flash = match result {

@@ -153,9 +153,13 @@ async fn a_revoked_device_is_signed_out() {
     let ada = server.add_user("ada", "password-1").await;
     let resp = sign_in(&server, &ada).await;
     let session = Session::signed_in(client(&server), &resp, Arc::new(Sink::default()));
-    halo_server::admin::revoke_device(&server.state, resp.device_id)
-        .await
-        .unwrap();
+    halo_server::admin::revoke_device(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        resp.device_id,
+    )
+    .await
+    .unwrap();
     let err = session
         .call(|access| {
             let api = client(&server);

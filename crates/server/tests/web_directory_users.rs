@@ -552,9 +552,14 @@ async fn a_directory_admin_cant_be_demoted_until_made_admin_by_hand() {
         .await;
     page.assert_contains("remove them from that group to remove admin");
     assert!(w.user("dana").await.is_admin);
-    assert!(admin::set_admin(&w.server.state, dana.id, false)
-        .await
-        .is_err());
+    assert!(admin::set_admin(
+        &w.server.state,
+        &halo_server::audit::AuditActor::system(),
+        dana.id,
+        false
+    )
+    .await
+    .is_err());
 
     // By hand: the directory stops managing it.
     w.submit(&format!("/admin/users/{}/make-admin", dana.id), &[])

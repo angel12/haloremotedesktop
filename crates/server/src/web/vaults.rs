@@ -16,6 +16,7 @@ use super::rules::RuleView;
 use super::session::{AdminAuth, AdminPost, NoFields};
 use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav};
 use crate::admin::{self, AdminError, MemberDetail, ScopeView, VaultDetail};
+use crate::api::extract::ClientIp;
 use crate::store::VaultStats;
 use crate::AppState;
 use halo_server_api::Role;
@@ -83,6 +84,7 @@ pub async fn delete(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
     Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<DeleteVault>,
 ) -> Response {
     let flash = match Uuid::parse_str(&id) {
@@ -92,7 +94,7 @@ pub async fn delete(
             if form.confirm.trim().to_ascii_lowercase() != short {
                 Flash::error(format!("Type the vault's id, {short}, to delete it."))
             } else {
-                match admin::delete_vault(&state, id).await {
+                match admin::delete_vault(&state, &auth.actor(ip), id).await {
                     Ok(()) => Flash::notice(format!("Deleted vault {short}.")),
                     Err(err) => Flash::error(error_text(&err)),
                 }
@@ -205,6 +207,7 @@ pub async fn remove_member(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
     Path((id, user)): Path<(String, String)>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
     let (Ok(vault), Ok(user_id)) = (Uuid::parse_str(&id), Uuid::parse_str(&user)) else {
@@ -216,7 +219,7 @@ pub async fn remove_member(
         .ok()
         .and_then(|v| v.members.into_iter().find(|m| m.user_id == user_id))
         .and_then(|m| m.username);
-    let flash = match admin::remove_member(&state, vault, user_id).await {
+    let flash = match admin::remove_member(&state, &auth.actor(ip), vault, user_id).await {
         Ok(()) => Flash::notice(format!(
             "Removed {} from vault {}. A key rotation is now due.",
             name.unwrap_or_default(),

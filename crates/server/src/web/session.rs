@@ -211,6 +211,13 @@ pub struct AdminAuth {
     hash: TokenHash,
 }
 
+impl AdminAuth {
+    /// This admin as the actor of an audit event.
+    pub fn actor(&self, ip: std::net::IpAddr) -> crate::audit::AuditActor {
+        crate::audit::AuditActor::admin(self.user.id, self.user.username.clone(), Some(ip))
+    }
+}
+
 impl std::fmt::Debug for AdminAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdminAuth")

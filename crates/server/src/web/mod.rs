@@ -128,6 +128,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/ldap/preset", post(ldap::preset))
         .route("/admin/ldap/sync", post(ldap::sync_now))
         .route("/admin/ldap/sync/apply", post(ldap::sync_apply))
+        .route("/admin/ldap/sync/keep", post(ldap::sync_keep))
         .route("/admin/settings", get(settings::page))
         .route("/admin/settings/sessions", post(settings::save_sessions))
         .route("/admin/settings/backup", post(settings::backup_now))

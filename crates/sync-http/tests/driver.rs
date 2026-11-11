@@ -126,9 +126,13 @@ async fn a_revoked_device_stops_with_signed_out() {
     let sa = start(mac.clone(), &oa);
     sa.add_vault(vault, a.clone());
     eventually("ready", || sa.state() == SyncState::Synced).await;
-    halo_server::admin::revoke_device(&server.state, resp.device_id)
-        .await
-        .unwrap();
+    halo_server::admin::revoke_device(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        resp.device_id,
+    )
+    .await
+    .unwrap();
     eventually("signed out", || sa.state() == SyncState::SignedOut).await;
     assert_eq!(sa.halted(), Some(SyncState::SignedOut));
     assert!(mac.is_signed_out().await);
@@ -169,9 +173,13 @@ async fn a_deleted_vault_is_reported_gone_once() {
     let engine: Arc<dyn Engine> = Arc::new(FakeEngine::default());
     sa.add_vault(vault, engine);
     eventually("ready", || sa.state() == SyncState::Synced).await;
-    halo_server::admin::delete_vault(&server.state, vault)
-        .await
-        .unwrap();
+    halo_server::admin::delete_vault(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        vault,
+    )
+    .await
+    .unwrap();
     eventually("gone", || !oa.gone.lock().unwrap().is_empty()).await;
     sa.sync_now(Some(vault));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;

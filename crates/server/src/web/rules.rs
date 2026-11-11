@@ -15,6 +15,7 @@ use super::session::{AdminAuth, AdminPost, NoFields};
 use super::vaults::role_label;
 use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav};
 use crate::admin::{self, AdminError, RuleDetail};
+use crate::api::extract::ClientIp;
 use crate::{rules, AppState};
 
 const RULES: &str = "/admin/rules";
@@ -101,17 +102,20 @@ pub async fn delete(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
     Path((vault, rule)): Path<(String, String)>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
     let flash = match (Uuid::parse_str(&vault), Uuid::parse_str(&rule)) {
-        (Ok(vault), Ok(rule)) => match rules::admin_delete_rule(&state, vault, rule).await {
-            Ok(true) => Flash::notice(format!(
-                "Deleted the rule in vault {}. A Manager's app removes it for good.",
-                short_id(vault)
-            )),
-            Ok(false) => Flash::error("There is no such rule, or it was already deleted."),
-            Err(err) => Flash::error(error_text(&AdminError::Store(err))),
-        },
+        (Ok(vault), Ok(rule)) => {
+            match rules::admin_delete_rule(&state, &auth.actor(ip), vault, rule).await {
+                Ok(true) => Flash::notice(format!(
+                    "Deleted the rule in vault {}. A Manager's app removes it for good.",
+                    short_id(vault)
+                )),
+                Ok(false) => Flash::error("There is no such rule, or it was already deleted."),
+                Err(err) => Flash::error(error_text(&AdminError::Store(err))),
+            }
+        }
         _ => Flash::error("There is no such rule, or it was already deleted."),
     };
     redirect_with(&state, &flashes, &auth, RULES, flash)

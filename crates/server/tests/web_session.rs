@@ -433,9 +433,13 @@ async fn reset_admin_link_replaces_password_and_totp() {
     let mut old_session = Browser::new(&server);
     old_session.sign_in(&server, &root).await;
 
-    let link = admin::reset_admin_link(&server.state, "root")
-        .await
-        .unwrap();
+    let link = admin::reset_admin_link(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        "root",
+    )
+    .await
+    .unwrap();
     let mut browser = Browser::new(&server);
     let page = browser.get(&path_of(&link.url)).await;
     page.assert_status(200)

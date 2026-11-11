@@ -35,9 +35,14 @@ async fn new_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
 #[tokio::test]
 async fn invite_flow_creates_a_user_who_can_sign_in() {
     let server = TestServer::start_with_config(URL).await;
-    let (user, link) = admin::create_user(&server.state, "newbie", false)
-        .await
-        .unwrap();
+    let (user, link) = admin::create_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        "newbie",
+        false,
+    )
+    .await
+    .unwrap();
     assert!(!user.has_password && !user.is_admin);
     assert!(link.url.starts_with("https://halo.example.com/invite/"));
     assert_eq!(link.expires_at, Some(server.state.now() + INVITE_TTL_SECS));
@@ -124,9 +129,14 @@ async fn invite_flow_creates_a_user_who_can_sign_in() {
 #[tokio::test]
 async fn invites_expire_after_seven_days() {
     let server = TestServer::start().await;
-    let (_, link) = admin::create_user(&server.state, "late", false)
-        .await
-        .unwrap();
+    let (_, link) = admin::create_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        "late",
+        false,
+    )
+    .await
+    .unwrap();
     server.clock.advance(INVITE_TTL_SECS);
     let secret = TotpSecret::generate();
     let result = admin::complete_invite(
@@ -139,7 +149,13 @@ async fn invites_expire_after_seven_days() {
     .await;
     assert!(matches!(result, Err(AdminError::InvalidLink)));
     assert!(matches!(
-        admin::create_user(&server.state, "LATE", false).await,
+        admin::create_user(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            "LATE",
+            false
+        )
+        .await,
         Err(AdminError::Store(StoreError::UsernameTaken))
     ));
 }
@@ -149,7 +165,13 @@ async fn reissuing_an_invite_clears_credentials_and_signs_out() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let session = sign_in(&server, &ada).await;
-    let link = admin::reissue_invite(&server.state, ada.id).await.unwrap();
+    let link = admin::reissue_invite(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+    )
+    .await
+    .unwrap();
     let resp = client()
         .post(server.api("/auth/refresh"))
         .json(&serde_json::json!({ "refresh": session.refresh }))
@@ -169,7 +191,12 @@ async fn reissuing_an_invite_clears_credentials_and_signs_out() {
         .unwrap();
     assert!(!user.has_password && !user.has_totp);
     assert!(matches!(
-        admin::reissue_invite(&server.state, Uuid::new_v4()).await,
+        admin::reissue_invite(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            Uuid::new_v4()
+        )
+        .await,
         Err(AdminError::NoSuchUser)
     ));
 }
@@ -180,18 +207,54 @@ async fn the_last_admin_is_protected() {
     let root = server.add_admin("root", "password-1").await;
     let ada = server.add_user("ada", "password-2").await;
     for result in [
-        admin::set_admin(&server.state, root.id, false).await,
-        admin::set_disabled(&server.state, root.id, true).await,
-        admin::delete_user(&server.state, root.id, VaultDisposition::Keep).await,
+        admin::set_admin(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            root.id,
+            false,
+        )
+        .await,
+        admin::set_disabled(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            root.id,
+            true,
+        )
+        .await,
+        admin::delete_user(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            root.id,
+            VaultDisposition::Keep,
+        )
+        .await,
     ] {
         assert!(matches!(result, Err(AdminError::LastAdmin)), "{result:?}");
     }
-    admin::set_admin(&server.state, ada.id, true).await.unwrap();
-    admin::set_admin(&server.state, root.id, false)
-        .await
-        .unwrap();
+    admin::set_admin(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        true,
+    )
+    .await
+    .unwrap();
+    admin::set_admin(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        root.id,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
-        admin::set_admin(&server.state, ada.id, false).await,
+        admin::set_admin(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            ada.id,
+            false
+        )
+        .await,
         Err(AdminError::LastAdmin)
     ));
     let users = admin::list_users(&server.state).await.unwrap();
@@ -207,21 +270,49 @@ async fn disabled_admins_dont_count_as_the_last_admin() {
     let server = TestServer::start().await;
     let root = server.add_admin("root", "password-1").await;
     let spare = server.add_admin("spare", "password-2").await;
-    admin::set_disabled(&server.state, spare.id, true)
-        .await
-        .unwrap();
+    admin::set_disabled(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        spare.id,
+        true,
+    )
+    .await
+    .unwrap();
     // root is the only admin who can sign in.
     for result in [
-        admin::set_admin(&server.state, root.id, false).await,
-        admin::set_disabled(&server.state, root.id, true).await,
-        admin::delete_user(&server.state, root.id, VaultDisposition::Keep).await,
+        admin::set_admin(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            root.id,
+            false,
+        )
+        .await,
+        admin::set_disabled(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            root.id,
+            true,
+        )
+        .await,
+        admin::delete_user(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            root.id,
+            VaultDisposition::Keep,
+        )
+        .await,
     ] {
         assert!(matches!(result, Err(AdminError::LastAdmin)), "{result:?}");
     }
     // The disabled one can go.
-    admin::delete_user(&server.state, spare.id, VaultDisposition::Keep)
-        .await
-        .unwrap();
+    admin::delete_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        spare.id,
+        VaultDisposition::Keep,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -236,9 +327,13 @@ async fn reset_admin_re_enables_and_signs_out_the_old_devices() {
         .db()
         .run_blocking(|conn| halo_server::store::set_disabled(conn, root.id, true))
         .unwrap();
-    let link = admin::reset_admin_link(&server.state, "root")
-        .await
-        .unwrap();
+    let link = admin::reset_admin_link(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        "root",
+    )
+    .await
+    .unwrap();
     let secret = TotpSecret::generate();
     let enrolment = code(&server, &secret);
     let user = admin::complete_setup(
@@ -296,12 +391,21 @@ async fn a_reset_link_stops_working_if_the_user_is_demoted() {
     let server = TestServer::start().await;
     server.add_admin("root", "password-1").await;
     let other = server.add_admin("other", "password-2").await;
-    let link = admin::reset_admin_link(&server.state, "other")
-        .await
-        .unwrap();
-    admin::set_admin(&server.state, other.id, false)
-        .await
-        .unwrap();
+    let link = admin::reset_admin_link(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        "other",
+    )
+    .await
+    .unwrap();
+    admin::set_admin(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        other.id,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         admin::check_setup_token(&server.state, token_of(&link.url)).await,
         Err(AdminError::InvalidLink)
@@ -315,9 +419,14 @@ async fn disabling_and_deleting_sign_out_open_streams() {
     let ada = server.add_user("ada", "password-2").await;
     let session = sign_in(&server, &ada).await;
     let mut stream = open_stream(&server, &session).await;
-    admin::set_disabled(&server.state, ada.id, true)
-        .await
-        .unwrap();
+    admin::set_disabled(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         next_event(&mut stream).await,
         Some(StreamEvent::SignedOut {
@@ -325,14 +434,24 @@ async fn disabling_and_deleting_sign_out_open_streams() {
         })
     );
     assert_eq!(next_event(&mut stream).await, None, "closed");
-    admin::set_disabled(&server.state, ada.id, false)
-        .await
-        .unwrap();
+    admin::set_disabled(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        false,
+    )
+    .await
+    .unwrap();
     let session = sign_in(&server, &ada).await;
     let mut stream = open_stream(&server, &session).await;
-    admin::delete_user(&server.state, ada.id, VaultDisposition::Delete)
-        .await
-        .unwrap();
+    admin::delete_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        VaultDisposition::Delete,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         next_event(&mut stream).await,
         Some(StreamEvent::SignedOut {
@@ -382,9 +501,14 @@ async fn disabling_stops_tokens_and_enabling_restores_sign_in() {
     server.add_admin("root", "password-1").await;
     let ada = server.add_user("ada", "password-2").await;
     let session = sign_in(&server, &ada).await;
-    admin::set_disabled(&server.state, ada.id, true)
-        .await
-        .unwrap();
+    admin::set_disabled(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        true,
+    )
+    .await
+    .unwrap();
     let resp = client()
         .get(server.api("/vaults"))
         .bearer_auth(&session.access)
@@ -392,9 +516,14 @@ async fn disabling_stops_tokens_and_enabling_restores_sign_in() {
         .await
         .unwrap();
     expect_error(resp, 401, ErrorCode::Unauthorized).await;
-    admin::set_disabled(&server.state, ada.id, false)
-        .await
-        .unwrap();
+    admin::set_disabled(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        false,
+    )
+    .await
+    .unwrap();
     let resp = client()
         .get(server.api("/vaults"))
         .bearer_auth(&session.access)
@@ -413,9 +542,13 @@ async fn devices_are_listed_and_revoked() {
     let devices = admin::list_devices(&server.state).await.unwrap();
     assert_eq!(devices.len(), 2);
     assert!(devices.iter().all(|d| d.username == "ada"));
-    admin::revoke_device(&server.state, first.device_id)
-        .await
-        .unwrap();
+    admin::revoke_device(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        first.device_id,
+    )
+    .await
+    .unwrap();
     let resp = client()
         .get(server.api("/vaults"))
         .bearer_auth(&first.access)
@@ -424,10 +557,24 @@ async fn devices_are_listed_and_revoked() {
         .unwrap();
     expect_error(resp, 401, ErrorCode::Unauthorized).await;
     assert!(matches!(
-        admin::revoke_device(&server.state, Uuid::new_v4()).await,
+        admin::revoke_device(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            Uuid::new_v4()
+        )
+        .await,
         Err(AdminError::NoSuchDevice)
     ));
-    assert_eq!(admin::sign_out_all(&server.state, ada.id).await.unwrap(), 1);
+    assert_eq!(
+        admin::sign_out_all(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            ada.id
+        )
+        .await
+        .unwrap(),
+        1
+    );
     let resp = client()
         .get(server.api("/vaults"))
         .bearer_auth(&second.access)
@@ -451,12 +598,22 @@ async fn deleting_a_user_deletes_or_keeps_their_vaults() {
     let summary = admin::list_users(&server.state).await.unwrap();
     assert_eq!(summary[0].owned_vaults, 1);
 
-    admin::delete_user(&server.state, ada.id, VaultDisposition::Delete)
-        .await
-        .unwrap();
-    admin::delete_user(&server.state, bob.id, VaultDisposition::Keep)
-        .await
-        .unwrap();
+    admin::delete_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        VaultDisposition::Delete,
+    )
+    .await
+    .unwrap();
+    admin::delete_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        bob.id,
+        VaultDisposition::Keep,
+    )
+    .await
+    .unwrap();
     let vaults = admin::list_vaults(&server.state).await.unwrap();
     assert_eq!(vaults.len(), 1);
     assert_eq!(vaults[0].id, bob_vault);
@@ -464,7 +621,13 @@ async fn deleting_a_user_deletes_or_keeps_their_vaults() {
     assert_ne!(vaults[0].id, ada_vault);
     assert!(admin::list_users(&server.state).await.unwrap().is_empty());
     assert!(matches!(
-        admin::delete_user(&server.state, ada.id, VaultDisposition::Keep).await,
+        admin::delete_user(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            ada.id,
+            VaultDisposition::Keep
+        )
+        .await,
         Err(AdminError::NoSuchUser)
     ));
 }
@@ -489,10 +652,21 @@ async fn vaults_are_listed_with_sizes_and_deleted() {
     assert_eq!(stats[0].owner_username.as_deref(), Some("ada"));
     assert_eq!((stats[0].record_count, stats[0].size_bytes), (1, 4));
     assert_eq!(stats[0].last_change, Some(server.state.now()));
-    admin::delete_vault(&server.state, vault).await.unwrap();
+    admin::delete_vault(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        vault,
+    )
+    .await
+    .unwrap();
     assert!(admin::list_vaults(&server.state).await.unwrap().is_empty());
     assert!(matches!(
-        admin::delete_vault(&server.state, vault).await,
+        admin::delete_vault(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            vault
+        )
+        .await,
         Err(AdminError::NoSuchVault)
     ));
 }
@@ -511,7 +685,13 @@ async fn session_settings_reach_new_tokens() {
         passphrase_every_days: Some(30),
         ..ServerSettings::default()
     };
-    admin::set_settings(&server.state, settings).await.unwrap();
+    admin::set_settings(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        settings,
+    )
+    .await
+    .unwrap();
     let session = sign_in(&server, &ada).await;
     assert_eq!(session.expires_at, server.state.now() + 300);
     assert_eq!(session.settings.passphrase_every_days, Some(30));
@@ -521,7 +701,12 @@ async fn session_settings_reach_new_tokens() {
         ..settings
     };
     assert!(matches!(
-        admin::set_settings(&server.state, bad).await,
+        admin::set_settings(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            bad
+        )
+        .await,
         Err(AdminError::Store(StoreError::InvalidSetting(_)))
     ));
 }
@@ -592,16 +777,30 @@ async fn reset_admin_links_reset_password_and_totp() {
     let root = server.add_admin("root", "password-1").await;
     server.add_user("ada", "password-2").await;
     assert!(matches!(
-        admin::reset_admin_link(&server.state, "ada").await,
+        admin::reset_admin_link(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            "ada"
+        )
+        .await,
         Err(AdminError::NotAdmin(_))
     ));
     assert!(matches!(
-        admin::reset_admin_link(&server.state, "ghost").await,
+        admin::reset_admin_link(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            "ghost"
+        )
+        .await,
         Err(AdminError::NoSuchUser)
     ));
-    let link = admin::reset_admin_link(&server.state, "ROOT")
-        .await
-        .unwrap();
+    let link = admin::reset_admin_link(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        "ROOT",
+    )
+    .await
+    .unwrap();
     assert_eq!(link.expires_at, Some(server.state.now() + 24 * 3600));
     let token = token_of(&link.url).to_string();
     assert_eq!(
@@ -630,9 +829,13 @@ async fn reset_admin_links_reset_password_and_totp() {
         ..root
     };
     sign_in(&server, &renewed).await;
-    let expired = admin::reset_admin_link(&server.state, "root")
-        .await
-        .unwrap();
+    let expired = admin::reset_admin_link(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        "root",
+    )
+    .await
+    .unwrap();
     server.clock.advance(24 * 3600);
     assert!(matches!(
         admin::check_setup_token(&server.state, token_of(&expired.url)).await,

@@ -13,6 +13,7 @@ use super::format::{size, when};
 use super::session::{AdminAuth, AdminPost, NoFields};
 use super::{error_text, redirect_with, render, Flashes, Nav};
 use crate::admin;
+use crate::api::extract::ClientIp;
 use crate::backup::BackupInfo;
 use crate::store::ServerSettings;
 use crate::AppState;
@@ -188,11 +189,12 @@ pub async fn page(
 pub async fn save_sessions(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<SessionsForm>,
 ) -> Response {
     let saved = match admin::get_settings(&state).await {
         Ok(current) => match form.parse(&current) {
-            Ok(settings) => admin::set_settings(&state, settings)
+            Ok(settings) => admin::set_settings(&state, &auth.actor(ip), settings)
                 .await
                 .map_err(|err| error_text(&err)),
             Err(error) => Err(error),
@@ -217,9 +219,10 @@ pub async fn save_sessions(
 pub async fn backup_now(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
-    let flash = match admin::backup_now(&state).await {
+    let flash = match admin::backup_now(&state, &auth.actor(ip)).await {
         Ok(info) => Flash::notice(format!("Backed up {}.", size(info.size))),
         Err(err) => Flash::error(error_text(&err)),
     };

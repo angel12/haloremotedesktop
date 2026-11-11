@@ -45,7 +45,13 @@ async fn world_with(settings: ServerSettings) -> World {
 }
 
 async fn world_on(server: TestServer, settings: ServerSettings) -> World {
-    admin::set_settings(&server.state, settings).await.unwrap();
+    admin::set_settings(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        settings,
+    )
+    .await
+    .unwrap();
     let ada = Account::new(&server, "ada").await;
     let bea = Account::new(&server, "bea").await;
     let cy = Account::new(&server, "cy").await;
@@ -1029,9 +1035,14 @@ async fn every_admin_removed_member_must_be_removed_by_the_entries() {
 /// Deletes bea through the admin service: no grant row remains, but the log
 /// still lists her.
 async fn delete_bea(w: &World) {
-    admin::delete_user(&w.server.state, w.bea.id(), admin::VaultDisposition::Keep)
-        .await
-        .unwrap();
+    admin::delete_user(
+        &w.server.state,
+        &halo_server::audit::AuditActor::system(),
+        w.bea.id(),
+        admin::VaultDisposition::Keep,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -260,12 +260,22 @@ async fn a_disabled_or_demoted_admin_loses_the_admin_at_once() {
     assert_eq!(page.location(), "/admin/signin");
 
     // Enabled again but demoted: signing in is refused.
-    admin::set_disabled(&server.state, ada.id, false)
-        .await
-        .unwrap();
-    admin::set_admin(&server.state, ada.id, false)
-        .await
-        .unwrap();
+    admin::set_disabled(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        false,
+    )
+    .await
+    .unwrap();
+    admin::set_admin(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        false,
+    )
+    .await
+    .unwrap();
 
     let csrf = ada_browser.get("/admin/signin").await.field("csrf");
     let code = server.totp(&ada);

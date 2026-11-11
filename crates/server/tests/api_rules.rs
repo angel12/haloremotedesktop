@@ -758,15 +758,23 @@ async fn an_admin_deleting_a_rule_stops_its_grants_and_cuts_off_its_members() {
     assert_eq!(w.pending_users().await, ["eli"]);
 
     let mut stream = open_stream(&w.server, &w.ada.session).await;
+    assert!(halo_server::rules::admin_delete_rule(
+        &w.server.state,
+        &halo_server::audit::AuditActor::system(),
+        w.vault,
+        Uuid::from_u128(1)
+    )
+    .await
+    .unwrap());
     assert!(
-        halo_server::rules::admin_delete_rule(&w.server.state, w.vault, Uuid::from_u128(1))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !halo_server::rules::admin_delete_rule(&w.server.state, w.vault, Uuid::from_u128(1))
-            .await
-            .unwrap(),
+        !halo_server::rules::admin_delete_rule(
+            &w.server.state,
+            &halo_server::audit::AuditActor::system(),
+            w.vault,
+            Uuid::from_u128(1)
+        )
+        .await
+        .unwrap(),
         "already deleted"
     );
     let rules = w.rules(&w.ada).await.rules;
@@ -1133,9 +1141,14 @@ async fn an_admin_removal_sticks_like_a_managers() {
             .status(),
         200
     );
-    halo_server::admin::remove_member(&w.server.state, w.vault, dana.id())
-        .await
-        .unwrap();
+    halo_server::admin::remove_member(
+        &w.server.state,
+        &halo_server::audit::AuditActor::system(),
+        w.vault,
+        dana.id(),
+    )
+    .await
+    .unwrap();
     assert!(w.pending_users().await.is_empty());
     rotate_removing(&w, dana.id(), &[]).await;
     w.sync().await;
@@ -1177,13 +1190,23 @@ async fn an_admin_disabling_a_user_withdraws_their_pending_grant() {
         .await;
     assert_eq!(w.pending_users().await, ["dana"]);
     let mut stream = open_stream(&w.server, &w.ada.session).await;
-    halo_server::admin::set_disabled(&w.server.state, dana.id(), true)
-        .await
-        .unwrap();
+    halo_server::admin::set_disabled(
+        &w.server.state,
+        &halo_server::audit::AuditActor::system(),
+        dana.id(),
+        true,
+    )
+    .await
+    .unwrap();
     assert!(w.pending_users().await.is_empty());
-    halo_server::admin::set_disabled(&w.server.state, dana.id(), false)
-        .await
-        .unwrap();
+    halo_server::admin::set_disabled(
+        &w.server.state,
+        &halo_server::audit::AuditActor::system(),
+        dana.id(),
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(w.pending_users().await, ["dana"]);
     expect_event(&mut stream, |e| {
         matches!(e, StreamEvent::PendingGrants { pending_grants } if *pending_grants == w.vault)
@@ -1192,6 +1215,7 @@ async fn an_admin_disabling_a_user_withdraws_their_pending_grant() {
     // Deleting the user clears it too.
     halo_server::admin::delete_user(
         &w.server.state,
+        &halo_server::audit::AuditActor::system(),
         dana.id(),
         halo_server::admin::VaultDisposition::Keep,
     )

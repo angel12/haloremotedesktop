@@ -54,9 +54,10 @@ pub use rotations::{
     touch_rotation, unstageable_ids, Rotation, StagedCommit, MIN_STAGED_BYTES, ROTATION_IDLE_SECS,
 };
 pub use settings::{
-    get_ldap_settings, get_settings, new_store_epoch, put_ldap_settings, set_settings, store_epoch,
-    ServerSettings, ACCESS_TTL_RANGE_SECS, DEFAULT_ACCESS_TTL_SECS, DEFAULT_DIRECTORY_SYNC_SECS,
-    DEFAULT_IDLE_LIMIT_DAYS, DIRECTORY_SYNC_RANGE_SECS,
+    get_ldap_settings, get_settings, ldap_settings_changes, new_store_epoch, put_ldap_settings,
+    set_settings, settings_changes, store_epoch, ServerSettings, ACCESS_TTL_RANGE_SECS,
+    DEFAULT_ACCESS_TTL_SECS, DEFAULT_DIRECTORY_SYNC_SECS, DEFAULT_IDLE_LIMIT_DAYS,
+    DIRECTORY_SYNC_RANGE_SECS,
 };
 pub use setup::{
     create_setup_token, delete_first_admin_setup_tokens, find_setup_token, mark_setup_token_used,

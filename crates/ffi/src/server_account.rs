@@ -2105,6 +2105,7 @@ mod tests {
         let h = Harness::new();
         h.admin(halo_server::admin::set_disabled(
             &h.server.state,
+            &halo_server::audit::AuditActor::system(),
             h.user.id,
             true,
         ))

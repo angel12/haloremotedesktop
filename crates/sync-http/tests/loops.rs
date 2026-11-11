@@ -122,9 +122,13 @@ async fn a_deleted_vault_is_gone_and_engine_failures_stop_the_loop() {
         SyncError::Engine(_)
     ));
     a.inner.lock().unwrap().fail = false;
-    halo_server::admin::delete_vault(&server.state, vault)
-        .await
-        .unwrap();
+    halo_server::admin::delete_vault(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        vault,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         pull(&mac, vault, &a).await.unwrap_err(),
         SyncError::VaultGone

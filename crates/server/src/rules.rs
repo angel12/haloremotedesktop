@@ -46,6 +46,7 @@ use halo_vault_log::{self as vlog, rule_result, LogEntry, LogState, Rule};
 use rusqlite::Connection;
 use uuid::Uuid;
 
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::store::{self, MemberRow, PendingGrantRow};
 use crate::{AppState, StoreError};
 
@@ -138,10 +139,11 @@ pub fn recompute_all(conn: &Connection, now: i64) -> Result<SyncRulesEffect, Sto
 /// Returns false if the vault has no such live rule.
 pub async fn admin_delete_rule(
     state: &AppState,
+    actor: &AuditActor,
     vault_id: Uuid,
     rule_id: Uuid,
 ) -> Result<bool, StoreError> {
-    let now = state.now();
+    let (now, actor) = (state.now(), actor.clone());
     let done = state
         .db()
         .run(move |conn| -> Result<_, StoreError> {
@@ -150,12 +152,17 @@ pub async fn admin_delete_rule(
                 return Ok(None);
             }
             let effect = recompute(&tx, vault_id, now)?;
+            let event = AuditEvent::new(actor, audit::admin::RULE_DELETED_BY_ADMIN)
+                .target_vault(vault_id)
+                .detail("rule_id", rule_id.to_string());
+            store::audit::append(&tx, &event, now)?;
             tx.commit()?;
             Ok(Some(effect))
         })
         .await?;
     match done {
         Some(effect) => {
+            state.audit_written();
             effect.announce(state, vault_id, true);
             Ok(true)
         }

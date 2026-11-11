@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 use halo_server_api::SessionSettings;
 use halo_server_ldap::LdapSettings;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
 
 use crate::StoreError;
 
@@ -183,6 +184,73 @@ pub fn set_settings(conn: &Connection, settings: &ServerSettings) -> Result<(), 
         &settings.directory_sync_secs.to_string(),
     )?;
     Ok(())
+}
+
+/// What a save of the session settings changed, for the audit log: an
+/// object `{ key: { "old": …, "new": … } }` with one entry per key whose
+/// value differs (empty when nothing changed).
+pub fn settings_changes(old: &ServerSettings, new: &ServerSettings) -> Map<String, Value> {
+    let mut changes = Map::new();
+    let mut note = |key: &str, old: Value, new: Value| {
+        if old != new {
+            changes.insert(key.to_string(), json!({ "old": old, "new": new }));
+        }
+    };
+    note(
+        "access_ttl_secs",
+        json!(old.access_ttl_secs),
+        json!(new.access_ttl_secs),
+    );
+    note(
+        "idle_limit_days",
+        json!(old.idle_limit_days),
+        json!(new.idle_limit_days),
+    );
+    note(
+        "passphrase_every_days",
+        json!(old.passphrase_every_days),
+        json!(new.passphrase_every_days),
+    );
+    note(
+        "directory_sync_secs",
+        json!(old.directory_sync_secs),
+        json!(new.directory_sync_secs),
+    );
+    changes
+}
+
+/// What a save of the LDAP settings changed, in the shape of
+/// [`settings_changes`]. Every field but the bind password is compared by
+/// value (with no stored settings, `old` is `null`); a different bind
+/// password is the bare string `"changed"`, never either value.
+pub fn ldap_settings_changes(old: Option<&LdapSettings>, new: &LdapSettings) -> Map<String, Value> {
+    let fields = |settings: &LdapSettings| -> Map<String, Value> {
+        match serde_json::to_value(settings) {
+            Ok(Value::Object(mut map)) => {
+                map.remove("bind_password");
+                map
+            }
+            _ => Map::new(),
+        }
+    };
+    let new_fields = fields(new);
+    let old_fields = old.map(fields);
+    let mut changes = Map::new();
+    for (key, value) in &new_fields {
+        let before = old_fields
+            .as_ref()
+            .and_then(|map| map.get(key))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if before != *value {
+            changes.insert(key.clone(), json!({ "old": before, "new": value }));
+        }
+    }
+    let old_password = old.map_or("", |o| o.bind_password.as_str());
+    if old_password != new.bind_password {
+        changes.insert("bind_password".to_string(), json!("changed"));
+    }
+    changes
 }
 
 const LDAP_KEY: &str = "ldap";

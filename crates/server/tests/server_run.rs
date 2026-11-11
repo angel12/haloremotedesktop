@@ -171,7 +171,11 @@ async fn back_up_now_and_report_the_last_backup() {
     assert_eq!(admin::last_backup(&server.state).await.unwrap(), None);
     let mut made = Vec::new();
     for _ in 0..3 {
-        made.push(admin::backup_now(&server.state).await.unwrap());
+        made.push(
+            admin::backup_now(&server.state, &halo_server::audit::AuditActor::system())
+                .await
+                .unwrap(),
+        );
         server.clock.advance(60);
     }
     let last = admin::last_backup(&server.state).await.unwrap().unwrap();
