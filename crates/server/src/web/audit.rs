@@ -171,7 +171,15 @@ impl AuditQuery {
                     .push("The vault filter is not a valid vault id."),
             }
         }
-        parsed.before = self.before.trim().parse().ok();
+        let before = self.before.trim();
+        if !before.is_empty() {
+            match before.parse() {
+                Ok(seq) => parsed.before = Some(seq),
+                Err(_) => parsed
+                    .problems
+                    .push("The paging position must be an event number."),
+            }
+        }
         parsed
     }
 }
@@ -511,6 +519,14 @@ fn csv_line(row: &AuditRow, out: &mut Vec<u8>) {
 /// Appends `field`, quoted (with `"` doubled) when it holds `"`, `,`, CR or
 /// LF (RFC 4180).
 fn csv_field(field: &str, out: &mut Vec<u8>) {
+    // A spreadsheet runs a cell that starts like a formula: defuse it.
+    let guarded;
+    let field = if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        guarded = format!("'{field}");
+        guarded.as_str()
+    } else {
+        field
+    };
     if field.contains(['"', ',', '\r', '\n']) {
         out.push(b'"');
         out.extend_from_slice(field.replace('"', "\"\"").as_bytes());
@@ -538,6 +554,12 @@ mod tests {
         assert_eq!(field("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(field("two\nlines"), "\"two\nlines\"");
         assert_eq!(field("cr\rhere"), "\"cr\rhere\"");
+        assert_eq!(field("=1+1"), "'=1+1");
+        assert_eq!(field("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(field("+1,2"), "\"'+1,2\"");
+        assert_eq!(field("-5"), "'-5");
+        assert_eq!(field("\tx"), "'\tx");
+        assert_eq!(field("\rx"), "\"'\rx\"");
     }
 
     #[test]

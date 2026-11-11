@@ -162,3 +162,56 @@ async fn summaries_are_plain_sentences() {
     // An administrator's address is not shown to the user it acted on.
     assert!(page.events[0].ip.is_none());
 }
+
+#[tokio::test]
+async fn an_admin_revoke_shows_to_the_owner_with_the_device_name() {
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    let a = sign_in(&server, &ada).await;
+    // A second device, which the administrator revokes.
+    let second = sign_in(&server, &ada).await;
+    halo_server::admin::revoke_device(
+        &server.state,
+        &AuditActor::admin(
+            Uuid::new_v4(),
+            "root".into(),
+            Some("10.9.9.9".parse().unwrap()),
+        ),
+        second.device_id,
+    )
+    .await
+    .unwrap();
+    let page = activity(&server, &a.access, "").await;
+    let revoked = &page.events[0];
+    assert_eq!(revoked.event, "device.revoked");
+    assert_eq!(revoked.summary, "Device revoked by an administrator");
+    assert_eq!(revoked.device_name.as_deref(), Some("Test Mac"));
+    assert!(revoked.ip.is_none(), "the admin's address stays hidden");
+}
+
+#[tokio::test]
+async fn another_users_device_is_not_named_to_a_target() {
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    let bob = server.add_user("bob", "password-2").await;
+    let a = sign_in(&server, &ada).await;
+    let b = sign_in(&server, &bob).await;
+    // Bob (with his device) acts on ada: ada is only the target.
+    let (ada_id, bob_id, bob_device) = (ada.id, bob.id, b.device_id);
+    server
+        .state
+        .db()
+        .run(move |conn| -> Result<(), halo_server::StoreError> {
+            let actor = AuditActor::user(bob_id, Some("bob".into()), None, Some(bob_device));
+            let event =
+                AuditEvent::new(actor, audit::vault::MEMBER_ADDED).target_user(ada_id, "ada");
+            audit_store::append(conn, &event, 1_700_000_000)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let page = activity(&server, &a.access, "").await;
+    assert_eq!(page.events[0].event, "member.added");
+    assert!(page.events[0].device_name.is_none());
+    assert!(page.events[0].ip.is_none());
+}

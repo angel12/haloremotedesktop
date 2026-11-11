@@ -70,18 +70,43 @@ fn summary(event: &str, details: &Value) -> String {
     text.to_string()
 }
 
-/// Looks up the device a row came from: its own device, else the device it
-/// was about.
-fn device_name(conn: &rusqlite::Connection, row: &AuditRow) -> Result<Option<String>, StoreError> {
-    if let Some(id) = row.device_id {
-        if let Some(device) = store::get_device(conn, id)? {
-            return Ok(Some(device.name));
+/// The device a row is about, for the caller `user`: their own device when
+/// they acted (never another user's device id), else the device an
+/// administrator or a password change revoked, named in the details or the
+/// target.
+fn device_name(
+    conn: &rusqlite::Connection,
+    row: &AuditRow,
+    details: &Value,
+    user: uuid::Uuid,
+) -> Result<Option<String>, StoreError> {
+    if row.actor_id == Some(user) {
+        if let Some(id) = row.device_id {
+            if let Some(device) = store::get_device(conn, id)? {
+                return Ok(Some(device.name));
+            }
         }
     }
-    Ok(match row.target_kind.as_deref() {
-        Some("device") => row.target_name.clone(),
-        _ => None,
-    })
+    if let Some(name) = details.get("device_name").and_then(Value::as_str) {
+        return Ok(Some(name.to_string()));
+    }
+    if let Some(id) = details
+        .get("device_id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.parse().ok())
+    {
+        if let Some(device) = store::get_device(conn, id)? {
+            if device.user_id == user {
+                return Ok(Some(device.name));
+            }
+        }
+    }
+    Ok(
+        match (row.target_kind.as_deref(), row.actor_id == Some(user)) {
+            (Some("device"), true) => row.target_name.clone(),
+            _ => None,
+        },
+    )
 }
 
 /// `GET /me/activity?before=<seq>`: the caller's events (as actor or
@@ -109,7 +134,7 @@ pub async fn activity(
                     seq: u64::try_from(row.seq).unwrap_or(0),
                     time: row.time,
                     event: row.event.clone(),
-                    device_name: device_name(conn, row)?,
+                    device_name: device_name(conn, row, &details, user)?,
                     ip: if row.actor_id == Some(user) {
                         row.ip.clone()
                     } else {

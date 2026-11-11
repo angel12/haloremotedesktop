@@ -221,11 +221,13 @@ async fn revoking_a_device_writes_device_revoked_by_admin() {
     e.act(&format!("/admin/devices/{}/revoke", session.device_id), &[])
         .await;
     let row = e.one("device.revoked").await;
-    assert_eq!(row.target_kind.as_deref(), Some("device"));
-    assert_eq!(row.target_id, Some(session.device_id));
+    assert_eq!(row.target_kind.as_deref(), Some("user"));
+    assert_eq!(row.target_id, Some(ada.id));
+    assert_eq!(row.target_name.as_deref(), Some("ada"));
     let d = details(&row);
     assert_eq!(d["by"], "admin");
-    assert_eq!(d["user_id"], ada.id.to_string());
+    assert_eq!(d["device_id"], session.device_id.to_string());
+    assert_eq!(d["device_name"], "Test Mac");
     e.assert_chain(&[&session.refresh, &session.access]).await;
 }
 

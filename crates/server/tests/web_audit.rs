@@ -504,3 +504,32 @@ async fn exports_stream_past_one_batch() {
         "rows plus both exports' audit.exported"
     );
 }
+
+#[tokio::test]
+async fn csv_cells_that_look_like_formulas_are_defused() {
+    let mut e = env().await;
+    e.append(
+        AuditEvent::new(
+            AuditActor::admin(Uuid::new_v4(), "=HYPERLINK(\"x\")".into(), None),
+            audit::admin::USER_CREATED,
+        )
+        .target_user(Uuid::new_v4(), "@evil"),
+        T1,
+    )
+    .await;
+    let page = e.browser.get("/admin/audit/export.csv?event=user.").await;
+    let row = page.body.split("\r\n").nth(1).unwrap();
+    assert!(row.contains(",\"'=HYPERLINK(\"\"x\"\")\","), "{row}");
+    assert!(row.contains(",'@evil,"), "{row}");
+}
+
+#[tokio::test]
+async fn a_bad_paging_position_is_reported() {
+    let mut e = env().await;
+    let page = e.browser.get("/admin/audit?before=abc").await;
+    page.assert_status(200).assert_contains("event number");
+    e.browser
+        .get("/admin/audit/export.csv?before=abc")
+        .await
+        .assert_status(400);
+}

@@ -815,10 +815,16 @@ pub async fn revoke_device(
         let tx = write_tx(conn)?;
         let device = store::get_device(&tx, device_id)?.ok_or(AdminError::NoSuchDevice)?;
         store::revoke_device(&tx, device_id, now)?;
+        // The owner is the target, so the revoke shows in their account
+        // activity; the device is named in the details.
+        let owner = store::get_user(&tx, device.user_id)?
+            .map(|u| u.username)
+            .unwrap_or_default();
         let event = AuditEvent::new(actor, audit::auth::DEVICE_REVOKED)
-            .target_device(device_id, Some(device.name))
+            .target_user(device.user_id, owner)
             .detail("by", "admin")
-            .detail("user_id", device.user_id.to_string());
+            .detail("device_id", device_id.to_string())
+            .detail("device_name", device.name);
         log(&tx, event, now)?;
         tx.commit()?;
         Ok(())
