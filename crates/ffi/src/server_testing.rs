@@ -92,6 +92,14 @@ pub(crate) struct Recorder {
     pub(crate) admin_removed: Mutex<Vec<(String, Vec<String>)>>,
     /// `(entry id, group names)` of each rule removal signed on the server's word.
     pub(crate) rules_removed: Mutex<Vec<(String, Vec<String>)>>,
+    /// `(entry id, still to add)` in the order reported.
+    pub(crate) grants_progress: Mutex<Vec<(String, u32)>>,
+    /// `(entry id, username, reason)` of each refused pending grant.
+    pub(crate) grants_refused: Mutex<Vec<(String, String, String)>>,
+    /// `(entry id, usernames)` of each removal the directory caused.
+    pub(crate) left_groups: Mutex<Vec<(String, Vec<String>)>>,
+    /// Makes `group_grants_progress` panic (a listener that misbehaves).
+    pub(crate) panic_on_grants_progress: std::sync::atomic::AtomicBool,
 }
 
 impl ServerAccountListener for Recorder {
@@ -131,6 +139,27 @@ impl ServerAccountListener for Recorder {
             .lock()
             .unwrap()
             .push((entry_id, group_names));
+    }
+    fn group_grants_progress(&self, entry_id: String, adding: u32) {
+        if self
+            .panic_on_grants_progress
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            panic!("the listener panicked");
+        }
+        self.grants_progress
+            .lock()
+            .unwrap()
+            .push((entry_id, adding));
+    }
+    fn group_grant_refused(&self, entry_id: String, username: String, reason: String) {
+        self.grants_refused
+            .lock()
+            .unwrap()
+            .push((entry_id, username, reason));
+    }
+    fn members_left_groups(&self, entry_id: String, usernames: Vec<String>) {
+        self.left_groups.lock().unwrap().push((entry_id, usernames));
     }
 }
 

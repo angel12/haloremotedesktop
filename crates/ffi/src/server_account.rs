@@ -444,6 +444,22 @@ pub trait ServerAccountListener: Send + Sync {
     /// signed. The removal was signed on the server's word alone: that is
     /// bounded to removing rules, which can never grant anyone access.
     fn group_rules_removed_by_admin(&self, entry_id: String, group_names: Vec<String>);
+    /// This device, as a Manager, is fulfilling the vault's pending group
+    /// grants (directory users a rule admits): `adding` is how many are
+    /// still to do, counting down to 0 when the pass is done. Show it as
+    /// "Adding N people from directory groups".
+    fn group_grants_progress(&self, entry_id: String, adding: u32);
+    /// This device, as a Manager, could not or would not fulfil the pending
+    /// grant of `username`: `reason` says why (their key changed, a rule
+    /// names a credential this device can't share, the server refused). A
+    /// Manager can fix the rule or the person's key and the grant is tried
+    /// again. Reported once per distinct reason while it stays pending.
+    fn group_grant_refused(&self, entry_id: String, username: String, reason: String);
+    /// This device, as a Manager, signed the removal of members the
+    /// directory cut off (their usernames: they no longer belong to any
+    /// group a rule names), and the rotation that goes with it landed. Show
+    /// a notice such as "dana left the groups that gave access".
+    fn members_left_groups(&self, entry_id: String, usernames: Vec<String>);
 }
 
 // --- errors ----------------------------------------------------------------------
@@ -657,10 +673,20 @@ impl SyncObserver for Observer {
         }
     }
 
-    fn vault_state(&self, vault: Uuid, _state: SyncState) {
+    fn vault_state(&self, vault: Uuid, state: SyncState) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
+        if state == SyncState::Synced {
+            // A pull finished: pending grants may have appeared with it.
+            crate::server_grants::request(
+                &Arc::new(ServerAccount {
+                    shared: shared.clone(),
+                }),
+                vault,
+                crate::server_grants::Trigger::Routine,
+            );
+        }
         if let (Some(entry), Some(l)) = (shared.entry_for_vault(vault), shared.listener()) {
             l.vault_status_changed(entry);
         }
@@ -692,6 +718,17 @@ impl SyncObserver for Observer {
             Arc::new(ServerAccount { shared }),
             vault,
             event,
+        );
+    }
+
+    fn pending_grants(&self, vault: Uuid) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        crate::server_grants::request(
+            &Arc::new(ServerAccount { shared }),
+            vault,
+            crate::server_grants::Trigger::Event,
         );
     }
 
@@ -1502,6 +1539,13 @@ impl ServerAccount {
         }
         crate::server_rotation::rotate_if_due(&self.handle(), &core, &entry_id);
         crate::server_rules::sign_admin_removed_in_background(&self.handle(), &entry_id);
+        if let Some(vault) = vault {
+            crate::server_grants::request(
+                &self.handle(),
+                vault,
+                crate::server_grants::Trigger::Routine,
+            );
+        }
         Ok(handoff)
     }
 }
