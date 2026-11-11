@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use tokio::sync::Semaphore;
 
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::StoreError;
 
 /// Most connections open at once. Further callers wait for one to come back.
@@ -378,6 +379,9 @@ pub const MIGRATIONS: &[&str] = &[
     "#,
 ];
 
+/// The schema version that created `audit_log`.
+const AUDIT_SINCE: u32 = 7;
+
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
 pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
     let conn = Connection::open_with_flags(
@@ -398,8 +402,15 @@ pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
 /// Each step runs in a write (`IMMEDIATE`) transaction that re-reads
 /// `user_version` first, so the CLI and a running server can't both apply
 /// the same migration.
+///
+/// Migrating an existing database (one past v0) appends `server.migrated`
+/// (`{ "from", "to" }`, actor `system`) in the same transaction as the last
+/// step, once the audit table exists (v7 creates it). A fresh database
+/// records nothing. The time is the system clock's: no server clock exists
+/// yet.
 pub fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
     let supported = u32::try_from(MIGRATIONS.len()).unwrap_or(u32::MAX);
+    let mut from: Option<u32> = None;
     loop {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let found: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -410,13 +421,20 @@ pub fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
             return Ok(supported);
         };
         let version = found + 1;
+        let from = *from.get_or_insert(found);
         let step = || -> rusqlite::Result<()> {
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", version)?;
             Ok(())
         };
-        step()
-            .and_then(|()| tx.commit())
+        step().map_err(|source| StoreError::Migration { version, source })?;
+        if version == supported && from > 0 && version >= AUDIT_SINCE {
+            let event = AuditEvent::new(AuditActor::system(), audit::server::SERVER_MIGRATED)
+                .detail("from", from)
+                .detail("to", version);
+            crate::store::audit::append(&tx, &event, crate::Clock::now(&crate::SystemClock))?;
+        }
+        tx.commit()
             .map_err(|source| StoreError::Migration { version, source })?;
     }
 }
@@ -847,6 +865,45 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn migrating_an_existing_database_records_server_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        {
+            let conn = open_connection(&path).unwrap();
+            for sql in &MIGRATIONS[..6] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 6).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let rows = db
+            .run_blocking(|conn| crate::store::audit::rows_after(conn, 0, 100))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event, "server.migrated");
+        assert_eq!(rows[0].actor_kind, "system");
+        let details: serde_json::Value = serde_json::from_str(&rows[0].details).unwrap();
+        assert_eq!(details, serde_json::json!({ "from": 6, "to": 7 }));
+        drop(db);
+        // Reopening at the current version records nothing more.
+        let db = Db::open(&path).unwrap();
+        let count = db
+            .run_blocking(|conn| crate::store::audit::max_seq(conn))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_fresh_database_records_no_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("halo.db")).unwrap();
+        let count = db
+            .run_blocking(|conn| crate::store::audit::max_seq(conn))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

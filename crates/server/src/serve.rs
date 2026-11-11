@@ -13,8 +13,8 @@ use crate::admin::{self, AdminError};
 use crate::api::stream::PING_INTERVAL;
 use crate::state::ServerParts;
 use crate::{
-    api, backup, directory_sync, tls, AppState, Config, ConfigError, DataDir, Db, StoreError,
-    SystemClock,
+    api, audit, backup, directory_sync, tls, AppState, Config, ConfigError, DataDir, Db,
+    StoreError, SystemClock,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -151,6 +151,8 @@ pub async fn run(
     if let Some(link) = admin::ensure_setup_link(&state).await? {
         tracing::warn!("No admin yet. Create one at {}", link.url);
     }
+    let tailer = audit::Tailer::spawn(&state, Box::new(std::io::stdout())).await?;
+    record_start(&state).await?;
     let backups = tokio::spawn(backup::nightly(state.clone()));
     let sync = tokio::spawn(directory_sync::scheduler(
         state.clone(),
@@ -185,7 +187,15 @@ pub async fn run(
     };
     backups.abort();
     sync.abort();
+    tailer.abort();
     Ok(result?)
+}
+
+/// Appends `server.started` (`{ "version" }`, actor `system`).
+pub async fn record_start(state: &AppState) -> Result<i64, StoreError> {
+    let event = audit::AuditEvent::new(audit::AuditActor::system(), audit::server::SERVER_STARTED)
+        .detail("version", crate::VERSION);
+    audit::record(state, event).await
 }
 
 /// Resolves on Ctrl-C or SIGTERM (`docker stop`).

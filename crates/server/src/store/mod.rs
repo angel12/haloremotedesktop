@@ -5,6 +5,7 @@
 //! Ids are UUID BLOBs, times Unix seconds, tokens SHA-256 hashes only.
 
 mod admin_sessions;
+pub mod audit;
 mod devices;
 mod directory;
 mod invites;

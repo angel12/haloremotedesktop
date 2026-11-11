@@ -12,6 +12,7 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use crate::signin::SignInGate;
 use uuid::Uuid;
 
+use crate::audit::ThrottleSummary;
 use crate::hub::Hub;
 use crate::{store, Clock, Config, DataDir, Db, StoreError};
 
@@ -58,6 +59,10 @@ struct Inner {
     sync_request: Notify,
     /// Set by a request that asks to apply a paused run anyway.
     sync_apply_anyway: AtomicBool,
+    /// Wakes the audit tailer after an audit transaction commits.
+    audit_written: Notify,
+    /// Sign-in refusals per throttle key, summarised hourly.
+    throttle_summary: ThrottleSummary,
 }
 
 impl AppState {
@@ -82,6 +87,8 @@ impl AppState {
                 sync_guard: Mutex::new(()),
                 sync_request: Notify::new(),
                 sync_apply_anyway: AtomicBool::new(false),
+                audit_written: Notify::new(),
+                throttle_summary: ThrottleSummary::default(),
             }),
         })
     }
@@ -211,6 +218,24 @@ impl AppState {
     /// The guard a sync run holds while it runs.
     pub(crate) fn directory_sync_guard(&self) -> &Mutex<()> {
         &self.inner.sync_guard
+    }
+
+    /// Call after committing a transaction that appended audit events: wakes
+    /// the [`crate::audit::Tailer`] to copy them to stdout. (It also polls
+    /// every second, so a missed call only delays the copy.)
+    pub fn audit_written(&self) {
+        self.inner.audit_written.notify_one();
+    }
+
+    /// Resolves after [`audit_written`](Self::audit_written) (or at once if
+    /// it was called since the last wait). Used by the tailer.
+    pub(crate) async fn audit_notified(&self) {
+        self.inner.audit_written.notified().await;
+    }
+
+    /// Sign-in refusals per throttle key, for the hourly `signin.throttled`.
+    pub fn throttle_summary(&self) -> &ThrottleSummary {
+        &self.inner.throttle_summary
     }
 
     /// Sign-in attempts in flight (see [`crate::signin`]).
