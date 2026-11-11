@@ -509,6 +509,7 @@ async fn session_settings_reach_new_tokens() {
         access_ttl_secs: 300,
         idle_limit_days: Some(7),
         passphrase_every_days: Some(30),
+        ..ServerSettings::default()
     };
     admin::set_settings(&server.state, settings).await.unwrap();
     let session = sign_in(&server, &ada).await;

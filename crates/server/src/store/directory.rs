@@ -1,0 +1,743 @@
+//! Directory state: cached group membership, TOTP enrolments, the sync
+//! status, the mirror of each vault's group rules, and pending grants.
+//!
+//! Stored forms (documented here so later tasks agree):
+//! - Group DNs are stored through [`halo_server_ldap::normalize_dn`], so
+//!   comparisons are plain string equality.
+//! - A rule's or pending grant's `role` is `"viewer"` or `"editor"` (the
+//!   same text `grants.role` uses; `"manager"` is never stored here).
+//! - `scope` is JSON: `"all"`, `"none"` or `{"selected":["<uuid>",...]}`
+//!   (the same text `grants.scope` uses).
+//! - `rule_ids` is a JSON array of rule UUID strings, ascending.
+
+use halo_server_auth::{new_token, NewToken, TokenHash};
+use halo_server_ldap::normalize_dn;
+use halo_vault_log::{Role, Rule, Scope};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::StoreError;
+
+/// How long an in-app TOTP enrolment token lives.
+pub const ENROLMENT_TTL_SECS: i64 = 600;
+
+// ---- group cache (R6) ----
+
+/// Replaces the cached groups of a directory user (DNs are normalised;
+/// duplicates collapse).
+pub fn put_user_groups(
+    conn: &Connection,
+    user_id: Uuid,
+    groups: &[String],
+) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM user_groups WHERE user_id = ?1", [user_id])?;
+    let mut stmt = conn
+        .prepare_cached("INSERT OR IGNORE INTO user_groups (user_id, group_dn) VALUES (?1, ?2)")?;
+    for group in groups {
+        stmt.execute(params![user_id, normalize_dn(group)])?;
+    }
+    Ok(())
+}
+
+/// The user's cached group DNs (normalised), sorted.
+pub fn user_groups(conn: &Connection, user_id: Uuid) -> Result<Vec<String>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT group_dn FROM user_groups WHERE user_id = ?1 ORDER BY group_dn")?;
+    let rows = stmt.query_map([user_id], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+// ---- TOTP enrolments ----
+
+/// Starts an enrolment for the user with a fresh `secret`, replacing any
+/// earlier one of theirs. The returned token goes to the client; only its
+/// hash is stored. Valid for [`ENROLMENT_TTL_SECS`].
+pub fn create_enrolment(
+    conn: &Connection,
+    user_id: Uuid,
+    secret: &[u8],
+    now: i64,
+) -> Result<NewToken, StoreError> {
+    conn.execute("DELETE FROM totp_enrolments WHERE user_id = ?1", [user_id])?;
+    conn.execute("DELETE FROM totp_enrolments WHERE expires_at <= ?1", [now])?;
+    let token = new_token();
+    conn.execute(
+        "INSERT INTO totp_enrolments (token_hash, user_id, secret, expires_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            token.hash.as_bytes(),
+            user_id,
+            secret,
+            now + ENROLMENT_TTL_SECS
+        ],
+    )?;
+    Ok(token)
+}
+
+/// Consumes an enrolment (single use: a wrong code afterwards starts over):
+/// `(user id, secret)` if the token is known and not expired. An expired row
+/// is deleted and reported as `None`.
+pub fn take_enrolment(
+    conn: &Connection,
+    hash: &TokenHash,
+    now: i64,
+) -> Result<Option<(Uuid, Vec<u8>)>, StoreError> {
+    let row: Option<(Uuid, Vec<u8>, i64)> = conn
+        .query_row(
+            "SELECT user_id, secret, expires_at FROM totp_enrolments WHERE token_hash = ?1",
+            [hash.as_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((user, secret, expires_at)) = row else {
+        return Ok(None);
+    };
+    // Delete first: of two racing takers only one deletes the row.
+    let deleted = conn.execute(
+        "DELETE FROM totp_enrolments WHERE token_hash = ?1",
+        [hash.as_bytes()],
+    )?;
+    Ok((deleted == 1 && now < expires_at).then_some((user, secret)))
+}
+
+// ---- sync status ----
+
+/// How a sync run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncOutcome {
+    Ok,
+    Failed,
+    /// The safety brake stopped it with nothing applied (`paused_gone` users
+    /// would have been marked gone).
+    Paused,
+}
+
+/// What a sync run did or would do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCounts {
+    pub checked: u32,
+    pub disabled: u32,
+    pub enabled: u32,
+    pub gone: u32,
+    pub pending: u32,
+    pub removed: u32,
+}
+
+/// The single `ldap_sync` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub outcome: SyncOutcome,
+    pub counts: SyncCounts,
+    pub error: Option<String>,
+    /// With `Paused`: how many users would be marked gone.
+    pub paused_gone: Option<u32>,
+}
+
+fn outcome_text(outcome: SyncOutcome) -> &'static str {
+    match outcome {
+        SyncOutcome::Ok => "ok",
+        SyncOutcome::Failed => "failed",
+        SyncOutcome::Paused => "paused",
+    }
+}
+
+/// The last sync run's status, or `None` if none ever ran.
+pub fn get_sync_status(conn: &Connection) -> Result<Option<SyncStatus>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT started_at, finished_at, outcome, counts, error, paused_gone
+             FROM ldap_sync WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<u32>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((started_at, finished_at, outcome, counts, error, paused_gone)) = row else {
+        return Ok(None);
+    };
+    let outcome = match outcome.as_deref() {
+        Some("ok") => SyncOutcome::Ok,
+        Some("failed") => SyncOutcome::Failed,
+        Some("paused") => SyncOutcome::Paused,
+        _ => return Err(StoreError::Corrupt("sync outcome")),
+    };
+    let counts = match counts {
+        Some(text) => {
+            serde_json::from_str(&text).map_err(|_| StoreError::Corrupt("sync counts"))?
+        }
+        None => SyncCounts::default(),
+    };
+    Ok(Some(SyncStatus {
+        started_at,
+        finished_at,
+        outcome,
+        counts,
+        error,
+        paused_gone,
+    }))
+}
+
+/// Replaces the status row.
+pub fn put_sync_status(conn: &Connection, status: &SyncStatus) -> Result<(), StoreError> {
+    let counts =
+        serde_json::to_string(&status.counts).map_err(|_| StoreError::Corrupt("sync counts"))?;
+    conn.execute(
+        "INSERT INTO ldap_sync (id, started_at, finished_at, outcome, counts, error, paused_gone)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (id) DO UPDATE SET
+           started_at = excluded.started_at, finished_at = excluded.finished_at,
+           outcome = excluded.outcome, counts = excluded.counts, error = excluded.error,
+           paused_gone = excluded.paused_gone",
+        params![
+            status.started_at,
+            status.finished_at,
+            outcome_text(status.outcome),
+            counts,
+            status.error,
+            status.paused_gone
+        ],
+    )?;
+    Ok(())
+}
+
+// ---- role / scope text ----
+
+fn role_text(role: Role) -> Result<&'static str, StoreError> {
+    match role {
+        Role::Viewer => Ok("viewer"),
+        Role::Editor => Ok("editor"),
+        // A Manager rule is refused by the log.
+        Role::Manager => Err(StoreError::Corrupt("manager rule")),
+    }
+}
+
+fn role_parse(text: &str) -> Result<Role, StoreError> {
+    match text {
+        "viewer" => Ok(Role::Viewer),
+        "editor" => Ok(Role::Editor),
+        _ => Err(StoreError::Corrupt("rule role")),
+    }
+}
+
+fn scope_text(scope: &Scope) -> String {
+    match scope {
+        Scope::All => "\"all\"".to_string(),
+        Scope::None => "\"none\"".to_string(),
+        Scope::Selected(ids) => serde_json::json!({ "selected": ids }).to_string(),
+    }
+}
+
+fn scope_parse(text: &str) -> Result<Scope, StoreError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Wire {
+        All,
+        None,
+        Selected(Vec<Uuid>),
+    }
+    Ok(
+        match serde_json::from_str(text).map_err(|_| StoreError::Corrupt("rule scope"))? {
+            Wire::All => Scope::All,
+            Wire::None => Scope::None,
+            Wire::Selected(ids) => Scope::Selected(ids),
+        },
+    )
+}
+
+// ---- rules (R7) ----
+
+/// A group rule as mirrored from the vault's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRow {
+    pub rule_id: Uuid,
+    /// Normalised DN.
+    pub group_dn: String,
+    pub group_name: String,
+    pub role: Role,
+    pub scope: Scope,
+    pub created_at: i64,
+    /// Set when a server admin deleted the rule: it produces no pending
+    /// grants and counts as not matching, until a Manager signs
+    /// `rule_remove` (which deletes the row).
+    pub admin_removed_at: Option<i64>,
+}
+
+const RULE_COLUMNS: &str =
+    "rule_id, group_dn, group_name, role, scope, created_at, admin_removed_at";
+
+fn rule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<RuleRow, StoreError>> {
+    let role: String = row.get(3)?;
+    let scope: String = row.get(4)?;
+    let base = (
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(5)?,
+        row.get(6)?,
+    );
+    Ok((|| {
+        Ok(RuleRow {
+            rule_id: base.0,
+            group_dn: base.1,
+            group_name: base.2,
+            role: role_parse(&role)?,
+            scope: scope_parse(&scope)?,
+            created_at: base.3,
+            admin_removed_at: base.4,
+        })
+    })())
+}
+
+/// The vault's rules (admin-removed ones included), oldest first.
+pub fn vault_rules(conn: &Connection, vault_id: Uuid) -> Result<Vec<RuleRow>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RULE_COLUMNS} FROM vault_rules WHERE vault_id = ?1 ORDER BY created_at, rule_id"
+    ))?;
+    let rows = stmt.query_map([vault_id], rule_from_row)?;
+    rows.map(|r| r?).collect()
+}
+
+/// Every vault's rules, by vault then age.
+pub fn all_rules(conn: &Connection) -> Result<Vec<(Uuid, RuleRow)>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RULE_COLUMNS}, vault_id FROM vault_rules
+         ORDER BY vault_id, created_at, rule_id"
+    ))?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, Uuid>(7)?, rule_from_row(row)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (vault, rule) = row?;
+        out.push((vault, rule?));
+    }
+    Ok(out)
+}
+
+/// Mirrors a `rule_add` entry (the DN is normalised). A rule id already
+/// present is a constraint error (the log refuses reuse).
+pub fn insert_rule(
+    conn: &Connection,
+    vault_id: Uuid,
+    rule: &Rule,
+    now: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO vault_rules (vault_id, rule_id, group_dn, group_name, role, scope, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            vault_id,
+            rule.id,
+            normalize_dn(&rule.group_dn),
+            rule.group_name,
+            role_text(rule.role)?,
+            scope_text(&rule.scope),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Mirrors a `rule_remove` entry. False if there was no such rule.
+pub fn remove_rule(conn: &Connection, vault_id: Uuid, rule_id: Uuid) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "DELETE FROM vault_rules WHERE vault_id = ?1 AND rule_id = ?2",
+        params![vault_id, rule_id],
+    )? == 1)
+}
+
+/// A server admin's deletion of a rule: sets `admin_removed_at`. False if no
+/// such rule or already marked.
+pub fn admin_remove_rule(
+    conn: &Connection,
+    vault_id: Uuid,
+    rule_id: Uuid,
+    now: i64,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE vault_rules SET admin_removed_at = ?3
+         WHERE vault_id = ?1 AND rule_id = ?2 AND admin_removed_at IS NULL",
+        params![vault_id, rule_id, now],
+    )? == 1)
+}
+
+// ---- pending grants (§5.4) ----
+
+/// A grant a Manager's app should sign for a directory user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingGrantRow {
+    pub user_id: Uuid,
+    pub role: Role,
+    pub scope: Scope,
+    /// The rules behind the result, ascending.
+    pub rule_ids: Vec<Uuid>,
+    pub created_at: i64,
+}
+
+/// Replaces the vault's pending grants with `rows`.
+pub fn replace_pending_grants(
+    conn: &Connection,
+    vault_id: Uuid,
+    rows: &[PendingGrantRow],
+) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM pending_grants WHERE vault_id = ?1", [vault_id])?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO pending_grants (vault_id, user_id, role, scope, rule_ids, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for row in rows {
+        stmt.execute(params![
+            vault_id,
+            row.user_id,
+            role_text(row.role)?,
+            scope_text(&row.scope),
+            serde_json::to_string(&row.rule_ids).map_err(|_| StoreError::Corrupt("rule ids"))?,
+            row.created_at
+        ])?;
+    }
+    Ok(())
+}
+
+/// The vault's pending grants, oldest first.
+pub fn pending_grants(
+    conn: &Connection,
+    vault_id: Uuid,
+) -> Result<Vec<PendingGrantRow>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT user_id, role, scope, rule_ids, created_at FROM pending_grants
+         WHERE vault_id = ?1 ORDER BY created_at, user_id",
+    )?;
+    let rows = stmt.query_map([vault_id], |row| {
+        let role: String = row.get(1)?;
+        let scope: String = row.get(2)?;
+        let ids: String = row.get(3)?;
+        Ok((|| {
+            Ok(PendingGrantRow {
+                user_id: row.get(0)?,
+                role: role_parse(&role)?,
+                scope: scope_parse(&scope)?,
+                rule_ids: serde_json::from_str(&ids)
+                    .map_err(|_| StoreError::Corrupt("rule ids"))?,
+                created_at: row.get(4)?,
+            })
+        })())
+    })?;
+    rows.map(|r: rusqlite::Result<Result<PendingGrantRow, StoreError>>| r?)
+        .collect()
+}
+
+/// Drops one pending grant (it was fulfilled). False if none.
+pub fn delete_pending_grant(
+    conn: &Connection,
+    vault_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "DELETE FROM pending_grants WHERE vault_id = ?1 AND user_id = ?2",
+        params![vault_id, user_id],
+    )? == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::fixtures::user_with_keys;
+    use crate::store::{create_vault, delete_user, test_conn};
+    use halo_server_auth::hash_token;
+
+    fn rule(n: u128, dn: &str, role: Role, scope: Scope) -> Rule {
+        Rule {
+            id: Uuid::from_u128(n),
+            group_dn: dn.into(),
+            group_name: "Ops".into(),
+            role,
+            scope,
+        }
+    }
+
+    #[test]
+    fn groups_are_cached_normalised_and_replaced() {
+        let conn = test_conn();
+        let ada = user_with_keys(&conn, "ada");
+        let bob = user_with_keys(&conn, "bob");
+        put_user_groups(
+            &conn,
+            ada,
+            &[
+                "CN=Ops, OU=Groups,DC=Halo,DC=Test".into(),
+                "cn=ops,ou=groups,dc=halo,dc=test".into(),
+                "cn=dev,ou=groups,dc=halo,dc=test".into(),
+            ],
+        )
+        .unwrap();
+        put_user_groups(&conn, bob, &["cn=x,dc=t".into()]).unwrap();
+        let groups = user_groups(&conn, ada).unwrap();
+        assert_eq!(groups.len(), 2, "duplicates collapse: {groups:?}");
+        assert!(groups.iter().all(|g| *g == normalize_dn(g)));
+        put_user_groups(&conn, ada, &[]).unwrap();
+        assert!(user_groups(&conn, ada).unwrap().is_empty());
+        assert_eq!(user_groups(&conn, bob).unwrap().len(), 1);
+        delete_user(&conn, bob).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM user_groups", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "deleting the user drops the cache");
+    }
+
+    #[test]
+    fn enrolments_are_single_use_expire_and_are_replaced() {
+        let conn = test_conn();
+        let ada = user_with_keys(&conn, "ada");
+        let first = create_enrolment(&conn, ada, &[1; 20], 100).unwrap();
+        let second = create_enrolment(&conn, ada, &[2; 20], 101).unwrap();
+        assert!(take_enrolment(&conn, &first.hash, 102).unwrap().is_none());
+        assert_eq!(
+            take_enrolment(&conn, &second.hash, 102).unwrap(),
+            Some((ada, vec![2; 20]))
+        );
+        assert!(
+            take_enrolment(&conn, &second.hash, 102).unwrap().is_none(),
+            "single use"
+        );
+        assert!(take_enrolment(&conn, &hash_token("nope"), 0)
+            .unwrap()
+            .is_none());
+        // Ten minutes, exclusive.
+        let t = create_enrolment(&conn, ada, &[3; 20], 1000).unwrap();
+        assert!(take_enrolment(&conn, &t.hash, 1000 + ENROLMENT_TTL_SECS)
+            .unwrap()
+            .is_none());
+        assert!(
+            take_enrolment(&conn, &t.hash, 1001).unwrap().is_none(),
+            "an expired take still consumed it"
+        );
+        let t = create_enrolment(&conn, ada, &[4; 20], 2000).unwrap();
+        assert!(
+            take_enrolment(&conn, &t.hash, 2000 + ENROLMENT_TTL_SECS - 1)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn sync_status_round_trips_and_is_one_row() {
+        let conn = test_conn();
+        assert!(get_sync_status(&conn).unwrap().is_none());
+        let ok = SyncStatus {
+            started_at: Some(10),
+            finished_at: Some(12),
+            outcome: SyncOutcome::Ok,
+            counts: SyncCounts {
+                checked: 5,
+                disabled: 1,
+                enabled: 2,
+                gone: 3,
+                pending: 4,
+                removed: 6,
+            },
+            error: None,
+            paused_gone: None,
+        };
+        put_sync_status(&conn, &ok).unwrap();
+        assert_eq!(get_sync_status(&conn).unwrap().unwrap(), ok);
+        let paused = SyncStatus {
+            outcome: SyncOutcome::Paused,
+            paused_gone: Some(40),
+            error: Some("boom".into()),
+            ..ok.clone()
+        };
+        put_sync_status(&conn, &paused).unwrap();
+        assert_eq!(get_sync_status(&conn).unwrap().unwrap(), paused);
+        let failed = SyncStatus {
+            outcome: SyncOutcome::Failed,
+            finished_at: None,
+            ..paused
+        };
+        put_sync_status(&conn, &failed).unwrap();
+        assert_eq!(get_sync_status(&conn).unwrap().unwrap(), failed);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ldap_sync", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    fn vault(conn: &Connection) -> Uuid {
+        let owner = user_with_keys(conn, "owner");
+        let vault = Uuid::new_v4();
+        create_vault(conn, vault, owner, &[1], 1).unwrap();
+        vault
+    }
+
+    #[test]
+    fn rules_are_mirrored_removed_and_admin_removed() {
+        let conn = test_conn();
+        let (v1, v2) = (vault(&conn), {
+            let o = user_with_keys(&conn, "o2");
+            let v = Uuid::new_v4();
+            create_vault(&conn, v, o, &[1], 1).unwrap();
+            v
+        });
+        let selected = Scope::Selected(vec![Uuid::from_u128(5), Uuid::from_u128(6)]);
+        insert_rule(
+            &conn,
+            v1,
+            &rule(1, "CN=Ops, DC=Halo", Role::Viewer, Scope::All),
+            10,
+        )
+        .unwrap();
+        insert_rule(
+            &conn,
+            v1,
+            &rule(2, "cn=dev,dc=halo", Role::Editor, selected.clone()),
+            11,
+        )
+        .unwrap();
+        insert_rule(
+            &conn,
+            v2,
+            &rule(3, "cn=x,dc=halo", Role::Editor, Scope::None),
+            12,
+        )
+        .unwrap();
+        assert!(insert_rule(&conn, v1, &rule(1, "cn=y", Role::Viewer, Scope::All), 13).is_err());
+        assert!(
+            insert_rule(&conn, v1, &rule(9, "cn=y", Role::Manager, Scope::All), 13).is_err(),
+            "no Manager rules"
+        );
+
+        let rows = vault_rules(&conn, v1).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.rule_id.as_u128()).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(rows[0].group_dn, normalize_dn("CN=Ops, DC=Halo"));
+        assert_eq!(
+            (rows[0].role, rows[0].scope.clone(), rows[0].created_at),
+            (Role::Viewer, Scope::All, 10)
+        );
+        assert_eq!(
+            (rows[1].role, rows[1].scope.clone()),
+            (Role::Editor, selected)
+        );
+        assert_eq!(rows[0].group_name, "Ops");
+        assert_eq!(vault_rules(&conn, v2).unwrap()[0].scope, Scope::None);
+        assert_eq!(all_rules(&conn).unwrap().len(), 3);
+        assert!(all_rules(&conn)
+            .unwrap()
+            .iter()
+            .any(|(v, r)| *v == v2 && r.rule_id.as_u128() == 3));
+
+        assert!(admin_remove_rule(&conn, v1, rows[0].rule_id, 20).unwrap());
+        assert!(!admin_remove_rule(&conn, v1, rows[0].rule_id, 21).unwrap());
+        assert!(!admin_remove_rule(&conn, v1, Uuid::new_v4(), 21).unwrap());
+        assert_eq!(
+            vault_rules(&conn, v1).unwrap()[0].admin_removed_at,
+            Some(20)
+        );
+        assert!(remove_rule(&conn, v1, rows[0].rule_id).unwrap());
+        assert!(!remove_rule(&conn, v1, rows[0].rule_id).unwrap());
+        assert_eq!(vault_rules(&conn, v1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pending_grants_are_replaced_listed_and_deleted() {
+        let conn = test_conn();
+        let v = vault(&conn);
+        let (a, b) = (user_with_keys(&conn, "a"), user_with_keys(&conn, "b"));
+        let row = |user, role, scope, ids: &[u128], at| PendingGrantRow {
+            user_id: user,
+            role,
+            scope,
+            rule_ids: ids.iter().map(|n| Uuid::from_u128(*n)).collect(),
+            created_at: at,
+        };
+        let first = [
+            row(b, Role::Viewer, Scope::All, &[1], 20),
+            row(
+                a,
+                Role::Editor,
+                Scope::Selected(vec![Uuid::from_u128(7)]),
+                &[1, 2],
+                10,
+            ),
+        ];
+        replace_pending_grants(&conn, v, &first).unwrap();
+        let listed = pending_grants(&conn, v).unwrap();
+        assert_eq!(listed, [first[1].clone(), first[0].clone()]);
+        replace_pending_grants(&conn, v, &first[..1]).unwrap();
+        assert_eq!(pending_grants(&conn, v).unwrap(), [first[0].clone()]);
+        assert!(delete_pending_grant(&conn, v, b).unwrap());
+        assert!(!delete_pending_grant(&conn, v, b).unwrap());
+        assert!(pending_grants(&conn, v).unwrap().is_empty());
+        replace_pending_grants(&conn, v, &first).unwrap();
+        delete_user(&conn, a).unwrap();
+        assert_eq!(
+            pending_grants(&conn, v).unwrap().len(),
+            1,
+            "a user's go with them"
+        );
+        insert_rule(&conn, v, &rule(1, "cn=a", Role::Viewer, Scope::All), 1).unwrap();
+        crate::store::delete_vault(&conn, v, 50).unwrap().unwrap();
+        assert!(vault_rules(&conn, v).unwrap().is_empty());
+        assert!(pending_grants(&conn, v).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_user_cascades_and_tombstoning_a_vault_clears_its_rules_and_pending() {
+        let conn = test_conn();
+        let v = vault(&conn);
+        let (a, b) = (user_with_keys(&conn, "a"), user_with_keys(&conn, "b"));
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        for user in [a, b] {
+            put_user_groups(&conn, user, &["cn=g,dc=t".into()]).unwrap();
+            create_enrolment(&conn, user, &[1; 20], 1).unwrap();
+        }
+        let pending = |user| PendingGrantRow {
+            user_id: user,
+            role: Role::Viewer,
+            scope: Scope::All,
+            rule_ids: vec![Uuid::from_u128(1)],
+            created_at: 1,
+        };
+        replace_pending_grants(&conn, v, &[pending(a), pending(b)]).unwrap();
+        insert_rule(&conn, v, &rule(1, "cn=g,dc=t", Role::Viewer, Scope::All), 1).unwrap();
+        assert_eq!(
+            (
+                count("user_groups"),
+                count("pending_grants"),
+                count("totp_enrolments")
+            ),
+            (2, 2, 2)
+        );
+        delete_user(&conn, a).unwrap();
+        assert_eq!(
+            (
+                count("user_groups"),
+                count("pending_grants"),
+                count("totp_enrolments")
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            count("vault_rules"),
+            1,
+            "rules belong to the vault, not users"
+        );
+        crate::store::delete_vault(&conn, v, 9).unwrap().unwrap();
+        assert_eq!((count("vault_rules"), count("pending_grants")), (0, 0));
+        assert_eq!(count("user_groups"), 1, "group cache is the user's");
+    }
+}

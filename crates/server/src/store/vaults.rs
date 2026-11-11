@@ -308,6 +308,9 @@ pub fn delete_vault(
     // A re-created vault starts over: no log, no rotation, key generation 1.
     conn.execute("DELETE FROM vault_log WHERE vault_id = ?1", [id])?;
     conn.execute("DELETE FROM rotations WHERE vault_id = ?1", [id])?;
+    // The rules came from the log; the pending grants from the rules.
+    conn.execute("DELETE FROM vault_rules WHERE vault_id = ?1", [id])?;
+    conn.execute("DELETE FROM pending_grants WHERE vault_id = ?1", [id])?;
     conn.execute(
         "UPDATE vaults SET key_id = 1, rotation_due = NULL,
                 log_head_seq = NULL, log_head_hash = NULL WHERE id = ?1",

@@ -14,7 +14,7 @@ use super::session::{AdminAuth, AdminPost, NoFields};
 use super::{error_text, redirect_with, render, Flashes, Nav};
 use crate::admin;
 use crate::backup::BackupInfo;
-use crate::store::ServerSettings;
+use crate::store::{ServerSettings, DEFAULT_DIRECTORY_SYNC_SECS};
 use crate::AppState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +118,7 @@ impl SessionsForm {
             access_ttl_secs: minutes.saturating_mul(60),
             idle_limit_days: days(&self.idle_limit_days, "idle limit")?,
             passphrase_every_days: days(&self.passphrase_every_days, "passphrase interval")?,
+            directory_sync_secs: DEFAULT_DIRECTORY_SYNC_SECS,
         })
     }
 }
@@ -170,9 +171,18 @@ pub async fn save_sessions(
     AdminPost { auth, form }: AdminPost<SessionsForm>,
 ) -> Response {
     let saved = match form.parse() {
-        Ok(settings) => admin::set_settings(&state, settings)
-            .await
-            .map_err(|err| error_text(&err)),
+        Ok(mut settings) => {
+            // This form doesn't carry the directory sync interval (yet).
+            match admin::get_settings(&state).await {
+                Ok(current) => {
+                    settings.directory_sync_secs = current.directory_sync_secs;
+                    admin::set_settings(&state, settings)
+                        .await
+                        .map_err(|err| error_text(&err))
+                }
+                Err(err) => Err(error_text(&err)),
+            }
+        }
         Err(error) => Err(error),
     };
     let flash = match saved {

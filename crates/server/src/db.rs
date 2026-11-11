@@ -194,6 +194,85 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (rotation_id, id)
     );
     "#,
+    // v4: LDAP / Active Directory (slice 4, spec §3.1, §5.4, §5.5).
+    //
+    // `users.source` is `local` | `ldap`; `directory_id` is the directory's
+    // immutable id (unique); `disabled_by` is `admin` | `directory` while
+    // `disabled = 1` (the `disabled` flag stays the single truth, so every
+    // slice 1-3 query still works); `directory_state` is `active` |
+    // `disabled` | `gone`. Existing disabled users were disabled by an admin.
+    //
+    // `user_groups` caches each directory user's groups (normalised DNs,
+    // written at every directory check); `vault_rules` mirrors the live rules
+    // of each vault's log (`role` is `viewer` | `editor`; `scope` is the JSON
+    // `"all"` | `"none"` | `{"selected":[uuid,...]}`, the same text `grants`
+    // uses; `admin_removed_at` is set when an admin deleted the rule);
+    // `pending_grants.rule_ids` is a JSON array of rule uuids.
+    // `grants.removed_reason` is `admin` | `directory` when `admin_removed_at`
+    // is set (earlier removals were by an admin); `grants.via_rules` is a JSON
+    // array of the rule uuids the member's latest `add`/`change` named, NULL
+    // for a manual member (kept in step when entries are appended, instead of
+    // replaying the log on every members listing).
+    // `ldap_sync` holds the one row `put_sync_status` writes.
+    r#"
+    ALTER TABLE users ADD COLUMN source TEXT NOT NULL DEFAULT 'local';
+    ALTER TABLE users ADD COLUMN directory_id TEXT;
+    ALTER TABLE users ADD COLUMN directory_dn TEXT;
+    ALTER TABLE users ADD COLUMN disabled_by TEXT;
+    ALTER TABLE users ADD COLUMN directory_state TEXT;
+    ALTER TABLE users ADD COLUMN directory_checked_at INTEGER;
+    ALTER TABLE users ADD COLUMN admin_from_directory INTEGER NOT NULL DEFAULT 0;
+    UPDATE users SET disabled_by = 'admin' WHERE disabled = 1;
+    CREATE UNIQUE INDEX users_directory_id ON users(directory_id)
+        WHERE directory_id IS NOT NULL;
+
+    CREATE TABLE user_groups (
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        group_dn TEXT NOT NULL,
+        PRIMARY KEY (user_id, group_dn)
+    );
+    CREATE INDEX user_groups_group ON user_groups(group_dn);
+    CREATE TABLE totp_enrolments (
+        token_hash BLOB PRIMARY KEY,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        secret BLOB NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE ldap_sync (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        started_at INTEGER,
+        finished_at INTEGER,
+        outcome TEXT,
+        counts TEXT,
+        error TEXT,
+        paused_gone INTEGER
+    );
+    CREATE TABLE vault_rules (
+        vault_id BLOB NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+        rule_id BLOB NOT NULL,
+        group_dn TEXT NOT NULL,
+        group_name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        admin_removed_at INTEGER,
+        PRIMARY KEY (vault_id, rule_id)
+    );
+    CREATE INDEX vault_rules_group ON vault_rules(group_dn);
+    CREATE TABLE pending_grants (
+        vault_id BLOB NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        rule_ids TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (vault_id, user_id)
+    );
+
+    ALTER TABLE grants ADD COLUMN removed_reason TEXT;
+    ALTER TABLE grants ADD COLUMN via_rules TEXT;
+    UPDATE grants SET removed_reason = 'admin' WHERE admin_removed_at IS NOT NULL;
+    "#,
 ];
 
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
@@ -403,10 +482,15 @@ mod tests {
             "server_settings",
             "setup_tokens",
             "staged_records",
+            "ldap_sync",
+            "pending_grants",
             "throttle",
+            "totp_enrolments",
+            "user_groups",
             "user_keys",
             "users",
             "vault_log",
+            "vault_rules",
             "vault_seq",
             "vaults",
         ] {
@@ -444,7 +528,11 @@ mod tests {
             let conn = open_connection(&path).unwrap();
             conn.execute_batch(MIGRATIONS[0]).unwrap();
             conn.pragma_update(None, "user_version", 1).unwrap();
-            crate::store::create_user(&conn, "ada", true, 5).unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, is_admin, created_at) VALUES (?1, 'ada', 1, 5)",
+                [uuid::Uuid::new_v4()],
+            )
+            .unwrap();
             let version: u32 = conn
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
@@ -584,6 +672,114 @@ mod tests {
 
             assert!(crate::store::load_log(conn, vault)?.is_empty());
             for table in ["vault_log", "grant_cks", "rotations", "staged_records"] {
+                let rows: i64 =
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+                assert_eq!(rows, 0, "{table}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_v3_database_migrates_to_v4_keeping_users_and_marking_disabled_ones_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        let (ada, bob, vault) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        {
+            let conn = open_connection(&path).unwrap();
+            for sql in &MIGRATIONS[..3] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            for (id, name, admin, disabled) in [(ada, "ada", 1, 0), (bob, "bob", 0, 1)] {
+                conn.execute(
+                    "INSERT INTO users (id, username, is_admin, disabled, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 1)",
+                    rusqlite::params![id, name, admin, disabled],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO vaults (id, owner_id, created_at) VALUES (?1, ?2, 2)",
+                rusqlite::params![vault, ada],
+            )
+            .unwrap();
+            for (user, removed) in [(ada, None), (bob, Some(7))] {
+                conn.execute(
+                    "INSERT INTO grants (vault_id, user_id, role, scope, wrapped_vk, created_at,
+                                         admin_removed_at)
+                     VALUES (?1, ?2, 'viewer', '\"all\"', x'01', 2, ?3)",
+                    rusqlite::params![vault, user, removed],
+                )
+                .unwrap();
+            }
+        }
+        let db = Db::open(&path).unwrap();
+        db.run_blocking(|conn| -> Result<(), StoreError> {
+            let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(version, MIGRATIONS.len() as u32);
+            let users = crate::store::list_users(conn)?;
+            let view: Vec<_> = users
+                .iter()
+                .map(|u| {
+                    (
+                        u.username.as_str(),
+                        u.is_admin,
+                        u.disabled,
+                        u.source,
+                        u.disabled_by,
+                        u.directory_state,
+                        u.admin_from_directory,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                view,
+                [
+                    (
+                        "ada",
+                        true,
+                        false,
+                        halo_server_api::AccountSource::Local,
+                        None,
+                        None,
+                        false
+                    ),
+                    (
+                        "bob",
+                        false,
+                        true,
+                        halo_server_api::AccountSource::Local,
+                        Some(crate::store::DisabledBy::Admin),
+                        None,
+                        false
+                    ),
+                ]
+            );
+            let members = crate::store::list_members(conn, vault)?;
+            let reasons: Vec<_> = members
+                .iter()
+                .map(|m| (m.admin_removed, m.removed_reason, m.via_rules.len()))
+                .collect();
+            assert_eq!(
+                reasons,
+                [
+                    (false, None, 0),
+                    (true, Some(halo_server_api::RemovedReason::Admin), 0)
+                ]
+            );
+            for table in [
+                "user_groups",
+                "totp_enrolments",
+                "ldap_sync",
+                "vault_rules",
+                "pending_grants",
+            ] {
                 let rows: i64 =
                     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
                 assert_eq!(rows, 0, "{table}");

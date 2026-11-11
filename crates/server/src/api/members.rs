@@ -591,8 +591,8 @@ pub async fn members(
                     scope: m.scope,
                     admin_removed: m.admin_removed,
                     added_at: m.added_at,
-                    via_rules: Vec::new(),
-                    removed_reason: m.admin_removed.then_some(api::RemovedReason::Admin),
+                    via_rules: m.via_rules,
+                    removed_reason: m.removed_reason,
                 })
                 .collect();
             // Log members with no grant row (their user was deleted).

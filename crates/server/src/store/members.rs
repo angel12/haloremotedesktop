@@ -2,7 +2,7 @@
 //! step; callers combine them with [`append_log`](super::append_log) in a
 //! single transaction so the log and the grants never disagree.
 
-use halo_server_api::{Role, Scope};
+use halo_server_api::{RemovedReason, Role, Scope};
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
@@ -62,6 +62,11 @@ pub struct MemberRow {
     pub admin_removed: bool,
     /// When the grant was made.
     pub added_at: i64,
+    /// The group rules that grant this member access (empty: a manual
+    /// member). See [`set_via_rules`].
+    pub via_rules: Vec<Uuid>,
+    /// With `admin_removed`: who cut the member off.
+    pub removed_reason: Option<RemovedReason>,
 }
 
 fn put_cks(
@@ -110,7 +115,9 @@ pub fn insert_grant(
 /// A member's new role and scope with the complete set of their other keys:
 /// `keys` replaces their `wrapped_cak` and credential keys (so narrowing
 /// drops what is no longer wanted). The vault key and `created_at`
-/// stay. Returns false if the member has no grant.
+/// stay. A `change` entry without `via_rule` makes the member manual, so
+/// this also clears `via_rules`; a rule-managed change calls [`set_via_rules`]
+/// after it. Returns false if the member has no grant.
 pub fn update_grant(
     conn: &Connection,
     vault_id: Uuid,
@@ -120,7 +127,7 @@ pub fn update_grant(
     keys: &GrantKeys,
 ) -> Result<bool, StoreError> {
     let changed = conn.execute(
-        "UPDATE grants SET role = ?3, scope = ?4, wrapped_cak = ?5
+        "UPDATE grants SET role = ?3, scope = ?4, wrapped_cak = ?5, via_rules = NULL
          WHERE vault_id = ?1 AND user_id = ?2",
         params![
             vault_id,
@@ -139,6 +146,32 @@ pub fn update_grant(
     )?;
     put_cks(conn, vault_id, user_id, &keys.wrapped_cks)?;
     Ok(true)
+}
+
+/// Records the rules named by the member's latest `add` or `change` (empty:
+/// manual). `grants.via_rules` is the mirror of the replayed log's
+/// "rule-managed" state, kept in step where the entry is appended:
+/// [`insert_grant`] leaves it manual, [`update_grant`] resets it, and the
+/// caller appending a rule-managed `add`/`change` calls this in the same
+/// transaction. A rotation ([`replace_grants`]) keeps it. (Chosen over
+/// replaying the log per listing: the store has no log state, and the
+/// members listing and sync both read it for every member.) Returns false if
+/// the member has no grant.
+pub fn set_via_rules(
+    conn: &Connection,
+    vault_id: Uuid,
+    user_id: Uuid,
+    rules: &[Uuid],
+) -> Result<bool, StoreError> {
+    let text = if rules.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(rules).map_err(|_| StoreError::Corrupt("via_rules"))?)
+    };
+    Ok(conn.execute(
+        "UPDATE grants SET via_rules = ?3 WHERE vault_id = ?1 AND user_id = ?2",
+        params![vault_id, user_id, text],
+    )? == 1)
 }
 
 /// Deletes a member's grant and credential keys. Returns false if they had
@@ -203,7 +236,7 @@ pub fn replace_grants(
 pub fn list_members(conn: &Connection, vault_id: Uuid) -> Result<Vec<MemberRow>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT g.user_id, u.username, g.role, g.scope, g.admin_removed_at IS NOT NULL,
-                g.created_at
+                g.created_at, g.removed_reason, g.via_rules
          FROM grants g JOIN users u ON u.id = g.user_id
          WHERE g.vault_id = ?1
          ORDER BY g.created_at, u.username COLLATE NOCASE",
@@ -211,31 +244,63 @@ pub fn list_members(conn: &Connection, vault_id: Uuid) -> Result<Vec<MemberRow>,
     let rows = stmt.query_map([vault_id], |row| {
         let role: String = row.get(2)?;
         let scope: String = row.get(3)?;
+        let admin_removed: bool = row.get(4)?;
+        let reason: Option<String> = row.get(6)?;
+        let via: Option<String> = row.get(7)?;
         Ok(MemberRow {
             user_id: row.get(0)?,
             username: row.get(1)?,
             role: role_from_text(&role).ok_or_else(|| corrupt(2, "grant role"))?,
             scope: serde_json::from_str(&scope).map_err(|_| corrupt(3, "grant scope"))?,
-            admin_removed: row.get(4)?,
+            admin_removed,
             added_at: row.get(5)?,
+            via_rules: match via {
+                None => Vec::new(),
+                Some(text) => {
+                    serde_json::from_str(&text).map_err(|_| corrupt(7, "grant via_rules"))?
+                }
+            },
+            removed_reason: admin_removed.then_some(match reason.as_deref() {
+                Some("directory") => RemovedReason::Directory,
+                _ => RemovedReason::Admin,
+            }),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Marks a member as removed by an administrator: they lose access and their
-/// sealed keys at once, while the grant row waits for the rotation. Returns
-/// false if they have no grant or were already marked.
+/// Marks a member as removed by an administrator ([`mark_departed`] with
+/// [`RemovedReason::Admin`]).
 pub fn mark_admin_removed(
     conn: &Connection,
     vault_id: Uuid,
     user_id: Uuid,
     now: i64,
 ) -> Result<bool, StoreError> {
+    mark_departed(conn, vault_id, user_id, RemovedReason::Admin, now)
+}
+
+/// Marks a member as departed (clearing `via_rules`): an administrator removed them, or the
+/// directory no longer lets them in (`reason`). They lose access and their
+/// sealed keys at once (and `via_rules` is cleared: a departed member is no
+/// longer rule-managed), while the grant row waits for the rotation. Returns
+/// false if they have no grant or were already marked.
+pub fn mark_departed(
+    conn: &Connection,
+    vault_id: Uuid,
+    user_id: Uuid,
+    reason: RemovedReason,
+    now: i64,
+) -> Result<bool, StoreError> {
+    let reason = match reason {
+        RemovedReason::Admin => "admin",
+        RemovedReason::Directory => "directory",
+    };
     let changed = conn.execute(
-        "UPDATE grants SET admin_removed_at = ?3, wrapped_cak = NULL
+        "UPDATE grants SET admin_removed_at = ?3, removed_reason = ?4, wrapped_cak = NULL,
+             via_rules = NULL
          WHERE vault_id = ?1 AND user_id = ?2 AND admin_removed_at IS NULL",
-        params![vault_id, user_id, now],
+        params![vault_id, user_id, now, reason],
     )?;
     if changed == 1 {
         conn.execute(
@@ -577,5 +642,72 @@ mod tests {
             deleted: false,
             key_id: 1,
         }
+    }
+
+    #[test]
+    fn departed_members_report_why_and_via_rules_follow_the_entries() {
+        let (conn, vault, ada, bob) = setup();
+        let cat = user_with_keys(&conn, "cat");
+        let (r1, r2) = (Uuid::from_u128(11), Uuid::from_u128(12));
+        for (user, at) in [(bob, 5), (cat, 6)] {
+            insert_grant(
+                &conn,
+                vault,
+                &grant(user, Role::Editor, Scope::All, GrantKeys::default()),
+                at,
+            )
+            .unwrap();
+        }
+        assert!(set_via_rules(&conn, vault, bob, &[r1, r2]).unwrap());
+        assert!(!set_via_rules(&conn, vault, Uuid::new_v4(), &[r1]).unwrap());
+        let view = |conn: &Connection| {
+            list_members(conn, vault)
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.user_id, m.via_rules, m.admin_removed, m.removed_reason))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            view(&conn),
+            [
+                (ada, vec![], false, None),
+                (bob, vec![r1, r2], false, None),
+                (cat, vec![], false, None)
+            ]
+        );
+        // A manual change clears them; a rotation keeps them.
+        assert!(update_grant(
+            &conn,
+            vault,
+            bob,
+            Role::Viewer,
+            &Scope::All,
+            &GrantKeys::default()
+        )
+        .unwrap());
+        assert!(view(&conn)[1].1.is_empty());
+        set_via_rules(&conn, vault, bob, &[r1]).unwrap();
+        let keep = [
+            grant(ada, Role::Manager, Scope::All, GrantKeys::default()),
+            grant(bob, Role::Viewer, Scope::All, GrantKeys::default()),
+        ];
+        replace_grants(&conn, vault, &keep, 9).unwrap();
+        assert_eq!(view(&conn)[1].1, vec![r1]);
+        set_via_rules(&conn, vault, bob, &[]).unwrap();
+        assert!(view(&conn)[1].1.is_empty());
+
+        set_via_rules(&conn, vault, bob, &[r1]).unwrap();
+        assert_eq!(view(&conn)[1].1, vec![r1]);
+        assert!(mark_departed(&conn, vault, bob, RemovedReason::Directory, 10).unwrap());
+        assert!(!mark_departed(&conn, vault, bob, RemovedReason::Admin, 11).unwrap());
+        assert!(mark_admin_removed(&conn, vault, ada, 12).unwrap());
+        assert_eq!(
+            view(&conn),
+            [
+                (ada, vec![], true, Some(RemovedReason::Admin)),
+                (bob, vec![], true, Some(RemovedReason::Directory)),
+            ]
+        );
+        assert_eq!(admin_removed_members(&conn, vault).unwrap().len(), 2);
     }
 }
