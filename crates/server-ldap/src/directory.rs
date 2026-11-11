@@ -1,14 +1,21 @@
 //! Connections, the service-connection pool, and user / group lookups.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, LdapError, Scope, SearchEntry, SearchOptions};
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::client::WebPkiServerVerifier;
 use tokio_rustls::rustls::crypto::ring::default_provider;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+};
 
 use crate::settings::{parse_ca, LdapSettings, Preset, SettingsError};
 use crate::text::{
@@ -76,6 +83,8 @@ pub enum BindOutcome {
 struct Inner {
     settings: LdapSettings,
     tls: Arc<ClientConfig>,
+    /// Where the recording verifier leaves the peer certificate, if recording.
+    record: Option<PeerCert>,
     idle: Mutex<Vec<Ldap>>,
     /// Bounds concurrent service connections (idle and in use) to `MAX_IDLE`.
     permits: Arc<Semaphore>,
@@ -96,7 +105,65 @@ impl std::fmt::Debug for Directory {
     }
 }
 
-fn build_tls(s: &LdapSettings) -> Result<Arc<ClientConfig>, SettingsError> {
+/// Where a recording verifier leaves the server's end-entity certificate (DER).
+pub(crate) type PeerCert = Arc<Mutex<Option<Vec<u8>>>>;
+
+/// Delegates every decision to the real WebPki verifier and, once it accepts a
+/// chain, keeps the end-entity certificate. Verification is exactly as strict.
+#[derive(Debug)]
+struct RecordingVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    seen: PeerCert,
+}
+
+impl ServerCertVerifier for RecordingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let ok = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(end_entity.as_ref().to_vec());
+        Ok(ok)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn build_tls(
+    s: &LdapSettings,
+    record: Option<PeerCert>,
+) -> Result<Arc<ClientConfig>, SettingsError> {
     let mut roots = RootCertStore::empty();
     let ca = match &s.custom_ca_pem {
         Some(p) if !p.trim().is_empty() => Some(parse_ca(p)?),
@@ -115,11 +182,22 @@ fn build_tls(s: &LdapSettings) -> Result<Arc<ClientConfig>, SettingsError> {
             .add(c)
             .map_err(|e| SettingsError::BadCa(e.to_string()))?;
     }
-    let cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let provider = Arc::new(default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| SettingsError::BadCa(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .map_err(|e| SettingsError::BadCa(e.to_string()))?;
+    let cfg = match record {
+        None => builder.with_root_certificates(roots).with_no_client_auth(),
+        Some(seen) => {
+            let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| SettingsError::BadCa(e.to_string()))?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(RecordingVerifier { inner, seen }))
+                .with_no_client_auth()
+        }
+    };
     Ok(Arc::new(cfg))
 }
 
@@ -187,12 +265,21 @@ impl Directory {
     /// Builds the TLS config (system roots plus the custom CA, or the CA alone)
     /// after checking the settings are complete.
     pub fn new(settings: LdapSettings) -> Result<Directory, SettingsError> {
+        Self::build(settings, None)
+    }
+
+    /// Like `new`, and the TLS handshake leaves the server certificate in `record`.
+    pub(crate) fn build(
+        settings: LdapSettings,
+        record: Option<PeerCert>,
+    ) -> Result<Directory, SettingsError> {
         settings.check(true)?;
-        let tls = build_tls(&settings)?;
+        let tls = build_tls(&settings, record.clone())?;
         Ok(Directory {
             inner: Arc::new(Inner {
                 settings,
                 tls,
+                record,
                 idle: Mutex::new(Vec::new()),
                 permits: Arc::new(Semaphore::new(MAX_IDLE)),
             }),
@@ -206,6 +293,10 @@ impl Directory {
     // ---- connections -------------------------------------------------------
 
     async fn connect_url(&self, url: &str) -> Result<Ldap, DirectoryError> {
+        // A certificate from an earlier, failed attempt must not outlive it.
+        if let Some(seen) = &self.inner.record {
+            seen.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
         let s = &self.inner.settings;
         let ldaps = url.starts_with("ldaps://");
         let starttls = !ldaps && !s.allow_unencrypted;
@@ -239,7 +330,7 @@ impl Directory {
     }
 
     /// Opens a connection, trying each URL in turn while connect / TLS errors last.
-    async fn connect(&self) -> Result<Ldap, DirectoryError> {
+    pub(crate) async fn connect(&self) -> Result<Ldap, DirectoryError> {
         let mut last = DirectoryError::Unreachable("no directory URL".to_string());
         for url in &self.inner.settings.urls {
             match self.connect_url(url).await {
@@ -269,6 +360,12 @@ impl Directory {
             }
         }
         let mut ldap = self.connect().await?;
+        self.bind_service(&mut ldap).await?;
+        Ok((ldap, false))
+    }
+
+    /// Binds a fresh connection as the service account.
+    pub(crate) async fn bind_service(&self, ldap: &mut Ldap) -> Result<(), DirectoryError> {
         let s = &self.inner.settings;
         // An empty password would be an anonymous bind, which "succeeds".
         if s.bind_password.is_empty() {
@@ -280,12 +377,19 @@ impl Directory {
             .await
             .map_err(op_error)?;
         match res.rc {
-            0 => Ok((ldap, false)),
+            0 => Ok(()),
             49 => Err(DirectoryError::ServiceBind),
             rc => Err(DirectoryError::Protocol(format!(
                 "service bind failed with result {rc}"
             ))),
         }
+    }
+
+    /// A one-entry read of `base` (base scope), for "is it readable".
+    pub(crate) async fn read_base(&self, base: &str) -> Result<(), DirectoryError> {
+        self.search_raw(base, Scope::Base, "(objectClass=*)", &["1.1"], 1)
+            .await
+            .map(|_| ())
     }
 
     fn checkin(&self, ldap: Ldap) {

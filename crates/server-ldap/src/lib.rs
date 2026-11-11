@@ -13,10 +13,14 @@
 
 mod directory;
 mod settings;
+mod test_connection;
 mod text;
 
 pub use directory::{BindOutcome, Directory, DirectoryError, DirectoryGroup, DirectoryUser};
 pub use settings::{LdapSettings, Preset, Provisioning, SettingsError};
+pub use test_connection::{
+    test_connection, CertSummary, StepStatus, TestReport, TestStep, TestUserResult,
+};
 pub use text::{
     directory_id_filter, directory_id_from, dn_eq, escape_filter_bytes, escape_filter_value,
     normalize_dn,

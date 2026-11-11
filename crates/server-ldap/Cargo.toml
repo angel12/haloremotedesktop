@@ -10,6 +10,7 @@ description = "Directory client for the Halo server: LDAP and Active Directory l
 ldap3.workspace = true
 tokio-rustls.workspace = true
 rustls-native-certs.workspace = true
+x509-parser.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
