@@ -25,6 +25,44 @@
 //! which user will use it. **Read the port again for every sign-in** (and every
 //! password change). Computing codes from the secret (RFC 6238, HMAC-SHA1,
 //! 30-second steps, 6 digits) works too, with the same once-per-step rule per user.
+//!
+//! # Directory
+//!
+//! Beside the Halo server runs an in-process LDAP test server
+//! (`halo-ldap-testserver`: Active Directory profile, seeded, StartTLS with a
+//! throwaway CA) for the life of [`TestHaloServer`], at [`TestHaloServer::ldap_url`]
+//! (`ldap://localhost:<port>`). The server's LDAP settings are stored and
+//! loaded before it serves: Active Directory preset, that URL, the CA
+//! certificate, the service account, user base `ou=people,dc=halo,dc=test`,
+//! group base `ou=groups,dc=halo,dc=test`, required group `halo-users`, admin
+//! group `halo-admins`, automatic provisioning, Require TOTP on, enabled. The
+//! directory users are [`DIRECTORY_USERNAMES`] (`dana`, `eli`, `fay`), all with
+//! password [`DIRECTORY_PASSWORD`] (`directory-pass`); `fay` is an admin there.
+//! `HALO_LDAP_BIND_PASSWORD` would override the service password the server
+//! binds with, so [`TestHaloServer::start`] fails when it is set (unset it); the
+//! library never changes the environment. No background directory sync runs (the scheduler belongs to the production
+//! `serve::run`, which the test server doesn't use).
+//!
+//! A directory user has no TOTP secret until the first sign-in, which answers
+//! `totp_enrolment_required` with a random secret. The UI test can't read the
+//! QR code, so the code port has an optional second protocol:
+//!
+//! * A client that sends nothing (the connection stays quiet for 1 s)
+//!   gets today's answer: a code unused for all of the three local users.
+//! * A client that sends one line, a username (`dana\n`), gets a six-digit
+//!   code and a newline for that user: from the user's stored secret if the
+//!   user has enrolled, otherwise from the secret of the user's pending
+//!   enrolment (the one the last `totp_enrolment_required` answer carried).
+//!   The code is for the first step later than the last one that user used,
+//!   waiting for it if needed (up to 30 s). A user with neither gets
+//!   `ERR no secret for <name>\n`; a name that isn't a known user gets
+//!   `ERR unknown user\n`. Names match without regard to case. A name
+//!   without a newline counts once the connection has been quiet for 1 s.
+//!
+//! So an enrolment is: sign in (answer `totp_enrolment_required`), connect to
+//! the code port and send `dana\n`, then `POST /auth/signin/enrol` with the
+//! code. Later sign-ins send `dana\n` again and use the new code (a code works
+//! once, and the enrolment's code counts as used).
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
@@ -32,10 +70,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use halo_core_vault::{create_user_keys, KdfParams};
+use halo_ldap_testserver::{Directory, LdapTestServer, Profile, TestCa, SERVICE_PASSWORD};
 use halo_server::state::ServerParts;
 use halo_server::{api, serve, store, AppState, Config, DataDir, Db, SystemClock};
 use halo_server_auth::{totp_at, PasswordParams, TotpSecret, TOTP_STEP_SECS};
-use tokio::io::AsyncWriteExt;
+use halo_server_ldap::{LdapSettings, Preset, Provisioning};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -47,6 +87,10 @@ pub const BEA: &str = "bea";
 pub const CY: &str = "cy";
 /// All seeded users, `ada` first.
 pub const USERNAMES: [&str; 3] = [USERNAME, BEA, CY];
+/// The directory users (`dana`, `eli`, `fay`).
+pub const DIRECTORY_USERNAMES: [&str; 3] = ["dana", "eli", "fay"];
+/// The password of every directory user.
+pub const DIRECTORY_PASSWORD: &str = halo_ldap_testserver::SEED_PASSWORD;
 /// The passphrase that opens the wrapped key pair of [`BEA`] and [`CY`].
 pub const PASSPHRASE: &str = "halo-test-passphrase";
 /// The password of every seeded user.
@@ -81,10 +125,23 @@ fn now_secs() -> u64 {
 
 fn code_at(step: u64) -> String {
     let secret = TotpSecret::from_base32(TOTP_SECRET_BASE32).map(|s| s.as_bytes().to_vec());
-    format!(
-        "{:06}",
-        totp_at(&secret.unwrap_or_default(), step * TOTP_STEP_SECS)
-    )
+    code_with(&secret.unwrap_or_default(), step)
+}
+
+fn code_with(secret: &[u8], step: u64) -> String {
+    format!("{:06}", totp_at(secret, step * TOTP_STEP_SECS))
+}
+
+/// The step to use: the current one, or, when that isn't later than the last
+/// used one, the one after it, after waiting for it.
+async fn unused_step(last: Option<u64>) -> u64 {
+    let mut step = now_secs() / TOTP_STEP_SECS;
+    if let Some(used) = last.filter(|used| step <= *used) {
+        step = used + 1;
+        let wait = (step * TOTP_STEP_SECS).saturating_sub(now_secs());
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+    step
 }
 
 /// A code that is unused for every seeded user: the current step's, or, when
@@ -104,13 +161,62 @@ pub async fn next_code(state: &AppState) -> String {
         .await
         .ok()
         .flatten();
-    let mut step = now_secs() / TOTP_STEP_SECS;
-    if let Some(used) = last.filter(|used| step <= *used) {
-        step = used + 1;
-        let wait = (step * TOTP_STEP_SECS).saturating_sub(now_secs());
-        tokio::time::sleep(Duration::from_secs(wait)).await;
+    code_at(unused_step(last).await)
+}
+
+/// A user's TOTP secret and the last step they used.
+type Secret = (Vec<u8>, Option<u64>);
+
+/// A code for one user's own secret (stored, else pending enrolment), unused
+/// by that user; `Err` is the text after `ERR `. Names match without regard
+/// to case, as at sign-in (the username column is `COLLATE NOCASE`).
+pub async fn next_code_for(state: &AppState, name: &str) -> Result<String, String> {
+    let name = name.trim().to_owned();
+    let name_for_error = name.clone();
+    let now = state.now();
+    let found = state
+        .db()
+        .run(
+            move |conn| -> Result<Result<Secret, bool>, halo_server::StoreError> {
+                let Some(user) = store::user_secrets_by_name(conn, &name)? else {
+                    return Ok(Err(false));
+                };
+                if let Some(secret) = user.totp_secret {
+                    return Ok(Ok((secret, user.totp_last_step)));
+                }
+                let pending = store::pending_enrolment_secret(conn, user.user.id, now)?;
+                Ok(pending.map(|secret| (secret, None)).ok_or(true))
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    match found {
+        Ok((secret, last)) => Ok(code_with(&secret, unused_step(last).await)),
+        Err(false) => Err("unknown user".to_owned()),
+        Err(true) => Err(format!("no secret for {}", name_for_error)),
     }
-    code_at(step)
+}
+
+/// Serves one code-port connection (see the crate doc).
+async fn answer(state: AppState, stream: tokio::net::TcpStream) {
+    // Read what the client sends for up to a second. Partial data at the end
+    // of the wait (no newline yet) is taken as the name; a client that sent
+    // nothing gets the answer for the local users.
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), reader.read_until(b'\n', &mut line)).await;
+    let text = String::from_utf8_lossy(&line);
+    let name = Some(text.trim().to_owned()).filter(|l| !l.is_empty());
+    let reply = match name {
+        None => next_code(&state).await,
+        Some(name) => match next_code_for(&state, &name).await {
+            Ok(code) => code,
+            Err(e) => format!("ERR {e}"),
+        },
+    };
+    let mut stream = reader.into_inner();
+    let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
 /// A running test server. Dropping it stops both ports and deletes its data.
@@ -118,6 +224,7 @@ pub struct TestHaloServer {
     pub api: SocketAddr,
     pub codes: SocketAddr,
     pub state: AppState,
+    ldap: LdapTestServer,
     tasks: Vec<JoinHandle<()>>,
     _dir: tempfile::TempDir,
 }
@@ -156,6 +263,14 @@ impl TestHaloServer {
         })
         .map_err(|e| fail("server state")(e.to_string()))?;
         seed(&state).await?;
+        if std::env::var("HALO_LDAP_BIND_PASSWORD").is_ok_and(|p| !p.is_empty()) {
+            return Err(StartError(
+                "HALO_LDAP_BIND_PASSWORD is set and would override the test directory's \
+                 service password: unset it"
+                    .into(),
+            ));
+        }
+        let ldap = start_directory(&state).await?;
 
         let app = api::app(state.clone());
         let server = tokio::spawn(async move {
@@ -163,22 +278,23 @@ impl TestHaloServer {
         });
         let code_state = state.clone();
         let code_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = codes.accept().await {
-                let state = code_state.clone();
-                tokio::spawn(async move {
-                    let code = next_code(&state).await;
-                    let _ = stream.write_all(format!("{code}\n").as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                });
+            while let Ok((stream, _)) = codes.accept().await {
+                tokio::spawn(answer(code_state.clone(), stream));
             }
         });
         Ok(TestHaloServer {
             api: api_addr,
             codes: codes_addr,
             state,
+            ldap,
             tasks: vec![server, code_task],
             _dir: dir,
         })
+    }
+
+    /// The directory's URL (`ldap://localhost:<port>`, StartTLS).
+    pub fn ldap_url(&self) -> String {
+        self.ldap.url()
     }
 
     /// `http://127.0.0.1:<port>`: the URL to sign in with.
@@ -193,6 +309,38 @@ impl Drop for TestHaloServer {
             t.abort();
         }
     }
+}
+
+/// Starts the directory and stores and loads the server's LDAP settings.
+async fn start_directory(state: &AppState) -> Result<LdapTestServer, StartError> {
+    let dir = Directory::seeded(Profile::ActiveDirectory);
+    let ca = TestCa::new();
+    let ldap = LdapTestServer::start_with_starttls(dir.clone(), ca.server_config("localhost"))
+        .await
+        .map_err(|e| fail("start the directory")(e.to_string()))?;
+    let base = dir.base_dn();
+    let mut settings = LdapSettings::preset_defaults(Preset::ActiveDirectory);
+    settings.enabled = true;
+    settings.urls = vec![ldap.url()];
+    settings.custom_ca_pem = Some(ca.cert_pem());
+    settings.bind_dn = dir.service_dn();
+    settings.bind_password = SERVICE_PASSWORD.to_string();
+    settings.user_base = format!("ou=people,{base}");
+    settings.group_base = format!("ou=groups,{base}");
+    settings.required_group = Some(format!("cn=halo-users,ou=groups,{base}"));
+    settings.admin_group = Some(format!("cn=halo-admins,ou=groups,{base}"));
+    settings.provisioning = Provisioning::Automatic;
+    settings.require_totp = true;
+    state
+        .db()
+        .run(move |conn| store::put_ldap_settings(conn, &settings))
+        .await
+        .map_err(|e| fail("store the LDAP settings")(e.to_string()))?;
+    state
+        .reload_directory()
+        .await
+        .map_err(|e| fail("load the directory")(e.to_string()))?;
+    Ok(ldap)
 }
 
 async fn seed(state: &AppState) -> Result<(), StartError> {

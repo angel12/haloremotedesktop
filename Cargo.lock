@@ -1891,11 +1891,14 @@ name = "halo-server-testserver"
 version = "0.1.0"
 dependencies = [
  "halo-core-vault",
+ "halo-ldap-testserver",
  "halo-server",
  "halo-server-api",
  "halo-server-auth",
+ "halo-server-ldap",
  "halo-sync-http",
  "reqwest",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

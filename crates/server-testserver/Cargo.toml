@@ -12,11 +12,14 @@ halo-core-vault.workspace = true
 halo-server-auth.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tempfile.workspace = true
+halo-ldap-testserver.workspace = true
+halo-server-ldap.workspace = true
 
 [dev-dependencies]
 halo-sync-http.workspace = true
 halo-server-api.workspace = true
 reqwest.workspace = true
+serde_json.workspace = true
 
 [[bin]]
 name = "test-halo-server"

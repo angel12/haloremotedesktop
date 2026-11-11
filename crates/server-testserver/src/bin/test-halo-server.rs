@@ -7,6 +7,9 @@
 //! code unused for all three users (waiting up to 30 s for the next one).
 //! Read it for every sign-in.
 //! TOTP secret (base32): JBQWY3ZAORSXG5BAKRHVIUBANNSXSIJB.
+//! A directory (LDAP, StartTLS) runs beside it: users `dana`, `eli`, `fay`,
+//! password `directory-pass`, TOTP required (enrol on first sign-in). Send a
+//! username line (`dana`) to the code port for that user's code.
 
 use halo_server_testserver::{TestHaloServer, DEFAULT_PORT};
 
@@ -42,6 +45,13 @@ async fn main() {
     println!(
         "test-halo-server listening on {}, codes on {}",
         server.api, server.codes
+    );
+    println!(
+        "directory (StartTLS, Active Directory profile): {}",
+        server.ldap_url()
+    );
+    println!(
+        "directory users dana, eli, fay, password directory-pass (code port: send the username)"
     );
     let _ = tokio::signal::ctrl_c().await;
 }

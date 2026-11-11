@@ -147,6 +147,22 @@ pub fn create_enrolment(
     Ok(token)
 }
 
+/// The secret of the user's pending enrolment, if there is one that hasn't
+/// expired at `now`. Doesn't consume it.
+pub fn pending_enrolment_secret(
+    conn: &Connection,
+    user_id: Uuid,
+    now: i64,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT secret FROM totp_enrolments WHERE user_id = ?1 AND expires_at > ?2",
+            params![user_id, now],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Consumes an enrolment (single use: a wrong code afterwards starts over):
 /// `(user id, secret)` if the token is known and not expired. An expired row
 /// is deleted and reported as `None`.
@@ -564,6 +580,26 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM user_groups", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0, "deleting the user drops the cache");
+    }
+
+    #[test]
+    fn a_pending_enrolment_secret_is_readable_until_it_expires() {
+        let conn = test_conn();
+        let ada = user_with_keys(&conn, "ada");
+        assert_eq!(pending_enrolment_secret(&conn, ada, 0).unwrap(), None);
+        let t = create_enrolment(&conn, ada, &[7; 20], 100).unwrap();
+        let live = 100 + ENROLMENT_TTL_SECS - 1;
+        assert_eq!(
+            pending_enrolment_secret(&conn, ada, live).unwrap(),
+            Some(vec![7; 20])
+        );
+        assert!(take_enrolment(&conn, &t.hash, live).unwrap().is_some());
+        assert_eq!(pending_enrolment_secret(&conn, ada, live).unwrap(), None);
+        create_enrolment(&conn, ada, &[8; 20], 100).unwrap();
+        assert_eq!(
+            pending_enrolment_secret(&conn, ada, 100 + ENROLMENT_TTL_SECS).unwrap(),
+            None
+        );
     }
 
     #[test]

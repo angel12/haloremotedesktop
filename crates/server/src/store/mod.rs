@@ -33,9 +33,10 @@ pub use devices::{
 pub use directory::{
     add_exclusion, admin_remove_rule, all_rules, count_active_users_in_group, create_enrolment,
     delete_exclusion, delete_pending_grant, exclusions, get_sync_status, insert_rule,
-    pending_grants, put_sync_status, put_user_groups, remove_rule, replace_pending_grants,
-    take_enrolment, user_groups, users_in_group, vault_rules, vaults_with_rule_activity,
-    PendingGrantRow, RuleRow, SyncCounts, SyncOutcome, SyncStatus, ENROLMENT_TTL_SECS,
+    pending_enrolment_secret, pending_grants, put_sync_status, put_user_groups, remove_rule,
+    replace_pending_grants, take_enrolment, user_groups, users_in_group, vault_rules,
+    vaults_with_rule_activity, PendingGrantRow, RuleRow, SyncCounts, SyncOutcome, SyncStatus,
+    ENROLMENT_TTL_SECS,
 };
 pub use invites::{create_invite, delete_invites_for, find_invite, mark_invite_used, Invite};
 pub use keys::{get_key_pair, insert_key_pair, update_passphrase_wrap, StoredKeyPair};
