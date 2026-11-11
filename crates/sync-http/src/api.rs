@@ -5,13 +5,16 @@
 use std::time::Duration;
 
 use halo_server_api::{
-    ApiError, ApiVersion, AppendLogRequest, AppendLogResponse, ChangePasswordRequest,
-    ChangesResponse, CommitRotationRequest, CommitRotationResponse, CreateVaultRequest,
-    DeviceRename, EnrolTotpRequest, EnrolmentInfo, ErrorCode, GroupsResponse, InviteInfo, KeyPair,
-    LeaveRequest, LogResponse, MembersResponse, PassphraseUpdate, PendingGrantsResponse,
-    PushRequest, PushResponse, RefreshRequest, RefreshResponse, RulesResponse, SignInRequest,
-    SignInResponse, StageRequest, StartRotationRequest, StartRotationResponse, UsersResponse,
-    VaultList, VaultSummary, API_VERSION, API_VERSION_HEADER,
+    ActivityPage, ApiError, ApiVersion, AppendLogRequest, AppendLogResponse, ApproveRequest,
+    Challenge, ChallengeAnswer, ChangePasswordRequest, ChangesResponse, CommitRotationRequest,
+    CommitRotationResponse, CreateVaultRequest, DeviceRename, EnrolTotpRequest, EnrolmentInfo,
+    ErrorCode, GroupsResponse, Holder, InviteInfo, KeyPair, LeaveRequest, LogResponse,
+    ManagerPendingRecover, MembersResponse, MyRecoveryRequest, MySeed, OpenRequest,
+    PassphraseUpdate, PendingGrantsResponse, PendingRecover, PostSuccessor, PushRequest,
+    PushResponse, PutEscrow, PutRecoveryKey, RecoverRequest, RecoveryKeyInfo, RecoveryKeyUpdate,
+    RecoveryMaterial, RecoveryRequestBody, RefreshRequest, RefreshResponse, RulesResponse,
+    ShareSeed, SignInRequest, SignInResponse, StageRequest, StartRotationRequest,
+    StartRotationResponse, UsersResponse, VaultList, VaultSummary, API_VERSION, API_VERSION_HEADER,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
@@ -569,5 +572,290 @@ impl ApiClient {
             None::<&()>,
         )
         .await
+    }
+
+    /// `GET /recovery/key`: the server's current Recovery Key and its
+    /// successor chain; `recovery_not_set_up` (404) before the first one.
+    pub async fn recovery_key(&self, access: &str) -> Result<RecoveryKeyInfo, ClientError> {
+        self.json(Method::GET, "/recovery/key", Some(access), None::<&()>)
+            .await
+    }
+
+    /// `PUT /recovery/key`: a flagged user sets up the first key and becomes
+    /// its first confirmed holder; `recovery_exists` (409) afterwards.
+    pub async fn put_recovery_key(
+        &self,
+        access: &str,
+        request: &PutRecoveryKey,
+    ) -> Result<RecoveryKeyInfo, ClientError> {
+        self.json(Method::PUT, "/recovery/key", Some(access), Some(request))
+            .await
+    }
+
+    /// `POST /recovery/successor` (holder): replaces the key by the one a
+    /// signed successor statement names.
+    pub async fn post_successor(
+        &self,
+        access: &str,
+        request: &PostSuccessor,
+    ) -> Result<RecoveryKeyInfo, ClientError> {
+        self.json(
+            Method::POST,
+            "/recovery/successor",
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `GET /recovery/holders` (holder): every flagged user, confirmed or
+    /// waiting, with their public keys.
+    pub async fn recovery_holders(&self, access: &str) -> Result<Vec<Holder>, ClientError> {
+        self.json(Method::GET, "/recovery/holders", Some(access), None::<&()>)
+            .await
+    }
+
+    /// `PUT /recovery/holders/{user}` (holder): shares the seed with a
+    /// waiting Recovery admin.
+    pub async fn share_recovery_seed(
+        &self,
+        access: &str,
+        user: Uuid,
+        request: &ShareSeed,
+    ) -> Result<(), ClientError> {
+        self.empty(
+            Method::PUT,
+            &format!("/recovery/holders/{user}"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `GET /recovery/seed`: the caller's seed sealed to their own key.
+    pub async fn my_recovery_seed(&self, access: &str) -> Result<MySeed, ClientError> {
+        self.json(Method::GET, "/recovery/seed", Some(access), None::<&()>)
+            .await
+    }
+
+    /// `POST /recovery/challenge`: a break-glass nonce to sign.
+    pub async fn recovery_challenge(&self, access: &str) -> Result<Challenge, ClientError> {
+        self.json(
+            Method::POST,
+            "/recovery/challenge",
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `POST /recovery/challenge/answer`: the Recovery Key's proof, bound to
+    /// this access token.
+    pub async fn answer_recovery_challenge(
+        &self,
+        access: &str,
+        answer: &ChallengeAnswer,
+    ) -> Result<(), ClientError> {
+        self.empty(
+            Method::POST,
+            "/recovery/challenge/answer",
+            Some(access),
+            Some(answer),
+        )
+        .await
+    }
+
+    /// `POST /me/recovery-request`: asks to recover the account with fresh
+    /// keys; `request_pending` (409) when one is open.
+    pub async fn create_recovery_request(
+        &self,
+        access: &str,
+        request: &RecoveryRequestBody,
+    ) -> Result<MyRecoveryRequest, ClientError> {
+        self.json(
+            Method::POST,
+            "/me/recovery-request",
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `GET /me/recovery-request`: the caller's latest request.
+    pub async fn my_recovery_request(
+        &self,
+        access: &str,
+    ) -> Result<MyRecoveryRequest, ClientError> {
+        self.json(
+            Method::GET,
+            "/me/recovery-request",
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `DELETE /me/recovery-request`: cancels the open request.
+    pub async fn cancel_recovery_request(&self, access: &str) -> Result<(), ClientError> {
+        self.empty(
+            Method::DELETE,
+            "/me/recovery-request",
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `GET /recovery/requests` (holder): the open requests.
+    pub async fn recovery_requests(&self, access: &str) -> Result<Vec<OpenRequest>, ClientError> {
+        self.json(Method::GET, "/recovery/requests", Some(access), None::<&()>)
+            .await
+    }
+
+    /// `POST /recovery/requests/{id}/approve` (holder): with the signed
+    /// `key_reset` statement.
+    pub async fn approve_recovery_request(
+        &self,
+        access: &str,
+        id: Uuid,
+        request: &ApproveRequest,
+    ) -> Result<(), ClientError> {
+        self.empty(
+            Method::POST,
+            &format!("/recovery/requests/{id}/approve"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `POST /recovery/requests/{id}/deny` (holder).
+    pub async fn deny_recovery_request(&self, access: &str, id: Uuid) -> Result<(), ClientError> {
+        self.empty(
+            Method::POST,
+            &format!("/recovery/requests/{id}/deny"),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `GET /recovery/pending` (holder): members waiting to be re-granted
+    /// into recoverable vaults.
+    pub async fn recovery_pending(&self, access: &str) -> Result<Vec<PendingRecover>, ClientError> {
+        self.json(Method::GET, "/recovery/pending", Some(access), None::<&()>)
+            .await
+    }
+
+    /// `GET /recovery/vaults/{v}/material?user=` (holder): the log, escrow
+    /// and key-reset statement needed to re-grant `user` into `vault`.
+    pub async fn recovery_material(
+        &self,
+        access: &str,
+        vault: Uuid,
+        user: Uuid,
+    ) -> Result<RecoveryMaterial, ClientError> {
+        self.json(
+            Method::GET,
+            &format!("/recovery/vaults/{vault}/material?user={user}"),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `POST /recovery/vaults/{v}/recover` (holder): the signed `recover`
+    /// entry with the member's new grant.
+    pub async fn post_recovery_recover(
+        &self,
+        access: &str,
+        vault: Uuid,
+        request: &RecoverRequest,
+    ) -> Result<AppendLogResponse, ClientError> {
+        self.json(
+            Method::POST,
+            &format!("/recovery/vaults/{vault}/recover"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `GET /vaults/{v}/pending-recovers` (Managers only).
+    pub async fn manager_pending_recovers(
+        &self,
+        access: &str,
+        vault: Uuid,
+    ) -> Result<Vec<ManagerPendingRecover>, ClientError> {
+        self.json(
+            Method::GET,
+            &format!("/vaults/{vault}/pending-recovers"),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `PUT /vaults/{v}/escrow` (Manager): turns recovery on or refreshes the
+    /// escrow, with the signed log entry that records it.
+    pub async fn put_escrow(
+        &self,
+        access: &str,
+        vault: Uuid,
+        request: &PutEscrow,
+    ) -> Result<AppendLogResponse, ClientError> {
+        self.json(
+            Method::PUT,
+            &format!("/vaults/{vault}/escrow"),
+            Some(access),
+            Some(request),
+        )
+        .await
+    }
+
+    /// `GET /users/{id}/key-reset`: the statement of the user's latest
+    /// approved recovery.
+    pub async fn key_reset_of(
+        &self,
+        access: &str,
+        user: Uuid,
+    ) -> Result<ApproveRequest, ClientError> {
+        self.json(
+            Method::GET,
+            &format!("/users/{user}/key-reset"),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `POST /me/keypair/recovery`: replaces only the Recovery Key wrap.
+    pub async fn update_recovery_wrap(
+        &self,
+        access: &str,
+        update: &RecoveryKeyUpdate,
+    ) -> Result<(), ClientError> {
+        self.empty(
+            Method::POST,
+            "/me/keypair/recovery",
+            Some(access),
+            Some(update),
+        )
+        .await
+    }
+
+    /// `GET /me/activity?before=`: the caller's own audit events, newest
+    /// first; `before` is the lowest `seq` already seen.
+    pub async fn activity(
+        &self,
+        access: &str,
+        before: Option<u64>,
+    ) -> Result<ActivityPage, ClientError> {
+        let route = match before {
+            Some(seq) => format!("/me/activity?before={seq}"),
+            None => "/me/activity".to_owned(),
+        };
+        self.json(Method::GET, &route, Some(access), None::<&()>)
+            .await
     }
 }

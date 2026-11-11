@@ -354,6 +354,14 @@ pub struct Observer {
     pub events: Mutex<Vec<(Uuid, halo_sync_http::VaultEvent)>>,
     /// Vaults the server said have pending grants, in order.
     pub pending: Mutex<Vec<Uuid>>,
+    /// Vaults the server said have pending recovers, in order.
+    pub pending_recovers: Mutex<Vec<Uuid>>,
+    /// Open-request counts sent to holders, in order.
+    pub recovery_requests: Mutex<Vec<u32>>,
+    /// Waiting-holder counts sent to holders, in order.
+    pub recovery_holders: Mutex<Vec<u32>>,
+    /// States of the user's own recovery request, in order.
+    pub recovery_request: Mutex<Vec<halo_server_api::RequestState>>,
     /// How many times the stream became ready.
     pub ready: std::sync::atomic::AtomicUsize,
 }
@@ -373,6 +381,18 @@ impl halo_sync_http::SyncObserver for Observer {
     }
     fn pending_grants(&self, vault: Uuid) {
         self.pending.lock().unwrap().push(vault);
+    }
+    fn pending_recovers(&self, vault: Uuid) {
+        self.pending_recovers.lock().unwrap().push(vault);
+    }
+    fn recovery_requests(&self, count: u32) {
+        self.recovery_requests.lock().unwrap().push(count);
+    }
+    fn recovery_holders(&self, count: u32) {
+        self.recovery_holders.lock().unwrap().push(count);
+    }
+    fn recovery_request(&self, state: halo_server_api::RequestState) {
+        self.recovery_request.lock().unwrap().push(state);
     }
     fn stream_ready(&self) {
         self.ready.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

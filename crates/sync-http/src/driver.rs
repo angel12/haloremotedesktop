@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use halo_server_api::{ApiVersion, ErrorCode, SignOutReason, StreamAuth, StreamEvent};
+use halo_server_api::{
+    ApiVersion, ErrorCode, RequestState, SignOutReason, StreamAuth, StreamEvent,
+};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -123,6 +125,26 @@ pub trait SyncObserver: Send + Sync {
     fn pending_grants(&self, vault: Uuid) {
         let _ = vault;
     }
+    /// `count` recovery requests are open (sent to confirmed Recovery
+    /// holders' devices). The default does nothing.
+    fn recovery_requests(&self, count: u32) {
+        let _ = count;
+    }
+    /// `count` Recovery admins wait for the seed to be shared with them
+    /// (sent to confirmed holders). The default does nothing.
+    fn recovery_holders(&self, count: u32) {
+        let _ = count;
+    }
+    /// `vault` has members approved for recovery whose grants a Manager's
+    /// device should re-issue. The default does nothing.
+    fn pending_recovers(&self, vault: Uuid) {
+        let _ = vault;
+    }
+    /// The caller's own recovery request reached `state`. The default does
+    /// nothing.
+    fn recovery_request(&self, state: RequestState) {
+        let _ = state;
+    }
 }
 
 /// See [`Shared::key_wait`].
@@ -215,6 +237,12 @@ impl Shared {
     fn pending_grants(&self, vault: Uuid) {
         if !lock(&self.gone).contains(&vault) {
             self.observer.pending_grants(vault);
+        }
+    }
+
+    fn pending_recovers(&self, vault: Uuid) {
+        if !lock(&self.gone).contains(&vault) {
+            self.observer.pending_recovers(vault);
         }
     }
 
@@ -529,11 +557,18 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
                 shared.vault_event(rekeyed, VaultEvent::Rekeyed { key_id });
                 shared.poke(rekeyed);
             }
-            // Recovery events: Plan R3 gives them meaning.
-            StreamEvent::RecoveryRequests { .. }
-            | StreamEvent::RecoveryHolders { .. }
-            | StreamEvent::PendingRecovers { .. }
-            | StreamEvent::RecoveryRequest { .. } => {}
+            StreamEvent::RecoveryRequests { recovery_requests } => {
+                shared.observer.recovery_requests(recovery_requests)
+            }
+            StreamEvent::RecoveryHolders { recovery_holders } => {
+                shared.observer.recovery_holders(recovery_holders)
+            }
+            StreamEvent::PendingRecovers { pending_recovers } => {
+                shared.pending_recovers(pending_recovers)
+            }
+            StreamEvent::RecoveryRequest { recovery_request } => {
+                shared.observer.recovery_request(recovery_request)
+            }
             StreamEvent::SignedOut { signed_out } => {
                 if signed_out == SignOutReason::InvalidToken {
                     // The access token expired (or was never accepted): renew it.
