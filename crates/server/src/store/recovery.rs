@@ -2,11 +2,16 @@
 //! `recovery_keys`, Recovery admin holders and their sealed seeds in
 //! `recovery_holders`, and break-glass challenges and proofs.
 //!
+//! Also recovery requests (`recovery_requests`), the pending recovers an
+//! approval creates (`pending_recovers`), and the vaults whose logs list a
+//! user.
+//!
 //! A holder row exists for every flagged user; its `sealed_seed` is null
 //! while the holder is **waiting**. A holder is **confirmed** when their
 //! seed is sealed for the current key.
 
-use halo_vault_log::PublicKeys;
+use halo_server_api::RequestState;
+use halo_vault_log::{LogEntry, PublicKeys};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
@@ -402,6 +407,354 @@ pub fn proof_for(
         .optional()?)
 }
 
+/// Deletes `user`'s sealed seed (they wait again, still flagged). True if
+/// they had one.
+pub fn clear_seed(conn: &Connection, user: Uuid) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE recovery_holders SET sealed_seed = NULL, key_id = NULL, confirmed_by = NULL,
+                                     confirmed_at = NULL
+         WHERE user_id = ?1 AND sealed_seed IS NOT NULL",
+        [user],
+    )? == 1)
+}
+
+/// The confirmed holders' ids: who to tell about recovery requests.
+pub fn confirmed_holders(conn: &Connection) -> Result<Vec<Uuid>, StoreError> {
+    Ok(holders(conn)?
+        .into_iter()
+        .filter(|h| h.state == HolderState::Confirmed)
+        .map(|h| h.user_id)
+        .collect())
+}
+
+/// How long a recovery request stays open (spec §5.2): 7 days.
+pub const REQUEST_TTL_SECS: i64 = 7 * 86_400;
+
+/// A recovery request. `Debug` leaves out the wrapped keys.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequestRow {
+    /// The request.
+    pub id: Uuid,
+    /// Who asked.
+    pub user_id: Uuid,
+    /// The new public keys.
+    pub public: PublicKeys,
+    /// The new private keys wrapped by the new passphrase.
+    pub wrapped_by_passphrase: Vec<u8>,
+    /// The new private keys wrapped by the new Recovery Key.
+    pub wrapped_by_recovery: Vec<u8>,
+    /// The device that asked; the one an approval keeps signed in.
+    pub device_id: Option<Uuid>,
+    /// The address it asked from.
+    pub ip: Option<String>,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// When it stops being open.
+    pub expires_at: i64,
+    /// Where it stands.
+    pub state: RequestState,
+    /// The holder or admin who approved or denied it.
+    pub decided_by: Option<Uuid>,
+    /// When it left `open` (decided, cancelled or expired).
+    pub decided_at: Option<i64>,
+    /// The signed `key_reset` an approval through the recovery key sent.
+    pub statement: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for RequestRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestRow")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("state", &self.state)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The text `recovery_requests.state` stores.
+pub fn state_text(state: RequestState) -> &'static str {
+    match state {
+        RequestState::Open => "open",
+        RequestState::Approved => "approved",
+        RequestState::Denied => "denied",
+        RequestState::Cancelled => "cancelled",
+        RequestState::Expired => "expired",
+    }
+}
+
+fn state_from(text: &str) -> Option<RequestState> {
+    Some(match text {
+        "open" => RequestState::Open,
+        "approved" => RequestState::Approved,
+        "denied" => RequestState::Denied,
+        "cancelled" => RequestState::Cancelled,
+        "expired" => RequestState::Expired,
+        _ => return None,
+    })
+}
+
+const REQUEST_COLUMNS: &str = "id, user_id, public_x25519, public_ed25519, wrapped_by_passphrase,
+     wrapped_by_recovery, device_id, ip, created_at, expires_at, state, decided_by, decided_at,
+     statement";
+
+fn request_from_row(row: &Row<'_>) -> rusqlite::Result<RequestRow> {
+    let state: String = row.get(10)?;
+    Ok(RequestRow {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        public: PublicKeys {
+            x25519: array(row.get(2)?, 2)?,
+            ed25519: array(row.get(3)?, 3)?,
+        },
+        wrapped_by_passphrase: row.get(4)?,
+        wrapped_by_recovery: row.get(5)?,
+        device_id: row.get(6)?,
+        ip: row.get(7)?,
+        created_at: row.get(8)?,
+        expires_at: row.get(9)?,
+        state: state_from(&state).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                10,
+                rusqlite::types::Type::Text,
+                format!("unknown request state {state:?}").into(),
+            )
+        })?,
+        decided_by: row.get(11)?,
+        decided_at: row.get(12)?,
+        statement: row.get(13)?,
+    })
+}
+
+/// A request to store.
+pub struct NewRequest<'a> {
+    /// Who asks.
+    pub user_id: Uuid,
+    /// The new public keys.
+    pub public: &'a PublicKeys,
+    /// The new private keys wrapped by the new passphrase.
+    pub wrapped_by_passphrase: &'a [u8],
+    /// The new private keys wrapped by the new Recovery Key.
+    pub wrapped_by_recovery: &'a [u8],
+    /// The asking device.
+    pub device_id: Uuid,
+    /// The asking address.
+    pub ip: &'a str,
+}
+
+/// Stores an open request expiring [`REQUEST_TTL_SECS`] from `now`. `None`
+/// (nothing written) while the user has an open one.
+pub fn insert_request(
+    conn: &Connection,
+    new: &NewRequest<'_>,
+    now: i64,
+) -> Result<Option<RequestRow>, StoreError> {
+    if open_request_for(conn, new.user_id)?.is_some() {
+        return Ok(None);
+    }
+    let id = Uuid::new_v4();
+    conn.execute(
+        "INSERT INTO recovery_requests (id, user_id, public_x25519, public_ed25519,
+             wrapped_by_passphrase, wrapped_by_recovery, device_id, ip, created_at, expires_at,
+             state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'open')",
+        params![
+            id,
+            new.user_id,
+            &new.public.x25519[..],
+            &new.public.ed25519[..],
+            new.wrapped_by_passphrase,
+            new.wrapped_by_recovery,
+            new.device_id,
+            new.ip,
+            now,
+            now + REQUEST_TTL_SECS
+        ],
+    )?;
+    get_request(conn, id)
+}
+
+/// The request with this id.
+pub fn get_request(conn: &Connection, id: Uuid) -> Result<Option<RequestRow>, StoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {REQUEST_COLUMNS} FROM recovery_requests WHERE id = ?1"),
+            [id],
+            request_from_row,
+        )
+        .optional()?)
+}
+
+/// The user's open request, if any (expired or not: see
+/// [`expire_requests`]).
+pub fn open_request_for(conn: &Connection, user: Uuid) -> Result<Option<RequestRow>, StoreError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {REQUEST_COLUMNS} FROM recovery_requests
+                 WHERE user_id = ?1 AND state = 'open'"
+            ),
+            [user],
+            request_from_row,
+        )
+        .optional()?)
+}
+
+/// The user's newest request.
+pub fn latest_request(conn: &Connection, user: Uuid) -> Result<Option<RequestRow>, StoreError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {REQUEST_COLUMNS} FROM recovery_requests WHERE user_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ),
+            [user],
+            request_from_row,
+        )
+        .optional()?)
+}
+
+/// Every open request, oldest first.
+pub fn open_requests(conn: &Connection) -> Result<Vec<RequestRow>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {REQUEST_COLUMNS} FROM recovery_requests WHERE state = 'open'
+         ORDER BY created_at, rowid"
+    ))?;
+    let rows = stmt.query_map([], request_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// How many requests are open.
+pub fn open_request_count(conn: &Connection) -> Result<u32, StoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM recovery_requests WHERE state = 'open'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Moves an open request to `state` (decided by `by`, with the approval's
+/// `statement`). False if it wasn't open.
+pub fn close_request(
+    conn: &Connection,
+    id: Uuid,
+    state: RequestState,
+    by: Option<Uuid>,
+    statement: Option<&[u8]>,
+    now: i64,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE recovery_requests SET state = ?2, decided_by = ?3, decided_at = ?4, statement = ?5
+         WHERE id = ?1 AND state = 'open'",
+        params![id, state_text(state), by, now, statement],
+    )? == 1)
+}
+
+/// Marks every open request whose `expires_at` has come `expired`, and
+/// returns them as they were.
+pub fn expire_requests(conn: &Connection, now: i64) -> Result<Vec<RequestRow>, StoreError> {
+    let due: Vec<RequestRow> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {REQUEST_COLUMNS} FROM recovery_requests
+             WHERE state = 'open' AND expires_at <= ?1 ORDER BY created_at, rowid"
+        ))?;
+        let rows = stmt.query_map([now], request_from_row)?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for request in &due {
+        close_request(conn, request.id, RequestState::Expired, None, None, now)?;
+    }
+    Ok(due)
+}
+
+/// Records that `user` waits to be re-granted in `vault` (an approved
+/// `request`); replaces an earlier one.
+pub fn insert_pending_recover(
+    conn: &Connection,
+    vault: Uuid,
+    user: Uuid,
+    request: Uuid,
+    now: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO pending_recovers (vault_id, user_id, request_id, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (vault_id, user_id) DO UPDATE SET request_id = excluded.request_id,
+                                                       created_at = excluded.created_at",
+        params![vault, user, request, now],
+    )?;
+    Ok(())
+}
+
+/// `user`'s pending recovers: `(vault, request)`.
+pub fn pending_recovers_for(
+    conn: &Connection,
+    user: Uuid,
+) -> Result<Vec<(Uuid, Uuid)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT vault_id, request_id FROM pending_recovers WHERE user_id = ?1 ORDER BY vault_id",
+    )?;
+    let rows = stmt.query_map([user], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The vaults in which `user` owns overlay records.
+pub fn overlay_vaults(conn: &Connection, user: Uuid) -> Result<Vec<Uuid>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT vault_id FROM records WHERE owner_id = ?1 AND rtype = 'overlay'",
+    )?;
+    let rows = stmt.query_map([user], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// A live vault whose replayed log lists a user as a member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedVault {
+    /// The vault.
+    pub vault_id: Uuid,
+    /// `vaults.recovery` is `on`: holders can re-grant the user.
+    pub recoverable: bool,
+    /// The keys the log pins for the user.
+    pub keys: PublicKeys,
+}
+
+/// The live vaults whose replayed membership log lists `user`, among those
+/// where they hold a live grant (a member an admin or the directory removed
+/// has lost access and waits only for the rotation's `remove`).
+pub fn logged_vaults(conn: &Connection, user: Uuid) -> Result<Vec<LoggedVault>, StoreError> {
+    let candidates: Vec<(Uuid, bool)> = {
+        let mut stmt = conn.prepare(
+            "SELECT v.id, v.recovery = 'on' FROM grants g JOIN vaults v ON v.id = g.vault_id
+             WHERE g.user_id = ?1 AND g.admin_removed_at IS NULL AND v.deleted_at IS NULL
+             ORDER BY v.created_at, v.id",
+        )?;
+        let rows = stmt.query_map([user], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let corrupt = |_| StoreError::Corrupt("membership log");
+    let mut out = Vec::new();
+    for (vault_id, recoverable) in candidates {
+        let entries = super::load_log(conn, vault_id)?
+            .iter()
+            .map(|bytes| LogEntry::from_bytes(bytes))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(corrupt)?;
+        if entries.is_empty() {
+            continue;
+        }
+        let state = halo_vault_log::replay(vault_id, &entries).map_err(corrupt)?;
+        if let Some(member) = state.member(user) {
+            out.push(LoggedVault {
+                vault_id,
+                recoverable,
+                keys: member.keys,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +844,93 @@ mod tests {
         assert!(take_challenge(&conn, &[2; 32], mac, 10).unwrap());
         assert!(!take_challenge(&conn, &[3; 32], mac, 100).unwrap());
         assert!(!take_challenge(&conn, &[9; 32], mac, 10).unwrap());
+    }
+
+    fn new_request(user: Uuid, public: &PublicKeys) -> NewRequest<'_> {
+        NewRequest {
+            user_id: user,
+            public,
+            wrapped_by_passphrase: &[1; 4],
+            wrapped_by_recovery: &[2; 4],
+            device_id: Uuid::from_u128(5),
+            ip: "192.0.2.1",
+        }
+    }
+
+    #[test]
+    fn one_open_request_per_user_until_it_closes_or_expires() {
+        let conn = test_conn();
+        let ada = user_with_keys(&conn, "ada");
+        let bob = user_with_keys(&conn, "bob");
+        let first = insert_request(&conn, &new_request(ada, &keys(3)), 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.state, RequestState::Open);
+        assert_eq!(first.expires_at, 100 + REQUEST_TTL_SECS);
+        assert_eq!(first.device_id, Some(Uuid::from_u128(5)));
+        assert!(!format!("{first:?}").contains("[1"));
+        assert_eq!(
+            insert_request(&conn, &new_request(ada, &keys(4)), 101).unwrap(),
+            None
+        );
+        let other = insert_request(&conn, &new_request(bob, &keys(5)), 102)
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_request_count(&conn).unwrap(), 2);
+        assert_eq!(open_requests(&conn).unwrap()[0].id, first.id);
+
+        assert!(
+            close_request(&conn, first.id, RequestState::Denied, Some(bob), None, 110).unwrap()
+        );
+        assert!(!close_request(&conn, first.id, RequestState::Approved, None, None, 111).unwrap());
+        let denied = get_request(&conn, first.id).unwrap().unwrap();
+        assert_eq!(
+            (denied.state, denied.decided_by, denied.decided_at),
+            (RequestState::Denied, Some(bob), Some(110))
+        );
+        assert_eq!(open_request_for(&conn, ada).unwrap(), None);
+        let second = insert_request(&conn, &new_request(ada, &keys(6)), 120)
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest_request(&conn, ada).unwrap().unwrap().id, second.id);
+
+        // Only requests whose time has come expire.
+        assert!(expire_requests(&conn, 102 + REQUEST_TTL_SECS - 1)
+            .unwrap()
+            .is_empty());
+        let expired = expire_requests(&conn, 102 + REQUEST_TTL_SECS).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, other.id);
+        assert_eq!(
+            get_request(&conn, other.id).unwrap().unwrap().state,
+            RequestState::Expired
+        );
+        assert_eq!(open_request_count(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn seeds_clear_and_pending_recovers_replace() {
+        let conn = test_conn();
+        let ada = user_with_keys(&conn, "ada");
+        flag_holder(&conn, ada, None, 1).unwrap();
+        let key = insert_first_key(&conn, &keys(1), ada, 2).unwrap().unwrap();
+        share_seed(&conn, ada, b"sealed", key, ada, 3).unwrap();
+        assert_eq!(confirmed_holders(&conn).unwrap(), vec![ada]);
+        assert!(clear_seed(&conn, ada).unwrap());
+        assert!(!clear_seed(&conn, ada).unwrap());
+        assert_eq!(
+            holder_state(&conn, ada).unwrap(),
+            Some(HolderState::Waiting)
+        );
+        assert!(confirmed_holders(&conn).unwrap().is_empty());
+
+        let (vault, first, second) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        insert_pending_recover(&conn, vault, ada, first, 10).unwrap();
+        insert_pending_recover(&conn, vault, ada, second, 11).unwrap();
+        assert_eq!(
+            pending_recovers_for(&conn, ada).unwrap(),
+            vec![(vault, second)]
+        );
     }
 
     #[test]

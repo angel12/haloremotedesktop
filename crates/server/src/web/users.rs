@@ -1,5 +1,7 @@
 //! Users: list, add (with an invite link), re-issue invite, disable and
-//! enable, make and remove admin, sign out all devices, delete.
+//! enable, make and remove admin, sign out all devices, delete; on the user
+//! page, Recovery admin, **Reset keys…** and an open recovery request's
+//! **Deny** (and **Approve** while the server has no recovery key).
 //!
 //! Every POST redirects (post/redirect/get) with a one-time flash: a notice,
 //! an error, or a new invite link, shown once by the next page.
@@ -133,6 +135,10 @@ pub(crate) struct UserRow {
     pub created: String,
     /// "Recovery admin" or "Recovery admin (waiting)"; `None` when not one.
     pub recovery_badge: Option<&'static str>,
+    /// An open recovery request: the "Recovery requested" badge.
+    pub recovery_requested: bool,
+    /// An admin reset the user's keys: the "Keys reset" badge.
+    pub keys_reset: bool,
 }
 
 /// The badge for a Recovery admin in this holder state.
@@ -174,6 +180,8 @@ impl UserRow {
             vaults: summary.owned_vaults,
             created: when(user.created_at),
             recovery_badge: recovery_badge(summary.recovery),
+            recovery_requested: summary.recovery_requested,
+            keys_reset: summary.keys_reset,
         }
     }
 }
@@ -493,12 +501,8 @@ async fn recovery_admin(
         }))
     }
     .await;
-    let to = match Uuid::parse_str(id) {
-        Ok(id) => format!("{USERS}/{id}"),
-        Err(_) => USERS.to_string(),
-    };
     let flash = result.unwrap_or_else(|err| Flash::error(error_text(&err)));
-    redirect_with(state, flashes, auth, &to, flash)
+    redirect_with(state, flashes, auth, &user_page_path(id), flash)
 }
 
 /// `POST /admin/users/{id}/make-recovery-admin`.
@@ -522,6 +526,113 @@ pub async fn remove_recovery_admin(
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
     recovery_admin(&state, &flashes, &auth, ip, &id, false).await
+}
+
+/// The user page of `id` (as typed in the path), or the Users page.
+fn user_page_path(id: &str) -> String {
+    match Uuid::parse_str(id) {
+        Ok(id) => format!("{USERS}/{id}"),
+        Err(_) => USERS.to_string(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ResetKeysForm {
+    /// The username, typed to confirm.
+    #[serde(default)]
+    username: String,
+}
+
+/// `POST /admin/users/{id}/reset-keys`: **Reset keys…** once the typed
+/// username matches (never one's own). Back to the user page.
+pub async fn reset_keys(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, form }: AdminPost<ResetKeysForm>,
+) -> Response {
+    let result = async {
+        let uid = user_id(&id)?;
+        if uid == auth.user.id {
+            return Ok(Flash::error(NOT_YOURSELF));
+        }
+        let name = summary(&state, uid).await?.user.username;
+        if form.username.trim() != name {
+            return Err(AdminError::ConfirmUsername);
+        }
+        admin::reset_keys(&state, &auth.actor(ip), uid).await?;
+        Ok(Flash::notice(format!(
+            "Reset {name}'s keys and signed them out. They ask for a recovery when they next sign in to Halo."
+        )))
+    }
+    .await;
+    let flash = result.unwrap_or_else(|err| Flash::error(error_text(&err)));
+    redirect_with(&state, &flashes, &auth, &user_page_path(&id), flash)
+}
+
+/// `POST /admin/users/{id}/requests/{request}/approve` (`approve`) and
+/// `.../deny`. Back to the user page.
+async fn decide(
+    state: &AppState,
+    flashes: &Flashes,
+    auth: &AdminAuth,
+    ip: std::net::IpAddr,
+    (id, request): (String, String),
+    approve: bool,
+) -> Response {
+    let result = async {
+        let request = Uuid::parse_str(&request).map_err(|_| AdminError::NoSuchRequest)?;
+        let actor = auth.actor(ip);
+        Ok::<_, AdminError>(Flash::notice(if approve {
+            let name = admin::approve_request_without_key(state, &actor, request).await?;
+            format!(
+                "Approved {name}'s recovery request. A Manager of each shared vault re-adds them."
+            )
+        } else {
+            let name = admin::deny_request(state, &actor, request).await?;
+            format!("Denied {name}'s recovery request.")
+        }))
+    }
+    .await;
+    let flash = result.unwrap_or_else(|err| Flash::error(error_text(&err)));
+    redirect_with(state, flashes, auth, &user_page_path(&id), flash)
+}
+
+/// `POST /admin/users/{id}/requests/{request}/approve`: only while the
+/// server has no recovery key.
+pub async fn approve_request(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(path): Path<(String, String)>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, .. }: AdminPost<NoFields>,
+) -> Response {
+    decide(&state, &flashes, &auth, ip, path, true).await
+}
+
+/// `POST /admin/users/{id}/requests/{request}/deny`.
+pub async fn deny_request(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(path): Path<(String, String)>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, .. }: AdminPost<NoFields>,
+) -> Response {
+    decide(&state, &flashes, &auth, ip, path, false).await
+}
+
+/// An open recovery request on the user page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestView {
+    pub id: Uuid,
+    pub created: String,
+    pub expires: String,
+    /// The asking device's name, or "a device since removed".
+    pub device: String,
+    pub ip: Option<String>,
+    /// The new keys' fingerprint, to compare with the user's screen.
+    pub fingerprint: String,
 }
 
 /// A vault on the user page.
@@ -557,6 +668,12 @@ pub(crate) struct UserPage {
     /// The only confirmed Recovery admin: removing them leaves only the
     /// break-glass code.
     pub last_holder: bool,
+    /// An admin reset the user's keys.
+    pub keys_reset: bool,
+    /// The user's open recovery request.
+    pub request: Option<RequestView>,
+    /// **Approve** is offered: the server has no recovery key.
+    pub can_approve: bool,
 }
 
 /// `GET /admin/users/{id}`: the user's vaults and roles and their key
@@ -607,6 +724,18 @@ pub async fn detail(
                 fingerprint: detail.fingerprint,
                 recovery_badge: recovery_badge(detail.recovery),
                 last_holder: detail.last_holder,
+                keys_reset: detail.keys_reset,
+                can_approve: !detail.recovery_key,
+                request: detail.request.map(|r| RequestView {
+                    id: r.id,
+                    created: when(r.created_at),
+                    expires: when(r.expires_at),
+                    device: r
+                        .device_name
+                        .unwrap_or_else(|| "a device since removed".to_string()),
+                    ip: r.ip,
+                    fingerprint: r.fingerprint,
+                }),
             },
         ),
         Err(err) => service_error_page(&err),

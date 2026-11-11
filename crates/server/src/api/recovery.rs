@@ -1,6 +1,8 @@
 //! The server's recovery key and its holders (spec §3, §7.3):
 //! `/recovery/key`, `/recovery/successor`, `/recovery/holders`,
-//! `/recovery/seed`, and break-glass challenges (`/recovery/challenge`).
+//! `/recovery/seed`, and break-glass challenges (`/recovery/challenge`);
+//! recovery requests (`/me/recovery-request`, `/recovery/requests`) and
+//! `/users/{id}/key-reset`.
 //!
 //! "Holder" means a confirmed Recovery admin, or an access token that
 //! proved the recovery key by answering a challenge ([`require_holder`]).
@@ -11,20 +13,22 @@ use axum::Json;
 use ed25519_dalek::{Signature, VerifyingKey};
 use halo_core_vault::{fingerprint, UserPublicKeys};
 use halo_server_api::{
-    Blob, Challenge, ChallengeAnswer, ErrorCode, Holder, HolderState as WireHolderState, MySeed,
-    PostSuccessor, PutRecoveryKey, RecoveryKeyInfo, ShareSeed,
+    ApproveRequest, Blob, Challenge, ChallengeAnswer, ErrorCode, Holder,
+    HolderState as WireHolderState, MyRecoveryRequest, MySeed, OpenRequest, PostSuccessor,
+    PutRecoveryKey, RecoveryKeyInfo, RecoveryRequestBody, RequestState, ShareSeed,
 };
-use halo_vault_log::{PublicKeys, SignedSuccessor};
+use halo_vault_log::{PublicKeys, SignedKeyReset, SignedSuccessor};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
-use super::auth::user_actor;
+use super::auth::{check_wrapped, user_actor};
 use super::extract::{ApiJson, Authed, ClientIp};
 use super::Failure;
 use crate::audit::{self, AuditActor, AuditEvent};
-use crate::store::recovery::{self as recovery_store, HolderState, RecoveryKeyRow};
+use crate::recovery::{self as requests, RequestsNotice};
+use crate::store::recovery::{self as recovery_store, HolderState, RecoveryKeyRow, RequestRow};
 use crate::store::{self};
 use crate::{AppState, StoreError};
 
@@ -553,6 +557,323 @@ pub async fn answer(
         .await?;
     state.audit_written();
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn no_request() -> Failure {
+    Failure::new(ErrorCode::NoRequest, "there is no open recovery request")
+}
+
+/// Expires overdue requests before a request path reads or decides one
+/// ([`requests::sweep_and_announce`]).
+async fn sweep(state: &AppState, now: i64) -> Result<(), Failure> {
+    requests::sweep_and_announce(state, now).await?;
+    Ok(())
+}
+
+fn my_view(conn: &Connection, request: &RequestRow) -> Result<MyRecoveryRequest, StoreError> {
+    Ok(MyRecoveryRequest {
+        id: request.id,
+        state: request.state,
+        created_at: request.created_at,
+        expires_at: request.expires_at,
+        vaults: requests::request_vaults(conn, request)?,
+    })
+}
+
+/// `POST /me/recovery-request`: asks for a recovery with a new key pair (a
+/// user with a key pair, or whose keys an admin reset). Validated like
+/// `PUT /me/keypair`; 404 without a key pair (set one up instead), 409
+/// `request_pending` while one is open. 201 with the request.
+pub async fn create_request(
+    State(state): State<AppState>,
+    auth: Authed,
+    ClientIp(ip): ClientIp,
+    ApiJson(req): ApiJson<RecoveryRequestBody>,
+) -> Result<(StatusCode, Json<MyRecoveryRequest>), Failure> {
+    let public = public_keys(&req.public_x25519, &req.public_ed25519)?;
+    check_wrapped(
+        req.wrapped_by_passphrase.as_bytes(),
+        "wrapped_by_passphrase",
+    )?;
+    check_wrapped(req.wrapped_by_recovery.as_bytes(), "wrapped_by_recovery")?;
+    let now = state.now();
+    sweep(&state, now).await?;
+    let (view, notice) = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            let tx = immediate(conn)?;
+            let old = store::stored_public_keys(&tx, auth.user_id)?.ok_or_else(|| {
+                Failure::new(
+                    ErrorCode::NotFound,
+                    "no key pair to recover; set one up instead",
+                )
+            })?;
+            if old == public {
+                return Err(Failure::bad_request(
+                    "the new keys are the ones the server already has",
+                ));
+            }
+            let ip_text = ip.to_string();
+            let new = recovery_store::NewRequest {
+                user_id: auth.user_id,
+                public: &public,
+                wrapped_by_passphrase: req.wrapped_by_passphrase.as_bytes(),
+                wrapped_by_recovery: req.wrapped_by_recovery.as_bytes(),
+                device_id: auth.device_id,
+                ip: &ip_text,
+            };
+            let request = recovery_store::insert_request(&tx, &new, now)?.ok_or_else(|| {
+                Failure::new(
+                    ErrorCode::RequestPending,
+                    "a recovery request is already open; cancel it first",
+                )
+            })?;
+            let actor = user_actor(&tx, &auth, ip)?;
+            let event = AuditEvent::new(actor.clone(), audit::recovery::RECOVERY_REQUEST_CREATED)
+                .target_user(auth.user_id, actor.name.clone().unwrap_or_default())
+                .detail("request_id", request.id.to_string())
+                .detail("fingerprint", requests::fingerprint_text(&public))
+                .detail("expires_at", request.expires_at);
+            store::audit::append(&tx, &event, now)?;
+            let view = my_view(&tx, &request)?;
+            let notice = RequestsNotice::read(&tx)?;
+            tx.commit().map_err(StoreError::from)?;
+            Ok((view, notice))
+        })
+        .await?;
+    state.audit_written();
+    notice.announce(&state);
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// `GET /me/recovery-request`: the caller's latest request, with its vaults
+/// once approved; 404 `no_request`.
+pub async fn my_request(
+    State(state): State<AppState>,
+    auth: Authed,
+) -> Result<Json<MyRecoveryRequest>, Failure> {
+    let now = state.now();
+    sweep(&state, now).await?;
+    let view = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            let request = recovery_store::latest_request(conn, auth.user_id)?.ok_or_else(|| {
+                Failure::new(ErrorCode::NoRequest, "you have no recovery request")
+            })?;
+            Ok(my_view(conn, &request)?)
+        })
+        .await?;
+    Ok(Json(view))
+}
+
+/// `DELETE /me/recovery-request`: cancels the caller's open request
+/// (`recovery.request_cancelled`); 404 `no_request`.
+pub async fn cancel_request(
+    State(state): State<AppState>,
+    auth: Authed,
+    ClientIp(ip): ClientIp,
+) -> Result<StatusCode, Failure> {
+    let now = state.now();
+    sweep(&state, now).await?;
+    let notice = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            let tx = immediate(conn)?;
+            let request =
+                recovery_store::open_request_for(&tx, auth.user_id)?.ok_or_else(no_request)?;
+            recovery_store::close_request(
+                &tx,
+                request.id,
+                RequestState::Cancelled,
+                None,
+                None,
+                now,
+            )?;
+            let actor = user_actor(&tx, &auth, ip)?;
+            let event = AuditEvent::new(actor.clone(), audit::recovery::RECOVERY_REQUEST_CANCELLED)
+                .target_user(auth.user_id, actor.name.clone().unwrap_or_default())
+                .detail("request_id", request.id.to_string());
+            store::audit::append(&tx, &event, now)?;
+            let notice = RequestsNotice::read(&tx)?;
+            tx.commit().map_err(StoreError::from)?;
+            Ok(notice)
+        })
+        .await?;
+    state.audit_written();
+    notice.announce(&state);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /recovery/requests` (holder): the open requests, oldest first, with
+/// the user's vault counts: `recoverable_vaults` (log lists them, recovery
+/// on) and `manager_vaults` (the others).
+pub async fn requests(
+    State(state): State<AppState>,
+    auth: Authed,
+) -> Result<Json<Vec<OpenRequest>>, Failure> {
+    let now = state.now();
+    sweep(&state, now).await?;
+    let list = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            require_holder(conn, &auth, &auth.token_hash, now)?;
+            let mut out = Vec::new();
+            for request in recovery_store::open_requests(conn)? {
+                let username = store::get_user(conn, request.user_id)?
+                    .map(|u| u.username)
+                    .unwrap_or_default();
+                let device_name = match request.device_id {
+                    Some(device) => store::get_device(conn, device)?.map(|d| d.name),
+                    None => None,
+                };
+                let old = store::stored_public_keys(conn, request.user_id)?;
+                let vaults = recovery_store::logged_vaults(conn, request.user_id)?;
+                let recoverable = vaults.iter().filter(|v| v.recoverable).count();
+                let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+                out.push(OpenRequest {
+                    id: request.id,
+                    user_id: request.user_id,
+                    username,
+                    created_at: request.created_at,
+                    expires_at: request.expires_at,
+                    device_name,
+                    ip: request.ip,
+                    public_x25519: Blob(request.public.x25519.to_vec()),
+                    public_ed25519: Blob(request.public.ed25519.to_vec()),
+                    old_public_x25519: old.map(|k| Blob(k.x25519.to_vec())),
+                    old_public_ed25519: old.map(|k| Blob(k.ed25519.to_vec())),
+                    recoverable_vaults: count(recoverable),
+                    manager_vaults: count(vaults.len() - recoverable),
+                });
+            }
+            Ok(out)
+        })
+        .await?;
+    Ok(Json(list))
+}
+
+/// The open request `id`: 404 `no_request` when unknown or decided, 404
+/// `request_expired` when it expired.
+fn open_request(conn: &Connection, id: Uuid) -> Result<RequestRow, Failure> {
+    let request = recovery_store::get_request(conn, id)?.ok_or_else(no_request)?;
+    match request.state {
+        RequestState::Open => Ok(request),
+        RequestState::Expired => Err(Failure::new(
+            ErrorCode::RequestExpired,
+            "this recovery request expired",
+        )),
+        _ => Err(no_request()),
+    }
+}
+
+/// `POST /recovery/requests/{id}/approve` (holder): checks the signed
+/// `key_reset` against the current recovery key, the request (its id, user
+/// and new keys) and the user's current public keys, else 400
+/// `statement_invalid`; then swaps the keys in one transaction
+/// ([`requests::approve`]). Holders can't approve their own request (403).
+pub async fn approve(
+    State(state): State<AppState>,
+    auth: Authed,
+    ClientIp(ip): ClientIp,
+    Path(raw): Path<String>,
+    ApiJson(req): ApiJson<ApproveRequest>,
+) -> Result<StatusCode, Failure> {
+    let id = Uuid::parse_str(&raw).map_err(|_| no_request())?;
+    let now = state.now();
+    sweep(&state, now).await?;
+    let approval = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            let tx = immediate(conn)?;
+            let access = require_holder(&tx, &auth, &auth.token_hash, now)?;
+            let request = open_request(&tx, id)?;
+            if request.user_id == auth.user_id {
+                return Err(Failure::new(
+                    ErrorCode::Forbidden,
+                    "another Recovery admin must approve your own request",
+                ));
+            }
+            let signed = SignedKeyReset::from_bytes(req.statement.as_bytes())
+                .map_err(|_| statement_invalid("the key_reset statement is malformed"))?;
+            signed
+                .verify(&access.key.public.ed25519)
+                .map_err(|_| statement_invalid("the statement isn't signed by the recovery key"))?;
+            let st = &signed.statement;
+            let old = store::stored_public_keys(&tx, request.user_id)?;
+            if st.request_id != request.id
+                || st.user_id != request.user_id
+                || st.new != request.public
+                || Some(st.old) != old
+            {
+                return Err(statement_invalid(
+                    "the statement doesn't match this request and the user's keys",
+                ));
+            }
+            let user = store::get_user(&tx, auth.user_id)?.map(|u| u.username);
+            let actor = AuditActor::recovery(auth.user_id, user, Some(ip), Some(auth.device_id));
+            let approval = requests::approve(
+                &tx,
+                &request,
+                Some(req.statement.as_bytes()),
+                Some(auth.user_id),
+                &actor,
+                now,
+            )?;
+            tx.commit().map_err(StoreError::from)?;
+            Ok(approval)
+        })
+        .await?;
+    state.audit_written();
+    approval.announce(&state);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /recovery/requests/{id}/deny` (holder): ends an open request
+/// (`recovery.request_denied`).
+pub async fn deny(
+    State(state): State<AppState>,
+    auth: Authed,
+    ClientIp(ip): ClientIp,
+    Path(raw): Path<String>,
+) -> Result<StatusCode, Failure> {
+    let id = Uuid::parse_str(&raw).map_err(|_| no_request())?;
+    let now = state.now();
+    sweep(&state, now).await?;
+    let (user, notice) = state
+        .db()
+        .run(move |conn| -> Result<_, Failure> {
+            let tx = immediate(conn)?;
+            let access = require_holder(&tx, &auth, &auth.token_hash, now)?;
+            let request = open_request(&tx, id)?;
+            let actor = access.actor(&tx, &auth, ip)?;
+            let notice = requests::deny(&tx, &request, Some(auth.user_id), &actor, now)?;
+            tx.commit().map_err(StoreError::from)?;
+            Ok((request.user_id, notice))
+        })
+        .await?;
+    state.audit_written();
+    state.recovery_request_decided(user, RequestState::Denied);
+    notice.announce(&state);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /users/{id}/key-reset` (any signed-in user): the signed `key_reset`
+/// statement of the user's latest approved recovery, as
+/// `{ "statement": … }`; 404 when there is none.
+pub async fn key_reset(
+    State(state): State<AppState>,
+    _auth: Authed,
+    Path(raw): Path<String>,
+) -> Result<Json<ApproveRequest>, Failure> {
+    let user = Uuid::parse_str(&raw).map_err(|_| Failure::not_found())?;
+    let statement = state
+        .db()
+        .run(move |conn| store::key_reset_statement(conn, user))
+        .await?
+        .ok_or_else(|| Failure::new(ErrorCode::NotFound, "no key reset for that user"))?;
+    Ok(Json(ApproveRequest {
+        statement: Blob(statement),
+    }))
 }
 
 #[cfg(test)]

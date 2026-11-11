@@ -1,7 +1,7 @@
 {% extends "admin.html" %}
 {% block title %}{{ username }}{% endblock %}
 {% block content %}
-<h1>{{ username }}{% if is_admin %} <span class="badge">admin</span>{% endif %}{% if let Some(badge) = recovery_badge %} <span class="badge">{{ badge }}</span>{% endif %}</h1>
+<h1>{{ username }}{% if is_admin %} <span class="badge">admin</span>{% endif %}{% if let Some(badge) = recovery_badge %} <span class="badge">{{ badge }}</span>{% endif %}{% if request.is_some() %} <span class="badge">Recovery requested</span>{% endif %}{% if keys_reset %} <span class="badge">Keys reset</span>{% endif %}</h1>
 <p class="muted"><a href="/admin/users">All users</a> · <a href="/admin/audit?user={{ id }}">Activity</a></p>
 <section>
 <dl>
@@ -69,11 +69,44 @@
 <p class="muted">A Recovery admin needs a key pair; {{ username }} sets one up when they first sign in to Halo.</p>
 {% endif %}
 </section>
-<section>
+{% if let Some(request) = request %}
+<section id="request">
+<h2>Recovery requested</h2>
+<dl>
+<dt>Asked</dt>
+<dd>{{ request.created }} from {{ request.device }}{% if let Some(ip) = request.ip %} ({{ ip }}){% endif %}</dd>
+<dt>Expires</dt>
+<dd>{{ request.expires }}</dd>
+<dt>New key fingerprint</dt>
+<dd><code>{{ request.fingerprint }}</code></dd>
+</dl>
+<p class="muted">Check with {{ username }} in person or by phone, and compare this fingerprint with the one on their screen.</p>
+<div class="actions">
+{% if can_approve %}
+<form method="post" action="/admin/users/{{ id }}/requests/{{ request.id }}/approve" data-confirm="Approve {{ username }}&#39;s recovery request? Their other devices are signed out, and a Manager of each shared vault has to re-add them."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small" type="submit">Approve</button></form>
+{% endif %}
+<form method="post" action="/admin/users/{{ id }}/requests/{{ request.id }}/deny" data-confirm="Deny {{ username }}&#39;s recovery request?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Deny</button></form>
+</div>
+{% if !can_approve %}
+<p class="muted">This server has a recovery key: a Recovery admin approves in the Halo app.</p>
+{% endif %}
+</section>
+{% endif %}
+<section id="keys">
 <h2>Key fingerprint</h2>
-{% if let Some(fingerprint) = fingerprint %}
+{% if keys_reset %}
+<p class="muted">An admin reset {{ username }}&#39;s keys. They get new ones through an approved recovery request.</p>
+{% else if let Some(fingerprint) = fingerprint %}
 <p><code>{{ fingerprint }}</code></p>
 <p class="muted">For reference. Compare fingerprints in Halo, not here.</p>
+{% if !is_self %}
+<form method="post" action="/admin/users/{{ id }}/reset-keys" data-confirm="Reset {{ username }}&#39;s keys? They are signed out everywhere and get new keys only through an approved recovery request.">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<label for="reset-username">For a lost or stolen device: type {{ username }} to confirm</label>
+<input id="reset-username" name="username" type="text" autocapitalize="none" autocomplete="off" required>
+<button class="small danger" type="submit">Reset keys…</button>
+</form>
+{% endif %}
 {% else %}
 <p class="muted">No key pair yet</p>
 {% endif %}

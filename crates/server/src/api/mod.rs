@@ -36,6 +36,13 @@ fn api_routes() -> Router<AppState> {
         .route("/me/device", patch(auth::rename_device))
         .route("/me/keypair", get(auth::get_keypair).put(auth::put_keypair))
         .route("/me/keypair/passphrase", post(auth::update_passphrase))
+        .route("/me/keypair/recovery", post(auth::update_recovery_wrap))
+        .route(
+            "/me/recovery-request",
+            get(recovery::my_request)
+                .post(recovery::create_request)
+                .delete(recovery::cancel_request),
+        )
         .route(
             "/recovery/key",
             get(recovery::get_key).put(recovery::put_key),
@@ -46,6 +53,10 @@ fn api_routes() -> Router<AppState> {
         .route("/recovery/seed", get(recovery::seed))
         .route("/recovery/challenge", post(recovery::challenge))
         .route("/recovery/challenge/answer", post(recovery::answer))
+        .route("/recovery/requests", get(recovery::requests))
+        .route("/recovery/requests/{id}/approve", post(recovery::approve))
+        .route("/recovery/requests/{id}/deny", post(recovery::deny))
+        .route("/users/{id}/key-reset", get(recovery::key_reset))
         .route("/stream", get(stream::stream))
         .route("/users", get(members::users))
         .route("/vaults", get(vaults::list).post(vaults::create))

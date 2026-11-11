@@ -80,6 +80,12 @@ pub enum AdminError {
     Backup(String),
     #[error("that user has no key pair yet; they set one up when they first sign in to Halo")]
     NoKeyPair,
+    #[error("that recovery request is no longer open")]
+    NoSuchRequest,
+    #[error("this server has a recovery key: a Recovery admin approves requests in the Halo app")]
+    RecoveryKeyExists,
+    #[error("type the username exactly to confirm")]
+    ConfirmUsername,
 }
 
 impl From<AuthError> for AdminError {
@@ -141,6 +147,10 @@ pub struct UserSummary {
     pub invite_pending: bool,
     /// Recovery admin flag and holder state; `None` when not flagged.
     pub recovery: Option<HolderState>,
+    /// The user has an open, unexpired recovery request.
+    pub recovery_requested: bool,
+    /// An admin's **Reset keys…** stands (no approved request since).
+    pub keys_reset: bool,
 }
 
 /// A row of the Devices page.
@@ -231,6 +241,23 @@ pub struct VaultDetail {
     pub rules: Vec<RuleDetail>,
 }
 
+/// An open recovery request, as the user page shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestSummary {
+    /// The request.
+    pub id: Uuid,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds.
+    pub expires_at: i64,
+    /// The asking device's name, if it still exists.
+    pub device_name: Option<String>,
+    /// The asking address.
+    pub ip: Option<String>,
+    /// The new keys' fingerprint.
+    pub fingerprint: String,
+}
+
 /// The user page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserDetail {
@@ -241,6 +268,12 @@ pub struct UserDetail {
     pub fingerprint: Option<String>,
     /// Recovery admin flag and holder state; `None` when not flagged.
     pub recovery: Option<HolderState>,
+    /// An admin's **Reset keys…** stands (no approved request since).
+    pub keys_reset: bool,
+    /// The user's open, unexpired recovery request.
+    pub request: Option<RequestSummary>,
+    /// The server has a recovery key (so only holders approve, in Halo).
+    pub recovery_key: bool,
     /// The only confirmed holder: removing or deleting them leaves only the
     /// break-glass code (spec §3.2).
     pub last_holder: bool,
@@ -550,6 +583,95 @@ pub async fn change_recovery_admin(
         state.recovery_holders_changed(&notice.0, notice.1);
     }
     Ok(changed)
+}
+
+/// **Reset keys…** (spec §5.6): clears the user's wraps, ends every device
+/// and web admin session (streams get `signed_out: revoked`), and writes
+/// `user.keys_reset`. Their next sign-in says `keys_reset`, and a new key
+/// pair comes only through an approved recovery request.
+/// [`AdminError::NoKeyPair`] without one.
+pub async fn reset_keys(
+    state: &AppState,
+    actor: &AuditActor,
+    user_id: Uuid,
+) -> Result<(), AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
+    let reset = db(state, move |conn| {
+        let tx = write_tx(conn)?;
+        let user = require_user(&tx, user_id)?;
+        let reset =
+            crate::recovery::reset_keys(&tx, user_id, &actor, now)?.ok_or(AdminError::NoKeyPair)?;
+        tx.commit()?;
+        tracing::info!(user = %user.username, "keys reset by an admin");
+        Ok(reset)
+    })
+    .await?;
+    state.audit_written();
+    reset.announce(state);
+    Ok(())
+}
+
+/// The open request `request_id`, after expiring overdue ones;
+/// [`AdminError::NoSuchRequest`] when it isn't open.
+fn open_request(
+    conn: &Connection,
+    request_id: Uuid,
+    now: i64,
+) -> Result<recovery_store::RequestRow, AdminError> {
+    crate::recovery::sweep_expired(conn, now)?;
+    recovery_store::get_request(conn, request_id)?
+        .filter(|r| r.state == halo_server_api::RequestState::Open)
+        .ok_or(AdminError::NoSuchRequest)
+}
+
+/// The web admin's **Approve** (spec §5.3), only while the server has no
+/// recovery key ([`AdminError::RecoveryKeyExists`]): the same key swap as a
+/// holder's approval, with no statement. Returns the requester's username.
+pub async fn approve_request_without_key(
+    state: &AppState,
+    actor: &AuditActor,
+    request_id: Uuid,
+) -> Result<String, AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
+    let (name, approval) = db(state, move |conn| {
+        let tx = write_tx(conn)?;
+        if recovery_store::current_key(&tx)?.is_some() {
+            return Err(AdminError::RecoveryKeyExists);
+        }
+        let request = open_request(&tx, request_id, now)?;
+        let user = require_user(&tx, request.user_id)?;
+        let approval = crate::recovery::approve(&tx, &request, None, actor.id, &actor, now)?;
+        tx.commit()?;
+        tracing::info!(user = %user.username, "recovery request approved by an admin");
+        Ok((user.username, approval))
+    })
+    .await?;
+    state.audit_written();
+    approval.announce(state);
+    Ok(name)
+}
+
+/// The web admin's **Deny**: ends an open request
+/// (`recovery.request_denied`). Returns the requester's username.
+pub async fn deny_request(
+    state: &AppState,
+    actor: &AuditActor,
+    request_id: Uuid,
+) -> Result<String, AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
+    let (name, user_id, notice) = db(state, move |conn| {
+        let tx = write_tx(conn)?;
+        let request = open_request(&tx, request_id, now)?;
+        let user = require_user(&tx, request.user_id)?;
+        let notice = crate::recovery::deny(&tx, &request, actor.id, &actor, now)?;
+        tx.commit()?;
+        Ok((user.username, user.id, notice))
+    })
+    .await?;
+    state.audit_written();
+    state.recovery_request_decided(user_id, halo_server_api::RequestState::Denied);
+    notice.announce(state);
+    Ok(name)
 }
 
 /// The server's recovery key as the web admin's Recovery page shows it.
@@ -935,7 +1057,7 @@ pub async fn list_users(state: &AppState) -> Result<Vec<UserSummary>, AdminError
             let users = store::list_users(conn)?;
             let mut out = Vec::with_capacity(users.len());
             for user in users {
-                let (live_devices, owned_vaults, solo_vaults, invite_pending): (u32, u32, u32, bool) = conn.query_row(
+                let (live_devices, owned_vaults, solo_vaults, invite_pending, recovery_requested, keys_reset): (u32, u32, u32, bool, bool, bool) = conn.query_row(
                     "SELECT
                         (SELECT COUNT(*) FROM devices WHERE user_id = ?1 AND revoked_at IS NULL),
                         (SELECT COUNT(*) FROM vaults WHERE owner_id = ?1 AND deleted_at IS NULL),
@@ -944,9 +1066,12 @@ pub async fn list_users(state: &AppState) -> Result<Vec<UserSummary>, AdminError
                            AND NOT EXISTS (SELECT 1 FROM grants o
                                            WHERE o.vault_id = g.vault_id AND o.user_id <> g.user_id
                                              AND o.admin_removed_at IS NULL)),
-                        EXISTS (SELECT 1 FROM invites WHERE user_id = ?1 AND used_at IS NULL AND expires_at > ?2)",
+                        EXISTS (SELECT 1 FROM invites WHERE user_id = ?1 AND used_at IS NULL AND expires_at > ?2),
+                        EXISTS (SELECT 1 FROM recovery_requests
+                                WHERE user_id = ?1 AND state = 'open' AND expires_at > ?2),
+                        EXISTS (SELECT 1 FROM user_keys WHERE user_id = ?1 AND reset_at IS NOT NULL)",
                     rusqlite::params![user.id, now],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
                 )?;
                 out.push(UserSummary {
                     user,
@@ -955,6 +1080,8 @@ pub async fn list_users(state: &AppState) -> Result<Vec<UserSummary>, AdminError
                     solo_vaults,
                     invite_pending,
                     recovery: None,
+                    recovery_requested,
+                    keys_reset,
                 });
             }
             for holder in recovery_store::holders(conn)? {
@@ -1196,6 +1323,7 @@ pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetai
 
 /// A user's vaults and roles and their key fingerprint, for their page.
 pub async fn user_detail(state: &AppState, user_id: Uuid) -> Result<UserDetail, AdminError> {
+    let now = state.now();
     db(state, move |conn| {
         let user = require_user(conn, user_id)?;
         let vaults = store::vaults_for_user(conn, user_id)?
@@ -1215,11 +1343,30 @@ pub async fn user_detail(state: &AppState, user_id: Uuid) -> Result<UserDetail, 
             .map(|h| h.state);
         let last_holder = recovery == Some(HolderState::Confirmed)
             && holders.iter().filter(confirmed).count() == 1;
+        // An open request past its time reads as gone here; the next write
+        // path marks it expired.
+        let request = match recovery_store::open_request_for(conn, user_id)? {
+            Some(request) if request.expires_at > now => Some(RequestSummary {
+                id: request.id,
+                created_at: request.created_at,
+                expires_at: request.expires_at,
+                device_name: match request.device_id {
+                    Some(device) => store::get_device(conn, device)?.map(|d| d.name),
+                    None => None,
+                },
+                ip: request.ip,
+                fingerprint: crate::recovery::fingerprint_text(&request.public),
+            }),
+            _ => None,
+        };
         Ok(UserDetail {
             user,
             vaults,
             fingerprint,
             recovery,
+            keys_reset: store::keys_reset_at(conn, user_id)?.is_some(),
+            request,
+            recovery_key: recovery_store::current_key(conn)?.is_some(),
             last_holder,
         })
     })

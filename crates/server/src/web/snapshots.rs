@@ -22,7 +22,8 @@ use super::rules::{RuleRowView, RuleView, RulesPage};
 use super::settings::{BackupView, SettingsPage};
 use super::setup::{SetupPage, SignInEnrolPage, SignInPage, RESET_DONE, SETUP_DONE};
 use super::users::{
-    CandidateView, DeletePage, DirectoryAdd, LinkView, UserPage, UserRow, UserVaultRow, UsersPage,
+    CandidateView, DeletePage, DirectoryAdd, LinkView, RequestView, UserPage, UserRow,
+    UserVaultRow, UsersPage,
 };
 use super::vaults::{MemberView, VaultPage, VaultRow, VaultsPage};
 use super::{MessagePage, Nav};
@@ -213,6 +214,8 @@ fn user_rows() -> Vec<UserRow> {
             vaults: 0,
             created: "2023-11-14 22:13 UTC".into(),
             recovery_badge: Some("Recovery admin (waiting)"),
+            recovery_requested: true,
+            keys_reset: false,
         },
         UserRow {
             id: id(2),
@@ -230,6 +233,8 @@ fn user_rows() -> Vec<UserRow> {
             vaults: 1,
             created: "2023-11-15 08:00 UTC".into(),
             recovery_badge: None,
+            recovery_requested: false,
+            keys_reset: true,
         },
         UserRow {
             id: id(3),
@@ -247,6 +252,8 @@ fn user_rows() -> Vec<UserRow> {
             vaults: 3,
             created: "2023-11-14 22:00 UTC".into(),
             recovery_badge: Some("Recovery admin"),
+            recovery_requested: false,
+            keys_reset: false,
         },
     ]
 }
@@ -312,6 +319,8 @@ fn directory_rows() -> Vec<UserRow> {
         vaults: 2,
         created: "2023-11-15 08:00 UTC".into(),
         recovery_badge: None,
+        recovery_requested: false,
+        keys_reset: false,
     };
     let mut rows = user_rows();
     rows.push(row(4, "dana"));
@@ -669,6 +678,9 @@ fn user() {
         fingerprint: fingerprint.map(str::to_string),
         recovery_badge: None,
         last_holder: false,
+        keys_reset: false,
+        request: None,
+        can_approve: true,
     };
     assert_snapshot(
         "user",
@@ -708,6 +720,40 @@ fn user() {
         );
     }
 
+    let request = RequestView {
+        id: id(9),
+        created: "2023-11-15 08:00 UTC".into(),
+        expires: "2023-11-22 08:00 UTC".into(),
+        device: "Bob's <iPhone>".into(),
+        ip: Some("192.0.2.7".into()),
+        fingerprint: "11111 22222 33333 44444 55555 66666".into(),
+    };
+    assert_snapshot(
+        "user_recovery_requested",
+        &UserPage {
+            request: Some(request.clone()),
+            ..page(Some("12345 67890 01234 56789 00042 99999"), Vec::new())
+        },
+    );
+    assert_snapshot(
+        "user_recovery_requested_with_key",
+        &UserPage {
+            request: Some(RequestView {
+                ip: None,
+                ..request
+            }),
+            can_approve: false,
+            ..page(Some("12345 67890 01234 56789 00042 99999"), Vec::new())
+        },
+    );
+    assert_snapshot(
+        "user_keys_reset",
+        &UserPage {
+            keys_reset: true,
+            ..page(None, Vec::new())
+        },
+    );
+
     let directory = |is_self, disabled, admin: bool| UserPage {
         nav: nav("users"),
         id: id(4),
@@ -727,6 +773,9 @@ fn user() {
         fingerprint: None,
         recovery_badge: None,
         last_holder: false,
+        keys_reset: false,
+        request: None,
+        can_approve: true,
     };
     assert_snapshot("user_directory", &directory(false, false, false));
     assert_snapshot(

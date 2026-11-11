@@ -5,8 +5,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use halo_server_api::{
     AccountSource, ApiError, ChangePasswordRequest, DeviceInfo, DeviceRename, EnrolTotpRequest,
-    EnrolmentInfo, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate, RefreshRequest,
-    RefreshResponse, SignInRequest, SignInResponse,
+    EnrolmentInfo, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate, RecoveryKeyUpdate,
+    RefreshRequest, RefreshResponse, SignInRequest, SignInResponse,
 };
 use halo_server_auth::{
     check_password_strength, hash_token, invite_is_usable, new_token, otpauth_uri, AuthError,
@@ -149,7 +149,10 @@ async fn start_device(
             )?;
             let (access, expires_at) = issue_access(&tx, device.id, &settings, now)?;
             let has_keypair = store::get_key_pair(&tx, user.id)?.is_some();
+            let keys_reset = store::keys_reset_at(&tx, user.id)?.is_some();
             let recovery_admin = store::is_recovery_admin(&tx, user.id)?;
+            crate::recovery::sweep_expired(&tx, now)?;
+            let recovery_request = crate::recovery::response_state(&tx, user.id, now)?;
             let actor = AuditActor::user(
                 user.id,
                 Some(user.username.clone()),
@@ -170,10 +173,9 @@ async fn start_device(
                 settings: settings.to_api(),
                 has_keypair,
                 source: user.source,
-                // Task 8 sets `keys_reset` and `recovery_request`.
-                keys_reset: false,
+                keys_reset,
                 recovery_admin,
-                recovery_request: None,
+                recovery_request,
             })
         })
         .await?;
@@ -489,6 +491,7 @@ fn refresh_in(
         .max(store::REFRESH_GRACE_SECS);
     store::purge_stale(conn, now, now - keep_history)?;
     let (access, expires_at) = issue_access(conn, device.id, &settings, now)?;
+    crate::recovery::sweep_expired(conn, now)?;
     Ok((
         Ok(RefreshResponse {
             refresh: next.token,
@@ -496,10 +499,9 @@ fn refresh_in(
             expires_at,
             settings: settings.to_api(),
             source: user.source,
-            // Task 8 sets `keys_reset` and `recovery_request`.
-            keys_reset: false,
+            keys_reset: store::keys_reset_at(conn, user.id)?.is_some(),
             recovery_admin: store::is_recovery_admin(conn, user.id)?,
-            recovery_request: None,
+            recovery_request: crate::recovery::response_state(conn, user.id, now)?,
         }),
         None,
     ))
@@ -658,7 +660,8 @@ pub async fn change_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /me/keypair`: 404 until the first upload.
+/// `GET /me/keypair`: 404 until the first upload, and while an admin's
+/// **Reset keys…** stands.
 pub async fn get_keypair(
     State(state): State<AppState>,
     auth: Authed,
@@ -676,7 +679,8 @@ pub async fn get_keypair(
     }))
 }
 
-fn check_wrapped(blob: &[u8], what: &str) -> Result<(), Failure> {
+/// A wrapped private key of 1–[`MAX_WRAPPED_KEY`] bytes, else 400.
+pub(super) fn check_wrapped(blob: &[u8], what: &str) -> Result<(), Failure> {
     if blob.is_empty() || blob.len() > MAX_WRAPPED_KEY {
         return Err(Failure::bad_request(format!(
             "{what} must be 1-{MAX_WRAPPED_KEY} bytes"
@@ -685,7 +689,9 @@ fn check_wrapped(blob: &[u8], what: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `PUT /me/keypair`: the first upload; 409 if one exists.
+/// `PUT /me/keypair`: the first upload; 409 `conflict` if one exists, 409
+/// `keys_reset` after an admin's **Reset keys…** (a new key pair then comes
+/// only through an approved recovery request).
 pub async fn put_keypair(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -710,8 +716,14 @@ pub async fn put_keypair(
     };
     let (inserted, rules) = state
         .db()
-        .run(move |conn| -> Result<_, StoreError> {
+        .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
+            if store::keys_reset_at(&tx, auth.user_id)?.is_some() {
+                return Err(Failure::new(
+                    ErrorCode::KeysReset,
+                    "your keys were reset; ask for a recovery to set up new ones",
+                ));
+            }
             let inserted = store::insert_key_pair(&tx, auth.user_id, &stored, now)?;
             let mut rules = crate::rules::SyncRulesEffect::default();
             if inserted {
@@ -725,7 +737,7 @@ pub async fn put_keypair(
                     rules = crate::rules::recompute_all(&tx, now)?;
                 }
             }
-            tx.commit()?;
+            tx.commit().map_err(StoreError::from)?;
             Ok((inserted, rules))
         })
         .await?;
@@ -767,6 +779,46 @@ pub async fn update_passphrase(
                 store::set_passphrase_at(&tx, auth.device_id, now)?;
                 let event =
                     AuditEvent::new(user_actor(&tx, &auth, ip)?, audit::auth::PASSPHRASE_CHANGED);
+                store::audit::append(&tx, &event, now)?;
+            }
+            tx.commit()?;
+            Ok(updated)
+        })
+        .await?;
+    state.audit_written();
+    if updated {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(Failure::new(ErrorCode::NotFound, "no key pair yet"))
+    }
+}
+
+/// `POST /me/keypair/recovery`: replaces only the Recovery Key wrap (a new
+/// Recovery Key, spec §5.1); `recovery_key.changed`. 404 without a usable
+/// key pair.
+pub async fn update_recovery_wrap(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    auth: Authed,
+    ApiJson(update): ApiJson<RecoveryKeyUpdate>,
+) -> Result<StatusCode, Failure> {
+    check_wrapped(update.wrapped_by_recovery.as_bytes(), "wrapped_by_recovery")?;
+    let now = state.now();
+    let updated = state
+        .db()
+        .run(move |conn| -> Result<bool, StoreError> {
+            let tx = immediate(conn)?;
+            let updated = store::update_recovery_wrap(
+                &tx,
+                auth.user_id,
+                update.wrapped_by_recovery.as_bytes(),
+                now,
+            )?;
+            if updated {
+                let event = AuditEvent::new(
+                    user_actor(&tx, &auth, ip)?,
+                    audit::auth::RECOVERY_KEY_CHANGED,
+                );
                 store::audit::append(&tx, &event, now)?;
             }
             tx.commit()?;

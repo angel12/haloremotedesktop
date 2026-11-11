@@ -28,9 +28,9 @@ pub use admin_sessions::{
 pub use devices::{
     access_token_owner, create_access_token, create_device, device_by_refresh,
     device_by_retired_refresh, get_device, list_devices, purge_expired_access_tokens, purge_stale,
-    rename_device, replace_current_refresh, revoke_device, revoke_other_devices,
-    revoke_user_devices, rotate_refresh, set_passphrase_at, take_refresh_grace, Device, TokenOwner,
-    REFRESH_GRACE_SECS,
+    rename_device, replace_current_refresh, revoke_device, revoke_devices_except,
+    revoke_other_devices, revoke_user_devices, rotate_refresh, set_passphrase_at,
+    take_refresh_grace, Device, TokenOwner, REFRESH_GRACE_SECS,
 };
 pub use directory::{
     add_exclusion, admin_remove_rule, all_rules, count_active_users_in_group, create_enrolment,
@@ -41,7 +41,11 @@ pub use directory::{
     SyncOutcome, SyncStatus, ENROLMENT_MAX_WRONG_CODES, ENROLMENT_TTL_SECS,
 };
 pub use invites::{create_invite, delete_invites_for, find_invite, mark_invite_used, Invite};
-pub use keys::{get_key_pair, insert_key_pair, update_passphrase_wrap, StoredKeyPair};
+pub use keys::{
+    get_key_pair, insert_key_pair, key_reset_statement, keys_reset_at, replace_key_pair,
+    reset_key_pair, stored_public_keys, update_passphrase_wrap, update_recovery_wrap,
+    StoredKeyPair,
+};
 pub use log::{append_log, load_log, load_log_after, log_head, log_len, StoredHead};
 pub use members::{
     admin_removed_members, delete_grant, delete_overlays, insert_grant, list_members,

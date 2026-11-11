@@ -117,6 +117,15 @@ pub fn router() -> Router<AppState> {
             "/admin/users/{id}/remove-recovery-admin",
             post(users::remove_recovery_admin),
         )
+        .route("/admin/users/{id}/reset-keys", post(users::reset_keys))
+        .route(
+            "/admin/users/{id}/requests/{request}/approve",
+            post(users::approve_request),
+        )
+        .route(
+            "/admin/users/{id}/requests/{request}/deny",
+            post(users::deny_request),
+        )
         .route(
             "/admin/users/{id}/delete",
             get(users::confirm_delete).post(users::delete),
@@ -308,6 +317,7 @@ pub(crate) fn message_page(
 pub(crate) fn error_status(err: &AdminError) -> StatusCode {
     match err {
         AdminError::NoSuchUser
+        | AdminError::NoSuchRequest
         | AdminError::NoSuchDevice
         | AdminError::NoSuchVault
         | AdminError::InvalidLink => StatusCode::NOT_FOUND,
@@ -318,6 +328,8 @@ pub(crate) fn error_status(err: &AdminError) -> StatusCode {
         | AdminError::AdminExists => StatusCode::CONFLICT,
         AdminError::Store(StoreError::UsernameTaken) => StatusCode::CONFLICT,
         AdminError::NotAdmin(_)
+        | AdminError::RecoveryKeyExists
+        | AdminError::ConfirmUsername
         | AdminError::NotDirectoryUser
         | AdminError::NoKeyPair
         | AdminError::DirectoryAdmin

@@ -56,11 +56,20 @@
 <form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/remove-recovery-admin" data-confirm="Remove bob as a Recovery admin? Their copy of the recovery key is deleted from the server."><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Remove Recovery admin</button></form>
 
 </section>
-<section>
+
+<section id="keys">
 <h2>Key fingerprint</h2>
 
 <p><code>12345 67890 01234 56789 00042 99999</code></p>
 <p class="muted">For reference. Compare fingerprints in Halo, not here.</p>
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/reset-keys" data-confirm="Reset bob&#39;s keys? They are signed out everywhere and get new keys only through an approved recovery request.">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<label for="reset-username">For a lost or stolen device: type bob to confirm</label>
+<input id="reset-username" name="username" type="text" autocapitalize="none" autocomplete="off" required>
+<button class="small danger" type="submit">Reset keys…</button>
+</form>
+
 
 </section>
 

@@ -391,15 +391,21 @@ pub async fn prune_audit(state: &AppState) -> Result<u64, StoreError> {
     Ok(deleted)
 }
 
-/// One night's work: removes expired admin sessions and writes a backup into
-/// `<data>/backups`, keeping `backup_keep`, records `backup.made`, then
-/// prunes old audit events. Failures are logged, not returned.
+/// One night's work: removes expired admin sessions, marks overdue recovery
+/// requests expired, and writes a backup into `<data>/backups`, keeping
+/// `backup_keep`, records `backup.made`, then prunes old audit events.
+/// Failures are logged, not returned.
 pub async fn nightly_run(state: &AppState) {
     let keep = state.config().backup_keep as usize;
     match crate::web::session::sweep_expired_sessions(state).await {
         Ok(0) => {}
         Ok(n) => tracing::info!(sessions = n, "expired admin sessions removed"),
         Err(e) => tracing::error!("removing expired admin sessions failed: {e}"),
+    }
+    match crate::recovery::sweep_and_announce(state, state.now()).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(requests = n, "overdue recovery requests expired"),
+        Err(e) => tracing::error!("expiring recovery requests failed: {e}"),
     }
     let (db, dir, now) = (
         state.db().clone(),

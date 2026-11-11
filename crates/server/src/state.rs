@@ -3,7 +3,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use halo_server_api::{SignOutReason, StreamEvent};
+use halo_server_api::{RequestState, SignOutReason, StreamEvent};
 use halo_server_auth::{AuthError, Local, PasswordHasher, PasswordParams};
 use halo_server_ldap::Directory;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -327,6 +327,38 @@ impl AppState {
             holders,
             &StreamEvent::RecoveryHolders {
                 recovery_holders: waiting,
+            },
+        );
+    }
+
+    /// Tells the confirmed holders' streams how many recovery requests are
+    /// open.
+    pub fn recovery_requests_changed(&self, holders: &[Uuid], open: u32) {
+        self.inner.hub.notify_users(
+            holders,
+            &StreamEvent::RecoveryRequests {
+                recovery_requests: open,
+            },
+        );
+    }
+
+    /// Tells the requester's streams their recovery request was decided.
+    pub fn recovery_request_decided(&self, user: Uuid, state: RequestState) {
+        self.inner.hub.notify_users(
+            &[user],
+            &StreamEvent::RecoveryRequest {
+                recovery_request: state,
+            },
+        );
+    }
+
+    /// Tells `users` (a vault's Managers, or the holders for a recoverable
+    /// vault) the vault's pending recovers changed.
+    pub fn pending_recovers_changed(&self, vault_id: Uuid, users: &[Uuid]) {
+        self.inner.hub.notify_users(
+            users,
+            &StreamEvent::PendingRecovers {
+                pending_recovers: vault_id,
             },
         );
     }

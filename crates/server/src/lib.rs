@@ -17,6 +17,7 @@ pub mod directory_check;
 pub mod directory_sync;
 mod error;
 pub mod hub;
+pub mod recovery;
 pub mod rules;
 pub mod serve;
 pub mod signin;
