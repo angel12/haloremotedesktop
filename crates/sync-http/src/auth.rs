@@ -33,6 +33,12 @@ pub trait TokenSink: Send + Sync {
     fn save_refresh_token(&self, token: &str) -> Result<(), String>;
 }
 
+/// The codes after which the device must sign in again: the server's list
+/// plus `directory_disabled` (the directory no longer lets the account in).
+fn ends_session(code: ErrorCode) -> bool {
+    code.requires_sign_in() || code == ErrorCode::DirectoryDisabled
+}
+
 /// An access token is renewed this long before its lifetime ends.
 const EARLY: Duration = Duration::from_secs(60);
 
@@ -69,6 +75,9 @@ struct Tokens {
     /// The last refresh gave up without knowing whether the server rotated
     /// (and when): the next one waits a backoff before presenting the token.
     outcome_unknown_at: Option<Instant>,
+    /// The server's directory was down at the last refresh: until then
+    /// callers get `DirectoryUnavailable` without another request.
+    directory_down_until: Option<Instant>,
 }
 
 /// One device's session with one server.
@@ -120,6 +129,11 @@ async fn refresh_task(
             return Ok(access.clone());
         }
     }
+    if t.directory_down_until
+        .is_some_and(|until| Instant::now() < until)
+    {
+        return Err(ClientError::DirectoryUnavailable);
+    }
     if let Some(at) = t.outcome_unknown_at {
         // Don't hammer a server whose answer we never saw.
         tokio::time::sleep_until(at + timing.backoff).await;
@@ -140,7 +154,13 @@ async fn refresh_task(
                 tokio::time::sleep(delay).await;
                 delay *= 2;
             }
-            Err(e) if e.code().is_some_and(ErrorCode::requires_sign_in) => {
+            // The server's directory is down: nothing was rotated, the token
+            // is still good. Keep the session and let the caller back off.
+            Err(e) if e.code() == Some(ErrorCode::DirectoryUnavailable) => {
+                t.directory_down_until = Some(Instant::now() + timing.backoff);
+                return Err(ClientError::DirectoryUnavailable);
+            }
+            Err(e) if e.code().is_some_and(ends_session) => {
                 t.access = None;
                 t.signed_out = Some(e.code());
                 return Err(ClientError::SignedOut(e.code()));
@@ -149,6 +169,7 @@ async fn refresh_task(
         }
     };
     t.outcome_unknown_at = None;
+    t.directory_down_until = None;
     t.refresh = Zeroizing::new(reply.refresh.clone());
     t.access = None;
     t.settings = Some(reply.settings);
@@ -185,6 +206,7 @@ impl Session {
             settings: None,
             signed_out: None,
             outcome_unknown_at: None,
+            directory_down_until: None,
         };
         Session::new(api, sink, tokens, None)
     }
@@ -202,6 +224,7 @@ impl Session {
             settings: Some(signed_in.settings),
             signed_out: None,
             outcome_unknown_at: None,
+            directory_down_until: None,
         };
         Session::new(api, sink, tokens, Some(signed_in.settings))
     }
@@ -294,7 +317,7 @@ impl Session {
                 let fresh = self.refresh_after(&access).await?;
                 call(fresh).await
             }
-            Err(e) if e.code().is_some_and(ErrorCode::requires_sign_in) => {
+            Err(e) if e.code().is_some_and(ends_session) => {
                 self.mark_signed_out(e.code()).await;
                 Err(ClientError::SignedOut(e.code()))
             }

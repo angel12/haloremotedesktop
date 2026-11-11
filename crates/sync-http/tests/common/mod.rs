@@ -352,6 +352,8 @@ pub struct Observer {
     pub vaults: Mutex<Vec<(Uuid, halo_sync_http::SyncState)>>,
     pub gone: Mutex<Vec<Uuid>>,
     pub events: Mutex<Vec<(Uuid, halo_sync_http::VaultEvent)>>,
+    /// Vaults the server said have pending grants, in order.
+    pub pending: Mutex<Vec<Uuid>>,
     /// How many times the stream became ready.
     pub ready: std::sync::atomic::AtomicUsize,
 }
@@ -368,6 +370,9 @@ impl halo_sync_http::SyncObserver for Observer {
     }
     fn vault_event(&self, vault: Uuid, event: halo_sync_http::VaultEvent) {
         self.events.lock().unwrap().push((vault, event));
+    }
+    fn pending_grants(&self, vault: Uuid) {
+        self.pending.lock().unwrap().push(vault);
     }
     fn stream_ready(&self) {
         self.ready.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -416,6 +421,8 @@ pub fn quick() -> halo_sync_http::Timing {
 pub struct Proxy {
     pub url: String,
     block_ws: Arc<std::sync::atomic::AtomicBool>,
+    /// Requests seen for `/auth/refresh`.
+    pub refreshes: Arc<std::sync::atomic::AtomicUsize>,
     conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     accept: tokio::task::JoinHandle<()>,
 }
@@ -428,16 +435,20 @@ impl Proxy {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let block_ws = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
-        let (b, c) = (block_ws.clone(), conns.clone());
+        let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (b, c, r) = (block_ws.clone(), conns.clone(), refreshes.clone());
         let accept = tokio::spawn(async move {
             while let Ok((mut down, _)) = listener.accept().await {
-                let b = b.clone();
+                let (b, r) = (b.clone(), r.clone());
                 let task = tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let Ok(n) = down.read(&mut buf).await else {
                         return;
                     };
                     let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if head.contains("/auth/refresh") {
+                        r.fetch_add(1, Ordering::SeqCst);
+                    }
                     if b.load(Ordering::SeqCst) && head.contains("upgrade: websocket") {
                         return;
                     }
@@ -455,6 +466,7 @@ impl Proxy {
         Proxy {
             url,
             block_ws,
+            refreshes,
             conns,
             accept,
         }

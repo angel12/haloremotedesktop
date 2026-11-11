@@ -13,7 +13,7 @@ mod loops;
 mod transport;
 mod url;
 
-pub use api::{ApiClient, REQUEST_TIMEOUT};
+pub use api::{ApiClient, SignInAnswer, REQUEST_TIMEOUT};
 pub use auth::{RefreshTiming, Session, TokenSink};
 pub use driver::{ServerSync, SyncObserver, SyncState, Timing, VaultEvent};
 pub use engine::{

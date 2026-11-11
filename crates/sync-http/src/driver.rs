@@ -62,6 +62,12 @@ pub enum SyncState {
     },
     /// "Sign in again": the session was refused; queued edits are kept.
     SignedOut,
+    /// "Can't reach the directory": the server couldn't re-check this
+    /// account with its LDAP/AD server at refresh. The session stays and
+    /// retries with backoff; vaults keep working offline.
+    DirectoryUnavailable {
+        host: String,
+    },
     /// "Update Halo to keep syncing": the server speaks a newer major API.
     UpdateRequired {
         server: ApiVersion,
@@ -109,6 +115,14 @@ pub trait SyncObserver: Send + Sync {
     /// each shared vault as on [`VaultEvent::MembersChanged`]). The default
     /// does nothing.
     fn stream_ready(&self) {}
+    /// The server says `vault` has pending group grants (directory users a
+    /// rule admits whose keys nobody has sealed yet): a Manager's device
+    /// should fulfil them. Sent to every device (the server doesn't know
+    /// which are Managers) and not tied to a worker, like [`VaultEvent`]s.
+    /// Not delivered for vaults reported gone. The default does nothing.
+    fn pending_grants(&self, vault: Uuid) {
+        let _ = vault;
+    }
 }
 
 /// See [`Shared::key_wait`].
@@ -198,6 +212,12 @@ impl Shared {
         }
     }
 
+    fn pending_grants(&self, vault: Uuid) {
+        if !lock(&self.gone).contains(&vault) {
+            self.observer.pending_grants(vault);
+        }
+    }
+
     fn vault_event(&self, vault: Uuid, event: VaultEvent) {
         if !lock(&self.gone).contains(&vault) {
             self.observer.vault_event(vault, event);
@@ -284,6 +304,12 @@ impl Shared {
                         host: self.host.clone(),
                     },
                 ),
+            SyncError::Client(ClientError::DirectoryUnavailable) => self.set_vault_state(
+                vault,
+                SyncState::DirectoryUnavailable {
+                    host: self.host.clone(),
+                },
+            ),
             SyncError::Client(ClientError::Persist(_)) => {
                 let state = SyncState::Error {
                     message: "Halo couldn't save the server sign-in on this device.".into(),
@@ -401,6 +427,9 @@ enum StreamEnd {
     Lost,
     /// The access token was refused: refresh and reconnect at once.
     TokenRefused,
+    /// The server's directory is down (refresh answered 503
+    /// `directory_unavailable`): reconnect after the backoff.
+    DirectoryDown,
     /// Signed out or update required: stop.
     Halted,
 }
@@ -416,6 +445,7 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
             shared.halt(SyncState::UpdateRequired { server });
             return StreamEnd::Halted;
         }
+        Err(ClientError::DirectoryUnavailable) => return StreamEnd::DirectoryDown,
         Err(_) => return StreamEnd::Lost,
     };
     let url = shared.session.api().url().clone();
@@ -488,8 +518,7 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
                 shared.observer.stream_ready();
             }
             StreamEvent::Changed { changed, .. } => shared.poke(changed),
-            // Pending grants are for a Manager's app (Plan L3); ignored for now.
-            StreamEvent::PendingGrants { .. } => {}
+            StreamEvent::PendingGrants { pending_grants } => shared.pending_grants(pending_grants),
             StreamEvent::VaultGone { vault_gone } => shared.gone(vault_gone),
             StreamEvent::MembersChanged { members_changed } => {
                 shared.vault_event(members_changed, VaultEvent::MembersChanged)
@@ -509,6 +538,7 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
                             shared.halt(SyncState::SignedOut);
                             StreamEnd::Halted
                         }
+                        Err(ClientError::DirectoryUnavailable) => StreamEnd::DirectoryDown,
                         Err(_) => StreamEnd::Lost,
                     };
                 }
@@ -547,13 +577,19 @@ async fn stream_loop(shared: Arc<Shared>) {
                 refused_in_a_row += 1;
                 continue;
             }
-            StreamEnd::TokenRefused | StreamEnd::Lost => {}
+            StreamEnd::TokenRefused | StreamEnd::Lost | StreamEnd::DirectoryDown => {}
         }
         if shared.halted().is_some() {
             return;
         }
-        shared.set_server_state(SyncState::Offline {
-            host: shared.host.clone(),
+        shared.set_server_state(if matches!(end, StreamEnd::DirectoryDown) {
+            SyncState::DirectoryUnavailable {
+                host: shared.host.clone(),
+            }
+        } else {
+            SyncState::Offline {
+                host: shared.host.clone(),
+            }
         });
         // Down: poll on schedule until the next reconnect attempt.
         let reconnect_at = Instant::now() + backoff;

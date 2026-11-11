@@ -204,6 +204,9 @@ impl From<SyncState> for ServerStatus {
             SyncState::Synced => ServerStatus::Synced,
             SyncState::Syncing => ServerStatus::Syncing,
             SyncState::Offline { host } => ServerStatus::Offline { host },
+            // Plan L3 Task 2 gives this its own status; until then the app
+            // sees it as the server being out of reach.
+            SyncState::DirectoryUnavailable { host } => ServerStatus::Offline { host },
             SyncState::SignedOut => ServerStatus::SignedOut,
             SyncState::UpdateRequired { .. } => ServerStatus::UpdateRequired,
             SyncState::Error { message } => ServerStatus::Error { message },
@@ -354,6 +357,11 @@ pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
         ClientError::Unreachable(_) => HaloError::new(
             K::ServerUnreachable,
             format!("Can't reach {host}. Check the address and your connection."),
+            true,
+        ),
+        ClientError::DirectoryUnavailable => HaloError::new(
+            K::ServerUnreachable,
+            format!("{host} can't reach its directory. Try again later."),
             true,
         ),
         ClientError::Certificate(_) => HaloError::new(

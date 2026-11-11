@@ -1941,8 +1941,11 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "halo-core-vault",
+ "halo-ldap-testserver",
  "halo-server",
  "halo-server-api",
+ "halo-server-auth",
+ "halo-server-ldap",
  "halo-vault-log",
  "http-body-util",
  "hyper",

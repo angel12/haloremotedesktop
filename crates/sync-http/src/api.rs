@@ -7,8 +7,9 @@ use std::time::Duration;
 use halo_server_api::{
     ApiError, ApiVersion, AppendLogRequest, AppendLogResponse, ChangePasswordRequest,
     ChangesResponse, CommitRotationRequest, CommitRotationResponse, CreateVaultRequest,
-    DeviceRename, ErrorCode, InviteInfo, KeyPair, LeaveRequest, LogResponse, MembersResponse,
-    PassphraseUpdate, PushRequest, PushResponse, RefreshRequest, RefreshResponse, SignInRequest,
+    DeviceRename, EnrolTotpRequest, EnrolmentInfo, ErrorCode, GroupsResponse, InviteInfo, KeyPair,
+    LeaveRequest, LogResponse, MembersResponse, PassphraseUpdate, PendingGrantsResponse,
+    PushRequest, PushResponse, RefreshRequest, RefreshResponse, RulesResponse, SignInRequest,
     SignInResponse, StageRequest, StartRotationRequest, StartRotationResponse, UsersResponse,
     VaultList, VaultSummary, API_VERSION, API_VERSION_HEADER,
 };
@@ -58,6 +59,18 @@ impl Drop for AbortOnDrop {
 pub struct ApiClient {
     url: ServerUrl,
     timeout: Duration,
+}
+
+/// What `POST /auth/signin` answered: a session, or what a directory or
+/// TOTP-protected account still has to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInAnswer {
+    SignedIn(SignInResponse),
+    /// 401 `totp_required`: ask for the authenticator code and send it again.
+    TotpRequired,
+    /// 401 `totp_enrolment_required`: show the secret, then
+    /// [`ApiClient::enrol_totp`] with the first code.
+    TotpEnrolment(EnrolmentInfo),
 }
 
 /// A raw reply: status and body, after the version check.
@@ -201,6 +214,39 @@ impl ApiClient {
     /// `POST /auth/signin`.
     pub async fn sign_in(&self, request: &SignInRequest) -> Result<SignInResponse, ClientError> {
         self.json(Method::POST, "/auth/signin", None, Some(request))
+            .await
+    }
+
+    /// `POST /auth/signin`, with the two "one more step" answers typed instead
+    /// of errors. Any other failure is the same error [`Self::sign_in`] gives.
+    pub async fn sign_in_answer(
+        &self,
+        request: &SignInRequest,
+    ) -> Result<SignInAnswer, ClientError> {
+        match self.sign_in(request).await {
+            Ok(response) => Ok(SignInAnswer::SignedIn(response)),
+            Err(ClientError::Api { error, .. }) if error.code == ErrorCode::TotpRequired => {
+                Ok(SignInAnswer::TotpRequired)
+            }
+            Err(ClientError::Api { error, status })
+                if error.code == ErrorCode::TotpEnrolmentRequired =>
+            {
+                match error.enrolment {
+                    Some(info) => Ok(SignInAnswer::TotpEnrolment(*info)),
+                    None => Err(ClientError::Api { status, error }),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `POST /auth/signin/enrol`: confirms the first code of a new secret.
+    /// `enrolment_expired` is [`ClientError::Api`] (start over).
+    pub async fn enrol_totp(
+        &self,
+        request: &EnrolTotpRequest,
+    ) -> Result<SignInResponse, ClientError> {
+        self.json(Method::POST, "/auth/signin/enrol", None, Some(request))
             .await
     }
 
@@ -369,6 +415,48 @@ impl ApiClient {
         };
         self.json(Method::GET, &route, Some(access), None::<&()>)
             .await
+    }
+
+    /// `GET /directory/groups?q=`: at most 50 groups whose name starts with
+    /// `query`. `no_directory` (404) when the server has none enabled.
+    pub async fn directory_groups(
+        &self,
+        access: &str,
+        query: &str,
+    ) -> Result<GroupsResponse, ClientError> {
+        self.json(
+            Method::GET,
+            &format!("/directory/groups?q={}", query_escape(query)),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `GET /vaults/{v}/rules`: the vault's group rules with display data.
+    pub async fn rules(&self, access: &str, vault: Uuid) -> Result<RulesResponse, ClientError> {
+        self.json(
+            Method::GET,
+            &format!("/vaults/{vault}/rules"),
+            Some(access),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// `GET /vaults/{v}/pending-grants` (Managers only).
+    pub async fn pending_grants(
+        &self,
+        access: &str,
+        vault: Uuid,
+    ) -> Result<PendingGrantsResponse, ClientError> {
+        self.json(
+            Method::GET,
+            &format!("/vaults/{vault}/pending-grants"),
+            Some(access),
+            None::<&()>,
+        )
+        .await
     }
 
     /// `GET /vaults/{v}/members`.
