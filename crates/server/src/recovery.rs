@@ -141,7 +141,8 @@ pub fn request_vaults(
     let mut out = Vec::new();
     for vault in recovery_store::logged_vaults(conn, request.user_id)? {
         let state = if pending.contains(&vault.vault_id) {
-            if vault.recoverable {
+            // Holders act only on an approval with a signed key_reset.
+            if vault.recoverable && request.statement.is_some() {
                 RequestVaultState::WaitingForHolder
             } else {
                 RequestVaultState::WaitingForManager
@@ -337,7 +338,8 @@ pub fn approve(
     let mut vaults = Vec::new();
     for vault in recovery_store::logged_vaults(conn, user)? {
         recovery_store::insert_pending_recover(conn, vault.vault_id, user, request.id, now)?;
-        let tell = if vault.recoverable {
+        // Holders act only with a signed key_reset; otherwise a Manager does.
+        let tell = if vault.recoverable && statement.is_some() {
             confirmed.clone()
         } else {
             store::list_members(conn, vault.vault_id)?

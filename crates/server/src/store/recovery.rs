@@ -766,13 +766,17 @@ pub fn pending_recovers_in(
 }
 
 /// The pending recovers holders complete: those in live vaults with
-/// `recovery = 'on'` whose user still holds a live grant, oldest first.
+/// `recovery = 'on'` whose user still holds a live grant and was approved
+/// with a signed `key_reset` (a web admin's approval goes to Managers),
+/// oldest first.
 pub fn recoverable_pending(conn: &Connection) -> Result<Vec<PendingRecoverRow>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT p.vault_id, p.user_id, p.request_id, p.created_at FROM pending_recovers p
          JOIN vaults v ON v.id = p.vault_id
          JOIN grants g ON g.vault_id = p.vault_id AND g.user_id = p.user_id
+         JOIN user_keys k ON k.user_id = p.user_id
          WHERE v.recovery = 'on' AND v.deleted_at IS NULL AND g.admin_removed_at IS NULL
+           AND k.key_reset_statement IS NOT NULL
          ORDER BY p.created_at, p.vault_id, p.user_id",
     )?;
     let rows = stmt.query_map([], pending_from_row)?;
@@ -1126,6 +1130,20 @@ mod tests {
         let mine = get_pending_recover(&conn, on, ada).unwrap().unwrap();
         assert_eq!((mine.request_id, mine.created_at), (request, 20));
         assert_eq!(get_pending_recover(&conn, on, bob).unwrap(), None);
+        // Only an approval with a signed key_reset goes to holders.
+        let listed = |conn: &Connection| -> Vec<(Uuid, Uuid)> {
+            recoverable_pending(conn)
+                .unwrap()
+                .iter()
+                .map(|p| (p.vault_id, p.user_id))
+                .collect()
+        };
+        assert!(listed(&conn).is_empty());
+        conn.execute(
+            "UPDATE user_keys SET key_reset_statement = x'01' WHERE user_id = ?1",
+            [ada],
+        )
+        .unwrap();
         let listed: Vec<_> = recoverable_pending(&conn)
             .unwrap()
             .iter()

@@ -340,7 +340,8 @@ struct Appended {
 }
 
 /// Who hears that a vault's pending recovers changed: its Managers
-/// (`pending_recovers`) and, while holders handle the vault, the confirmed
+/// (`pending_recovers`), except the member being recovered, and, when
+/// holders can act on one of them ([`holders_can_act`]), the confirmed
 /// holders (`recovery_requests`).
 #[derive(Debug, Clone, Default)]
 pub(super) struct PendingNotice {
@@ -350,16 +351,19 @@ pub(super) struct PendingNotice {
 }
 
 impl PendingNotice {
-    /// Reads the vault's live Managers and, when `holders` is set, the
-    /// holders' notice.
+    /// Reads the vault's live Managers other than `except` and, when
+    /// `holders` is set, the holders' notice.
     pub(super) fn read(
         conn: &Connection,
         vault_id: Uuid,
         holders: bool,
+        except: Option<Uuid>,
     ) -> Result<PendingNotice, StoreError> {
         let managers = store::list_members(conn, vault_id)?
             .into_iter()
-            .filter(|m| !m.admin_removed && m.role == api::Role::Manager)
+            .filter(|m| {
+                !m.admin_removed && m.role == api::Role::Manager && Some(m.user_id) != except
+            })
             .map(|m| m.user_id)
             .collect();
         Ok(PendingNotice {
@@ -380,6 +384,35 @@ impl PendingNotice {
             holders.announce(state);
         }
     }
+}
+
+/// Whether holders can complete `user`'s pending recover in a vault with
+/// `recovery`: the vault is recoverable and the approval came with a signed
+/// `key_reset` (a web admin's approval has none, so a Manager re-adds them).
+pub(super) fn holders_can_act(
+    conn: &Connection,
+    recovery: VaultRecovery,
+    user: Uuid,
+) -> Result<bool, StoreError> {
+    Ok(recovery == VaultRecovery::On && store::key_reset_statement(conn, user)?.is_some())
+}
+
+/// Whether holders can act on any of the vault's pending recovers once its
+/// recovery is `recovery`.
+fn holders_can_act_in(
+    conn: &Connection,
+    vault_id: Uuid,
+    recovery: VaultRecovery,
+) -> Result<Option<bool>, StoreError> {
+    let rows = recovery_store::pending_recovers_in(conn, vault_id)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut any = false;
+    for row in rows {
+        any |= holders_can_act(conn, recovery, row.user_id)?;
+    }
+    Ok(Some(any))
 }
 
 /// Who appends an entry.
@@ -541,12 +574,9 @@ fn append_entry(
     }
 
     let mut gone = None;
-    // Whether the vault's pending recovers changed, and whether holders
-    // should hear of it.
-    let mut pending: Option<bool> = None;
-    let has_pending = |tx: &Transaction<'_>| -> Result<bool, StoreError> {
-        Ok(!recovery_store::pending_recovers_in(tx, vault_id)?.is_empty())
-    };
+    // Whether the vault's pending recovers changed: whether holders should
+    // hear of it, and the member recovered (not told).
+    let mut pending: Option<(bool, Option<Uuid>)> = None;
     match entry.body() {
         EntryBody::Add {
             user,
@@ -621,7 +651,7 @@ fn append_entry(
             store::delete_overlays(tx, vault_id, *user)?;
             store::set_rotation_due(tx, vault_id, now)?;
             if recovery_store::delete_pending_recover(tx, vault_id, *user)? {
-                pending = Some(vault.recovery == VaultRecovery::On);
+                pending = Some((holders_can_act(tx, vault.recovery, *user)?, Some(*user)));
             }
             gone = Some(*user);
         }
@@ -640,8 +670,9 @@ fn append_entry(
             let escrow = checked_escrow(tx, escrow, keys, state.key_id, state.cak_key_id, now)?;
             recovery_store::put_escrow(tx, vault_id, &escrow)?;
             store::set_vault_recovery(tx, vault_id, VaultRecovery::On)?;
-            if vault.recovery != VaultRecovery::On && has_pending(tx)? {
-                pending = Some(true);
+            if vault.recovery != VaultRecovery::On {
+                pending = holders_can_act_in(tx, vault_id, VaultRecovery::On)?
+                    .map(|holders| (holders, None));
             }
         }
         EntryBody::RecoveryOff => {
@@ -649,9 +680,9 @@ fn append_entry(
             recovery_store::delete_escrow(tx, vault_id)?;
             store::set_vault_recovery(tx, vault_id, VaultRecovery::Off)?;
             store::set_rotation_due(tx, vault_id, now)?;
-            if has_pending(tx)? {
-                pending = Some(true);
-            }
+            // Holders who could act until now hear that they can't.
+            pending =
+                holders_can_act_in(tx, vault_id, vault.recovery)?.map(|holders| (holders, None));
         }
         EntryBody::Recover { user, keys } => {
             recovery_store::get_pending_recover(tx, vault_id, *user)?.ok_or_else(no_recovery)?;
@@ -660,6 +691,10 @@ fn append_entry(
                 pair.public_x25519 == keys.x25519 && pair.public_ed25519 == keys.ed25519
             });
             if !approved {
+                return Err(no_recovery());
+            }
+            // Holders act only on an approval with a signed key_reset.
+            if entry.signer() == RECOVERY_SIGNER && !holders_can_act(tx, vault.recovery, *user)? {
                 return Err(no_recovery());
             }
             if store::grant_for(tx, vault_id, *user)?.is_none() {
@@ -674,11 +709,32 @@ fn append_entry(
                 .filter(|g| g.user_id == *user)
                 .ok_or_else(|| Failure::bad_request("a recover needs that member's sealed keys"))?;
             // Same role and scope, every key sealed afresh: the old ones were
-            // sealed to the lost key pair.
+            // sealed to the lost key pair. A Selected scope may name deleted
+            // credentials; their keys can't be re-sealed (holders are served
+            // only live records), so only live ids, and those the grant
+            // brings anyway, need one.
+            let keyed_scope = match &member.scope {
+                vlog::Scope::Selected(ids) => {
+                    let live: Vec<Uuid> = store::live_credential_ids(tx, vault_id)?
+                        .iter()
+                        .filter_map(|id| Uuid::parse_str(id).ok())
+                        .collect();
+                    vlog::Scope::Selected(
+                        ids.iter()
+                            .filter(|id| {
+                                live.contains(id)
+                                    || grant.wrapped_cks.iter().any(|c| c.credential_id == **id)
+                            })
+                            .copied()
+                            .collect(),
+                    )
+                }
+                other => other.clone(),
+            };
             let new = fresh_grant(
                 *user,
                 member.role,
-                &member.scope,
+                &keyed_scope,
                 state.key_id,
                 state.cak_key_id,
                 grant,
@@ -686,11 +742,11 @@ fn append_entry(
             store::replace_grant_keys(tx, vault_id, &new)?;
             recovery_store::delete_pending_recover(tx, vault_id, *user)?;
             store::set_rotation_due(tx, vault_id, now)?;
-            pending = Some(vault.recovery == VaultRecovery::On);
+            pending = Some((holders_can_act(tx, vault.recovery, *user)?, Some(*user)));
         }
     }
     let pending = pending
-        .map(|holders| PendingNotice::read(tx, vault_id, holders))
+        .map(|(holders, except)| PendingNotice::read(tx, vault_id, holders, except))
         .transpose()?;
     finish(tx, vault_id, entry, gone, pending, actor, now)
 }
@@ -785,7 +841,8 @@ impl StoredHeadAndDue {
 /// - `recover` needs an approved pending recover for that member whose keys
 ///   are the entry's (403 `forbidden` otherwise) and their new sealed keys;
 ///   it replaces their grant's keys, ends the pending recover and makes a
-///   rotation due. A recover signed by the recovery key comes only through
+///   rotation due. A Selected member needs keys only for the credentials
+///   that still exist. A recover signed by the recovery key comes only through
 ///   `/recovery/vaults/{v}/recover`.
 ///
 /// An `add` or `change` with `via_rules` is accepted like any other (the log checks the

@@ -25,8 +25,8 @@ use uuid::Uuid;
 use super::auth::user_actor;
 use super::extract::{ApiJson, Authed, ClientIp};
 use super::members::{
-    apply_entry, decode_entry, departed_members, forbidden, fresh_grant, log_conflict,
-    replay_stored, PendingNotice,
+    apply_entry, decode_entry, departed_members, forbidden, fresh_grant, holders_can_act,
+    log_conflict, replay_stored, PendingNotice,
 };
 use super::recovery::checked_escrow;
 use super::vaults::{check_id_and_type, no_vault, vault_id};
@@ -493,10 +493,14 @@ fn commit_rotation(
         .into_iter()
         .filter(|user| !state.members.contains_key(user))
         .collect();
-    let mut ended_recovers = false;
+    // Pending recovers that ended, and whether holders could act on one.
+    let mut ended_recovers: Option<bool> = None;
     for user in &departed {
         store::delete_overlays(conn, vault_id, *user)?;
-        ended_recovers |= recovery_store::delete_pending_recover(conn, vault_id, *user)?;
+        if recovery_store::delete_pending_recover(conn, vault_id, *user)? {
+            let holders = holders_can_act(conn, vault.recovery, *user)?;
+            ended_recovers = Some(ended_recovers.unwrap_or(false) || holders);
+        }
         // A Manager removing a member with live access sticks (like `/log`);
         // removing one the directory or an administrator already cut off
         // is only the log catching up.
@@ -513,15 +517,9 @@ fn commit_rotation(
     );
     store::audit::append(conn, &committed, now)?;
     let rules = crate::rules::recompute(conn, vault_id, now)?;
-    let pending = if ended_recovers {
-        Some(PendingNotice::read(
-            conn,
-            vault_id,
-            vault.recovery == VaultRecovery::On,
-        )?)
-    } else {
-        None
-    };
+    let pending = ended_recovers
+        .map(|holders| PendingNotice::read(conn, vault_id, holders, None))
+        .transpose()?;
     Ok(Committed {
         rules,
         pending,

@@ -30,7 +30,9 @@ use uuid::Uuid;
 
 use super::auth::{check_wrapped, user_actor};
 use super::extract::{ApiJson, Authed, ClientIp};
-use super::members::{decode_entry, forbidden, replay_stored, role_from_log, run_append, Appender};
+use super::members::{
+    decode_entry, forbidden, holders_can_act, replay_stored, role_from_log, run_append, Appender,
+};
 use super::vaults::{no_vault, vault_id};
 use super::Failure;
 use crate::audit::{self, AuditActor, AuditEvent};
@@ -1060,7 +1062,8 @@ pub async fn material(
 /// recovery key (400 otherwise), checked and applied exactly as a Manager's
 /// through `/log` (an approved pending recover with the entry's keys, else
 /// 403; the member's new sealed keys), recorded as acting through the
-/// recovery key.
+/// recovery key. The approval must have come with a signed `key_reset` (403
+/// otherwise: a web admin's approval is for Managers).
 pub async fn recover(
     State(state): State<AppState>,
     auth: Authed,
@@ -1106,8 +1109,9 @@ pub async fn put_escrow(
 /// `GET /vaults/{v}/pending-recovers` (Manager): the members waiting for a
 /// Manager to re-add them after an approved reset, with their new keys, the
 /// signed `key_reset` (none after a web admin's approval) and who approved
-/// it when. Empty while the vault is recoverable: holders handle those. 404
-/// for a non-member, 403 below Manager.
+/// it when. Leaves out those holders handle (a recoverable vault and a signed
+/// `key_reset`) and those whose keys an admin reset since. 404 for a
+/// non-member, 403 below Manager.
 pub async fn manager_pending(
     State(state): State<AppState>,
     auth: Authed,
@@ -1123,11 +1127,15 @@ pub async fn manager_pending(
                 return Err(forbidden("only a manager sees who waits to be re-added"));
             }
             let vault = store::get_vault(&tx, id)?.ok_or_else(no_vault)?;
-            if vault.recovery == VaultRecovery::On {
-                return Ok(Vec::new());
-            }
             let mut out = Vec::new();
             for row in recovery_store::pending_recovers_in(&tx, id)? {
+                // Those holders handle, and those whose keys an admin reset
+                // since (nothing to re-add them with), are left out.
+                if holders_can_act(&tx, vault.recovery, row.user_id)?
+                    || store::keys_reset_at(&tx, row.user_id)?.is_some()
+                {
+                    continue;
+                }
                 let Some(keys) = store::stored_public_keys(&tx, row.user_id)? else {
                     continue;
                 };

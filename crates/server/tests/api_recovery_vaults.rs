@@ -959,9 +959,24 @@ async fn an_admin_reset_after_approval_stops_the_recover() {
     )
     .await;
     let (keys, _) = recover_keys(&rex, &seed, &bob).await;
+    let waiting: Vec<ManagerPendingRecover> = ada
+        .get(&format!("/vaults/{vault}/pending-recovers"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(waiting.len(), 1);
     admin::reset_keys(&server.state, &AuditActor::cli(), bob.id())
         .await
         .unwrap();
+    // Nothing to re-add bob with until a new approval.
+    let waiting: Vec<ManagerPendingRecover> = ada
+        .get(&format!("/vaults/{vault}/pending-recovers"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(waiting.is_empty());
     let resp = ada
         .append(
             vault,
@@ -1196,9 +1211,14 @@ async fn material_needs_a_signed_reset_and_a_recoverable_vault() {
         Some(grant_keys(bob.id(), true, &[])),
     )
     .await;
-    recover_keys(&rex, &seed, &bob).await;
+    let (keys, _) = recover_keys(&rex, &seed, &bob).await;
     let path = format!("/recovery/vaults/{vault}/material?user={}", bob.id());
+    let pending_path = format!("/vaults/{vault}/pending-recovers");
     assert_eq!(rex.get(&path).await.status(), 200);
+    let listed: Vec<PendingRecover> = rex.get("/recovery/pending").await.json().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    let waiting: Vec<ManagerPendingRecover> = ada.get(&pending_path).await.json().await.unwrap();
+    assert!(waiting.is_empty(), "holders handle it");
     expect_error(
         rex.get(&format!("/recovery/vaults/{vault}/material")).await,
         400,
@@ -1221,16 +1241,150 @@ async fn material_needs_a_signed_reset_and_a_recoverable_vault() {
         .await
         .unwrap();
     expect_error(rex.get(&path).await, 404, ErrorCode::NoPendingRecover).await;
+    // It goes to the Managers even though the vault is recoverable.
+    let listed: Vec<PendingRecover> = rex.get("/recovery/pending").await.json().await.unwrap();
+    assert!(listed.is_empty());
+    let waiting: Vec<ManagerPendingRecover> = ada.get(&pending_path).await.json().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].user_id, bob.id());
+    // Holders can't complete it.
+    let entry = recovery_signed(&ada, &seed, vault, recover_body(bob.id(), &keys)).await;
+    let err = expect_error(
+        holder_recover(&rex, vault, &entry, fresh_grant(bob.id(), true, &[])).await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_eq!(err.message, "no approved recovery for that member");
+    assert!(pending(&server, vault, bob.id()).await);
 
     // Recovery off: the Managers handle it.
     ada.append_ok(vault, EntryBody::RecoveryOff, None).await;
     expect_error(rex.get(&path).await, 404, ErrorCode::NoPendingRecover).await;
     let listed: Vec<PendingRecover> = rex.get("/recovery/pending").await.json().await.unwrap();
     assert!(listed.is_empty());
-    let resp = ada.get(&format!("/vaults/{vault}/pending-recovers")).await;
+    let resp = ada.get(&pending_path).await;
     let waiting: Vec<ManagerPendingRecover> = resp.json().await.unwrap();
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].key_reset, None);
+}
+
+#[tokio::test]
+async fn holders_cant_recover_in_a_vault_with_recovery_off() {
+    let server = TestServer::start().await;
+    let seed = RecoverySeed::generate();
+    let rex = first_holder(&server, "rex", &seed).await;
+    let ada = Account::new(&server, "ada").await;
+    let bob = Account::new(&server, "bob").await;
+    let vault = Uuid::new_v4();
+    ada.create_vault(&server, vault).await;
+    turn_on(&ada, vault, &seed).await;
+    ada.append_ok(
+        vault,
+        ada.add_body(vault, &bob, Role::Editor, Scope::All),
+        Some(grant_keys(bob.id(), true, &[])),
+    )
+    .await;
+    ada.append_ok(vault, EntryBody::RecoveryOff, None).await;
+    let (keys, _) = recover_keys(&rex, &seed, &bob).await;
+    // Signed on the state before recovery_off would have been the only way;
+    // on the current head the log refuses the recovery signer.
+    let entry = recovery_signed(&ada, &seed, vault, recover_body(bob.id(), &keys)).await;
+    expect_error(
+        holder_recover(&rex, vault, &entry, fresh_grant(bob.id(), true, &[])).await,
+        400,
+        ErrorCode::LogInvalid,
+    )
+    .await;
+    assert!(pending(&server, vault, bob.id()).await);
+    assert!(rows(&server, "member.recovered").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_selected_member_is_recovered_without_keys_for_deleted_credentials() {
+    let server = TestServer::start().await;
+    let seed = RecoverySeed::generate();
+    let rex = first_holder(&server, "rex", &seed).await;
+    let ada = Account::new(&server, "ada").await;
+    let bob = Account::new(&server, "bob").await;
+    let vault = Uuid::new_v4();
+    ada.create_vault(&server, vault).await;
+    turn_on(&ada, vault, &seed).await;
+    let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
+    ids.sort();
+    let [kept, gone] = ids;
+    push(
+        &ada,
+        vault,
+        vec![rec(kept, "credential"), rec(gone, "credential")],
+    )
+    .await;
+    ada.append_ok(
+        vault,
+        ada.add_body(vault, &bob, Role::Viewer, Scope::Selected(vec![kept, gone])),
+        Some(grant_keys(bob.id(), false, &[kept, gone])),
+    )
+    .await;
+    // The credential is deleted; bob's scope still names it.
+    let seq = ada
+        .get(&format!("/vaults/{vault}/changes?cursor=0"))
+        .await
+        .json::<halo_server_api::ChangesResponse>()
+        .await
+        .unwrap()
+        .records
+        .iter()
+        .find(|r| r.id == gone.to_string())
+        .unwrap()
+        .seq;
+    let mut tombstone = rec(gone, "credential");
+    tombstone.deleted = true;
+    tombstone.base_seq = seq;
+    push(&ada, vault, vec![tombstone]).await;
+
+    let (keys, _) = recover_keys(&rex, &seed, &bob).await;
+    let material: RecoveryMaterial = rex
+        .get(&format!(
+            "/recovery/vaults/{vault}/material?user={}",
+            bob.id()
+        ))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let served: Vec<String> = material.credentials.iter().map(|r| r.id.clone()).collect();
+    assert_eq!(served, vec![kept.to_string()]);
+
+    let entry = recovery_signed(&ada, &seed, vault, recover_body(bob.id(), &keys)).await;
+    // A key for a credential outside the scope is still refused.
+    let mut stray = fresh_grant(bob.id(), false, &[kept]);
+    stray.wrapped_cks.push(SealedCk {
+        credential_id: Uuid::new_v4(),
+        sealed: Blob(vec![33; 48]),
+    });
+    expect_error(
+        holder_recover(&rex, vault, &entry, stray).await,
+        400,
+        ErrorCode::BadRequest,
+    )
+    .await;
+    // The live credential still needs its key.
+    expect_error(
+        holder_recover(&rex, vault, &entry, fresh_grant(bob.id(), false, &[])).await,
+        400,
+        ErrorCode::BadRequest,
+    )
+    .await;
+    let resp = holder_recover(&rex, vault, &entry, fresh_grant(bob.id(), false, &[kept])).await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    let grant = grant_of(&server, vault, bob.id()).await;
+    assert_eq!(grant.wrapped_cks, vec![(kept, vec![33; 48])]);
+    assert_eq!(
+        grant.scope,
+        halo_server_api::Scope::Selected(vec![kept, gone]),
+        "the scope is unchanged"
+    );
+    assert!(!pending(&server, vault, bob.id()).await);
 }
 
 // ---------------------------------------------------------------------
