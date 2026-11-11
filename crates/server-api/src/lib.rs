@@ -5,15 +5,18 @@
 //! base64url strings through [`Blob`]. Times are Unix seconds.
 #![forbid(unsafe_code)]
 
+mod audit;
 mod auth;
 mod blob;
 mod directory;
 mod error;
 mod members;
+mod recovery;
 mod stream;
 mod vaults;
 mod version;
 
+pub use audit::{ActivityEvent, ActivityPage};
 pub use auth::{
     AccountSource, ChangePasswordRequest, DeviceInfo, DeviceRename, EnrolTotpRequest,
     EnrolmentInfo, InviteInfo, KeyPair, PassphraseUpdate, RefreshRequest, RefreshResponse,
@@ -30,6 +33,13 @@ pub use members::{
     LeaveRequest, LogQuery, LogResponse, MemberOut, MembersResponse, RemovedReason, StageRequest,
     StagedRecord, StartRotationRequest, StartRotationResponse, UserOut, UsersQuery, UsersResponse,
     MAX_LOG_BYTES, MAX_LOG_ENTRIES,
+};
+pub use recovery::{
+    ApproveRequest, Challenge, ChallengeAnswer, Escrow, Holder, HolderState, ManagerPendingRecover,
+    MyRecoveryRequest, MySeed, OpenRequest, PendingRecover, PostSuccessor, PutEscrow,
+    PutRecoveryKey, RecoverRequest, RecoveryKeyInfo, RecoveryKeyUpdate, RecoveryMaterial,
+    RecoveryRequestBody, RequestState, RequestVault, RequestVaultState, ScopeSummary, SealedSeed,
+    ShareSeed,
 };
 pub use stream::{SignOutReason, StreamAuth, StreamEvent};
 pub use vaults::{

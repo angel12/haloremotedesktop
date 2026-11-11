@@ -529,6 +529,11 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
                 shared.vault_event(rekeyed, VaultEvent::Rekeyed { key_id });
                 shared.poke(rekeyed);
             }
+            // Recovery events: Plan R3 gives them meaning.
+            StreamEvent::RecoveryRequests { .. }
+            | StreamEvent::RecoveryHolders { .. }
+            | StreamEvent::PendingRecovers { .. }
+            | StreamEvent::RecoveryRequest { .. } => {}
             StreamEvent::SignedOut { signed_out } => {
                 if signed_out == SignOutReason::InvalidToken {
                     // The access token expired (or was never accepted): renew it.

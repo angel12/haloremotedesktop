@@ -165,6 +165,7 @@ impl Account {
         self.post(
             &format!("/vaults/{vault}/log"),
             &AppendLogRequest {
+                escrow: None,
                 entry: Blob(entry.to_bytes().to_vec()),
                 grant,
             },

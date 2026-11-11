@@ -555,6 +555,7 @@ async fn leaving_the_group_cuts_off_a_rule_managed_member_but_not_a_manual_one()
         .post(
             &format!("/vaults/{}/rotations/{rotation}/commit", w.vault),
             &CommitRotationRequest {
+                escrow: None,
                 entries: vec![Blob(entry.to_bytes().to_vec())],
                 grants: grants[..2].to_vec(),
             },
@@ -581,6 +582,7 @@ async fn leaving_the_group_cuts_off_a_rule_managed_member_but_not_a_manual_one()
         .post(
             &format!("/vaults/{}/rotations/{rotation}/commit", w.vault),
             &CommitRotationRequest {
+                escrow: None,
                 entries,
                 grants: grants[..2].to_vec(),
             },
@@ -1036,6 +1038,7 @@ async fn a_rotation_removing_a_narrowed_member_keeps_her_pending_grant() {
         .post(
             &format!("/vaults/{}/rotations/{rotation}/commit", w.vault),
             &CommitRotationRequest {
+                escrow: None,
                 entries: vec![
                     Blob(remove.to_bytes().to_vec()),
                     Blob(rotate.to_bytes().to_vec()),
@@ -1106,6 +1109,7 @@ async fn rotate_removing(w: &World, user: Uuid, keep: &[Uuid]) {
         .post(
             &format!("/vaults/{}/rotations/{rotation}/commit", w.vault),
             &CommitRotationRequest {
+                escrow: None,
                 entries: vec![
                     Blob(remove.to_bytes().to_vec()),
                     Blob(rotate.to_bytes().to_vec()),

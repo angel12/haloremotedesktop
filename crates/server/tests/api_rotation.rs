@@ -293,7 +293,11 @@ impl World {
     ) -> Response {
         who.post(
             &format!("/vaults/{}/rotations/{rotation}/commit", self.vault),
-            &CommitRotationRequest { entries, grants },
+            &CommitRotationRequest {
+                escrow: None,
+                entries,
+                grants,
+            },
         )
         .await
     }
@@ -489,6 +493,7 @@ async fn a_rotation_with_no_records_and_no_removals_commits() {
         .post(
             &format!("/vaults/{empty}/rotations/{rotation}/commit"),
             &CommitRotationRequest {
+                escrow: None,
                 entries: vec![Blob(entry.to_bytes().to_vec())],
                 grants: vec![grant_keys(w.ada.id(), true, &[])],
             },

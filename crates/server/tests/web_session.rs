@@ -550,7 +550,7 @@ async fn static_assets_and_page_headers() {
         .to_str()
         .unwrap()
         .contains("img-src 'self';"));
-    assert_eq!(page.headers["halo-api"], "3.0");
+    assert_eq!(page.headers["halo-api"], "4.0");
     assert!(field(&page.body, "csrf").is_some());
 
     browser

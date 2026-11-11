@@ -3,6 +3,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::RequestState;
+
 /// The first (text) message a client sends on `GET /stream`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamAuth {
@@ -32,6 +34,16 @@ pub enum StreamEvent {
     /// `{ "pending_grants": vault_id }`: the vault's pending grants changed;
     /// a Manager's app refreshes `GET /vaults/{v}/pending-grants`.
     PendingGrants { pending_grants: Uuid },
+    /// `{ "recovery_requests": n }`: the number of open recovery requests
+    /// (to a recovery administrator).
+    RecoveryRequests { recovery_requests: u32 },
+    /// `{ "recovery_holders": n }`: the number of holders waiting for a seed.
+    RecoveryHolders { recovery_holders: u32 },
+    /// `{ "pending_recovers": vault_id }`: a Manager's or holder's app
+    /// refreshes the vault's pending recovers.
+    PendingRecovers { pending_recovers: Uuid },
+    /// `{ "recovery_request": state }`: the caller's own request was decided.
+    RecoveryRequest { recovery_request: RequestState },
     /// `{ "signed_out": reason }`: the server closes the socket next.
     SignedOut { signed_out: SignOutReason },
     /// `{ "ready": true }`: the access token was accepted and pokes follow.
@@ -96,6 +108,30 @@ mod tests {
                     signed_out: SignOutReason::Revoked,
                 },
                 json!({ "signed_out": "revoked" }),
+            ),
+            (
+                StreamEvent::RecoveryRequests {
+                    recovery_requests: 3,
+                },
+                json!({ "recovery_requests": 3 }),
+            ),
+            (
+                StreamEvent::RecoveryHolders {
+                    recovery_holders: 1,
+                },
+                json!({ "recovery_holders": 1 }),
+            ),
+            (
+                StreamEvent::PendingRecovers {
+                    pending_recovers: id,
+                },
+                json!({ "pending_recovers": id }),
+            ),
+            (
+                StreamEvent::RecoveryRequest {
+                    recovery_request: RequestState::Approved,
+                },
+                json!({ "recovery_request": "approved" }),
             ),
             (StreamEvent::Ready { ready: true }, json!({ "ready": true })),
         ];

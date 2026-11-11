@@ -480,6 +480,7 @@ async fn entries_that_do_not_replay_are_invalid() {
         .post(
             &format!("/vaults/{vault}/log"),
             &halo_server_api::AppendLogRequest {
+                escrow: None,
                 entry: Blob(vec![1, 2, 3]),
                 grant: None,
             },

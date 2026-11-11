@@ -56,7 +56,7 @@ async fn serve_starts_answers_and_creates_a_setup_token() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers()["halo-api"], "3.0");
+    assert_eq!(resp.headers()["halo-api"], "4.0");
     let pending: i64 = state
         .db()
         .run_blocking(|conn| -> Result<i64, StoreError> {

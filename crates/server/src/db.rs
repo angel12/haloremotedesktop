@@ -286,6 +286,96 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE totp_enrolments ADD COLUMN wrong_codes INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v7: recovery and audit (slice 5, spec §6.1, §7.1).
+    r#"
+    CREATE TABLE audit_log (
+        seq INTEGER PRIMARY KEY,
+        time INTEGER NOT NULL,
+        actor_kind TEXT NOT NULL,
+        actor_id BLOB,
+        actor_name TEXT,
+        ip TEXT,
+        device_id BLOB,
+        event TEXT NOT NULL,
+        target_kind TEXT,
+        target_id BLOB,
+        target_name TEXT,
+        vault_id BLOB,
+        details TEXT NOT NULL,
+        prev_hash BLOB NOT NULL,
+        hash BLOB NOT NULL
+    );
+    CREATE INDEX audit_log_time ON audit_log(time);
+    CREATE INDEX audit_log_actor ON audit_log(actor_id);
+    CREATE INDEX audit_log_target ON audit_log(target_id);
+    CREATE INDEX audit_log_vault ON audit_log(vault_id);
+    CREATE INDEX audit_log_event ON audit_log(event);
+    CREATE TABLE recovery_keys (
+        id INTEGER PRIMARY KEY,
+        public_x25519 BLOB NOT NULL,
+        public_ed25519 BLOB NOT NULL,
+        successor_statement BLOB,
+        created_by BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        replaced_at INTEGER
+    );
+    CREATE TABLE recovery_holders (
+        user_id BLOB PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        sealed_seed BLOB,
+        key_id INTEGER,
+        flagged_by BLOB,
+        flagged_at INTEGER NOT NULL,
+        confirmed_by BLOB,
+        confirmed_at INTEGER
+    );
+    CREATE TABLE recovery_requests (
+        id BLOB PRIMARY KEY,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        public_x25519 BLOB NOT NULL,
+        public_ed25519 BLOB NOT NULL,
+        wrapped_by_passphrase BLOB NOT NULL,
+        wrapped_by_recovery BLOB NOT NULL,
+        device_id BLOB,
+        ip TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        decided_by BLOB,
+        decided_at INTEGER,
+        statement BLOB
+    );
+    CREATE UNIQUE INDEX recovery_requests_open ON recovery_requests(user_id) WHERE state = 'open';
+    CREATE TABLE vault_escrow (
+        vault_id BLOB PRIMARY KEY,
+        key_id INTEGER NOT NULL,
+        cak_key_id INTEGER NOT NULL,
+        recovery_key_id INTEGER NOT NULL,
+        sealed_vk BLOB NOT NULL,
+        sealed_cak BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE pending_recovers (
+        vault_id BLOB NOT NULL,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        request_id BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (vault_id, user_id)
+    );
+    CREATE TABLE recovery_proofs (
+        token_hash BLOB PRIMARY KEY,
+        recovery_key_id INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE recovery_challenges (
+        nonce BLOB PRIMARY KEY,
+        device_id BLOB NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    ALTER TABLE user_keys ADD COLUMN reset_at INTEGER;
+    ALTER TABLE user_keys ADD COLUMN key_reset_statement BLOB;
+    ALTER TABLE users ADD COLUMN recovery_admin INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE vaults ADD COLUMN recovery TEXT NOT NULL DEFAULT 'never';
+    "#,
 ];
 
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
@@ -485,6 +575,14 @@ mod tests {
         for table in [
             "access_tokens",
             "admin_sessions",
+            "audit_log",
+            "pending_recovers",
+            "recovery_challenges",
+            "recovery_holders",
+            "recovery_keys",
+            "recovery_proofs",
+            "recovery_requests",
+            "vault_escrow",
             "devices",
             "grant_cks",
             "grants",
@@ -690,6 +788,62 @@ mod tests {
                     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
                 assert_eq!(rows, 0, "{table}");
             }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_v6_database_migrates_to_v7_keeping_users_and_vaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        let (ada, vault) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        {
+            let conn = open_connection(&path).unwrap();
+            for sql in &MIGRATIONS[..6] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 6).unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, is_admin, disabled, created_at)
+                 VALUES (?1, 'ada', 1, 0, 1)",
+                rusqlite::params![ada],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vaults (id, owner_id, created_at) VALUES (?1, ?2, 2)",
+                rusqlite::params![vault, ada],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_keys (user_id, public_x25519, public_ed25519,
+                                        wrapped_by_passphrase, wrapped_by_recovery, updated_at)
+                 VALUES (?1, x'01', x'02', x'03', x'04', 3)",
+                rusqlite::params![ada],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.run_blocking(|conn| -> Result<(), StoreError> {
+            let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(version, MIGRATIONS.len() as u32);
+            assert_eq!(version, 7);
+            let (name, admin, recovery_admin): (String, i64, i64) = conn.query_row(
+                "SELECT username, is_admin, recovery_admin FROM users",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!((name.as_str(), admin, recovery_admin), ("ada", 1, 0));
+            let recovery: String =
+                conn.query_row("SELECT recovery FROM vaults", [], |r| r.get(0))?;
+            assert_eq!(recovery, "never");
+            let (x, reset_at, statement): (Vec<u8>, Option<i64>, Option<Vec<u8>>) = conn
+                .query_row(
+                    "SELECT public_x25519, reset_at, key_reset_statement FROM user_keys",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+            assert_eq!((x, reset_at, statement), (vec![1], None, None));
             Ok(())
         })
         .unwrap();

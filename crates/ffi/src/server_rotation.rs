@@ -997,6 +997,7 @@ impl VaultMembers {
                 let key_lock = self.account.follow().key_lock(vault);
                 let _held = lock(&key_lock);
                 let request = CommitRotationRequest {
+                    escrow: None,
                     entries: plan
                         .entries
                         .iter()

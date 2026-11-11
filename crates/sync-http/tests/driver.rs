@@ -239,6 +239,9 @@ async fn a_silent_stream_is_dropped_and_reopened() {
     });
     let api = ApiClient::new(ServerUrl::parse(&format!("http://{addr}")).unwrap());
     let resp = halo_server_api::SignInResponse {
+        keys_reset: false,
+        recovery_admin: false,
+        recovery_request: None,
         device_id: uuid::Uuid::new_v4(),
         user_id: uuid::Uuid::new_v4(),
         refresh: "r".into(),

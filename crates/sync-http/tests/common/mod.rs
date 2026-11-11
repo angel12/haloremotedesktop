@@ -621,6 +621,7 @@ impl Member {
                 self.access(),
                 vault,
                 &AppendLogRequest {
+                    escrow: None,
                     entry: blob(&entry),
                     grant: Some(GrantKeys {
                         user_id: other.id(),
@@ -708,7 +709,11 @@ impl Member {
                 wrapped_cks: Vec::new(),
             })
             .collect();
-        CommitRotationRequest { entries, grants }
+        CommitRotationRequest {
+            escrow: None,
+            entries,
+            grants,
+        }
     }
 
     /// A whole rotation as the Manager (members must all have scope All):

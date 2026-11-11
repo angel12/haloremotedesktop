@@ -937,6 +937,7 @@ impl ServerAccount {
             commit_cak(&derived, vault, CAK_DERIVED_KEY_ID),
         )?;
         let request = AppendLogRequest {
+            escrow: None,
             entry: Blob(genesis.to_bytes().to_vec()),
             grant: None,
         };

@@ -143,6 +143,10 @@ async fn start_device(
                 settings: settings.to_api(),
                 has_keypair,
                 source: user.source,
+                // Tasks 6-8 set these.
+                keys_reset: false,
+                recovery_admin: false,
+                recovery_request: None,
             })
         })
         .await
@@ -444,6 +448,10 @@ fn refresh_in(
             expires_at,
             settings: settings.to_api(),
             source: user.source,
+            // Tasks 6-8 set these.
+            keys_reset: false,
+            recovery_admin: false,
+            recovery_request: None,
         }),
         None,
     ))
