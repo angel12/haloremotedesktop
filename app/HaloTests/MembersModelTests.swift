@@ -40,7 +40,14 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
     }
     var groupRules: [GroupRuleInfo] = []
     var groups: [DirectoryGroupInfo] = []
-    func rules() throws -> [GroupRuleInfo] { try record("rules"); return groupRules }
+    /// The first `rules()` answers late, with what it saw when it was asked (a test hook).
+    var firstRulesAnswerIsSlow = false
+    func rules() throws -> [GroupRuleInfo] {
+        try record("rules")
+        let seen = lock.withLock { groupRules }
+        if firstRulesAnswerIsSlow, calls.filter({ $0 == "rules" }).count == 1 { Thread.sleep(forTimeInterval: 0.3) }
+        return seen
+    }
     func searchGroups(query: String) throws -> [DirectoryGroupInfo] {
         try record("searchGroups \(query)")
         return groups.filter { $0.name.hasPrefix(query) }
