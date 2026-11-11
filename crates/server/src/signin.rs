@@ -362,10 +362,17 @@ fn settle_directory(
                     tracing::info!(user = %created.username, "directory user created at sign-in");
                     created.id
                 }
-                Err(StoreError::UsernameTaken | StoreError::InvalidUsername) => {
+                Err(StoreError::InvalidUsername) => {
+                    tracing::warn!(
+                        user = %found.username,
+                        "directory user refused: the directory username isn't a valid Halo username"
+                    );
+                    return wrong_password(tx, ip, user, now);
+                }
+                Err(StoreError::UsernameTaken) => {
                     tracing::info!(
                         user = %found.username,
-                        "directory user refused: the name is taken by another account or not a valid username"
+                        "directory user refused: the name is taken by another account"
                     );
                     return wrong_password(tx, ip, user, now);
                 }

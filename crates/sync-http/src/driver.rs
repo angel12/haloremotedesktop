@@ -117,8 +117,8 @@ pub trait SyncObserver: Send + Sync {
     fn stream_ready(&self) {}
     /// The server says `vault` has pending group grants (directory users a
     /// rule admits whose keys nobody has sealed yet): a Manager's device
-    /// should fulfil them. Sent to every device (the server doesn't know
-    /// which are Managers) and not tied to a worker, like [`VaultEvent`]s.
+    /// should fulfil them. Sent only to the vault's Managers' devices
+    /// and not tied to a worker, like [`VaultEvent`]s.
     /// Not delivered for vaults reported gone. The default does nothing.
     fn pending_grants(&self, vault: Uuid) {
         let _ = vault;

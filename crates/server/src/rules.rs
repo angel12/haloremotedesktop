@@ -250,7 +250,16 @@ pub fn recompute(
     let Some(state) = replay(conn, vault_id)? else {
         return Ok(effect);
     };
-    let rules: Vec<Rule> = store::vault_rules(conn, vault_id)?
+    let all_rules = store::vault_rules(conn, vault_id)?;
+    // No rule activity at all: nothing to compute, announce or replay.
+    if all_rules.is_empty()
+        && store::pending_grants(conn, vault_id)?.is_empty()
+        && store::exclusions(conn, vault_id)?.is_empty()
+        && !state.members.values().any(|m| m.rule_managed())
+    {
+        return Ok(effect);
+    }
+    let rules: Vec<Rule> = all_rules
         .into_iter()
         .filter(|r| r.admin_removed_at.is_none())
         .map(|r| Rule {

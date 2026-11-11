@@ -232,6 +232,18 @@ async fn test_connection_renders_the_report_and_saves_nothing() {
 }
 
 #[tokio::test]
+async fn a_test_user_with_an_invalid_halo_username_is_flagged() {
+    let mut e = env().await;
+    e.dir
+        .add_user("bad name", halo_ldap_testserver::SEED_PASSWORD);
+    let fields = e.fields(&[("test_username", "bad name")]);
+    let page = e.post("/admin/ldap/test", fields).await;
+    page.assert_status(200)
+        .assert_contains("Connection test: failed")
+        .assert_contains("Can&#39;t sign in: the directory username isn&#39;t valid in Halo");
+}
+
+#[tokio::test]
 async fn test_connection_uses_the_stored_password_when_the_field_is_empty() {
     let mut e = env().await;
     let fields = e.fields(&[]);

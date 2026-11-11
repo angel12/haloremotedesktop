@@ -491,9 +491,21 @@ fn password_to_store(form: &LdapForm, stored: &Stored) -> String {
 }
 
 async fn run_test(settings: &LdapSettings, test_user: Option<&str>) -> Result<TestReport, String> {
-    tokio::time::timeout(TEST_TIMEOUT, test_connection(settings, test_user))
+    let mut report = tokio::time::timeout(TEST_TIMEOUT, test_connection(settings, test_user))
         .await
-        .map_err(|_| "The connection test took too long and was stopped.".to_string())
+        .map_err(|_| "The connection test took too long and was stopped.".to_string())?;
+    // A directory name Halo can't hold never signs in (spec §4.1).
+    let invalid = report
+        .test_user
+        .as_ref()
+        .is_some_and(|t| crate::store::validate_username(&t.user.username).is_err());
+    if invalid {
+        if let Some(step) = report.steps.iter_mut().find(|s| s.name == "Test user") {
+            step.status = StepStatus::Failed;
+            step.detail = "Can't sign in: the directory username isn't valid in Halo".to_string();
+        }
+    }
+    Ok(report)
 }
 
 /// What a re-rendered page shows besides the form.

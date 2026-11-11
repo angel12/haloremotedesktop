@@ -99,17 +99,46 @@ pub(crate) fn claim_for_tests(vault: Uuid) -> impl Drop {
     PassGuard::claim(vault).expect("no pass was running")
 }
 
-/// A DN compared loosely: case and the spaces around `,` and `=` ignored.
+/// A DN compared loosely. The same algorithm as
+/// `halo_server_ldap::normalize_dn` (the server's own rule comparison; this
+/// crate doesn't depend on ldap3): lower case, spaces around unescaped `,`
+/// `=` and `;` removed, `;` read as `,`. Keep the two in step; the unit test
+/// below holds the server's test vectors.
 fn normal_dn(dn: &str) -> String {
-    dn.split(',')
-        .map(|rdn| {
-            rdn.split('=')
-                .map(|p| p.trim().to_lowercase())
-                .collect::<Vec<_>>()
-                .join("=")
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+    let mut out = String::with_capacity(dn.len());
+    let mut escaped = false;
+    let mut skip_space = true;
+    for c in dn.chars() {
+        if escaped {
+            out.extend(c.to_lowercase());
+            escaped = false;
+            skip_space = false;
+            continue;
+        }
+        match c {
+            '\\' => {
+                out.push(c);
+                escaped = true;
+                skip_space = false;
+            }
+            ',' | '=' | ';' => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push(if c == ';' { ',' } else { c });
+                skip_space = true;
+            }
+            ' ' if skip_space => {}
+            c => {
+                out.extend(c.to_lowercase());
+                skip_space = false;
+            }
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 /// A group's display name when none was given: the value of the DN's first
@@ -386,5 +415,23 @@ impl VaultMembers {
         let id = Uuid::parse_str(&rule_id).map_err(|_| HaloError::not_found())?;
         self.remove_rule_entry(id)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod normal_dn_tests {
+    use super::normal_dn;
+
+    /// The cases of `halo_server_ldap::normalize_dn`'s own test.
+    #[test]
+    fn matches_the_servers_normalisation() {
+        assert_eq!(
+            normal_dn(" CN=Dana , OU=People ,DC=Halo, dc=test "),
+            "cn=dana,ou=people,dc=halo,dc=test"
+        );
+        assert_eq!(normal_dn("CN=A, DC=X"), normal_dn("cn=a,dc=x"));
+        assert_ne!(normal_dn("cn=a,dc=x"), normal_dn("cn=b,dc=x"));
+        assert_eq!(normal_dn("cn=a\\, b,dc=x"), "cn=a\\, b,dc=x");
+        assert_eq!(normal_dn("CN=A\\, B;DC=X"), "cn=a\\, b,dc=x");
     }
 }

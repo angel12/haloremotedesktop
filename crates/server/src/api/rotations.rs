@@ -274,6 +274,17 @@ fn check_entry_shape(entries: &[LogEntry], new_key_id: u32) -> Result<(), Failur
             "only remove and change entries may precede the rotate",
         ));
     }
+    // Rule fulfilments are `/log` business; an honest client never puts
+    // `via_rules` on a rotation's entries.
+    if before.iter().any(|e| {
+        matches!(
+            e.body(),
+            EntryBody::Add { via_rules, .. } | EntryBody::Change { via_rules, .. }
+                if !via_rules.is_empty()
+        )
+    }) {
+        return Err(invalid("a rotation's entries may not carry via_rules"));
+    }
     Ok(())
 }
 
