@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use tokio::sync::Semaphore;
 
 use crate::audit::{self, AuditActor, AuditEvent};
@@ -380,7 +380,12 @@ pub const MIGRATIONS: &[&str] = &[
 ];
 
 /// The schema version that created `audit_log`.
-const AUDIT_SINCE: u32 = 7;
+pub(crate) const AUDIT_SINCE: u32 = 7;
+
+/// The `server_settings` key `halo-server restore` leaves in a restored
+/// database too old to hold audit rows; [`Db::open`] turns it into
+/// `server.restored`.
+pub(crate) const RESTORED_MARKER: &str = "restored_from";
 
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
 pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
@@ -450,6 +455,33 @@ fn migrate_recording(conn: &mut Connection) -> Result<(u32, Option<i64>), StoreE
     }
 }
 
+/// Appends `server.restored` (actor `cli`, `backup` = the marker's value) if
+/// `halo-server restore` left a [`RESTORED_MARKER`], and deletes the marker
+/// in the same transaction. Returns the new row's `seq`. Runs after the
+/// migrations, so the audit table exists.
+fn record_restored(conn: &mut Connection) -> Result<Option<i64>, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let backup: Option<String> = tx
+        .query_row(
+            "SELECT value FROM server_settings WHERE key = ?1",
+            [RESTORED_MARKER],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(backup) = backup else {
+        return Ok(None);
+    };
+    tx.execute(
+        "DELETE FROM server_settings WHERE key = ?1",
+        [RESTORED_MARKER],
+    )?;
+    let event =
+        AuditEvent::new(AuditActor::cli(), audit::server::SERVER_RESTORED).detail("backup", backup);
+    let seq = crate::store::audit::append(&tx, &event, crate::Clock::now(&crate::SystemClock))?;
+    tx.commit()?;
+    Ok(Some(seq))
+}
+
 /// A cloneable handle to the database file and its connections.
 #[derive(Clone)]
 pub struct Db {
@@ -462,7 +494,8 @@ struct DbInner {
     returned: Condvar,
     /// Slots for [`Db::run`]: waiting here holds no thread.
     slots: Semaphore,
-    /// The `server.migrated` row [`Db::open`] wrote, if it migrated.
+    /// The first `server.migrated` or `server.restored` row [`Db::open`]
+    /// wrote, if it wrote one.
     migrated_seq: Option<i64>,
 }
 
@@ -484,7 +517,9 @@ impl Db {
     /// Opens (creating if needed) the database and runs migrations.
     pub fn open(path: &Path) -> Result<Db, StoreError> {
         let mut conn = open_connection(path)?;
-        let (_, migrated_seq) = migrate_recording(&mut conn)?;
+        let (_, migrated) = migrate_recording(&mut conn)?;
+        let restored = record_restored(&mut conn)?;
+        let migrated_seq = migrated.or(restored);
         Ok(Db {
             inner: Arc::new(DbInner {
                 path: path.to_path_buf(),
@@ -503,8 +538,9 @@ impl Db {
         &self.inner.path
     }
 
-    /// The `seq` of the `server.migrated` audit row this handle's
-    /// [`Db::open`] wrote, if opening migrated an existing database. The
+    /// The `seq` of the first `server.migrated` or `server.restored` audit
+    /// row this handle's [`Db::open`] wrote, if opening migrated an existing
+    /// database or consumed a restore marker. The
     /// [`crate::audit::Tailer`] starts just below it.
     pub fn migrated_audit_seq(&self) -> Option<i64> {
         self.inner.migrated_seq

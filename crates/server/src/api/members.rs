@@ -17,10 +17,11 @@ use halo_vault_log::{EntryBody, LogEntry, LogError, LogState, PublicKeys};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
-use super::auth::MAX_WRAPPED_KEY;
-use super::extract::{ApiJson, Authed};
+use super::auth::{user_actor, MAX_WRAPPED_KEY};
+use super::extract::{ApiJson, Authed, ClientIp};
 use super::vaults::{no_vault, vault_id};
 use super::Failure;
+use crate::audit::AuditActor;
 use crate::store::{self, GrantRow, NewGrant, StoredHead};
 use crate::{rules, AppState, StoreError};
 
@@ -333,9 +334,10 @@ fn finish(
     vault_id: Uuid,
     entry: &LogEntry,
     gone: Option<Uuid>,
+    actor: &AuditActor,
     now: i64,
 ) -> Result<Appended, Failure> {
-    let head = store::append_log(tx, vault_id, std::slice::from_ref(entry), now)?;
+    let head = store::append_log(tx, vault_id, std::slice::from_ref(entry), actor, now)?;
     // After any append: pending grants follow the log, and members who no
     // longer match a rule are cut off (which can set `rotation_due`).
     let rules = rules::recompute(tx, vault_id, now)?;
@@ -357,6 +359,7 @@ fn append_genesis(
     owner: Uuid,
     caller: Uuid,
     entry: &LogEntry,
+    actor: &AuditActor,
     now: i64,
 ) -> Result<Appended, Failure> {
     if !matches!(entry.body(), EntryBody::Genesis { .. }) {
@@ -369,7 +372,7 @@ fn append_genesis(
         return Err(forbidden("only the owner can start this vault's log"));
     }
     check_genesis(tx, vault_id, caller, entry, 1)?;
-    finish(tx, vault_id, entry, None, now)
+    finish(tx, vault_id, entry, None, actor, now)
 }
 
 /// Appends `entry` for `caller` and applies it to the grants.
@@ -379,6 +382,7 @@ fn append_entry(
     caller: Uuid,
     entry: &LogEntry,
     grant: Option<&api::GrantKeys>,
+    actor: &AuditActor,
     now: i64,
 ) -> Result<Appended, Failure> {
     let vault = store::get_vault(tx, vault_id)?
@@ -391,7 +395,7 @@ fn append_entry(
         return Err(forbidden("entries must be signed by you"));
     }
     let Some(mut state) = replay_stored(tx, vault_id)? else {
-        return append_genesis(tx, vault_id, vault.owner_id, caller, entry, now);
+        return append_genesis(tx, vault_id, vault.owner_id, caller, entry, actor, now);
     };
     // A fulfilment must be what the server's own rules computation gives
     // that user (403), before anything is written.
@@ -518,12 +522,13 @@ fn append_entry(
             ));
         }
     }
-    finish(tx, vault_id, entry, gone, now)
+    finish(tx, vault_id, entry, gone, actor, now)
 }
 
 async fn run_append(
     state: &AppState,
     auth: Authed,
+    ip: std::net::IpAddr,
     vault_id: Uuid,
     entry: LogEntry,
     grant: Option<api::GrantKeys>,
@@ -535,11 +540,21 @@ async fn run_append(
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
-            let appended = append_entry(&tx, vault_id, auth.user_id, &entry, grant.as_ref(), now)?;
+            let actor = user_actor(&tx, &auth, ip)?;
+            let appended = append_entry(
+                &tx,
+                vault_id,
+                auth.user_id,
+                &entry,
+                grant.as_ref(),
+                &actor,
+                now,
+            )?;
             tx.commit().map_err(StoreError::from)?;
             Ok(appended)
         })
         .await?;
+    state.audit_written();
     state.members_changed(vault_id, &appended.members);
     if let Some(user) = appended.gone {
         state.vault_gone(vault_id, &[user]);
@@ -569,12 +584,13 @@ struct StoredHeadAndDue {
 pub async fn append(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     Path(raw): Path<String>,
     ApiJson(req): ApiJson<api::AppendLogRequest>,
 ) -> Result<Json<api::AppendLogResponse>, Failure> {
     let id = vault_id(&raw)?;
     let entry = decode_entry(&req.entry)?;
-    let done = run_append(&state, auth, id, entry, req.grant).await?;
+    let done = run_append(&state, auth, ip, id, entry, req.grant).await?;
     Ok(Json(api::AppendLogResponse {
         head: api::LogHead {
             seq: done.head.seq,
@@ -588,6 +604,7 @@ pub async fn append(
 pub async fn leave(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     Path(raw): Path<String>,
     ApiJson(req): ApiJson<api::LeaveRequest>,
 ) -> Result<StatusCode, Failure> {
@@ -596,7 +613,7 @@ pub async fn leave(
     if !matches!(entry.body(), EntryBody::Remove { user } if *user == auth.user_id) {
         return Err(Failure::bad_request("a leave entry must remove yourself"));
     }
-    run_append(&state, auth, id, entry, None).await?;
+    run_append(&state, auth, ip, id, entry, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

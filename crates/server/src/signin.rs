@@ -460,6 +460,12 @@ fn settle_directory(
             ) {
                 Ok(created) => {
                     tracing::info!(user = %created.username, "directory user created at sign-in");
+                    let event = AuditEvent::new(
+                        AuditActor::directory(),
+                        audit::directory::USER_PROVISIONED,
+                    )
+                    .target_user(created.id, created.username.clone());
+                    crate::store::audit::append(tx, &event, now)?;
                     created.id
                 }
                 Err(StoreError::InvalidUsername) => {

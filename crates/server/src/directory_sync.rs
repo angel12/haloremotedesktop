@@ -22,6 +22,9 @@
 //!    disabled by the run get their streams signed out and the rules'
 //!    pokes (`vault_gone`, `members_changed`, `pending_grants`) go out.
 //!
+//! Each finished run appends its audit events in the transaction that stores
+//! its status (`audit_sync`).
+//!
 //! A kept last enabled admin (§4.2) is a warning, not a failure: the status
 //! is `Ok` and its `error` field carries the warning text
 //! ("Kept the last enabled admin ..."). Counts `gone` and `disabled` count
@@ -41,6 +44,7 @@ use halo_server_ldap::{DirectoryUser, LdapSettings};
 use rusqlite::TransactionBehavior;
 use uuid::Uuid;
 
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::directory_check::{apply_found, is_allowed};
 use crate::store::{self, DirectoryState, DirectoryUserRow, SyncCounts, SyncOutcome, SyncStatus};
 use crate::{rules, AppState, StoreError};
@@ -262,6 +266,7 @@ pub async fn run_hooked(
                 paused_gone: None,
             };
             store::put_sync_status(&tx, &status)?;
+            audit_sync(&tx, &status, now)?;
             tx.commit()?;
             Ok(Some((status, signed_out, rules_effect)))
         })
@@ -271,6 +276,7 @@ pub async fn run_hooked(
             for user in signed_out {
                 state.user_signed_out(user, SignOutReason::Disabled);
             }
+            state.audit_written();
             rules_effect.announce(state);
             Ok(RunResult::Finished(status))
         }
@@ -314,11 +320,55 @@ fn failed(started_at: i64, finished_at: i64, error: String) -> SyncStatus {
 
 async fn finish(state: &AppState, status: SyncStatus) -> Result<RunResult, StoreError> {
     let stored = status.clone();
+    let now = state.now();
     state
         .db()
-        .run(move |conn| store::put_sync_status(conn, &stored))
+        .run(move |conn| -> Result<(), StoreError> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            store::put_sync_status(&tx, &stored)?;
+            audit_sync(&tx, &stored, now)?;
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
+    state.audit_written();
     Ok(RunResult::Finished(status))
+}
+
+/// Appends the audit events of a finished run (spec §6.2, actor
+/// `directory`) in the transaction that stores its status: one `ldap.sync`
+/// with the counts and the outcome, and `ldap.sync_paused` when the safety
+/// brake stopped it. The per-user events were appended by
+/// [`apply_found`]. The caller calls `state.audit_written()` after the
+/// commit.
+fn audit_sync(
+    conn: &rusqlite::Connection,
+    status: &SyncStatus,
+    now: i64,
+) -> Result<(), StoreError> {
+    let outcome = match status.outcome {
+        SyncOutcome::Ok => "ok",
+        SyncOutcome::Failed => "failed",
+        SyncOutcome::Paused => "paused",
+    };
+    let counts = status.counts;
+    let event = AuditEvent::new(AuditActor::directory(), audit::directory::LDAP_SYNC)
+        .detail("checked", counts.checked)
+        .detail("disabled", counts.disabled)
+        .detail("enabled", counts.enabled)
+        .detail("gone", counts.gone)
+        .detail("pending_grants", counts.pending)
+        .detail("removals", counts.removed)
+        .detail("outcome", outcome);
+    store::audit::append(conn, &event, now)?;
+    if status.outcome == SyncOutcome::Paused {
+        let event = AuditEvent::new(AuditActor::directory(), audit::directory::LDAP_SYNC_PAUSED)
+            .detail("checked", counts.checked)
+            .detail("gone", counts.gone)
+            .detail("disabled", counts.disabled);
+        store::audit::append(conn, &event, now)?;
+    }
+    Ok(())
 }
 
 /// Runs `run` on its own task so a panic can't end the scheduler: a panic

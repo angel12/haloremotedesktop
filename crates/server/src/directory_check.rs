@@ -85,7 +85,9 @@ pub fn directory_event(found: bool, effect: &CheckEffect) -> Option<&'static str
 /// account was just disabled its devices are revoked and its admin sessions
 /// ended. Appends the [`directory_event`] (actor `directory`) in the same
 /// transaction, so callers (sign-in, refresh re-check, the sync) never write
-/// it themselves. Returns the effect; if `disabled_now` the caller must call
+/// it themselves, and likewise `user.admin_from_directory` /
+/// `user.admin_lost_directory` when the directory moved the admin flag.
+/// Returns the effect; if `disabled_now` the caller must call
 /// `state.user_signed_out(user_id, SignOutReason::Disabled)` after commit,
 /// and `state.audit_written()` once it committed.
 pub fn apply_found(
@@ -115,6 +117,20 @@ pub fn apply_found(
         let mut event = AuditEvent::new(AuditActor::directory(), event);
         event = event.target("user", Some(user_id), name);
         store::audit::append(conn, &event, now)?;
+    }
+    if effect.admin_changed {
+        // `admin_changed` is set only when the directory moved the flag, so
+        // the user's flag now says which way.
+        if let Some(user) = store::get_user(conn, user_id)? {
+            let name = if user.is_admin {
+                audit::directory::USER_ADMIN_FROM_DIRECTORY
+            } else {
+                audit::directory::USER_ADMIN_LOST_DIRECTORY
+            };
+            let event =
+                AuditEvent::new(AuditActor::directory(), name).target_user(user_id, user.username);
+            store::audit::append(conn, &event, now)?;
+        }
     }
     Ok(effect)
 }

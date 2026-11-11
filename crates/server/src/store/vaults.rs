@@ -354,7 +354,10 @@ pub fn create_vault_with_genesis(
     let (vault_id, creator) = (genesis.vault_id(), genesis.signer());
     let outcome = create_vault(conn, vault_id, creator, wrapped_vk, now)?;
     if matches!(outcome, CreateVault::Created | CreateVault::Recreated) {
-        append_log(conn, vault_id, std::slice::from_ref(genesis), now)?;
+        // A genesis writes no member event (`vault.created` covers it), so
+        // the actor is never recorded.
+        let actor = crate::audit::AuditActor::system();
+        append_log(conn, vault_id, std::slice::from_ref(genesis), &actor, now)?;
         conn.execute(
             "UPDATE vaults SET key_id = ?2 WHERE id = ?1",
             params![vault_id, key_id],

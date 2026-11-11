@@ -13,11 +13,12 @@ use halo_vault_log::LogEntry;
 use rusqlite::TransactionBehavior;
 use uuid::Uuid;
 
-use super::auth::MAX_WRAPPED_KEY;
-use super::extract::{ApiJson, Authed};
+use super::auth::{user_actor, MAX_WRAPPED_KEY};
+use super::extract::{ApiJson, Authed, ClientIp};
 use super::members::check_genesis;
 use super::Failure;
 use crate::access::Caller;
+use crate::audit::{self, AuditEvent};
 use crate::store::{self, CreateVault, GrantRow, Vault};
 use crate::{AppState, StoreError};
 
@@ -83,6 +84,7 @@ pub async fn list(State(state): State<AppState>, auth: Authed) -> Result<Json<Va
 pub async fn create(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     ApiJson(req): ApiJson<CreateVaultRequest>,
 ) -> Result<(StatusCode, Json<VaultSummary>), Failure> {
     if req.wrapped_vk.is_empty() || req.wrapped_vk.len() > MAX_WRAPPED_KEY {
@@ -113,6 +115,12 @@ pub async fn create(
                     req.wrapped_cak.as_bytes(),
                     now,
                 )?;
+                if matches!(outcome, CreateVault::Created | CreateVault::Recreated) {
+                    let event =
+                        AuditEvent::new(user_actor(&tx, &auth, ip)?, audit::vault::VAULT_CREATED)
+                            .target_vault(req.id);
+                    store::audit::append(&tx, &event, now)?;
+                }
                 let vault = store::get_vault(&tx, req.id)?;
                 let grant = store::grant_for(&tx, req.id, auth.user_id)?;
                 tx.commit().map_err(StoreError::from)?;
@@ -120,6 +128,7 @@ pub async fn create(
             },
         )
         .await?;
+    state.audit_written();
     match (outcome, existing) {
         (CreateVault::Created | CreateVault::Recreated, Some(created)) => {
             Ok((StatusCode::CREATED, Json(created)))
@@ -141,6 +150,7 @@ pub async fn create(
 pub async fn delete(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     Path(raw): Path<String>,
 ) -> Result<StatusCode, Failure> {
     let id = vault_id(&raw)?;
@@ -164,10 +174,14 @@ pub async fn delete(
                 ));
             }
             let members = store::delete_vault(&tx, id, now)?.unwrap_or_default();
+            let event = AuditEvent::new(user_actor(&tx, &auth, ip)?, audit::vault::VAULT_DELETED)
+                .target_vault(id);
+            store::audit::append(&tx, &event, now)?;
             tx.commit().map_err(StoreError::from)?;
             Ok(members)
         })
         .await?;
+    state.audit_written();
     state.vault_gone(id, &members);
     Ok(StatusCode::NO_CONTENT)
 }

@@ -13,6 +13,7 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use halo_vault_log as vlog;
 use rusqlite::TransactionBehavior;
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
@@ -384,6 +385,30 @@ pub mod server {
     pub const BACKUP_MADE: &str = "backup.made";
     /// Old events were pruned (`through_seq`, `through_hash`, `count`).
     pub const AUDIT_PRUNED: &str = "audit.pruned";
+}
+
+/// A log role as audit details name it: `"viewer"`, `"editor"` or
+/// `"manager"`.
+pub fn role_name(role: vlog::Role) -> &'static str {
+    match role {
+        vlog::Role::Viewer => "viewer",
+        vlog::Role::Editor => "editor",
+        vlog::Role::Manager => "manager",
+    }
+}
+
+/// A scope as audit details summarise it, never naming credentials: `"all"`,
+/// `"none"` or `{"selected": <count>}`.
+pub fn scope_summary(scope: &vlog::Scope) -> Value {
+    match scope {
+        vlog::Scope::All => Value::from("all"),
+        vlog::Scope::None => Value::from("none"),
+        vlog::Scope::Selected(ids) => {
+            let mut selected = Map::new();
+            selected.insert("selected".to_string(), Value::from(ids.len()));
+            Value::Object(selected)
+        }
+    }
 }
 
 /// Appends `event` in its own Immediate transaction at `state.now()`, then

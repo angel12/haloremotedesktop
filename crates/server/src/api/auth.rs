@@ -56,7 +56,7 @@ fn immediate(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>, StoreEr
 
 /// The authenticated user acting from their device (looked up for the name
 /// they have now).
-fn user_actor(
+pub(super) fn user_actor(
     conn: &Connection,
     auth: &Authed,
     ip: std::net::IpAddr,
