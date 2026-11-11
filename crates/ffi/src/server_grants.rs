@@ -108,6 +108,21 @@ impl GrantPasses {
             .store(paused, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Pauses the passes and waits until none is queued or running (one
+    /// already running can't be stopped, and a queued one then does nothing).
+    #[cfg(test)]
+    pub(crate) fn pause_and_drain(&self) {
+        self.pause(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !lock(&self.phases).is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the passes to drain"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn is_paused(&self) -> bool {
         #[cfg(test)]
         {
@@ -217,6 +232,9 @@ fn pass_loop(account: &Arc<ServerAccount>, vault: Uuid) {
 
 /// One pass with its cheap checks and its retries.
 fn run(account: &Arc<ServerAccount>, vault: Uuid, event: bool) {
+    if account.follow().grants.is_paused() {
+        return;
+    }
     let Some(entry_id) = account.entry_for_vault(vault) else {
         return;
     };

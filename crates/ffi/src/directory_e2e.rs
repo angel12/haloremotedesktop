@@ -498,7 +498,7 @@ fn a_directory_user_is_granted_syncs_both_ways_and_is_rotated_out_when_the_group
     let signed = t.h.sign_in_as(&t.h.user, &phone);
     let ada2 = signed.account;
     ada2.unlock_key_pair("pw".into()).unwrap();
-    ada2.follow().grants.pause(true);
+    ada2.follow().grants.pause_and_drain();
     let phone_entry = ada2.attach_vault(t.entry.id.clone()).unwrap();
     let phone_core = phone.registry.core(phone_entry.id.clone()).unwrap();
     eventually("the phone has everything", || {

@@ -32,7 +32,7 @@ const KEY_CHANGED: &str = "That person's key changed.";
 /// the test serves are judged only when it asks.
 fn held() -> World {
     let w = world();
-    w.t.ada.follow().grants.pause(true);
+    w.t.ada.follow().grants.pause_and_drain();
     w
 }
 
@@ -152,7 +152,7 @@ fn a_grant_naming_a_rule_the_log_does_not_have_is_refused() {
         store::insert_rule(conn, vault, &invented, 1_700_000_100)
     });
     serve(&w, vec![row(&dana, Role::Editor, Scope::All, vec![id])]);
-    w.t.ada.follow().grants.pause(true);
+    w.t.ada.follow().grants.pause_and_drain();
     // Reported once already, so look at what is new.
     let before = w.refused().len();
     let (log, pinned) = (server_log_len(&w), pins(&w, &[&dana]));
@@ -261,7 +261,7 @@ fn a_grant_for_a_member_whose_served_keys_differ_from_the_logs_is_refused() {
     w.add_rule("halo-ops", MemberRole::Editor, all());
     let (dana, _d) = w.user("dana");
     w.wait_member("dana");
-    w.t.ada.follow().grants.pause(true);
+    w.t.ada.follow().grants.pause_and_drain();
     let first = w.state().members[&dana.user_id()].via_rules[0];
     // A second rule changes dana's rule set but not her result: a grant to
     // sign, which the server asks to seal to another key.

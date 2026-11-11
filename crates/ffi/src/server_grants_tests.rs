@@ -356,8 +356,8 @@ fn two_managers_racing_post_one_entry_and_neither_reports_an_error() {
     t.add(&t.bob, MemberRole::Manager, all()).unwrap();
     let (entry, _core) = t.attach(&t.bob, &t.d_bob, &["db login", "root login"]);
     let bob_members = t.bob.vault_members(entry.id).unwrap();
-    t.ada.follow().grants.pause(true);
-    t.bob.follow().grants.pause(true);
+    t.ada.follow().grants.pause_and_drain();
+    t.bob.follow().grants.pause_and_drain();
     w.add_rule("halo-ops", MemberRole::Editor, all());
     let (dana, _d) = w.user("dana");
 
@@ -386,7 +386,7 @@ fn two_managers_racing_post_one_entry_and_neither_reports_an_error() {
 #[test]
 fn a_pending_grant_for_a_pinned_user_whose_key_changed_is_refused() {
     let w = world();
-    w.t.ada.follow().grants.pause(true);
+    w.t.ada.follow().grants.pause_and_drain();
     w.add_rule("halo-ops", MemberRole::Editor, all());
     let (dana, _d) = w.user("dana");
     // Ada pinned other keys for this person earlier.
@@ -428,7 +428,7 @@ fn a_pending_grant_for_a_pinned_user_whose_key_changed_is_refused() {
 #[test]
 fn a_grant_the_server_refuses_is_reported_as_refused() {
     let w = world();
-    w.t.ada.follow().grants.pause(true);
+    w.t.ada.follow().grants.pause_and_drain();
     w.add_rule("halo-ops", MemberRole::Editor, all());
     let (dana, _d) = w.user("dana");
     // The server's own view changes without its pending list: a Manager's
