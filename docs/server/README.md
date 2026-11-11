@@ -86,6 +86,18 @@ the whole line including the `# ` (e.g. `'s|^# tls_cert = .*|tls_cert = "/data/c
 | `backup_hour` | `3` | The hour (0–23) of the nightly backup, in the container's time zone |
 | `tls_cert`, `tls_key` | unset | Optional built-in TLS; normally the proxy does TLS |
 
+### Directory (LDAP / Active Directory) sign-in
+
+Set it up on the web admin's **Directory** page (`/admin/ldap`); the settings live in the database,
+not in `config.toml`. The service account's bind password is stored in the database unless you set
+the environment variable `HALO_LDAP_BIND_PASSWORD` (for example under `environment:` in the compose
+file). When it is set, it overrides the stored password, is never written to the database, and the
+page asks you to type it again whenever you point the service account at a different server, bind DN
+or CA (so it can't be sent somewhere you haven't confirmed). The container trusts the system CA
+roots, so a publicly signed LDAPS or StartTLS server works; for a private CA, paste its certificate
+on the page. After setting up, walk through the manual checklist in the design spec
+(`docs/superpowers/specs/2026-11-10-halo-server-ldap-design.md`, section 11).
+
 ## Time zone
 
 The nightly backup runs at `backup_hour` in the container's local time, which is UTC unless you set
@@ -103,7 +115,9 @@ The nightly backup runs at `backup_hour` in the container's local time, which is
   ```
 
 **Keep backups private.** They contain users' password hashes and authenticator (TOTP) secrets as
-well as the encrypted vaults. The server writes them readable by its own user only (mode 0600);
+well as the encrypted vaults. **They also contain the directory service account's bind password**
+unless you supply it with `HALO_LDAP_BIND_PASSWORD`, in which case it is not in the database or its
+backups. The server writes them readable by its own user only (mode 0600);
 keep any copies you take just as private.
 
 ### Restoring a backup
@@ -161,3 +175,13 @@ The database is migrated on start. Take a backup first (**Back up now**) so you 
 then restore the backup with it (see [Restoring a backup](#restoring-a-backup); `docker compose run`
 uses the compose file's image) and start it. An older server refuses to open a database a newer one
 has migrated; `restore` leaves the backup's schema as it is.
+
+### Upgrading to the directory sign-in release
+
+- The server API is now version 3. Apps older than this release stop syncing and show "Update
+  Halo" until they are updated.
+- The migrations to schema v4-v6 are one-way: an older (slice 3) image cannot open the upgraded
+  database. To go back, restore a backup taken before the upgrade with `halo-server restore`
+  (see above) under the older image.
+- After upgrading, see the **Directory** page (`/admin/ldap`) and the manual checklist (design spec,
+  section 11) to turn the directory source on.

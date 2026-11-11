@@ -189,9 +189,13 @@ async fn sign_in_needs_password_and_totp_and_an_admin() {
         browser.post_owned("/admin/signin", &fields).await
     }
 
-    // No code, a wrong code, a wrong password: all refused the same way.
+    // No code (once the password is right) is asked for, not refused.
+    let page = post(&mut browser, attempt(&root, "password-1", String::new())).await;
+    page.assert_status(401)
+        .assert_contains("Enter the code from your authenticator.");
+    assert_eq!(page.field("username"), "root", "username kept");
+    // A wrong code and a wrong password are refused the same way.
     for fields in [
-        attempt(&root, "password-1", String::new()),
         attempt(&root, "password-1", wrong(&server.totp(&root))),
         attempt(&root, "password-x", server.totp(&root)),
     ] {
@@ -546,7 +550,7 @@ async fn static_assets_and_page_headers() {
         .to_str()
         .unwrap()
         .contains("img-src 'self';"));
-    assert_eq!(page.headers["halo-api"], "2.0");
+    assert_eq!(page.headers["halo-api"], "3.0");
     assert!(field(&page.body, "csrf").is_some());
 
     browser

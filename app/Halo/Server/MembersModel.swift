@@ -58,6 +58,16 @@ enum MemberPresentation {
         }
     }
 
+    /// "via halo-ops, halo-users" under a member the directory groups keep; nil for one added by hand.
+    static func viaLine(_ member: MemberInfo) -> String? {
+        member.viaGroups.isEmpty ? nil : "via " + member.viaGroups.joined(separator: ", ")
+    }
+
+    /// What to say before changing a rule-managed member by hand (R17); nil for anyone else.
+    static func handEditWarning(for member: MemberInfo) -> String? {
+        member.viaGroups.isEmpty ? nil : "Editing by hand stops their groups from managing them."
+    }
+
     /// "ada (you)" for the current user.
     static func displayName(_ member: MemberInfo) -> String {
         member.isMe ? "\(member.username) (you)" : member.username
@@ -232,21 +242,27 @@ final class MembersModel {
     }
 }
 
-/// The Add Member search: live results, debounced, the latest query wins.
+/// A live search: results, debounced, the latest query wins. Add Member searches people with it,
+/// Add Group Rule searches directory groups.
 @MainActor
 @Observable
-final class UserSearchModel {
-    private(set) var results: [UserCandidate] = []
+final class SearchModel<Item: Sendable> {
+    private(set) var results: [Item] = []
     private(set) var searching = false
     var error: String?
     @ObservationIgnored let debounce: Duration
-    @ObservationIgnored private let search: (String) async throws -> [UserCandidate]
+    @ObservationIgnored private let search: (String) async throws -> [Item]
+    /// How a failure reads (the default is the app-wide wording).
+    @ObservationIgnored private let describe: (Error) -> String
     @ObservationIgnored private var task: Task<Void, Never>?
     /// Calls to the server so far (a test hook).
     @ObservationIgnored private(set) var searchCount = 0
 
-    init(debounce: Duration = .milliseconds(300), search: @escaping (String) async throws -> [UserCandidate]) {
+    init(debounce: Duration = .milliseconds(300),
+         describe: @escaping (Error) -> String = { presentableMessage($0) },
+         search: @escaping (String) async throws -> [Item]) {
         self.debounce = debounce
+        self.describe = describe
         self.search = search
     }
 
@@ -281,11 +297,14 @@ final class UserSearchModel {
         } catch {
             guard !Task.isCancelled else { return }
             results = []
-            self.error = presentableMessage(error)
+            self.error = describe(error)
         }
         searching = false
     }
 }
+
+/// The Add Member search.
+typealias UserSearchModel = SearchModel<UserCandidate>
 
 /// "Shared by *name*" in "Vault from *host*…". It rests on the server's unverified data, so the
 /// only badge it can carry is the warning "Key changed"; "Verified" and "New" wait until the

@@ -18,6 +18,7 @@ halo-server-api.workspace = true
 halo-server-auth.workspace = true
 halo-core-vault.workspace = true
 halo-vault-log.workspace = true
+halo-server-ldap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
@@ -49,6 +50,7 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 rcgen.workspace = true
 halo-tls.workspace = true
+halo-ldap-testserver.workspace = true
 
 [lints]
 workspace = true

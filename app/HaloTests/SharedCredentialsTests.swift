@@ -112,7 +112,7 @@ final class SharedCredentialsTests: XCTestCase {
 
     private func member(_ name: String, scope: CredentialScope, departed: Bool = false) -> MemberInfo {
         MemberInfo(userId: "id-\(name)", username: name, role: .editor, scope: scope, trust: .new,
-                   fingerprint: FingerprintInfo(digits: "1", qrPayload: "p"), isMe: false, departed: departed)
+                   fingerprint: FingerprintInfo(digits: "1", qrPayload: "p"), isMe: false, departed: departed, viaGroups: [])
     }
 
     func testSharedWithListsAllAccessAndTheSelectedHolders() async throws {

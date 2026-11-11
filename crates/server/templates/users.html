@@ -5,11 +5,12 @@
 {% include "link_box.html" %}
 <section>
 <table>
-<thead><tr><th>Username</th><th>Status</th><th>Devices</th><th>Vaults</th><th>Created</th><th>Actions</th></tr></thead>
+<thead><tr><th>Username</th><th>Source</th><th>Status</th><th>Devices</th><th>Vaults</th><th>Created</th><th>Actions</th></tr></thead>
 <tbody>
 {% for row in rows %}
 <tr id="user-{{ row.id }}">
-<td><a href="/admin/users/{{ row.id }}">{{ row.username }}</a>{% if row.is_admin %} <span class="badge">admin</span>{% endif %}</td>
+<td><a href="/admin/users/{{ row.id }}">{{ row.username }}</a>{% if row.is_admin %} <span class="badge">admin</span>{% endif %}{% if row.admin_from_directory %} <span class="badge">Admin from directory</span>{% endif %}{% if row.disabled_by_directory %} <span class="badge">Disabled by directory</span>{% endif %}{% if row.gone %} <span class="badge">Gone from directory</span>{% endif %}</td>
+<td>{{ row.source }}</td>
 <td>{{ row.status }}</td>
 <td>{{ row.devices }}</td>
 <td>{{ row.vaults }}</td>
@@ -19,13 +20,20 @@
 <form method="post" action="/admin/users/{{ row.id }}/sign-out" data-confirm="Sign yourself out on all your devices? This admin session stays."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Sign out all devices</button></form>
 <span class="muted">(you)</span>
 {% else %}
+{% if row.directory %}
+<form method="post" action="/admin/users/{{ row.id }}/reset-totp" data-confirm="Forget {{ row.username }}&#39;s authenticator and sign out their devices? They set up a new one at their next sign-in."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Reset TOTP</button></form>
+{% else %}
 <form method="post" action="/admin/users/{{ row.id }}/invite" data-confirm="Clear {{ row.username }}&#39;s password and authenticator, sign out their devices and make a new invite link?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Re-issue invite</button></form>
+{% endif %}
 {% if row.disabled %}
 <form method="post" action="/admin/users/{{ row.id }}/enable"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Enable</button></form>
 {% else %}
 <form method="post" action="/admin/users/{{ row.id }}/disable" data-confirm="Disable {{ row.username }}? Their devices stop syncing at once."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Disable</button></form>
 {% endif %}
-{% if row.is_admin %}
+{% if row.admin_from_directory %}
+<span class="muted">Admin from {{ admin_group }}; remove them from that group to remove admin.</span>
+<form method="post" action="/admin/users/{{ row.id }}/make-admin" data-confirm="Keep {{ row.username }} as an admin by hand, whatever the directory&#39;s admin group says?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Make admin by hand</button></form>
+{% elif row.is_admin %}
 <form method="post" action="/admin/users/{{ row.id }}/remove-admin" data-confirm="Remove {{ row.username }}&#39;s admin rights?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Remove admin</button></form>
 {% else %}
 <form method="post" action="/admin/users/{{ row.id }}/make-admin" data-confirm="Make {{ row.username }} an admin? Admins manage every user, device and vault."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Make admin</button></form>
@@ -50,4 +58,38 @@
 <button type="submit">Add user</button>
 </form>
 </section>
+{% if let Some(add) = directory_add %}
+<section id="add-directory-user">
+<h2>Add a directory user</h2>
+<form method="get" action="/admin/users">
+<label for="q">Username starts with</label>
+<input id="q" name="q" type="text" value="{{ add.query }}" autocapitalize="none" required>
+<button type="submit">Search the directory</button>
+</form>
+{% if let Some(error) = add.error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+{% if add.searched && add.error.is_none() %}
+{% if add.results.is_empty() %}
+<p class="muted">No directory users start with that.</p>
+{% else %}
+<table>
+<thead><tr><th>Username</th><th>DN</th><th></th></tr></thead>
+<tbody>
+{% for found in add.results %}
+<tr>
+<td>{{ found.username }}</td>
+<td><code>{{ found.dn }}</code></td>
+<td class="actions">
+{% if let Some(note) = found.note %}<span class="muted">{{ note }}</span>{% else %}
+<form method="post" action="/admin/users/directory"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><input type="hidden" name="username" value="{{ found.username }}"><button class="small" type="submit">Add</button></form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+{% endif %}
+<p class="muted">They sign in with their directory password; Halo sets up their authenticator then.</p>
+</section>
+{% endif %}
 {% endblock %}

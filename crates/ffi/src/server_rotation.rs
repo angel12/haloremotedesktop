@@ -191,6 +191,8 @@ pub(crate) struct Follow {
     /// reached, with the newest generation the log did reach: records above
     /// it are not waited for ([`Follow::ignores`]).
     ignored: Mutex<HashMap<Uuid, u32>>,
+    /// Fulfilment passes of pending group grants (see [`crate::server_grants`]).
+    pub(crate) grants: crate::server_grants::GrantPasses,
     /// Tests that look at the members between a change and its rotation.
     #[cfg(test)]
     paused: AtomicBool,
@@ -368,7 +370,9 @@ pub(crate) fn rotate_in_background(account: &Arc<ServerAccount>, entry_id: &str)
     let started = spawn("halo-rotation", move || {
         rotate_when_due(&account, &entry_id, vault);
         drop(guard);
-        // The vault is no longer rotating: the members screen refreshes.
+        // The vault is no longer rotating: the members screen refreshes, and
+        // members the rotation removed may be waiting to be granted again.
+        crate::server_grants::request(&account, vault, crate::server_grants::Trigger::Routine);
         if let Some(l) = account.listener() {
             l.members_changed(entry_id);
         }
@@ -416,7 +420,7 @@ fn rotate_when_due(account: &Arc<ServerAccount>, entry_id: &str, vault: Uuid) {
     }
 }
 
-fn is_retryable(e: &HaloError) -> bool {
+pub(crate) fn is_retryable(e: &HaloError) -> bool {
     matches!(
         e,
         HaloError::Failed {
@@ -692,12 +696,27 @@ impl VaultMembers {
         let attempt = self.run(&fresh, &plan)?;
         if attempt == Attempt::Rotated && !departed.is_empty() {
             // The server's word removed these members: say so (§5.4).
+            // Members the directory cut off (their groups no longer match a
+            // rule) are reported apart from those an administrator removed.
             if let Some(l) = self.account.listener() {
-                let names = departed
-                    .iter()
-                    .map(|user| self.departed_name(&listed.members, &fresh, *user))
-                    .collect();
-                l.members_removed_by_admin(self.entry_id.clone(), names);
+                let (left, removed): (Vec<Uuid>, Vec<Uuid>) = departed.iter().partition(|user| {
+                    listed.members.iter().any(|m| {
+                        m.user_id == **user
+                            && m.removed_reason == Some(halo_server_api::RemovedReason::Directory)
+                    })
+                });
+                let names = |users: Vec<Uuid>| -> Vec<String> {
+                    users
+                        .iter()
+                        .map(|user| self.departed_name(&listed.members, &fresh, *user))
+                        .collect()
+                };
+                if !removed.is_empty() {
+                    l.members_removed_by_admin(self.entry_id.clone(), names(removed));
+                }
+                if !left.is_empty() {
+                    l.members_left_groups(self.entry_id.clone(), names(left));
+                }
             }
         }
         Ok(attempt)
@@ -1124,6 +1143,12 @@ pub(crate) fn catch_up_in_background(account: Arc<ServerAccount>) {
             let shared = core.stored_trust().is_ok_and(|t| !t.log.is_empty());
             if shared {
                 follow_in_background(account.clone(), vault, VaultEvent::MembersChanged);
+                // A `pending_grants` event may have been lost as well.
+                crate::server_grants::request(
+                    &account,
+                    vault,
+                    crate::server_grants::Trigger::Event,
+                );
             }
         }
     });
@@ -1451,12 +1476,14 @@ mod tests {
                 role: Role::Editor,
                 scope: Scope::Selected(vec![a]),
                 ck_commits: vec![commit(a)],
+                via_rules: Vec::new(),
             },
             EntryBody::Change {
                 user: bob,
                 role: Role::Editor,
                 scope: Scope::Selected(vec![a, b]),
                 ck_commits: vec![commit(a), commit(b)],
+                via_rules: Vec::new(),
             },
         ] {
             let entry = signed(&ada_keys, state.next_entry(ada, 0, body));
@@ -1517,6 +1544,7 @@ mod tests {
                     role: Role::Viewer,
                     scope: Scope::All,
                     ck_commits: vec![],
+                    via_rules: Vec::new(),
                 },
             ),
         );
@@ -1541,6 +1569,7 @@ mod tests {
                     role: Role::Viewer,
                     scope: Scope::None,
                     ck_commits: vec![],
+                    via_rules: Vec::new(),
                 },
             ),
         );
@@ -1560,6 +1589,8 @@ mod tests {
             scope: halo_server_api::Scope::All,
             admin_removed,
             added_at: 0,
+            via_rules: Vec::new(),
+            removed_reason: None,
         }
     }
 

@@ -106,6 +106,9 @@ pub struct MemberInfo {
     pub is_me: bool,
     /// An administrator cut this member off; their removal is pending.
     pub departed: bool,
+    /// The names of the directory groups whose rules keep this membership
+    /// (empty for a membership made by hand).
+    pub via_groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -143,7 +146,7 @@ pub(crate) fn role_out(role: Role) -> MemberRole {
     }
 }
 
-fn role_in(role: MemberRole) -> Role {
+pub(crate) fn role_in(role: MemberRole) -> Role {
     match role {
         MemberRole::Viewer => Role::Viewer,
         MemberRole::Editor => Role::Editor,
@@ -163,7 +166,7 @@ pub(crate) fn scope_out(scope: &Scope) -> CredentialScope {
 
 /// The log's scope for what the app chose: ids parsed, sorted and de-duplicated
 /// (the log's canonical form).
-fn scope_in(scope: CredentialScope) -> Result<Scope, HaloError> {
+pub(crate) fn scope_in(scope: CredentialScope) -> Result<Scope, HaloError> {
     Ok(match scope {
         CredentialScope::All => Scope::All,
         CredentialScope::None => Scope::None,
@@ -279,6 +282,20 @@ pub(crate) enum Posting {
     Leave(LeaveRequest),
 }
 
+/// An `add` or `change` of one member to make ([`VaultMembers::grant_step`]).
+pub(crate) struct Grant {
+    pub(crate) user: Uuid,
+    /// The keys to seal to: the person's pinned ones for an add, the log's
+    /// for a change.
+    pub(crate) keys: PublicKeys,
+    pub(crate) role: Role,
+    pub(crate) scope: Scope,
+    /// An `add` (else a `change`).
+    pub(crate) adding: bool,
+    /// The group rules that fulfil it, strictly ascending; empty when made by hand.
+    pub(crate) via_rules: Vec<Uuid>,
+}
+
 /// One attempt of a change, built from a fresh, verified vault.
 pub(crate) enum Step {
     /// Post this, then ask for the rotation if there is a reason.
@@ -316,7 +333,7 @@ impl VaultMembers {
     /// with the unlocked vault's keys. A vault whose keys fall behind the
     /// log's (another Manager rotated and this device hasn't followed yet) is
     /// "try again".
-    fn refresh(&self) -> Result<Fresh, HaloError> {
+    pub(crate) fn refresh(&self) -> Result<Fresh, HaloError> {
         let fresh = self.refresh_unchecked()?;
         if fresh.keys.key_id != fresh.state.key_id {
             return Err(stale());
@@ -619,16 +636,18 @@ impl VaultMembers {
     }
 
     /// An `add` (`adding`) or a `change` of `user` to `role` and `scope`,
-    /// with the keys that scope needs sealed to `keys`.
-    fn grant_step(
-        &self,
-        fresh: &Fresh,
-        user: Uuid,
-        keys: PublicKeys,
-        role: Role,
-        scope: Scope,
-        adding: bool,
-    ) -> Result<Step, HaloError> {
+    /// with the keys that scope needs sealed to `keys`. `via_rules` names the
+    /// group rules that fulfil it (strictly ascending; empty for a change
+    /// made by hand), see [`crate::server_grants`].
+    pub(crate) fn grant_step(&self, fresh: &Fresh, grant: Grant) -> Result<Step, HaloError> {
+        let Grant {
+            user,
+            keys,
+            role,
+            scope,
+            adding,
+            via_rules,
+        } = grant;
         // A Manager always holds every credential.
         let scope = if role == Role::Manager {
             Scope::All
@@ -657,6 +676,7 @@ impl VaultMembers {
                 role,
                 scope,
                 ck_commits,
+                via_rules,
             }
         } else {
             EntryBody::Change {
@@ -664,6 +684,7 @@ impl VaultMembers {
                 role,
                 scope,
                 ck_commits,
+                via_rules,
             }
         };
         let entry = sign(
@@ -706,7 +727,17 @@ impl VaultMembers {
         if member.role == role && member.scope == *wanted {
             return Ok(Step::Nothing);
         }
-        self.grant_step(fresh, user, member.keys, role, wanted.clone(), false)
+        self.grant_step(
+            fresh,
+            Grant {
+                user,
+                keys: member.keys,
+                role,
+                scope: wanted.clone(),
+                adding: false,
+                via_rules: Vec::new(),
+            },
+        )
     }
 
     fn change_to(&self, user: Uuid, role: Role, scope: &Scope) -> Result<bool, HaloError> {
@@ -730,6 +761,7 @@ impl VaultMembers {
             .map(|m| (m.user_id, (m.username, m.admin_removed)))
             .collect();
         let me = self.my_id();
+        let group_names = crate::server_rules::group_names(&fresh.log);
         let mut members = Vec::new();
         for (id, member) in &fresh.state.members {
             let pin = fresh.pins.get(*id)?;
@@ -754,6 +786,7 @@ impl VaultMembers {
                 fingerprint: fingerprint_info(*id, &public_of(&member.keys)),
                 is_me: *id == me,
                 departed,
+                via_groups: crate::server_rules::via_groups(&group_names, &member.via_rules),
             });
         }
         members.sort_by(|a, b| {
@@ -840,7 +873,17 @@ impl VaultMembers {
                 return Err(HaloError::invalid("That person is already a member."));
             }
             let keys = self.candidate_keys(&fresh.pins, user)?;
-            self.grant_step(fresh, user, keys, role, scope.clone(), true)
+            self.grant_step(
+                fresh,
+                Grant {
+                    user,
+                    keys,
+                    role,
+                    scope: scope.clone(),
+                    adding: true,
+                    via_rules: Vec::new(),
+                },
+            )
         })?;
         Ok(())
     }

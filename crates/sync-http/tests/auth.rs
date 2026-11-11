@@ -226,15 +226,15 @@ async fn fake_server(reply: &'static str) -> String {
 #[tokio::test]
 async fn a_newer_major_version_pauses() {
     let url = fake_server(
-        "HTTP/1.1 200 OK\r\nHalo-Api: 3.0\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"vaults\": []}\n",
+        "HTTP/1.1 200 OK\r\nHalo-Api: 4.0\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"vaults\": []}\n",
     )
     .await;
     let api = ApiClient::new(ServerUrl::parse(&url).unwrap());
     let err = api.vaults("t").await.unwrap_err();
-    assert!(matches!(err, ClientError::UpdateRequired(v) if v.major == 3));
+    assert!(matches!(err, ClientError::UpdateRequired(v) if v.major == 4));
     // A newer minor is fine.
     let url = fake_server(
-        "HTTP/1.1 200 OK\r\nHalo-Api: 2.9\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"vaults\": []}\n",
+        "HTTP/1.1 200 OK\r\nHalo-Api: 3.9\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"vaults\": []}\n",
     )
     .await;
     let api = ApiClient::new(ServerUrl::parse(&url).unwrap());

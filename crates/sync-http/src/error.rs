@@ -23,6 +23,12 @@ pub enum ClientError {
     /// The device must sign in again (refresh refused, or signed out here).
     #[error("signed out of the server")]
     SignedOut(Option<ErrorCode>),
+    /// The server's directory (LDAP/AD) can't be reached, so it couldn't
+    /// re-check this account at refresh. The session and its refresh token
+    /// are kept (the token wasn't spent): retry later; vaults keep working
+    /// from the local copy.
+    #[error("can't reach the directory")]
+    DirectoryUnavailable,
     /// A rotated refresh token couldn't be saved; it is kept in memory and
     /// saving is retried before the next use.
     #[error("couldn't save the server sign-in: {0}")]
@@ -70,6 +76,11 @@ impl ClientError {
     /// The server can't be reached right now (worth retrying later).
     pub fn is_offline(&self) -> bool {
         matches!(self, ClientError::Unreachable(_))
+    }
+
+    /// The server couldn't reach its directory ([`ClientError::DirectoryUnavailable`]).
+    pub fn is_directory_unavailable(&self) -> bool {
+        matches!(self, ClientError::DirectoryUnavailable)
     }
 
     pub fn is_signed_out(&self) -> bool {

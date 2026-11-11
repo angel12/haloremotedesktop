@@ -64,6 +64,12 @@ private final class NoMembers: VaultMembersProtocol, @unchecked Sendable {
     func searchUsers(query: String) throws -> [UserCandidate] { throw Self.refused }
     func setCredentialSharing(credentialId: String, userIds: [String]) throws { throw Self.refused }
     func verifyQr(payload: String) throws -> Bool { throw Self.refused }
+    func rules() throws -> [GroupRuleInfo] { throw Self.refused }
+    func searchGroups(query: String) throws -> [DirectoryGroupInfo] { throw Self.refused }
+    func addRule(groupDn: String, groupName: String, role: MemberRole, scope: CredentialScope) throws -> String {
+        throw Self.refused
+    }
+    func removeRule(ruleId: String) throws { throw Self.refused }
 }
 
 private struct CredentialSharingSheet: View {

@@ -2,11 +2,13 @@
 //! entry may follow the log so far, the state they build, and checkpoint
 //! checks against a remembered head.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
 
-use crate::types::{CkCommitment, Commitment, MemberCks, PublicKeys, Role, Scope};
+use crate::types::{
+    rule_result, CkCommitment, Commitment, MemberCks, PublicKeys, Role, Rule, Scope,
+};
 use crate::{EntryBody, Hash, LogEntry, LogError, UnsignedEntry, GENESIS_PREV_HASH};
 
 /// One member as the log has left them.
@@ -20,6 +22,19 @@ pub struct Member {
     pub scope: Scope,
     /// Commitments to the credential keys they hold, strictly ascending by id.
     pub ck_commits: Vec<CkCommitment>,
+    /// The rules that grant the membership, from the member's latest `add` or
+    /// `change`; empty for a manual membership. A later `rule_remove` leaves
+    /// these ids (and the membership) as they are: the member keeps citing a
+    /// dead rule until a `change` or `remove` replaces the membership, which
+    /// the server arranges when the user no longer matches a live rule.
+    pub via_rules: Vec<Uuid>,
+}
+
+impl Member {
+    /// Whether the membership is kept by group rules (`via_rules` is not empty).
+    pub fn rule_managed(&self) -> bool {
+        !self.via_rules.is_empty()
+    }
 }
 
 /// The vault's membership and key commitments after some prefix of the log.
@@ -31,6 +46,10 @@ pub struct LogState {
     pub creator: Uuid,
     /// Current members by user id.
     pub members: BTreeMap<Uuid, Member>,
+    /// The live group rules by id.
+    pub rules: BTreeMap<Uuid, Rule>,
+    /// Every rule id the log has ever used, removed ones included.
+    used_rule_ids: BTreeSet<Uuid>,
     /// Id of the current vault key.
     pub key_id: u32,
     /// Commitment to the current vault key.
@@ -57,7 +76,9 @@ pub struct Checkpoint {
 /// What a validated entry does to the state; applying it cannot fail.
 enum Effect<'a> {
     Add(Uuid, Member),
-    Change(Uuid, Role, &'a Scope, &'a [CkCommitment]),
+    Change(Uuid, Role, &'a Scope, &'a [CkCommitment], &'a [Uuid]),
+    RuleAdd(&'a Rule),
+    RuleRemove(Uuid),
     Remove(Uuid),
     Rotate {
         key_id: u32,
@@ -100,11 +121,14 @@ impl LogState {
             role: Role::Manager,
             scope: Scope::All,
             ck_commits: Vec::new(),
+            via_rules: Vec::new(),
         };
         Ok(LogState {
             vault_id: u.vault_id,
             creator: *creator,
             members: BTreeMap::from([(*creator, creator_member)]),
+            rules: BTreeMap::new(),
+            used_rule_ids: BTreeSet::new(),
             key_id: *key_id,
             vk_commit: *vk_commit,
             cak_key_id: *cak_key_id,
@@ -122,11 +146,19 @@ impl LogState {
             Effect::Add(user, member) => {
                 self.members.insert(user, member);
             }
-            Effect::Change(user, role, scope, ck_commits) => {
+            Effect::RuleAdd(rule) => {
+                self.used_rule_ids.insert(rule.id);
+                self.rules.insert(rule.id, rule.clone());
+            }
+            Effect::RuleRemove(id) => {
+                self.rules.remove(&id);
+            }
+            Effect::Change(user, role, scope, ck_commits, via_rules) => {
                 if let Some(m) = self.members.get_mut(&user) {
                     m.role = role;
                     m.scope = scope.clone();
                     m.ck_commits = ck_commits.to_vec();
+                    m.via_rules = via_rules.to_vec();
                 }
             }
             Effect::Remove(user) => {
@@ -186,11 +218,13 @@ impl LogState {
                 role,
                 scope,
                 ck_commits,
+                via_rules,
             } => {
                 if self.members.contains_key(user) {
                     return Err(LogError::AlreadyMember);
                 }
                 check_manager_scope(*role, scope)?;
+                self.check_via_rules(via_rules, *role, scope)?;
                 Ok(Effect::Add(
                     *user,
                     Member {
@@ -198,6 +232,7 @@ impl LogState {
                         role: *role,
                         scope: scope.clone(),
                         ck_commits: ck_commits.clone(),
+                        via_rules: via_rules.clone(),
                     },
                 ))
             }
@@ -206,15 +241,32 @@ impl LogState {
                 role,
                 scope,
                 ck_commits,
+                via_rules,
             } => {
                 if !self.members.contains_key(user) {
                     return Err(LogError::UnknownMember);
                 }
                 check_manager_scope(*role, scope)?;
+                self.check_via_rules(via_rules, *role, scope)?;
                 if *role != Role::Manager && self.is_last_manager(*user) {
                     return Err(LogError::NoManager);
                 }
-                Ok(Effect::Change(*user, *role, scope, ck_commits))
+                Ok(Effect::Change(*user, *role, scope, ck_commits, via_rules))
+            }
+            EntryBody::RuleAdd { rule } => {
+                if self.used_rule_ids.contains(&rule.id) {
+                    return Err(LogError::RuleIdReused);
+                }
+                if rule.role == Role::Manager {
+                    return Err(LogError::RuleRoleNotAllowed);
+                }
+                Ok(Effect::RuleAdd(rule))
+            }
+            EntryBody::RuleRemove { rule_id } => {
+                if !self.rules.contains_key(rule_id) {
+                    return Err(LogError::UnknownRule);
+                }
+                Ok(Effect::RuleRemove(*rule_id))
             }
             EntryBody::Remove { user } => {
                 if !self.members.contains_key(user) {
@@ -246,6 +298,27 @@ impl LogState {
                     members,
                 })
             }
+        }
+    }
+
+    /// Every cited rule is live, and the role and scope are the strongest
+    /// result of exactly those rules. Nothing to check for a manual entry.
+    fn check_via_rules(
+        &self,
+        via_rules: &[Uuid],
+        role: Role,
+        scope: &Scope,
+    ) -> Result<(), LogError> {
+        if via_rules.is_empty() {
+            return Ok(());
+        }
+        let rules = via_rules
+            .iter()
+            .map(|id| self.rules.get(id).ok_or(LogError::UnknownRule))
+            .collect::<Result<Vec<_>, _>>()?;
+        match rule_result(rules) {
+            Some((r, s)) if r == role && s == *scope => Ok(()),
+            _ => Err(LogError::RuleMismatch),
         }
     }
 

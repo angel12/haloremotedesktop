@@ -1,17 +1,19 @@
 //! Shared server state handed to every handler and service.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use halo_server_api::{SignOutReason, StreamEvent};
 use halo_server_auth::{AuthError, Local, PasswordHasher, PasswordParams};
-use tokio::sync::Semaphore;
+use halo_server_ldap::Directory;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::{Mutex, Notify, Semaphore};
 
 use crate::signin::SignInGate;
 use uuid::Uuid;
 
 use crate::hub::Hub;
-use crate::{Clock, Config, DataDir, Db};
+use crate::{store, Clock, Config, DataDir, Db, StoreError};
 
 /// What [`AppState::new`] is built from.
 pub struct ServerParts {
@@ -45,6 +47,17 @@ struct Inner {
     hub: Arc<Hub>,
     ping_interval: Duration,
     min_staged_bytes: u64,
+    /// The directory client (R9): `None` while the LDAP source is off.
+    directory: RwLock<Option<Directory>>,
+    /// Bumped by every [`AppState::set_directory`]: a sync run that started
+    /// under an older one is stale.
+    directory_generation: AtomicU64,
+    /// Held for the whole of a directory sync run: runs never overlap.
+    sync_guard: Mutex<()>,
+    /// "Sync now": wakes the sync scheduler.
+    sync_request: Notify,
+    /// Set by a request that asks to apply a paused run anyway.
+    sync_apply_anyway: AtomicBool,
 }
 
 impl AppState {
@@ -64,6 +77,11 @@ impl AppState {
                 hub: Hub::new(),
                 ping_interval: parts.ping_interval,
                 min_staged_bytes: parts.min_staged_bytes,
+                directory: RwLock::new(None),
+                directory_generation: AtomicU64::new(0),
+                sync_guard: Mutex::new(()),
+                sync_request: Notify::new(),
+                sync_apply_anyway: AtomicBool::new(false),
             }),
         })
     }
@@ -122,6 +140,79 @@ impl AppState {
             .await?
     }
 
+    /// The directory client, if the LDAP source is enabled. A cheap clone
+    /// out of the lock; never held across an await.
+    pub fn directory(&self) -> Option<Directory> {
+        match self.inner.directory.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Counts the directory client replacements (settings saves, reloads).
+    pub fn directory_generation(&self) -> u64 {
+        self.inner.directory_generation.load(Ordering::SeqCst)
+    }
+
+    /// Replaces the directory client (`None` turns the LDAP source off).
+    pub fn set_directory(&self, directory: Option<Directory>) {
+        self.inner
+            .directory_generation
+            .fetch_add(1, Ordering::SeqCst);
+        match self.inner.directory.write() {
+            Ok(mut guard) => *guard = directory,
+            Err(poisoned) => *poisoned.into_inner() = directory,
+        }
+    }
+
+    /// Rebuilds the directory client from the stored settings: `None` when
+    /// they are missing, disabled or unusable (logged). The
+    /// `HALO_LDAP_BIND_PASSWORD` environment variable overrides the stored
+    /// bind password. Run at start and after every settings save.
+    pub async fn reload_directory(&self) -> Result<(), StoreError> {
+        let settings = self.db().run(|conn| store::get_ldap_settings(conn)).await?;
+        let directory = settings.filter(|s| s.enabled).and_then(|mut settings| {
+            if let Some(password) = std::env::var("HALO_LDAP_BIND_PASSWORD")
+                .ok()
+                .filter(|p| !p.is_empty())
+            {
+                settings.bind_password = password;
+            }
+            match Directory::new(settings) {
+                Ok(directory) => Some(directory),
+                Err(err) => {
+                    tracing::warn!("LDAP settings unusable, directory sign-in is off: {err}");
+                    None
+                }
+            }
+        });
+        self.set_directory(directory);
+        Ok(())
+    }
+
+    /// Asks the directory sync task to run now (the LDAP page's "Sync now",
+    /// or "Apply anyway" with `apply_anyway`, which skips the safety brake).
+    /// Requests made while a run is in progress or before the task waits are
+    /// remembered and run next.
+    pub fn request_directory_sync(&self, apply_anyway: bool) {
+        if apply_anyway {
+            self.inner.sync_apply_anyway.store(true, Ordering::SeqCst);
+        }
+        self.inner.sync_request.notify_one();
+    }
+
+    /// Resolves when a sync was requested; the value is whether it asks to
+    /// apply anyway. Used by the sync scheduler.
+    pub(crate) async fn directory_sync_requested(&self) -> bool {
+        self.inner.sync_request.notified().await;
+        self.inner.sync_apply_anyway.swap(false, Ordering::SeqCst)
+    }
+
+    /// The guard a sync run holds while it runs.
+    pub(crate) fn directory_sync_guard(&self) -> &Mutex<()> {
+        &self.inner.sync_guard
+    }
+
     /// Sign-in attempts in flight (see [`crate::signin`]).
     pub fn sign_in_gate(&self) -> &Arc<SignInGate> {
         &self.inner.sign_in_gate
@@ -168,6 +259,16 @@ impl AppState {
             members,
             &StreamEvent::MembersChanged {
                 members_changed: vault_id,
+            },
+        );
+    }
+
+    /// Tells a vault's Managers its pending grants changed.
+    pub fn pending_grants_changed(&self, vault_id: Uuid, managers: &[Uuid]) {
+        self.inner.hub.notify_users(
+            managers,
+            &StreamEvent::PendingGrants {
+                pending_grants: vault_id,
             },
         );
     }

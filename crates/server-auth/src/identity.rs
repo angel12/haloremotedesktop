@@ -21,6 +21,39 @@ pub enum Verdict {
     WrongPassword,
     /// The password was right, the TOTP code wasn't (or was already used).
     WrongTotp,
+    /// The password was right and no code was given (an empty field): the
+    /// caller asks for one. Not a failed attempt.
+    MissingTotp,
+}
+
+/// The outcome of checking a TOTP code against a stored secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TotpCheck {
+    /// The code is right and newer than the last accepted one; the caller
+    /// stores this step.
+    Ok(u64),
+    /// The code is empty (or only spaces).
+    Missing,
+    /// No secret, a wrong code, or a code already used.
+    Wrong,
+}
+
+/// Checks `code` against `secret` at `now`; a code whose step isn't newer
+/// than `last_step` is wrong (a code works once).
+pub fn check_totp(
+    secret: Option<&[u8]>,
+    last_step: Option<u64>,
+    code: &str,
+    now: i64,
+) -> TotpCheck {
+    if code.trim().is_empty() {
+        return TotpCheck::Missing;
+    }
+    let now = u64::try_from(now).unwrap_or(0);
+    match secret.and_then(|secret| verify_totp(secret, code, now)) {
+        Some(step) if last_step.is_none_or(|last| step > last) => TotpCheck::Ok(step),
+        _ => TotpCheck::Wrong,
+    }
 }
 
 /// Where accounts are verified. Slice 2 has only [`Local`]; LDAP arrives in
@@ -80,15 +113,12 @@ impl IdentitySource for Local {
         if !self.hasher.verify(password, hash) {
             return Verdict::WrongPassword;
         }
-        let now = u64::try_from(now_unix).unwrap_or(0);
         // A password without TOTP can't happen through the invite flow;
         // refuse rather than let it sign in with one factor.
-        let step = totp_secret.and_then(|secret| verify_totp(secret, totp, now));
-        match step {
-            Some(step) if totp_last_step.is_none_or(|last| step > last) => {
-                Verdict::Ok { totp_step: step }
-            }
-            _ => Verdict::WrongTotp,
+        match check_totp(totp_secret, totp_last_step, totp, now_unix) {
+            TotpCheck::Ok(step) => Verdict::Ok { totp_step: step },
+            TotpCheck::Missing => Verdict::MissingTotp,
+            TotpCheck::Wrong => Verdict::WrongTotp,
         }
     }
 }
@@ -192,6 +222,45 @@ mod tests {
             local.verify(Some(no_totp), "password-1", "000000", 0),
             Verdict::WrongTotp
         );
+    }
+
+    #[test]
+    fn an_empty_code_is_reported_as_missing() {
+        let local = local();
+        let hash = local.hasher().hash("password-1").unwrap();
+        let secret = TotpSecret::generate();
+        let stored = StoredCredentials {
+            password_hash: Some(&hash),
+            totp_secret: Some(secret.as_bytes()),
+            totp_last_step: None,
+        };
+        for empty in ["", "  "] {
+            assert_eq!(
+                local.verify(Some(stored), "password-1", empty, 0),
+                Verdict::MissingTotp
+            );
+        }
+        // A wrong password with no code is still a wrong password.
+        assert_eq!(
+            local.verify(Some(stored), "nope", "", 0),
+            Verdict::WrongPassword
+        );
+    }
+
+    #[test]
+    fn check_totp_distinguishes_missing_wrong_and_used() {
+        let secret = TotpSecret::generate();
+        let now = 1_700_000_000i64;
+        let step = now as u64 / 30;
+        let code = format!("{:06}", totp_at(secret.as_bytes(), now as u64));
+        let s = Some(secret.as_bytes());
+        assert_eq!(check_totp(s, None, &code, now), TotpCheck::Ok(step));
+        assert_eq!(check_totp(s, Some(step), &code, now), TotpCheck::Wrong);
+        assert_eq!(check_totp(s, None, "", now), TotpCheck::Missing);
+        assert_eq!(check_totp(s, None, " ", now), TotpCheck::Missing);
+        assert_eq!(check_totp(s, None, "12345", now), TotpCheck::Wrong);
+        assert_eq!(check_totp(None, None, &code, now), TotpCheck::Wrong);
+        assert_eq!(check_totp(None, None, "", now), TotpCheck::Missing);
     }
 
     #[test]

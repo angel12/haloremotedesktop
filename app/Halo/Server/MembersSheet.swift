@@ -8,13 +8,14 @@ struct MembersSheet: View {
     let vault: VaultStore
     let server: ServerStore
     @State private var model: MembersModel?
+    @State private var groups: DirectoryGroupsModel?
     @State private var loadError: String?
 
     var body: some View {
         NavigationStack {
             Group {
-                if let model {
-                    MembersContent(vault: vault, model: model, dismissSheet: { dismiss() })
+                if let model, let groups {
+                    MembersContent(vault: vault, model: model, groups: groups, dismissSheet: { dismiss() })
                 } else if let loadError {
                     ContentUnavailableView("Members unavailable", systemImage: "person.2.slash",
                                            description: Text(loadError))
@@ -38,8 +39,14 @@ struct MembersSheet: View {
                 let members = try await server.vaultMembers(entryId: vault.id)
                 let created = MembersModel(members: members)
                 created.onError = { error in vault.noteOpenError(error) }
+                let createdGroups = DirectoryGroupsModel(members: members, host: server.host,
+                                                         isManager: { [weak created] in created?.isManager ?? false })
+                createdGroups.onError = { error in vault.noteOpenError(error) }
                 model = created
-                await created.reload()
+                groups = createdGroups
+                async let loadMembers: Void = created.reload()
+                async let loadGroups: Void = createdGroups.reload()
+                _ = await (loadMembers, loadGroups)
             } catch {
                 vault.noteOpenError(error)
                 loadError = presentableMessage(error)
@@ -51,8 +58,11 @@ struct MembersSheet: View {
 private struct MembersContent: View {
     let vault: VaultStore
     let model: MembersModel
+    let groups: DirectoryGroupsModel
     let dismissSheet: () -> Void
     @State private var adding = false
+    @State private var addingGroupRule = false
+    @State private var removingRule: GroupRuleInfo?
     @State private var editing: MemberInfo?
     @State private var verifying: MemberInfo?
     @State private var removing: MemberInfo?
@@ -83,6 +93,28 @@ private struct MembersContent: View {
                 // Not on the Section: an identifier there replaces every row's own.
                 Text("Members").accessibilityIdentifier("membersList")
             }
+            if model.isManager || !groups.rules.isEmpty || groups.error != nil {
+                Section {
+                    if let error = groups.error {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("groupsError")
+                    }
+                    ForEach(groups.rules, id: \.ruleId) { rule in
+                        GroupRuleRow(rule: rule, canRemove: groups.canManage, remove: { removingRule = rule })
+                    }
+                    if groups.rules.isEmpty && groups.loaded && groups.error == nil {
+                        Text("No group rules.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if groups.canManage {
+                        Button("Add Group Rule…", systemImage: "person.3") { addingGroupRule = true }
+                            .accessibilityIdentifier("members.groups.add")
+                    }
+                    Text(GroupRulePresentation.trustLine).font(.caption).foregroundStyle(.secondary)
+                } header: {
+                    Text("Directory groups").accessibilityIdentifier("members.groups")
+                }
+            }
             Section {
                 if savedSignIns.isEmpty {
                     Text("None. A sign-in saved for one computer appears here.")
@@ -112,6 +144,7 @@ private struct MembersContent: View {
         .disabled(model.working && !model.loaded)
         .onAppear(perform: loadSavedSignIns)
         .sheet(isPresented: $adding) { AddMemberSheet(model: model) }
+        .sheet(isPresented: $addingGroupRule) { AddGroupRuleSheet(model: model, groups: groups) }
         .sheet(item: $editing) { EditMemberSheet(model: model, member: $0) }
         .sheet(item: $verifying) { VerifyFingerprintSheet(model: model, member: $0) }
         .confirmationDialog(
@@ -125,6 +158,18 @@ private struct MembersContent: View {
             .accessibilityIdentifier("memberRemoveConfirm")
         } message: { member in
             Text("\(member.username) loses access at once. Halo then rotates the vault's keys, so what they saw stays closed to them from now on.")
+        }
+        .confirmationDialog(
+            "Remove the rule for \(removingRule?.groupName ?? "")?", isPresented: Binding(
+                get: { removingRule != nil }, set: { if !$0 { removingRule = nil } }),
+            presenting: removingRule
+        ) { rule in
+            Button("Remove Rule", role: .destructive) {
+                Task { await groups.remove(rule); await model.reload() }
+            }
+            .accessibilityIdentifier("groupRuleRemoveConfirm")
+        } message: { rule in
+            Text(GroupRulePresentation.removeMessage(rule))
         }
         .confirmationDialog("Leave \(vault.name)?", isPresented: $leaving) {
             Button("Leave Vault", role: .destructive) {
@@ -175,6 +220,12 @@ private struct MemberRow: View {
                 Text("\(MemberPresentation.roleTitle(member.role)) · \(MemberPresentation.scopeSummary(member.scope))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let via = MemberPresentation.viaLine(member) {
+                    Text(via)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("members.viaGroups.\(member.username)")
+                }
             }
             Spacer()
             Text(badge.title)
@@ -225,18 +276,187 @@ private struct RoleScopeFields: View {
             }
             .accessibilityIdentifier("memberScope")
             if draft.scopeKind == .selected {
-                if credentials.isEmpty {
-                    Text("This vault has no credentials yet.").font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(credentials, id: \.id) { choice in
-                    Toggle(choice.name, isOn: Binding(
-                        get: { draft.selected.contains(choice.id) },
-                        set: { if $0 { draft.selected.insert(choice.id) } else { draft.selected.remove(choice.id) } }))
-                    .accessibilityIdentifier("memberCredential-\(choice.name)")
-                }
+                CredentialChecklist(draft: $draft, credentials: credentials)
             }
         } else {
             Text("A Manager always has access to all credentials.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// The credential checklist for scope Selected (Add Member, Change and Add Group Rule).
+private struct CredentialChecklist: View {
+    @Binding var draft: MemberDraft
+    let credentials: [CredentialChoice]
+
+    var body: some View {
+        if credentials.isEmpty {
+            Text("This vault has no credentials yet.").font(.caption).foregroundStyle(.secondary)
+        }
+        ForEach(credentials, id: \.id) { choice in
+            Toggle(choice.name, isOn: Binding(
+                get: { draft.selected.contains(choice.id) },
+                set: { if $0 { draft.selected.insert(choice.id) } else { draft.selected.remove(choice.id) } }))
+            .accessibilityIdentifier("memberCredential-\(choice.name)")
+        }
+    }
+}
+
+private struct GroupRuleRow: View {
+    let rule: GroupRuleInfo
+    let canRemove: Bool
+    let remove: () -> Void
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(rule.groupName)
+                Text("\(GroupRulePresentation.summary(rule)) · \(GroupRulePresentation.people(rule))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if rule.removedByAdmin {
+                    Text(GroupRulePresentation.removedByAdmin)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+            Spacer()
+            if canRemove {
+                Button("Remove…", systemImage: "trash", role: .destructive, action: remove)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("groupRuleRemove-\(rule.groupName)")
+            }
+        }
+        .contextMenu {
+            if canRemove { Button("Remove…", role: .destructive, action: remove) }
+        }
+        .swipeActions {
+            if canRemove { Button("Remove…", role: .destructive, action: remove) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("groupRule-\(rule.groupName)")
+    }
+}
+
+/// A row of choices with one picked, each with its own identifier (a segmented picker's
+/// segments can't carry one).
+private struct ChoiceRow<Value: Hashable>: View {
+    let title: String
+    let choices: [(value: Value, title: String, id: String)]
+    @Binding var selection: Value
+
+    var body: some View {
+        LabeledContent(title) {
+            HStack {
+                ForEach(choices, id: \.id) { choice in
+                    Button {
+                        selection = choice.value
+                    } label: {
+                        Label(choice.title, systemImage: selection == choice.value ? "checkmark.circle.fill" : "circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier(choice.id)
+                    .accessibilityAddTraits(selection == choice.value ? .isSelected : [])
+                }
+            }
+        }
+    }
+}
+
+/// Add Group Rule…: find a directory group, pick a role and which credentials its people get.
+struct AddGroupRuleSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let model: MembersModel
+    let groups: DirectoryGroupsModel
+    @State private var query = ""
+    @State private var search: SearchModel<DirectoryGroupInfo>?
+    @State private var picked: DirectoryGroupInfo?
+    @State private var draft = MemberDraft()
+    @State private var credentials: [CredentialChoice] = []
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let error = groups.error {
+                    Text(error).foregroundStyle(.red).accessibilityIdentifier("addGroupRuleError")
+                }
+                if groups.working { ProgressView().accessibilityIdentifier("groups.working") }
+                Section("Find a group") {
+                    TextField("Search by group name", text: $query)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .accessibilityIdentifier("groups.search")
+                        .onChange(of: query) { search?.queryChanged(query) }
+                    if let search {
+                        if search.searching { ProgressView() }
+                        if let error = search.error { Text(error).foregroundStyle(.red).accessibilityIdentifier("groupSearchError") }
+                        ForEach(search.results, id: \.dn) { group in
+                            Button { picked = group } label: {
+                                HStack {
+                                    Text(group.name)
+                                    Spacer()
+                                    if picked?.dn == group.dn { Image(systemName: "checkmark") }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("groups.result.\(group.name)")
+                        }
+                    }
+                }
+                if let picked {
+                    Section(picked.name) {
+                        ChoiceRow(title: "Role",
+                                  choices: [(MemberRole.viewer, "Viewer", "groups.role.viewer"),
+                                            (.editor, "Editor", "groups.role.editor")],
+                                  selection: $draft.role)
+                        ChoiceRow(title: "Credentials",
+                                  choices: [(MemberDraft.ScopeKind.all, "All", "groups.scope.all"),
+                                            (.none, "None", "groups.scope.none"),
+                                            (.selected, "Selected", "groups.scope.selected")],
+                                  selection: $draft.scopeKind)
+                        if draft.scopeKind == .selected {
+                            CredentialChecklist(draft: $draft, credentials: credentials)
+                        }
+                        Text("Everyone in the group gets this. A rule never makes a Manager; add Managers by hand.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Text(GroupRulePresentation.trustLine).font(.caption).foregroundStyle(.secondary)
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Add Group Rule")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(groups.working)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add") {
+                        guard let picked else { return }
+                        Task {
+                            if await groups.add(group: picked, draft: draft) {
+                                await model.reload()
+                                dismiss()
+                            }
+                        }
+                    }
+                    .disabled(picked == nil || !draft.isComplete || groups.working)
+                    .accessibilityIdentifier("groups.save")
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 520)
+        #endif
+        .task {
+            groups.clearError()
+            search = SearchModel<DirectoryGroupInfo>(describe: { [groups] in groups.describe($0) }) { [groups] in
+                try await groups.search($0)
+            }
+            credentials = await model.credentials()
         }
     }
 }
@@ -352,6 +572,7 @@ struct EditMemberSheet: View {
     let member: MemberInfo
     @State private var draft: MemberDraft
     @State private var credentials: [CredentialChoice] = []
+    @State private var warning = false
 
     init(model: MembersModel, member: MemberInfo) {
         self.model = model
@@ -377,11 +598,21 @@ struct EditMemberSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        Task { if await model.change(userId: member.userId, draft: draft) { dismiss() } }
+                        if MemberPresentation.handEditWarning(for: member) != nil {
+                            warning = true
+                        } else {
+                            save()
+                        }
                     }
                     .disabled(!draft.isComplete || model.working)
                     .accessibilityIdentifier("memberChangeConfirm")
                 }
+            }
+            .confirmationDialog("Change \(member.username) by hand?", isPresented: $warning) {
+                Button("Change by Hand") { save() }
+                    .accessibilityIdentifier("memberChangeByHandConfirm")
+            } message: {
+                Text(MemberPresentation.handEditWarning(for: member) ?? "")
             }
         }
         #if os(macOS)
@@ -391,6 +622,10 @@ struct EditMemberSheet: View {
             model.error = nil
             credentials = await model.credentials()
         }
+    }
+
+    private func save() {
+        Task { if await model.change(userId: member.userId, draft: draft) { dismiss() } }
     }
 }
 

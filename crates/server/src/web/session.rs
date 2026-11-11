@@ -89,7 +89,7 @@ fn set_cookie(state: &AppState, base: &str, value: &str, max_age: Option<i64>) -
 }
 
 /// Compares secrets without an early exit.
-fn same_secret(a: &str, b: &str) -> bool {
+pub(super) fn same_secret(a: &str, b: &str) -> bool {
     if a.is_empty() || a.len() != b.len() {
         return false;
     }

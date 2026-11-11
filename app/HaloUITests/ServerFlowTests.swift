@@ -97,7 +97,12 @@ extension XCUIApplication {
 
     /// The Server… sheet's sign-in form, filled for `test-halo-server` (links and Sign In
     /// Again prefill the address and username).
-    func signInToHaloServer(user name: String = TestServer.haloServerUser) {
+    /// A directory user passes `password:` and `codeFor:` (the code port is then asked for that
+    /// user's code); `enrolling` stops after the password round, at Set Up Two-Factor.
+    func signInToHaloServer(user name: String = TestServer.haloServerUser,
+                            password plain: String = TestServer.haloServerPassword,
+                            codeFor codeUser: String? = nil,
+                            enrolling: Bool = false) {
         let url = textFields["serverURL"]
         XCTAssertTrue(url.waitForExistence(timeout: 10), debugDescription)
         if (url.value as? String) != TestServer.haloServerURL {
@@ -109,9 +114,14 @@ extension XCUIApplication {
             user.tap(); user.typeText(name)
         }
         let password = secureTextFields["serverPassword"]
-        password.tap(); password.typeText(TestServer.haloServerPassword)
-        let code = textFields["serverCode"]
-        code.tap(); code.typeText(TestServer.haloServerCode())
+        password.tap(); password.typeText(plain)
+        // The first round has no code field; the server asks for one.
+        buttons["serverSignIn"].tap()
+        if enrolling { return }
+        let code = textFields["server.signin.code"]
+        XCTAssertTrue(code.waitForExistence(timeout: 10), debugDescription)
+        code.tap()
+        code.typeText(codeUser.map { TestServer.haloServerCode(for: $0) } ?? TestServer.haloServerCode())
         buttons["serverSignIn"].tap()
     }
 

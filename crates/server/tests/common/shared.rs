@@ -44,6 +44,30 @@ impl Account {
         }
     }
 
+    /// An account for a session that already exists (a directory user's),
+    /// uploading its [`keys_for`] key pair only when `upload_keys`.
+    pub async fn adopt(
+        server: &TestServer,
+        name: &str,
+        session: SignInResponse,
+        upload_keys: bool,
+    ) -> Account {
+        if upload_keys {
+            ensure_keys(server, &session).await;
+        }
+        Account {
+            api: server.api(""),
+            name: name.into(),
+            keys: keys_for(session.user_id),
+            session,
+        }
+    }
+
+    /// Uploads this account's key pair (if it has none).
+    pub async fn upload_keys(&self) {
+        super::ensure_keys_at(&self.api, &self.session).await;
+    }
+
     pub fn id(&self) -> Uuid {
         self.session.user_id
     }
@@ -200,6 +224,7 @@ impl Account {
             role,
             ck_commits: ck_commits(vault, &scope),
             scope,
+            via_rules: Vec::new(),
         }
     }
 
@@ -209,6 +234,7 @@ impl Account {
             role,
             ck_commits: ck_commits(vault, &scope),
             scope,
+            via_rules: Vec::new(),
         }
     }
 }

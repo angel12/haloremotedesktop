@@ -5,8 +5,10 @@
 <p class="muted"><a href="/admin/users">All users</a></p>
 <section>
 <dl>
+<dt>Source</dt>
+<dd>{{ source }}{% if gone %} <span class="badge">Gone from directory</span>{% endif %}{% if admin_from_directory %} <span class="badge">Admin from directory</span>{% endif %}</dd>
 <dt>Status</dt>
-<dd>{{ status }}</dd>
+<dd>{{ status }}{% if disabled_by_directory %} <span class="badge">Disabled by directory</span>{% endif %}</dd>
 <dt>Created</dt>
 <dd>{{ created }}</dd>
 </dl>
@@ -29,6 +31,33 @@
 </table>
 {% endif %}
 </section>
+{% if directory %}
+<section id="actions">
+<h2>Actions</h2>
+{% if is_self %}
+<p class="muted">This is your own account; ask another admin to change it.</p>
+{% else %}
+<div class="actions">
+<form method="post" action="/admin/users/{{ id }}/reset-totp" data-confirm="Forget {{ username }}&#39;s authenticator and sign out their devices? They set up a new one at their next sign-in."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Reset TOTP</button></form>
+<form method="post" action="/admin/users/{{ id }}/sign-out" data-confirm="Sign {{ username }} out on all their devices?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Sign out all devices</button></form>
+{% if disabled %}
+<form method="post" action="/admin/users/{{ id }}/enable"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Enable</button></form>
+{% else %}
+<form method="post" action="/admin/users/{{ id }}/disable" data-confirm="Disable {{ username }}? Their devices stop syncing at once."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Disable</button></form>
+{% endif %}
+{% if admin_from_directory %}
+<span class="muted">Admin from {{ admin_group }}; remove them from that group to remove admin.</span>
+<form method="post" action="/admin/users/{{ id }}/make-admin" data-confirm="Keep {{ username }} as an admin by hand, whatever the directory&#39;s admin group says?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Make admin by hand</button></form>
+{% elif is_admin %}
+<form method="post" action="/admin/users/{{ id }}/remove-admin" data-confirm="Remove {{ username }}&#39;s admin rights?"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Remove admin</button></form>
+{% else %}
+<form method="post" action="/admin/users/{{ id }}/make-admin" data-confirm="Make {{ username }} an admin? Admins manage every user, device and vault."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Make admin</button></form>
+{% endif %}
+<a class="button small danger" href="/admin/users/{{ id }}/delete">Delete</a>
+</div>
+{% endif %}
+</section>
+{% endif %}
 <section>
 <h2>Key fingerprint</h2>
 {% if let Some(fingerprint) = fingerprint %}

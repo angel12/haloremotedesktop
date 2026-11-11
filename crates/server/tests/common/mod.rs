@@ -44,7 +44,7 @@ pub async fn sign_in(server: &TestServer, user: &TestUser) -> SignInResponse {
 /// Asserts the status, the Halo-Api header and the error code.
 pub async fn expect_error(resp: Response, status: u16, code: ErrorCode) -> ApiError {
     assert_eq!(resp.status().as_u16(), status);
-    assert_eq!(resp.headers()["halo-api"], "2.0");
+    assert_eq!(resp.headers()["halo-api"], "3.0");
     let err: ApiError = resp.json().await.unwrap();
     assert_eq!(err.code, code, "{}", err.message);
     err

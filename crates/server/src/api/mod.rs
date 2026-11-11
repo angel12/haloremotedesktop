@@ -2,6 +2,7 @@
 //! response and the 16 MiB body limit.
 
 mod auth;
+mod directory;
 mod error;
 pub mod extract;
 mod members;
@@ -24,6 +25,7 @@ use crate::{AppState, StoreError};
 fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/auth/signin", post(auth::signin))
+        .route("/auth/signin/enrol", post(auth::enrol))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/signout", post(auth::signout))
         .route("/invite/{token}", get(auth::invite))
@@ -42,6 +44,12 @@ fn api_routes() -> Router<AppState> {
             get(members::log).post(members::append),
         )
         .route("/vaults/{vault}/members", get(members::members))
+        .route("/vaults/{vault}/rules", get(directory::rules))
+        .route(
+            "/vaults/{vault}/pending-grants",
+            get(directory::pending_grants),
+        )
+        .route("/directory/groups", get(directory::groups))
         .route("/vaults/{vault}/leave", post(members::leave))
         .route("/vaults/{vault}/rotations", post(rotations::start))
         .route(

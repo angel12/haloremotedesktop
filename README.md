@@ -73,6 +73,8 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+On macOS, raise the shell's open-file limit first (`ulimit -n 4096`): the FFI's server tests run in-process Halo and LDAP servers in parallel, and the default limit of 256 isn't enough.
+
 ```bash
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```

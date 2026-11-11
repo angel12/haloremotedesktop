@@ -700,11 +700,29 @@ final class AppStore {
     /// in again to the same server and user reuses its account (and resumes its vaults).
     /// Returns the account and whether it already has a key pair.
     func signInToServer(url: String, username: String, password: String, totp: String) async throws
-        -> (server: ServerStore, hasKeyPair: Bool) {
+        -> ServerSignInStep<ServerSignedInAccount> {
         guard let registry else { throw Self.noRegistry }
         let request = ServerSignIn(url: url, username: username, password: password, totp: totp,
                                    deviceName: DeviceIdentity.name, platform: DeviceIdentity.platform)
-        let signedIn = try await Task.detached { try registry.signInToServer(request: request) }.value
+        let outcome = try await Task.detached { try registry.signInToServer(request: request) }.value
+        switch outcome {
+        case .signedIn(let value): return .signedIn(await completeSignIn(value))
+        case .totpRequired: return .totpRequired
+        case .totpEnrolment(let info): return .totpEnrolment(info)
+        }
+    }
+
+    /// Finishes a directory account's sign-in with the first authenticator code (the token
+    /// from `.totpEnrolment`). A wrong code throws `.signInFailed` and spends nothing.
+    func enrolTotpOnServer(url: String, token: String, totp: String) async throws -> ServerSignedInAccount {
+        guard let registry else { throw Self.noRegistry }
+        let request = ServerTotpEnrolment(url: url, token: token, totp: totp,
+                                          deviceName: DeviceIdentity.name, platform: DeviceIdentity.platform)
+        let signedIn = try await Task.detached { try registry.enrolTotpOnServer(request: request) }.value
+        return await completeSignIn(signedIn)
+    }
+
+    private func completeSignIn(_ signedIn: ServerSignedIn) async -> ServerSignedInAccount {
         let accountId = signedIn.account.info().accountId
         do {
             try keyStore.save(key: Data(signedIn.refreshToken.utf8), account: VaultKeyAccount.refreshToken(accountId))
@@ -721,7 +739,7 @@ final class AppStore {
         server.signedIn()
         await reconcileEntries()
         resumePendingMoves()
-        return (server, signedIn.hasKeyPair)
+        return ServerSignedInAccount(server: server, hasKeyPair: signedIn.hasKeyPair)
     }
 
     /// First device: makes the key pair under a new Halo passphrase and uploads it. Returns
@@ -1045,9 +1063,11 @@ final class AppStore {
         // again and calls back, so the notice returns until the copy is removed.
         server.onVaultGone = { [weak self] entry in self?.vault(entry)?.gone = true }
         // An attached vault's name arrives with its first pull.
-        server.onVaultStatusChange = { [weak self] entry in
-            guard let self, let vault = self.vault(entry) else { return }
+        server.onVaultStatusChange = { [weak self, weak server] entry in
+            guard let self, let server, let vault = self.vault(entry) else { return }
             self.adoptName(of: vault)
+            // A pass is over once the vault synced: never leave "Adding…" up.
+            if server.vaultStatuses[entry] == .synced { vault.clearGroupGrantsProgress() }
         }
         server.onMembersChanged = { [weak self, weak server] entry in
             guard let self, let server, let vault = self.vault(entry) else { return }
@@ -1062,7 +1082,31 @@ final class AppStore {
         server.onMembersRemovedByAdmin = { [weak self] entry, names in
             self?.vault(entry)?.membersRemovedByAdmin(names)
         }
+        server.onGroupRulesRemovedByAdmin = { [weak self] entry, names in
+            self?.vault(entry)?.groupRulesRemovedByAdmin(names)
+        }
+        server.onGroupGrantsProgress = { [weak self] entry, adding, sequence in
+            self?.vault(entry)?.groupGrantsProgress(adding: adding, sequence: sequence)
+        }
+        server.onGroupGrantRefused = { [weak self, weak server] entry, username, reason in
+            guard let self, let server, let vault = self.vault(entry) else { return }
+            Task {
+                await self.noteGroupGrantRefused(vault, username: username, reason: reason) {
+                    await server.membersInfo(entryId: vault.id)
+                }
+            }
+        }
+        server.onMembersLeftGroups = { [weak self] entry, names in
+            self?.vault(entry)?.membersLeftGroups(names)
+        }
         return server
+    }
+
+    /// A refused group grant: the notice, then the member list is read again.
+    func noteGroupGrantRefused(_ vault: VaultStore, username: String, reason: String,
+                               fetch: @escaping () async -> MembersInfo?) async {
+        vault.groupGrantRefused(username: username, reason: reason)
+        await refreshMembers(of: vault, fetch: fetch)
     }
 
     /// Reads a shared vault's member list and updates its role, rotation state and notices.

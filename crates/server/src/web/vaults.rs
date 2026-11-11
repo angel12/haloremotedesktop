@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::flash::Flash;
 use super::format::{short_id, size, when, when_opt};
+use super::rules::RuleView;
 use super::session::{AdminAuth, AdminPost, NoFields};
 use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav};
 use crate::admin::{self, AdminError, MemberDetail, ScopeView, VaultDetail};
@@ -119,6 +120,8 @@ pub(crate) struct MemberView {
     pub scope: String,
     pub added: String,
     pub admin_removed: bool,
+    /// The group names a rule-managed member comes in through, "A, B"; empty for a manual one.
+    pub via: String,
 }
 
 impl MemberView {
@@ -139,6 +142,7 @@ impl MemberView {
             },
             added: when(member.added_at),
             admin_removed: member.admin_removed,
+            via: member.via_groups.join(", "),
         }
     }
 }
@@ -155,6 +159,7 @@ pub(crate) struct VaultPage {
     pub rotation_due: Option<String>,
     pub log_entries: u64,
     pub members: Vec<MemberView>,
+    pub rules: Vec<RuleView>,
 }
 
 impl VaultPage {
@@ -172,6 +177,7 @@ impl VaultPage {
                 .iter()
                 .map(|m| MemberView::new(m, vault.credentials))
                 .collect(),
+            rules: vault.rules.iter().map(RuleView::new).collect(),
         }
     }
 }

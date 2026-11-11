@@ -1,0 +1,211 @@
+# Swift API added by the LDAP / Active Directory client FFI (slice 4, plan L3, tasks 1-5), on the final slice 3 API
+#   (see 2026-11-09-halo-ffi-shared-swift-api.txt for everything before it, and ...-server-swift-api.txt before that).
+# Generated: `cargo build --locked -p halo-ffi --lib` (debug host build), then
+#   `cargo run --locked -p halo-ffi --bin uniffi-bindgen -- generate --library target/debug/libhalo_ffi.dylib
+#   --language swift --out-dir <dir>` (the command scripts/build-xcframework.sh runs, on the release build),
+#   then grepped for the new declarations. Line numbers are those of that generated halo_ffi.swift (15412 lines).
+#   The set of additions was taken from the Rust diff of crates/ffi since the slice 3 chain and checked against the
+#   generated file.
+#
+# THE APP DOES NOT COMPILE until:
+#  1. app/Halo/Core/ServerStore.swift `ServerBridge` (a ServerAccountListener) gets the FOUR new REQUIRED listener
+#     methods: groupRulesRemovedByAdmin, groupGrantsProgress, groupGrantRefused, membersLeftGroups (the protocol has no
+#     default implementations; slice 3's five are membersChanged, rotationProgress, vaultTrustProblem, recordForbidden,
+#     membersRemovedByAdmin; with saveRefreshToken, statusChanged, vaultStatusChanged and vaultGone the listener now
+#     has THIRTEEN required methods).
+#  2. Every call of VaultRegistry.signInToServer(request:) handles its new return type ServerSignInOutcome (it used to
+#     return ServerSignedIn).
+#  3. Every exhaustive `switch` over ServerStatus handles the new case .directoryUnavailable(host:), every switch over
+#     ErrorKind handles .directoryUnavailable, and every ServerAccountInfo / MemberInfo memberwise construction (tests,
+#     previews, fixtures) passes the new `source` / `viaGroups` argument (a new last parameter in each).
+#
+# Not generated Swift: semantics the app relies on.
+# Threads and blocking
+# - signInToServer and enrolTotpOnServer block on the network (and the directory behind the server: a sign-in of a
+#   directory account asks the organisation's LDAP server, so it can take several seconds): background task only.
+# - VaultMembers.rules(), searchGroups(query:), addRule(...) and removeRule(ruleId:) block on the network like the other
+#   VaultMembers calls (they fetch and verify the member log first; rules() and searchGroups also ask the server).
+#   addRule with scope .none or .selected on an older vault whose credentials key is still derived runs the §6.3 key
+#   rotation on the CALLING thread first, exactly as add(...) does: never call it on the main thread. removeRule is
+#   a single signed entry (no rotation).
+# - Fulfilment of pending grants (below) runs on a thread of Halo's own, never on the caller's thread and never inside a
+#   listener callback. The four new listener methods arrive on Halo's own threads, with no lock held, like the
+#   existing ones: do not call blocking ServerAccount / VaultMembers / HaloCore methods inside them (hop to a Task).
+#   Callbacks for one vault are not ordered against callbacks of another.
+# Sign-in and enrolment (R11)
+# - VaultRegistry.signInToServer(request:) -> ServerSignInOutcome:
+#     .signedIn(signedIn:)      as before; the ServerSignedIn holds the account and the refresh token to store.
+#     .totpRequired             the account needs an authenticator code and none was sent: ask for it and call again
+#                               with ServerSignIn.totp set.
+#     .totpEnrolment(info:)     a DIRECTORY account that has no authenticator yet (the server requires a second factor
+#                               for directory accounts). Show info.secretBase32 / info.otpauthUri as a QR code and as
+#                               text, ask for the first code, then call enrolTotpOnServer. Nothing is stored yet.
+# - The enrolment flow: signInToServer(username, password, totp "") -> .totpEnrolment -> the person adds the secret to
+#   their authenticator app and types the first code -> enrolTotpOnServer(ServerTotpEnrolment(url:, token: info.token,
+#   totp:, deviceName:, platform:)) -> ServerSignedIn (the sign-in is complete; same as .signedIn).
+# - A wrong code does NOT spend the enrolment: enrolTotpOnServer throws .signInFailed with "That code didn't work.
+#   Check the time on your device and try again." Keep the sheet open and let the person retype the code with the same
+#   info.token and the same QR (the server allows 5 wrong codes per token; the 5th spends it, and the next try is the
+#   expiry message). A network failure (.serverUnreachable and similar) also keeps it: retry the same request. Start
+#   over from the sign-in form ONLY after the expiry message: "The authenticator setup expired. Sign in again to start
+#   over." (also .signInFailed; the token is 10 minutes old, used, or unknown to this launch). Tell the two apart by
+#   the message text (or keep the sheet's own retry count): the kind is .signInFailed for both.
+# - Username memory: ServerTotpEnrolment has NO username. The registry remembers, in memory only, which username and
+#   url each enrolment token was issued for (the last 8, 10 minutes, kept until the server spends or expires it, only the token's hash kept), so the
+#   account that is created is the one that signed in. A token this registry did not issue (another launch, another
+#   url, already finished) is refused with .signInFailed: start again from the sign-in form. An expired token at the
+#   server is also .signInFailed. Keep info.token and the secret only as long as the sheet is open; never log or store
+#   them (they are redacted in Rust debug output and zeroized there; Swift strings are the app's to clear).
+# - Directory down at sign-in or enrolment: ErrorKind .directoryUnavailable (retryable; "the server can't reach the
+#   organisation's directory"). The credentials were not rejected: offer "Try again", not "wrong password".
+#   A rejected directory password is .signInFailed as for any account.
+# Account source (R12)
+# - ServerAccountInfo.source: .local (a Halo account) or .directory (the organisation's directory checks the
+#   password). Existing stored accounts load as .local. For a .directory account HIDE "Change password":
+#   ServerAccount.changePassword throws .notAllowed ("Your password is managed by your organisation's directory.")
+#   without any network call, and the same text comes back when the server answers 409.
+# Statuses versus errors (R13)
+# - ServerStatus.directoryUnavailable(host:) ("Can't reach the directory") is a STATUS, not an error: the server is up
+#   but cannot check the directory when this device refreshes its session. The device stays signed in, keeps its
+#   refresh token, vaults keep working offline and edits keep queuing; Rust retries with the usual offline backoff
+#   and the status returns to .synced on the next successful refresh. Show a quiet banner, never a sign-in sheet.
+#   .signedOut is what the server's directory_disabled (an administrator turned the directory off) and user_disabled
+#   (the account was disabled or left the directory) produce: "Sign in again", queued edits kept.
+# - ErrorKind.directoryUnavailable is the ERROR form of the same condition, only for signInToServer and
+#   enrolTotpOnServer (and VaultMembers.searchGroups, which asks the directory through the server).
+# Group rules (R14)
+# - VaultMembers.rules() -> [GroupRuleInfo], sorted by group name: the rules the SIGNED log says are live, joined to
+#   the server's display data. The log is authoritative for the rule set, role and scope; the server only supplies
+#   matchingUsers (active directory users in the group now) and removedByAdmin. A rule the server flags removedByAdmin
+#   is shown as "removed by an administrator": a Manager's app signs its removal on opening the vault (see
+#   groupRulesRemovedByAdmin below).
+# - searchGroups(query:) -> [DirectoryGroupInfo] (dn, name): groups whose name starts with the query; "" lists the
+#   first ones (at most 50). Throws .notAllowed for someone who manages no vault, and an error when the server has no
+#   directory or can't reach it (.directoryUnavailable).
+# - addRule(groupDn:groupName:role:scope:) -> String (the rule id). Managers only (.notAllowed). role must be
+#   .viewer or .editor: .manager is .invalid (a rule never makes a Manager; add Managers by hand). scope .all, .none or
+#   .selected(credentialIds:). Takes the group from searchGroups (dn and name as returned). removeRule(ruleId:) signs
+#   the removal; members the rule admitted stay until the server finds they match no live rule, then the normal
+#   departure (below) applies.
+# - MemberInfo.viaGroups: the names of the groups whose rules keep this membership; EMPTY means added by hand.
+#   A member can have both; a member with viaGroups is rule-managed: their access follows the groups until someone
+#   edits them by hand. Editing a rule-managed member by hand IS allowed (R17): it makes them a manual member, and
+#   the rules stop managing them. Warn first ("Editing by hand stops their groups from managing them"). Show
+#   "via halo-ops, halo-users".
+# Fulfilment of pending grants (R15): what Halo does by itself
+# - A directory user a rule admits has no keys sealed to them until a Manager's app signs the add (or a change when
+#   their result moved). The server only lists them. A Manager's DEVICE does it, automatically, with the vault unlocked:
+#   on the server's pending_grants event, on unlock, after a pull of a vault with rules, when the stream reconnects,
+#   and after a rotation. At most one pass per vault at a time; bursts collapse into one pass. Several Manager devices
+#   may race: one wins, the others skip silently (not an error).
+# - For every pending grant the device checks the SIGNED log, not the server's word: the person's keys against their
+#   pin (first sight pins; a changed key refuses); every cited rule is live in the log; role and scope are exactly
+#   the strongest result of those rules; never a Manager; a member already there must be rule-managed and not a
+#   Manager; and for a .selected scope this device must be able to open every credential the rule names. Then it
+#   seals the vault key (and the credentials key, or the selected credential keys), signs an add (a change for an
+#   existing member) naming exactly those rules, and posts it. A log conflict is refetched and retried (bounded).
+# - Narrowing: a person whose scope narrows is removed (rotated out) and added again with the narrower scope after
+#   the rotation; a role-only narrowing is a change. A person who leaves all groups is removed by the rotation
+#   (see membersLeftGroups). Rotation follows the slice 3 rules.
+# - THE ACCEPTED TRUST LIMIT (spec 5.6). The server decides who is IN a directory group: a malicious or compromised
+#   server can name a person the device has never seen as matching a live rule, and the device (which cannot ask the
+#   directory) will grant that person exactly what the rule gives. The cap is hard: never more than the cited live
+#   rule results give (never wider scope, never a higher role), never a Manager, only rules in the signed log, never a
+#   change to someone added by hand, never keys different from the pinned ones. Nothing the server serves can make
+#   anyone a Manager or widen a rule. Managers who need more assurance verify fingerprints (a new directory member
+#   shows KeyTrust.new until compared) and keep rules narrow (.selected, Viewer). The app should show directory
+#   members' "via group" and trust prominently; do not describe the directory as a cryptographic guarantee.
+# - Refusals (groupGrantRefused reasons; the client's own texts):
+#     "It names group rules this vault doesn't have."
+#     "It would make someone a Manager."
+#     "It asks for more access than the vault's group rules give."
+#     "The server's keys for that person can't be used."
+#     "That person's key changed."
+#     "A credential in this rule can't be opened on this device."   (a Manager edits the rule or opens the vault where it can)
+#     "The server refused this grant."                              (the server's own check said no)
+#     "Halo couldn't sign this grant."
+#   A Selected rule naming a credential this device has not pulled yet is not a refusal: the grant is retried
+#   silently at the next pass, and "can't be opened" is only reported once the vault is synced.
+#   Nothing is signed or pinned for a refused grant. A refusal is announced once per (person, reason) while it stays
+#   pending, at most FIVE per pass; beyond that ONE more call arrives with username "" and a reason like
+#   "...and 2 more group grants were refused." (render it as a line without a name).
+#   A log the device can't verify while fulfilling (rolled back, forked, a rule_remove dropped) is not a refusal: it is
+#   reported as vaultTrustProblem like any following failure.
+# Departure by the directory (R16)
+# - A member whose last matching rule stops matching (they left the group or the directory) is cut off by the SERVER
+#   (admin_removed with reason directory). A Manager's device rotates them out exactly like a slice 3 departure; the
+#   only difference is which listener method reports it: membersLeftGroups instead of membersRemovedByAdmin. The
+#   member's own device gets vaultGone. MemberInfo.departed is true meanwhile.
+# Listener (ServerAccountListener; the four new REQUIRED methods, all on Manager devices)
+# - groupRulesRemovedByAdmin(entryId:groupNames:): this device signed rule_remove for rules the server reported as
+#   deleted by an administrator (on opening the vault as a Manager; best effort; once with at least one). It is
+#   signed on the server's word and bounded to REMOVING rules, which can never give anyone access. Notice: "The rule
+#   for <group> was removed by the server administrator". Reload rules().
+# - groupGrantsProgress(entryId:adding:): adding = people still to add, counting down, then 0 when the pass is done.
+#   "Adding N people from directory groups". It may arrive with 0 even if the pass did nothing visible.
+# - groupGrantRefused(entryId:username:reason:): see Refusals. Show a dismissible notice per call; reload list().
+# - membersLeftGroups(entryId:usernames:): the rotation signed the removal of members the directory cut off. Notice:
+#   "dana left the groups that gave access". It comes from the rotation that signs the removal, after it landed (the rotation's own
+#   rotationProgress and membersChanged are as in slice 3).
+# - membersChanged(entryId:) also fires on a Manager's device after fulfilment posted something, and on every member's
+#   device when a grant lands: reload list() (the new member shows viaGroups) and access().
+# Errors (HaloError kinds), by call
+# - signInToServer / enrolTotpOnServer: .signInFailed (bad credentials, expired or unknown enrolment token),
+#   .directoryUnavailable (directory unreachable), .signedOut (account or directory disabled), .serverUnreachable.
+# - changePassword on a directory account: .notAllowed (no network call).
+# - addRule: .notAllowed (not a Manager), .invalid (role .manager, unknown credential id, over-long group name or dn),
+#   plus the §6.3 rotation's errors. removeRule: .notAllowed, .notFound only for text that is not a
+#   UUID; a well-formed id the log doesn't hold (already removed, e.g. by another Manager) succeeds as a no-op.
+# - rules(): the usual vault-open errors (.keyChanged, .memberLogMismatch, .keysMismatch, .serverUnreachable).
+# What the app MUST change to compile and to be correct
+# - Implement the four listener methods (above). Handle the ServerSignInOutcome and the new ServerStatus and ErrorKind
+#   cases. Add `source` and `viaGroups` to anything that constructs ServerAccountInfo / MemberInfo.
+# - Sign-in sheet: the TOTP step (.totpRequired) and the enrolment sheet (.totpEnrolment: QR + text + code field).
+# - Settings: hide Change password for .directory accounts; show a "Can't reach the directory" status line.
+# - Members screen: a "Groups" section (rules(), add via searchGroups + role Viewer/Editor + scope, remove), "via
+#   <groups>" on directory members, and the notices for refusals, progress and departures.
+#
+# ServerAccountListener (foreign protocol; implement in Swift; four new REQUIRED methods, after membersRemovedByAdmin):
+3042: public protocol ServerAccountListener: AnyObject, Sendable {
+3112:     func groupRulesRemovedByAdmin(entryId: String, groupNames: [String])
+3120:     func groupGrantsProgress(entryId: String, adding: UInt32)
+3129:     func groupGrantRefused(entryId: String, username: String, reason: String)
+3137:     func membersLeftGroups(entryId: String, usernames: [String])
+# (ServerAccountListenerImpl, the Rust-side proxy class, gains the same four at 3335, 3351, 3368, 3385.)
+#
+# VaultRegistry (existing class; one signature CHANGED, one added):
+5492:     func signInToServer(request: ServerSignIn) throws  -> ServerSignInOutcome      (was -> ServerSignedIn)
+5463:     func enrolTotpOnServer(request: ServerTotpEnrolment) throws  -> ServerSignedIn   (new)
+5807: open func signInToServer(request: ServerSignIn)throws  -> ServerSignInOutcome  {
+5748: open func enrolTotpOnServer(request: ServerTotpEnrolment)throws  -> ServerSignedIn  {
+#
+# VaultMembers (existing object; four methods added to the protocol at 4931 and the class):
+5025:     func rules() throws  -> [GroupRuleInfo]
+5033:     func searchGroups(query: String) throws  -> [DirectoryGroupInfo]
+5013:     func addRule(groupDn: String, groupName: String, role: MemberRole, scope: CredentialScope) throws  -> String
+5019:     func removeRule(ruleId: String) throws
+5298: open func rules()throws  -> [GroupRuleInfo]
+5313: open func searchGroups(query: String)throws  -> [DirectoryGroupInfo]
+5268: open func addRule(groupDn: String, groupName: String, role: MemberRole, scope: CredentialScope)throws  -> String
+5285: open func removeRule(ruleId: String)throws
+#
+# Records (new unless marked changed):
+6530: public struct DirectoryGroupInfo: Equatable, Hashable { dn: String; name: String }
+6953: public struct GroupRuleInfo: Equatable, Hashable { ruleId: String; groupDn: String; groupName: String;
+          role: MemberRole; scope: CredentialScope; matchingUsers: UInt32; removedByAdmin: Bool }
+7456: public struct MemberInfo: Equatable, Hashable { ...slice 3 fields...; viaGroups: [String] }   (CHANGED: one field appended;
+          the memberwise init gains it last)
+8273: public struct ServerAccountInfo: Equatable, Hashable { ...slice 2 fields...; source: AccountSource }   (CHANGED: one field
+          appended; the memberwise init gains it last)
+8781: public struct ServerTotpEnrolment: Equatable, Hashable { url: String; token: String; totp: String;
+          deviceName: String; platform: String }
+9212: public struct TotpEnrolmentInfo: Equatable, Hashable { token: String; secretBase32: String; otpauthUri: String }
+#
+# Enums:
+9596: public enum AccountSource: Equatable, Hashable { case local; case directory }
+12624: public enum ServerSignInOutcome { case signedIn(signedIn: ServerSignedIn); case totpRequired;
+          case totpEnrolment(info: TotpEnrolmentInfo) }          (not Equatable: ServerSignedIn is not)
+12713: public enum ServerStatus: Equatable, Hashable { ... ; case directoryUnavailable(host: String) }   (CHANGED: new case at 12731,
+          after .signedOut and before .updateRequired)
+10292: public enum ErrorKind: Equatable, Hashable { ... ; case directoryUnavailable }   (CHANGED: new case at 10345, after
+          .signedOut and before .updateRequired)

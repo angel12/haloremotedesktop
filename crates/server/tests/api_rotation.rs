@@ -258,9 +258,14 @@ impl World {
                 &who.keys,
                 state.next_entry(who.id(), 1_700_000_200 + i as i64, body),
             );
-            // A tweaked rotate may not replay; the server must say so.
+            // A tweaked rotate may not replay; the server must say so. Nor
+            // may a change carrying via_rules (no rule backs it here).
+            let via = matches!(
+                entry.body(),
+                EntryBody::Change { via_rules, .. } if !via_rules.is_empty()
+            );
             let applied = state.apply(&entry);
-            assert!(i == last || applied.is_ok());
+            assert!(i == last || via || applied.is_ok());
             entries.push(Blob(entry.to_bytes().to_vec()));
         }
         (entries, state)
@@ -1192,6 +1197,11 @@ async fn the_entries_must_be_removes_and_changes_then_one_matching_rotate() {
             vec![w.ada.add_body(w.vault, &dee, Role::Viewer, Scope::None)],
         )
         .await;
+    let mut via = Account::change_body(w.vault, w.cy.id(), Role::Viewer, Scope::All);
+    if let EntryBody::Change { via_rules, .. } = &mut via {
+        via_rules.push(Uuid::new_v4());
+    }
+    let (with_via_rules, _) = w.build(&w.ada, vec![via]).await;
     let (twice, _) = {
         let (mut first, _) = w.build(&w.ada, Vec::new()).await;
         first.extend(good.clone());
@@ -1210,12 +1220,17 @@ async fn the_entries_must_be_removes_and_changes_then_one_matching_rotate() {
         ("a wrong key id", wrong_key),
         ("a wrong cak id", wrong_cak),
         ("an add before the rotate", with_add),
+        ("a change carrying via_rules", with_via_rules),
         ("two rotates", twice),
         ("the rotate first", remove_last),
     ];
     for (name, entries) in cases {
         let resp = w.commit(rotation, entries, grants.clone()).await;
-        assert_eq!(resp.status(), 400, "{name}: {:?}", resp.text().await);
+        assert_eq!(resp.status(), 400, "{name}: {:?}", resp.status());
+        if name.contains("via_rules") {
+            let err: ApiError = resp.json().await.unwrap();
+            assert!(err.message.contains("via_rules"), "{}", err.message);
+        }
         w.assert_unchanged(rotation, log_len, &records).await;
     }
     w.commit(rotation, good, grants).await;

@@ -12,10 +12,22 @@ final class ServerStatusTests: XCTestCase {
         XCTAssertEqual(ServerStatusSummary(.signedOut)?.title, "Signed out")
         XCTAssertEqual(ServerStatusSummary(.signedOut)?.needsSignIn, true)
         XCTAssertEqual(ServerStatusSummary(.synced)?.needsSignIn, false)
+        XCTAssertEqual(ServerStatusSummary(.directoryUnavailable(host: "halo.example.com"))?.title,
+                       "Can't reach the directory")
+        XCTAssertEqual(ServerStatusSummary(.directoryUnavailable(host: "halo.example.com"))?.needsSignIn, false,
+                       "never a sign-in prompt")
         XCTAssertEqual(ServerStatusSummary(.updateRequired)?.title, "Update Halo to keep syncing")
         XCTAssertEqual(ServerStatusSummary(.error(message: "The Keychain refused the sign-in."))?.title,
                        "The Keychain refused the sign-in.")
         XCTAssertEqual(ServerStatusSummary(.error(message: "x"))?.tone, .problem)
+    }
+
+    func testADirectoryThatCantBeReachedAtSignInNamesTheServer() {
+        let down = HaloError.Failed(kind: .directoryUnavailable, message: "x", retryable: true)
+        XCTAssertEqual(signInMessage(down, host: "halo.example.com"),
+                       "halo.example.com can't reach its directory. Try again later.")
+        let wrong = HaloError.Failed(kind: .signInFailed, message: "Wrong password.", retryable: false)
+        XCTAssertEqual(signInMessage(wrong, host: "halo.example.com"), "Wrong password.")
     }
 
     func testTheKindShowsInTheHeader() {

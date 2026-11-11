@@ -2,7 +2,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use proptest::prelude::*;
 
 use super::*;
-use crate::MemberCks;
+use crate::{MemberCks, Rule};
 
 fn id(n: u8) -> Uuid {
     Uuid::from_bytes([n; 16])
@@ -72,6 +72,7 @@ fn add(user: u8, role: Role, scope: (Scope, Vec<CkCommitment>)) -> EntryBody {
         role,
         scope: scope.0,
         ck_commits: scope.1,
+        via_rules: Vec::new(),
     }
 }
 
@@ -81,6 +82,7 @@ fn change(user: u8, role: Role, scope: (Scope, Vec<CkCommitment>)) -> EntryBody 
         role,
         scope: scope.0,
         ck_commits: scope.1,
+        via_rules: Vec::new(),
     }
 }
 
@@ -162,6 +164,7 @@ fn genesis_builds_the_state() {
             role: Role::Manager,
             scope: Scope::All,
             ck_commits: vec![],
+            via_rules: Vec::new(),
         })
     );
     assert_eq!(s.members.len(), 1);
@@ -358,6 +361,7 @@ fn add_applies_and_rejects_existing_members() {
             role: Role::Editor,
             scope: Scope::None,
             ck_commits: vec![],
+            via_rules: Vec::new(),
         })
     );
     assert_eq!(s.member(id(3)).unwrap().ck_commits, cks(&[10, 11]));
@@ -714,4 +718,379 @@ proptest! {
             prop_assert!(replay(id(VAULT), &swapped).is_err());
         }
     }
+}
+
+// Group rules
+
+fn rule(n: u8, role: Role, scope: Scope) -> Rule {
+    Rule {
+        id: id(n),
+        group_dn: format!("cn=group{n},ou=groups,dc=halo,dc=test"),
+        group_name: format!("group{n}"),
+        role,
+        scope,
+    }
+}
+
+fn rule_add(n: u8, role: Role, scope: Scope) -> EntryBody {
+    EntryBody::RuleAdd {
+        rule: rule(n, role, scope),
+    }
+}
+
+fn rule_remove(n: u8) -> EntryBody {
+    EntryBody::RuleRemove { rule_id: id(n) }
+}
+
+fn add_via(user: u8, role: Role, scope: (Scope, Vec<CkCommitment>), via: &[u8]) -> EntryBody {
+    match add(user, role, scope) {
+        EntryBody::Add {
+            user,
+            keys,
+            role,
+            scope,
+            ck_commits,
+            ..
+        } => EntryBody::Add {
+            user,
+            keys,
+            role,
+            scope,
+            ck_commits,
+            via_rules: via.iter().map(|&n| id(n)).collect(),
+        },
+        _ => unreachable!(),
+    }
+}
+
+fn change_via(user: u8, role: Role, scope: (Scope, Vec<CkCommitment>), via: &[u8]) -> EntryBody {
+    match change(user, role, scope) {
+        EntryBody::Change {
+            user,
+            role,
+            scope,
+            ck_commits,
+            ..
+        } => EntryBody::Change {
+            user,
+            role,
+            scope,
+            ck_commits,
+            via_rules: via.iter().map(|&n| id(n)).collect(),
+        },
+        _ => unreachable!(),
+    }
+}
+
+/// `team()` plus live rules 20 (Viewer, All), 21 (Editor, Selected [10]) and
+/// 22 (Viewer, Selected [11]).
+fn with_rules() -> (LogState, Vec<LogEntry>) {
+    let (mut s, mut l) = team();
+    push(&mut s, &mut l, 1, rule_add(20, Role::Viewer, Scope::All)).unwrap();
+    push(
+        &mut s,
+        &mut l,
+        1,
+        rule_add(21, Role::Editor, selected(&[10]).0),
+    )
+    .unwrap();
+    push(
+        &mut s,
+        &mut l,
+        1,
+        rule_add(22, Role::Viewer, selected(&[11]).0),
+    )
+    .unwrap();
+    (s, l)
+}
+
+#[test]
+fn rule_add_and_remove_update_the_live_rules() {
+    let (s, l) = fresh();
+    assert!(s.rules.is_empty());
+    let (mut s, mut l2) = (s, l);
+    push(&mut s, &mut l2, 1, rule_add(20, Role::Viewer, Scope::All)).unwrap();
+    assert_eq!(
+        s.rules.get(&id(20)),
+        Some(&rule(20, Role::Viewer, Scope::All))
+    );
+    assert_eq!(s.head_seq, 1);
+    push(&mut s, &mut l2, 1, rule_remove(20)).unwrap();
+    assert!(s.rules.is_empty());
+    // A full replay agrees.
+    assert_eq!(replay(id(VAULT), &l2).unwrap(), s);
+}
+
+#[test]
+fn rule_entries_need_a_manager_signer() {
+    let (s, _) = with_rules();
+    for body in [rule_add(30, Role::Viewer, Scope::None), rule_remove(20)] {
+        assert_fails(&s, 2, body.clone(), LogError::NotAuthorized);
+        assert_fails(&s, 3, body.clone(), LogError::NotAuthorized);
+        // Not a member at all.
+        assert_fails(&s, 9, body, LogError::NotAuthorized);
+    }
+}
+
+#[test]
+fn rule_add_refuses_a_reused_id_even_after_removal() {
+    let (mut s, mut l) = with_rules();
+    assert_fails(
+        &s,
+        1,
+        rule_add(20, Role::Editor, Scope::None),
+        LogError::RuleIdReused,
+    );
+    push(&mut s, &mut l, 1, rule_remove(20)).unwrap();
+    assert_fails(
+        &s,
+        1,
+        rule_add(20, Role::Viewer, Scope::All),
+        LogError::RuleIdReused,
+    );
+    // The used-id memory is rebuilt by replay.
+    let fresh_state = replay(id(VAULT), &l).unwrap();
+    assert_fails(
+        &fresh_state,
+        1,
+        rule_add(20, Role::Viewer, Scope::All),
+        LogError::RuleIdReused,
+    );
+}
+
+#[test]
+fn rule_add_refuses_a_manager_rule() {
+    let (s, _) = fresh();
+    assert_fails(
+        &s,
+        1,
+        rule_add(20, Role::Manager, Scope::All),
+        LogError::RuleRoleNotAllowed,
+    );
+}
+
+#[test]
+fn rule_remove_needs_a_live_rule() {
+    let (mut s, mut l) = with_rules();
+    assert_fails(&s, 1, rule_remove(99), LogError::UnknownRule);
+    push(&mut s, &mut l, 1, rule_remove(20)).unwrap();
+    assert_fails(&s, 1, rule_remove(20), LogError::UnknownRule);
+}
+
+#[test]
+fn add_via_rules_checks_the_rules_and_the_result() {
+    let (mut s, mut l) = with_rules();
+    // Unknown rule.
+    assert_fails(
+        &s,
+        1,
+        add_via(4, Role::Viewer, (Scope::All, vec![]), &[99]),
+        LogError::UnknownRule,
+    );
+    // Wrong role, wrong scope.
+    assert_fails(
+        &s,
+        1,
+        add_via(4, Role::Editor, (Scope::All, vec![]), &[20]),
+        LogError::RuleMismatch,
+    );
+    assert_fails(
+        &s,
+        1,
+        add_via(4, Role::Viewer, (Scope::None, vec![]), &[20]),
+        LogError::RuleMismatch,
+    );
+    // A Selected result needs the right ids.
+    assert_fails(
+        &s,
+        1,
+        add_via(4, Role::Editor, selected(&[10, 11]), &[21]),
+        LogError::RuleMismatch,
+    );
+    // Cited rules are the whole story: a stronger result of rules not cited is not ok.
+    assert_fails(
+        &s,
+        1,
+        add_via(4, Role::Editor, (Scope::All, vec![]), &[21, 22]),
+        LogError::RuleMismatch,
+    );
+    // Right: Editor over Viewer, All over Selected.
+    push(
+        &mut s,
+        &mut l,
+        1,
+        add_via(4, Role::Editor, (Scope::All, vec![]), &[20, 21]),
+    )
+    .unwrap();
+    let m = s.member(id(4)).unwrap();
+    assert_eq!(m.via_rules, vec![id(20), id(21)]);
+    assert!(m.rule_managed());
+    // Selected union, sorted, with commitments as for any add.
+    push(
+        &mut s,
+        &mut l,
+        1,
+        add_via(5, Role::Editor, selected(&[10, 11]), &[21, 22]),
+    )
+    .unwrap();
+    assert_eq!(s.member(id(5)).unwrap().ck_commits, cks(&[10, 11]));
+    assert_eq!(replay(id(VAULT), &l).unwrap(), s);
+}
+
+#[test]
+fn add_via_rules_keeps_the_usual_add_rules() {
+    let (s, _) = with_rules();
+    assert_fails(
+        &s,
+        1,
+        add_via(2, Role::Viewer, (Scope::All, vec![]), &[20]),
+        LogError::AlreadyMember,
+    );
+    assert_fails(
+        &s,
+        2,
+        add_via(4, Role::Viewer, (Scope::All, vec![]), &[20]),
+        LogError::NotAuthorized,
+    );
+}
+
+#[test]
+fn change_via_rules_checks_the_rules_and_the_result() {
+    let (mut s, mut l) = with_rules();
+    assert_fails(
+        &s,
+        1,
+        change_via(2, Role::Viewer, (Scope::All, vec![]), &[99]),
+        LogError::UnknownRule,
+    );
+    assert_fails(
+        &s,
+        1,
+        change_via(2, Role::Editor, (Scope::All, vec![]), &[20]),
+        LogError::RuleMismatch,
+    );
+    assert_fails(
+        &s,
+        1,
+        change_via(9, Role::Viewer, (Scope::All, vec![]), &[20]),
+        LogError::UnknownMember,
+    );
+    push(
+        &mut s,
+        &mut l,
+        1,
+        change_via(2, Role::Viewer, (Scope::All, vec![]), &[20]),
+    )
+    .unwrap();
+    assert_eq!(s.member(id(2)).unwrap().via_rules, vec![id(20)]);
+    // Narrowing through a rule change updates via_rules too.
+    push(
+        &mut s,
+        &mut l,
+        1,
+        change_via(2, Role::Viewer, selected(&[11]), &[22]),
+    )
+    .unwrap();
+    assert_eq!(s.member(id(2)).unwrap().via_rules, vec![id(22)]);
+    assert_eq!(replay(id(VAULT), &l).unwrap(), s);
+}
+
+#[test]
+fn a_removed_rule_cannot_be_cited_but_members_keep_their_state() {
+    let (mut s, mut l) = with_rules();
+    push(
+        &mut s,
+        &mut l,
+        1,
+        add_via(4, Role::Viewer, (Scope::All, vec![]), &[20]),
+    )
+    .unwrap();
+    push(&mut s, &mut l, 1, rule_remove(20)).unwrap();
+    // The member stays (the server decides on departure); the log does not auto-remove.
+    assert_eq!(s.member(id(4)).unwrap().via_rules, vec![id(20)]);
+    assert_fails(
+        &s,
+        1,
+        add_via(5, Role::Viewer, (Scope::All, vec![]), &[20]),
+        LogError::UnknownRule,
+    );
+}
+
+#[test]
+fn a_manual_change_makes_a_rule_managed_member_manual() {
+    let (mut s, mut l) = with_rules();
+    push(
+        &mut s,
+        &mut l,
+        1,
+        add_via(4, Role::Viewer, (Scope::All, vec![]), &[20]),
+    )
+    .unwrap();
+    assert!(s.member(id(4)).unwrap().rule_managed());
+    push(
+        &mut s,
+        &mut l,
+        1,
+        change(4, Role::Viewer, (Scope::All, vec![])),
+    )
+    .unwrap();
+    let m = s.member(id(4)).unwrap();
+    assert!(!m.rule_managed());
+    assert!(m.via_rules.is_empty());
+    assert_eq!(replay(id(VAULT), &l).unwrap(), s);
+    // Manual members are manual from the start.
+    assert!(!s.member(id(2)).unwrap().rule_managed());
+}
+
+#[test]
+fn remove_drops_a_rule_managed_member() {
+    let (mut s, mut l) = with_rules();
+    push(
+        &mut s,
+        &mut l,
+        1,
+        add_via(4, Role::Viewer, (Scope::All, vec![]), &[20]),
+    )
+    .unwrap();
+    push(&mut s, &mut l, 1, remove(4)).unwrap();
+    assert!(s.member(id(4)).is_none());
+}
+
+#[test]
+fn rules_survive_rotation() {
+    let (mut s, mut l) = with_rules();
+    push(
+        &mut s,
+        &mut l,
+        1,
+        add_via(4, Role::Viewer, (Scope::All, vec![]), &[20]),
+    )
+    .unwrap();
+    let before_rules = s.rules.clone();
+    push(&mut s, &mut l, 1, rotate(2, &[(3, &[10, 11])])).unwrap();
+    assert_eq!(s.rules, before_rules);
+    assert_eq!(s.member(id(4)).unwrap().via_rules, vec![id(20)]);
+    // A rotated log can still cite its rules and refuse reuse.
+    push(
+        &mut s,
+        &mut l,
+        1,
+        add_via(5, Role::Viewer, (Scope::All, vec![]), &[20]),
+    )
+    .unwrap();
+    assert_fails(
+        &s,
+        1,
+        rule_add(20, Role::Viewer, Scope::All),
+        LogError::RuleIdReused,
+    );
+}
+
+#[test]
+fn rule_entries_cannot_precede_genesis_rules() {
+    // A rule entry has the usual chain checks.
+    let (s, _) = fresh();
+    let mut u = s.next_entry(id(1), 0, rule_add(20, Role::Viewer, Scope::All));
+    u.seq = 5;
+    assert_apply_fails(&s, &sign_as(1, u), LogError::BadSequence);
 }

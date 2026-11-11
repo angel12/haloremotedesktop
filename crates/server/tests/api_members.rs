@@ -538,6 +538,7 @@ async fn an_added_member_whose_keys_differ_from_the_servers_is_refused() {
         role: Role::Viewer,
         scope: Scope::All,
         ck_commits: Vec::new(),
+        via_rules: Vec::new(),
     };
     let resp = ada
         .append(vault, swapped, Some(grant_keys(bob.id(), true, &[])))
@@ -550,6 +551,7 @@ async fn an_added_member_whose_keys_differ_from_the_servers_is_refused() {
         role: Role::Viewer,
         scope: Scope::All,
         ck_commits: Vec::new(),
+        via_rules: Vec::new(),
     };
     let ghost = grant_keys(Uuid::nil(), true, &[]);
     let resp = ada.append(vault, nobody, Some(ghost)).await;

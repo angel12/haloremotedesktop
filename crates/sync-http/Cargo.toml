@@ -29,6 +29,9 @@ halo-server = { workspace = true, features = ["test-support"] }
 halo-vault-log.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
+halo-ldap-testserver.workspace = true
+halo-server-ldap.workspace = true
+halo-server-auth.workspace = true
 tokio-rustls.workspace = true
 
 [lints]

@@ -188,9 +188,21 @@ enum TestServer {
 
     /// A TOTP code `test-halo-server` hasn't accepted yet. Each works once; the port waits up
     /// to 30 s for the next one, so this reads with a longer timeout than the logs.
-    static func haloServerCode() -> String {
+    static func haloServerCode() -> String { haloServerCode(asking: nil) }
+
+    /// The named user's next code (a directory user's pending enrolment's code until she has
+    /// enrolled), from the code port's second protocol.
+    /// Note: DirectoryFlowTests needs a freshly started `test-halo-server` (it expects dana's
+    /// first sign-in to ask for two-factor setup).
+    static func haloServerCode(for user: String) -> String { haloServerCode(asking: user) }
+
+    private static func haloServerCode(asking user: String?) -> String {
         guard let fd = connected(to: 8788) else { return "" }
         defer { close(fd) }
+        if let user {
+            let line = Array("\(user)\n".utf8)
+            _ = line.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        }
         var timeout = timeval(tv_sec: 40, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var data = Data()

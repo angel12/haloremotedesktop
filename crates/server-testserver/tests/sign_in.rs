@@ -2,7 +2,9 @@
 
 use halo_core_vault::{UserKeyPair, UserPublicKeys};
 use halo_server_api::{DeviceInfo, SignInRequest, UsersResponse};
-use halo_server_testserver::{TestHaloServer, BEA, PASSPHRASE, PASSWORD, USERNAME, USERNAMES};
+use halo_server_testserver::{
+    TestHaloServer, BEA, DIRECTORY_PASSWORD, PASSPHRASE, PASSWORD, USERNAME, USERNAMES,
+};
 use halo_sync_http::{ApiClient, ServerUrl};
 use tokio::io::AsyncReadExt;
 
@@ -133,4 +135,84 @@ async fn all_three_users_sign_in_one_after_another_and_bea_is_findable() {
     )
     .unwrap();
     assert_eq!(opened.public(), public);
+}
+
+async fn read_code_for(server: &TestHaloServer, name: &str) -> String {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(server.codes).await.unwrap();
+    stream
+        .write_all(format!("{name}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).await.unwrap();
+    text.trim().to_owned()
+}
+
+async fn post(
+    server: &TestHaloServer,
+    path: &str,
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1{path}", server.url()))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn dana_enrols_with_a_code_from_the_code_port_and_signs_in_again() {
+    let server = TestHaloServer::start(0).await.unwrap();
+    assert!(server.ldap_url().starts_with("ldap://localhost:"));
+    let device = serde_json::json!({"name": "UI test", "platform": "test"});
+    let sign_in = |totp: &str| {
+        serde_json::json!({
+            "username": "dana", "password": DIRECTORY_PASSWORD, "totp": totp, "device": device,
+        })
+    };
+
+    // Nothing to enrol with yet.
+    assert_eq!(read_code_for(&server, "dana").await, "ERR unknown user");
+
+    let (status, body) = post(&server, "/auth/signin", sign_in("")).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (401, Some("totp_enrolment_required"))
+    );
+    let token = body["enrolment"]["token"].as_str().unwrap().to_owned();
+    assert!(!body["enrolment"]["secret_base32"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+
+    // Names match without regard to case, as at sign-in.
+    let code = read_code_for(&server, "DANA").await;
+    assert_eq!(code.len(), 6);
+    let (status, body) = post(
+        &server,
+        "/auth/signin/enrol",
+        serde_json::json!({"enrolment_token": token, "totp": code, "device": device}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["source"], "ldap");
+    assert!(!body["access"].as_str().unwrap().is_empty());
+
+    // Enrolled: without a code the server asks for one; a fresh code signs in.
+    let (status, body) = post(&server, "/auth/signin", sign_in("")).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (401, Some("totp_required"))
+    );
+    let next = read_code_for(&server, "dana").await;
+    assert_ne!(next, code);
+    let (status, body) = post(&server, "/auth/signin", sign_in(&next)).await;
+    assert_eq!(status, 200, "{body}");
+
+    // The no-name protocol still answers for the local users.
+    assert_eq!(read_code(&server).await.len(), 6);
 }

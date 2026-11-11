@@ -65,6 +65,22 @@ pub struct MemberOut {
     pub admin_removed: bool,
     /// When the grant was made; 0 for a deleted user (no grant remains).
     pub added_at: i64,
+    /// Group rules that grant this member access (empty for a manual member).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via_rules: Vec<Uuid>,
+    /// With `admin_removed`: who cut the member off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_reason: Option<RemovedReason>,
+}
+
+/// Why a member is departed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovedReason {
+    /// A server admin removed them (or deleted their user).
+    Admin,
+    /// The directory no longer lets them in (left the group, disabled, gone).
+    Directory,
 }
 
 /// `GET /vaults/{v}/members` → 200, for any member of the vault.
@@ -222,6 +238,8 @@ mod tests {
                 scope: Scope::Selected(vec![Uuid::from_u128(7)]),
                 admin_removed: false,
                 added_at: 100,
+                via_rules: vec![Uuid::from_u128(8)],
+                removed_reason: Some(RemovedReason::Directory),
             }],
             rotation_due: true,
             key_id: 2,
@@ -232,6 +250,20 @@ mod tests {
             json!({ "selected": [Uuid::from_u128(7)] })
         );
         assert_eq!(wire["members"][0]["added_at"], json!(100));
+        assert_eq!(wire["members"][0]["via_rules"], json!([Uuid::from_u128(8)]));
+        assert_eq!(wire["members"][0]["removed_reason"], json!("directory"));
+        let plain: MemberOut = serde_json::from_value(json!({
+            "user_id": Uuid::from_u128(2), "username": "bo", "role": "viewer",
+            "scope": "all", "admin_removed": true, "added_at": 1
+        }))
+        .unwrap();
+        assert!(plain.via_rules.is_empty() && plain.removed_reason.is_none());
+        let value = serde_json::to_value(&plain).unwrap();
+        assert!(value.get("via_rules").is_none() && value.get("removed_reason").is_none());
+        assert_eq!(
+            serde_json::to_value(RemovedReason::Admin).unwrap(),
+            json!("admin")
+        );
         assert_eq!(wire["rotation_due"], json!(true));
         assert_eq!(wire["key_id"], json!(2));
     }

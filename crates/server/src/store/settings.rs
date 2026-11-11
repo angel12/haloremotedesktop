@@ -3,6 +3,7 @@
 use std::ops::RangeInclusive;
 
 use halo_server_api::SessionSettings;
+use halo_server_ldap::LdapSettings;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::StoreError;
@@ -11,6 +12,9 @@ pub const DEFAULT_ACCESS_TTL_SECS: i64 = 3600;
 /// 5 minutes to 24 hours.
 pub const ACCESS_TTL_RANGE_SECS: RangeInclusive<i64> = 300..=86_400;
 pub const DEFAULT_IDLE_LIMIT_DAYS: u32 = 30;
+pub const DEFAULT_DIRECTORY_SYNC_SECS: i64 = 3600;
+/// 5 minutes to 24 hours.
+pub const DIRECTORY_SYNC_RANGE_SECS: RangeInclusive<i64> = 300..=86_400;
 const IDLE_RANGE_DAYS: RangeInclusive<u32> = 1..=3650;
 const PASSPHRASE_RANGE_DAYS: RangeInclusive<u32> = 1..=365;
 
@@ -23,6 +27,9 @@ pub struct ServerSettings {
     pub idle_limit_days: Option<u32>,
     /// `None` = off.
     pub passphrase_every_days: Option<u32>,
+    /// How often the directory sync runs (not part of the session policy
+    /// sent to clients).
+    pub directory_sync_secs: i64,
 }
 
 impl Default for ServerSettings {
@@ -31,6 +38,7 @@ impl Default for ServerSettings {
             access_ttl_secs: DEFAULT_ACCESS_TTL_SECS,
             idle_limit_days: Some(DEFAULT_IDLE_LIMIT_DAYS),
             passphrase_every_days: None,
+            directory_sync_secs: DEFAULT_DIRECTORY_SYNC_SECS,
         }
     }
 }
@@ -56,6 +64,11 @@ impl ServerSettings {
         {
             return Err(StoreError::InvalidSetting(
                 "the passphrase interval must be 1-365 days or off",
+            ));
+        }
+        if !DIRECTORY_SYNC_RANGE_SECS.contains(&self.directory_sync_secs) {
+            return Err(StoreError::InvalidSetting(
+                "the directory sync interval must be between 5 minutes and 24 hours",
             ));
         }
         Ok(())
@@ -134,11 +147,15 @@ pub fn get_settings(conn: &Connection) -> Result<ServerSettings, StoreError> {
             read(conn, "passphrase_every_days")?,
             defaults.passphrase_every_days,
         ),
+        directory_sync_secs: read(conn, "directory_sync_secs")?
+            .and_then(|v| v.parse().ok())
+            .filter(|v| DIRECTORY_SYNC_RANGE_SECS.contains(v))
+            .unwrap_or(defaults.directory_sync_secs),
     };
     Ok(settings)
 }
 
-/// Validates and stores all three settings.
+/// Validates and stores all the settings.
 pub fn set_settings(conn: &Connection, settings: &ServerSettings) -> Result<(), StoreError> {
     settings.validate()?;
     write(
@@ -160,7 +177,29 @@ pub fn set_settings(conn: &Connection, settings: &ServerSettings) -> Result<(), 
             .passphrase_every_days
             .map_or_else(|| "off".to_string(), |d| d.to_string()),
     )?;
+    write(
+        conn,
+        "directory_sync_secs",
+        &settings.directory_sync_secs.to_string(),
+    )?;
     Ok(())
+}
+
+const LDAP_KEY: &str = "ldap";
+
+/// The stored LDAP settings (JSON under `server_settings.ldap`, bind
+/// password included), or `None` if never saved. Unreadable JSON is
+/// [`StoreError::Corrupt`].
+pub fn get_ldap_settings(conn: &Connection) -> Result<Option<LdapSettings>, StoreError> {
+    read(conn, LDAP_KEY)?
+        .map(|text| serde_json::from_str(&text).map_err(|_| StoreError::Corrupt("ldap settings")))
+        .transpose()
+}
+
+/// Stores the LDAP settings as given (the caller validates them).
+pub fn put_ldap_settings(conn: &Connection, settings: &LdapSettings) -> Result<(), StoreError> {
+    let text = serde_json::to_string(settings).map_err(|_| StoreError::Corrupt("ldap settings"))?;
+    write(conn, LDAP_KEY, &text)
 }
 
 #[cfg(test)]
@@ -178,6 +217,7 @@ mod tests {
             access_ttl_secs: 600,
             idle_limit_days: None,
             passphrase_every_days: Some(14),
+            directory_sync_secs: 7200,
         };
         set_settings(&conn, &custom).unwrap();
         assert_eq!(get_settings(&conn).unwrap(), custom);
@@ -213,6 +253,14 @@ mod tests {
                 passphrase_every_days: Some(0),
                 ..Default::default()
             },
+            ServerSettings {
+                directory_sync_secs: 299,
+                ..Default::default()
+            },
+            ServerSettings {
+                directory_sync_secs: 86_401,
+                ..Default::default()
+            },
         ] {
             assert!(matches!(
                 set_settings(&conn, &bad),
@@ -220,5 +268,32 @@ mod tests {
             ));
         }
         assert_eq!(get_settings(&conn).unwrap(), ServerSettings::default());
+    }
+
+    #[test]
+    fn ldap_settings_round_trip_as_json_under_one_key() {
+        let conn = test_conn();
+        assert!(get_ldap_settings(&conn).unwrap().is_none());
+        let mut ldap = LdapSettings::preset_defaults(halo_server_ldap::Preset::ActiveDirectory);
+        ldap.enabled = true;
+        ldap.bind_password = "s3cret".into();
+        put_ldap_settings(&conn, &ldap).unwrap();
+        assert!(get_ldap_settings(&conn).unwrap().unwrap() == ldap);
+        ldap.enabled = false;
+        put_ldap_settings(&conn, &ldap).unwrap();
+        assert!(!get_ldap_settings(&conn).unwrap().unwrap().enabled);
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM server_settings WHERE key = 'ldap'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        write(&conn, "ldap", "not json").unwrap();
+        assert!(matches!(
+            get_ldap_settings(&conn),
+            Err(StoreError::Corrupt(_))
+        ));
     }
 }

@@ -35,6 +35,9 @@ pub enum ErrorKind {
     ServerUnreachable,
     /// The server refused this device's session: sign in again.
     SignedOut,
+    /// The server is up but can't reach its LDAP / Active Directory server
+    /// (at sign-in or enrolment). Retryable; the sign-in is not rejected.
+    DirectoryUnavailable,
     /// The server needs a newer version of Halo.
     UpdateRequired,
     /// Another device set up the key pair first: unlock it with the passphrase.

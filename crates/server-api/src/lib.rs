@@ -7,6 +7,7 @@
 
 mod auth;
 mod blob;
+mod directory;
 mod error;
 mod members;
 mod stream;
@@ -14,16 +15,21 @@ mod vaults;
 mod version;
 
 pub use auth::{
-    ChangePasswordRequest, DeviceInfo, DeviceRename, InviteInfo, KeyPair, PassphraseUpdate,
-    RefreshRequest, RefreshResponse, SessionSettings, SignInRequest, SignInResponse,
+    AccountSource, ChangePasswordRequest, DeviceInfo, DeviceRename, EnrolTotpRequest,
+    EnrolmentInfo, InviteInfo, KeyPair, PassphraseUpdate, RefreshRequest, RefreshResponse,
+    SessionSettings, SignInRequest, SignInResponse,
 };
 pub use blob::Blob;
+pub use directory::{
+    GroupOut, GroupsQuery, GroupsResponse, PendingGrantOut, PendingGrantsResponse, RuleOut,
+    RulesResponse,
+};
 pub use error::{ApiError, ErrorCode};
 pub use members::{
     AppendLogRequest, AppendLogResponse, CommitRotationRequest, CommitRotationResponse, GrantKeys,
-    LeaveRequest, LogQuery, LogResponse, MemberOut, MembersResponse, StageRequest, StagedRecord,
-    StartRotationRequest, StartRotationResponse, UserOut, UsersQuery, UsersResponse, MAX_LOG_BYTES,
-    MAX_LOG_ENTRIES,
+    LeaveRequest, LogQuery, LogResponse, MemberOut, MembersResponse, RemovedReason, StageRequest,
+    StagedRecord, StartRotationRequest, StartRotationResponse, UserOut, UsersQuery, UsersResponse,
+    MAX_LOG_BYTES, MAX_LOG_ENTRIES,
 };
 pub use stream::{SignOutReason, StreamAuth, StreamEvent};
 pub use vaults::{

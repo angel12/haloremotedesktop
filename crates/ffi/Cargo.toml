@@ -30,6 +30,7 @@ tokio.workspace = true
 uniffi.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+sha2.workspace = true
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -45,6 +46,9 @@ halo-proxmox-testserver.workspace = true
 halo-pikvm-testserver.workspace = true
 tempfile.workspace = true
 halo-server = { workspace = true, features = ["test-support"] }
+halo-ldap-testserver.workspace = true
+halo-server-ldap.workspace = true
+halo-server-auth.workspace = true
 
 [lints]
 workspace = true

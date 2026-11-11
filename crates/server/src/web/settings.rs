@@ -47,6 +47,7 @@ pub(crate) struct SettingsPage {
     pub idle_limit_days: String,
     /// Empty for off.
     pub passphrase_every_days: String,
+    pub directory_sync_minutes: String,
     pub backup: Option<BackupView>,
     /// `03`.
     pub backup_hour: String,
@@ -62,6 +63,9 @@ pub struct SessionsForm {
     idle_limit_days: String,
     #[serde(default)]
     passphrase_every_days: String,
+    /// Empty (a form without the field) keeps the current interval.
+    #[serde(default)]
+    directory_sync_minutes: String,
 }
 
 impl SessionsForm {
@@ -71,6 +75,7 @@ impl SessionsForm {
             access_ttl_minutes: (settings.access_ttl_secs / 60).to_string(),
             idle_limit_days: days(settings.idle_limit_days),
             passphrase_every_days: days(settings.passphrase_every_days),
+            directory_sync_minutes: (settings.directory_sync_secs / 60).to_string(),
         }
     }
 
@@ -87,6 +92,10 @@ impl SessionsForm {
                 .field("passphrase_every_days")
                 .unwrap_or_default()
                 .to_string(),
+            directory_sync_minutes: flash
+                .field("directory_sync_minutes")
+                .unwrap_or_default()
+                .to_string(),
         })
     }
 
@@ -96,11 +105,12 @@ impl SessionsForm {
             ("access_ttl_minutes".into(), self.access_ttl_minutes),
             ("idle_limit_days".into(), self.idle_limit_days),
             ("passphrase_every_days".into(), self.passphrase_every_days),
+            ("directory_sync_minutes".into(), self.directory_sync_minutes),
         ]
     }
 
     /// Parses the fields; ranges are checked by `ServerSettings::validate`.
-    fn parse(&self) -> Result<ServerSettings, String> {
+    fn parse(&self, current: &ServerSettings) -> Result<ServerSettings, String> {
         let minutes: i64 =
             self.access_ttl_minutes.trim().parse().map_err(|_| {
                 "The re-check interval must be a whole number of minutes.".to_string()
@@ -114,10 +124,20 @@ impl SessionsForm {
                 .map(Some)
                 .map_err(|_| format!("The {what} must be a whole number of days, or empty."))
         };
+        let sync_minutes = self.directory_sync_minutes.trim();
+        let directory_sync_secs = if sync_minutes.is_empty() {
+            current.directory_sync_secs
+        } else {
+            let minutes: i64 = sync_minutes.parse().map_err(|_| {
+                "The directory sync interval must be a whole number of minutes.".to_string()
+            })?;
+            minutes.saturating_mul(60)
+        };
         Ok(ServerSettings {
             access_ttl_secs: minutes.saturating_mul(60),
             idle_limit_days: days(&self.idle_limit_days, "idle limit")?,
             passphrase_every_days: days(&self.passphrase_every_days, "passphrase interval")?,
+            directory_sync_secs,
         })
     }
 }
@@ -154,6 +174,7 @@ pub async fn page(
             access_ttl_minutes: form.access_ttl_minutes,
             idle_limit_days: form.idle_limit_days,
             passphrase_every_days: form.passphrase_every_days,
+            directory_sync_minutes: form.directory_sync_minutes,
             backup,
             backup_hour: format!("{:02}", config.backup_hour),
             backup_keep: config.backup_keep,
@@ -169,11 +190,14 @@ pub async fn save_sessions(
     Extension(flashes): Extension<Flashes>,
     AdminPost { auth, form }: AdminPost<SessionsForm>,
 ) -> Response {
-    let saved = match form.parse() {
-        Ok(settings) => admin::set_settings(&state, settings)
-            .await
-            .map_err(|err| error_text(&err)),
-        Err(error) => Err(error),
+    let saved = match admin::get_settings(&state).await {
+        Ok(current) => match form.parse(&current) {
+            Ok(settings) => admin::set_settings(&state, settings)
+                .await
+                .map_err(|err| error_text(&err)),
+            Err(error) => Err(error),
+        },
+        Err(err) => Err(error_text(&err)),
     };
     let flash = match saved {
         Ok(()) => {

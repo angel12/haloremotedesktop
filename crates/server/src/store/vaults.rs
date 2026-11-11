@@ -278,6 +278,17 @@ pub fn vault_members(conn: &Connection, vault_id: Uuid) -> Result<Vec<Uuid>, Sto
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Whether the user is a live Manager of at least one live vault.
+pub fn is_manager_anywhere(conn: &Connection, user_id: Uuid) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM grants g JOIN vaults v ON v.id = g.vault_id
+                        WHERE g.user_id = ?1 AND g.role = ?2 AND g.admin_removed_at IS NULL
+                          AND v.deleted_at IS NULL)",
+        params![user_id, role_text(Role::Manager)],
+        |row| row.get(0),
+    )?)
+}
+
 /// Live vaults the user owns.
 pub fn vaults_owned_by(conn: &Connection, owner_id: Uuid) -> Result<Vec<Uuid>, StoreError> {
     let mut stmt =
@@ -308,6 +319,10 @@ pub fn delete_vault(
     // A re-created vault starts over: no log, no rotation, key generation 1.
     conn.execute("DELETE FROM vault_log WHERE vault_id = ?1", [id])?;
     conn.execute("DELETE FROM rotations WHERE vault_id = ?1", [id])?;
+    // The rules came from the log; the pending grants from the rules.
+    conn.execute("DELETE FROM vault_rules WHERE vault_id = ?1", [id])?;
+    conn.execute("DELETE FROM pending_grants WHERE vault_id = ?1", [id])?;
+    conn.execute("DELETE FROM rule_exclusions WHERE vault_id = ?1", [id])?;
     conn.execute(
         "UPDATE vaults SET key_id = 1, rotation_due = NULL,
                 log_head_seq = NULL, log_head_hash = NULL WHERE id = ?1",
@@ -613,7 +628,9 @@ mod tests {
         set_rotation_due(&conn, id, 2).unwrap();
         set_vault_key_id(&conn, id, 2).unwrap();
         assert!(create_rotation(&conn, id, Uuid::new_v4(), ada.id, 3, 0, 3).unwrap());
+        crate::store::add_exclusion(&conn, id, ada.id, 3).unwrap();
         delete_vault(&conn, id, 4).unwrap();
+        assert!(crate::store::exclusions(&conn, id).unwrap().is_empty());
         assert!(load_log(&conn, id).unwrap().is_empty());
         assert!(open_rotation(&conn, id).unwrap().is_none());
         // The owner can start the id over, with a new genesis.
@@ -624,5 +641,38 @@ mod tests {
         let vault = get_vault(&conn, id).unwrap().unwrap();
         assert_eq!((vault.key_id, vault.rotation_due), (1, None));
         assert_eq!(vault.log_head.unwrap().seq, 0);
+    }
+
+    #[test]
+    fn a_manager_anywhere_is_a_live_manager_of_a_live_vault() {
+        let conn = test_conn();
+        let ada = create_user(&conn, "ada", false, 0).unwrap();
+        let bob = create_user(&conn, "bob", false, 0).unwrap();
+        assert!(!is_manager_anywhere(&conn, ada.id).unwrap());
+        let id = Uuid::new_v4();
+        create_vault(&conn, id, ada.id, &[5; 40], 10).unwrap();
+        assert!(is_manager_anywhere(&conn, ada.id).unwrap());
+        assert!(!is_manager_anywhere(&conn, bob.id).unwrap(), "no grant");
+        // An Editor isn't one.
+        conn.execute(
+            "INSERT INTO grants (vault_id, user_id, role, scope, wrapped_vk, created_at, key_id,
+                                 cak_key_id)
+             VALUES (?1, ?2, 'editor', '\"all\"', x'01', 1, 1, 1)",
+            params![id, bob.id],
+        )
+        .unwrap();
+        assert!(!is_manager_anywhere(&conn, bob.id).unwrap());
+        // Nor is the Manager of a deleted vault, or a removed Manager.
+        conn.execute("UPDATE vaults SET deleted_at = 5 WHERE id = ?1", [id])
+            .unwrap();
+        assert!(!is_manager_anywhere(&conn, ada.id).unwrap());
+        conn.execute("UPDATE vaults SET deleted_at = NULL WHERE id = ?1", [id])
+            .unwrap();
+        conn.execute(
+            "UPDATE grants SET admin_removed_at = 5 WHERE user_id = ?1",
+            [ada.id],
+        )
+        .unwrap();
+        assert!(!is_manager_anywhere(&conn, ada.id).unwrap());
     }
 }

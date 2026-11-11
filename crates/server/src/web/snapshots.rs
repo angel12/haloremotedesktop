@@ -15,9 +15,13 @@ use uuid::Uuid;
 
 use super::devices::{DeviceRow, DevicesPage};
 use super::invite::{InviteDonePage, InvitePage};
+use super::ldap::{CertView, FormView, LdapPage, ReportView, StepView, SyncView, TestUserView};
+use super::rules::{RuleRowView, RuleView, RulesPage};
 use super::settings::{BackupView, SettingsPage};
-use super::setup::{SetupPage, SignInPage, RESET_DONE, SETUP_DONE};
-use super::users::{DeletePage, LinkView, UserPage, UserRow, UserVaultRow, UsersPage};
+use super::setup::{SetupPage, SignInEnrolPage, SignInPage, RESET_DONE, SETUP_DONE};
+use super::users::{
+    CandidateView, DeletePage, DirectoryAdd, LinkView, UserPage, UserRow, UserVaultRow, UsersPage,
+};
 use super::vaults::{MemberView, VaultPage, VaultRow, VaultsPage};
 use super::{MessagePage, Nav};
 
@@ -104,6 +108,30 @@ fn signin() {
 }
 
 #[test]
+fn signin_enrol() {
+    assert_snapshot(
+        "signin_enrol",
+        &SignInEnrolPage {
+            csrf: CSRF.into(),
+            username: "dana".into(),
+            token: "enrol-token".into(),
+            totp: fixed_totp("dana"),
+            error: None,
+        },
+    );
+    assert_snapshot(
+        "signin_enrol_error",
+        &SignInEnrolPage {
+            csrf: CSRF.into(),
+            username: "dana".into(),
+            token: "enrol-token".into(),
+            totp: fixed_totp("dana"),
+            error: Some("That code is wrong; check the time on your phone.".into()),
+        },
+    );
+}
+
+#[test]
 fn setup_first_admin() {
     assert_snapshot(
         "setup_first_admin",
@@ -173,6 +201,11 @@ fn user_rows() -> Vec<UserRow> {
             is_admin: false,
             disabled: false,
             status: "Invite pending",
+            source: "Local",
+            directory: false,
+            disabled_by_directory: false,
+            gone: false,
+            admin_from_directory: false,
             is_self: false,
             devices: 0,
             vaults: 0,
@@ -184,6 +217,11 @@ fn user_rows() -> Vec<UserRow> {
             is_admin: false,
             disabled: true,
             status: "Disabled",
+            source: "Local",
+            directory: false,
+            disabled_by_directory: false,
+            gone: false,
+            admin_from_directory: false,
             is_self: false,
             devices: 2,
             vaults: 1,
@@ -195,6 +233,11 @@ fn user_rows() -> Vec<UserRow> {
             is_admin: true,
             disabled: false,
             status: "Active",
+            source: "Local",
+            directory: false,
+            disabled_by_directory: false,
+            gone: false,
+            admin_from_directory: false,
             is_self: true,
             devices: 1,
             vaults: 3,
@@ -212,6 +255,8 @@ fn users() {
             rows: user_rows(),
             link: None,
             new_username: String::new(),
+            directory_add: None,
+            admin_group: String::new(),
         },
     );
     assert_snapshot(
@@ -226,6 +271,8 @@ fn users() {
                 expires: Some("2023-11-21 22:13 UTC".into()),
             }),
             new_username: String::new(),
+            directory_add: None,
+            admin_group: String::new(),
         },
     );
     let mut error_nav = nav("users");
@@ -237,8 +284,90 @@ fn users() {
             rows: user_rows(),
             link: None,
             new_username: "has space".into(),
+            directory_add: None,
+            admin_group: String::new(),
         },
     );
+}
+
+fn directory_rows() -> Vec<UserRow> {
+    let row = |n: u8, name: &str| UserRow {
+        id: id(n),
+        username: name.into(),
+        is_admin: false,
+        disabled: false,
+        status: "Active",
+        source: "LDAP",
+        directory: true,
+        disabled_by_directory: false,
+        gone: false,
+        admin_from_directory: false,
+        is_self: false,
+        devices: 1,
+        vaults: 2,
+        created: "2023-11-15 08:00 UTC".into(),
+    };
+    let mut rows = user_rows();
+    rows.push(row(4, "dana"));
+    rows.push(UserRow {
+        disabled: true,
+        status: "Disabled",
+        disabled_by_directory: true,
+        ..row(5, "eli")
+    });
+    rows.push(UserRow {
+        gone: true,
+        ..row(6, "fay<b>")
+    });
+    rows.push(UserRow {
+        is_admin: true,
+        admin_from_directory: true,
+        ..row(7, "gus")
+    });
+    rows
+}
+
+#[test]
+fn users_with_directory_users() {
+    let page = |directory_add| UsersPage {
+        nav: nav("users"),
+        rows: directory_rows(),
+        link: None,
+        new_username: String::new(),
+        directory_add,
+        admin_group: "cn=halo-admins,ou=groups,dc=halo,dc=test".into(),
+    };
+    assert_snapshot("users_directory", &page(None));
+    assert_snapshot(
+        "users_directory_search",
+        &page(Some(DirectoryAdd {
+            query: "d".into(),
+            searched: true,
+            results: vec![
+                CandidateView {
+                    username: "dana".into(),
+                    dn: "cn=dana,ou=people,dc=halo,dc=test".into(),
+                    note: Some("Already added"),
+                },
+                CandidateView {
+                    username: "dee<script>".into(),
+                    dn: "cn=dee,ou=people,dc=halo,dc=test".into(),
+                    note: None,
+                },
+            ],
+            error: None,
+        })),
+    );
+    assert_snapshot(
+        "users_directory_search_error",
+        &page(Some(DirectoryAdd {
+            query: "d".into(),
+            searched: true,
+            results: Vec::new(),
+            error: Some("Can't reach the directory: connection refused.".into()),
+        })),
+    );
+    assert_snapshot("users_directory_form", &page(Some(DirectoryAdd::default())));
 }
 
 #[test]
@@ -292,6 +421,8 @@ fn hostile_names_are_escaped_in_text_and_attributes() {
         rows: user_rows(),
         link: None,
         new_username: "x\" onfocus=\"alert(1)".into(),
+        directory_add: None,
+        admin_group: String::new(),
     }
     .render()
     .expect("renders");
@@ -379,6 +510,7 @@ fn member(n: u8, name: &str, role: &'static str, scope: &str, removed: bool) -> 
         scope: scope.into(),
         added: "2023-11-14 22:13 UTC".into(),
         admin_removed: removed,
+        via: String::new(),
     }
 }
 
@@ -393,6 +525,7 @@ fn vault() {
         rotation_due: rotation_due.map(str::to_string),
         log_entries: 4,
         members,
+        rules: Vec::new(),
     };
     assert_snapshot(
         "vault",
@@ -418,13 +551,101 @@ fn vault() {
     );
 }
 
+fn rule_view(n: u8, group: &str, role: &'static str, scope: &str, removed: bool) -> RuleView {
+    RuleView {
+        rule_id: id(n),
+        group_name: group.into(),
+        group_dn: format!("cn={group},ou=groups,dc=halo,dc=test"),
+        role,
+        scope: scope.into(),
+        matching_users: 3,
+        members: if removed {
+            "None".into()
+        } else {
+            "dana, eli".into()
+        },
+        admin_removed: removed,
+    }
+}
+
+#[test]
+fn vault_with_rules() {
+    let mut dana = member(2, "dana", "Editor", "All", false);
+    dana.via = "halo-ops".into();
+    let mut eli = member(3, "eli", "Viewer", "None", false);
+    eli.via = "halo-ops, halo-<b>".into();
+    assert_snapshot(
+        "vault_rules",
+        &VaultPage {
+            nav: nav("vaults"),
+            id: id(6),
+            short_id: "00000006".into(),
+            owner: Some("ada".into()),
+            created: "2023-11-14 22:13 UTC".into(),
+            rotation_due: None,
+            log_entries: 6,
+            members: vec![member(1, "ada", "Manager", "All", false), dana, eli],
+            rules: vec![
+                rule_view(1, "halo-ops", "Editor", "All", false),
+                rule_view(2, "halo-<b>", "Viewer", "2 credentials", false),
+                rule_view(3, "old-group", "Viewer", "None", true),
+            ],
+        },
+    );
+}
+
+#[test]
+fn rules() {
+    let row = |vault: u8, owner: Option<&str>, rule| RuleRowView {
+        vault_id: id(vault),
+        short_id: format!("0000000{vault}"),
+        owner: owner.map(str::to_string),
+        rule,
+    };
+    assert_snapshot(
+        "rules",
+        &RulesPage {
+            nav: nav("rules"),
+            rows: vec![
+                row(
+                    6,
+                    Some("ada"),
+                    rule_view(1, "halo-ops", "Editor", "All", false),
+                ),
+                row(
+                    6,
+                    Some("ada"),
+                    rule_view(2, "halo-<b>", "Viewer", "1 credential", false),
+                ),
+                row(7, None, rule_view(3, "old-group", "Viewer", "None", true)),
+            ],
+        },
+    );
+    assert_snapshot(
+        "rules_empty",
+        &RulesPage {
+            nav: nav("rules"),
+            rows: Vec::new(),
+        },
+    );
+}
+
 #[test]
 fn user() {
     let page = |fingerprint: Option<&str>, vaults| UserPage {
         nav: nav("users"),
+        id: id(2),
         username: "bob".into(),
         status: "Active",
+        source: "Local",
+        directory: false,
+        disabled: false,
+        disabled_by_directory: false,
+        gone: false,
+        admin_from_directory: false,
+        is_self: false,
         is_admin: false,
+        admin_group: String::new(),
         created: "2023-11-14 22:13 UTC".into(),
         vaults,
         fingerprint: fingerprint.map(str::to_string),
@@ -448,6 +669,31 @@ fn user() {
         ),
     );
     assert_snapshot("user_no_keys", &page(None, Vec::new()));
+
+    let directory = |is_self, disabled, admin: bool| UserPage {
+        nav: nav("users"),
+        id: id(4),
+        username: "dana".into(),
+        status: if disabled { "Disabled" } else { "Active" },
+        source: "LDAP",
+        directory: true,
+        disabled,
+        disabled_by_directory: disabled,
+        gone: false,
+        admin_from_directory: admin,
+        is_self,
+        is_admin: admin,
+        admin_group: "cn=halo-admins,ou=groups,dc=halo,dc=test".into(),
+        created: "2023-11-14 22:13 UTC".into(),
+        vaults: Vec::new(),
+        fingerprint: None,
+    };
+    assert_snapshot("user_directory", &directory(false, false, false));
+    assert_snapshot(
+        "user_directory_admin_disabled",
+        &directory(false, true, true),
+    );
+    assert_snapshot("user_directory_self", &directory(true, false, true));
 }
 
 #[test]
@@ -459,6 +705,7 @@ fn settings() {
             access_ttl_minutes: "60".into(),
             idle_limit_days: "30".into(),
             passphrase_every_days: String::new(),
+            directory_sync_minutes: "60".into(),
             backup: Some(BackupView {
                 name: "halo-20231115-030000.db".into(),
                 size: "96.0 KiB".into(),
@@ -477,9 +724,216 @@ fn settings() {
             access_ttl_minutes: "4".into(),
             idle_limit_days: String::new(),
             passphrase_every_days: "14".into(),
+            directory_sync_minutes: "3".into(),
             backup: None,
             backup_hour: "03".into(),
             backup_keep: 7,
         },
     );
+}
+
+fn ldap_form() -> FormView {
+    let s =
+        halo_server_ldap::LdapSettings::preset_defaults(halo_server_ldap::Preset::ActiveDirectory);
+    FormView::from_settings(&s)
+}
+
+fn filled_form() -> FormView {
+    FormView {
+        enabled: true,
+        urls: "ldaps://dc1.example.com\nldaps://dc2.example.com".into(),
+        bind_dn: "cn=halo,ou=service,dc=example,dc=com".into(),
+        user_base: "ou=people,dc=example,dc=com".into(),
+        group_base: "ou=groups,dc=example,dc=com".into(),
+        required_group: "cn=halo-users,ou=groups,dc=example,dc=com".into(),
+        admin_group: "cn=halo-admins,ou=groups,dc=example,dc=com".into(),
+        ..ldap_form()
+    }
+}
+
+fn ldap_page(form: FormView) -> LdapPage {
+    LdapPage {
+        nav: nav("ldap"),
+        unencrypted: false,
+        form,
+        test_username: String::new(),
+        password_stored: false,
+        password_from_env: false,
+        target_changed: false,
+        report: None,
+        sync: None,
+        directory_enabled: false,
+    }
+}
+
+fn step(
+    symbol: &'static str,
+    class: &'static str,
+    name: &str,
+    millis: u64,
+    detail: &str,
+) -> StepView {
+    StepView {
+        symbol,
+        class,
+        name: name.into(),
+        millis,
+        detail: detail.into(),
+    }
+}
+
+fn sync_view(outcome: &'static str, message: Option<&str>, paused: bool) -> SyncView {
+    SyncView {
+        outcome,
+        class: if outcome == "Ok" {
+            "step-ok"
+        } else {
+            "step-failed"
+        },
+        finished: "2023-11-15 03:00 UTC".into(),
+        checked: 120,
+        disabled: 2,
+        enabled: 1,
+        gone: 3,
+        pending: 0,
+        removed: 0,
+        message: message.map(str::to_string),
+        paused,
+    }
+}
+
+#[test]
+fn ldap_empty() {
+    assert_snapshot("ldap_empty", &ldap_page(ldap_form()));
+}
+
+#[test]
+fn ldap_filled() {
+    let mut page = ldap_page(filled_form());
+    page.password_stored = true;
+    page.directory_enabled = true;
+    page.sync = Some(sync_view("Ok", None, false));
+    assert_snapshot("ldap_filled", &page);
+}
+
+#[test]
+fn ldap_env_password_and_plain_banner() {
+    let mut page = ldap_page(FormView {
+        urls: "ldap://dc1.example.com".into(),
+        allow_unencrypted: true,
+        ..filled_form()
+    });
+    page.password_from_env = true;
+    page.unencrypted = true;
+    page.sync = Some(sync_view(
+        "Ok",
+        Some("The last admin was kept enabled."),
+        false,
+    ));
+    assert_snapshot("ldap_env_password", &page);
+}
+
+#[test]
+fn ldap_test_report() {
+    let mut page = ldap_page(filled_form());
+    page.test_username = "dana".into();
+    page.report = Some(ReportView {
+        passed: true,
+        steps: vec![
+            step(
+                "\u{2713}",
+                "step-ok",
+                "Connect and TLS",
+                31,
+                "ldaps://dc1.example.com",
+            ),
+            step(
+                "\u{2713}",
+                "step-ok",
+                "Service bind",
+                12,
+                "bound as the service account",
+            ),
+            step(
+                "\u{2713}",
+                "step-ok",
+                "User base readable",
+                8,
+                "found 120 entries",
+            ),
+            step("\u{2713}", "step-ok", "Test user", 9, "found dana"),
+            step("\u{2713}", "step-ok", "Group search", 11, "3 groups"),
+        ],
+        certificate: Some(CertView {
+            subject: "CN=dc1.example.com".into(),
+            issuer: "CN=Example CA".into(),
+            not_after: "2027-01-01T00:00:00Z".into(),
+        }),
+        test_user: Some(TestUserView {
+            username: "dana".into(),
+            dn: "cn=dana,ou=people,dc=example,dc=com".into(),
+            allowed: true,
+            admin: false,
+            disabled: false,
+            groups: 3,
+        }),
+    });
+    assert_snapshot("ldap_test_pass", &page);
+
+    let mut page = ldap_page(filled_form());
+    page.nav.error = Some(
+        "The connection test failed, so the directory was not enabled. Nothing was saved.".into(),
+    );
+    page.report = Some(ReportView {
+        passed: false,
+        steps: vec![
+            step(
+                "\u{2713}",
+                "step-ok",
+                "Connect and TLS",
+                31,
+                "ldaps://dc1.example.com",
+            ),
+            step(
+                "\u{2717}",
+                "step-failed",
+                "Service bind",
+                14,
+                "invalid credentials",
+            ),
+            step(
+                "\u{2013}",
+                "step-skipped",
+                "User base readable",
+                0,
+                "Skipped",
+            ),
+            step(
+                "\u{2013}",
+                "step-skipped",
+                "Test user",
+                0,
+                "No test user given",
+            ),
+            step("\u{2013}", "step-skipped", "Group search", 0, "Skipped"),
+        ],
+        certificate: None,
+        test_user: None,
+    });
+    assert_snapshot("ldap_test_fail", &page);
+}
+
+#[test]
+fn ldap_sync_paused() {
+    let mut page = ldap_page(filled_form());
+    page.directory_enabled = true;
+    page.password_stored = true;
+    page.sync = Some(sync_view(
+        "Paused",
+        Some("Paused: 40 users are gone from the directory and 5 would be newly disabled."),
+        true,
+    ));
+    assert_snapshot("ldap_sync_paused", &page);
+    page.sync = Some(sync_view("Failed", Some("directory unreachable"), false));
+    assert_snapshot("ldap_sync_failed", &page);
 }

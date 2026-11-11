@@ -55,6 +55,18 @@ pub enum LogError {
     /// A key id is not the previous one plus one.
     #[error("bad key id")]
     BadKeyId,
+    /// A rule id is not a live rule.
+    #[error("unknown rule")]
+    UnknownRule,
+    /// A rule id was used before in this log (a removed rule's id stays used).
+    #[error("rule id already used")]
+    RuleIdReused,
+    /// A rule may not grant the Manager role.
+    #[error("a rule cannot grant the manager role")]
+    RuleRoleNotAllowed,
+    /// An entry's role and scope are not the result of the rules it cites.
+    #[error("role and scope do not match the cited rules")]
+    RuleMismatch,
     /// The log ends before a remembered checkpoint.
     #[error("log is behind a remembered checkpoint")]
     Rollback,

@@ -1,0 +1,38 @@
+{% extends "admin.html" %}
+{% block title %}Group rules{% endblock %}
+{% block content %}
+<h1>Group rules</h1>
+<section>
+{% if rows.is_empty() %}
+<p class="muted">No group rules. Managers add them in Halo.</p>
+{% else %}
+<table>
+<thead><tr><th>Vault</th><th>Owner</th><th>Group</th><th>Role</th><th>Scope</th><th>Matching users</th><th>Members via the rule</th><th>Actions</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr id="rule-{{ row.rule.rule_id }}">
+<td><a href="/admin/vaults/{{ row.vault_id }}"><code>{{ row.short_id }}</code></a></td>
+<td>{% if let Some(owner) = row.owner %}{{ owner }}{% else %}<span class="muted">deleted user</span>{% endif %}</td>
+<td>{{ row.rule.group_name }}<br><code>{{ row.rule.group_dn }}</code></td>
+<td>{{ row.rule.role }}</td>
+<td>{{ row.rule.scope }}</td>
+<td>{{ row.rule.matching_users }}</td>
+<td>{{ row.rule.members }}</td>
+<td class="actions">
+{% if row.rule.admin_removed %}
+<span class="muted">Removed by an admin, waiting for a Manager</span>
+{% else %}
+<form method="post" action="/admin/rules/{{ row.vault_id }}/{{ row.rule.rule_id }}/delete" data-confirm="Delete this rule? Its group stops granting access to vault {{ row.short_id }}, and members it added are cut off.">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<button class="small danger" type="submit">Delete</button>
+</form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<p class="muted">A deleted rule stays listed until a Manager's app removes it.</p>
+{% endif %}
+</section>
+{% endblock %}

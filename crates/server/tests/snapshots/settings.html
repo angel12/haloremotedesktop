@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>Server settings · Halo admin</title>
-<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+<link rel="stylesheet" href="/admin/static/admin.css?v=440cf4734a43f1d9">
 <script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
 </head>
 <body>
@@ -15,6 +15,8 @@
 <a href="/admin/users">Users</a>
 <a href="/admin/devices">Devices</a>
 <a href="/admin/vaults">Vaults</a>
+<a href="/admin/rules">Group rules</a>
+<a href="/admin/ldap">Directory</a>
 <a href="/admin/settings" class="active">Server settings</a>
 </nav>
 <span class="muted">root</span>
@@ -41,6 +43,9 @@
 <label for="passphrase_every_days">Ask for the Halo passphrase every (days)</label>
 <input class="short" id="passphrase_every_days" name="passphrase_every_days" type="number" min="1" max="365" value="">
 <p class="muted">Leave empty for off (the default). The app asks for the passphrase again after this many days.</p>
+<label for="directory_sync_minutes">Directory sync interval (minutes)</label>
+<input class="short" id="directory_sync_minutes" name="directory_sync_minutes" type="number" min="5" max="1440" value="60" required>
+<p class="muted">How often the server re-reads the LDAP / Active Directory: 5 minutes to 24 hours. Default 60.</p>
 <button type="submit">Save</button>
 </form>
 </section>

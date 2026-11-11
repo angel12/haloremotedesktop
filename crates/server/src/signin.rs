@@ -10,24 +10,36 @@
 //!
 //! 1. **Reserve** (one transaction): check the three keys, counting attempts
 //!    still in flight for them as failures ([`ThrottlePolicy::check_pending`]),
-//!    register this attempt as in flight, and read the account.
-//! 2. **Verify** the password and code on the hashing pool, no connection held.
+//!    register this attempt as in flight, and read the account (only a
+//!    `source = local` account is kept).
+//! 2. **Verify**, no connection held: a local account's password and code on
+//!    the hashing pool; any other username through the directory (search,
+//!    then the user's own bind) when one is configured, else a dummy hash.
 //! 3. **Settle** (one write transaction): record the failure (a wrong
 //!    password counts against `ip:` and `user:`; a wrong code against those
 //!    and `totp:`, so both look alike from outside), or on success mark the
-//!    code's step used and clear the user's keys. Then the attempt leaves the
-//!    in-flight set.
+//!    code's step used and clear the user's keys. For a directory user this
+//!    also finds or creates the account, applies the directory's state
+//!    (spec §4.1, §4.2) and checks the code (spec §3.3). Then the attempt
+//!    leaves the in-flight set.
+//!
+//! An empty code is asked for ([`SignInCheck::TotpRequired`]) and counts as
+//! no failure; a directory that can't answer is no failure either.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use halo_server_api::{AccountSource, SignOutReason};
 use halo_server_auth::{
-    IdentitySource, Local, StoredCredentials, ThrottlePolicy, Verdict, SIGN_IN_BACKOFF,
-    TOTP_LOCKOUT,
+    check_totp, IdentitySource, Local, StoredCredentials, ThrottlePolicy, TotpCheck, TotpSecret,
+    Verdict, SIGN_IN_BACKOFF, TOTP_LOCKOUT,
 };
+use halo_server_ldap::{BindOutcome, DirectoryUser, LdapSettings, Provisioning};
 use rusqlite::{Connection, TransactionBehavior};
+use uuid::Uuid;
 
+use crate::directory_check;
 use crate::store::{self, UserSecrets};
 use crate::{AppState, StoreError};
 
@@ -75,6 +87,40 @@ pub enum SignInCheck {
     WrongCredentials,
     /// Right password and code, but the account is disabled.
     Disabled,
+    /// Right password; the account needs a code and none was given.
+    TotpRequired,
+    /// Right password; a directory account that must enrol an authenticator
+    /// first. `token` finishes it ([`complete_enrolment`]); `secret` is the
+    /// new TOTP secret; `username` is the account's name for the QR label.
+    TotpEnrolment {
+        token: String,
+        secret: Vec<u8>,
+        username: String,
+    },
+    /// The directory couldn't be asked. Not counted as a failure.
+    DirectoryUnavailable,
+}
+
+/// What step 2 found out.
+enum Verified {
+    /// A local account's check (or the dummy check for an unknown name).
+    Local(Verdict),
+    /// The directory accepted the user's own bind.
+    Directory {
+        user: Box<DirectoryUser>,
+        settings: Box<LdapSettings>,
+    },
+    /// The directory couldn't be asked.
+    Unavailable,
+}
+
+/// What to tell the streams once the transaction committed.
+#[derive(Default)]
+struct SignOut {
+    /// A user to sign out of every stream (the directory disabled them).
+    user: Option<Uuid>,
+    /// Pending grants and cut-offs the user's groups changed.
+    rules: crate::rules::SyncRulesEffect,
 }
 
 /// `Err(seconds)` if `key` is locked under `policy`.
@@ -191,7 +237,11 @@ fn reserve(
         gate: gate.clone(),
         keys: keys.clone(),
     };
-    let secrets = store::user_secrets_by_name(&tx, username)?.map(Box::new);
+    // Only a local account is verified locally; a directory account (or an
+    // unknown name) goes to the directory.
+    let secrets = store::user_secrets_by_name(&tx, username)?
+        .filter(|s| s.user.source == AccountSource::Local)
+        .map(Box::new);
     tx.commit()?;
     Ok(Reserved::Go(reservation, secrets))
 }
@@ -212,18 +262,40 @@ fn verify(
     identity.verify(stored, password, totp, now)
 }
 
-/// Step 3: records the outcome in one write transaction.
+/// Step 3: records the outcome in one write transaction. The second value
+/// is a user whose streams to sign out after the commit (the directory
+/// disabled them).
 fn settle(
     conn: &mut Connection,
     keys: &[String; 3],
-    verdict: Verdict,
+    verified: Verified,
     secrets: Option<Box<UserSecrets>>,
+    code: &str,
+    require_totp_override: bool,
     now: i64,
-) -> Result<SignInCheck, StoreError> {
+) -> Result<(SignInCheck, SignOut), StoreError> {
     let [ip, user, totp] = keys;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let check = match (verdict, secrets) {
-        (Verdict::Ok { totp_step }, Some(secrets)) => {
+    let mut signed_out = SignOut::default();
+    let check = match (verified, secrets) {
+        (Verified::Unavailable, _) => SignInCheck::DirectoryUnavailable,
+        (
+            Verified::Directory {
+                user: found,
+                settings,
+            },
+            _,
+        ) => settle_directory(
+            &tx,
+            keys,
+            &found,
+            &settings,
+            code,
+            require_totp_override,
+            now,
+            &mut signed_out,
+        )?,
+        (Verified::Local(Verdict::Ok { totp_step }), Some(secrets)) => {
             if secrets.user.disabled {
                 SignInCheck::Disabled
             } else if store::accept_totp_step(&tx, secrets.user.id, totp_step)? {
@@ -235,15 +307,131 @@ fn settle(
                 wrong_totp(&tx, ip, user, totp, now)?
             }
         }
-        (Verdict::WrongTotp, Some(_)) => wrong_totp(&tx, ip, user, totp, now)?,
-        _ => {
-            fail_key(&tx, ip, SIGN_IN_BACKOFF, now)?;
-            fail_key(&tx, user, SIGN_IN_BACKOFF, now)?;
-            SignInCheck::WrongCredentials
-        }
+        (Verified::Local(Verdict::WrongTotp), Some(_)) => wrong_totp(&tx, ip, user, totp, now)?,
+        (Verified::Local(Verdict::MissingTotp), Some(_)) => SignInCheck::TotpRequired,
+        _ => wrong_password(&tx, ip, user, now)?,
     };
     tx.commit()?;
-    Ok(check)
+    Ok((check, signed_out))
+}
+
+fn wrong_password(
+    conn: &Connection,
+    ip: &str,
+    user: &str,
+    now: i64,
+) -> Result<SignInCheck, StoreError> {
+    fail_key(conn, ip, SIGN_IN_BACKOFF, now)?;
+    fail_key(conn, user, SIGN_IN_BACKOFF, now)?;
+    Ok(SignInCheck::WrongCredentials)
+}
+
+/// Spec §3.2 steps 5–7 for a user the directory just authenticated.
+#[allow(clippy::too_many_arguments)]
+fn settle_directory(
+    tx: &Connection,
+    keys: &[String; 3],
+    found: &DirectoryUser,
+    settings: &LdapSettings,
+    code: &str,
+    require_totp_override: bool,
+    now: i64,
+    signed_out: &mut SignOut,
+) -> Result<SignInCheck, StoreError> {
+    let [ip, user, totp] = keys;
+    let allowed = directory_check::in_required_group(found, settings);
+
+    let id = match store::user_by_directory_id(tx, &found.directory_id)? {
+        Some(existing) => existing.id,
+        None => {
+            if settings.provisioning != Provisioning::Automatic || !allowed {
+                tracing::info!(
+                    user = %found.username,
+                    "directory user refused: no Halo account and none may be created"
+                );
+                return wrong_password(tx, ip, user, now);
+            }
+            match store::create_directory_user(
+                tx,
+                &found.username,
+                &found.directory_id,
+                &found.dn,
+                now,
+            ) {
+                Ok(created) => {
+                    tracing::info!(user = %created.username, "directory user created at sign-in");
+                    created.id
+                }
+                Err(StoreError::InvalidUsername) => {
+                    tracing::warn!(
+                        user = %found.username,
+                        "directory user refused: the directory username isn't a valid Halo username"
+                    );
+                    return wrong_password(tx, ip, user, now);
+                }
+                Err(StoreError::UsernameTaken) => {
+                    tracing::info!(
+                        user = %found.username,
+                        "directory user refused: the name is taken by another account"
+                    );
+                    return wrong_password(tx, ip, user, now);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    };
+
+    let groups_before = store::user_groups(tx, id)?;
+    let effect = directory_check::apply_found(tx, id, Some(found), settings, now)?;
+    if effect.disabled_now {
+        signed_out.user = Some(id);
+    }
+    // Pending grants and cut-offs follow a change of groups or of whether
+    // the account is enabled (§5.4); otherwise nothing they depend on moved.
+    if effect.disabled_now || effect.enabled_now || groups_before != store::user_groups(tx, id)? {
+        signed_out.rules = crate::rules::recompute_all(tx, now)?;
+    }
+    let secrets = store::user_secrets(tx, id)?.ok_or(StoreError::Corrupt("directory user"))?;
+    let disabled = secrets.user.disabled;
+
+    // A disabled account is reported only after what a sign-in needs
+    // passed (the password, and the code if one can be asked for), as for
+    // local accounts; it is never enrolled or marked as having used a code.
+    if !(settings.require_totp || require_totp_override) {
+        return if disabled {
+            Ok(SignInCheck::Disabled)
+        } else {
+            store::clear_throttle(tx, user)?;
+            store::clear_throttle(tx, totp)?;
+            Ok(SignInCheck::Ok(Box::new(secrets)))
+        };
+    }
+    let Some(secret) = secrets.totp_secret.as_deref() else {
+        if disabled {
+            return Ok(SignInCheck::Disabled);
+        }
+        let fresh = TotpSecret::generate();
+        let token = store::create_enrolment(tx, id, fresh.as_bytes(), now)?;
+        return Ok(SignInCheck::TotpEnrolment {
+            token: token.token,
+            secret: fresh.as_bytes().to_vec(),
+            username: secrets.user.username,
+        });
+    };
+    match check_totp(Some(secret), secrets.totp_last_step, code, now) {
+        TotpCheck::Missing => Ok(SignInCheck::TotpRequired),
+        TotpCheck::Wrong => wrong_totp(tx, ip, user, totp, now),
+        TotpCheck::Ok(_) if disabled => Ok(SignInCheck::Disabled),
+        TotpCheck::Ok(step) => {
+            if store::accept_totp_step(tx, id, step)? {
+                store::clear_throttle(tx, user)?;
+                store::clear_throttle(tx, totp)?;
+                Ok(SignInCheck::Ok(Box::new(secrets)))
+            } else {
+                wrong_totp(tx, ip, user, totp, now)
+            }
+        }
+    }
 }
 
 fn wrong_totp(
@@ -266,6 +454,11 @@ fn wrong_totp(
 /// counters. Parallel attempts for the same address or username count
 /// against each other while they run.
 ///
+/// A local username is checked locally; any other through the directory,
+/// if one is configured (no database connection is held meanwhile).
+/// `require_totp_override` makes a directory user need a code even when the
+/// directory settings don't (the web admin passes `true`).
+///
 /// The work runs in its own task, so a client hanging up mid-check can't
 /// skip the failure being recorded.
 pub async fn check_sign_in(
@@ -274,6 +467,7 @@ pub async fn check_sign_in(
     username: &str,
     password: &str,
     totp: &str,
+    require_totp_override: bool,
 ) -> Result<SignInCheck, StoreError> {
     let state = state.clone();
     let (username, password, totp) = (username.to_string(), password.to_string(), totp.to_string());
@@ -283,30 +477,142 @@ pub async fn check_sign_in(
         let gate = state.sign_in_gate().clone();
         let reserved = {
             let keys = keys.clone();
+            let name = username.clone();
             state
                 .db()
-                .run(move |conn| reserve(conn, &gate, keys, &username, now))
+                .run(move |conn| reserve(conn, &gate, keys, &name, now))
                 .await?
         };
         let (reservation, secrets) = match reserved {
             Reserved::Refused(check) => return Ok(check),
             Reserved::Go(reservation, secrets) => (reservation, secrets),
         };
-        let (verdict, secrets) = state
-            .with_hasher(move |local: &Local| {
-                let verdict = verify(local, secrets.as_deref(), &password, &totp, now);
-                (verdict, secrets)
-            })
-            .await
-            .map_err(|e| StoreError::Worker(e.to_string()))?;
-        let check = state
+        let directory = if secrets.is_none() {
+            state.directory()
+        } else {
+            None
+        };
+        let (verified, secrets) = match directory {
+            Some(directory) => {
+                let verified = match directory.authenticate(username.trim(), &password).await {
+                    Ok(BindOutcome::Ok(user)) => Verified::Directory {
+                        user: Box::new(user),
+                        settings: Box::new(directory.settings().clone()),
+                    },
+                    Ok(BindOutcome::WrongCredentials) => Verified::Local(Verdict::WrongPassword),
+                    Err(err) => {
+                        tracing::warn!("directory sign-in failed: {err}");
+                        Verified::Unavailable
+                    }
+                };
+                (verified, None)
+            }
+            None => {
+                let code = totp.clone();
+                let (verdict, secrets) = state
+                    .with_hasher(move |local: &Local| {
+                        let verdict = verify(local, secrets.as_deref(), &password, &code, now);
+                        (verdict, secrets)
+                    })
+                    .await
+                    .map_err(|e| StoreError::Worker(e.to_string()))?;
+                (Verified::Local(verdict), secrets)
+            }
+        };
+        let settled = state
             .db()
-            .run(move |conn| settle(conn, &keys, verdict, secrets, now))
+            .run(move |conn| {
+                settle(
+                    conn,
+                    &keys,
+                    verified,
+                    secrets,
+                    &totp,
+                    require_totp_override,
+                    now,
+                )
+            })
             .await;
         drop(reservation);
-        check
+        let (check, signed_out) = settled?;
+        if let Some(user) = signed_out.user {
+            state.user_signed_out(user, SignOutReason::Disabled);
+        }
+        signed_out.rules.announce(&state);
+        Ok(check)
     });
     task.await.map_err(|e| StoreError::Worker(e.to_string()))?
+}
+
+/// Finishes an in-app enrolment (`POST /auth/signin/enrol`, the web
+/// enrolment page): takes the single-use token, checks `code` against its
+/// secret and stores secret and step. A right code spends the token. The caller has checked the `ip:`
+/// throttle. `Ok(None)` is an expired or used token, or one that can no
+/// longer be honoured: the account isn't a directory account, the directory
+/// is off, or it already has a TOTP secret (which is never overwritten). A
+/// wrong or empty code is [`SignInCheck::WrongCredentials`]: the token
+/// stays usable for the person to retype, up to
+/// [`store::ENROLMENT_MAX_WRONG_CODES`] wrong codes (the last spends it, and
+/// the next try is `Ok(None)`). It counts against `ip:` only. The account must still be enabled.
+///
+/// With `admin_only` a non-admin gets `Ok(Some(SignInCheck::Ok(..)))` with
+/// nothing stored and the token left unused (the web admin refuses them).
+pub async fn complete_enrolment(
+    state: &AppState,
+    ip: IpAddr,
+    token: &str,
+    code: &str,
+    admin_only: bool,
+) -> Result<Option<SignInCheck>, StoreError> {
+    let now = state.now();
+    let hash = halo_server_auth::hash_token(token);
+    let code = code.to_string();
+    let ip = ip_key(ip);
+    let directory_on = state.directory().is_some();
+    state
+        .db()
+        .run(move |conn| -> Result<Option<SignInCheck>, StoreError> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some((user_id, secret)) = store::find_enrolment(&tx, &hash, now)? else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            let usable = store::user_secrets(&tx, user_id)?.filter(|u| {
+                directory_on && u.user.source == AccountSource::Ldap && u.totp_secret.is_none()
+            });
+            let Some(user) = usable else {
+                store::delete_enrolment(&tx, &hash)?;
+                tx.commit()?;
+                return Ok(None);
+            };
+            if admin_only && !user.user.is_admin {
+                // Dropped, not committed: the token stays usable.
+                return Ok(Some(SignInCheck::Ok(Box::new(user))));
+            }
+            // The check and the delete share this write transaction, so of
+            // two requests with the right code only one gets here.
+            let check = match check_totp(Some(&secret), None, &code, now) {
+                TotpCheck::Ok(step) if !user.user.disabled => {
+                    store::delete_enrolment(&tx, &hash)?;
+                    store::set_totp_secret(&tx, user_id, &secret, Some(step))?;
+                    let enrolled = store::user_secrets(&tx, user_id)?
+                        .ok_or(StoreError::Corrupt("enrolled user"))?;
+                    SignInCheck::Ok(Box::new(enrolled))
+                }
+                TotpCheck::Ok(_) => {
+                    store::delete_enrolment(&tx, &hash)?;
+                    SignInCheck::Disabled
+                }
+                TotpCheck::Missing | TotpCheck::Wrong => {
+                    store::record_wrong_enrolment_code(&tx, &hash)?;
+                    fail_key(&tx, &ip, SIGN_IN_BACKOFF, now)?;
+                    SignInCheck::WrongCredentials
+                }
+            };
+            tx.commit()?;
+            Ok(Some(check))
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -352,7 +658,16 @@ mod tests {
                 Reserved::Refused(check) => check,
                 Reserved::Go(reservation, secrets) => {
                     let verdict = verify(&self.local, secrets.as_deref(), password, totp, now);
-                    let check = settle(&mut self.conn, &keys, verdict, secrets, now).unwrap();
+                    let (check, _) = settle(
+                        &mut self.conn,
+                        &keys,
+                        Verified::Local(verdict),
+                        secrets,
+                        totp,
+                        false,
+                        now,
+                    )
+                    .unwrap();
                     drop(reservation);
                     check
                 }
@@ -490,6 +805,55 @@ mod tests {
         assert!(matches!(r, SignInCheck::WrongCredentials));
         let r = f.check(ip(), "ada", "password-1", &f.code(NOW), NOW);
         assert!(matches!(r, SignInCheck::Disabled));
+    }
+
+    #[test]
+    fn an_empty_code_is_asked_for_and_never_counted() {
+        let mut f = fixture();
+        for _ in 0..10 {
+            let r = f.check(ip(), "ada", "password-1", "", NOW);
+            assert!(matches!(r, SignInCheck::TotpRequired));
+        }
+        for key in keys_for(ip(), "ada") {
+            assert_eq!(
+                store::get_throttle(&f.conn, &key).unwrap(),
+                Default::default()
+            );
+        }
+        // A wrong password with an empty code is still a wrong password.
+        let r = f.check(ip(), "ada", "nope", "", NOW);
+        assert!(matches!(r, SignInCheck::WrongCredentials));
+        let r = f.check(ip(), "ada", "password-1", &f.code(NOW), NOW);
+        assert!(matches!(r, SignInCheck::Ok(_)));
+    }
+
+    #[test]
+    fn a_directory_that_cannot_answer_counts_as_nothing() {
+        let mut f = fixture();
+        let keys = keys_for(ip(), "dana");
+        let Reserved::Go(reservation, None) =
+            reserve(&mut f.conn, &f.gate, keys.clone(), "dana", NOW).unwrap()
+        else {
+            panic!("an unknown name is reserved without an account");
+        };
+        let (check, _) = settle(
+            &mut f.conn,
+            &keys,
+            Verified::Unavailable,
+            None,
+            "",
+            false,
+            NOW,
+        )
+        .unwrap();
+        drop(reservation);
+        assert!(matches!(check, SignInCheck::DirectoryUnavailable));
+        for key in &keys {
+            assert_eq!(
+                store::get_throttle(&f.conn, key).unwrap(),
+                Default::default()
+            );
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ use super::{error_status, error_text, message_page, render};
 use crate::admin::{self, AdminError, SetupTarget};
 use crate::api::extract::ClientIp;
 use crate::signin::{self, SignInCheck};
+use crate::store;
 use crate::{AppState, StoreError};
 
 /// A 303 to `to`, with an optional `Set-Cookie`.
@@ -80,9 +81,24 @@ pub struct SignInForm {
     code: String,
 }
 
+#[derive(Template)]
+#[template(path = "signin_enrol.html")]
+pub(crate) struct SignInEnrolPage {
+    pub csrf: String,
+    pub username: String,
+    pub token: String,
+    pub totp: TotpView,
+    pub error: Option<String>,
+}
+
+/// What the sign-in pages say when the directory can't answer.
+const DIRECTORY_DOWN: &str = "Can't reach the directory. Try again later.";
+
 /// `POST /admin/signin`: password and TOTP through the app's throttled
 /// sign-in check (`signin::check_sign_in`); the account must be an enabled
-/// admin. A session the browser already had is ended first.
+/// admin. A session the browser already had is ended first. Admins always
+/// need a code: an empty one is asked for, and a directory admin who has
+/// none yet is taken to the enrolment page.
 pub async fn signin(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -94,7 +110,7 @@ pub async fn signin(
         password,
         code,
     } = form;
-    let check = signin::check_sign_in(&state, ip, &username, &password, code.trim()).await;
+    let check = signin::check_sign_in(&state, ip, &username, &password, code.trim(), true).await;
     let error = |status: StatusCode, text: &str| {
         let page = SignInPage {
             csrf: csrf.clone(),
@@ -117,12 +133,129 @@ pub async fn signin(
             StatusCode::UNAUTHORIZED,
             "Wrong username, password or code.",
         ),
+        Ok(SignInCheck::TotpRequired) => error(
+            StatusCode::UNAUTHORIZED,
+            "Enter the code from your authenticator.",
+        ),
+        Ok(SignInCheck::TotpEnrolment {
+            token,
+            secret,
+            username,
+        }) => match TotpSecret::from_bytes(secret) {
+            Ok(secret) => render(
+                StatusCode::OK,
+                &SignInEnrolPage {
+                    csrf,
+                    totp: TotpView::new(&username, &secret),
+                    username,
+                    token,
+                    error: None,
+                },
+            ),
+            Err(_) => server_error(&StoreError::Corrupt("enrolment secret")),
+        },
+        Ok(SignInCheck::DirectoryUnavailable) => {
+            error(StatusCode::SERVICE_UNAVAILABLE, DIRECTORY_DOWN)
+        }
         Ok(SignInCheck::Throttled { retry_after } | SignInCheck::TotpLocked { retry_after }) => {
             error(
                 StatusCode::TOO_MANY_REQUESTS,
                 &format!("Too many attempts. Wait {retry_after} seconds, then try again."),
             )
         }
+        Err(err) => server_error(&err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct EnrolForm {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    code: String,
+}
+
+/// `POST /admin/signin/enrol`: the code that proves the new authenticator;
+/// completes the sign-in. A wrong code re-renders this page while the token
+/// lives (five wrong codes spend it, then the admin signs in again).
+pub async fn signin_enrol(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    PublicPost { form, csrf }: PublicPost<EnrolForm>,
+) -> Response {
+    let again = |status: StatusCode, text: &str| {
+        let page = SignInPage {
+            csrf: csrf.clone(),
+            username: String::new(),
+            error: Some(text.to_string()),
+        };
+        render(status, &page)
+    };
+    let (key, now) = (signin::ip_key(ip), state.now());
+    match state
+        .db()
+        .run(move |conn| signin::check_key(conn, &key, SIGN_IN_BACKOFF, now))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(retry_after)) => return too_many(retry_after),
+        Err(err) => return server_error(&err),
+    }
+    match signin::complete_enrolment(&state, ip, &form.token, form.code.trim(), true).await {
+        Ok(Some(SignInCheck::Ok(secrets))) if secrets.user.is_admin => {
+            tracing::info!(user = %secrets.user.username, "admin enrolled an authenticator and signed in");
+            if let Err(err) = session::end_presented_session(&state, &headers).await {
+                return server_error(&err);
+            }
+            signed_in(&state, secrets.user.id).await
+        }
+        Ok(Some(SignInCheck::Ok(_))) => {
+            again(StatusCode::FORBIDDEN, "This account is not an admin.")
+        }
+        Ok(Some(SignInCheck::Disabled)) => {
+            again(StatusCode::FORBIDDEN, "This account is disabled.")
+        }
+        Ok(Some(_)) => {
+            // A wrong code leaves the token alive (up to five times): show
+            // the same page and key again. The token is only in the POST body.
+            let hash = halo_server_auth::hash_token(&form.token);
+            let now = state.now();
+            let live = state
+                .db()
+                .run(move |conn| -> Result<_, StoreError> {
+                    let Some((user_id, secret)) = store::find_enrolment(conn, &hash, now)? else {
+                        return Ok(None);
+                    };
+                    Ok(store::user_secrets(conn, user_id)?
+                        .map(|u| (u.user.username.to_string(), secret)))
+                })
+                .await;
+            match live {
+                Ok(Some((username, secret))) => match TotpSecret::from_bytes(secret) {
+                    Ok(secret) => render(
+                        StatusCode::UNAUTHORIZED,
+                        &SignInEnrolPage {
+                            csrf,
+                            totp: TotpView::new(&username, &secret),
+                            username,
+                            token: form.token,
+                            error: Some("That code didn't work. Try again.".into()),
+                        },
+                    ),
+                    Err(_) => server_error(&StoreError::Corrupt("enrolment secret")),
+                },
+                Ok(None) => again(
+                    StatusCode::UNAUTHORIZED,
+                    "That code didn't work too many times. Sign in again to get a new key.",
+                ),
+                Err(err) => server_error(&err),
+            }
+        }
+        Ok(None) => again(
+            StatusCode::UNAUTHORIZED,
+            "That setup link expired or was used. Sign in again.",
+        ),
         Err(err) => server_error(&err),
     }
 }

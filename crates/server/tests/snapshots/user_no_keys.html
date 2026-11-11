@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>bob · Halo admin</title>
-<link rel="stylesheet" href="/admin/static/admin.css?v=0ae60807fea9ba15">
+<link rel="stylesheet" href="/admin/static/admin.css?v=440cf4734a43f1d9">
 <script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
 </head>
 <body>
@@ -15,6 +15,8 @@
 <a href="/admin/users" class="active">Users</a>
 <a href="/admin/devices">Devices</a>
 <a href="/admin/vaults">Vaults</a>
+<a href="/admin/rules">Group rules</a>
+<a href="/admin/ldap">Directory</a>
 <a href="/admin/settings">Server settings</a>
 </nav>
 <span class="muted">root</span>
@@ -31,6 +33,8 @@
 <p class="muted"><a href="/admin/users">All users</a></p>
 <section>
 <dl>
+<dt>Source</dt>
+<dd>Local</dd>
 <dt>Status</dt>
 <dd>Active</dd>
 <dt>Created</dt>
@@ -43,6 +47,7 @@
 <p class="muted">Not a member of any vault.</p>
 
 </section>
+
 <section>
 <h2>Key fingerprint</h2>
 

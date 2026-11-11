@@ -29,11 +29,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use halo_core_store::VaultKeys;
 use halo_core_vault::{create_user_keys, RecoveryKey, UserKeyPair, UserPublicKeys, VaultKey};
 use halo_server_api::{
-    Blob, ChangePasswordRequest, DeviceInfo, ErrorCode, KeyPair, PassphraseUpdate, SignInRequest,
+    Blob, ChangePasswordRequest, DeviceInfo, EnrolTotpRequest, ErrorCode, KeyPair,
+    PassphraseUpdate, SignInRequest, SignInResponse,
 };
 use halo_sync_http::{
-    ApiClient, ClientError, ServerSync, ServerUrl, Session, SyncObserver, SyncState, Timing,
-    TokenSink, VaultEvent,
+    ApiClient, ClientError, ServerSync, ServerUrl, Session, SignInAnswer, SyncObserver, SyncState,
+    Timing, TokenSink, VaultEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
@@ -104,7 +105,35 @@ struct AccountRecord {
     username: String,
     user_id: Uuid,
     device_id: Uuid,
+    /// Records written before directory accounts existed have none: local.
+    #[serde(default)]
+    source: AccountSource,
 }
+
+/// Where an account's password lives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountSource {
+    /// A Halo account with its own password.
+    #[default]
+    Local,
+    /// The organisation's directory (LDAP / Active Directory) checks the
+    /// password: Halo can't change it.
+    Directory,
+}
+
+impl From<halo_server_api::AccountSource> for AccountSource {
+    fn from(s: halo_server_api::AccountSource) -> Self {
+        match s {
+            halo_server_api::AccountSource::Local => AccountSource::Local,
+            halo_server_api::AccountSource::Ldap => AccountSource::Directory,
+        }
+    }
+}
+
+/// Shown when a directory account tries to change its password, here or at
+/// the server (409).
+const PASSWORD_MANAGED: &str = "Your password is managed by your organisation's directory.";
 
 #[derive(Serialize, Deserialize)]
 struct AccountsFile {
@@ -176,6 +205,9 @@ pub struct ServerAccountInfo {
     pub key_pair_unlocked: bool,
     /// From the last token response: ask for the passphrase every N days.
     pub passphrase_every_days: Option<u32>,
+    /// `Directory`: the password is the organisation's; `change_password`
+    /// is refused, so hide it.
+    pub source: AccountSource,
 }
 
 /// Sync state shown per server and per vault.
@@ -189,6 +221,12 @@ pub enum ServerStatus {
     },
     /// "Sign in again". Queued edits are kept.
     SignedOut,
+    /// "Can't reach the directory": the server is up but can't check the
+    /// organisation's directory. The sign-in is kept; retried with backoff,
+    /// and vaults keep working offline.
+    DirectoryUnavailable {
+        host: String,
+    },
     /// "Update Halo to keep syncing".
     UpdateRequired,
     /// A local problem keeps sync from working (e.g. the Keychain refused the
@@ -204,6 +242,7 @@ impl From<SyncState> for ServerStatus {
             SyncState::Synced => ServerStatus::Synced,
             SyncState::Syncing => ServerStatus::Syncing,
             SyncState::Offline { host } => ServerStatus::Offline { host },
+            SyncState::DirectoryUnavailable { host } => ServerStatus::DirectoryUnavailable { host },
             SyncState::SignedOut => ServerStatus::SignedOut,
             SyncState::UpdateRequired { .. } => ServerStatus::UpdateRequired,
             SyncState::Error { message } => ServerStatus::Error { message },
@@ -248,6 +287,69 @@ impl fmt::Debug for ServerSignedIn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerSignedIn")
             .field("has_key_pair", &self.has_key_pair)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A directory account's new authenticator secret, to show as a QR code
+/// and as text. Secret: give the token back with the first code
+/// (`enrol_totp_on_server`); never log or store it.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TotpEnrolmentInfo {
+    pub token: String,
+    pub secret_base32: String,
+    pub otpauth_uri: String,
+}
+
+impl fmt::Debug for TotpEnrolmentInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TotpEnrolmentInfo(***)")
+    }
+}
+
+/// What signing in came to.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ServerSignInOutcome {
+    SignedIn {
+        signed_in: ServerSignedIn,
+    },
+    /// Ask for the authenticator code and sign in again with it.
+    TotpRequired,
+    /// A directory account's first sign-in: show the secret, ask for the
+    /// first code, then `enrol_totp_on_server`.
+    TotpEnrolment {
+        info: TotpEnrolmentInfo,
+    },
+}
+
+#[cfg(test)]
+impl ServerSignInOutcome {
+    /// The signed-in result; anything else fails the test.
+    pub(crate) fn signed_in(self) -> ServerSignedIn {
+        match self {
+            ServerSignInOutcome::SignedIn { signed_in } => signed_in,
+            other => panic!("expected SignedIn, got {other:?}"),
+        }
+    }
+}
+
+/// Completes an enrolment.
+#[derive(Clone, uniffi::Record)]
+pub struct ServerTotpEnrolment {
+    /// The server, as in `ServerSignIn`.
+    pub url: String,
+    /// `TotpEnrolmentInfo.token`.
+    pub token: String,
+    /// The first code from the authenticator.
+    pub totp: String,
+    pub device_name: String,
+    pub platform: String,
+}
+
+impl fmt::Debug for ServerTotpEnrolment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerTotpEnrolment")
+            .field("url", &self.url)
             .finish_non_exhaustive()
     }
 }
@@ -336,6 +438,28 @@ pub trait ServerAccountListener: Send + Sync {
     /// (shared-vault spec §5.4): show a notice for each, such as "bob was
     /// removed by the server administrator".
     fn members_removed_by_admin(&self, entry_id: String, usernames: Vec<String>);
+    /// This device, as a Manager, signed the removal of group rules (their
+    /// group names, from the verified log) that the server reported as
+    /// deleted by an administrator. Called only when at least one was
+    /// signed. The removal was signed on the server's word alone: that is
+    /// bounded to removing rules, which can never grant anyone access.
+    fn group_rules_removed_by_admin(&self, entry_id: String, group_names: Vec<String>);
+    /// This device, as a Manager, is fulfilling the vault's pending group
+    /// grants (directory users a rule admits): `adding` is how many are
+    /// still to do, counting down to 0 when the pass is done. Show it as
+    /// "Adding N people from directory groups".
+    fn group_grants_progress(&self, entry_id: String, adding: u32);
+    /// This device, as a Manager, could not or would not fulfil the pending
+    /// grant of `username`: `reason` says why (their key changed, a rule
+    /// names a credential this device can't share, the server refused). A
+    /// Manager can fix the rule or the person's key and the grant is tried
+    /// again. Reported once per distinct reason while it stays pending.
+    fn group_grant_refused(&self, entry_id: String, username: String, reason: String);
+    /// This device, as a Manager, signed the removal of members the
+    /// directory cut off (their usernames: they no longer belong to any
+    /// group a rule names), and the rotation that goes with it landed. Show
+    /// a notice such as "dana left the groups that gave access".
+    fn members_left_groups(&self, entry_id: String, usernames: Vec<String>);
 }
 
 // --- errors ----------------------------------------------------------------------
@@ -345,15 +469,58 @@ pub trait ServerAccountListener: Send + Sync {
 /// back once an admin enables it.
 const ACCOUNT_DISABLED: &str = "This account is disabled. Ask your server's admin.";
 
+const DIRECTORY_DISABLED: &str =
+    "Your organisation's directory no longer lets this account sign in. Ask your admin.";
+
+fn enrolment_expired() -> HaloError {
+    HaloError::new(
+        ErrorKind::SignInFailed,
+        "The authenticator setup expired. Sign in again to start over.",
+        true,
+    )
+}
+
+fn wrong_enrolment_code() -> HaloError {
+    HaloError::new(
+        ErrorKind::SignInFailed,
+        "That code didn't work. Check the time on your device and try again.",
+        true,
+    )
+}
+
+/// Whether the server's enrolment token is still good after this failure:
+/// a wrong code, or the server couldn't be reached or answered unusably.
+fn enrolment_survives(e: &ClientError) -> bool {
+    match e {
+        ClientError::Api { error, .. } => matches!(
+            error.code,
+            ErrorCode::InvalidCredentials | ErrorCode::Throttled | ErrorCode::DirectoryUnavailable
+        ),
+        ClientError::Unreachable(_)
+        | ClientError::DirectoryUnavailable
+        | ClientError::Certificate(_)
+        | ClientError::Protocol(_) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
     use ErrorKind as K;
     match e {
         ClientError::SignedOut(Some(ErrorCode::UserDisabled)) => {
             HaloError::new(K::SignedOut, ACCOUNT_DISABLED, false)
         }
+        ClientError::SignedOut(Some(ErrorCode::DirectoryDisabled)) => {
+            HaloError::new(K::SignedOut, DIRECTORY_DISABLED, false)
+        }
         ClientError::Unreachable(_) => HaloError::new(
             K::ServerUnreachable,
             format!("Can't reach {host}. Check the address and your connection."),
+            true,
+        ),
+        ClientError::DirectoryUnavailable => HaloError::new(
+            K::DirectoryUnavailable,
+            format!("{host} can't reach its directory. Try again later."),
             true,
         ),
         ClientError::Certificate(_) => HaloError::new(
@@ -399,6 +566,14 @@ pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
                 true,
             ),
             ErrorCode::UserDisabled => HaloError::new(K::SignedOut, ACCOUNT_DISABLED, false),
+            ErrorCode::DirectoryDisabled => HaloError::new(K::SignedOut, DIRECTORY_DISABLED, false),
+            ErrorCode::PasswordManagedByDirectory => HaloError::not_allowed(PASSWORD_MANAGED),
+            ErrorCode::EnrolmentExpired => enrolment_expired(),
+            ErrorCode::DirectoryUnavailable => HaloError::new(
+                K::DirectoryUnavailable,
+                format!("{host} can't reach its directory. Try again later."),
+                true,
+            ),
             code if code.requires_sign_in() => {
                 HaloError::new(K::SignedOut, format!("Sign in to {host} again."), false)
             }
@@ -522,10 +697,20 @@ impl SyncObserver for Observer {
         }
     }
 
-    fn vault_state(&self, vault: Uuid, _state: SyncState) {
+    fn vault_state(&self, vault: Uuid, state: SyncState) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
+        if state == SyncState::Synced {
+            // A pull finished: pending grants may have appeared with it.
+            crate::server_grants::request(
+                &Arc::new(ServerAccount {
+                    shared: shared.clone(),
+                }),
+                vault,
+                crate::server_grants::Trigger::Routine,
+            );
+        }
         if let (Some(entry), Some(l)) = (shared.entry_for_vault(vault), shared.listener()) {
             l.vault_status_changed(entry);
         }
@@ -557,6 +742,17 @@ impl SyncObserver for Observer {
             Arc::new(ServerAccount { shared }),
             vault,
             event,
+        );
+    }
+
+    fn pending_grants(&self, vault: Uuid) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        crate::server_grants::request(
+            &Arc::new(ServerAccount { shared }),
+            vault,
+            crate::server_grants::Trigger::Event,
         );
     }
 
@@ -1013,6 +1209,7 @@ impl ServerAccount {
             plain_http: self.shared.url.is_plain_http(),
             key_pair_unlocked: inner.keys.is_some(),
             passphrase_every_days: settings.and_then(|s| s.passphrase_every_days),
+            source: inner.record.source,
         }
     }
 
@@ -1190,6 +1387,9 @@ impl ServerAccount {
         new: String,
         totp: String,
     ) -> Result<(), HaloError> {
+        if lock(&self.shared.inner).record.source == AccountSource::Directory {
+            return Err(HaloError::not_allowed(PASSWORD_MANAGED));
+        }
         let request = ChangePasswordRequest { current, new, totp };
         let result = self.shared.call(|api, access| {
             let request = request.clone();
@@ -1362,6 +1562,14 @@ impl ServerAccount {
             driver.keys_changed(vault);
         }
         crate::server_rotation::rotate_if_due(&self.handle(), &core, &entry_id);
+        crate::server_rules::sign_admin_removed_in_background(&self.handle(), &entry_id);
+        if let Some(vault) = vault {
+            crate::server_grants::request(
+                &self.handle(),
+                vault,
+                crate::server_grants::Trigger::Routine,
+            );
+        }
         Ok(handoff)
     }
 }
@@ -1505,6 +1713,70 @@ impl ServerAccount {
 #[derive(Default)]
 pub(crate) struct Accounts {
     map: HashMap<String, Arc<ServerAccount>>,
+    /// Enrolments `sign_in_to_server` handed out and not yet finished.
+    enrolments: Vec<PendingEnrolment>,
+}
+
+/// How long the server keeps an enrolment token.
+const ENROLMENT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600);
+/// How many unfinished enrolments are remembered.
+const ENROLMENTS_KEPT: usize = 8;
+
+/// Who an enrolment token was issued to. Only the token's hash is kept.
+struct PendingEnrolment {
+    token_hash: [u8; 32],
+    url: String,
+    username: String,
+    issued: std::time::Instant,
+}
+
+impl Drop for PendingEnrolment {
+    fn drop(&mut self) {
+        self.token_hash.zeroize();
+        self.username.zeroize();
+    }
+}
+
+fn hash_token(token: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes()).into()
+}
+
+impl Accounts {
+    fn remember_enrolment(&mut self, token: &str, url: &str, username: &str) {
+        self.enrolments
+            .retain(|e| e.issued.elapsed() < ENROLMENT_LIFETIME);
+        while self.enrolments.len() >= ENROLMENTS_KEPT {
+            self.enrolments.remove(0);
+        }
+        self.enrolments.push(PendingEnrolment {
+            token_hash: hash_token(token),
+            url: url.to_owned(),
+            username: username.to_owned(),
+            issued: std::time::Instant::now(),
+        });
+    }
+
+    /// The username the token was issued to, if this registry issued it for
+    /// `url` and it's still fresh. The entry stays: a wrong code or a network
+    /// failure leaves the server's token usable, so call `forget_enrolment`
+    /// once the token is spent.
+    fn find_enrolment(&mut self, token: &str, url: &str) -> Option<String> {
+        self.enrolments
+            .retain(|e| e.issued.elapsed() < ENROLMENT_LIFETIME);
+        let hash = hash_token(token);
+        self.enrolments
+            .iter()
+            .find(|e| e.token_hash == hash && e.url == url)
+            .map(|e| e.username.clone())
+    }
+
+    /// Drops the remembered enrolment (spent or expired on the server).
+    fn forget_enrolment(&mut self, token: &str, url: &str) {
+        let hash = hash_token(token);
+        self.enrolments
+            .retain(|e| !(e.token_hash == hash && e.url == url));
+    }
 }
 
 impl Accounts {
@@ -1514,74 +1786,22 @@ impl Accounts {
 }
 
 impl VaultRegistry {
-    fn account_from(
+    /// Everything after the server accepted a sign-in: the account record,
+    /// the new session, the old session's revocation, the sync driver.
+    fn finish_sign_in(
         self: &Arc<Self>,
-        accounts: &mut Accounts,
-        record: AccountRecord,
-    ) -> Result<Arc<ServerAccount>, HaloError> {
-        if let Some(a) = accounts.map.get(&record.account_id) {
-            return Ok(a.clone());
-        }
-        let account = ServerAccount::new(self, record.clone(), self.server_timing())?;
-        accounts.map.insert(record.account_id, account.clone());
-        Ok(account)
-    }
-}
-
-#[uniffi::export]
-impl VaultRegistry {
-    /// Every server account in `servers.json` (signed in or not).
-    pub fn server_accounts(self: Arc<Self>) -> Result<Vec<Arc<ServerAccount>>, HaloError> {
-        let records = read_accounts(self.root())?;
-        let mut accounts = self.accounts()?;
-        records
-            .into_iter()
-            .map(|r| self.account_from(&mut accounts, r))
-            .collect()
-    }
-
-    pub fn server_account(
-        self: Arc<Self>,
-        account_id: String,
-    ) -> Result<Arc<ServerAccount>, HaloError> {
-        let record = read_accounts(self.root())?
-            .into_iter()
-            .find(|r| r.account_id == account_id)
-            .ok_or_else(HaloError::not_found)?;
-        let mut accounts = self.accounts()?;
-        self.account_from(&mut accounts, record)
-    }
-
-    /// Signs in (registering this device) and starts syncing the account's
-    /// vaults on this device. Signing in again to the same server and user
-    /// (after `SignedOut`) reuses the account and its vaults; a device still
-    /// signed in there is revoked on the server first. Another user on
-    /// a server that already has an account is refused: sign that one out
-    /// and remove it first.
-    pub fn sign_in_to_server(
-        self: Arc<Self>,
-        request: ServerSignIn,
+        api: ApiClient,
+        url: &ServerUrl,
+        username: &str,
+        resp: SignInResponse,
     ) -> Result<ServerSignedIn, HaloError> {
-        let url = ServerUrl::parse(&request.url).map_err(|e| HaloError::invalid(&e.to_string()))?;
-        let api = ApiClient::new(url.clone());
-        let mut wire = SignInRequest {
-            username: request.username.trim().to_owned(),
-            password: request.password,
-            totp: request.totp.trim().to_owned(),
-            device: DeviceInfo {
-                name: request.device_name,
-                platform: request.platform,
-            },
-        };
-        let result = block_on(api.sign_in(&wire))?;
-        wire.password.zeroize();
-        let resp = result.map_err(|e| from_client(e, url.host()))?;
         let record = AccountRecord {
             account_id: resp.user_id.to_string(),
             url: url.to_string(),
-            username: wire.username.clone(),
+            username: username.to_owned(),
             user_id: resp.user_id,
             device_id: resp.device_id,
+            source: resp.source.into(),
         };
         let existing = read_accounts(self.root())?;
         if let Some(other) = existing
@@ -1628,6 +1848,148 @@ impl VaultRegistry {
             refresh_token: resp.refresh.clone(),
             has_key_pair: resp.has_keypair,
         })
+    }
+
+    fn account_from(
+        self: &Arc<Self>,
+        accounts: &mut Accounts,
+        record: AccountRecord,
+    ) -> Result<Arc<ServerAccount>, HaloError> {
+        if let Some(a) = accounts.map.get(&record.account_id) {
+            return Ok(a.clone());
+        }
+        let account = ServerAccount::new(self, record.clone(), self.server_timing())?;
+        accounts.map.insert(record.account_id, account.clone());
+        Ok(account)
+    }
+}
+
+#[uniffi::export]
+impl VaultRegistry {
+    /// Every server account in `servers.json` (signed in or not).
+    pub fn server_accounts(self: Arc<Self>) -> Result<Vec<Arc<ServerAccount>>, HaloError> {
+        let records = read_accounts(self.root())?;
+        let mut accounts = self.accounts()?;
+        records
+            .into_iter()
+            .map(|r| self.account_from(&mut accounts, r))
+            .collect()
+    }
+
+    pub fn server_account(
+        self: Arc<Self>,
+        account_id: String,
+    ) -> Result<Arc<ServerAccount>, HaloError> {
+        let record = read_accounts(self.root())?
+            .into_iter()
+            .find(|r| r.account_id == account_id)
+            .ok_or_else(HaloError::not_found)?;
+        let mut accounts = self.accounts()?;
+        self.account_from(&mut accounts, record)
+    }
+
+    /// Signs in (registering this device) and starts syncing the account's
+    /// vaults on this device. Signing in again to the same server and user
+    /// (after `SignedOut`) reuses the account and its vaults; a device still
+    /// signed in there is revoked on the server first. Another user on
+    /// a server that already has an account is refused: sign that one out
+    /// and remove it first.
+    ///
+    /// Without a code, an account that needs one answers `TotpRequired`; a
+    /// directory account that hasn't set up an authenticator answers
+    /// `TotpEnrolment` (finish with `enrol_totp_on_server`). Nothing is
+    /// stored until the sign-in succeeds.
+    pub fn sign_in_to_server(
+        self: Arc<Self>,
+        request: ServerSignIn,
+    ) -> Result<ServerSignInOutcome, HaloError> {
+        let url = ServerUrl::parse(&request.url).map_err(|e| HaloError::invalid(&e.to_string()))?;
+        let api = ApiClient::new(url.clone());
+        let mut wire = SignInRequest {
+            username: request.username.trim().to_owned(),
+            password: request.password,
+            totp: request.totp.trim().to_owned(),
+            device: DeviceInfo {
+                name: request.device_name,
+                platform: request.platform,
+            },
+        };
+        let result = block_on(api.sign_in_answer(&wire))?;
+        wire.password.zeroize();
+        match result.map_err(|e| from_client(e, url.host()))? {
+            SignInAnswer::SignedIn(resp) => {
+                let signed_in = self.finish_sign_in(api, &url, &wire.username, resp)?;
+                Ok(ServerSignInOutcome::SignedIn { signed_in })
+            }
+            SignInAnswer::TotpRequired => Ok(ServerSignInOutcome::TotpRequired),
+            SignInAnswer::TotpEnrolment(info) => {
+                self.accounts()?
+                    .remember_enrolment(&info.token, &url.to_string(), &wire.username);
+                Ok(ServerSignInOutcome::TotpEnrolment {
+                    info: TotpEnrolmentInfo {
+                        token: info.token,
+                        secret_base32: info.secret_base32,
+                        otpauth_uri: info.otpauth_uri,
+                    },
+                })
+            }
+        }
+    }
+
+    /// Confirms a directory account's first authenticator code and signs in
+    /// (registering this device), exactly as `sign_in_to_server` does when it
+    /// signs in. An expired or used token is `signInFailed`: sign in again.
+    pub fn enrol_totp_on_server(
+        self: Arc<Self>,
+        request: ServerTotpEnrolment,
+    ) -> Result<ServerSignedIn, HaloError> {
+        let url = ServerUrl::parse(&request.url).map_err(|e| HaloError::invalid(&e.to_string()))?;
+        // Only a token this registry issued for this server is sent: the
+        // reply names no user, so the username comes from that sign-in. The
+        // entry is kept until the server says the token is spent: a wrong
+        // code or a network failure leaves it usable.
+        let url_text = url.to_string();
+        let username = self.accounts()?.find_enrolment(&request.token, &url_text);
+        let mut request = request;
+        let Some(username) = username else {
+            request.token.zeroize();
+            request.totp.zeroize();
+            return Err(enrolment_expired());
+        };
+        let api = ApiClient::new(url.clone());
+        let mut wire = EnrolTotpRequest {
+            enrolment_token: std::mem::take(&mut request.token),
+            totp: request.totp.trim().to_owned(),
+            device: DeviceInfo {
+                name: request.device_name,
+                platform: request.platform,
+            },
+        };
+        request.totp.zeroize();
+        let result = block_on(api.enrol_totp(&wire));
+        let keep = match &result {
+            Err(_) => true,
+            Ok(Ok(_)) => false,
+            Ok(Err(e)) => enrolment_survives(e),
+        };
+        // Forget before zeroizing (it hashes the token), and zeroize even if
+        // the account list can't be read.
+        let forgotten = if keep {
+            Ok(())
+        } else {
+            self.accounts()
+                .map(|mut accounts| accounts.forget_enrolment(&wire.enrolment_token, &url_text))
+        };
+        wire.enrolment_token.zeroize();
+        wire.totp.zeroize();
+        forgotten?;
+        let resp = result?.map_err(|e| match e {
+            ClientError::Api { ref error, .. } if error.code == ErrorCode::InvalidCredentials => {
+                wrong_enrolment_code()
+            }
+            e => from_client(e, url.host()),
+        })?;
+        self.finish_sign_in(api, &url, &username, resp)
     }
 
     /// Forgets an account that no vault uses any more. A signed-in device is
@@ -1981,7 +2343,12 @@ mod tests {
         // Signing in again (new password) reuses the account and its vault.
         let mut form = h.sign_in_form("Mac");
         form.password = "password-2".into();
-        let again = mac.registry.clone().sign_in_to_server(form).unwrap();
+        let again = mac
+            .registry
+            .clone()
+            .sign_in_to_server(form)
+            .unwrap()
+            .signed_in();
         assert!(Arc::ptr_eq(&again.account, &a));
         assert!(again.has_key_pair);
         a.unlock_key_pair("pw".into()).unwrap();
@@ -2031,7 +2398,8 @@ mod tests {
                 device_name: "Mac".into(),
                 platform: "test".into(),
             })
-            .unwrap();
+            .unwrap()
+            .signed_in();
         let a = signed.account;
         a.set_listener(Some(mac.listener.clone()));
         a.setup_key_pair("pw".into()).unwrap();

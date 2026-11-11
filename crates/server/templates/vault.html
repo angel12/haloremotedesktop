@@ -27,7 +27,7 @@
 <tbody>
 {% for member in members %}
 <tr id="member-{{ member.user_id }}">
-<td>{{ member.username }}</td>
+<td>{{ member.username }}{% if !member.via.is_empty() %}<br><span class="muted">via {{ member.via }}</span>{% endif %}</td>
 <td>{{ member.role }}</td>
 <td>{{ member.scope }}</td>
 <td>{{ member.added }}</td>
@@ -45,6 +45,28 @@
 {% endfor %}
 </tbody>
 </table>
+{% endif %}
+</section>
+<section>
+<h2>Group rules</h2>
+{% if rules.is_empty() %}
+<p class="muted">No group rules.</p>
+{% else %}
+<table>
+<thead><tr><th>Group</th><th>Role</th><th>Scope</th><th>Matching users</th><th>Members via the rule</th></tr></thead>
+<tbody>
+{% for rule in rules %}
+<tr id="rule-{{ rule.rule_id }}">
+<td>{{ rule.group_name }}<br><code>{{ rule.group_dn }}</code></td>
+<td>{{ rule.role }}</td>
+<td>{{ rule.scope }}</td>
+<td>{{ rule.matching_users }}</td>
+<td>{% if rule.admin_removed %}<span class="muted">Removed by an admin, waiting for a Manager</span>{% else %}{{ rule.members }}{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<p class="muted"><a href="/admin/rules">All group rules</a></p>
 {% endif %}
 </section>
 {% endblock %}

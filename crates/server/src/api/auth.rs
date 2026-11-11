@@ -4,17 +4,20 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use halo_server_api::{
-    ChangePasswordRequest, DeviceRename, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate,
-    RefreshRequest, RefreshResponse, SignInRequest, SignInResponse,
+    AccountSource, ApiError, ChangePasswordRequest, DeviceInfo, DeviceRename, EnrolTotpRequest,
+    EnrolmentInfo, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate, RefreshRequest,
+    RefreshResponse, SignInRequest, SignInResponse,
 };
 use halo_server_auth::{
-    check_password_strength, hash_token, invite_is_usable, new_token, AuthError, SIGN_IN_BACKOFF,
+    check_password_strength, hash_token, invite_is_usable, new_token, otpauth_uri, AuthError,
+    TotpSecret, SIGN_IN_BACKOFF,
 };
 use rusqlite::{Connection, TransactionBehavior};
 use uuid::Uuid;
 
 use super::extract::{ApiJson, Authed, ClientIp};
 use super::Failure;
+use crate::directory_check::{self, CheckError};
 use crate::signin::{self, SignInCheck};
 use crate::store::{self, ServerSettings, StoredKeyPair};
 use crate::{AppState, StoreError};
@@ -71,19 +74,48 @@ fn check_failure(check: SignInCheck) -> Result<Box<store::UserSecrets>, Failure>
             ErrorCode::UserDisabled,
             "this account is disabled",
         )),
+        SignInCheck::TotpRequired => Err(Failure::new(
+            ErrorCode::TotpRequired,
+            "enter the code from your authenticator",
+        )),
+        SignInCheck::TotpEnrolment {
+            token,
+            secret,
+            username,
+        } => {
+            let secret = TotpSecret::from_bytes(secret).map_err(|_| Failure::internal())?;
+            Err(Failure(ApiError {
+                enrolment: Some(Box::new(EnrolmentInfo {
+                    token,
+                    secret_base32: secret.to_base32(),
+                    otpauth_uri: otpauth_uri("Halo", &username, &secret),
+                })),
+                ..ApiError::new(
+                    ErrorCode::TotpEnrolmentRequired,
+                    "set up an authenticator to finish signing in",
+                )
+            }))
+        }
+        SignInCheck::DirectoryUnavailable => Err(Failure::retry_after(
+            ErrorCode::DirectoryUnavailable,
+            "can't reach the directory; try again later",
+            DIRECTORY_RETRY_SECS,
+        )),
     }
 }
 
-/// `POST /auth/signin`.
-pub async fn signin(
-    State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    ApiJson(req): ApiJson<SignInRequest>,
-) -> Result<Json<SignInResponse>, Failure> {
-    let check = signin::check_sign_in(&state, ip, &req.username, &req.password, &req.totp).await?;
-    let user = check_failure(check)?.user;
+/// The `retry_after` of a `directory_unavailable` answer.
+pub(crate) const DIRECTORY_RETRY_SECS: u64 = 60;
+
+/// Creates the device and its tokens for a signed-in user.
+async fn start_device(
+    state: &AppState,
+    user: store::User,
+    device: DeviceInfo,
+    ip: std::net::IpAddr,
+) -> Result<SignInResponse, Failure> {
     let now = state.now();
-    let response = state
+    state
         .db()
         .run(move |conn| -> Result<SignInResponse, Failure> {
             let tx = immediate(conn)?;
@@ -92,8 +124,8 @@ pub async fn signin(
             let device = store::create_device(
                 &tx,
                 user.id,
-                &clip(&req.device.name, MAX_DEVICE_NAME, "Unnamed device"),
-                &clip(&req.device.platform, MAX_PLATFORM, "unknown"),
+                &clip(&device.name, MAX_DEVICE_NAME, "Unnamed device"),
+                &clip(&device.platform, MAX_PLATFORM, "unknown"),
                 &refresh.hash,
                 Some(&ip.to_string()),
                 now,
@@ -110,10 +142,54 @@ pub async fn signin(
                 expires_at,
                 settings: settings.to_api(),
                 has_keypair,
+                source: user.source,
             })
         })
-        .await?;
-    Ok(Json(response))
+        .await
+}
+
+/// `POST /auth/signin`.
+pub async fn signin(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    ApiJson(req): ApiJson<SignInRequest>,
+) -> Result<Json<SignInResponse>, Failure> {
+    let check =
+        signin::check_sign_in(&state, ip, &req.username, &req.password, &req.totp, false).await?;
+    let user = check_failure(check)?.user;
+    Ok(Json(start_device(&state, user, req.device, ip).await?))
+}
+
+/// `POST /auth/signin/enrol`: finishes a directory user's first TOTP
+/// enrolment (the token from `totp_enrolment_required`) and signs the
+/// device in. Throttled by `ip:`.
+pub async fn enrol(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    ApiJson(req): ApiJson<EnrolTotpRequest>,
+) -> Result<Json<SignInResponse>, Failure> {
+    let (key, now) = (signin::ip_key(ip), state.now());
+    if let Err(retry_after) = state
+        .db()
+        .run(move |conn| signin::check_key(conn, &key, SIGN_IN_BACKOFF, now))
+        .await?
+    {
+        return Err(Failure::retry_after(
+            ErrorCode::Throttled,
+            "too many failed sign-ins; try again later",
+            retry_after,
+        ));
+    }
+    let check = signin::complete_enrolment(&state, ip, &req.enrolment_token, &req.totp, false)
+        .await?
+        .ok_or_else(|| {
+            Failure::new(
+                ErrorCode::EnrolmentExpired,
+                "this enrolment expired or was used; sign in again",
+            )
+        })?;
+    let user = check_failure(check)?.user;
+    Ok(Json(start_device(&state, user, req.device, ip).await?))
 }
 
 /// `POST /auth/refresh`: rotates the refresh token and issues an access token.
@@ -122,8 +198,9 @@ pub async fn refresh(
     ClientIp(ip): ClientIp,
     ApiJson(req): ApiJson<RefreshRequest>,
 ) -> Result<Json<RefreshResponse>, Failure> {
-    let now = state.now();
     let presented = hash_token(&req.refresh);
+    recheck_directory(&state, &presented).await?;
+    let now = state.now();
     let (outcome, revoked) = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
@@ -137,6 +214,140 @@ pub async fn refresh(
         state.device_signed_out(device, halo_server_api::SignOutReason::Revoked);
     }
     outcome.map(Json)
+}
+
+/// What a refresh needs to know before deciding whether to ask the
+/// directory.
+struct RecheckPeek {
+    device: Uuid,
+    user: Uuid,
+    checked_at: Option<i64>,
+    recheck_secs: i64,
+    /// The stored LDAP settings say the source is on.
+    ldap_enabled: bool,
+}
+
+/// Reads (no transaction kept) the live device a refresh token belongs to
+/// (current or retired) and, for an enabled directory user, when they were
+/// last checked. `None`: nothing to re-check (the refresh decision itself
+/// handles unknown tokens, revoked devices and disabled accounts).
+fn peek_recheck(
+    conn: &Connection,
+    presented: &halo_server_auth::TokenHash,
+) -> Result<Option<RecheckPeek>, StoreError> {
+    let device = match store::device_by_refresh(conn, presented)? {
+        Some(device) => device,
+        None => match store::device_by_retired_refresh(conn, presented)? {
+            Some(id) => match store::get_device(conn, id)? {
+                Some(device) => device,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
+        },
+    };
+    if device.revoked_at.is_some() {
+        return Ok(None);
+    }
+    let Some(user) = store::get_user(conn, device.user_id)? else {
+        return Ok(None);
+    };
+    if user.disabled || user.source != AccountSource::Ldap {
+        return Ok(None);
+    }
+    let Some(link) = store::directory_link(conn, user.id)? else {
+        return Ok(None);
+    };
+    Ok(Some(RecheckPeek {
+        device: device.id,
+        user: user.id,
+        checked_at: link.checked_at,
+        recheck_secs: store::get_settings(conn)?.access_ttl_secs,
+        ldap_enabled: store::get_ldap_settings(conn)?.is_some_and(|s| s.enabled),
+    }))
+}
+
+/// Directory users are checked again when their devices renew, at most once
+/// per access-token lifetime (spec §4.1). Runs before the refresh decision
+/// and outside any transaction. A directory that can't answer is a 503 that
+/// leaves the device and its refresh token untouched.
+async fn recheck_directory(
+    state: &AppState,
+    presented: &halo_server_auth::TokenHash,
+) -> Result<(), Failure> {
+    let peeked = {
+        let presented = *presented;
+        state
+            .db()
+            .run(move |conn| peek_recheck(conn, &presented))
+            .await?
+    };
+    let Some(peek) = peeked else {
+        return Ok(());
+    };
+    let unavailable = || {
+        Failure::retry_after(
+            ErrorCode::DirectoryUnavailable,
+            "can't reach the directory; try again later",
+            DIRECTORY_RETRY_SECS,
+        )
+    };
+    // Off in the stored settings: sign the device out. Enabled but without
+    // a usable handle (unusable settings, or between a save and the
+    // rebuild) is an outage, not a switch-off: the device stays.
+    let off_or_unavailable = |enabled: bool| async move {
+        if enabled {
+            return unavailable();
+        }
+        let now = state.now();
+        let device = peek.device;
+        match state
+            .db()
+            .run(move |conn| store::revoke_device(conn, device, now))
+            .await
+        {
+            Ok(_) => {
+                state.device_signed_out(device, halo_server_api::SignOutReason::Revoked);
+                Failure::new(
+                    ErrorCode::DirectoryDisabled,
+                    "the directory sign-in was turned off; sign in again",
+                )
+            }
+            Err(err) => Failure::from(err),
+        }
+    };
+    if state.directory().is_none() {
+        return Err(off_or_unavailable(peek.ldap_enabled).await);
+    }
+    let now = state.now();
+    let fresh = peek
+        .checked_at
+        .is_some_and(|at| (0..=peek.recheck_secs).contains(&(now - at)));
+    if fresh {
+        return Ok(());
+    }
+    match directory_check::check_user(state, peek.user).await {
+        // Disabled by this very check: its devices are revoked already, so
+        // say why rather than "device revoked".
+        Ok(effect) if effect.disabled_now => Err(Failure::new(
+            ErrorCode::UserDisabled,
+            "this account is disabled",
+        )),
+        Ok(_) | Err(CheckError::NotDirectoryUser) => Ok(()),
+        Err(CheckError::NoDirectory) => {
+            // The handle vanished meanwhile: decide by the stored flag.
+            let enabled = state
+                .db()
+                .run(|conn| store::get_ldap_settings(conn))
+                .await?
+                .is_some_and(|s| s.enabled);
+            Err(off_or_unavailable(enabled).await)
+        }
+        Err(CheckError::Directory(err)) => {
+            tracing::warn!("directory re-check at refresh failed: {err}");
+            Err(unavailable())
+        }
+        Err(CheckError::Store(err)) => Err(err.into()),
+    }
 }
 
 type RefreshOutcome = (Result<RefreshResponse, Failure>, Option<Uuid>);
@@ -232,6 +443,7 @@ fn refresh_in(
             access,
             expires_at,
             settings: settings.to_api(),
+            source: user.source,
         }),
         None,
     ))
@@ -324,13 +536,20 @@ pub async fn change_password(
         }
         Err(_) => return Err(Failure::bad_request("password is too long")),
     }
-    let username = state
+    let account = state
         .db()
         .run(move |conn| store::get_user(conn, auth.user_id))
         .await?
-        .ok_or_else(Failure::unauthorized)?
-        .username;
-    let check = signin::check_sign_in(&state, ip, &username, &req.current, &req.totp).await?;
+        .ok_or_else(Failure::unauthorized)?;
+    if account.source == AccountSource::Ldap {
+        return Err(Failure::new(
+            ErrorCode::PasswordManagedByDirectory,
+            "this account's password is managed by the directory",
+        ));
+    }
+    let username = account.username;
+    let check =
+        signin::check_sign_in(&state, ip, &username, &req.current, &req.totp, false).await?;
     check_failure(check)?;
     // Hash with no database connection held.
     let hash = state
@@ -407,18 +626,25 @@ pub async fn put_keypair(
         wrapped_by_recovery: pair.wrapped_by_recovery.into_bytes(),
         updated_at: now,
     };
-    let inserted = state
+    let (inserted, rules) = state
         .db()
-        .run(move |conn| -> Result<bool, StoreError> {
+        .run(move |conn| -> Result<_, StoreError> {
             let tx = immediate(conn)?;
             let inserted = store::insert_key_pair(&tx, auth.user_id, &stored, now)?;
+            let mut rules = crate::rules::SyncRulesEffect::default();
             if inserted {
                 store::set_passphrase_at(&tx, auth.device_id, now)?;
+                // A directory user with a key pair can now get pending grants.
+                // Only a user in some directory group can be affected.
+                if !store::user_groups(&tx, auth.user_id)?.is_empty() {
+                    rules = crate::rules::recompute_all(&tx, now)?;
+                }
             }
             tx.commit()?;
-            Ok(inserted)
+            Ok((inserted, rules))
         })
         .await?;
+    rules.announce(&state);
     if inserted {
         Ok(StatusCode::CREATED)
     } else {

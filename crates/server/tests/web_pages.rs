@@ -204,6 +204,7 @@ async fn session_settings_are_validated_and_saved() {
             access_ttl_secs: 600,
             idle_limit_days: None,
             passphrase_every_days: Some(14),
+            ..ServerSettings::default()
         }
     );
     // The next token issued follows the new interval.

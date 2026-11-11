@@ -107,3 +107,137 @@ pub struct MemberCks {
     /// Their new credential-key commitments, strictly ascending by id.
     pub ck_commits: Vec<CkCommitment>,
 }
+
+/// Longest allowed [`Rule::group_dn`], in bytes of UTF-8.
+pub const MAX_GROUP_DN_LEN: usize = 1024;
+/// Longest allowed [`Rule::group_name`], in bytes of UTF-8.
+pub const MAX_GROUP_NAME_LEN: usize = 256;
+
+/// A group rule's grant: members of the directory group get `role` and
+/// `scope` in the vault. The role is Viewer or Editor (replay refuses a
+/// Manager rule). A `Selected` scope names credential ids only; the `add` or
+/// `change` that fulfils the rule carries the key commitments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Rule {
+    /// The rule's id; never reused in one log, even after removal.
+    pub id: Uuid,
+    /// The directory group's DN: non-empty, at most [`MAX_GROUP_DN_LEN`] bytes.
+    pub group_dn: String,
+    /// The group's display name, at most [`MAX_GROUP_NAME_LEN`] bytes.
+    /// Display only.
+    pub group_name: String,
+    /// The role granted.
+    pub role: Role,
+    /// The scope granted; a `Selected` scope's ids are strictly ascending.
+    pub scope: Scope,
+}
+
+/// The strongest result of several rules (spec §5.3): the highest role, and
+/// the widest scope: All over Selected (the sorted union of the rules'
+/// ids) over None. `None` when there are no rules.
+pub fn rule_result<'a>(rules: impl IntoIterator<Item = &'a Rule>) -> Option<(Role, Scope)> {
+    let mut role: Option<Role> = None;
+    let mut all = false;
+    let mut union: Option<std::collections::BTreeSet<Uuid>> = None;
+    for rule in rules {
+        role = Some(role.map_or(rule.role, |r| r.max(rule.role)));
+        match &rule.scope {
+            Scope::All => all = true,
+            Scope::None => {}
+            Scope::Selected(ids) => union.get_or_insert_with(Default::default).extend(ids),
+        }
+    }
+    let role = role?;
+    let scope = if all {
+        Scope::All
+    } else if let Some(ids) = union {
+        Scope::Selected(ids.into_iter().collect())
+    } else {
+        Scope::None
+    };
+    Some((role, scope))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u8) -> Uuid {
+        Uuid::from_bytes([n; 16])
+    }
+
+    fn rule(n: u8, role: Role, scope: Scope) -> Rule {
+        Rule {
+            id: id(n),
+            group_dn: format!("cn=g{n}"),
+            group_name: String::new(),
+            role,
+            scope,
+        }
+    }
+
+    fn sel(ids: &[u8]) -> Scope {
+        Scope::Selected(ids.iter().map(|&n| id(n)).collect())
+    }
+
+    #[test]
+    fn no_rules_no_result() {
+        assert_eq!(rule_result(&[]), None);
+    }
+
+    #[test]
+    fn one_rule_is_its_own_result() {
+        let r = rule(1, Role::Viewer, sel(&[3]));
+        assert_eq!(rule_result([&r]), Some((Role::Viewer, sel(&[3]))));
+    }
+
+    #[test]
+    fn editor_beats_viewer() {
+        let rules = [
+            rule(1, Role::Viewer, Scope::None),
+            rule(2, Role::Editor, Scope::None),
+        ];
+        assert_eq!(&rule_result(&rules), &Some((Role::Editor, Scope::None)));
+    }
+
+    #[test]
+    fn all_beats_selected_beats_none() {
+        let a = rule(1, Role::Viewer, Scope::All);
+        let s = rule(2, Role::Viewer, sel(&[1]));
+        let n = rule(3, Role::Viewer, Scope::None);
+        assert_eq!(rule_result([&n, &s, &a]).unwrap().1, Scope::All);
+        assert_eq!(rule_result([&n, &s]).unwrap().1, sel(&[1]));
+        assert_eq!(rule_result([&n]).unwrap().1, Scope::None);
+        assert_eq!(rule_result([&n, &n]).unwrap().1, Scope::None);
+    }
+
+    #[test]
+    fn selected_unions_sorted_and_deduplicated() {
+        let rules = [
+            rule(1, Role::Viewer, sel(&[5, 9])),
+            rule(2, Role::Viewer, sel(&[2, 5])),
+        ];
+        assert_eq!(rule_result(&rules).unwrap().1, sel(&[2, 5, 9]));
+    }
+
+    #[test]
+    fn empty_selected_beats_none() {
+        let rules = [
+            rule(1, Role::Viewer, Scope::None),
+            rule(2, Role::Viewer, sel(&[])),
+        ];
+        assert_eq!(rule_result(&rules).unwrap().1, sel(&[]));
+    }
+
+    #[test]
+    fn order_does_not_matter() {
+        let rules = [
+            rule(1, Role::Editor, sel(&[7])),
+            rule(2, Role::Viewer, sel(&[1])),
+            rule(3, Role::Viewer, Scope::None),
+        ];
+        let mut rev = rules.clone();
+        rev.reverse();
+        assert_eq!(rule_result(&rules), rule_result(&rev));
+    }
+}
