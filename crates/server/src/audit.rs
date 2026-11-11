@@ -359,6 +359,9 @@ pub mod recovery {
     pub const RECOVERY_HOLDER_CONFIRMED: &str = "recovery.holder_confirmed";
     /// A holder was removed.
     pub const RECOVERY_HOLDER_REMOVED: &str = "recovery.holder_removed";
+    /// An access token proved the recovery key by answering a break-glass
+    /// challenge (`key_id`); its holder actions follow as actor `recovery`.
+    pub const RECOVERY_BREAK_GLASS_USED: &str = "recovery.break_glass_used";
     /// A user asked to be recovered.
     pub const RECOVERY_REQUEST_CREATED: &str = "recovery.request_created";
     /// A recovery request was cancelled.

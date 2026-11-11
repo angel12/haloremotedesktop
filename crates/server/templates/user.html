@@ -61,10 +61,8 @@
 <section id="recovery">
 <h2>Recovery admin</h2>
 <p class="muted">Recovery admins hold the server&#39;s recovery key in their Halo app and approve recovery requests. See <a href="/admin/settings/recovery">Recovery</a>.</p>
-{% if is_self %}
-<p class="muted">This is your own account; ask another admin to change it.</p>
-{% elif recovery_badge.is_some() %}
-<form method="post" action="/admin/users/{{ id }}/remove-recovery-admin" data-confirm="Remove {{ username }} as a Recovery admin? Their copy of the recovery key is deleted from the server."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Remove Recovery admin</button></form>
+{% if recovery_badge.is_some() %}
+<form method="post" action="/admin/users/{{ id }}/remove-recovery-admin" data-confirm="Remove {{ username }} as a Recovery admin? Their copy of the recovery key is deleted from the server.{% if last_holder %} Only the break-glass code will remain.{% endif %}"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Remove Recovery admin</button></form>
 {% elif fingerprint.is_some() %}
 <form method="post" action="/admin/users/{{ id }}/make-recovery-admin" data-confirm="Make {{ username }} a Recovery admin? A Recovery admin shares the recovery key with them in their Halo app."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Make Recovery admin</button></form>
 {% else %}

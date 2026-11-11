@@ -334,22 +334,24 @@ pub fn insert_challenge(
     Ok(())
 }
 
-/// Uses up the challenge `nonce`: true if it was issued to `device` and
-/// hasn't expired. Deleted either way, so each nonce is answered once.
+/// Uses up `device`'s challenge `nonce`: true if it exists and hasn't
+/// expired. Deleted either way, so each nonce is answered once; another
+/// device's nonce is left alone.
 pub fn take_challenge(
     conn: &Connection,
     nonce: &[u8],
     device: Uuid,
     now: i64,
 ) -> Result<bool, StoreError> {
-    let found: Option<(Uuid, i64)> = conn
+    let expires_at: Option<i64> = conn
         .query_row(
-            "DELETE FROM recovery_challenges WHERE nonce = ?1 RETURNING device_id, expires_at",
-            [nonce],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "DELETE FROM recovery_challenges WHERE nonce = ?1 AND device_id = ?2
+             RETURNING expires_at",
+            params![nonce, device],
+            |row| row.get(0),
         )
         .optional()?;
-    Ok(found.is_some_and(|(owner, expires_at)| owner == device && expires_at > now))
+    Ok(expires_at.is_some_and(|expires_at| expires_at > now))
 }
 
 /// When the access token with this hash expires, if it exists.
@@ -483,6 +485,8 @@ mod tests {
         insert_challenge(&conn, &[2; 32], mac, 100, 0).unwrap();
         insert_challenge(&conn, &[3; 32], mac, 100, 0).unwrap();
         assert!(!take_challenge(&conn, &[1; 32], phone, 10).unwrap());
+        // The other device's try left the nonce to its owner.
+        assert!(take_challenge(&conn, &[1; 32], mac, 10).unwrap());
         assert!(!take_challenge(&conn, &[1; 32], mac, 10).unwrap());
         assert!(take_challenge(&conn, &[2; 32], mac, 10).unwrap());
         assert!(!take_challenge(&conn, &[3; 32], mac, 100).unwrap());

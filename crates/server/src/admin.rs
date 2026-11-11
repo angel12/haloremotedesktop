@@ -241,6 +241,9 @@ pub struct UserDetail {
     pub fingerprint: Option<String>,
     /// Recovery admin flag and holder state; `None` when not flagged.
     pub recovery: Option<HolderState>,
+    /// The only confirmed holder: removing or deleting them leaves only the
+    /// break-glass code (spec §3.2).
+    pub last_holder: bool,
 }
 
 /// What a setup token is for.
@@ -1204,12 +1207,20 @@ pub async fn user_detail(state: &AppState, user_id: Uuid) -> Result<UserDetail, 
                 UserPublicKeys::from_slices(&pair.public_x25519, &pair.public_ed25519).ok()
             })
             .map(|keys| fingerprint(&keys).display());
-        let recovery = recovery_store::holder_state(conn, user_id)?;
+        let holders = recovery_store::holders(conn)?;
+        let confirmed = |h: &&recovery_store::HolderRow| h.state == HolderState::Confirmed;
+        let recovery = holders
+            .iter()
+            .find(|h| h.user_id == user_id)
+            .map(|h| h.state);
+        let last_holder = recovery == Some(HolderState::Confirmed)
+            && holders.iter().filter(confirmed).count() == 1;
         Ok(UserDetail {
             user,
             vaults,
             fingerprint,
             recovery,
+            last_holder,
         })
     })
     .await

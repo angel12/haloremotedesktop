@@ -385,6 +385,7 @@ fn user_delete() {
             id: id(2),
             username: "bob".into(),
             solo_vaults: 1,
+            last_holder: false,
         },
     );
     assert_snapshot(
@@ -394,6 +395,17 @@ fn user_delete() {
             id: id(1),
             username: "ada".into(),
             solo_vaults: 0,
+            last_holder: false,
+        },
+    );
+    assert_snapshot(
+        "user_delete_last_holder",
+        &DeletePage {
+            nav: nav("users"),
+            id: id(1),
+            username: "ada".into(),
+            solo_vaults: 0,
+            last_holder: true,
         },
     );
 }
@@ -656,6 +668,7 @@ fn user() {
         vaults,
         fingerprint: fingerprint.map(str::to_string),
         recovery_badge: None,
+        last_holder: false,
     };
     assert_snapshot(
         "user",
@@ -676,14 +689,20 @@ fn user() {
         ),
     );
     assert_snapshot("user_no_keys", &page(None, Vec::new()));
-    for (name, badge) in [
-        ("user_recovery_admin", "Recovery admin"),
-        ("user_recovery_admin_waiting", "Recovery admin (waiting)"),
+    for (name, badge, last_holder) in [
+        ("user_recovery_admin", "Recovery admin", false),
+        ("user_recovery_admin_last_holder", "Recovery admin", true),
+        (
+            "user_recovery_admin_waiting",
+            "Recovery admin (waiting)",
+            false,
+        ),
     ] {
         assert_snapshot(
             name,
             &UserPage {
                 recovery_badge: Some(badge),
+                last_holder,
                 ..page(Some("12345 67890 01234 56789 00042 99999"), Vec::new())
             },
         );
@@ -707,6 +726,7 @@ fn user() {
         vaults: Vec::new(),
         fingerprint: None,
         recovery_badge: None,
+        last_holder: false,
     };
     assert_snapshot("user_directory", &directory(false, false, false));
     assert_snapshot(

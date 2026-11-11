@@ -472,8 +472,8 @@ action_handler!(
 );
 
 /// `POST /admin/users/{id}/make-recovery-admin` (`on`) and
-/// `.../remove-recovery-admin`: never on oneself; making one needs a key
-/// pair. Back to the user page.
+/// `.../remove-recovery-admin`: making one needs a key pair. An admin may
+/// do either to themselves. Back to the user page.
 async fn recovery_admin(
     state: &AppState,
     flashes: &Flashes,
@@ -484,9 +484,6 @@ async fn recovery_admin(
 ) -> Response {
     let result = async {
         let id = user_id(id)?;
-        if id == auth.user.id {
-            return Ok(Flash::error(NOT_YOURSELF));
-        }
         let name = summary(state, id).await?.user.username;
         admin::change_recovery_admin(state, &auth.actor(ip), id, on).await?;
         Ok(Flash::notice(if on {
@@ -557,6 +554,9 @@ pub(crate) struct UserPage {
     pub fingerprint: Option<String>,
     /// "Recovery admin" or "Recovery admin (waiting)"; `None` when not one.
     pub recovery_badge: Option<&'static str>,
+    /// The only confirmed Recovery admin: removing them leaves only the
+    /// break-glass code.
+    pub last_holder: bool,
 }
 
 /// `GET /admin/users/{id}`: the user's vaults and roles and their key
@@ -606,6 +606,7 @@ pub async fn detail(
                     .collect(),
                 fingerprint: detail.fingerprint,
                 recovery_badge: recovery_badge(detail.recovery),
+                last_holder: detail.last_holder,
             },
         ),
         Err(err) => service_error_page(&err),
@@ -620,6 +621,9 @@ pub(crate) struct DeletePage {
     pub username: String,
     /// Vaults in which they are the only member.
     pub solo_vaults: u32,
+    /// The only confirmed Recovery admin: deleting them leaves only the
+    /// break-glass code.
+    pub last_holder: bool,
 }
 
 /// `GET /admin/users/{id}/delete`: asks for confirmation, and what to do
@@ -639,6 +643,10 @@ pub async fn confirm_delete(
             done(&state, &flashes, &auth, Ok(Flash::error(NOT_YOURSELF)))
         }
         Ok(summary) => {
+            let last_holder = match admin::user_detail(&state, summary.user.id).await {
+                Ok(detail) => detail.last_holder,
+                Err(err) => return done(&state, &flashes, &auth, Err(err)),
+            };
             let (nav, _) = Nav::with_flash(&state, &flashes, &auth, "users");
             render(
                 StatusCode::OK,
@@ -647,6 +655,7 @@ pub async fn confirm_delete(
                     id: summary.user.id,
                     username: summary.user.username,
                     solo_vaults: summary.solo_vaults,
+                    last_holder,
                 },
             )
         }

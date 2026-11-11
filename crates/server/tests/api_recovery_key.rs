@@ -443,6 +443,16 @@ async fn a_valid_successor_replaces_the_key_and_keeps_the_holders() {
     let replaced = rows(&server, "recovery.key_replaced").await;
     assert_eq!(replaced.len(), 2);
     assert_eq!(replaced[1].actor_id, Some(bob.id()));
+
+    // Going back to an earlier key is refused, though `third` signs it.
+    let back = successor_body(&third, &first, &third, &[&bob]);
+    expect_error(
+        bob.post("/recovery/successor", &back).await,
+        400,
+        ErrorCode::StatementInvalid,
+    )
+    .await;
+    assert_eq!(rows(&server, "recovery.key_replaced").await.len(), 2);
 }
 
 #[tokio::test]
@@ -561,6 +571,7 @@ async fn break_glass_proves_the_key_for_one_access_token() {
         ErrorCode::StatementInvalid,
     )
     .await;
+    assert!(rows(&server, "recovery.break_glass_used").await.is_empty());
 
     // Signed for another device: refused.
     let nonce = challenge(&cy).await;
@@ -591,6 +602,22 @@ async fn break_glass_proves_the_key_for_one_access_token() {
         )
         .await;
     assert_eq!(resp.status(), 204);
+    let used = rows(&server, "recovery.break_glass_used").await;
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].actor_kind, "user");
+    assert_eq!(used[0].actor_id, Some(cy.id()));
+    assert_eq!(used[0].actor_name.as_deref(), Some("cy"));
+    assert_eq!(used[0].ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(used[0].device_id, Some(cy.session.device_id));
+    let key_id: i64 = server
+        .state
+        .db()
+        .run(|conn| store::recovery::current_key(conn))
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    assert_eq!(used[0].details, format!(r#"{{"key_id":{key_id}}}"#));
     assert_eq!(holders(&cy).await.len(), 1);
     // Not the seed: a break-glass session has no copy.
     expect_error(

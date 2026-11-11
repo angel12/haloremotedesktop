@@ -621,13 +621,6 @@ pub fn set_recovery_admin(conn: &Connection, id: Uuid, on: bool) -> Result<bool,
     )? == 1)
 }
 
-/// Every user with the Recovery admin flag.
-pub fn recovery_admins(conn: &Connection) -> Result<Vec<Uuid>, StoreError> {
-    let mut stmt = conn.prepare("SELECT id FROM users WHERE recovery_admin = 1")?;
-    let rows = stmt.query_map([], |row| row.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
 /// Admins, optionally only those not disabled.
 pub fn count_admins(conn: &Connection, enabled_only: bool) -> Result<u32, StoreError> {
     let sql = if enabled_only {

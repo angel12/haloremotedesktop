@@ -284,8 +284,13 @@ pub async fn successor(
                     "the statement names other keys than the ones sent",
                 ));
             }
-            if new == access.key.public {
-                return Err(statement_invalid("the new key is the current key"));
+            if recovery_store::key_chain(&tx)?
+                .iter()
+                .any(|k| k.public == new)
+            {
+                return Err(statement_invalid(
+                    "the new key is the current key or an earlier one",
+                ));
             }
             for user in &keep {
                 if !store::is_recovery_admin(&tx, *user)?
@@ -501,10 +506,12 @@ fn proof_verifies(key: &PublicKeys, nonce: &[u8], device: Uuid, signature: &[u8]
 /// `POST /recovery/challenge/answer`: a valid signature by the current key
 /// over this device's unexpired challenge lets the calling access token use
 /// the holder endpoints until it expires. Each nonce is answered once,
-/// right or wrong; 400 `statement_invalid` otherwise.
+/// right or wrong; 400 `statement_invalid` otherwise. A right answer is
+/// recorded as `recovery.break_glass_used`.
 pub async fn answer(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     ApiJson(req): ApiJson<ChallengeAnswer>,
 ) -> Result<StatusCode, Failure> {
     let now = state.now();
@@ -526,6 +533,12 @@ pub async fn answer(
                 let expires_at = recovery_store::access_token_expiry(&tx, &auth.token_hash)?
                     .ok_or_else(Failure::unauthorized)?;
                 recovery_store::insert_proof(&tx, &auth.token_hash, key.id, expires_at, now)?;
+                let event = AuditEvent::new(
+                    user_actor(&tx, &auth, ip)?,
+                    audit::recovery::RECOVERY_BREAK_GLASS_USED,
+                )
+                .detail("key_id", key.id);
+                store::audit::append(&tx, &event, now)?;
             }
             // Commit either way: a wrong answer still uses up the nonce.
             tx.commit().map_err(StoreError::from)?;
@@ -538,6 +551,7 @@ pub async fn answer(
             }
         })
         .await?;
+    state.audit_written();
     Ok(StatusCode::NO_CONTENT)
 }
 

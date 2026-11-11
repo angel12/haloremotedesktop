@@ -163,7 +163,7 @@ async fn making_and_removing_recovery_admins() {
 }
 
 #[tokio::test]
-async fn a_key_pair_is_needed_and_never_for_oneself() {
+async fn a_key_pair_is_needed_even_for_oneself() {
     let mut env = env().await;
     let dan = env.server.add_user("dan", "password-1").await;
     let page = env.browser.get(&format!("/admin/users/{}", dan.id)).await;
@@ -173,11 +173,26 @@ async fn a_key_pair_is_needed_and_never_for_oneself() {
     page.assert_contains("That user has no key pair yet");
     assert!(env.rows("user.recovery_admin_granted").await.is_empty());
 
+    // An admin may make themselves a Recovery admin, once they have keys.
     let root = env.root.id;
     let page = env.browser.get(&format!("/admin/users/{root}")).await;
-    page.assert_not_contains("Make Recovery admin");
-    let page = env.act(root, "make-recovery-admin").await;
-    page.assert_contains("You can&#39;t do that to your own account here");
+    page.assert_not_contains("Make Recovery admin")
+        .assert_contains("needs a key pair");
+    env.act(root, "make-recovery-admin")
+        .await
+        .assert_contains("That user has no key pair yet");
+    assert!(env.rows("user.recovery_admin_granted").await.is_empty());
+
+    let session = common::sign_in(&env.server, &env.root).await;
+    common::ensure_keys(&env.server, &session).await;
+    let page = env.browser.get(&format!("/admin/users/{root}")).await;
+    page.assert_contains("Make Recovery admin");
+    env.act(root, "make-recovery-admin")
+        .await
+        .assert_contains("root is now a Recovery admin.")
+        .assert_contains("Remove Recovery admin");
+    let row = env.one("user.recovery_admin_granted", root).await;
+    assert_eq!(row.actor_id, row.target_id);
     let flagged = env
         .server
         .state
@@ -185,7 +200,48 @@ async fn a_key_pair_is_needed_and_never_for_oneself() {
         .run(move |conn| store::is_recovery_admin(conn, root))
         .await
         .unwrap();
-    assert!(!flagged);
+    assert!(flagged);
+
+    // And remove it again.
+    env.act(root, "remove-recovery-admin")
+        .await
+        .assert_contains("root is no longer a Recovery admin.");
+    env.one("user.recovery_admin_revoked", root).await;
+}
+
+#[tokio::test]
+async fn removing_the_last_confirmed_holder_warns_first() {
+    let mut env = env().await;
+    let ada = Account::new(&env.server, "ada").await;
+    let bob = Account::new(&env.server, "bob").await;
+    env.act(ada.id(), "make-recovery-admin").await;
+    let seed = RecoverySeed::generate();
+    set_up(&ada, &seed).await;
+    const WARNING: &str = "Only the break-glass code will remain.";
+    let user_page = format!("/admin/users/{}", ada.id());
+    let delete_page = format!("/admin/users/{}/delete", ada.id());
+    env.browser.get(&user_page).await.assert_contains(WARNING);
+    env.browser.get(&delete_page).await.assert_contains(WARNING);
+
+    // With a second confirmed holder, no warning.
+    env.act(bob.id(), "make-recovery-admin").await;
+    let resp = ada
+        .put(
+            &format!("/recovery/holders/{}", bob.id()),
+            &ShareSeed {
+                sealed_seed: Blob(seal_recovery_seed(&bob.keys.public(), bob.id(), &seed).unwrap()),
+            },
+        )
+        .await;
+    assert_eq!(resp.status(), 204);
+    env.browser
+        .get(&user_page)
+        .await
+        .assert_not_contains(WARNING);
+    env.browser
+        .get(&delete_page)
+        .await
+        .assert_not_contains(WARNING);
 }
 
 #[tokio::test]
