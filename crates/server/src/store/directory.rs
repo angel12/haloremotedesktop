@@ -163,10 +163,18 @@ pub fn pending_enrolment_secret(
         .optional()?)
 }
 
-/// Consumes an enrolment (single use: a wrong code afterwards starts over):
-/// `(user id, secret)` if the token is known and not expired. An expired row
-/// is deleted and reported as `None`.
-pub fn take_enrolment(
+/// How many wrong codes an enrolment token survives; the last one spends it.
+/// A convenience for typos, not a security limit: whoever holds the token
+/// was handed its secret and can compute the code. Guessing is bounded by
+/// the `ip:` throttle and by needing the directory password for each token.
+pub const ENROLMENT_MAX_WRONG_CODES: i64 = 5;
+
+/// The `(user id, secret)` of the enrolment `hash` names, if it is known and
+/// not expired at `now`. An expired row is deleted and reported as `None`.
+/// Doesn't consume it: call inside a write transaction together with
+/// [`delete_enrolment`] or [`record_wrong_enrolment_code`], so that of two
+/// racing requests only one can win.
+pub fn find_enrolment(
     conn: &Connection,
     hash: &TokenHash,
     now: i64,
@@ -181,12 +189,38 @@ pub fn take_enrolment(
     let Some((user, secret, expires_at)) = row else {
         return Ok(None);
     };
-    // Delete first: of two racing takers only one deletes the row.
-    let deleted = conn.execute(
+    if now < expires_at {
+        Ok(Some((user, secret)))
+    } else {
+        delete_enrolment(conn, hash)?;
+        Ok(None)
+    }
+}
+
+/// Spends the enrolment. True if the row existed.
+pub fn delete_enrolment(conn: &Connection, hash: &TokenHash) -> Result<bool, StoreError> {
+    Ok(conn.execute(
         "DELETE FROM totp_enrolments WHERE token_hash = ?1",
         [hash.as_bytes()],
+    )? == 1)
+}
+
+/// Counts a wrong code against the enrolment; the
+/// [`ENROLMENT_MAX_WRONG_CODES`]th deletes it. Returns whether the token is
+/// still alive afterwards.
+pub fn record_wrong_enrolment_code(
+    conn: &Connection,
+    hash: &TokenHash,
+) -> Result<bool, StoreError> {
+    conn.execute(
+        "UPDATE totp_enrolments SET wrong_codes = wrong_codes + 1 WHERE token_hash = ?1",
+        [hash.as_bytes()],
     )?;
-    Ok((deleted == 1 && now < expires_at).then_some((user, secret)))
+    let deleted = conn.execute(
+        "DELETE FROM totp_enrolments WHERE token_hash = ?1 AND wrong_codes >= ?2",
+        params![hash.as_bytes(), ENROLMENT_MAX_WRONG_CODES],
+    )?;
+    Ok(deleted == 0)
 }
 
 // ---- sync status ----
@@ -542,6 +576,32 @@ mod tests {
     use crate::store::fixtures::user_with_keys;
     use crate::store::{create_vault, delete_user, test_conn};
     use halo_server_auth::hash_token;
+
+    /// Find and spend, as a right code does.
+    fn take_enrolment(
+        conn: &Connection,
+        hash: &TokenHash,
+        now: i64,
+    ) -> Result<Option<(Uuid, Vec<u8>)>, StoreError> {
+        let found = find_enrolment(conn, hash, now)?;
+        if found.is_some() {
+            delete_enrolment(conn, hash)?;
+        }
+        Ok(found)
+    }
+
+    #[test]
+    fn the_fifth_wrong_code_spends_an_enrolment() {
+        let conn = test_conn();
+        let ada = user_with_keys(&conn, "ada");
+        let t = create_enrolment(&conn, ada, &[1; 20], 100).unwrap();
+        for _ in 1..ENROLMENT_MAX_WRONG_CODES {
+            assert!(record_wrong_enrolment_code(&conn, &t.hash).unwrap());
+            assert!(find_enrolment(&conn, &t.hash, 101).unwrap().is_some());
+        }
+        assert!(!record_wrong_enrolment_code(&conn, &t.hash).unwrap());
+        assert!(find_enrolment(&conn, &t.hash, 101).unwrap().is_none());
+    }
 
     fn rule(n: u128, dn: &str, role: Role, scope: Scope) -> Rule {
         Rule {

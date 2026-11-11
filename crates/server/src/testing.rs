@@ -41,6 +41,7 @@ pub struct TestServer {
     dir: tempfile::TempDir,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<std::io::Result<()>>>,
+    app: axum::Router,
 }
 
 impl TestServer {
@@ -92,7 +93,7 @@ impl TestServer {
         let addr = listener.local_addr().expect("addr");
         let (tx, rx) = oneshot::channel();
         let app = api::app_with(state.clone(), web::router());
-        let task = tokio::spawn(serve::serve_on(listener, app, async {
+        let task = tokio::spawn(serve::serve_on(listener, app.clone(), async {
             let _ = rx.await;
         }));
         TestServer {
@@ -102,7 +103,36 @@ impl TestServer {
             dir,
             shutdown: Some(tx),
             task: Some(task),
+            app,
         }
+    }
+
+    /// Stops answering (connections are refused) but keeps the state, so
+    /// [`TestServer::resume`] brings the same server back on the same address.
+    pub async fn pause(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    /// Answers again on the address it had before [`TestServer::pause`].
+    pub async fn resume(&mut self) {
+        let listener = tokio::net::TcpListener::bind(self.addr)
+            .await
+            .expect("rebind");
+        let (tx, rx) = oneshot::channel();
+        self.task = Some(tokio::spawn(serve::serve_on(
+            listener,
+            self.app.clone(),
+            async {
+                let _ = rx.await;
+            },
+        )));
+        self.shutdown = Some(tx);
     }
 
     /// `http://127.0.0.1:<port>`.

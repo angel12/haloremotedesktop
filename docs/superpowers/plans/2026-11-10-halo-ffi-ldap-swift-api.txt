@@ -43,10 +43,17 @@
 # - The enrolment flow: signInToServer(username, password, totp "") -> .totpEnrolment -> the person adds the secret to
 #   their authenticator app and types the first code -> enrolTotpOnServer(ServerTotpEnrolment(url:, token: info.token,
 #   totp:, deviceName:, platform:)) -> ServerSignedIn (the sign-in is complete; same as .signedIn).
+# - A wrong code does NOT spend the enrolment: enrolTotpOnServer throws .signInFailed with "That code didn't work.
+#   Check the time on your device and try again." Keep the sheet open and let the person retype the code with the same
+#   info.token and the same QR (the server allows 5 wrong codes per token; the 5th spends it, and the next try is the
+#   expiry message). A network failure (.serverUnreachable and similar) also keeps it: retry the same request. Start
+#   over from the sign-in form ONLY after the expiry message: "The authenticator setup expired. Sign in again to start
+#   over." (also .signInFailed; the token is 10 minutes old, used, or unknown to this launch). Tell the two apart by
+#   the message text (or keep the sheet's own retry count): the kind is .signInFailed for both.
 # - Username memory: ServerTotpEnrolment has NO username. The registry remembers, in memory only, which username and
-#   url each enrolment token was issued for (the last 8, 10 minutes, single use, only the token's hash kept), so the
+#   url each enrolment token was issued for (the last 8, 10 minutes, kept until the server spends or expires it, only the token's hash kept), so the
 #   account that is created is the one that signed in. A token this registry did not issue (another launch, another
-#   url, already used) is refused with .signInFailed: start again from the sign-in form. An expired token at the
+#   url, already finished) is refused with .signInFailed: start again from the sign-in form. An expired token at the
 #   server is also .signInFailed. Keep info.token and the secret only as long as the sheet is open; never log or store
 #   them (they are redacted in Rust debug output and zeroized there; Swift strings are the app's to clear).
 # - Directory down at sign-in or enrolment: ErrorKind .directoryUnavailable (retryable; "the server can't reach the

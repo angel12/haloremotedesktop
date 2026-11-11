@@ -14,6 +14,7 @@ use super::{error_status, error_text, message_page, render};
 use crate::admin::{self, AdminError, SetupTarget};
 use crate::api::extract::ClientIp;
 use crate::signin::{self, SignInCheck};
+use crate::store;
 use crate::{AppState, StoreError};
 
 /// A 303 to `to`, with an optional `Set-Cookie`.
@@ -175,8 +176,8 @@ pub struct EnrolForm {
 }
 
 /// `POST /admin/signin/enrol`: the code that proves the new authenticator;
-/// completes the sign-in. The token is single use, so a wrong code sends the
-/// admin back to the sign-in page.
+/// completes the sign-in. A wrong code re-renders this page while the token
+/// lives (five wrong codes spend it, then the admin signs in again).
 pub async fn signin_enrol(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -215,10 +216,42 @@ pub async fn signin_enrol(
         Ok(Some(SignInCheck::Disabled)) => {
             again(StatusCode::FORBIDDEN, "This account is disabled.")
         }
-        Ok(Some(_)) => again(
-            StatusCode::UNAUTHORIZED,
-            "That code is wrong. Sign in again to get a new key.",
-        ),
+        Ok(Some(_)) => {
+            // A wrong code leaves the token alive (up to five times): show
+            // the same page and key again. The token is only in the POST body.
+            let hash = halo_server_auth::hash_token(&form.token);
+            let now = state.now();
+            let live = state
+                .db()
+                .run(move |conn| -> Result<_, StoreError> {
+                    let Some((user_id, secret)) = store::find_enrolment(conn, &hash, now)? else {
+                        return Ok(None);
+                    };
+                    Ok(store::user_secrets(conn, user_id)?
+                        .map(|u| (u.user.username.to_string(), secret)))
+                })
+                .await;
+            match live {
+                Ok(Some((username, secret))) => match TotpSecret::from_bytes(secret) {
+                    Ok(secret) => render(
+                        StatusCode::UNAUTHORIZED,
+                        &SignInEnrolPage {
+                            csrf,
+                            totp: TotpView::new(&username, &secret),
+                            username,
+                            token: form.token,
+                            error: Some("That code didn't work. Try again.".into()),
+                        },
+                    ),
+                    Err(_) => server_error(&StoreError::Corrupt("enrolment secret")),
+                },
+                Ok(None) => again(
+                    StatusCode::UNAUTHORIZED,
+                    "That code didn't work too many times. Sign in again to get a new key.",
+                ),
+                Err(err) => server_error(&err),
+            }
+        }
         Ok(None) => again(
             StatusCode::UNAUTHORIZED,
             "That setup link expired or was used. Sign in again.",

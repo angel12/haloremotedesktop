@@ -539,13 +539,14 @@ pub async fn check_sign_in(
 
 /// Finishes an in-app enrolment (`POST /auth/signin/enrol`, the web
 /// enrolment page): takes the single-use token, checks `code` against its
-/// secret and stores secret and step. The caller has checked the `ip:`
+/// secret and stores secret and step. A right code spends the token. The caller has checked the `ip:`
 /// throttle. `Ok(None)` is an expired or used token, or one that can no
 /// longer be honoured: the account isn't a directory account, the directory
 /// is off, or it already has a TOTP secret (which is never overwritten). A
-/// wrong or empty code is [`SignInCheck::WrongCredentials`] (the token is
-/// used up either way, so the user signs in again) and counts against `ip:`
-/// only. The account must still be enabled.
+/// wrong or empty code is [`SignInCheck::WrongCredentials`]: the token
+/// stays usable for the person to retype, up to
+/// [`store::ENROLMENT_MAX_WRONG_CODES`] wrong codes (the last spends it, and
+/// the next try is `Ok(None)`). It counts against `ip:` only. The account must still be enabled.
 ///
 /// With `admin_only` a non-admin gets `Ok(Some(SignInCheck::Ok(..)))` with
 /// nothing stored and the token left unused (the web admin refuses them).
@@ -565,7 +566,7 @@ pub async fn complete_enrolment(
         .db()
         .run(move |conn| -> Result<Option<SignInCheck>, StoreError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some((user_id, secret)) = store::take_enrolment(&tx, &hash, now)? else {
+            let Some((user_id, secret)) = store::find_enrolment(&tx, &hash, now)? else {
                 tx.commit()?;
                 return Ok(None);
             };
@@ -573,6 +574,7 @@ pub async fn complete_enrolment(
                 directory_on && u.user.source == AccountSource::Ldap && u.totp_secret.is_none()
             });
             let Some(user) = usable else {
+                store::delete_enrolment(&tx, &hash)?;
                 tx.commit()?;
                 return Ok(None);
             };
@@ -580,15 +582,22 @@ pub async fn complete_enrolment(
                 // Dropped, not committed: the token stays usable.
                 return Ok(Some(SignInCheck::Ok(Box::new(user))));
             }
+            // The check and the delete share this write transaction, so of
+            // two requests with the right code only one gets here.
             let check = match check_totp(Some(&secret), None, &code, now) {
                 TotpCheck::Ok(step) if !user.user.disabled => {
+                    store::delete_enrolment(&tx, &hash)?;
                     store::set_totp_secret(&tx, user_id, &secret, Some(step))?;
                     let enrolled = store::user_secrets(&tx, user_id)?
                         .ok_or(StoreError::Corrupt("enrolled user"))?;
                     SignInCheck::Ok(Box::new(enrolled))
                 }
-                TotpCheck::Ok(_) => SignInCheck::Disabled,
+                TotpCheck::Ok(_) => {
+                    store::delete_enrolment(&tx, &hash)?;
+                    SignInCheck::Disabled
+                }
                 TotpCheck::Missing | TotpCheck::Wrong => {
+                    store::record_wrong_enrolment_code(&tx, &hash)?;
                     fail_key(&tx, &ip, SIGN_IN_BACKOFF, now)?;
                     SignInCheck::WrongCredentials
                 }

@@ -282,6 +282,10 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (vault_id, user_id)
     );
     "#,
+    // v6: wrong codes an in-app TOTP enrolment has survived.
+    r#"
+    ALTER TABLE totp_enrolments ADD COLUMN wrong_codes INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).

@@ -376,14 +376,7 @@ async fn local_users_get_totp_required_for_an_empty_code() {
 #[tokio::test]
 async fn enrolment_tokens_are_single_use_and_expire() {
     let e = env(|s, _| s.require_totp = true).await;
-    // Single use: a wrong code spends it.
-    let (token, secret) = start_enrolment(&e.server, "dana").await;
-    let resp = enrol(&e.server, &token, &wrong(&code(&e.server, &secret))).await;
-    expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
-    let resp = enrol(&e.server, &token, &code(&e.server, &secret)).await;
-    expect_error(resp, 401, ErrorCode::EnrolmentExpired).await;
-    assert!(!user_named(&e.server, "dana").await.unwrap().has_totp);
-    // A used one can't be replayed after success either.
+    // A used one can't be replayed after success.
     let (token, secret) = start_enrolment(&e.server, "dana").await;
     let c = code(&e.server, &secret);
     assert_eq!(enrol(&e.server, &token, &c).await.status(), StatusCode::OK);
@@ -396,6 +389,64 @@ async fn enrolment_tokens_are_single_use_and_expire() {
     expect_error(resp, 401, ErrorCode::EnrolmentExpired).await;
     let resp = enrol(&e.server, "not-a-token", "123456").await;
     expect_error(resp, 401, ErrorCode::EnrolmentExpired).await;
+}
+
+#[tokio::test]
+async fn a_wrong_code_leaves_the_enrolment_so_the_right_one_still_works() {
+    let e = env(|s, _| s.require_totp = true).await;
+    let (token, secret) = start_enrolment(&e.server, "dana").await;
+    let resp = enrol(&e.server, &token, &wrong(&code(&e.server, &secret))).await;
+    expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
+    assert!(!user_named(&e.server, "dana").await.unwrap().has_totp);
+    let resp = enrol(&e.server, &token, &code(&e.server, &secret)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(user_named(&e.server, "dana").await.unwrap().has_totp);
+}
+
+#[tokio::test]
+async fn five_wrong_codes_spend_the_enrolment() {
+    let e = env(|s, _| s.require_totp = true).await;
+    let (token, secret) = start_enrolment(&e.server, "dana").await;
+    for _ in 0..5 {
+        // Past the address throttle's backoff between tries.
+        e.server.clock.advance(20);
+        let resp = enrol(&e.server, &token, &wrong(&code(&e.server, &secret))).await;
+        expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
+    }
+    e.server.clock.advance(20);
+    let resp = enrol(&e.server, &token, &code(&e.server, &secret)).await;
+    expect_error(resp, 401, ErrorCode::EnrolmentExpired).await;
+    assert!(!user_named(&e.server, "dana").await.unwrap().has_totp);
+}
+
+#[tokio::test]
+async fn wrong_codes_count_against_the_address_throttle() {
+    let e = env(|s, _| s.require_totp = true).await;
+    let (token, _) = start_enrolment(&e.server, "dana").await;
+    for _ in 0..4 {
+        let resp = enrol(&e.server, &token, "000000").await;
+        expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
+    }
+    let resp = enrol(&e.server, &token, "000000").await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn two_concurrent_right_codes_register_exactly_one_device() {
+    let e = env(|s, _| s.require_totp = true).await;
+    let (token, secret) = start_enrolment(&e.server, "dana").await;
+    let c = code(&e.server, &secret);
+    let (a, b) = tokio::join!(enrol(&e.server, &token, &c), enrol(&e.server, &token, &c));
+    let mut statuses = [a.status().as_u16(), b.status().as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 401]);
+    let devices = halo_server::admin::list_devices(&e.server.state)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|d| d.username == "dana" && d.device.revoked_at.is_none())
+        .count();
+    assert_eq!(devices, 1);
 }
 
 #[tokio::test]
@@ -583,7 +634,7 @@ async fn a_directory_admin_enrols_on_the_web_page_and_signs_in() {
     let token = page.field("token");
     let secret = key_from(&page);
 
-    // A wrong code spends the token and goes back to the sign-in page.
+    // A wrong code shows the same page and key again; the token is still good.
     let bad = browser
         .post(
             "/admin/signin/enrol",
@@ -594,22 +645,13 @@ async fn a_directory_admin_enrols_on_the_web_page_and_signs_in() {
             ],
         )
         .await;
-    bad.assert_status(401).assert_contains("Sign in again");
+    bad.assert_status(401)
+        .assert_contains("That code didn&#39;t work. Try again.")
+        .assert_contains("action=\"/admin/signin/enrol\"")
+        .assert_contains("<svg");
+    assert_eq!(bad.field("token"), token);
+    assert_eq!(key_from(&bad), secret);
 
-    // Start over and finish.
-    let page = browser
-        .post(
-            "/admin/signin",
-            &[
-                ("csrf", &csrf),
-                ("username", "fay"),
-                ("password", SEED_PASSWORD),
-                ("code", ""),
-            ],
-        )
-        .await;
-    page.assert_status(200);
-    let (token, secret) = (page.field("token"), key_from(&page));
     // The CSRF token is enforced.
     let refused = browser
         .post(

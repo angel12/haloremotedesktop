@@ -480,6 +480,30 @@ fn enrolment_expired() -> HaloError {
     )
 }
 
+fn wrong_enrolment_code() -> HaloError {
+    HaloError::new(
+        ErrorKind::SignInFailed,
+        "That code didn't work. Check the time on your device and try again.",
+        true,
+    )
+}
+
+/// Whether the server's enrolment token is still good after this failure:
+/// a wrong code, or the server couldn't be reached or answered unusably.
+fn enrolment_survives(e: &ClientError) -> bool {
+    match e {
+        ClientError::Api { error, .. } => matches!(
+            error.code,
+            ErrorCode::InvalidCredentials | ErrorCode::Throttled | ErrorCode::DirectoryUnavailable
+        ),
+        ClientError::Unreachable(_)
+        | ClientError::DirectoryUnavailable
+        | ClientError::Certificate(_)
+        | ClientError::Protocol(_) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
     use ErrorKind as K;
     match e {
@@ -1734,16 +1758,24 @@ impl Accounts {
     }
 
     /// The username the token was issued to, if this registry issued it for
-    /// `url` and it's still fresh. Single use: the entry is removed.
-    fn take_enrolment(&mut self, token: &str, url: &str) -> Option<String> {
+    /// `url` and it's still fresh. The entry stays: a wrong code or a network
+    /// failure leaves the server's token usable, so call `forget_enrolment`
+    /// once the token is spent.
+    fn find_enrolment(&mut self, token: &str, url: &str) -> Option<String> {
         self.enrolments
             .retain(|e| e.issued.elapsed() < ENROLMENT_LIFETIME);
         let hash = hash_token(token);
-        let at = self
-            .enrolments
+        self.enrolments
             .iter()
-            .position(|e| e.token_hash == hash && e.url == url)?;
-        Some(self.enrolments.remove(at).username.clone())
+            .find(|e| e.token_hash == hash && e.url == url)
+            .map(|e| e.username.clone())
+    }
+
+    /// Drops the remembered enrolment (spent or expired on the server).
+    fn forget_enrolment(&mut self, token: &str, url: &str) {
+        let hash = hash_token(token);
+        self.enrolments
+            .retain(|e| !(e.token_hash == hash && e.url == url));
     }
 }
 
@@ -1914,10 +1946,10 @@ impl VaultRegistry {
         let url = ServerUrl::parse(&request.url).map_err(|e| HaloError::invalid(&e.to_string()))?;
         // Only a token this registry issued for this server is sent: the
         // reply names no user, so the username comes from that sign-in. The
-        // token is single use here as on the server.
-        let username = self
-            .accounts()?
-            .take_enrolment(&request.token, &url.to_string());
+        // entry is kept until the server says the token is spent: a wrong
+        // code or a network failure leaves it usable.
+        let url_text = url.to_string();
+        let username = self.accounts()?.find_enrolment(&request.token, &url_text);
         let mut request = request;
         let Some(username) = username else {
             request.token.zeroize();
@@ -1934,10 +1966,29 @@ impl VaultRegistry {
             },
         };
         request.totp.zeroize();
-        let result = block_on(api.enrol_totp(&wire))?;
+        let result = block_on(api.enrol_totp(&wire));
+        let keep = match &result {
+            Err(_) => true,
+            Ok(Ok(_)) => false,
+            Ok(Err(e)) => enrolment_survives(e),
+        };
+        // Forget before zeroizing (it hashes the token), and zeroize even if
+        // the account list can't be read.
+        let forgotten = if keep {
+            Ok(())
+        } else {
+            self.accounts()
+                .map(|mut accounts| accounts.forget_enrolment(&wire.enrolment_token, &url_text))
+        };
         wire.enrolment_token.zeroize();
         wire.totp.zeroize();
-        let resp = result.map_err(|e| from_client(e, url.host()))?;
+        forgotten?;
+        let resp = result?.map_err(|e| match e {
+            ClientError::Api { ref error, .. } if error.code == ErrorCode::InvalidCredentials => {
+                wrong_enrolment_code()
+            }
+            e => from_client(e, url.host()),
+        })?;
         self.finish_sign_in(api, &url, &username, resp)
     }
 

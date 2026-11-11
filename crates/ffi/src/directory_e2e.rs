@@ -579,3 +579,97 @@ fn a_directory_user_is_granted_syncs_both_ways_and_is_rotated_out_when_the_group
     assert!(t.d_ada.listener.trust.lock().unwrap().is_empty());
     assert!(phone.listener.trust.lock().unwrap().is_empty());
 }
+
+#[test]
+fn a_wrong_code_keeps_the_enrolment_so_the_same_token_can_be_retried() {
+    let e = env(true);
+    let mac = Device::new("Mac");
+    let info = enrolment_info(
+        mac.registry
+            .clone()
+            .sign_in_to_server(dana_form(&e.h, ""))
+            .unwrap(),
+    );
+    let mut bad = enrolment(&e.h, &info);
+    bad.totp = format!("{:06}", (bad.totp.parse::<u32>().unwrap() + 3) % 1_000_000);
+    let err = mac.registry.clone().enrol_totp_on_server(bad).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::SignInFailed);
+    assert_eq!(
+        err.to_string(),
+        "That code didn't work. Check the time on your device and try again."
+    );
+    let signed = mac
+        .registry
+        .clone()
+        .enrol_totp_on_server(enrolment(&e.h, &info))
+        .unwrap();
+    assert_eq!(signed.account.info().username, "dana");
+    // Spent now: a third try is the expiry message and the entry is gone.
+    let err = mac
+        .registry
+        .clone()
+        .enrol_totp_on_server(enrolment(&e.h, &info))
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "The authenticator setup expired. Sign in again to start over."
+    );
+}
+
+#[test]
+fn a_network_failure_keeps_the_enrolment_until_the_server_is_back() {
+    let mut e = env(true);
+    let mac = Device::new("Mac");
+    let info = enrolment_info(
+        mac.registry
+            .clone()
+            .sign_in_to_server(dana_form(&e.h, ""))
+            .unwrap(),
+    );
+    let request = enrolment(&e.h, &info);
+    e.h.rt.block_on(e.h.server.pause());
+    let err = mac
+        .registry
+        .clone()
+        .enrol_totp_on_server(request.clone())
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ServerUnreachable);
+    e.h.rt.block_on(e.h.server.resume());
+    let signed = mac.registry.clone().enrol_totp_on_server(request).unwrap();
+    assert_eq!(signed.account.info().username, "dana");
+}
+
+#[test]
+fn an_expired_enrolment_gives_the_expiry_message_and_is_forgotten() {
+    let mut e = env(true);
+    let mac = Device::new("Mac");
+    let info = enrolment_info(
+        mac.registry
+            .clone()
+            .sign_in_to_server(dana_form(&e.h, ""))
+            .unwrap(),
+    );
+    // The server's clock passes the token's life; this registry's doesn't.
+    e.h.server.clock.advance(601);
+    let err = mac
+        .registry
+        .clone()
+        .enrol_totp_on_server(enrolment(&e.h, &info))
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "The authenticator setup expired. Sign in again to start over."
+    );
+    // Forgotten locally: the next try never reaches the server, so with the
+    // server stopped it is still the expiry message, not "can't reach".
+    e.h.rt.block_on(e.h.server.pause());
+    let err = mac
+        .registry
+        .clone()
+        .enrol_totp_on_server(enrolment(&e.h, &info))
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "The authenticator setup expired. Sign in again to start over."
+    );
+}
