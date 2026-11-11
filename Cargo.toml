@@ -23,6 +23,7 @@ members = [
     "crates/ffi",
     "crates/server-api",
     "crates/server-auth",
+    "crates/server-ldap",
     "crates/server",
     "crates/sync-http",
     "crates/vault-log",
@@ -63,6 +64,7 @@ halo-sync-http = { path = "crates/sync-http" }
 halo-vault-log = { path = "crates/vault-log" }
 halo-server-testserver = { path = "crates/server-testserver" }
 halo-ldap-testserver = { path = "crates/ldap-testserver" }
+halo-server-ldap = { path = "crates/server-ldap" }
 uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -119,6 +121,7 @@ ldap3_proto = "0.9"
 ldap3_lber = "0.9"
 bytes = "1"
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+rustls-native-certs = "0.8"
 tokio-util = { version = "0.7", features = ["codec"] }
 
 # Start with focused safety checks; expand documentation lints as APIs are documented.

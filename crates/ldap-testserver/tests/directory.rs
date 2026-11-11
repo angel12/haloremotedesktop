@@ -790,3 +790,35 @@ async fn a_poisoned_directory_lock_does_not_break_the_server() {
         1
     );
 }
+
+#[tokio::test]
+async fn referrals_and_a_server_size_limit() {
+    let dir = Directory::seeded(Profile::ActiveDirectory);
+    dir.add_referral("ou=people,dc=halo,dc=test", "ldap://other.example/dc=x");
+    let server = LdapTestServer::start(dir.clone()).await.unwrap();
+    let mut ldap = service(&server).await;
+    let mut stream = ldap
+        .streaming_search(
+            "dc=halo,dc=test",
+            Scope::Subtree,
+            "(sAMAccountName=dana)",
+            vec!["1.1"],
+        )
+        .await
+        .unwrap();
+    let (mut entries, mut refs) = (0, 0);
+    while let Some(re) = stream.next().await.unwrap() {
+        if re.is_ref() {
+            refs += 1;
+        } else {
+            entries += 1;
+        }
+    }
+    assert_eq!((entries, refs), (1, 1));
+    assert_eq!(stream.finish().await.rc, 0);
+    // A server-side limit applies even when the client asks for none.
+    dir.set_server_size_limit(2);
+    let (rc, rs) = find(&mut ldap, "dc=halo,dc=test", "(objectClass=*)", vec!["1.1"]).await;
+    assert_eq!(rc, 4);
+    assert_eq!(rs.len(), 2);
+}

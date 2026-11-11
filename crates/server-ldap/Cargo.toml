@@ -1,0 +1,24 @@
+[package]
+name = "halo-server-ldap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Directory client for the Halo server: LDAP and Active Directory lookups, binds and settings."
+
+[dependencies]
+ldap3.workspace = true
+tokio-rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+halo-ldap-testserver.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

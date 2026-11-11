@@ -1869,6 +1869,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-server-ldap"
+version = "0.1.0"
+dependencies = [
+ "halo-ldap-testserver",
+ "ldap3",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "halo-server-testserver"
 version = "0.1.0"
 dependencies = [

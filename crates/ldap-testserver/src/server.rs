@@ -9,7 +9,7 @@ use ldap3_proto::control::LdapControl;
 use ldap3_proto::proto::{
     LdapBindCred, LdapBindRequest, LdapBindResponse, LdapExtendedResponse, LdapMsg, LdapOp,
     LdapPartialAttribute, LdapResult, LdapResultCode, LdapSearchRequest, LdapSearchResultEntry,
-    LdapSearchScope,
+    LdapSearchResultReference, LdapSearchScope,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -507,7 +507,11 @@ fn search(
     if !entries.iter().any(|e| norm_dn(&e.dn) == norm_dn(&req.base)) {
         return done(LdapResultCode::NoSuchObject, "no such base");
     }
-    let limit = usize::try_from(req.sizelimit).unwrap_or(0);
+    let client_limit = usize::try_from(req.sizelimit).unwrap_or(0);
+    let limit = match (client_limit, s.server_size_limit) {
+        (0, n) | (n, 0) => n,
+        (a, b) => a.min(b),
+    };
     let mut out = Vec::new();
     let mut exceeded = false;
     for e in entries
@@ -523,6 +527,18 @@ fn search(
             msgid,
             LdapOp::SearchResultEntry(project(e, &req.attrs, req.typesonly)),
         ));
+    }
+    if matches!(req.scope, LdapSearchScope::Subtree) {
+        for (base, url) in &s.referrals {
+            if in_scope(base, &req.base, &req.scope) {
+                out.push(reply(
+                    msgid,
+                    LdapOp::SearchResultReference(LdapSearchResultReference {
+                        uris: vec![url.clone()],
+                    }),
+                ));
+            }
+        }
     }
     drop(s);
     let (code, msg) = if exceeded {

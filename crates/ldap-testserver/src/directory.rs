@@ -49,6 +49,8 @@ pub(crate) struct State {
     pub users: Vec<UserRec>,
     pub groups: Vec<GroupRec>,
     pub bind_count: u64,
+    pub referrals: Vec<(String, String)>,
+    pub server_size_limit: usize,
 }
 
 /// One directory entry as a search sees it.
@@ -96,6 +98,8 @@ impl Directory {
                 users: Vec::new(),
                 groups: Vec::new(),
                 bind_count: 0,
+                referrals: Vec::new(),
+                server_size_limit: 0,
             })),
         }
     }
@@ -266,6 +270,20 @@ impl Directory {
             .iter()
             .find(|u| u.username.eq_ignore_ascii_case(username))
             .map(|u| dir_user(&s, u))
+    }
+
+    /// Makes every subtree search whose scope covers `base_dn` also return a
+    /// search result reference to `url` (as AD does at a domain root).
+    pub fn add_referral(&self, base_dn: &str, url: &str) {
+        self.lock()
+            .referrals
+            .push((base_dn.to_string(), url.to_string()));
+    }
+
+    /// A server-side size limit applied to every search (0 = none), like AD's
+    /// MaxPageSize: the effective limit is the smaller of this and the client's.
+    pub fn set_server_size_limit(&self, n: usize) {
+        self.lock().server_size_limit = n;
     }
 
     /// Bind requests seen so far (successful, failed and anonymous).
