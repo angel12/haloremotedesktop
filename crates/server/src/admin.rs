@@ -86,6 +86,10 @@ pub enum AdminError {
     RecoveryKeyExists,
     #[error("type the username exactly to confirm")]
     ConfirmUsername,
+    #[error(
+        "the device that asked for recovery has been signed out; ask the user to request again"
+    )]
+    RequesterSignedOut,
 }
 
 impl From<AuthError> for AdminError {
@@ -611,25 +615,29 @@ pub async fn reset_keys(
     Ok(())
 }
 
-/// The open request `request_id`, after expiring overdue ones;
-/// [`AdminError::NoSuchRequest`] when it isn't open.
+/// `user_id`'s open request `request_id`, after expiring overdue ones;
+/// [`AdminError::NoSuchRequest`] when it isn't open or is someone else's.
 fn open_request(
     conn: &Connection,
+    user_id: Uuid,
     request_id: Uuid,
     now: i64,
 ) -> Result<recovery_store::RequestRow, AdminError> {
     crate::recovery::sweep_expired(conn, now)?;
     recovery_store::get_request(conn, request_id)?
-        .filter(|r| r.state == halo_server_api::RequestState::Open)
+        .filter(|r| r.state == halo_server_api::RequestState::Open && r.user_id == user_id)
         .ok_or(AdminError::NoSuchRequest)
 }
 
 /// The web admin's **Approve** (spec §5.3), only while the server has no
 /// recovery key ([`AdminError::RecoveryKeyExists`]): the same key swap as a
-/// holder's approval, with no statement. Returns the requester's username.
+/// holder's approval, with no statement. Refused once the asking device was
+/// signed out or the user disabled ([`AdminError::RequesterSignedOut`]).
+/// `request_id` must be `user_id`'s. Returns the requester's username.
 pub async fn approve_request_without_key(
     state: &AppState,
     actor: &AuditActor,
+    user_id: Uuid,
     request_id: Uuid,
 ) -> Result<String, AdminError> {
     let (now, actor) = (state.now(), actor.clone());
@@ -638,7 +646,10 @@ pub async fn approve_request_without_key(
         if recovery_store::current_key(&tx)?.is_some() {
             return Err(AdminError::RecoveryKeyExists);
         }
-        let request = open_request(&tx, request_id, now)?;
+        let request = open_request(&tx, user_id, request_id, now)?;
+        if !crate::recovery::requester_live(&tx, &request)? {
+            return Err(AdminError::RequesterSignedOut);
+        }
         let user = require_user(&tx, request.user_id)?;
         let approval = crate::recovery::approve(&tx, &request, None, actor.id, &actor, now)?;
         tx.commit()?;
@@ -652,16 +663,18 @@ pub async fn approve_request_without_key(
 }
 
 /// The web admin's **Deny**: ends an open request
-/// (`recovery.request_denied`). Returns the requester's username.
+/// (`recovery.request_denied`). `request_id` must be `user_id`'s. Returns
+/// the requester's username.
 pub async fn deny_request(
     state: &AppState,
     actor: &AuditActor,
+    user_id: Uuid,
     request_id: Uuid,
 ) -> Result<String, AdminError> {
     let (now, actor) = (state.now(), actor.clone());
     let (name, user_id, notice) = db(state, move |conn| {
         let tx = write_tx(conn)?;
-        let request = open_request(&tx, request_id, now)?;
+        let request = open_request(&tx, user_id, request_id, now)?;
         let user = require_user(&tx, request.user_id)?;
         let notice = crate::recovery::deny(&tx, &request, actor.id, &actor, now)?;
         tx.commit()?;
@@ -1350,10 +1363,7 @@ pub async fn user_detail(state: &AppState, user_id: Uuid) -> Result<UserDetail, 
                 id: request.id,
                 created_at: request.created_at,
                 expires_at: request.expires_at,
-                device_name: match request.device_id {
-                    Some(device) => store::get_device(conn, device)?.map(|d| d.name),
-                    None => None,
-                },
+                device_name: Some(crate::recovery::request_device_label(conn, &request)?),
                 ip: request.ip,
                 fingerprint: crate::recovery::fingerprint_text(&request.public),
             }),

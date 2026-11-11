@@ -307,3 +307,34 @@ async fn approve_is_offered_only_without_a_recovery_key_and_deny_always() {
     assert_eq!(env.rows("recovery.request_denied").await.len(), 1);
     env.assert_chain().await;
 }
+
+#[tokio::test]
+async fn a_request_whose_device_was_signed_out_cant_be_approved() {
+    let mut env = env().await;
+    let bob = Account::new(&env.server, "bob").await;
+    let made = request(&bob, &keys_for(Uuid::new_v4())).await;
+
+    // The request is bob's, not root's: the path must name its user.
+    let wrong = format!("/admin/users/{}/requests/{}/approve", env.root.id, made.id);
+    env.post(&wrong, &[])
+        .await
+        .assert_contains("no longer open");
+    let wrong = format!("/admin/users/{}/requests/{}/deny", env.root.id, made.id);
+    env.post(&wrong, &[])
+        .await
+        .assert_contains("no longer open");
+    assert_eq!(my_state(&bob).await, RequestState::Open);
+
+    admin::revoke_device(&env.server.state, &AuditActor::cli(), bob.session.device_id)
+        .await
+        .unwrap();
+    let page = env.user_page(bob.id()).await;
+    page.assert_contains("from Device signed out");
+    let approve = format!("/admin/users/{}/requests/{}/approve", bob.id(), made.id);
+    let page = env.post(&approve, &[]).await;
+    page.assert_contains("has been signed out")
+        .assert_contains("Recovery requested");
+    assert!(env.rows("recovery.request_approved").await.is_empty());
+    assert!(env.rows("recovery.request_denied").await.is_empty());
+    env.assert_chain().await;
+}

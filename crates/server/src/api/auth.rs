@@ -121,6 +121,19 @@ fn check_failure(check: SignInCheck) -> Result<Box<store::UserSecrets>, Failure>
     }
 }
 
+/// Expires overdue recovery requests in the caller's transaction (sign-in
+/// and refresh report the user's request state); the holders' notice to
+/// send after the commit when any expired.
+fn expiry_notice(
+    conn: &Connection,
+    now: i64,
+) -> Result<Option<crate::recovery::RequestsNotice>, StoreError> {
+    if crate::recovery::sweep_expired(conn, now)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(crate::recovery::RequestsNotice::read(conn)?))
+}
+
 /// The `retry_after` of a `directory_unavailable` answer.
 pub(crate) const DIRECTORY_RETRY_SECS: u64 = 60;
 
@@ -132,9 +145,9 @@ async fn start_device(
     ip: std::net::IpAddr,
 ) -> Result<SignInResponse, Failure> {
     let now = state.now();
-    let response = state
+    let (response, notice) = state
         .db()
-        .run(move |conn| -> Result<SignInResponse, Failure> {
+        .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
             let settings = store::get_settings(&tx)?;
             let refresh = new_token();
@@ -151,7 +164,7 @@ async fn start_device(
             let has_keypair = store::get_key_pair(&tx, user.id)?.is_some();
             let keys_reset = store::keys_reset_at(&tx, user.id)?.is_some();
             let recovery_admin = store::is_recovery_admin(&tx, user.id)?;
-            crate::recovery::sweep_expired(&tx, now)?;
+            let notice = expiry_notice(&tx, now)?;
             let recovery_request = crate::recovery::response_state(&tx, user.id, now)?;
             let actor = AuditActor::user(
                 user.id,
@@ -164,7 +177,7 @@ async fn start_device(
             store::audit::append(&tx, &event, now)?;
             tx.commit().map_err(StoreError::from)?;
             tracing::info!(user = %user.username, device = %device.id, "device signed in");
-            Ok(SignInResponse {
+            let response = SignInResponse {
                 device_id: device.id,
                 user_id: user.id,
                 refresh: refresh.token,
@@ -176,10 +189,14 @@ async fn start_device(
                 keys_reset,
                 recovery_admin,
                 recovery_request,
-            })
+            };
+            Ok((response, notice))
         })
         .await?;
     state.audit_written();
+    if let Some(notice) = notice {
+        notice.announce(state);
+    }
     Ok(response)
 }
 
@@ -236,16 +253,20 @@ pub async fn refresh(
     let presented = hash_token(&req.refresh);
     recheck_directory(&state, &presented).await?;
     let now = state.now();
-    let (outcome, revoked) = state
+    let ((outcome, revoked), notice) = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
+            let notice = expiry_notice(&tx, now)?;
             let result = refresh_in(&tx, &presented, ip, now)?;
             tx.commit().map_err(StoreError::from)?;
-            Ok(result)
+            Ok((result, notice))
         })
         .await?;
     state.audit_written();
+    if let Some(notice) = notice {
+        notice.announce(&state);
+    }
     if let Some(device) = revoked {
         state.device_signed_out(device, halo_server_api::SignOutReason::Revoked);
     }
@@ -491,7 +512,6 @@ fn refresh_in(
         .max(store::REFRESH_GRACE_SECS);
     store::purge_stale(conn, now, now - keep_history)?;
     let (access, expires_at) = issue_access(conn, device.id, &settings, now)?;
-    crate::recovery::sweep_expired(conn, now)?;
     Ok((
         Ok(RefreshResponse {
             refresh: next.token,

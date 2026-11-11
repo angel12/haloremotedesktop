@@ -329,6 +329,7 @@ pub(crate) fn error_status(err: &AdminError) -> StatusCode {
         AdminError::Store(StoreError::UsernameTaken) => StatusCode::CONFLICT,
         AdminError::NotAdmin(_)
         | AdminError::RecoveryKeyExists
+        | AdminError::RequesterSignedOut
         | AdminError::ConfirmUsername
         | AdminError::NotDirectoryUser
         | AdminError::NoKeyPair

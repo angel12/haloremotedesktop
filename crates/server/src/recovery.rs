@@ -161,6 +161,39 @@ pub fn request_vaults(
     Ok(out)
 }
 
+/// What request views show for a device that has been signed out (or
+/// removed) since it asked.
+pub const DEVICE_SIGNED_OUT: &str = "Device signed out";
+
+/// The refusal text when the requester can no longer be the one approved.
+pub const REQUESTER_GONE: &str =
+    "the device that asked for recovery has been signed out; ask the user to request again";
+
+/// Whether the device that filed `request` is still signed in and its user
+/// enabled: an approval keeps that device, so a revoked one (or a disabled
+/// user) means the request can't be trusted any more.
+pub fn requester_live(conn: &Connection, request: &RequestRow) -> Result<bool, StoreError> {
+    let device_live = match request.device_id {
+        Some(device) => store::get_device(conn, device)?.is_some_and(|d| d.revoked_at.is_none()),
+        None => false,
+    };
+    let enabled = store::get_user(conn, request.user_id)?.is_some_and(|u| !u.disabled);
+    Ok(device_live && enabled)
+}
+
+/// The asking device's name, or [`DEVICE_SIGNED_OUT`] once it was revoked
+/// or removed.
+pub fn request_device_label(conn: &Connection, request: &RequestRow) -> Result<String, StoreError> {
+    let device = match request.device_id {
+        Some(device) => store::get_device(conn, device)?,
+        None => None,
+    };
+    Ok(match device {
+        Some(device) if device.revoked_at.is_none() => device.name,
+        _ => DEVICE_SIGNED_OUT.to_string(),
+    })
+}
+
 /// What an approval changed, to announce after the commit.
 #[derive(Debug, Clone, Default)]
 pub struct Approval {
@@ -382,11 +415,18 @@ pub struct Reset {
     pub holders: Option<(Vec<Uuid>, u32)>,
     /// Directory rules recomputed (their pending grants go).
     pub rules: crate::rules::SyncRulesEffect,
+    /// The open request the reset denied, if any, with the holders' notice.
+    pub denied: Option<RequestsNotice>,
 }
 
 impl Reset {
-    /// Signs out the user's streams and tells the holders.
+    /// Tells the user a denied request was denied, signs out their streams,
+    /// and tells the holders.
     pub fn announce(&self, state: &AppState) {
+        if let Some(notice) = &self.denied {
+            state.recovery_request_decided(self.user_id, RequestState::Denied);
+            notice.announce(state);
+        }
         state.user_signed_out(self.user_id, SignOutReason::Revoked);
         if let Some((holders, waiting)) = &self.holders {
             state.recovery_holders_changed(holders, *waiting);
@@ -398,8 +438,10 @@ impl Reset {
 /// **Reset keys…** (spec §5.6): clears both wraps and sets `reset_at`
 /// (the public keys stay, so the logs' pins still describe them), ends every
 /// device and web admin session, and a confirmed holder waits again.
-/// `user.keys_reset` with the number of devices. `None` (nothing written)
-/// without a key pair.
+/// `user.keys_reset` with the number of devices. An open request is denied
+/// (`recovery.request_denied`, reason `keys_reset`): it may have come from
+/// the very device the reset is for. `None` (nothing written) without a key
+/// pair.
 pub fn reset_keys(
     conn: &Connection,
     user: Uuid,
@@ -416,11 +458,31 @@ pub fn reset_keys(
         .target_user(user, name.clone())
         .detail("devices", devices.len());
     store::audit::append(conn, &event, now)?;
+    let denied = match recovery_store::open_request_for(conn, user)? {
+        Some(request) => {
+            recovery_store::close_request(
+                conn,
+                request.id,
+                RequestState::Denied,
+                actor.id,
+                None,
+                now,
+            )?;
+            let event = AuditEvent::new(actor.clone(), audit::recovery::RECOVERY_REQUEST_DENIED)
+                .target_user(user, name.clone())
+                .detail("request_id", request.id.to_string())
+                .detail("reason", "keys_reset");
+            store::audit::append(conn, &event, now)?;
+            Some(RequestsNotice::read(conn)?)
+        }
+        None => None,
+    };
     let was_confirmed = is_confirmed(conn, user)?;
     let holders = unconfirm_holder(conn, actor, user, &name, was_confirmed, now)?;
     Ok(Some(Reset {
         user_id: user,
         holders,
         rules: recompute_rules(conn, user, now)?,
+        denied,
     }))
 }

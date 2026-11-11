@@ -928,3 +928,127 @@ async fn the_nightly_job_expires_overdue_requests() {
     );
     assert_chain(&server).await;
 }
+
+#[tokio::test]
+async fn an_admin_reset_denies_the_open_request() {
+    let server = TestServer::start().await;
+    let seed = RecoverySeed::generate();
+    let ada = first_holder(&server, "ada", &seed).await;
+    let user = server.add_user("bob", "password-1").await;
+    let bob = Account::adopt(&server, "bob", sign_in(&server, &user).await, true).await;
+    let keys = new_keys();
+    // Filed, say, from the stolen device.
+    let made = create(&bob, &keys).await;
+    let mut holder_stream = open_stream(&server, &ada.session).await;
+    let mut bob_stream = open_stream(&server, &bob.session).await;
+
+    admin::reset_keys(&server.state, &AuditActor::cli(), bob.id())
+        .await
+        .unwrap();
+    // The sign-out goes ahead of anything queued; the next sign-in says
+    // the request was denied (below).
+    assert_eq!(
+        next_event(&mut bob_stream).await,
+        Some(StreamEvent::SignedOut {
+            signed_out: SignOutReason::Revoked
+        })
+    );
+    assert_eq!(
+        next_event(&mut holder_stream).await,
+        Some(StreamEvent::RecoveryRequests {
+            recovery_requests: 0
+        })
+    );
+    let denied = rows(&server, "recovery.request_denied").await;
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].actor_kind, "cli");
+    assert_eq!(denied[0].target_id, Some(bob.id()));
+    assert!(denied[0].details.contains("\"reason\":\"keys_reset\""));
+    assert!(denied[0].details.contains(&made.id.to_string()));
+    assert!(open_requests(&ada).await.is_empty());
+    let st = statement(
+        &seed,
+        made.id,
+        bob.id(),
+        log_keys(&bob.keys),
+        log_keys(&keys),
+    );
+    expect_error(approve(&ada, made.id, st).await, 404, ErrorCode::NoRequest).await;
+
+    let session = sign_in(&server, &user).await;
+    assert_eq!(session.recovery_request, Some(RequestState::Denied));
+    let bob = Account::adopt(&server, "bob", session, false).await;
+    assert_eq!(mine(&bob).await.state, RequestState::Denied);
+    assert_chain(&server).await;
+}
+
+#[tokio::test]
+async fn approval_is_refused_once_the_asking_device_is_out_or_the_user_disabled() {
+    let server = TestServer::start().await;
+    let seed = RecoverySeed::generate();
+    let ada = first_holder(&server, "ada", &seed).await;
+
+    // The asking device is signed out.
+    let TwoDevices { main: bob, .. } = two_devices(&server, "bob").await;
+    let keys = new_keys();
+    let made = create(&bob, &keys).await;
+    admin::revoke_device(&server.state, &AuditActor::cli(), bob.session.device_id)
+        .await
+        .unwrap();
+    let list = open_requests(&ada).await;
+    assert_eq!(list[0].device_name.as_deref(), Some("Device signed out"));
+    let st = statement(
+        &seed,
+        made.id,
+        bob.id(),
+        log_keys(&bob.keys),
+        log_keys(&keys),
+    );
+    let err = expect_error(approve(&ada, made.id, st).await, 403, ErrorCode::Forbidden).await;
+    assert!(err.message.contains("signed out"), "{}", err.message);
+
+    // The user is disabled.
+    let cy = Account::new(&server, "cy").await;
+    let cy_keys = new_keys();
+    let cy_made = create(&cy, &cy_keys).await;
+    admin::set_disabled(&server.state, &AuditActor::cli(), cy.id(), true)
+        .await
+        .unwrap();
+    let st = statement(
+        &seed,
+        cy_made.id,
+        cy.id(),
+        log_keys(&cy.keys),
+        log_keys(&cy_keys),
+    );
+    expect_error(
+        approve(&ada, cy_made.id, st).await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+
+    assert_eq!(open_requests(&ada).await.len(), 2);
+    assert!(rows(&server, "recovery.request_approved").await.is_empty());
+    assert_chain(&server).await;
+}
+
+#[tokio::test]
+async fn a_refresh_that_expires_a_request_tells_the_holders() {
+    let server = TestServer::start().await;
+    let seed = RecoverySeed::generate();
+    let ada = first_holder(&server, "ada", &seed).await;
+    let mut bob = Account::new(&server, "bob").await;
+    create(&bob, &new_keys()).await;
+    let mut holder_stream = open_stream(&server, &ada.session).await;
+
+    server.clock.advance(WEEK + 1);
+    renew(&server, &mut bob).await;
+    assert_eq!(
+        next_event(&mut holder_stream).await,
+        Some(StreamEvent::RecoveryRequests {
+            recovery_requests: 0
+        })
+    );
+    assert_eq!(rows(&server, "recovery.request_expired").await.len(), 1);
+}

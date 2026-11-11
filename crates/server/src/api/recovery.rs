@@ -722,10 +722,7 @@ pub async fn requests(
                 let username = store::get_user(conn, request.user_id)?
                     .map(|u| u.username)
                     .unwrap_or_default();
-                let device_name = match request.device_id {
-                    Some(device) => store::get_device(conn, device)?.map(|d| d.name),
-                    None => None,
-                };
+                let device_name = Some(requests::request_device_label(conn, &request)?);
                 let old = store::stored_public_keys(conn, request.user_id)?;
                 let vaults = recovery_store::logged_vaults(conn, request.user_id)?;
                 let recoverable = vaults.iter().filter(|v| v.recoverable).count();
@@ -792,6 +789,9 @@ pub async fn approve(
                     ErrorCode::Forbidden,
                     "another Recovery admin must approve your own request",
                 ));
+            }
+            if !requests::requester_live(&tx, &request)? {
+                return Err(Failure::new(ErrorCode::Forbidden, requests::REQUESTER_GONE));
             }
             let signed = SignedKeyReset::from_bytes(req.statement.as_bytes())
                 .map_err(|_| statement_invalid("the key_reset statement is malformed"))?;

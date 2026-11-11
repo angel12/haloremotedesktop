@@ -582,15 +582,16 @@ async fn decide(
     approve: bool,
 ) -> Response {
     let result = async {
+        let user = user_id(&id)?;
         let request = Uuid::parse_str(&request).map_err(|_| AdminError::NoSuchRequest)?;
         let actor = auth.actor(ip);
         Ok::<_, AdminError>(Flash::notice(if approve {
-            let name = admin::approve_request_without_key(state, &actor, request).await?;
+            let name = admin::approve_request_without_key(state, &actor, user, request).await?;
             format!(
                 "Approved {name}'s recovery request. A Manager of each shared vault re-adds them."
             )
         } else {
-            let name = admin::deny_request(state, &actor, request).await?;
+            let name = admin::deny_request(state, &actor, user, request).await?;
             format!("Denied {name}'s recovery request.")
         }))
     }
