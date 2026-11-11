@@ -27,6 +27,8 @@ mod server_account;
 mod server_e2e;
 mod server_grants;
 #[cfg(test)]
+mod server_grants_lying_tests;
+#[cfg(test)]
 mod server_grants_tests;
 #[cfg(test)]
 mod server_lying_tests;

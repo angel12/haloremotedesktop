@@ -480,3 +480,102 @@ fn a_directory_down_at_sign_in_has_its_own_error_kind() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::DirectoryUnavailable);
 }
+
+/// The directory story end to end through sync-http: a Manager with two
+/// devices, a directory user's device, and the server's own directory sync.
+#[test]
+fn a_directory_user_is_granted_syncs_both_ways_and_is_rotated_out_when_the_group_drops_them() {
+    use crate::server_access_tests::{pushed, rdp_host, wait_for_node};
+    use crate::server_grants_tests::world;
+    use crate::server_members_tests::credential_names;
+    use crate::{MemberRole, VaultState};
+
+    let w = world();
+    let t = &w.t;
+    // Ada's second device: online, unlocked, and left out of fulfilment so
+    // the first one is the one that signs.
+    let phone = Device::new("Ada's iPhone");
+    let signed = t.h.sign_in_as(&t.h.user, &phone);
+    let ada2 = signed.account;
+    ada2.unlock_key_pair("pw".into()).unwrap();
+    ada2.follow().grants.pause(true);
+    let phone_entry = ada2.attach_vault(t.entry.id.clone()).unwrap();
+    let phone_core = phone.registry.core(phone_entry.id.clone()).unwrap();
+    eventually("the phone has everything", || {
+        credential_names(&phone_core) == ["db login", "root login"]
+    });
+    let phone_members = ada2.vault_members(phone_entry.id.clone()).unwrap();
+
+    // A rule, and dana (in the group) signs in and sets up her keys: the
+    // first device fulfils her grant.
+    let rule = w.add_rule(
+        "halo-ops",
+        MemberRole::Editor,
+        crate::server_members_tests::all(),
+    );
+    let (dana, d_dana) = w.user("dana");
+    let member = w.wait_member("dana");
+    assert_eq!(member.via_groups, ["halo-ops"]);
+    assert_eq!(w.state().members[&dana.user_id()].via_rules, [rule]);
+
+    // The second device sees her, with the group she came through.
+    eventually("the phone was told", || {
+        phone
+            .listener
+            .members_changed
+            .lock()
+            .unwrap()
+            .contains(&phone_entry.id)
+    });
+    let seen = phone_members
+        .list()
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|m| m.username == "dana")
+        .expect("the phone sees dana");
+    assert_eq!(seen.role, MemberRole::Editor);
+    assert_eq!(seen.via_groups, ["halo-ops"]);
+    assert!(phone.listener.grants_refused.lock().unwrap().is_empty());
+
+    // Her device attaches the vault and syncs a record each way.
+    let (dana_entry, dana_core) = t.attach(&dana, &d_dana, &["db login", "root login"]);
+    assert_eq!(dana_core.state(), VaultState::Unlocked);
+    let (hers, _) = rdp_host(&dana_core, None, "dana-box");
+    pushed(&dana_core);
+    wait_for_node(&t.ada_core, &hers);
+    wait_for_node(&phone_core, &hers);
+    let (ours, _) = rdp_host(&t.ada_core, None, "ada-box");
+    pushed(&t.ada_core);
+    wait_for_node(&dana_core, &ours);
+
+    // The directory drops her from the group; the server's sync notices, a
+    // Manager device signs the removal and rotates, and she is told.
+    w.leave("halo-ops", "dana");
+    w.sync();
+    eventually("the left-groups notice", || {
+        [&t.d_ada, &phone]
+            .iter()
+            .any(|d| !d.listener.left_groups.lock().unwrap().is_empty())
+    });
+    let left: Vec<Vec<String>> = [&t.d_ada, &phone]
+        .iter()
+        .flat_map(|d| d.listener.left_groups.lock().unwrap().clone())
+        .map(|(_, names)| names)
+        .collect();
+    assert_eq!(left, [vec!["dana".to_owned()]]);
+    assert!(t.d_ada.listener.admin_removed.lock().unwrap().is_empty());
+    assert!(phone.listener.admin_removed.lock().unwrap().is_empty());
+    eventually("dana is gone", || w.member("dana").is_none());
+    eventually("her device is told", || {
+        d_dana
+            .listener
+            .gone
+            .lock()
+            .unwrap()
+            .contains(&dana_entry.id)
+    });
+    assert_eq!(dana.vault_status(dana_entry.id), None);
+    assert!(t.d_ada.listener.trust.lock().unwrap().is_empty());
+    assert!(phone.listener.trust.lock().unwrap().is_empty());
+}

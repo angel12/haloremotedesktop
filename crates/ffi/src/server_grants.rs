@@ -293,7 +293,7 @@ enum Outcome {
 }
 
 /// What the checks decided for one grant.
-enum Verdict {
+pub(crate) enum Verdict {
     Refuse(String),
     Skip,
     /// Can't be decided yet.
@@ -348,7 +348,11 @@ impl VaultMembers {
 
     /// Checks one pending grant against the verified vault (see the module
     /// docs). Pure but for pinning the user's keys.
-    fn judge(&self, fresh: &Fresh, grant: &PendingGrantOut) -> Result<Verdict, HaloError> {
+    pub(crate) fn judge(
+        &self,
+        fresh: &Fresh,
+        grant: &PendingGrantOut,
+    ) -> Result<Verdict, HaloError> {
         let user = grant.user_id;
         if user == self.my_id() {
             return Ok(Verdict::Skip);

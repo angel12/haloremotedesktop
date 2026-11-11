@@ -21,11 +21,11 @@ use crate::server_members_tests::{all, selected, trio, Trio};
 use crate::server_testing::{eventually, Device};
 use crate::{CredentialScope, KeyTrust, MemberInfo, MemberRole, ServerAccount, ServerSignIn};
 
-struct World {
-    t: Trio,
+pub(crate) struct World {
+    pub(crate) t: Trio,
     // Keeps the directory's server running.
     _ldap: LdapTestServer,
-    dir: Directory,
+    pub(crate) dir: Directory,
 }
 
 /// Waits until no pass is queued or running and none has started for 400 ms.
@@ -42,7 +42,7 @@ fn quiet(account: &ServerAccount, vault: Uuid) {
     });
 }
 
-fn world() -> World {
+pub(crate) fn world() -> World {
     let t = trio();
     t.ada.follow().pause_rotations(false);
     let dir = Directory::seeded(Profile::ActiveDirectory);
@@ -73,11 +73,11 @@ fn world() -> World {
 }
 
 impl World {
-    fn group(&self, name: &str) -> String {
+    pub(crate) fn group(&self, name: &str) -> String {
         format!("cn={name},ou=groups,{}", self.dir.base_dn())
     }
 
-    fn add_rule(&self, group: &str, role: MemberRole, scope: CredentialScope) -> Uuid {
+    pub(crate) fn add_rule(&self, group: &str, role: MemberRole, scope: CredentialScope) -> Uuid {
         let id = self
             .t
             .m
@@ -87,7 +87,7 @@ impl World {
     }
 
     /// A directory user signs in on a device of their own and sets up their keys.
-    fn user(&self, name: &str) -> (Arc<ServerAccount>, Device) {
+    pub(crate) fn user(&self, name: &str) -> (Arc<ServerAccount>, Device) {
         let device = Device::new(&format!("{name}'s Mac"));
         let account = device
             .registry
@@ -108,7 +108,7 @@ impl World {
         (account, device)
     }
 
-    fn member(&self, name: &str) -> Option<MemberInfo> {
+    pub(crate) fn member(&self, name: &str) -> Option<MemberInfo> {
         self.t
             .m
             .list()
@@ -118,20 +118,20 @@ impl World {
             .find(|m| m.username == name)
     }
 
-    fn wait_member(&self, name: &str) -> MemberInfo {
+    pub(crate) fn wait_member(&self, name: &str) -> MemberInfo {
         eventually(&format!("{name} to be a member"), || {
             self.member(name).is_some()
         });
         self.member(name).unwrap()
     }
 
-    fn state(&self) -> halo_vault_log::LogState {
+    pub(crate) fn state(&self) -> halo_vault_log::LogState {
         self.t.m.list().unwrap();
         let vault = self.t.ada_core.header_vault_id().unwrap();
         replay(vault, &self.t.ada_core.stored_trust().unwrap().log).unwrap()
     }
 
-    fn kinds(&self) -> Vec<&'static str> {
+    pub(crate) fn kinds(&self) -> Vec<&'static str> {
         self.t.m.list().unwrap();
         self.t
             .ada_core
@@ -143,7 +143,7 @@ impl World {
             .collect()
     }
 
-    fn sync(&self) {
+    pub(crate) fn sync(&self) {
         let done = self
             .t
             .h
@@ -153,12 +153,12 @@ impl World {
         assert!(matches!(done, RunResult::Finished(_)), "{done:?}");
     }
 
-    fn leave(&self, group: &str, user: &str) {
+    pub(crate) fn leave(&self, group: &str, user: &str) {
         let dn = self.dir.user(user).unwrap().dn;
         self.dir.remove_member(group, &dn);
     }
 
-    fn refused(&self) -> Vec<(String, String)> {
+    pub(crate) fn refused(&self) -> Vec<(String, String)> {
         self.t
             .d_ada
             .listener
@@ -170,7 +170,7 @@ impl World {
             .collect()
     }
 
-    fn vault(&self) -> Uuid {
+    pub(crate) fn vault(&self) -> Uuid {
         self.t.ada_core.header_vault_id().unwrap()
     }
 }
