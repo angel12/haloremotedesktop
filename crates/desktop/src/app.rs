@@ -10,18 +10,26 @@ use halo_ffi::{
     ProxmoxGuestRecord, Target, VaultEntry, VaultKind, VaultRegistry, VaultState,
 };
 use iced::widget::{
-    button, checkbox, column, container, row, rule, scrollable, space, text, text_input,
+    button, checkbox, column, container, pick_list, row, rule, scrollable, space, text, text_input,
 };
 use iced::{Element, Fill, Font, Subscription, Task};
 use zeroize::Zeroize;
 
+use crate::credentials::{self, CredentialsMessage, CredentialsPane};
+use crate::display::DisplaySettings;
 use crate::guests::{self, GuestMessage, GuestPicker, Outcome};
+use crate::inspector::{self, Inspector, InspectorMessage};
 use crate::keys::KeyStore;
+use crate::library::{self, MoveMessage, MovePane, TrashMessage, TrashPane};
+use crate::restore::{self, SavedTab};
+use crate::server::{self, Events, Server, ServerMessage, ServerPane};
 use crate::settings::Settings;
+use crate::shortcuts::Shortcut;
 use crate::tabs::{self, Tab, TabMessage};
+use crate::vault::{self, VaultMessage, VaultPane};
 use crate::worker::blocking;
 
-const PROTOCOLS: [ProtocolTag; 6] = [
+pub(crate) const PROTOCOLS: [ProtocolTag; 6] = [
     ProtocolTag::Ssh,
     ProtocolTag::Rdp,
     ProtocolTag::Vnc,
@@ -30,7 +38,7 @@ const PROTOCOLS: [ProtocolTag; 6] = [
     ProtocolTag::PiKvm,
 ];
 
-fn protocol_name(p: ProtocolTag) -> &'static str {
+pub(crate) fn protocol_name(p: ProtocolTag) -> &'static str {
     match p {
         ProtocolTag::Ssh => "SSH",
         ProtocolTag::Rdp => "RDP",
@@ -67,6 +75,19 @@ pub struct App {
     next_tab: u64,
     busy: bool,
     notice: Option<String>,
+    /// The sidebar's search text, and its hits in each unlocked vault.
+    search: String,
+    hits: Vec<(String, halo_ffi::SearchHit)>,
+    /// The last keyboard or mouse use, for auto-lock.
+    last_activity: std::time::Instant,
+    servers: Vec<Server>,
+    /// What the core reports from its threads (sync status, pulled changes).
+    events: Events,
+    /// Tabs from the last launch, not connected yet: (tab id, what it was).
+    waiting: Vec<(u64, SavedTab)>,
+    full_screen: bool,
+    /// The monitor's size in logical pixels, for RDP's "match the display".
+    monitor: Option<iced::Size>,
 }
 
 struct Vault {
@@ -79,6 +100,8 @@ struct Vault {
     expanded: HashSet<String>,
     /// Loaded children, keyed by parent (`None`: the top level). Empty while locked.
     rows: HashMap<Option<String>, Vec<NodeRow>>,
+    favorites: Vec<NodeRow>,
+    trash_count: usize,
 }
 
 impl Vault {
@@ -91,6 +114,8 @@ impl Vault {
             collapsed: false,
             expanded: HashSet::new(),
             rows: HashMap::new(),
+            favorites: Vec::new(),
+            trash_count: 0,
         };
         if let Err(e) = vault.reload() {
             vault.error = Some(e);
@@ -115,10 +140,14 @@ impl Vault {
             .as_ref()
             .map_or(VaultState::Failed, |core| core.state());
         self.rows.clear();
+        self.favorites.clear();
+        self.trash_count = 0;
         let Some(core) = self.unlocked_core().cloned() else {
             self.expanded.clear();
             return Ok(());
         };
+        self.favorites = core.favorites().map_err(|e| e.to_string())?;
+        self.trash_count = core.trash().map_or(0, |t| t.len());
         let mut pending = vec![None];
         while let Some(parent) = pending.pop() {
             let children = core.children(parent.clone()).map_err(|e| e.to_string())?;
@@ -186,6 +215,12 @@ enum Pane {
         endpoints: HashMap<String, EndpointInfo>,
     },
     Guests(GuestPicker),
+    Inspector(Inspector),
+    Credentials(CredentialsPane),
+    Trash(TrashPane),
+    Move(MovePane),
+    Vault(VaultPane),
+    Server(ServerPane),
     NewFolder {
         vault: String,
         parent: Option<String>,
@@ -211,6 +246,12 @@ impl Pane {
             | Pane::NewFolder { vault, .. }
             | Pane::NewHost { vault, .. } => Some(vault),
             Pane::Guests(picker) => Some(&picker.vault),
+            Pane::Inspector(p) => Some(&p.vault),
+            Pane::Credentials(p) => Some(&p.vault),
+            Pane::Trash(p) => Some(&p.vault),
+            Pane::Move(p) => Some(&p.vault),
+            Pane::Vault(p) => Some(&p.vault),
+            Pane::Server(_) => None,
         }
     }
 }
@@ -241,7 +282,11 @@ pub struct Created {
 
 #[derive(Clone)]
 pub enum Message {
-    Loaded(Result<(Arc<VaultRegistry>, Vec<Opened>), String>),
+    Loaded(Result<Loaded, String>),
+    Core(server::Event),
+    SignInServer,
+    OpenServer(String),
+    Server(ServerMessage),
     DismissNotice,
     // Creating a vault.
     NewVault,
@@ -292,11 +337,22 @@ pub enum Message {
     // Tabs.
     Connect {
         vault: String,
+        host: String,
         endpoint: String,
         host_name: String,
         protocol: ProtocolTag,
     },
+    Monitor(Option<iced::Size>),
+    /// Connect a tab from the last launch.
+    SelectWaiting(u64),
+    CloseWaiting(u64),
+    Shortcut(Shortcut),
+    /// Whether the network is up, when that changes.
+    Network(bool),
     WindowSize(iced::Size),
+    /// The window's mode, read back after a resize: the compositor can leave
+    /// full screen on its own (another window focused, a shortcut).
+    WindowMode(iced::window::Mode),
     Scale(f32),
     /// Open the guest picker for a Proxmox connection.
     ChooseGuest {
@@ -305,6 +361,34 @@ pub enum Message {
         endpoint: String,
     },
     Guests(GuestMessage),
+    EditNode {
+        vault: String,
+        id: String,
+    },
+    MoveNode {
+        vault: String,
+        id: String,
+    },
+    Favorite {
+        vault: String,
+        id: String,
+        on: bool,
+    },
+    OpenCredentials(String),
+    OpenTrash(String),
+    OpenVault(String),
+    ToggleVault(String),
+    Search(String),
+    Inspector(InspectorMessage),
+    Credentials(CredentialsMessage),
+    TrashPane(TrashMessage),
+    Move(MoveMessage),
+    VaultPane(VaultMessage),
+    AutoLock(u32),
+    /// The user pressed a key, clicked or scrolled.
+    Activity,
+    /// Time to check whether auto-lock is due.
+    Tick,
     /// The screen on show has a new frame; the redraw after any message draws it.
     Frame,
     SelectTab(Option<u64>),
@@ -331,13 +415,27 @@ impl App {
             next_tab: 1,
             busy: true,
             notice: None,
+            search: String::new(),
+            hits: Vec::new(),
+            last_activity: std::time::Instant::now(),
+            servers: Vec::new(),
+            events: Events::default(),
+            waiting: Vec::new(),
+            full_screen: false,
+            monitor: None,
         };
-        let keys = app.keys();
-        let load = Task::perform(blocking(move || open_all(&root, keys)), Message::Loaded);
+        let (keys, events) = (app.keys(), app.events.clone());
+        let load = Task::perform(
+            blocking(move || open_all(&root, keys, &events)),
+            Message::Loaded,
+        );
         let scale = iced::window::latest()
             .and_then(iced::window::scale_factor)
             .map(Message::Scale);
-        (app, Task::batch([load, scale]))
+        let monitor = iced::window::latest()
+            .and_then(iced::window::monitor_size)
+            .map(Message::Monitor);
+        (app, Task::batch([load, scale, monitor]))
     }
 
     pub fn title(&self) -> String {
@@ -367,24 +465,214 @@ impl App {
             .map(|watch| {
                 Subscription::run_with(watch, crate::screen::frames).map(|_| Message::Frame)
             });
-        Subscription::batch([sessions, window].into_iter().chain(frames))
+        let activity = iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+            | iced::Event::Mouse(
+                iced::mouse::Event::ButtonPressed(_) | iced::mouse::Event::WheelScrolled { .. },
+            ) => Some(Message::Activity),
+            _ => None,
+        });
+        let any_unlocked = self.vaults.iter().any(|v| v.state == VaultState::Unlocked);
+        let ticks = (self.settings.auto_lock_minutes > 0 && any_unlocked)
+            .then(|| Subscription::run(ticks).map(|()| Message::Tick));
+        let core_events =
+            Subscription::run_with(self.events.clone(), Events::stream).map(Message::Core);
+        // Shortcuts only reach here when no widget used the key.
+        let shortcuts = iced::event::listen_with(|event, status, _| match (event, status) {
+            (
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }),
+                iced::event::Status::Ignored,
+            ) => crate::shortcuts::shortcut(&key, modifiers).map(Message::Shortcut),
+            _ => None,
+        });
+        let network = Subscription::run(network).map(Message::Network);
+        Subscription::batch(
+            [sessions, window, activity, core_events, shortcuts, network]
+                .into_iter()
+                .chain(frames)
+                .chain(ticks),
+        )
+    }
+
+    /// Unlocked vaults as (id, name, core), for the Move pane.
+    fn unlocked_vaults(&self) -> Vec<(String, String, Arc<HaloCore>)> {
+        self.vaults
+            .iter()
+            .filter_map(|v| {
+                v.unlocked_core()
+                    .map(|c| (v.entry.id.clone(), v.entry.name.clone(), c.clone()))
+            })
+            .collect()
+    }
+
+    /// The server account a vault syncs with, if it's a server vault.
+    fn server_of(&self, vault: &str) -> Option<&Server> {
+        let account = match &self.vault(vault)?.entry.kind {
+            VaultKind::Server { account_id, .. } => account_id.clone(),
+            _ => return None,
+        };
+        self.servers.iter().find(|s| s.id() == account)
+    }
+
+    /// How a server vault's sync is going, for its sidebar header.
+    fn sync_label(&self, vault: &Vault) -> String {
+        self.server_of(&vault.entry.id)
+            .and_then(|s| {
+                s.account
+                    .vault_status(vault.entry.id.clone())
+                    .or(Some(s.status.clone()))
+            })
+            .map(|status| server::status_label(&status))
+            .unwrap_or_default()
+    }
+
+    fn refresh_servers(&mut self) {
+        for s in &mut self.servers {
+            s.refresh();
+        }
+    }
+
+    /// Brings the vault list in line with the registry: vaults added (a server
+    /// vault made or attached) or gone, and states changed.
+    fn reload_vaults(&mut self) {
+        let Some(registry) = self.registry.clone() else {
+            return;
+        };
+        let entries = registry.vaults();
+        self.vaults
+            .retain(|v| entries.iter().any(|e| e.id == v.entry.id));
+        for entry in entries {
+            match self.vaults.iter_mut().find(|v| v.entry.id == entry.id) {
+                Some(v) => {
+                    v.entry = entry;
+                    let _ = v.reload();
+                }
+                None => {
+                    let id = entry.id.clone();
+                    let vault = match registry.core(id.clone()) {
+                        Ok(core) => {
+                            core.set_listener(Some(self.events.core_listener(id)));
+                            Vault::new(entry, Some(core), None)
+                        }
+                        Err(e) => Vault::new(entry, None, Some(e.to_string())),
+                    };
+                    self.vaults.push(vault);
+                }
+            }
+        }
+        if !self.vaults.is_empty() && matches!(self.screen, Screen::Create(_)) {
+            self.screen = Screen::Main;
+        }
+        self.run_search();
+    }
+
+    /// A server vault's name arrives with its first pull: show it.
+    fn adopt_pulled_name(&mut self, vault_id: &str) {
+        let Some(registry) = self.registry.clone() else {
+            return;
+        };
+        let Some(v) = self.vault_mut(vault_id) else {
+            return;
+        };
+        let pulled = v
+            .unlocked_core()
+            .and_then(|c| c.vault_name().ok().flatten());
+        if let Some(name) = pulled.filter(|n| *n != v.entry.name) {
+            if registry
+                .set_cached_name(vault_id.to_owned(), name.clone())
+                .is_ok()
+            {
+                v.entry.name = name;
+            }
+        }
+    }
+
+    fn run_search(&mut self) {
+        self.hits.clear();
+        let text = self.search.trim();
+        if text.is_empty() {
+            return;
+        }
+        for v in &self.vaults {
+            if let Some(core) = v.unlocked_core() {
+                for hit in core.search(text.to_owned()).unwrap_or_default() {
+                    self.hits.push((v.entry.id.clone(), hit));
+                }
+            }
+        }
     }
 
     /// What a new graphical session asks for: the area beside the sidebar
     /// and under the tab bar, and the keyboard layout.
-    fn graphical_open(&self, protocol: ProtocolTag) -> halo_ffi::GraphicalOpen {
+    fn graphical_open(
+        &self,
+        protocol: ProtocolTag,
+        settings: &DisplaySettings,
+    ) -> halo_ffi::GraphicalOpen {
+        // The area under the tab bar and toolbar, beside the sidebar unless full screen.
+        let side = if self.full_screen { 0.0 } else { 301.0 };
         let view = iced::Size::new(
-            (self.window.width - 301.0).max(200.0),
-            (self.window.height - 41.0).max(200.0),
+            (self.window.width - side).max(200.0),
+            (self.window.height - 75.0).max(200.0),
         );
-        let (width, height, scale_percent) = tabs::remote_size(protocol, view, self.scale);
+        let (width, height, scale_percent) =
+            settings.first(protocol, view, self.monitor, self.scale);
+        let layout = settings.keyboard_layout.trim();
         halo_ffi::GraphicalOpen {
             width,
             height,
             scale_percent,
-            keyboard_layout: keyboard_layout(),
+            keyboard_layout: if layout.is_empty() || layout == "auto" {
+                keyboard_layout()
+            } else {
+                layout.to_owned()
+            },
             phone: false,
         }
+    }
+
+    /// Saves the open tabs (connected and waiting) for the next launch.
+    fn save_tabs(&self) {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(Tab::saved)
+            .chain(self.waiting.iter().map(|w| w.1.clone()))
+            .collect();
+        let _ = restore::save(&self.root, tabs);
+    }
+
+    fn set_full_screen(&mut self, on: bool) -> Task<Message> {
+        self.full_screen = on;
+        let mode = if on {
+            iced::window::Mode::Fullscreen
+        } else {
+            iced::window::Mode::Windowed
+        };
+        iced::window::latest().and_then(move |id| iced::window::set_mode(id, mode))
+    }
+
+    fn shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
+        // The Library, then each tab, in order.
+        let order: Vec<Option<u64>> = std::iter::once(None)
+            .chain(self.tabs.iter().map(|t| Some(t.id)))
+            .collect();
+        let at = order.iter().position(|t| *t == self.active).unwrap_or(0);
+        match shortcut {
+            Shortcut::NextTab => self.active = order[(at + 1) % order.len()],
+            Shortcut::PreviousTab => self.active = order[(at + order.len() - 1) % order.len()],
+            Shortcut::CloseTab => {
+                if let Some(id) = self.active {
+                    return self.update(Message::CloseTab(id));
+                }
+            }
+            Shortcut::FullScreen => {
+                if self.full_screen || self.active.is_some() {
+                    return self.set_full_screen(!self.full_screen);
+                }
+            }
+        }
+        Task::none()
     }
 
     /// Where vault keys go: the keyring only while "Remember vault keys" is on.
@@ -424,6 +712,7 @@ impl App {
         if let Err(e) = result {
             self.notice = Some(e);
         }
+        self.run_search();
         if self.pane.vault() != Some(vault_id) {
             return;
         }
@@ -437,6 +726,23 @@ impl App {
             },
             (Pane::Unlock { .. }, Some(_)) | (_, None) => self.pane = Pane::Empty,
             _ => {}
+        }
+    }
+
+    /// Reloads a vault's tree and search hits, leaving the pane alone unless the
+    /// vault locked.
+    fn refresh_keeping_pane(&mut self, vault_id: &str) {
+        if let Some(vault) = self.vault_mut(vault_id) {
+            if let Err(e) = vault.reload() {
+                self.notice = Some(e);
+            }
+        }
+        self.run_search();
+        let locked = self
+            .vault(vault_id)
+            .is_none_or(|v| v.state != VaultState::Unlocked);
+        if locked && self.pane.vault() == Some(vault_id) && !matches!(self.pane, Pane::Vault(_)) {
+            self.pane = Pane::Empty;
         }
     }
 
@@ -454,15 +760,28 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Loaded(Ok((registry, opened))) => {
+            Message::Loaded(Ok(loaded)) => {
+                let Loaded {
+                    registry,
+                    opened,
+                    servers,
+                    notices,
+                } = loaded;
                 self.busy = false;
                 self.registry = Some(registry);
+                self.servers = servers;
+                if let Some(n) = notices.into_iter().next() {
+                    self.notice = Some(n);
+                }
                 for o in opened {
                     if let Some(n) = o.notice {
                         self.notice = Some(format!("{}: {n}", o.entry.name));
                     }
                     let vault = match o.core {
-                        Ok(core) => Vault::new(o.entry, Some(core), None),
+                        Ok(core) => {
+                            core.set_listener(Some(self.events.core_listener(o.entry.id.clone())));
+                            Vault::new(o.entry, Some(core), None)
+                        }
                         Err(e) => Vault::new(o.entry, None, Some(e)),
                     };
                     self.vaults.push(vault);
@@ -472,10 +791,15 @@ impl App {
                 } else {
                     Screen::Main
                 };
-                if let Some(first_locked) = self
-                    .vaults
-                    .iter()
-                    .find(|v| v.state == VaultState::Locked && !v.is_server())
+                // Last launch's tabs come back, not connected.
+                for saved in restore::load(&self.root) {
+                    if self.vault(&saved.vault).is_some() {
+                        self.waiting.push((self.next_tab, saved));
+                        self.next_tab += 1;
+                    }
+                }
+                if let Some(first_locked) =
+                    self.vaults.iter().find(|v| v.state == VaultState::Locked)
                 {
                     self.pane = Pane::Unlock {
                         vault: first_locked.entry.id.clone(),
@@ -559,7 +883,7 @@ impl App {
                 };
                 match vault.state {
                     VaultState::Unlocked => vault.collapsed = !vault.collapsed,
-                    VaultState::Locked if !vault.is_server() => {
+                    VaultState::Locked => {
                         self.show(Pane::Unlock {
                             vault: id,
                             secret: String::new(),
@@ -590,6 +914,205 @@ impl App {
                         row,
                         endpoints,
                     });
+                }
+            }
+            Message::EditNode { vault, id } => {
+                if let Some(core) = self.vault(&vault).and_then(|v| v.unlocked_core().cloned()) {
+                    self.show(Pane::Inspector(Inspector::open(vault, id, core)));
+                }
+            }
+            Message::MoveNode { vault, id } => {
+                if let Some(registry) = self.registry.clone() {
+                    let vaults = self.unlocked_vaults();
+                    if let Some(pane) = MovePane::open(registry, vault, vec![id], vaults) {
+                        self.show(Pane::Move(pane));
+                    }
+                }
+            }
+            Message::Favorite { vault, id, on } => {
+                if let Some(core) = self.vault(&vault).and_then(|v| v.unlocked_core().cloned()) {
+                    match core.set_favorite(vec![id], on) {
+                        Ok(()) => self.refresh(&vault),
+                        Err(e) => self.notice = Some(e.to_string()),
+                    }
+                }
+            }
+            Message::OpenCredentials(vault) => {
+                if let Some(core) = self.vault(&vault).and_then(|v| v.unlocked_core().cloned()) {
+                    self.show(Pane::Credentials(CredentialsPane::open(vault, core)));
+                }
+            }
+            Message::OpenTrash(vault) => {
+                if let Some(core) = self.vault(&vault).and_then(|v| v.unlocked_core().cloned()) {
+                    self.show(Pane::Trash(TrashPane::open(vault, core)));
+                }
+            }
+            Message::OpenVault(id) => {
+                let (Some(registry), Some(v)) = (self.registry.clone(), self.vault(&id)) else {
+                    return Task::none();
+                };
+                if let Some(core) = v.core.clone() {
+                    let pane = VaultPane::open(
+                        id,
+                        v.entry.name.clone(),
+                        v.entry.kind.clone(),
+                        registry,
+                        core,
+                    );
+                    self.show(Pane::Vault(pane));
+                }
+            }
+            Message::ToggleVault(id) => {
+                if let Some(v) = self.vault_mut(&id) {
+                    v.collapsed = !v.collapsed;
+                }
+            }
+            Message::Search(text) => {
+                self.search = text;
+                self.run_search();
+            }
+            Message::Inspector(message) => {
+                let Pane::Inspector(pane) = &mut self.pane else {
+                    return Task::none();
+                };
+                let (task, outcome) = pane.update(message);
+                let (vault, node) = (pane.vault.clone(), pane.node.clone());
+                match outcome {
+                    inspector::Outcome::Stay => {}
+                    inspector::Outcome::Changed => self.refresh_keeping_pane(&vault),
+                    inspector::Outcome::ChooseGuest { host, endpoint } => {
+                        return self.update(Message::ChooseGuest {
+                            vault,
+                            host,
+                            endpoint,
+                        });
+                    }
+                    inspector::Outcome::Close => {
+                        return self.update(Message::SelectNode { vault, id: node });
+                    }
+                }
+                return task.map(Message::Inspector);
+            }
+            Message::Credentials(message) => {
+                let Pane::Credentials(pane) = &mut self.pane else {
+                    return Task::none();
+                };
+                let (task, outcome) = pane.update(message);
+                let vault = pane.vault.clone();
+                match outcome {
+                    credentials::Outcome::Stay => {}
+                    credentials::Outcome::Changed => self.refresh_keeping_pane(&vault),
+                    credentials::Outcome::Close => self.show(Pane::Empty),
+                }
+                return task.map(Message::Credentials);
+            }
+            Message::TrashPane(message) => {
+                let Pane::Trash(pane) = &mut self.pane else {
+                    return Task::none();
+                };
+                let (task, outcome) = pane.update(message);
+                let vault = pane.vault.clone();
+                match outcome {
+                    library::Outcome::Changed => self.refresh_keeping_pane(&vault),
+                    library::Outcome::Close => self.show(Pane::Empty),
+                    library::Outcome::Stay | library::Outcome::Moved { .. } => {}
+                }
+                return task.map(Message::TrashPane);
+            }
+            Message::Move(message) => {
+                let Pane::Move(pane) = &mut self.pane else {
+                    return Task::none();
+                };
+                let (task, outcome) = pane.update(message);
+                let from = pane.vault.clone();
+                match outcome {
+                    library::Outcome::Moved { vault, selected } => {
+                        self.refresh(&from);
+                        self.refresh(&vault);
+                        self.show(Pane::Empty);
+                        if let Some(id) = selected {
+                            // Show where it went: open its folders, select it.
+                            if let Some(core) =
+                                self.vault(&vault).and_then(|v| v.unlocked_core().cloned())
+                            {
+                                let mut parent =
+                                    core.node(id.clone()).ok().and_then(|r| r.parent_id);
+                                while let Some(p) = parent {
+                                    parent = core.node(p.clone()).ok().and_then(|r| r.parent_id);
+                                    if let Some(v) = self.vault_mut(&vault) {
+                                        v.expanded.insert(p);
+                                    }
+                                }
+                                self.refresh(&vault);
+                            }
+                            return self.update(Message::SelectNode { vault, id });
+                        }
+                    }
+                    library::Outcome::Close => self.show(Pane::Empty),
+                    library::Outcome::Changed | library::Outcome::Stay => {}
+                }
+                return task.map(Message::Move);
+            }
+            Message::VaultPane(message) => {
+                let Pane::Vault(pane) = &mut self.pane else {
+                    return Task::none();
+                };
+                let (task, outcome) = pane.update(message);
+                let vault = pane.vault.clone();
+                match outcome {
+                    vault::Outcome::Stay => {}
+                    vault::Outcome::Changed => {
+                        // The registry has the new name.
+                        let entry = self
+                            .registry
+                            .as_ref()
+                            .and_then(|r| r.vaults().into_iter().find(|e| e.id == vault));
+                        if let (Some(entry), Some(v)) = (entry, self.vault_mut(&vault)) {
+                            v.entry = entry;
+                        }
+                        self.refresh_keeping_pane(&vault);
+                    }
+                    vault::Outcome::Locked => {
+                        self.refresh_keeping_pane(&vault);
+                        self.notice =
+                            Some("Restored. Unlock the vault with the backup's passphrase.".into());
+                        self.show(Pane::Unlock {
+                            vault,
+                            secret: String::new(),
+                            recovery: false,
+                        });
+                    }
+                    vault::Outcome::Removed => {
+                        self.vaults.retain(|v| v.entry.id != vault);
+                        self.show(Pane::Empty);
+                        if self.vaults.is_empty() {
+                            self.screen = Screen::Create(CreateForm::new("Halo", false));
+                        }
+                    }
+                    vault::Outcome::Close => self.show(Pane::Empty),
+                }
+                return task.map(Message::VaultPane);
+            }
+            Message::AutoLock(minutes) => {
+                let before = self.settings;
+                self.settings.auto_lock_minutes = minutes;
+                if let Err(e) = self.settings.save(&self.root) {
+                    self.settings = before;
+                    self.notice = Some(format!("Couldn't save the setting: {e}"));
+                }
+                self.last_activity = std::time::Instant::now();
+            }
+            Message::Activity => self.last_activity = std::time::Instant::now(),
+            Message::Tick => {
+                let minutes = self.settings.auto_lock_minutes;
+                let idle = self.last_activity.elapsed().as_secs();
+                let any_unlocked = self.vaults.iter().any(|v| v.state == VaultState::Unlocked);
+                if minutes > 0 && any_unlocked && idle >= u64::from(minutes) * 60 {
+                    self.notice = Some(format!(
+                        "Locked after {minutes} minute{} without use.",
+                        if minutes == 1 { "" } else { "s" }
+                    ));
+                    return self.update(Message::LockAll);
                 }
             }
             Message::ChooseGuest {
@@ -704,6 +1227,31 @@ impl App {
                 if self.busy || secret.is_empty() {
                     return Task::none();
                 }
+                // A server vault opens with its account's key pair, which opens
+                // every vault of that account.
+                if let Some(server) = self.server_of(vault) {
+                    if server.signed_out() {
+                        let id = server.id().to_owned();
+                        return self.update(Message::OpenServer(id));
+                    }
+                    let (Some(registry), account) = (self.registry.clone(), server.account.clone())
+                    else {
+                        return Task::none();
+                    };
+                    self.busy = true;
+                    self.notice = None;
+                    let (vault, secret, recovery, keys) =
+                        (vault.clone(), secret.clone(), *recovery, self.keys());
+                    return Task::perform(
+                        blocking(move || {
+                            server::unlock_key_pair(&registry, &account, keys, secret, recovery)
+                        }),
+                        move |result| Message::Unlocked {
+                            vault: vault.clone(),
+                            result,
+                        },
+                    );
+                }
                 self.busy = true;
                 self.notice = None;
                 let (vault, secret, recovery, keys) =
@@ -725,10 +1273,97 @@ impl App {
                             self.notice = Some(key_not_saved(&e));
                         }
                         self.pane = Pane::Empty;
-                        self.refresh(&vault);
+                        // A server vault's unlock opened the account's others too.
+                        let ids: Vec<String> =
+                            self.vaults.iter().map(|v| v.entry.id.clone()).collect();
+                        for id in ids {
+                            self.refresh(&id);
+                        }
+                        self.refresh_servers();
+                        let _ = vault;
                     }
                     Err(e) => self.notice = Some(e),
                 }
+            }
+            Message::Core(event) => match event {
+                server::Event::Status(account) => {
+                    if let Some(s) = self.servers.iter_mut().find(|s| s.id() == account) {
+                        s.refresh();
+                    }
+                }
+                server::Event::VaultChanged(id) => {
+                    self.adopt_pulled_name(&id);
+                    self.refresh_keeping_pane(&id);
+                }
+                server::Event::Notice { vault, message } => {
+                    let name = vault.and_then(|id| self.vault(&id).map(|v| v.entry.name.clone()));
+                    self.notice = Some(match name {
+                        Some(name) => format!("{name}: {message}"),
+                        None => message,
+                    });
+                }
+                server::Event::VaultGone(id) => {
+                    let name = self
+                        .vault(&id)
+                        .map(|v| v.entry.name.clone())
+                        .unwrap_or_default();
+                    self.notice = Some(format!(
+                        "{name} was deleted on the server, or your access to it was removed. \
+                         Save a backup from its page if you need it, then remove it."
+                    ));
+                }
+            },
+            Message::SignInServer => {
+                if let Some(registry) = self.registry.clone() {
+                    let pane = ServerPane::sign_in(registry, self.events.clone(), self.keys());
+                    self.show(Pane::Server(pane));
+                }
+            }
+            Message::OpenServer(id) => {
+                let (Some(registry), Some(server)) = (
+                    self.registry.clone(),
+                    self.servers.iter().find(|s| s.id() == id),
+                ) else {
+                    return Task::none();
+                };
+                let (pane, task) =
+                    ServerPane::open(registry, self.events.clone(), self.keys(), server);
+                self.show(Pane::Server(pane));
+                return task.map(Message::Server);
+            }
+            Message::Server(message) => {
+                let Pane::Server(pane) = &mut self.pane else {
+                    return Task::none();
+                };
+                let (task, outcome) = pane.update(message);
+                match outcome {
+                    server::Outcome::Stay => {}
+                    server::Outcome::SignedIn(server) => {
+                        self.servers.retain(|s| s.id() != server.id());
+                        self.servers.push(server);
+                        self.reload_vaults();
+                    }
+                    server::Outcome::VaultsChanged => {
+                        self.reload_vaults();
+                        self.refresh_servers();
+                    }
+                    server::Outcome::SignedOut(account) => {
+                        self.refresh_servers();
+                        self.reload_vaults();
+                        let host = self
+                            .servers
+                            .iter()
+                            .find(|s| s.id() == account)
+                            .map_or_else(String::new, |s| format!(" of {}", s.info.host));
+                        self.notice = Some(format!("Signed out{host}. Its vaults are locked."));
+                    }
+                    server::Outcome::Removed(id) => {
+                        self.servers.retain(|s| s.id() != id);
+                        self.show(Pane::Settings);
+                    }
+                    server::Outcome::Close => self.show(Pane::Settings),
+                }
+                return task.map(Message::Server);
             }
 
             Message::FormName(s) => match &mut self.pane {
@@ -769,11 +1404,20 @@ impl App {
                 }
             }
 
-            Message::WindowSize(size) => self.window = size,
+            Message::WindowSize(size) => {
+                self.window = size;
+                return iced::window::latest()
+                    .and_then(iced::window::mode)
+                    .map(Message::WindowMode);
+            }
+            Message::WindowMode(mode) => {
+                self.full_screen = mode == iced::window::Mode::Fullscreen;
+            }
             Message::Frame => {}
             Message::Scale(scale) => self.scale = scale,
             Message::Connect {
                 vault,
+                host,
                 endpoint,
                 host_name,
                 protocol,
@@ -781,14 +1425,67 @@ impl App {
                 let Some(core) = self.vault(&vault).and_then(|v| v.unlocked_core().cloned()) else {
                     return Task::none();
                 };
-                let open = self.graphical_open(protocol);
-                match Tab::open(self.next_tab, host_name, endpoint, protocol, core, open) {
+                let settings = if protocol == ProtocolTag::Ssh {
+                    DisplaySettings::default()
+                } else {
+                    DisplaySettings::read(&core, &host, &endpoint)
+                };
+                let open = self.graphical_open(protocol, &settings);
+                let id = self.next_tab;
+                match Tab::open(
+                    id, vault, host, host_name, endpoint, protocol, core, open, settings,
+                ) {
                     Ok(tab) => {
                         self.active = Some(tab.id);
                         self.next_tab += 1;
                         self.tabs.push(tab);
+                        self.save_tabs();
                     }
                     Err(e) => self.notice = Some(e.to_string()),
+                }
+            }
+            Message::Monitor(size) => self.monitor = size,
+            Message::SelectWaiting(id) => {
+                let Some(i) = self.waiting.iter().position(|w| w.0 == id) else {
+                    return Task::none();
+                };
+                let saved = self.waiting[i].1.clone();
+                let Some(core) = self
+                    .vault(&saved.vault)
+                    .and_then(|v| v.unlocked_core().cloned())
+                else {
+                    // Unlock its vault first; the tab connects when clicked again.
+                    self.notice = Some("Unlock this tab's vault to connect it.".into());
+                    return self.update(Message::VaultClicked(saved.vault));
+                };
+                let found = core.node(saved.host.clone()).ok().and_then(|row| {
+                    let e = row.endpoints.iter().find(|e| e.id == saved.endpoint)?;
+                    Some((row.name.clone(), e.protocol))
+                });
+                self.waiting.remove(i);
+                let Some((host_name, protocol)) = found else {
+                    self.notice = Some("That connection no longer exists.".into());
+                    self.save_tabs();
+                    return Task::none();
+                };
+                return self.update(Message::Connect {
+                    vault: saved.vault,
+                    host: saved.host,
+                    endpoint: saved.endpoint,
+                    host_name,
+                    protocol,
+                });
+            }
+            Message::CloseWaiting(id) => {
+                self.waiting.retain(|w| w.0 != id);
+                self.save_tabs();
+            }
+            Message::Shortcut(shortcut) => return self.shortcut(shortcut),
+            Message::Network(up) => {
+                for v in &self.vaults {
+                    if let Some(core) = v.unlocked_core() {
+                        core.network_changed(up);
+                    }
                 }
             }
             Message::SelectTab(id) => self.active = id,
@@ -801,7 +1498,15 @@ impl App {
                             .get(i.min(self.tabs.len().saturating_sub(1)))
                             .map(|t| t.id);
                     }
+                    if self.tabs.is_empty() && self.full_screen {
+                        self.save_tabs();
+                        return self.set_full_screen(false);
+                    }
                 }
+                self.save_tabs();
+            }
+            Message::Tab(_, TabMessage::Toolbar(tabs::ToolbarAction::FullScreen)) => {
+                return self.set_full_screen(!self.full_screen);
             }
             Message::Tab(id, message) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
@@ -900,6 +1605,7 @@ impl App {
             ),
             Screen::Create(form) => self.create_view(form),
             Screen::RecoveryKey { code } => recovery_view(code),
+            Screen::Main if self.full_screen && self.active.is_some() => self.main_view(),
             Screen::Main => row![
                 container(self.sidebar()).width(300).height(Fill),
                 rule::vertical(1),
@@ -929,7 +1635,7 @@ impl App {
     }
 
     fn tab_bar(&self) -> Element<'_, Message> {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() && self.waiting.is_empty() {
             return space().height(0).into();
         }
         let style = |selected: bool| {
@@ -960,6 +1666,26 @@ impl App {
                 .align_y(iced::Center),
             );
         }
+        // Last launch's tabs, not connected: a click connects one.
+        for (id, saved) in &self.waiting {
+            let name = self
+                .vault(&saved.vault)
+                .and_then(|v| v.unlocked_core())
+                .and_then(|c| c.node(saved.host.clone()).ok())
+                .map_or_else(|| "Not connected".to_owned(), |r| r.name);
+            bar = bar.push(
+                row![
+                    button(text(name).size(14).style(text::secondary))
+                        .style(button::text)
+                        .on_press(Message::SelectWaiting(*id)),
+                    button(text("×").size(14))
+                        .style(button::text)
+                        .padding([4, 6])
+                        .on_press(Message::CloseWaiting(*id)),
+                ]
+                .align_y(iced::Center),
+            );
+        }
         column![
             scrollable(bar).direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new().width(4).scroller_width(4)
@@ -973,7 +1699,7 @@ impl App {
         match self.active.and_then(|id| self.tab(id)) {
             Some(tab) => {
                 let id = tab.id;
-                tab.view().map(move |m| Message::Tab(id, m))
+                tab.view(self.full_screen).map(move |m| Message::Tab(id, m))
             }
             None => container(self.pane_view())
                 .padding(24)
@@ -1031,17 +1757,66 @@ impl App {
 
     fn sidebar(&self) -> Element<'_, Message> {
         let mut list = column![].spacing(2).padding(8);
-        for vault in &self.vaults {
-            list = list.push(self.vault_header(vault));
-            if vault.state == VaultState::Unlocked && !vault.collapsed {
+        if self.search.trim().is_empty() {
+            for vault in &self.vaults {
+                list = list.push(self.vault_header(vault));
+                if vault.state != VaultState::Unlocked || vault.collapsed {
+                    continue;
+                }
+                let id = &vault.entry.id;
+                for f in &vault.favorites {
+                    list = list.push(self.node_button(id, f, format!("★ {}", f.name), 1));
+                }
                 list = self.push_children(list, vault, None, 1);
                 if vault.rows.get(&None).is_none_or(Vec::is_empty) {
                     list = list.push(container(text("No computers yet").size(13)).padding([4, 28]));
                 }
+                let trash = match vault.trash_count {
+                    0 => "Trash".to_owned(),
+                    n => format!("Trash ({n})"),
+                };
+                list = list.push(
+                    row![
+                        space().width(22),
+                        button(text("Credentials").size(12))
+                            .style(button::text)
+                            .on_press(Message::OpenCredentials(id.clone())),
+                        button(text(trash).size(12))
+                            .style(button::text)
+                            .on_press(Message::OpenTrash(id.clone())),
+                    ]
+                    .spacing(4),
+                );
+            }
+        } else {
+            for (vault, hit) in &self.hits {
+                let path = if hit.path.is_empty() {
+                    self.vault(vault)
+                        .map(|v| v.entry.name.clone())
+                        .unwrap_or_default()
+                } else {
+                    hit.path.join(" › ")
+                };
+                list = list.push(
+                    button(column![
+                        text(hit.row.name.as_str()).size(14),
+                        text(path).size(11)
+                    ])
+                    .style(button::text)
+                    .width(Fill)
+                    .on_press(Message::SelectNode {
+                        vault: vault.clone(),
+                        id: hit.row.id.clone(),
+                    }),
+                );
+            }
+            if self.hits.is_empty() {
+                list = list.push(container(text("Nothing matches.").size(13)).padding([4, 8]));
             }
         }
         let any_unlocked = self.vaults.iter().any(|v| v.state == VaultState::Unlocked);
         column![
+            container(text_input("Search", &self.search).on_input(Message::Search)).padding([8, 8]),
             scrollable(list).height(Fill),
             rule::horizontal(1),
             row![
@@ -1061,47 +1836,100 @@ impl App {
         .into()
     }
 
-    fn vault_header<'a>(&'a self, vault: &'a Vault) -> Element<'a, Message> {
-        let status = match (vault.state, &vault.error) {
-            (_, Some(_)) => "can't open",
-            (VaultState::Unlocked, _) => "",
-            (VaultState::Locked, _) if vault.is_server() => "server, not supported yet",
-            (VaultState::Locked, _) => "locked",
-            (VaultState::NoVault, _) => "not set up",
-            (VaultState::Failed, _) => "failed",
-        };
+    /// A row in the sidebar that selects `row`.
+    fn node_button<'a>(
+        &'a self,
+        vault: &str,
+        row: &NodeRow,
+        label: String,
+        depth: u16,
+    ) -> Element<'a, Message> {
         let selected = self.active.is_none()
-            && matches!(&self.pane, Pane::Unlock { vault: v, .. } if *v == vault.entry.id);
-        let mut header = row![button(
-            row![
-                text(vault.entry.name.as_str()).font(Font {
-                    weight: iced::font::Weight::Bold,
-                    ..Font::DEFAULT
+            && matches!(&self.pane, Pane::Node { row: r, .. } if r.id == row.id);
+        row![
+            space().width(f32::from(depth) * 14.0 + 21.0),
+            button(text(label).size(14))
+                .style(if selected {
+                    button::primary
+                } else {
+                    button::text
+                })
+                .width(Fill)
+                .padding([3, 6])
+                .on_press(Message::SelectNode {
+                    vault: vault.to_owned(),
+                    id: row.id.clone(),
                 }),
-                text(status).size(12),
-            ]
-            .spacing(8)
-            .align_y(iced::Center),
-        )
-        .style(if selected {
-            button::primary
+        ]
+        .align_y(iced::Center)
+        .into()
+    }
+
+    fn vault_header<'a>(&'a self, vault: &'a Vault) -> Element<'a, Message> {
+        let status: String = match (vault.state, &vault.error) {
+            (_, Some(_)) => "can't open".into(),
+            (VaultState::Unlocked, _) if vault.is_server() => self.sync_label(vault),
+            (VaultState::Unlocked, _) => String::new(),
+            (VaultState::Locked, _) => "locked".into(),
+            (VaultState::NoVault, _) => "not set up".into(),
+            (VaultState::Failed, _) => "failed".into(),
+        };
+        let id = vault.entry.id.clone();
+        let selected = self.active.is_none()
+            && match &self.pane {
+                Pane::Unlock { vault: v, .. } => *v == id,
+                Pane::Vault(p) => p.vault == id,
+                _ => false,
+            };
+        let unlocked = vault.state == VaultState::Unlocked;
+        let toggle: Element<'a, Message> = if unlocked {
+            button(text(if vault.collapsed { "▸" } else { "▾" }).size(13))
+                .style(button::text)
+                .padding([2, 4])
+                .on_press(Message::ToggleVault(id.clone()))
+                .into()
         } else {
-            button::text
-        })
-        .width(Fill)
-        .on_press(Message::VaultClicked(vault.entry.id.clone())),]
+            space().width(21).into()
+        };
+        // An unlocked vault's name opens its page; a locked one's, the unlock form.
+        let open = if unlocked {
+            Message::OpenVault(id.clone())
+        } else {
+            Message::VaultClicked(id.clone())
+        };
+        let mut header = row![
+            toggle,
+            button(
+                row![
+                    text(vault.entry.name.as_str()).font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    }),
+                    text(status).size(12),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            )
+            .style(if selected {
+                button::primary
+            } else {
+                button::text
+            })
+            .width(Fill)
+            .on_press(open),
+        ]
         .align_y(iced::Center);
-        if vault.state == VaultState::Unlocked {
+        if unlocked {
             header = header
                 .push(
                     button(text("+ Folder").size(12))
                         .style(button::text)
-                        .on_press(Message::NewFolder(vault.entry.id.clone())),
+                        .on_press(Message::NewFolder(id.clone())),
                 )
                 .push(
                     button(text("+ Computer").size(12))
                         .style(button::text)
-                        .on_press(Message::NewHost(vault.entry.id.clone())),
+                        .on_press(Message::NewHost(id)),
                 );
         }
         header.into()
@@ -1217,6 +2045,12 @@ impl App {
                 endpoints,
             } => node_view(vault, row, endpoints),
             Pane::Guests(picker) => picker.view().map(Message::Guests),
+            Pane::Inspector(p) => p.view().map(Message::Inspector),
+            Pane::Credentials(p) => p.view().map(Message::Credentials),
+            Pane::Trash(p) => p.view().map(Message::TrashPane),
+            Pane::Move(p) => p.view().map(Message::Move),
+            Pane::Vault(p) => p.view().map(Message::VaultPane),
+            Pane::Server(p) => p.view().map(Message::Server),
             Pane::NewFolder { name, .. } => form(
                 "New Folder",
                 column![text_input("Name", name)
@@ -1274,6 +2108,63 @@ impl App {
         ]
         .spacing(12)
         .max_width(560);
+        c = c
+            .push(rule::horizontal(1))
+            .push(text("Halo Servers").size(18));
+        if self.servers.is_empty() {
+            c = c.push(
+                text(
+                    "A Halo server syncs vaults between your devices, encrypted with your Halo \
+                     passphrase.",
+                )
+                .size(13),
+            );
+        }
+        for s in &self.servers {
+            let label = server::status_label(&s.status);
+            c = c.push(
+                row![
+                    column![
+                        text(format!("{} on {}", s.info.username, s.info.host)),
+                        text(if label.is_empty() {
+                            "in sync".to_owned()
+                        } else {
+                            label
+                        })
+                        .size(12),
+                    ]
+                    .width(Fill),
+                    button(text("Open").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::OpenServer(s.id().to_owned())),
+                ]
+                .align_y(iced::Center),
+            );
+        }
+        c = c.push(
+            button(text("Sign In to a Server…").size(14))
+                .style(button::secondary)
+                .on_press(Message::SignInServer),
+        );
+        let minutes = self.settings.auto_lock_minutes;
+        let choices = [0, 1, 5, 15, 30, 60].map(AutoLockChoice);
+        c = c.push(rule::horizontal(1)).push(
+            row![
+                text("Lock vaults after").width(Fill),
+                pick_list(choices, Some(AutoLockChoice(minutes)), |m| {
+                    Message::AutoLock(m.0)
+                }),
+            ]
+            .spacing(12)
+            .align_y(iced::Center),
+        );
+        c = c.push(
+            text(
+                "Counted from the last key press, click or scroll in Halo. Open \
+                 connections keep running while their vault is locked.",
+            )
+            .size(13),
+        );
         if !self.keyring_available {
             c = c.push(text("The keyring is turned off (HALO_NO_KEYRING is set).").size(13));
         } else if self.settings.remember_keys {
@@ -1402,6 +2293,7 @@ fn node_view<'a>(
                 let connectable = !proxmox || extra.guest.is_some();
                 let connect = connectable.then(|| Message::Connect {
                     vault: vault.to_owned(),
+                    host: row.id.clone(),
                     endpoint: e.id.clone(),
                     host_name: match &extra.guest {
                         Some(g) => g.name.clone().unwrap_or_else(|| row.name.clone()),
@@ -1443,13 +2335,40 @@ fn node_view<'a>(
             details = details.push(endpoints);
         }
     }
+    let (vault_id, id) = (vault.to_owned(), row.id.clone());
     details = details.push(space().height(12)).push(
-        button("Move to Trash")
-            .style(button::danger)
-            .on_press(Message::Trash {
-                vault: vault.to_owned(),
-                id: row.id.clone(),
+        row![
+            button("Edit…").on_press(Message::EditNode {
+                vault: vault_id.clone(),
+                id: id.clone(),
             }),
+            button(if row.favorite {
+                "★ Favorite"
+            } else {
+                "☆ Favorite"
+            })
+            .style(button::secondary)
+            .on_press(Message::Favorite {
+                vault: vault_id.clone(),
+                id: id.clone(),
+                on: !row.favorite,
+            }),
+            button("Move…")
+                .style(button::secondary)
+                .on_press(Message::MoveNode {
+                    vault: vault_id.clone(),
+                    id: id.clone(),
+                }),
+            button("Move to Trash")
+                .style(button::danger)
+                .on_press(Message::Trash {
+                    vault: vault_id,
+                    id
+                }),
+        ]
+        .spacing(8)
+        .wrap()
+        .vertical_spacing(8),
     );
     scrollable(details.max_width(560)).into()
 }
@@ -1489,11 +2408,81 @@ fn set_port(core: &HaloCore, host: &str, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// An auto-lock choice in minutes, for its pick list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutoLockChoice(u32);
+
+impl std::fmt::Display for AutoLockChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Never"),
+            1 => f.write_str("1 minute"),
+            60 => f.write_str("1 hour"),
+            n => write!(f, "{n} minutes"),
+        }
+    }
+}
+
+/// Whether the network is up (Linux: a default route exists), each time that
+/// changes. Waiting reconnects retry at once when it comes back.
+fn network() -> impl iced::futures::Stream<Item = bool> {
+    let (mut tx, rx) = iced::futures::channel::mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("halo-network".into())
+        .spawn(move || {
+            let up = || {
+                std::fs::read_to_string("/proc/net/route").map_or(true, |routes| {
+                    // A destination of 00000000 is a default route.
+                    routes
+                        .lines()
+                        .skip(1)
+                        .any(|l| l.split_whitespace().nth(1) == Some("00000000"))
+                })
+            };
+            let mut last = up();
+            while !tx.is_closed() {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let now = up();
+                if now != last {
+                    last = now;
+                    if tx.try_send(now).is_err_and(|e| e.is_disconnected()) {
+                        return;
+                    }
+                }
+            }
+        })
+        .expect("couldn't start the network watcher");
+    rx
+}
+
+/// A tick every 15 seconds, for auto-lock; the thread ends with the subscription.
+fn ticks() -> impl iced::futures::Stream<Item = ()> {
+    let (mut tx, rx) = iced::futures::channel::mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("halo-auto-lock".into())
+        .spawn(move || {
+            while !tx.is_closed() {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                if tx.try_send(()).is_err_and(|e| e.is_disconnected()) {
+                    return;
+                }
+            }
+        })
+        .expect("couldn't start the auto-lock timer");
+    rx
+}
+
 /// Opens the registry and every vault's core, unlocking each with its saved key.
-fn open_all(
-    root: &std::path::Path,
-    keys: KeyStore,
-) -> Result<(Arc<VaultRegistry>, Vec<Opened>), String> {
+/// What opening Halo's data found.
+#[derive(Clone)]
+pub struct Loaded {
+    registry: Arc<VaultRegistry>,
+    opened: Vec<Opened>,
+    servers: Vec<Server>,
+    notices: Vec<String>,
+}
+
+fn open_all(root: &std::path::Path, keys: KeyStore, events: &Events) -> Result<Loaded, String> {
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let registry =
         VaultRegistry::open(root.to_string_lossy().into_owned()).map_err(|e| e.to_string())?;
@@ -1509,7 +2498,10 @@ fn open_all(
                     match keys.load(&entry.id) {
                         Ok(Some(key)) => {
                             // A wrong key (an old item) just leaves the vault locked.
-                            let _ = core.unlock_with_key(key.to_vec());
+                            if core.unlock_with_key(key.to_vec()).is_ok() {
+                                // A daily snapshot, as the Mac app takes after an unlock.
+                                let _ = core.snapshot_if_due();
+                            }
                         }
                         Ok(None) => {}
                         Err(e) => notice = Some(format!("couldn't read the saved key ({e})")),
@@ -1523,7 +2515,14 @@ fn open_all(
             }
         })
         .collect();
-    Ok((registry, opened))
+    // Server accounts reconnect, and open their vaults if the key pair's key is kept.
+    let (servers, notices) = server::resume_all(&registry, events, keys);
+    Ok(Loaded {
+        registry,
+        opened,
+        servers,
+        notices,
+    })
 }
 
 /// Registers and creates a Local vault, saving its key. A vault that fails to create is
@@ -1582,6 +2581,7 @@ fn unlock(
     };
     secret.zeroize();
     let mut handoff = result.map_err(|e| e.to_string())?;
+    let _ = core.snapshot_if_due();
     let saved = keys.save(vault_id, &handoff.bytes);
     handoff.zeroize();
     Ok(saved.err())
@@ -1596,7 +2596,10 @@ mod tests {
     #[test]
     fn a_created_vault_reopens_locked_and_unlocks_with_its_passphrase_or_recovery_key() {
         let dir = tempfile::tempdir().unwrap();
-        let (registry, opened) = open_all(dir.path(), KeyStore::Off).unwrap();
+        let events = Events::default();
+        let Loaded {
+            registry, opened, ..
+        } = open_all(dir.path(), KeyStore::Off, &events).unwrap();
         assert!(opened.is_empty());
 
         let created =
@@ -1622,7 +2625,7 @@ mod tests {
         drop((registry, created.core));
 
         // A fresh start: registered, locked, no saved key to try.
-        let (_registry, opened) = open_all(dir.path(), KeyStore::Off).unwrap();
+        let Loaded { opened, .. } = open_all(dir.path(), KeyStore::Off, &events).unwrap();
         assert_eq!(opened.len(), 1);
         let core = opened[0].core.clone().unwrap();
         let id = opened[0].entry.id.clone();

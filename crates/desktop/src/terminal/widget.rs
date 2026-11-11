@@ -280,7 +280,7 @@ where
                 modifiers,
                 text,
                 ..
-            }) if state.focused => {
+            }) if state.focused && crate::shortcuts::shortcut(key, *modifiers).is_none() => {
                 let m = *modifiers;
                 let character =
                     |c: &str| matches!(key, Key::Character(k) if k.eq_ignore_ascii_case(c));

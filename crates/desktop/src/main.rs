@@ -11,12 +11,20 @@
 
 mod app;
 mod audio;
+mod credentials;
+mod display;
 mod guests;
+mod inspector;
 mod keys;
+mod library;
+mod restore;
 mod screen;
+mod server;
 mod settings;
+mod shortcuts;
 mod tabs;
 mod terminal;
+mod vault;
 mod worker;
 
 use std::path::PathBuf;
@@ -30,8 +38,30 @@ fn main() -> iced::Result {
     )
     .title(app::App::title)
     .subscription(app::App::subscription)
-    .window_size((1100.0, 720.0))
+    .window(window())
     .run()
+}
+
+/// The app's ID: the Wayland app ID, matching `com.spencermcguire.halord.desktop`,
+/// so the desktop shows the right name and icon. The Mac app's bundle ID.
+const APP_ID: &str = "com.spencermcguire.halord";
+
+/// The 64×64 icon as raw RGBA, for X11 and Windows title bars (Wayland takes
+/// it from the `.desktop` file). Made from the Mac app's icon; see
+/// "Installing on Linux" in the README.
+const ICON: &[u8] = include_bytes!("../assets/icon-64.rgba");
+
+fn window() -> iced::window::Settings {
+    iced::window::Settings {
+        size: iced::Size::new(1100.0, 720.0),
+        icon: iced::window::icon::from_rgba(ICON.to_vec(), 64, 64).ok(),
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: APP_ID.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 /// `~/.local/share/halo` on Linux, `%APPDATA%\spencermcguire\Halo\data` on Windows.

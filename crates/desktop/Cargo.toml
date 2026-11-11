@@ -27,10 +27,12 @@ zeroize.workspace = true
 
 [dev-dependencies]
 halo-ssh-testserver.workspace = true
+russh.workspace = true
 halo-vnc-testserver.workspace = true
 halo-rdp-testserver.workspace = true
 halo-proxmox-testserver.workspace = true
 halo-pikvm-testserver.workspace = true
+halo-server-testserver.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 tempfile.workspace = true
 

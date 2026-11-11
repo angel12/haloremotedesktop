@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Writes the app's third-party notices: every license text that ships in Halo.
+"""Writes the apps' third-party notices: every license text that ships in Halo.
 
-    scripts/third-party-notices.py           rewrite app/Halo/Resources/ThirdPartyNotices.txt
-    scripts/third-party-notices.py --check   fail if the file is out of date (CI)
+    scripts/third-party-notices.py           rewrite both files
+    scripts/third-party-notices.py --check   fail if either is out of date (CI)
 
-The Rust side is what halo-ffi links for the Apple targets: normal dependencies only.
+Two files: app/Halo/Resources/ThirdPartyNotices.txt for the Apple app, and
+crates/desktop/ThirdPartyNotices.txt for the Linux and Windows app, which packages
+install beside the binary.
+
+The Apple file's Rust side is what halo-ffi links for the Apple targets; the desktop
+file's is what halo-desktop links for Linux and Windows. Normal dependencies only.
 Build scripts and proc macros run at build time and aren't linked, and cargo resolves
 them for the build machine, so including them made the list differ between the Mac
 and the Linux runner. Texts come from the crates' own license files. A crate that ships no
@@ -21,14 +26,32 @@ import subprocess
 import sys
 
 root = Path(__file__).resolve().parent.parent
-out = root / "app/Halo/Resources/ThirdPartyNotices.txt"
 licenses = root / "scripts/licenses"
-targets = ["aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-darwin", "x86_64-apple-darwin"]
 # Canonical texts for crates that ship none, in order of preference; each needs no
 # copyright line of its own.
-fallbacks = ["Apache-2.0", "MPL-2.0"]
+fallbacks = ["Apache-2.0", "MPL-2.0", "BSL-1.0", "CC0-1.0"]
+# Crates that ship no license file but whose license needs its copyright line, with
+# texts from upstream: iced's subcrates (the iced crate's LICENSE), and the OpenH264
+# wrapper (BSD-2-Clause, Ralf Biedert, per its README) and the Cisco source it builds.
+# A name ending in "*" is a prefix.
+crate_texts = {
+    "iced_*": ["iced.txt"],
+    "openh264": ["openh264-rs.txt"],
+    "openh264-sys2": ["openh264-rs.txt", "openh264-cisco.txt"],
+}
 # Swift packages: name, the exact version app/project.yml pins, SPDX id, vendored text.
 swift = [("SwiftTerm", "MIT", "SwiftTerm.txt")]
+# Each file: where it goes, the crate whose links it lists, its targets, and whether
+# the Swift packages ship too. System libraries the desktop app loads at run time
+# (FFmpeg's libavcodec, ALSA, the Secret Service) aren't shipped, so aren't listed.
+products = [
+    (root / "app/Halo/Resources/ThirdPartyNotices.txt", "halo-ffi",
+     ["aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-darwin", "x86_64-apple-darwin"],
+     True),
+    (root / "crates/desktop/ThirdPartyNotices.txt", "halo-desktop",
+     ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
+     False),
+]
 license_name = re.compile(r"^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)", re.I)
 
 
@@ -36,10 +59,10 @@ def cargo(*args):
     return subprocess.run(["cargo", *args], cwd=root, check=True, capture_output=True, text=True).stdout
 
 
-def shipped():
+def shipped(crate, targets):
     ids = set()
     for target in targets:
-        tree = cargo("tree", "--locked", "-p", "halo-ffi", "-e", "normal,no-proc-macro",
+        tree = cargo("tree", "--locked", "-p", crate, "-e", "normal,no-proc-macro",
                      "--target", target, "--prefix", "none", "-f", "{p}")
         for line in tree.splitlines():
             name, version = line.split()[:2]
@@ -62,6 +85,9 @@ def license_files(pkg):
             files = sorted(set(files) | {crate / pkg["license_file"]})
         if files:
             return [f.read_text(errors="replace") for f in files]
+    for name, files in crate_texts.items():
+        if pkg["name"] == name or (name.endswith("*") and pkg["name"].startswith(name[:-1])):
+            return [(licenses / f).read_text() for f in files]
     allowed = set(re.findall(r"[\w.+-]+", (pkg["license"] or "").replace("/", " OR ")))
     for spdx in fallbacks:
         if spdx in allowed:
@@ -85,17 +111,16 @@ def swift_versions():
     return versions
 
 
-def render():
-    meta = json.loads(cargo("metadata", "--locked", "--format-version", "1"))
+def render(meta, crate, targets, with_swift):
     packages = {(p["name"], p["version"]): p for p in meta["packages"]}
     entries = []  # (label, texts)
-    for key in sorted(shipped()):
+    for key in sorted(shipped(crate, targets)):
         pkg = packages[key]
         if pkg["source"] is None:  # Halo's own crates
             continue
         entries.append((f"{pkg['name']} {pkg['version']} ({pkg['license']})", license_files(pkg)))
-    versions = swift_versions()
-    for name, spdx, file in swift:
+    versions = swift_versions() if with_swift else {}
+    for name, spdx, file in swift if with_swift else []:
         entries.append((f"{name} {versions[name]} ({spdx}, Swift package)", [(licenses / file).read_text()]))
 
     # One section per distinct text (whitespace aside), naming every package it covers;
@@ -126,18 +151,24 @@ def render():
 
 
 def main():
-    text = render()
-    if "--check" in sys.argv[1:]:
-        current = out.read_text() if out.exists() else ""
-        if current != text:
-            diff = difflib.unified_diff(current.splitlines(), text.splitlines(),
-                                        "committed", "generated", lineterm="", n=1)
-            print("\n".join(list(diff)[:80]))
-            sys.exit(f"{out.relative_to(root)} is out of date: run scripts/third-party-notices.py")
-        print(f"{out.relative_to(root)} is up to date")
-    else:
-        out.write_text(text)
-        print(f"wrote {out.relative_to(root)}")
+    meta = json.loads(cargo("metadata", "--locked", "--format-version", "1"))
+    stale = []
+    for out, crate, targets, with_swift in products:
+        text = render(meta, crate, targets, with_swift)
+        if "--check" in sys.argv[1:]:
+            current = out.read_text() if out.exists() else ""
+            if current != text:
+                diff = difflib.unified_diff(current.splitlines(), text.splitlines(),
+                                            "committed", "generated", lineterm="", n=1)
+                print("\n".join(list(diff)[:80]))
+                stale.append(str(out.relative_to(root)))
+            else:
+                print(f"{out.relative_to(root)} is up to date")
+        else:
+            out.write_text(text)
+            print(f"wrote {out.relative_to(root)}")
+    if stale:
+        sys.exit(f"{', '.join(stale)} out of date: run scripts/third-party-notices.py")
 
 
 if __name__ == "__main__":

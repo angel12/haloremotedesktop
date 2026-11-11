@@ -6,13 +6,25 @@ use serde::{Deserialize, Serialize};
 
 const FILE: &str = "desktop-settings.json";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Keep each vault's key in the system keyring and unlock with it at launch.
     /// Off by default: the keyring opens with the login session, with no prompt of
     /// its own, so this trades a passphrase for anyone at the account getting in.
     pub remember_keys: bool,
+    /// Lock every vault after this many minutes without using Halo; 0 never locks.
+    /// Five by default, as on the Mac.
+    pub auto_lock_minutes: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            remember_keys: false,
+            auto_lock_minutes: 5,
+        }
+    }
 }
 
 impl Settings {
@@ -43,10 +55,15 @@ mod tests {
         assert!(!Settings::load(dir.path()).remember_keys);
         Settings {
             remember_keys: true,
+            auto_lock_minutes: 0,
         }
         .save(dir.path())
         .unwrap();
         assert!(Settings::load(dir.path()).remember_keys);
+        assert_eq!(Settings::load(dir.path()).auto_lock_minutes, 0);
+        // A file from before auto-lock gets its default.
+        std::fs::write(dir.path().join(FILE), br#"{"remember_keys":true}"#).unwrap();
+        assert_eq!(Settings::load(dir.path()).auto_lock_minutes, 5);
     }
 
     #[test]

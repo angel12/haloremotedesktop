@@ -135,6 +135,9 @@ pub struct Screen<Message> {
     fb: Arc<Framebuffer>,
     /// The remote pointer, when the session draws its own.
     cursor: Option<Arc<RemoteCursor>>,
+    /// Actual size: the window's scale factor, to draw one remote pixel per
+    /// screen pixel. `None` fits the picture to the widget.
+    actual: Option<f32>,
     on_action: fn(Action) -> Message,
 }
 
@@ -143,15 +146,41 @@ impl<Message> Screen<Message> {
         id: u64,
         fb: Arc<Framebuffer>,
         cursor: Option<Arc<RemoteCursor>>,
+        actual: Option<f32>,
         on_action: fn(Action) -> Message,
     ) -> Self {
         Self {
             id,
             fb,
             cursor,
+            actual,
             on_action,
         }
     }
+
+    /// Where the picture goes in `bounds`.
+    fn place(&self, bounds: Rectangle) -> Rectangle {
+        let (width, height) = self.fb.size();
+        place(bounds, width, height, self.actual)
+    }
+}
+
+/// Fitted, or at actual size (one remote pixel per screen pixel at `scale`)
+/// and centered when that fits. A bigger picture is fitted: there's no panning.
+fn place(bounds: Rectangle, width: u32, height: u32, actual: Option<f32>) -> Rectangle {
+    if let Some(scale) = actual.filter(|s| *s > 0.0) {
+        let size = Size::new(width as f32 / scale, height as f32 / scale);
+        if size.width <= bounds.width && size.height <= bounds.height {
+            return Rectangle::new(
+                Point::new(
+                    bounds.x + (bounds.width - size.width) / 2.0,
+                    bounds.y + (bounds.height - size.height) / 2.0,
+                ),
+                size,
+            );
+        }
+    }
+    fit(bounds, width, height)
 }
 
 #[derive(Default)]
@@ -185,7 +214,7 @@ impl<Message> shader::Program<Message> for Screen<Message> {
         cursor: mouse::Cursor,
     ) -> Option<shader::Action<Message>> {
         let send = |a: Action| Some(shader::Action::publish((self.on_action)(a)));
-        let picture = fit(bounds, self.fb.size().0, self.fb.size().1);
+        let picture = self.place(bounds);
         let fb = self.fb.size();
         match event {
             // New frames come through `frames`; a redraw only checks the size.
@@ -265,12 +294,22 @@ impl<Message> shader::Program<Message> for Screen<Message> {
                 };
                 send(Action::Input(InputEvent::Scroll { dx, dy })).map(shader::Action::and_capture)
             }
-            Event::Keyboard(keyboard::Event::KeyPressed { physical_key, .. }) if state.focused => {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                physical_key,
+                key,
+                modifiers,
+                ..
+            }) if state.focused && crate::shortcuts::shortcut(key, *modifiers).is_none() => {
                 let usage = keys::usage(physical_key)?;
                 send(Action::Input(InputEvent::Key { usage, down: true }))
                     .map(shader::Action::and_capture)
             }
-            Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) if state.focused => {
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                physical_key,
+                key,
+                modifiers,
+                ..
+            }) if state.focused && crate::shortcuts::shortcut(key, *modifiers).is_none() => {
                 let usage = keys::usage(physical_key)?;
                 send(Action::Input(InputEvent::Key { usage, down: false }))
                     .map(shader::Action::and_capture)
@@ -280,8 +319,8 @@ impl<Message> shader::Program<Message> for Screen<Message> {
     }
 
     fn draw(&self, _state: &State, cursor: mouse::Cursor, bounds: Rectangle) -> Primitive {
-        let (width, height) = self.fb.size();
-        let picture = fit(bounds, width, height);
+        let (width, _) = self.fb.size();
+        let picture = self.place(bounds);
         // The remote pointer goes where the local one is, at the picture's scale.
         let pointer = self
             .cursor
@@ -317,9 +356,8 @@ impl<Message> shader::Program<Message> for Screen<Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        let (width, height) = self.fb.size();
         // The remote pointer stands in for the local one (or is hidden on purpose).
-        if self.cursor.is_some() && cursor.is_over(fit(bounds, width, height)) {
+        if self.cursor.is_some() && cursor.is_over(self.place(bounds)) {
             mouse::Interaction::Hidden
         } else {
             mouse::Interaction::None
@@ -837,6 +875,19 @@ mod tests {
         assert_eq!(wide.width, 400.0);
         assert_eq!(wide.height, 150.0);
         assert_eq!(wide.y, 20.0 + 75.0);
+    }
+
+    #[test]
+    fn actual_size_is_centered_when_it_fits_and_fitted_when_it_doesnt() {
+        let bounds = Rectangle::new(Point::new(0.0, 0.0), Size::new(400.0, 300.0));
+        let small = place(bounds, 400, 200, Some(2.0));
+        assert_eq!((small.width, small.height), (200.0, 100.0));
+        assert_eq!((small.x, small.y), (100.0, 100.0));
+        assert_eq!(
+            place(bounds, 2000, 2000, Some(2.0)),
+            fit(bounds, 2000, 2000)
+        );
+        assert_eq!(place(bounds, 800, 600, None), bounds);
     }
 
     #[test]

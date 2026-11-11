@@ -1,0 +1,56 @@
+# Halo for Linux, built from the repository's current main branch.
+#
+#   cd packaging/linux/arch && makepkg -si
+#
+# HALO_GIT and HALO_BRANCH build from another clone or branch instead, e.g. a local
+# checkout: HALO_GIT=file:///path/to/Halo-Rust HALO_BRANCH=linux-desktop makepkg -si
+# (makepkg clones committed work only). There's no check(): CI runs the tests, which
+# need the repository's test servers.
+
+pkgname=halo-desktop-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Connect to your computers over SSH, RDP, VNC, Proxmox and KVM'
+arch=(x86_64 aarch64)
+url='https://github.com/angel12/haloremotedesktop'
+license=(LicenseRef-proprietary)
+depends=(alsa-lib gcc-libs glibc hicolor-icon-theme libxkbcommon wayland zlib)
+makedepends=(cargo git)
+optdepends=(
+    'ffmpeg: H.264 video for GL.iNet and PiKVM devices through the system decoder'
+    'org.freedesktop.secrets: remember vault keys and stay signed in to Halo servers'
+    'vulkan-icd-loader: GPU drawing through Vulkan (otherwise OpenGL, or the CPU)'
+    'libxcursor: X11 sessions'
+    'libxi: X11 sessions'
+    'libxrandr: X11 sessions'
+)
+provides=(halo-desktop)
+conflicts=(halo-desktop)
+options=(!lto)
+source=("halo::git+${HALO_GIT:-$url.git}#branch=${HALO_BRANCH:-main}")
+sha256sums=(SKIP)
+
+pkgver() {
+    cd halo
+    local version
+    version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+    printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+    cd halo
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd halo
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release -p halo-desktop
+}
+
+package() {
+    cd halo
+    scripts/install-linux.sh --binary target/release/halo --destdir "$pkgdir" --prefix /usr
+}

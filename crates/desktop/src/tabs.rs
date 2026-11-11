@@ -9,14 +9,16 @@ use std::time::Duration;
 use halo_ffi::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, GraphicalCapabilities,
     GraphicalOpen, GraphicalSession, HaloCore, HaloError, InputEvent, InsecureKind, KbdQuestion,
-    NetworkKind, PromptReason, ProtocolTag, SessionEvent, SessionState, SshSession, TrustKind,
+    NetworkKind, PowerActionRecord, PromptReason, ProtocolTag, SessionEvent, SessionState,
+    SshSession, TrustKind,
 };
 use halo_framebuffer::Framebuffer;
 use iced::futures::Stream;
-use iced::widget::{button, checkbox, column, container, row, shader, text, text_input};
+use iced::widget::{button, checkbox, column, container, pick_list, row, shader, text, text_input};
 use iced::{Element, Fill, Font, Size, Task};
 use zeroize::Zeroize;
 
+use crate::display::{self, DisplaySettings};
 use crate::screen::{self, FrameWatch, RemoteCursor, Screen};
 use crate::terminal::{self, Effect, Terminal, TerminalView};
 use crate::worker::blocking;
@@ -86,6 +88,19 @@ pub enum Prompt {
         questions: Vec<KbdQuestion>,
         answers: Vec<String>,
     },
+}
+
+impl Prompt {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Trust { id, .. }
+            | Self::Certificate { id, .. }
+            | Self::Insecure { id, .. }
+            | Self::StartGuest { id, .. }
+            | Self::Credential { id, .. }
+            | Self::Kbd { id, .. } => *id,
+        }
+    }
 }
 
 impl Drop for Prompt {
@@ -164,12 +179,94 @@ struct ScreenState {
     /// The remote pointer, once the session sends one.
     cursor: Option<Arc<RemoteCursor>>,
     cursor_serial: u64,
+    /// Drawn one remote pixel per screen pixel, rather than fitted (Display menu).
+    actual_size: bool,
+    /// A power action waiting for the user to confirm it (Proxmox).
+    confirm_power: Option<PowerActionRecord>,
+    /// Clipboard text to type, and the characters it can't type (KVM).
+    pending_type: Option<(String, Vec<String>)>,
+}
+
+/// Something the toolbar above a remote screen does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolbarAction {
+    /// Press these HID usages together, then let go.
+    Keys(Vec<u32>),
+    Power(PowerActionRecord),
+    /// Fit to the tab (false) or show at actual size (true).
+    Display(bool),
+    SaveDisplay,
+    TypeClipboard,
+    FullScreen,
+}
+
+/// A toolbar menu entry.
+#[derive(Debug, Clone, PartialEq)]
+struct MenuItem {
+    label: String,
+    action: ToolbarAction,
+}
+
+impl std::fmt::Display for MenuItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// Key combinations to send, for a Mac (Screen Sharing) or anything else.
+fn key_items(mac: bool) -> Vec<MenuItem> {
+    const CTRL: u32 = 0xE0;
+    const ALT: u32 = 0xE2;
+    const GUI: u32 = 0xE3;
+    let combos: Vec<(&str, Vec<u32>)> = if mac {
+        vec![
+            ("⌘Q", vec![GUI, 0x14]),
+            ("⌘Tab", vec![GUI, 0x2B]),
+            ("⌃⌥Delete", vec![CTRL, ALT, 0x4C]),
+            ("⌘Space", vec![GUI, 0x2C]),
+        ]
+    } else {
+        vec![
+            ("Ctrl+Alt+Del", vec![CTRL, ALT, 0x4C]),
+            ("Windows key", vec![GUI]),
+            ("Win+R", vec![GUI, 0x15]),
+            ("Win+L", vec![GUI, 0x0F]),
+            ("Alt+Tab", vec![ALT, 0x2B]),
+            ("Alt+F4", vec![ALT, 0x3D]),
+            ("Print Screen", vec![0x46]),
+        ]
+    };
+    combos
+        .into_iter()
+        .map(|(label, keys)| MenuItem {
+            label: label.into(),
+            action: ToolbarAction::Keys(keys),
+        })
+        .chain((1..=12u32).map(|n| MenuItem {
+            label: format!("F{n}"),
+            action: ToolbarAction::Keys(vec![0x39 + n]),
+        }))
+        .collect()
+}
+
+fn power_label(action: PowerActionRecord) -> &'static str {
+    match action {
+        PowerActionRecord::Start => "Start",
+        PowerActionRecord::Shutdown => "Shut Down",
+        PowerActionRecord::Reboot => "Reboot",
+        PowerActionRecord::Reset => "Reset",
+        PowerActionRecord::Stop => "Stop",
+    }
 }
 
 pub struct Tab {
     pub id: u64,
+    /// The vault and computer it belongs to, for saving the open tabs.
+    pub vault: String,
+    pub host: String,
     pub host_name: String,
     protocol: ProtocolTag,
+    settings: DisplaySettings,
     endpoint: String,
     core: Arc<HaloCore>,
     session: Session,
@@ -201,12 +298,19 @@ pub enum TabMessage {
     Secret(String),
     Save(bool),
     KbdAnswer(usize, String),
-    /// Answer the prompt: accept or trust, or cancel.
-    Answer(bool),
+    /// Answer prompt `id`: accept or trust, or cancel. An answer to a prompt
+    /// that's gone (a second click on its button) doesn't reach the next one.
+    Answer(u64, bool),
     /// Retry now while reconnecting; open a new session once closed.
     Reconnect,
     /// Start the Proxmox guest (it's off).
     StartGuest,
+    Toolbar(ToolbarAction),
+    /// Clipboard text to type into a KVM.
+    TypeText(Option<String>),
+    /// Go ahead (true) or not with the power action or typing waiting to be confirmed.
+    ConfirmPower(bool),
+    ConfirmType(bool),
 }
 
 fn close_message(reason: &CloseReason, host: &str, certificates: bool) -> String {
@@ -244,30 +348,6 @@ fn close_message(reason: &CloseReason, host: &str, certificates: bool) -> String
     }
 }
 
-/// The desktop size for a view of `width`×`height` pixels, as RDP's Display
-/// Control accepts it: each side 200–8192, the width even.
-fn rdp_size(width: u32, height: u32) -> (u32, u32) {
-    (width.clamp(200, 8192) & !1, height.clamp(200, 8192))
-}
-
-/// Windows' scale for a window scale factor: 100–500%.
-fn scale_percent(scale: f32) -> u32 {
-    ((scale * 100.0).round() as u32).clamp(100, 500)
-}
-
-/// The size to ask the remote desktop for, given the view in logical pixels.
-pub fn remote_size(protocol: ProtocolTag, view: Size, scale: f32) -> (u32, u32, u32) {
-    let width = (view.width * scale).round().max(1.0) as u32;
-    let height = (view.height * scale).round().max(1.0) as u32;
-    match protocol {
-        ProtocolTag::Rdp => {
-            let (w, h) = rdp_size(width, height);
-            (w, h, scale_percent(scale))
-        }
-        _ => (width, height, 100),
-    }
-}
-
 /// The session's events, tagged with the tab and generation they belong to.
 #[derive(Clone)]
 pub struct Watch {
@@ -298,6 +378,7 @@ fn open_session(
     protocol: ProtocolTag,
     endpoint: &str,
     open: &GraphicalOpen,
+    sound: bool,
 ) -> Result<Session, HaloError> {
     Ok(match protocol {
         // 0×0: the terminal hasn't been laid out; it reports its size once it is.
@@ -307,7 +388,7 @@ fn open_session(
                 .clone()
                 .open_graphical(endpoint.to_owned(), open.clone())?;
             // Only RDP has sound; for it, `next_audio` ends with the session.
-            if protocol == ProtocolTag::Rdp {
+            if protocol == ProtocolTag::Rdp && sound {
                 crate::audio::play(session.clone());
             }
             Session::Graphical(session)
@@ -317,15 +398,19 @@ fn open_session(
 
 impl Tab {
     /// Opens a connection. `open` sizes a graphical session (SSH ignores it).
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         id: u64,
+        vault: String,
+        host: String,
         host_name: String,
         endpoint: String,
         protocol: ProtocolTag,
         core: Arc<HaloCore>,
         open: GraphicalOpen,
+        settings: DisplaySettings,
     ) -> Result<Self, HaloError> {
-        let session = open_session(&core, protocol, &endpoint, &open)?;
+        let session = open_session(&core, protocol, &endpoint, &open, settings.plays_sound)?;
         let body = match &session {
             Session::Ssh(_) => Body::Terminal(Box::new(Terminal::new(80, 24))),
             Session::Graphical(g) => Body::Screen(ScreenState {
@@ -338,12 +423,18 @@ impl Tab {
                 video: true,
                 cursor: None,
                 cursor_serial: 0,
+                actual_size: settings.actual_size,
+                confirm_power: None,
+                pending_type: None,
             }),
         };
         Ok(Self {
             id,
+            vault,
+            host,
             host_name,
             protocol,
+            settings,
             endpoint,
             core,
             session,
@@ -448,7 +539,9 @@ impl Tab {
             }
             TabMessage::Screen(action) => return self.screen_action(action, scale),
             TabMessage::LocalClipboard(text) => {
-                if let (Some(text), Some(g)) = (text, self.graphical()) {
+                if let (Some(text), Some(g), true) =
+                    (text, self.graphical(), self.settings.clipboard)
+                {
                     let _ = g.send_clipboard(text);
                 }
             }
@@ -458,8 +551,11 @@ impl Tab {
                 };
                 if generation == s.resize_generation {
                     if let (Some((view, scale)), Some(g)) = (s.view, self.graphical()) {
-                        let (w, h, percent) = remote_size(self.protocol, view, scale);
-                        g.request_size(w, h, percent);
+                        if let Some((w, h, percent)) =
+                            self.settings.request(self.protocol, view, scale)
+                        {
+                            g.request_size(w, h, percent);
+                        }
                     }
                 }
             }
@@ -488,15 +584,48 @@ impl Tab {
                     }
                 }
             }
-            TabMessage::Answer(accept) => {
+            TabMessage::Answer(id, accept) => {
                 if debug_events() {
-                    eprintln!("[tab {}] answer {accept}", self.id);
+                    eprintln!("[tab {}] answer {id} {accept}", self.id);
                 }
-                self.answer(accept)
+                if self.prompt.as_ref().map(Prompt::id) == Some(id) {
+                    self.answer(accept);
+                }
             }
             TabMessage::StartGuest => {
                 if let Some(g) = self.graphical() {
                     g.power(halo_ffi::PowerActionRecord::Start);
+                }
+            }
+            TabMessage::Toolbar(action) => return self.toolbar_action(action),
+            TabMessage::TypeText(text) => {
+                let Some(text) = text.filter(|t| !t.is_empty()) else {
+                    self.notice = Some("The clipboard has no text to type.".into());
+                    return Task::none();
+                };
+                let skipped = halo_ffi::pikvm_untypable_characters(text.clone());
+                if skipped.is_empty() {
+                    self.send_input(InputEvent::Text { text });
+                } else if let Body::Screen(s) = &mut self.body {
+                    s.pending_type = Some((text, skipped));
+                }
+            }
+            TabMessage::ConfirmType(go) => {
+                let pending = match &mut self.body {
+                    Body::Screen(s) => s.pending_type.take(),
+                    Body::Terminal(_) => None,
+                };
+                if let (true, Some((text, _))) = (go, pending) {
+                    self.send_input(InputEvent::Text { text });
+                }
+            }
+            TabMessage::ConfirmPower(go) => {
+                let pending = match &mut self.body {
+                    Body::Screen(s) => s.confirm_power.take(),
+                    Body::Terminal(_) => None,
+                };
+                if let (true, Some(action), Some(g)) = (go, pending, self.graphical()) {
+                    g.power(action);
                 }
             }
             TabMessage::Reconnect => {
@@ -517,7 +646,10 @@ impl Tab {
                 self.send_input(input);
                 // The remote computer gets what was copied here meanwhile.
                 if let Body::Screen(s) = &self.body {
-                    if s.capabilities.clipboard_sync && self.closed.is_none() {
+                    if s.capabilities.clipboard_sync
+                        && self.settings.clipboard
+                        && self.closed.is_none()
+                    {
                         return iced::clipboard::read().map(TabMessage::LocalClipboard);
                     }
                 }
@@ -556,7 +688,7 @@ impl Tab {
                 let mut open = s.open.clone();
                 // The view may have changed since the first session opened.
                 if let Some((view, scale)) = s.view {
-                    let (w, h, percent) = remote_size(self.protocol, view, scale);
+                    let (w, h, percent) = self.settings.first(self.protocol, view, None, scale);
                     (open.width, open.height, open.scale_percent) = (w, h, percent);
                 }
                 open
@@ -569,7 +701,13 @@ impl Tab {
                 phone: false,
             },
         };
-        match open_session(&self.core, self.protocol, &self.endpoint, &open) {
+        match open_session(
+            &self.core,
+            self.protocol,
+            &self.endpoint,
+            &open,
+            self.settings.plays_sound,
+        ) {
             Ok(session) => {
                 self.session = session;
                 self.generation += 1;
@@ -755,7 +893,10 @@ impl Tab {
                     name,
                 });
             }
-            SessionEvent::Clipboard { text } => return iced::clipboard::write(text),
+            SessionEvent::Clipboard { text } if self.settings.clipboard => {
+                return iced::clipboard::write(text);
+            }
+            SessionEvent::Clipboard { .. } => {}
             SessionEvent::VideoSignal { online } => {
                 if let Body::Screen(s) = &mut self.body {
                     s.video = online;
@@ -821,6 +962,159 @@ impl Tab {
         }
     }
 
+    fn toolbar_action(&mut self, action: ToolbarAction) -> Task<TabMessage> {
+        match action {
+            ToolbarAction::Keys(keys) => {
+                for &usage in &keys {
+                    self.send_input(InputEvent::Key { usage, down: true });
+                }
+                for &usage in keys.iter().rev() {
+                    self.send_input(InputEvent::Key { usage, down: false });
+                }
+            }
+            ToolbarAction::Power(PowerActionRecord::Start) => {
+                if let Some(g) = self.graphical() {
+                    g.power(PowerActionRecord::Start);
+                }
+            }
+            ToolbarAction::Power(action) => {
+                if let Body::Screen(s) = &mut self.body {
+                    s.confirm_power = Some(action);
+                }
+            }
+            ToolbarAction::Display(actual) => {
+                if let Body::Screen(s) = &mut self.body {
+                    s.actual_size = actual;
+                }
+            }
+            ToolbarAction::SaveDisplay => {
+                let (Body::Screen(s), Some(key)) =
+                    (&self.body, display::scaling_key(self.protocol))
+                else {
+                    return Task::none();
+                };
+                let id = if s.actual_size {
+                    "actual_size"
+                } else {
+                    "smart_sizing"
+                };
+                let saved = self.core.set_field(
+                    halo_ffi::Target::Endpoint {
+                        host: self.host.clone(),
+                        endpoint: self.endpoint.clone(),
+                    },
+                    key.into(),
+                    halo_ffi::FieldInput::Set {
+                        value: halo_ffi::FieldValue::Choice { id: id.into() },
+                    },
+                );
+                self.notice = Some(match saved {
+                    Ok(()) => "Saved as this connection's display mode.".into(),
+                    Err(e) => e.to_string(),
+                });
+            }
+            ToolbarAction::TypeClipboard => {
+                return iced::clipboard::read().map(TabMessage::TypeText);
+            }
+            // The window's mode is the app's: it handles this before the tab.
+            ToolbarAction::FullScreen => {}
+        }
+        Task::none()
+    }
+
+    /// The tab's vault, computer and connection, to bring it back next launch.
+    pub fn saved(&self) -> crate::restore::SavedTab {
+        crate::restore::SavedTab {
+            vault: self.vault.clone(),
+            host: self.host.clone(),
+            endpoint: self.endpoint.clone(),
+        }
+    }
+
+    /// The menus above a remote screen.
+    fn toolbar<'a>(&'a self, s: &'a ScreenState, full_screen: bool) -> Element<'a, TabMessage> {
+        let menu = |items: Vec<MenuItem>, label: &str| {
+            pick_list(items, None::<MenuItem>, |i: MenuItem| {
+                TabMessage::Toolbar(i.action)
+            })
+            .placeholder(label.to_owned())
+            .text_size(13)
+            .padding([2, 8])
+        };
+        let mut bar = row![menu(
+            key_items(self.protocol == ProtocolTag::ScreenSharing),
+            "Send Keys"
+        )]
+        .spacing(8)
+        .align_y(iced::Center);
+        if self.protocol == ProtocolTag::Proxmox {
+            let actions = [
+                PowerActionRecord::Start,
+                PowerActionRecord::Shutdown,
+                PowerActionRecord::Reboot,
+                PowerActionRecord::Reset,
+                PowerActionRecord::Stop,
+            ];
+            bar = bar.push(menu(
+                actions
+                    .into_iter()
+                    .map(|a| MenuItem {
+                        label: power_label(a).into(),
+                        action: ToolbarAction::Power(a),
+                    })
+                    .collect(),
+                "Power",
+            ));
+        }
+        let display = vec![
+            MenuItem {
+                label: "Fit to the Tab".into(),
+                action: ToolbarAction::Display(false),
+            },
+            MenuItem {
+                label: "Actual Size".into(),
+                action: ToolbarAction::Display(true),
+            },
+            MenuItem {
+                label: "Save as Connection Default".into(),
+                action: ToolbarAction::SaveDisplay,
+            },
+        ];
+        bar = bar.push(menu(
+            display,
+            if s.actual_size {
+                "Display: Actual Size"
+            } else {
+                "Display: Fit"
+            },
+        ));
+        if s.capabilities.type_text {
+            bar = bar.push(
+                button(text("Type Clipboard").size(13))
+                    .style(button::secondary)
+                    .padding([2, 8])
+                    .on_press(TabMessage::Toolbar(ToolbarAction::TypeClipboard)),
+            );
+        }
+        if self.settings.view_only {
+            bar = bar.push(text("View only").size(13));
+        }
+        bar = bar.push(iced::widget::space::horizontal()).push(
+            button(
+                text(if full_screen {
+                    "Exit Full Screen"
+                } else {
+                    "Full Screen"
+                })
+                .size(13),
+            )
+            .style(button::text)
+            .padding([2, 8])
+            .on_press(TabMessage::Toolbar(ToolbarAction::FullScreen)),
+        );
+        container(bar).padding([4, 8]).width(Fill).into()
+    }
+
     fn status(&self) -> Option<String> {
         if let Some(closed) = &self.closed {
             return Some(closed.clone());
@@ -842,7 +1136,8 @@ impl Tab {
         }
     }
 
-    pub fn view(&self) -> Element<'_, TabMessage> {
+    /// The tab's contents; `full_screen` is the window's mode, for the toolbar.
+    pub fn view(&self, full_screen: bool) -> Element<'_, TabMessage> {
         let mut bar = row![].spacing(12).align_y(iced::Center);
         // A prompt says what the session is waiting for; "Connecting…" above it adds nothing.
         let status = if self.prompt.is_some() && self.closed.is_none() {
@@ -855,6 +1150,41 @@ impl Tab {
         }
         if let Some(n) = &self.notice {
             bar = bar.push(text(n.as_str()).size(13).width(Fill));
+        }
+        let mut asking = false;
+        if let Body::Screen(s) = &self.body {
+            if let Some(action) = s.confirm_power {
+                asking = true;
+                bar = bar
+                    .push(text(format!("{} {}?", power_label(action), self.host_name)).width(Fill))
+                    .push(
+                        button("Cancel")
+                            .style(button::secondary)
+                            .on_press(TabMessage::ConfirmPower(false)),
+                    )
+                    .push(
+                        button(power_label(action))
+                            .style(button::danger)
+                            .on_press(TabMessage::ConfirmPower(true)),
+                    );
+            }
+            if let Some((_, skipped)) = &s.pending_type {
+                asking = true;
+                bar = bar
+                    .push(
+                        text(format!(
+                            "The KVM can't type {}; they'll be skipped.",
+                            skipped.join(" ")
+                        ))
+                        .width(Fill),
+                    )
+                    .push(
+                        button("Cancel")
+                            .style(button::secondary)
+                            .on_press(TabMessage::ConfirmType(false)),
+                    )
+                    .push(button("Type the Rest").on_press(TabMessage::ConfirmType(true)));
+            }
         }
         if self.state == SessionState::GuestOff && self.closed.is_none() {
             bar = bar.push(button("Start").on_press(TabMessage::StartGuest));
@@ -879,16 +1209,24 @@ impl Tab {
                 .ended(self.closed.is_some())
                 .into(),
             (None, Body::Screen(s)) => {
+                let actual = s
+                    .actual_size
+                    .then(|| s.view.map_or(1.0, |(_, scale)| scale));
                 let screen = Screen::new(
                     self.texture_key(),
                     s.fb.clone(),
                     s.cursor.clone(),
+                    actual,
                     TabMessage::Screen,
                 );
-                shader(screen).width(Fill).height(Fill).into()
+                column![
+                    self.toolbar(s, full_screen),
+                    shader(screen).width(Fill).height(Fill)
+                ]
+                .into()
             }
         };
-        if status.is_none() && self.notice.is_none() {
+        if status.is_none() && self.notice.is_none() && !asking {
             body
         } else {
             column![
@@ -917,12 +1255,12 @@ pub fn fingerprint_lines(hex: &str) -> String {
         .join("\n")
 }
 
-fn buttons<'a>(cancel: &'a str, accept: &'a str) -> Element<'a, TabMessage> {
+fn buttons<'a>(id: u64, cancel: &'a str, accept: &'a str) -> Element<'a, TabMessage> {
     row![
         button(cancel)
             .style(button::secondary)
-            .on_press(TabMessage::Answer(false)),
-        button(accept).on_press(TabMessage::Answer(true)),
+            .on_press(TabMessage::Answer(id, false)),
+        button(accept).on_press(TabMessage::Answer(id, true)),
     ]
     .spacing(12)
     .into()
@@ -930,6 +1268,7 @@ fn buttons<'a>(cancel: &'a str, accept: &'a str) -> Element<'a, TabMessage> {
 
 fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
     let mono = Font::MONOSPACE;
+    let id = prompt.id();
     let content = match prompt {
         Prompt::Trust {
             host,
@@ -961,7 +1300,7 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
                     .font(mono)
                     .size(13),
             )
-            .push(buttons("Cancel", "Trust and Connect"))
+            .push(buttons(id, "Cancel", "Trust and Connect"))
         }
         Prompt::Certificate {
             host,
@@ -1007,7 +1346,7 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
                         .font(mono)
                         .size(13),
                 )
-                .push(buttons("Cancel", "Trust and Connect"))
+                .push(buttons(id, "Cancel", "Trust and Connect"))
         }
         Prompt::Insecure {
             host, port, kind, ..
@@ -1026,14 +1365,14 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
             column![
                 text(title).size(22),
                 text(body),
-                buttons("Cancel", "Connect Anyway")
+                buttons(id, "Cancel", "Connect Anyway")
             ]
             .spacing(12)
         }
         Prompt::StartGuest { name, .. } => column![
             text(format!("{name} is off")).size(22),
             text("Start it and connect to its console?"),
-            buttons("Cancel", "Start"),
+            buttons(id, "Cancel", "Start"),
         ]
         .spacing(12),
         Prompt::Credential {
@@ -1063,7 +1402,7 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
                 text_input(secret_label, secret)
                     .secure(true)
                     .on_input(TabMessage::Secret)
-                    .on_submit(TabMessage::Answer(true)),
+                    .on_submit(TabMessage::Answer(id, true)),
             );
             if *can_save {
                 c = c.push(
@@ -1072,7 +1411,7 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
                         .on_toggle(TabMessage::Save),
                 );
             }
-            c.push(buttons("Cancel", "Sign In"))
+            c.push(buttons(id, "Cancel", "Sign In"))
         }
         Prompt::Kbd {
             name,
@@ -1095,10 +1434,10 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
                     text_input("", a)
                         .secure(!q.echo)
                         .on_input(move |s| TabMessage::KbdAnswer(i, s))
-                        .on_submit(TabMessage::Answer(true)),
+                        .on_submit(TabMessage::Answer(id, true)),
                 );
             }
-            c.push(buttons("Cancel", "Continue"))
+            c.push(buttons(id, "Cancel", "Continue"))
         }
     };
     content.max_width(480).into()
@@ -1115,6 +1454,36 @@ pub(crate) mod tests {
     use iced::futures::StreamExt;
 
     use super::*;
+
+    /// Opens a tab the way the app does, for the computer that owns `endpoint`.
+    fn open_tab(
+        id: u64,
+        host_name: String,
+        endpoint: String,
+        protocol: ProtocolTag,
+        core: Arc<HaloCore>,
+        open: GraphicalOpen,
+    ) -> Result<Tab, HaloError> {
+        let host = core
+            .children(None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.endpoints.iter().any(|e| e.id == endpoint))
+            .map(|r| r.id)
+            .unwrap_or_default();
+        let settings = DisplaySettings::read(&core, &host, &endpoint);
+        Tab::open(
+            id,
+            "vault".into(),
+            host,
+            host_name,
+            endpoint,
+            protocol,
+            core,
+            open,
+            settings,
+        )
+    }
 
     /// Feeds the tab its own events until `done` says so, answering prompts the
     /// way a user would: trust, connect anyway, sign in as `halo`.
@@ -1139,7 +1508,8 @@ pub(crate) mod tests {
                     | Prompt::Insecure { .. }
                     | Prompt::StartGuest { .. },
                 ) => {
-                    let _ = tab.update(TabMessage::Answer(true), 1.0);
+                    let id = tab.prompt.as_ref().map(Prompt::id).unwrap();
+                    let _ = tab.update(TabMessage::Answer(id, true), 1.0);
                 }
                 Some(Prompt::Credential { username, .. }) => {
                     if username.is_some() {
@@ -1147,7 +1517,8 @@ pub(crate) mod tests {
                     }
                     let _ = tab.update(TabMessage::Secret(password.into()), 1.0);
                     let _ = tab.update(TabMessage::Save(false), 1.0);
-                    let _ = tab.update(TabMessage::Answer(true), 1.0);
+                    let id = tab.prompt.as_ref().map(Prompt::id).unwrap();
+                    let _ = tab.update(TabMessage::Answer(id, true), 1.0);
                 }
                 _ => {}
             }
@@ -1208,7 +1579,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (core, endpoint) = computer(&dir, ProtocolTag::Ssh, server.port());
 
-        let mut tab = Tab::open(
+        let mut tab = open_tab(
             1,
             "test".into(),
             endpoint,
@@ -1261,7 +1632,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (core, endpoint) = computer(&dir, ProtocolTag::Vnc, server.port());
 
-        let mut tab = Tab::open(
+        let mut tab = open_tab(
             1,
             "test".into(),
             endpoint,
@@ -1366,7 +1737,7 @@ pub(crate) mod tests {
             ..unsized_open()
         };
 
-        let mut tab = Tab::open(1, "test".into(), endpoint, ProtocolTag::Rdp, core, open).unwrap();
+        let mut tab = open_tab(1, "test".into(), endpoint, ProtocolTag::Rdp, core, open).unwrap();
         let Body::Screen(screen) = &tab.body else {
             panic!("an RDP tab has a screen");
         };
@@ -1393,6 +1764,12 @@ pub(crate) mod tests {
         let view = Size::new(1000.0, 700.0);
         let _ = tab.update(TabMessage::Screen(screen::Action::Resize(view)), 2.0);
         let _ = tab.update(TabMessage::ResizeSettled(1), 2.0);
+        let cad = key_items(false)
+            .into_iter()
+            .find(|i| i.label == "Ctrl+Alt+Del")
+            .unwrap()
+            .action;
+        let _ = tab.update(TabMessage::Toolbar(cad), 1.0);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -1401,7 +1778,12 @@ pub(crate) mod tests {
                 log.keys.contains(&(true, 0x1E, false)) && log.keys.contains(&(false, 0x1E, false));
             let clipboard = log.clipboard.iter().any(|c| c == "from halo");
             let resized = log.layouts.contains(&(2000, 1400, Some(200)));
-            if keys && clipboard && resized {
+            // Ctrl+Alt+Del from the Send Keys menu: Delete is an extended key.
+            let cad = [(true, 0x1D, false), (true, 0x38, false), (true, 0x53, true)]
+                .iter()
+                .all(|k| log.keys.contains(k))
+                && log.keys.contains(&(false, 0x53, true));
+            if keys && clipboard && resized && cad {
                 break;
             }
             assert!(
@@ -1423,7 +1805,7 @@ pub(crate) mod tests {
         let (core, endpoint) = computer(&dir, ProtocolTag::Proxmox, server.port());
         crate::guests::tests::choose(&core, &endpoint, "web-01").await;
 
-        let mut tab = Tab::open(
+        let mut tab = open_tab(
             1,
             "web-01".into(),
             endpoint,
@@ -1446,6 +1828,22 @@ pub(crate) mod tests {
             "the console never showed the test pattern",
         )
         .await;
+
+        // Shut Down asks first; Cancel does nothing, confirming stops the guest.
+        let shut_down = ToolbarAction::Power(PowerActionRecord::Shutdown);
+        let _ = tab.update(TabMessage::Toolbar(shut_down.clone()), 1.0);
+        let _ = tab.update(TabMessage::ConfirmPower(false), 1.0);
+        let _ = tab.update(TabMessage::Toolbar(shut_down), 1.0);
+        assert_eq!(
+            server.power(100),
+            Some(halo_proxmox_testserver::Power::Running)
+        );
+        let _ = tab.update(TabMessage::ConfirmPower(true), 1.0);
+        wait_for(
+            || server.power(100) == Some(halo_proxmox_testserver::Power::Stopped),
+            "the guest didn't shut down",
+        )
+        .await;
         tab.close();
     }
 
@@ -1459,7 +1857,7 @@ pub(crate) mod tests {
         crate::guests::tests::choose(&core, &endpoint, "db-01").await;
         assert_eq!(server.power(101), Some(Power::Stopped));
 
-        let mut tab = Tab::open(
+        let mut tab = open_tab(
             1,
             "db-01".into(),
             endpoint,
@@ -1482,7 +1880,15 @@ pub(crate) mod tests {
                         "not started unasked"
                     );
                     asked = true;
-                    let _ = tab.update(TabMessage::Answer(true), 1.0);
+                    // A stale answer (a second click on an earlier prompt's
+                    // Cancel) leaves this prompt alone.
+                    let id = tab.prompt.as_ref().map(Prompt::id).unwrap();
+                    let _ = tab.update(TabMessage::Answer(id.wrapping_add(1), false), 1.0);
+                    assert!(
+                        matches!(tab.prompt, Some(Prompt::StartGuest { .. })),
+                        "a stale Cancel declined the start prompt"
+                    );
+                    let _ = tab.update(TabMessage::Answer(id, true), 1.0);
                 }
             }
         })
@@ -1500,7 +1906,7 @@ pub(crate) mod tests {
         let server = TestKvmd::start(Script::default()).await;
         let dir = tempfile::tempdir().unwrap();
         let (core, endpoint) = computer(&dir, ProtocolTag::PiKvm, server.port());
-        let mut tab = Tab::open(
+        let mut tab = open_tab(
             1,
             "kvm".into(),
             endpoint,
@@ -1577,21 +1983,5 @@ pub(crate) mod tests {
         assert!(lines.starts_with("00:01:"));
         assert!(lines.lines().nth(1).unwrap().starts_with("10:11:"));
         assert_eq!(fingerprint_lines("AB:CD"), "AB:CD");
-    }
-
-    #[test]
-    fn rdp_sizes_follow_display_control_and_scaling() {
-        let view = Size::new(1000.5, 700.0);
-        assert_eq!(remote_size(ProtocolTag::Rdp, view, 1.0), (1000, 700, 100));
-        assert_eq!(remote_size(ProtocolTag::Rdp, view, 2.0), (2000, 1400, 200));
-        assert_eq!(
-            remote_size(ProtocolTag::Rdp, Size::new(100.0, 50.0), 1.0),
-            (200, 200, 100)
-        );
-        assert_eq!(
-            remote_size(ProtocolTag::Rdp, Size::new(1001.0, 700.0), 1.0).0,
-            1000
-        );
-        assert_eq!(remote_size(ProtocolTag::Vnc, view, 1.5), (1501, 1050, 100));
     }
 }
