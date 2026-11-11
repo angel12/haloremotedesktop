@@ -601,6 +601,7 @@ impl Member {
             role: Role::Viewer,
             scope: Scope::All,
             ck_commits: Vec::new(),
+            via_rules: Vec::new(),
         };
         let entry = self.entry(vault, body).await;
         self.api

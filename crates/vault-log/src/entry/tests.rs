@@ -58,6 +58,7 @@ fn all_bodies() -> Vec<EntryBody> {
             role: Role::Editor,
             scope: Scope::Selected(vec![id(1), id(2)]),
             ck_commits: vec![commit(1, 10), commit(2, 11)],
+            via_rules: Vec::new(),
         },
         EntryBody::Add {
             user: id(5),
@@ -65,18 +66,21 @@ fn all_bodies() -> Vec<EntryBody> {
             role: Role::Manager,
             scope: Scope::All,
             ck_commits: vec![],
+            via_rules: Vec::new(),
         },
         EntryBody::Change {
             user: id(5),
             role: Role::Viewer,
             scope: Scope::None,
             ck_commits: vec![],
+            via_rules: Vec::new(),
         },
         EntryBody::Change {
             user: id(5),
             role: Role::Viewer,
             scope: Scope::Selected(vec![]),
             ck_commits: vec![],
+            via_rules: Vec::new(),
         },
         EntryBody::Remove { user: id(7) },
         EntryBody::Rotate {
@@ -102,7 +106,39 @@ fn all_bodies() -> Vec<EntryBody> {
             cak_commit: [9; 32],
             members: vec![],
         },
+        EntryBody::RuleAdd {
+            rule: rule(40, Role::Editor, Scope::Selected(vec![id(1), id(2)])),
+        },
+        EntryBody::RuleAdd {
+            rule: rule(41, Role::Viewer, Scope::All),
+        },
+        EntryBody::RuleRemove { rule_id: id(40) },
+        EntryBody::Add {
+            user: id(5),
+            keys: keys(6),
+            role: Role::Editor,
+            scope: Scope::Selected(vec![id(1)]),
+            ck_commits: vec![commit(1, 10)],
+            via_rules: vec![id(40), id(41)],
+        },
+        EntryBody::Change {
+            user: id(5),
+            role: Role::Viewer,
+            scope: Scope::None,
+            ck_commits: vec![],
+            via_rules: vec![id(40)],
+        },
     ]
+}
+
+fn rule(n: u8, role: Role, scope: Scope) -> Rule {
+    Rule {
+        id: id(n),
+        group_dn: "cn=halo-users,ou=groups,dc=halo,dc=test".into(),
+        group_name: "halo-users \u{e9}".into(),
+        role,
+        scope,
+    }
 }
 
 #[test]
@@ -128,8 +164,260 @@ fn kind_names() {
     let names: Vec<_> = all_bodies().iter().map(EntryBody::kind_name).collect();
     assert_eq!(
         names,
-        ["genesis", "add", "add", "change", "change", "remove", "rotate", "rotate"]
+        [
+            "genesis",
+            "add",
+            "add",
+            "change",
+            "change",
+            "remove",
+            "rotate",
+            "rotate",
+            "rule_add",
+            "rule_add",
+            "rule_remove",
+            "add",
+            "change"
+        ]
     );
+}
+
+/// The wire kind byte of an encoded entry.
+fn kind_byte(body: EntryBody) -> u8 {
+    unsigned(body).encode().unwrap()[HEADER_LEN - 5]
+}
+
+#[test]
+fn kinds_6_to_9_use_the_documented_wire_kinds() {
+    let b = all_bodies();
+    assert_eq!(kind_byte(b[8].clone()), 6);
+    assert_eq!(kind_byte(b[10].clone()), 7);
+    assert_eq!(kind_byte(b[11].clone()), 8);
+    assert_eq!(kind_byte(b[12].clone()), 9);
+    // Empty via_rules keeps the old kinds.
+    assert_eq!(kind_byte(b[1].clone()), 2);
+    assert_eq!(kind_byte(b[3].clone()), 3);
+}
+
+#[test]
+fn empty_via_rules_encodes_byte_identically_to_before() {
+    // A slice 3 `change` body: user ‖ role ‖ scope ‖ ck_commits, nothing after.
+    let body = change_body(2, &scope_selected(&[1, 2]), &commits(&[1, 2]));
+    let u = unsigned(EntryBody::Change {
+        user: id(5),
+        role: Role::Editor,
+        scope: Scope::Selected(vec![id(1), id(2)]),
+        ck_commits: vec![
+            CkCommitment {
+                credential_id: id(1),
+                commitment: [0xCC; 32],
+            },
+            CkCommitment {
+                credential_id: id(2),
+                commitment: [0xCC; 32],
+            },
+        ],
+        via_rules: vec![],
+    });
+    let bytes = u.encode().unwrap();
+    assert_eq!(bytes[HEADER_LEN - 5], 3);
+    assert_eq!(&bytes[HEADER_LEN..], &body[..]);
+    // And the add form: the kind-2 body is the same bytes followed by nothing.
+    let add = unsigned(EntryBody::Add {
+        user: id(5),
+        keys: keys(6),
+        role: Role::Manager,
+        scope: Scope::All,
+        ck_commits: vec![],
+        via_rules: vec![],
+    })
+    .encode()
+    .unwrap();
+    let mut want = vec![5u8; 16];
+    want.extend_from_slice(&[6; 32]);
+    want.extend_from_slice(&[7; 32]);
+    want.extend_from_slice(&[3, 0]);
+    want.extend_from_slice(&0u32.to_be_bytes());
+    assert_eq!(&add[HEADER_LEN..], &want[..]);
+}
+
+#[test]
+fn via_rules_follow_the_old_body() {
+    let mut want = change_body(1, &[1], &commits(&[]));
+    want.extend_from_slice(&2u32.to_be_bytes());
+    want.extend_from_slice(&[40; 16]);
+    want.extend_from_slice(&[41; 16]);
+    let bytes = unsigned(EntryBody::Change {
+        user: id(5),
+        role: Role::Viewer,
+        scope: Scope::None,
+        ck_commits: vec![],
+        via_rules: vec![id(40), id(41)],
+    })
+    .encode()
+    .unwrap();
+    assert_eq!(bytes[HEADER_LEN - 5], 9);
+    assert_eq!(&bytes[HEADER_LEN..], &want[..]);
+    assert!(LogEntry::from_bytes(&raw(1, 9, &want)).is_ok());
+}
+
+#[test]
+fn rule_add_layout() {
+    let mut want = vec![40u8; 16];
+    want.extend_from_slice(&3u32.to_be_bytes());
+    want.extend_from_slice(b"cn=");
+    want.extend_from_slice(&2u32.to_be_bytes());
+    want.extend_from_slice(b"hi");
+    want.push(2);
+    want.extend_from_slice(&scope_selected(&[1, 2]));
+    let bytes = unsigned(EntryBody::RuleAdd {
+        rule: Rule {
+            id: id(40),
+            group_dn: "cn=".into(),
+            group_name: "hi".into(),
+            role: Role::Editor,
+            scope: Scope::Selected(vec![id(1), id(2)]),
+        },
+    })
+    .encode()
+    .unwrap();
+    assert_eq!(bytes[HEADER_LEN - 5], 6);
+    assert_eq!(&bytes[HEADER_LEN..], &want[..]);
+    assert!(LogEntry::from_bytes(&raw(1, 6, &want)).is_ok());
+}
+
+#[test]
+fn non_canonical_via_rules_are_malformed() {
+    let base = change_body(1, &[1], &commits(&[]));
+    let with = |ids: &[u8]| {
+        let mut b = base.clone();
+        b.extend_from_slice(&(ids.len() as u32).to_be_bytes());
+        for n in ids {
+            b.extend_from_slice(&[*n; 16]);
+        }
+        b
+    };
+    for (ids, ok) in [
+        (&[][..], false),
+        (&[2, 1][..], false),
+        (&[1, 1][..], false),
+        (&[1, 2][..], true),
+    ] {
+        assert_eq!(
+            LogEntry::from_bytes(&raw(1, 9, &with(ids))).is_ok(),
+            ok,
+            "{ids:?}"
+        );
+    }
+    // Kind 9 with the field missing, or truncated, or trailing bytes.
+    assert_eq!(
+        LogEntry::from_bytes(&raw(1, 9, &base)).unwrap_err(),
+        LogError::Malformed
+    );
+    let mut trailing = with(&[1]);
+    trailing.push(0);
+    assert_eq!(
+        LogEntry::from_bytes(&raw(1, 9, &trailing)).unwrap_err(),
+        LogError::Malformed
+    );
+    // Kind 3 with trailing rule ids is also not canonical.
+    assert_eq!(
+        LogEntry::from_bytes(&raw(1, 3, &with(&[1]))).unwrap_err(),
+        LogError::Malformed
+    );
+    // Encoding refuses unsorted or duplicate ids too.
+    for bad in [vec![id(2), id(1)], vec![id(1), id(1)]] {
+        let u = unsigned(EntryBody::Change {
+            user: id(5),
+            role: Role::Viewer,
+            scope: Scope::None,
+            ck_commits: vec![],
+            via_rules: bad,
+        });
+        assert_eq!(u.encode(), Err(LogError::Malformed));
+    }
+}
+
+#[test]
+fn rule_entries_reject_non_canonical_forms() {
+    let ok = rule(40, Role::Viewer, Scope::None);
+    let cases = [
+        Rule {
+            group_dn: String::new(),
+            ..ok.clone()
+        },
+        Rule {
+            group_dn: "x".repeat(MAX_GROUP_DN_LEN + 1),
+            ..ok.clone()
+        },
+        Rule {
+            group_name: "x".repeat(MAX_GROUP_NAME_LEN + 1),
+            ..ok.clone()
+        },
+        Rule {
+            scope: Scope::Selected(vec![id(2), id(1)]),
+            ..ok.clone()
+        },
+        Rule {
+            scope: Scope::Selected(vec![id(1), id(1)]),
+            ..ok.clone()
+        },
+    ];
+    for rule in cases {
+        let u = unsigned(EntryBody::RuleAdd { rule });
+        assert_eq!(u.encode(), Err(LogError::Malformed));
+    }
+    // The limits themselves are allowed.
+    let edge = Rule {
+        group_dn: "x".repeat(MAX_GROUP_DN_LEN),
+        group_name: "y".repeat(MAX_GROUP_NAME_LEN),
+        ..ok
+    };
+    assert!(unsigned(EntryBody::RuleAdd { rule: edge }).encode().is_ok());
+
+    // Decoding: bad UTF-8, an empty DN, over-long, truncated, trailing.
+    let body = |dn: &[u8], name: &[u8]| {
+        let mut b = vec![40u8; 16];
+        b.extend_from_slice(&(dn.len() as u32).to_be_bytes());
+        b.extend_from_slice(dn);
+        b.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        b.extend_from_slice(name);
+        b.push(1);
+        b.push(1);
+        b
+    };
+    assert!(LogEntry::from_bytes(&raw(1, 6, &body(b"cn=a", b""))).is_ok());
+    for bad in [
+        body(&[0xFF, 0xFE], b""),
+        body(b"cn=a", &[0xC3]),
+        body(b"", b"n"),
+        body("x".repeat(MAX_GROUP_DN_LEN + 1).as_bytes(), b""),
+        body(b"cn=a", "y".repeat(MAX_GROUP_NAME_LEN + 1).as_bytes()),
+    ] {
+        assert_eq!(
+            LogEntry::from_bytes(&raw(1, 6, &bad)).unwrap_err(),
+            LogError::Malformed
+        );
+    }
+    let mut short = body(b"cn=a", b"");
+    short.pop();
+    short.pop();
+    let mut trailing = body(b"cn=a", b"");
+    trailing.push(0);
+    for bad in [short, trailing] {
+        assert_eq!(
+            LogEntry::from_bytes(&raw(1, 6, &bad)).unwrap_err(),
+            LogError::Malformed
+        );
+    }
+    // rule_remove: exactly 16 bytes.
+    assert!(LogEntry::from_bytes(&raw(1, 7, &[1; 16])).is_ok());
+    for len in [0, 15, 17] {
+        assert_eq!(
+            LogEntry::from_bytes(&raw(1, 7, &vec![1; len])).unwrap_err(),
+            LogError::Malformed
+        );
+    }
 }
 
 #[test]
@@ -325,6 +613,7 @@ fn encode_rejects_non_canonical_entries() {
             role: Role::Viewer,
             scope,
             ck_commits,
+            via_rules: Vec::new(),
         })
     };
     let bad = [
@@ -577,6 +866,12 @@ fn arb_scope() -> impl Strategy<Value = (Scope, Vec<CkCommitment>)> {
     ]
 }
 
+/// Strictly ascending rule ids, possibly none.
+fn arb_via() -> impl Strategy<Value = Vec<Uuid>> {
+    prop::collection::btree_set(any::<[u8; 16]>(), 0..4)
+        .prop_map(|s| s.into_iter().map(Uuid::from_bytes).collect())
+}
+
 fn arb_body() -> impl Strategy<Value = EntryBody> {
     prop_oneof![
         (
@@ -599,26 +894,49 @@ fn arb_body() -> impl Strategy<Value = EntryBody> {
                     }
                 }
             ),
-        (arb_uuid(), arb_keys(), arb_role(), arb_scope()).prop_map(
-            |(user, keys, role, (scope, ck_commits))| {
+        (arb_uuid(), arb_keys(), arb_role(), arb_scope(), arb_via()).prop_map(
+            |(user, keys, role, (scope, ck_commits), via_rules)| {
                 EntryBody::Add {
                     user,
                     keys,
                     role,
                     scope,
                     ck_commits,
+                    via_rules,
                 }
             }
         ),
-        (arb_uuid(), arb_role(), arb_scope()).prop_map(|(user, role, (scope, ck_commits))| {
-            EntryBody::Change {
-                user,
-                role,
-                scope,
-                ck_commits,
+        (arb_uuid(), arb_role(), arb_scope(), arb_via()).prop_map(
+            |(user, role, (scope, ck_commits), via_rules)| {
+                EntryBody::Change {
+                    user,
+                    role,
+                    scope,
+                    ck_commits,
+                    via_rules,
+                }
             }
-        }),
+        ),
         arb_uuid().prop_map(|user| EntryBody::Remove { user }),
+        arb_uuid().prop_map(|rule_id| EntryBody::RuleRemove { rule_id }),
+        (
+            arb_uuid(),
+            "[a-z=,]{1,40}",
+            "\\PC{0,20}",
+            arb_role(),
+            arb_scope()
+        )
+            .prop_map(
+                |(id, group_dn, group_name, role, (scope, _))| EntryBody::RuleAdd {
+                    rule: Rule {
+                        id,
+                        group_dn,
+                        group_name,
+                        role,
+                        scope,
+                    },
+                }
+            ),
         (
             any::<u32>(),
             any::<[u8; 32]>(),

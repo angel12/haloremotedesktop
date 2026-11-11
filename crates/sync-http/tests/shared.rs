@@ -122,6 +122,7 @@ async fn a_stale_log_entry_is_a_conflict_with_the_servers_head() {
         role: halo_vault_log::Role::Viewer,
         scope: halo_vault_log::Scope::All,
         ck_commits: Vec::new(),
+        via_rules: Vec::new(),
     };
     let first = ada.entry(vault, body(&bea)).await;
     let second = ada.entry(vault, body(&cy)).await;

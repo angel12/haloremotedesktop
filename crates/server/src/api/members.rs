@@ -387,6 +387,15 @@ fn append_entry(
     let Some(mut state) = replay_stored(tx, vault_id)? else {
         return append_genesis(tx, vault_id, vault.owner_id, caller, entry, now);
     };
+    // Group rules arrive with the directory slice; until then the server
+    // accepts only manual entries, as before.
+    if matches!(
+        entry.body(),
+        EntryBody::Add { via_rules, .. } | EntryBody::Change { via_rules, .. }
+            if !via_rules.is_empty()
+    ) {
+        return Err(rules_unsupported());
+    }
     let before = match entry.body() {
         EntryBody::Change { user, .. } => state.member(*user).cloned(),
         _ => None,
@@ -446,8 +455,16 @@ fn append_entry(
                 "rotations are committed through /rotations",
             ))
         }
+        EntryBody::RuleAdd { .. } | EntryBody::RuleRemove { .. } => return Err(rules_unsupported()),
     }
     finish(tx, vault_id, entry, gone, now)
+}
+
+fn rules_unsupported() -> Failure {
+    Failure::new(
+        ErrorCode::LogInvalid,
+        "group rules are not supported by this server",
+    )
 }
 
 async fn run_append(

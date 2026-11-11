@@ -5,7 +5,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::types::{CkCommitment, Commitment, MemberCks, PublicKeys, Role, Scope};
+use crate::types::{
+    CkCommitment, Commitment, MemberCks, PublicKeys, Role, Rule, Scope, MAX_GROUP_DN_LEN,
+    MAX_GROUP_NAME_LEN,
+};
 use crate::{Hash, LogError, LOG_VERSION, MAX_ENTRY_LEN, SIGNING_CONTEXT};
 
 const SIGNATURE_LEN: usize = 64;
@@ -18,6 +21,10 @@ const KIND_ADD: u8 = 2;
 const KIND_CHANGE: u8 = 3;
 const KIND_REMOVE: u8 = 4;
 const KIND_ROTATE: u8 = 5;
+const KIND_RULE_ADD: u8 = 6;
+const KIND_RULE_REMOVE: u8 = 7;
+const KIND_ADD_VIA: u8 = 8;
+const KIND_CHANGE_VIA: u8 = 9;
 
 const SCOPE_ALL: u8 = 0;
 const SCOPE_NONE: u8 = 1;
@@ -42,7 +49,7 @@ pub enum EntryBody {
         /// Commitment to the credential-access key.
         cak_commit: Commitment,
     },
-    /// Kind 2: adds a member.
+    /// Kind 2 (kind 8 when `via_rules` is non-empty): adds a member.
     Add {
         /// The new member.
         user: Uuid,
@@ -55,8 +62,13 @@ pub enum EntryBody {
         /// Commitments to the credential keys shared with them; the ids equal
         /// a Selected scope's ids, and are empty for All and None.
         ck_commits: Vec<CkCommitment>,
+        /// The live rules that grant this membership, strictly ascending; empty
+        /// for a manual membership. The role and scope must equal
+        /// [`rule_result`](crate::rule_result) of exactly these rules.
+        via_rules: Vec<Uuid>,
     },
-    /// Kind 3: changes a member's role or scope.
+    /// Kind 3 (kind 9 when `via_rules` is non-empty): changes a member's role
+    /// or scope.
     Change {
         /// The member.
         user: Uuid,
@@ -66,6 +78,8 @@ pub enum EntryBody {
         scope: Scope,
         /// As for `Add`.
         ck_commits: Vec<CkCommitment>,
+        /// As for `Add`; empty makes the member manual.
+        via_rules: Vec<Uuid>,
     },
     /// Kind 4: removes a member (or a member leaves).
     Remove {
@@ -86,10 +100,21 @@ pub enum EntryBody {
         /// Per-member credential-key commitments, strictly ascending by user.
         members: Vec<MemberCks>,
     },
+    /// Kind 6: adds a group rule.
+    RuleAdd {
+        /// The rule.
+        rule: Rule,
+    },
+    /// Kind 7: removes a group rule.
+    RuleRemove {
+        /// The rule's id.
+        rule_id: Uuid,
+    },
 }
 
 impl EntryBody {
-    /// A short lowercase name: "genesis", "add", "change", "remove" or "rotate".
+    /// A short lowercase name: "genesis", "add", "change", "remove", "rotate",
+    /// "rule_add" or "rule_remove".
     pub fn kind_name(&self) -> &'static str {
         match self {
             EntryBody::Genesis { .. } => "genesis",
@@ -97,16 +122,22 @@ impl EntryBody {
             EntryBody::Change { .. } => "change",
             EntryBody::Remove { .. } => "remove",
             EntryBody::Rotate { .. } => "rotate",
+            EntryBody::RuleAdd { .. } => "rule_add",
+            EntryBody::RuleRemove { .. } => "rule_remove",
         }
     }
 
     fn kind(&self) -> u8 {
         match self {
             EntryBody::Genesis { .. } => KIND_GENESIS,
-            EntryBody::Add { .. } => KIND_ADD,
-            EntryBody::Change { .. } => KIND_CHANGE,
+            EntryBody::Add { via_rules, .. } if via_rules.is_empty() => KIND_ADD,
+            EntryBody::Add { .. } => KIND_ADD_VIA,
+            EntryBody::Change { via_rules, .. } if via_rules.is_empty() => KIND_CHANGE,
+            EntryBody::Change { .. } => KIND_CHANGE_VIA,
             EntryBody::Remove { .. } => KIND_REMOVE,
             EntryBody::Rotate { .. } => KIND_ROTATE,
+            EntryBody::RuleAdd { .. } => KIND_RULE_ADD,
+            EntryBody::RuleRemove { .. } => KIND_RULE_REMOVE,
         }
     }
 
@@ -114,11 +145,21 @@ impl EntryBody {
     fn check_canonical(&self) -> Result<(), LogError> {
         match self {
             EntryBody::Add {
-                scope, ck_commits, ..
+                scope,
+                ck_commits,
+                via_rules,
+                ..
             }
             | EntryBody::Change {
-                scope, ck_commits, ..
-            } => check_scope_and_commits(scope, ck_commits),
+                scope,
+                ck_commits,
+                via_rules,
+                ..
+            } => {
+                check_ascending(via_rules)?;
+                check_scope_and_commits(scope, ck_commits)
+            }
+            EntryBody::RuleAdd { rule } => check_rule(rule),
             EntryBody::Rotate { members, .. } => {
                 if !members.windows(2).all(|w| w[0].user < w[1].user) {
                     return Err(LogError::Malformed);
@@ -127,7 +168,9 @@ impl EntryBody {
                     .iter()
                     .try_for_each(|m| check_sorted_commits(&m.ck_commits))
             }
-            EntryBody::Genesis { .. } | EntryBody::Remove { .. } => Ok(()),
+            EntryBody::Genesis { .. } | EntryBody::Remove { .. } | EntryBody::RuleRemove { .. } => {
+                Ok(())
+            }
         }
     }
 
@@ -155,24 +198,36 @@ impl EntryBody {
                 role,
                 scope,
                 ck_commits,
+                via_rules,
             } => {
                 w.extend_from_slice(user.as_bytes());
                 put_keys(&mut w, keys);
                 w.push(role.to_wire());
                 put_scope(&mut w, scope);
                 put_commits(&mut w, ck_commits);
+                put_via_rules(&mut w, via_rules);
             }
             EntryBody::Change {
                 user,
                 role,
                 scope,
                 ck_commits,
+                via_rules,
             } => {
                 w.extend_from_slice(user.as_bytes());
                 w.push(role.to_wire());
                 put_scope(&mut w, scope);
                 put_commits(&mut w, ck_commits);
+                put_via_rules(&mut w, via_rules);
             }
+            EntryBody::RuleAdd { rule } => {
+                w.extend_from_slice(rule.id.as_bytes());
+                put_str(&mut w, &rule.group_dn);
+                put_str(&mut w, &rule.group_name);
+                w.push(rule.role.to_wire());
+                put_scope(&mut w, &rule.scope);
+            }
+            EntryBody::RuleRemove { rule_id } => w.extend_from_slice(rule_id.as_bytes()),
             EntryBody::Remove { user } => w.extend_from_slice(user.as_bytes()),
             EntryBody::Rotate {
                 key_id,
@@ -206,33 +261,47 @@ impl EntryBody {
                 cak_key_id: r.u32()?,
                 cak_commit: r.array()?,
             },
-            KIND_ADD => {
+            KIND_ADD | KIND_ADD_VIA => {
                 let user = r.uuid()?;
                 let keys = r.keys()?;
                 let role = r.role()?;
                 let scope = r.scope()?;
                 let ck_commits = r.commits()?;
+                let via_rules = r.via_rules(kind == KIND_ADD_VIA)?;
                 EntryBody::Add {
                     user,
                     keys,
                     role,
                     scope,
                     ck_commits,
+                    via_rules,
                 }
             }
-            KIND_CHANGE => {
+            KIND_CHANGE | KIND_CHANGE_VIA => {
                 let user = r.uuid()?;
                 let role = r.role()?;
                 let scope = r.scope()?;
                 let ck_commits = r.commits()?;
+                let via_rules = r.via_rules(kind == KIND_CHANGE_VIA)?;
                 EntryBody::Change {
                     user,
                     role,
                     scope,
                     ck_commits,
+                    via_rules,
                 }
             }
             KIND_REMOVE => EntryBody::Remove { user: r.uuid()? },
+            KIND_RULE_ADD => EntryBody::RuleAdd {
+                rule: Rule {
+                    id: r.uuid()?,
+                    group_dn: r.string()?,
+                    group_name: r.string()?,
+                    role: r.role()?,
+                    scope: r.scope()?,
+                },
+            },
+            KIND_RULE_REMOVE => EntryBody::RuleRemove { rule_id: r.uuid()? },
             KIND_ROTATE => {
                 let key_id = r.u32()?;
                 let vk_commit = r.array()?;
@@ -262,6 +331,29 @@ impl EntryBody {
         out.check_canonical()?;
         Ok(out)
     }
+}
+
+fn check_ascending(ids: &[Uuid]) -> Result<(), LogError> {
+    if ids.windows(2).all(|w| w[0] < w[1]) {
+        Ok(())
+    } else {
+        Err(LogError::Malformed)
+    }
+}
+
+/// A rule's canonical form: a non-empty DN and bounded names, and a Selected
+/// scope with strictly ascending ids.
+fn check_rule(rule: &Rule) -> Result<(), LogError> {
+    if rule.group_dn.is_empty()
+        || rule.group_dn.len() > MAX_GROUP_DN_LEN
+        || rule.group_name.len() > MAX_GROUP_NAME_LEN
+    {
+        return Err(LogError::Malformed);
+    }
+    if let Scope::Selected(ids) = &rule.scope {
+        check_ascending(ids)?;
+    }
+    Ok(())
 }
 
 fn check_sorted_commits(commits: &[CkCommitment]) -> Result<(), LogError> {
@@ -305,6 +397,23 @@ fn put_len(w: &mut Vec<u8>, len: usize) {
     // Entries are capped at MAX_ENTRY_LEN, far below u32::MAX; saturating keeps
     // an absurd in-memory list encodable so the size check rejects it.
     w.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes());
+}
+
+fn put_str(w: &mut Vec<u8>, s: &str) {
+    put_len(w, s.len());
+    w.extend_from_slice(s.as_bytes());
+}
+
+/// Writes the trailing rule ids of a kind 8 or 9 body; nothing when empty
+/// (kinds 2 and 3 have no such field).
+fn put_via_rules(w: &mut Vec<u8>, via_rules: &[Uuid]) {
+    if via_rules.is_empty() {
+        return;
+    }
+    put_len(w, via_rules.len());
+    for id in via_rules {
+        w.extend_from_slice(id.as_bytes());
+    }
 }
 
 fn put_keys(w: &mut Vec<u8>, keys: &PublicKeys) {
@@ -383,6 +492,29 @@ impl<'a> Reader<'a> {
             return Err(LogError::Malformed);
         }
         Ok(n)
+    }
+
+    /// Reads a length-prefixed UTF-8 string.
+    fn string(&mut self) -> Result<String, LogError> {
+        let n = self.count(1)?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| LogError::Malformed)
+    }
+
+    /// Reads the trailing rule ids of a kind 8 or 9 body (`present`); an
+    /// empty list there is not canonical.
+    fn via_rules(&mut self, present: bool) -> Result<Vec<Uuid>, LogError> {
+        if !present {
+            return Ok(Vec::new());
+        }
+        let n = self.count(16)?;
+        if n == 0 {
+            return Err(LogError::Malformed);
+        }
+        let mut ids = Vec::with_capacity(n);
+        for _ in 0..n {
+            ids.push(self.uuid()?);
+        }
+        Ok(ids)
     }
 
     fn scope(&mut self) -> Result<Scope, LogError> {

@@ -120,6 +120,7 @@ pub(crate) mod fixtures {
                 role: Role::Editor,
                 scope: Scope::All,
                 ck_commits: Vec::new(),
+                via_rules: Vec::new(),
             },
         )
     }

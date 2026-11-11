@@ -25,7 +25,18 @@
 //! 4 Remove   user 16
 //! 5 Rotate   key_id u32 ‖ vk_commit 32 ‖ cak_key_id u32 ‖ cak_commit 32
 //!              ‖ member_count u32 ‖ (user 16 ‖ ck_commits)*
+//! 6 RuleAdd  rule_id 16 ‖ dn_len u32 ‖ group_dn ‖ name_len u32 ‖ group_name
+//!              ‖ role u8 ‖ scope
+//! 7 RuleRemove  rule_id 16
+//! 8 Add via rules     the kind 2 body ‖ count u32 ‖ rule_ids 16*
+//! 9 Change via rules  the kind 3 body ‖ count u32 ‖ rule_ids 16*
 //! ```
+//!
+//! An `Add` or `Change` with no `via_rules` is kind 2 or 3, byte-identical to
+//! the format before group rules; with `via_rules` it is kind 8 or 9. The
+//! rule ids are non-empty and strictly ascending. A rule's `group_dn` and
+//! `group_name` are UTF-8 (at most 1024 and 256 bytes), `group_dn` non-empty,
+//! and a Selected scope in a rule carries ids only, strictly ascending.
 //!
 //! `role` is 1 Viewer, 2 Editor, 3 Manager. `scope` is a tag (0 All, 1 None,
 //! 2 Selected) and, for Selected, `count u32 ‖ ids 16*`. `ck_commits` is
@@ -62,7 +73,10 @@ mod types;
 pub use entry::{EntryBody, LogEntry, UnsignedEntry};
 pub use error::LogError;
 pub use replay::{check_checkpoint, genesis_entry, replay, Checkpoint, LogState, Member};
-pub use types::{CkCommitment, Commitment, MemberCks, PublicKeys, Role, Scope};
+pub use types::{
+    rule_result, CkCommitment, Commitment, MemberCks, PublicKeys, Role, Rule, Scope,
+    MAX_GROUP_DN_LEN, MAX_GROUP_NAME_LEN,
+};
 
 /// The entry format version.
 pub const LOG_VERSION: u8 = 1;

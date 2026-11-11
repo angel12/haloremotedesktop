@@ -200,6 +200,7 @@ impl Account {
             role,
             ck_commits: ck_commits(vault, &scope),
             scope,
+            via_rules: Vec::new(),
         }
     }
 
@@ -209,6 +210,7 @@ impl Account {
             role,
             ck_commits: ck_commits(vault, &scope),
             scope,
+            via_rules: Vec::new(),
         }
     }
 }

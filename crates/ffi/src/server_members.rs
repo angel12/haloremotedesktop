@@ -657,6 +657,7 @@ impl VaultMembers {
                 role,
                 scope,
                 ck_commits,
+                via_rules: Vec::new(),
             }
         } else {
             EntryBody::Change {
@@ -664,6 +665,7 @@ impl VaultMembers {
                 role,
                 scope,
                 ck_commits,
+                via_rules: Vec::new(),
             }
         };
         let entry = sign(

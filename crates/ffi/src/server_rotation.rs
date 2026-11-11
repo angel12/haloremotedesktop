@@ -1451,12 +1451,14 @@ mod tests {
                 role: Role::Editor,
                 scope: Scope::Selected(vec![a]),
                 ck_commits: vec![commit(a)],
+                via_rules: Vec::new(),
             },
             EntryBody::Change {
                 user: bob,
                 role: Role::Editor,
                 scope: Scope::Selected(vec![a, b]),
                 ck_commits: vec![commit(a), commit(b)],
+                via_rules: Vec::new(),
             },
         ] {
             let entry = signed(&ada_keys, state.next_entry(ada, 0, body));
@@ -1517,6 +1519,7 @@ mod tests {
                     role: Role::Viewer,
                     scope: Scope::All,
                     ck_commits: vec![],
+                    via_rules: Vec::new(),
                 },
             ),
         );
@@ -1541,6 +1544,7 @@ mod tests {
                     role: Role::Viewer,
                     scope: Scope::None,
                     ck_commits: vec![],
+                    via_rules: Vec::new(),
                 },
             ),
         );

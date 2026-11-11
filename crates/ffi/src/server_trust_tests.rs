@@ -741,6 +741,7 @@ pub(crate) fn signed_add(
             role: Role::Viewer,
             scope: Scope::None,
             ck_commits: Vec::new(),
+            via_rules: Vec::new(),
         },
     );
     let message = unsigned.signing_message().unwrap();
