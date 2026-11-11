@@ -6,7 +6,7 @@ pub const API_VERSION_HEADER: &str = "Halo-Api";
 
 /// The API version this crate describes. A client seeing a newer `major`
 /// pauses sync; a newer `minor` is compatible.
-pub const API_VERSION: ApiVersion = ApiVersion { major: 2, minor: 0 };
+pub const API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 0 };
 
 /// `major.minor`, as sent in the `Halo-Api` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,8 +46,8 @@ mod tests {
 
     #[test]
     fn version_round_trips_through_its_header_text() {
-        assert_eq!(API_VERSION.to_string(), "2.0");
-        assert_eq!("2.0".parse::<ApiVersion>(), Ok(API_VERSION));
+        assert_eq!(API_VERSION.to_string(), "3.0");
+        assert_eq!("3.0".parse::<ApiVersion>(), Ok(API_VERSION));
         assert_eq!(
             " 2.13 ".parse::<ApiVersion>(),
             Ok(ApiVersion {
@@ -61,9 +61,11 @@ mod tests {
 
     #[test]
     fn only_a_different_major_is_incompatible() {
-        let newer_minor = ApiVersion { major: 2, minor: 7 };
-        let newer_major = ApiVersion { major: 3, minor: 0 };
+        let newer_minor = ApiVersion { major: 3, minor: 7 };
+        let newer_major = ApiVersion { major: 4, minor: 0 };
+        let older_major = ApiVersion { major: 2, minor: 0 };
         assert!(API_VERSION.is_compatible_with(newer_minor));
         assert!(!API_VERSION.is_compatible_with(newer_major));
+        assert!(!API_VERSION.is_compatible_with(older_major));
     }
 }

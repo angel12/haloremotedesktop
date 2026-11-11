@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{LogHead, VaultSummary};
+use crate::{EnrolmentInfo, LogHead, VaultSummary};
 
 /// Every error body: `{ "code": "...", "message": "..." }`, plus a field
 /// some codes carry: `retry_after` (seconds) when throttled or locked out,
@@ -28,6 +28,10 @@ pub struct ApiError {
     /// staged set or changed since they were staged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ids: Option<Vec<String>>,
+    /// With `totp_enrolment_required`: the secret to enrol and the token to
+    /// finish with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolment: Option<Box<EnrolmentInfo>>,
 }
 
 impl ApiError {
@@ -40,6 +44,7 @@ impl ApiError {
             vault: None,
             log_head: None,
             ids: None,
+            enrolment: None,
         }
     }
 }
@@ -119,6 +124,22 @@ pub enum ErrorCode {
     Throttled,
     /// 429: five wrong TOTP codes; the username is locked for 15 minutes.
     TotpLocked,
+    /// 401: a directory account must give its TOTP code (none was sent).
+    TotpRequired,
+    /// 401: a directory account must enrol TOTP first; the body's `enrolment`
+    /// carries the secret and token for `POST /auth/signin/enrol`.
+    TotpEnrolmentRequired,
+    /// 401: the enrolment token is unknown or expired; sign in again.
+    EnrolmentExpired,
+    /// 503: the directory server cannot be reached; `retry_after` is set.
+    DirectoryUnavailable,
+    /// 401: the directory no longer lets this account sign in (disabled,
+    /// removed, or outside the required group).
+    DirectoryDisabled,
+    /// 409: the password of a directory account is managed by the directory.
+    PasswordManagedByDirectory,
+    /// 404: the server has no directory configured (or it is switched off).
+    NoDirectory,
     /// 500.
     Internal,
     /// 503: the database doesn't answer.
@@ -141,9 +162,16 @@ impl ErrorCode {
             | ErrorCode::InvalidToken
             | ErrorCode::RefreshReused
             | ErrorCode::DeviceRevoked
-            | ErrorCode::IdleExpired => 401,
+            | ErrorCode::IdleExpired
+            | ErrorCode::TotpRequired
+            | ErrorCode::TotpEnrolmentRequired
+            | ErrorCode::EnrolmentExpired
+            | ErrorCode::DirectoryDisabled => 401,
             ErrorCode::UserDisabled | ErrorCode::Forbidden => 403,
-            ErrorCode::NotFound | ErrorCode::InviteInvalid | ErrorCode::NotAMember => 404,
+            ErrorCode::NotFound
+            | ErrorCode::InviteInvalid
+            | ErrorCode::NotAMember
+            | ErrorCode::NoDirectory => 404,
             ErrorCode::Conflict
             | ErrorCode::VaultExists
             | ErrorCode::VaultIdUnavailable
@@ -154,11 +182,12 @@ impl ErrorCode {
             | ErrorCode::LastManager
             | ErrorCode::RotationRequired
             | ErrorCode::RotationOpen
-            | ErrorCode::ChangedSinceStage => 409,
+            | ErrorCode::ChangedSinceStage
+            | ErrorCode::PasswordManagedByDirectory => 409,
             ErrorCode::PayloadTooLarge => 413,
             ErrorCode::Throttled | ErrorCode::TotpLocked => 429,
             ErrorCode::Internal | ErrorCode::Unknown => 500,
-            ErrorCode::Unavailable => 503,
+            ErrorCode::Unavailable | ErrorCode::DirectoryUnavailable => 503,
         }
     }
 
@@ -228,6 +257,25 @@ mod tests {
             (ErrorCode::PayloadTooLarge, "payload_too_large", 413),
             (ErrorCode::Throttled, "throttled", 429),
             (ErrorCode::TotpLocked, "totp_locked", 429),
+            (ErrorCode::TotpRequired, "totp_required", 401),
+            (
+                ErrorCode::TotpEnrolmentRequired,
+                "totp_enrolment_required",
+                401,
+            ),
+            (ErrorCode::EnrolmentExpired, "enrolment_expired", 401),
+            (
+                ErrorCode::DirectoryUnavailable,
+                "directory_unavailable",
+                503,
+            ),
+            (ErrorCode::DirectoryDisabled, "directory_disabled", 401),
+            (
+                ErrorCode::PasswordManagedByDirectory,
+                "password_managed_by_directory",
+                409,
+            ),
+            (ErrorCode::NoDirectory, "no_directory", 404),
             (ErrorCode::Internal, "internal", 500),
             (ErrorCode::Unavailable, "unavailable", 503),
         ];
@@ -301,6 +349,43 @@ mod tests {
         let value = serde_json::to_value(&changed).unwrap();
         assert_eq!(value["ids"], serde_json::json!(["a", "b"]));
         assert_eq!(serde_json::from_value::<ApiError>(value).unwrap(), changed);
+    }
+
+    #[test]
+    fn directory_error_bodies() {
+        let unavailable = ApiError {
+            retry_after: Some(30),
+            ..ApiError::new(ErrorCode::DirectoryUnavailable, "directory down")
+        };
+        let value = serde_json::to_value(&unavailable).unwrap();
+        assert_eq!(value["code"], "directory_unavailable");
+        assert_eq!(value["retry_after"], 30);
+        assert!(value.get("enrolment").is_none());
+
+        let enrol = ApiError {
+            enrolment: Some(Box::new(EnrolmentInfo {
+                token: "t".into(),
+                secret_base32: "S".into(),
+                otpauth_uri: "otpauth://x".into(),
+            })),
+            ..ApiError::new(ErrorCode::TotpEnrolmentRequired, "enrol")
+        };
+        let value = serde_json::to_value(&enrol).unwrap();
+        assert_eq!(
+            value["enrolment"],
+            serde_json::json!({ "token": "t", "secret_base32": "S", "otpauth_uri": "otpauth://x" })
+        );
+        assert_eq!(serde_json::from_value::<ApiError>(value).unwrap(), enrol);
+        let secret = ApiError {
+            enrolment: Some(Box::new(EnrolmentInfo {
+                token: "tok-SECRET".into(),
+                secret_base32: "SECRETBASE32".into(),
+                otpauth_uri: "otpauth://totp/x?secret=SECRETBASE32".into(),
+            })),
+            ..ApiError::new(ErrorCode::TotpEnrolmentRequired, "enrol")
+        };
+        let debug = format!("{secret:?}");
+        assert!(!debug.contains("SECRET"), "{debug}");
     }
 
     #[test]

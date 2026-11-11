@@ -22,7 +22,7 @@ async fn healthz_and_unknown_routes_carry_the_api_header() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers()["halo-api"], "2.0");
+    assert_eq!(resp.headers()["halo-api"], "3.0");
     assert_eq!(resp.text().await.unwrap(), "ok");
     let resp = client().get(server.api("/nope")).send().await.unwrap();
     expect_error(resp, 404, ErrorCode::NotFound).await;

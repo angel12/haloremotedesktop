@@ -29,6 +29,9 @@ pub enum StreamEvent {
     /// `{ "rekeyed": vault_id, "key_id": n }`: the vault key was rotated;
     /// pull the new grant and everything again.
     Rekeyed { rekeyed: Uuid, key_id: u32 },
+    /// `{ "pending_grants": vault_id }`: the vault's pending grants changed;
+    /// a Manager's app refreshes `GET /vaults/{v}/pending-grants`.
+    PendingGrants { pending_grants: Uuid },
     /// `{ "signed_out": reason }`: the server closes the socket next.
     SignedOut { signed_out: SignOutReason },
     /// `{ "ready": true }`: the access token was accepted and pokes follow.
@@ -83,6 +86,10 @@ mod tests {
                     key_id: 2,
                 },
                 json!({ "rekeyed": id, "key_id": 2 }),
+            ),
+            (
+                StreamEvent::PendingGrants { pending_grants: id },
+                json!({ "pending_grants": id }),
             ),
             (
                 StreamEvent::SignedOut {

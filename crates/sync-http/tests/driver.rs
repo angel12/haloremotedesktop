@@ -192,7 +192,7 @@ async fn a_newer_server_pauses_with_update_required() {
                 let _ = s.read(&mut buf).await;
                 let _ = s
                     .write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nHalo-Api: 3.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        b"HTTP/1.1 400 Bad Request\r\nHalo-Api: 4.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await;
             });
@@ -208,7 +208,7 @@ async fn a_newer_server_pauses_with_update_required() {
     .await;
     assert!(matches!(
         s.halted(),
-        Some(SyncState::UpdateRequired { server }) if server.major == 3
+        Some(SyncState::UpdateRequired { server }) if server.major == 4
     ));
 }
 
@@ -250,6 +250,7 @@ async fn a_silent_stream_is_dropped_and_reopened() {
             passphrase_every_days: None,
         },
         has_keypair: true,
+        source: halo_server_api::AccountSource::Local,
     };
     let session = Arc::new(Session::signed_in(api, &resp, Arc::new(Sink::default())));
     let o = Arc::new(Observer::default());

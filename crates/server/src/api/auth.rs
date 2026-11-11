@@ -110,6 +110,7 @@ pub async fn signin(
                 expires_at,
                 settings: settings.to_api(),
                 has_keypair,
+                source: halo_server_api::AccountSource::Local,
             })
         })
         .await?;
@@ -232,6 +233,7 @@ fn refresh_in(
             access,
             expires_at,
             settings: settings.to_api(),
+            source: halo_server_api::AccountSource::Local,
         }),
         None,
     ))

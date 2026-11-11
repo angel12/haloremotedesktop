@@ -591,6 +591,8 @@ pub async fn members(
                     scope: m.scope,
                     admin_removed: m.admin_removed,
                     added_at: m.added_at,
+                    via_rules: Vec::new(),
+                    removed_reason: m.admin_removed.then_some(api::RemovedReason::Admin),
                 })
                 .collect();
             // Log members with no grant row (their user was deleted).
@@ -608,6 +610,8 @@ pub async fn members(
                         scope: scope_from_log(&member.scope),
                         admin_removed: true,
                         added_at: 0,
+                        via_rules: Vec::new(),
+                        removed_reason: Some(api::RemovedReason::Admin),
                     });
                 }
             }

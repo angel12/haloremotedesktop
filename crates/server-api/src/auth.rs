@@ -20,7 +20,9 @@ pub struct DeviceInfo {
 pub struct SignInRequest {
     pub username: String,
     pub password: String,
-    /// The current 6-digit TOTP code.
+    /// The current 6-digit TOTP code. Empty (or absent) when none is given:
+    /// a directory account that must enrol, or a first attempt.
+    #[serde(default)]
     pub totp: String,
     pub device: DeviceInfo,
 }
@@ -59,6 +61,9 @@ pub struct SignInResponse {
     pub expires_at: i64,
     pub settings: SessionSettings,
     pub has_keypair: bool,
+    /// Where the account lives; `Local` when a server omits it.
+    #[serde(default)]
+    pub source: AccountSource,
 }
 
 impl fmt::Debug for SignInResponse {
@@ -71,6 +76,7 @@ impl fmt::Debug for SignInResponse {
             .field("expires_at", &self.expires_at)
             .field("settings", &self.settings)
             .field("has_keypair", &self.has_keypair)
+            .field("source", &self.source)
             .finish()
     }
 }
@@ -97,6 +103,9 @@ pub struct RefreshResponse {
     pub access: String,
     pub expires_at: i64,
     pub settings: SessionSettings,
+    /// Where the account lives; `Local` when a server omits it.
+    #[serde(default)]
+    pub source: AccountSource,
 }
 
 impl fmt::Debug for RefreshResponse {
@@ -106,6 +115,55 @@ impl fmt::Debug for RefreshResponse {
             .field("access", &REDACTED)
             .field("expires_at", &self.expires_at)
             .field("settings", &self.settings)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// Where an account lives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountSource {
+    /// A Halo account with its own password.
+    #[default]
+    Local,
+    /// An account whose password the LDAP / Active Directory server checks.
+    Ldap,
+}
+
+/// What a `totp_enrolment_required` error carries so the app can show the
+/// QR code and finish with [`EnrolTotpRequest`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolmentInfo {
+    /// Short-lived token to send back in [`EnrolTotpRequest`].
+    pub token: String,
+    /// The new TOTP secret, unpadded base32.
+    pub secret_base32: String,
+    /// `otpauth://` URI for the QR code.
+    pub otpauth_uri: String,
+}
+
+impl fmt::Debug for EnrolmentInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EnrolmentInfo { <redacted> }")
+    }
+}
+
+/// `POST /auth/signin/enrol` → 200 [`SignInResponse`]: confirm the first code
+/// of a freshly generated secret and sign in.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolTotpRequest {
+    pub enrolment_token: String,
+    pub totp: String,
+    pub device: DeviceInfo,
+}
+
+impl fmt::Debug for EnrolTotpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrolTotpRequest")
+            .field("enrolment_token", &REDACTED)
+            .field("totp", &REDACTED)
+            .field("device", &self.device)
             .finish()
     }
 }
@@ -194,11 +252,13 @@ mod tests {
             expires_at: 1_700_000_000,
             settings: settings(),
             has_keypair: false,
+            source: AccountSource::Ldap,
         };
         let value = serde_json::to_value(&resp).unwrap();
         assert_eq!(value["settings"]["passphrase_every_days"], json!(null));
         assert_eq!(value["settings"]["idle_limit_days"], json!(30));
         assert_eq!(value["has_keypair"], json!(false));
+        assert_eq!(value["source"], json!("ldap"));
         assert_eq!(
             serde_json::from_value::<SignInResponse>(value).unwrap(),
             resp
@@ -222,11 +282,73 @@ mod tests {
             access: "a".into(),
             expires_at: 5,
             settings: settings(),
+            source: AccountSource::Local,
         };
+        assert_eq!(
+            serde_json::to_value(&resp).unwrap()["source"],
+            json!("local")
+        );
         let text = serde_json::to_string(&resp).unwrap();
         assert_eq!(
             serde_json::from_str::<RefreshResponse>(&text).unwrap(),
             resp
+        );
+    }
+
+    #[test]
+    fn totp_and_source_default_when_absent() {
+        let req: SignInRequest = serde_json::from_value(json!({
+            "username": "ada", "password": "pw",
+            "device": { "name": "Mac", "platform": "macOS" }
+        }))
+        .unwrap();
+        assert_eq!(req.totp, "");
+        let resp: SignInResponse = serde_json::from_value(json!({
+            "device_id": Uuid::from_u128(1), "user_id": Uuid::from_u128(2),
+            "refresh": "r", "access": "a", "expires_at": 1,
+            "settings": { "access_ttl_secs": 1, "idle_limit_days": null, "passphrase_every_days": null },
+            "has_keypair": true
+        }))
+        .unwrap();
+        assert_eq!(resp.source, AccountSource::Local);
+        let refresh: RefreshResponse = serde_json::from_value(json!({
+            "refresh": "r", "access": "a", "expires_at": 1,
+            "settings": { "access_ttl_secs": 1, "idle_limit_days": null, "passphrase_every_days": null }
+        }))
+        .unwrap();
+        assert_eq!(refresh.source, AccountSource::Local);
+    }
+
+    #[test]
+    fn enrolment_types_pin_their_shape_and_redact() {
+        let info = EnrolmentInfo {
+            token: "tok-secret".into(),
+            secret_base32: "JBSWY3DP".into(),
+            otpauth_uri: "otpauth://totp/Halo:ada?secret=JBSWY3DP".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            json!({
+                "token": "tok-secret", "secret_base32": "JBSWY3DP",
+                "otpauth_uri": "otpauth://totp/Halo:ada?secret=JBSWY3DP"
+            })
+        );
+        assert!(!format!("{info:?}").contains("JBSWY3DP"));
+        let wire = json!({
+            "enrolment_token": "tok-secret", "totp": "123456",
+            "device": { "name": "Mac", "platform": "macOS" }
+        });
+        let req: EnrolTotpRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&req).unwrap(), wire);
+        let debug = format!("{req:?}");
+        assert!(!debug.contains("tok-secret") && !debug.contains("123456"));
+        assert_eq!(
+            serde_json::to_value(AccountSource::Ldap).unwrap(),
+            json!("ldap")
+        );
+        assert_eq!(
+            serde_json::to_value(AccountSource::Local).unwrap(),
+            json!("local")
         );
     }
 

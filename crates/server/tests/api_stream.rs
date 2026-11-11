@@ -24,7 +24,7 @@ async fn connect(server: &TestServer) -> Socket {
     let (socket, response) = tokio_tungstenite::connect_async(server.stream_url())
         .await
         .unwrap();
-    assert_eq!(response.headers()["halo-api"], "2.0");
+    assert_eq!(response.headers()["halo-api"], "3.0");
     socket
 }
 

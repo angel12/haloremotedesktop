@@ -1564,6 +1564,8 @@ mod tests {
             scope: halo_server_api::Scope::All,
             admin_removed,
             added_at: 0,
+            via_rules: Vec::new(),
+            removed_reason: None,
         }
     }
 

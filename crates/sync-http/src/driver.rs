@@ -488,6 +488,8 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
                 shared.observer.stream_ready();
             }
             StreamEvent::Changed { changed, .. } => shared.poke(changed),
+            // Pending grants are for a Manager's app (Plan L3); ignored for now.
+            StreamEvent::PendingGrants { .. } => {}
             StreamEvent::VaultGone { vault_gone } => shared.gone(vault_gone),
             StreamEvent::MembersChanged { members_changed } => {
                 shared.vault_event(members_changed, VaultEvent::MembersChanged)
