@@ -1,6 +1,7 @@
-//! Replaying the membership log (spec §4.3): the rules that decide whether an
-//! entry may follow the log so far, the state they build, and checkpoint
-//! checks against a remembered head.
+//! Replaying the membership log (spec §4.3, and the admin-recovery rules of
+//! the recovery spec §4.2): the rules that decide whether an entry may follow
+//! the log so far, the state they build, and checkpoint checks against a
+//! remembered head.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,7 +10,9 @@ use uuid::Uuid;
 use crate::types::{
     rule_result, CkCommitment, Commitment, MemberCks, PublicKeys, Role, Rule, Scope,
 };
-use crate::{EntryBody, Hash, LogEntry, LogError, UnsignedEntry, GENESIS_PREV_HASH};
+use crate::{
+    EntryBody, Hash, LogEntry, LogError, UnsignedEntry, GENESIS_PREV_HASH, RECOVERY_SIGNER,
+};
 
 /// One member as the log has left them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +65,10 @@ pub struct LogState {
     pub head_seq: u64,
     /// Hash of the last applied entry.
     pub head_hash: Hash,
+    /// The recovery key while admin recovery is on.
+    pub recovery: Option<PublicKeys>,
+    /// Whether the log ever held a `recovery_on` or `recovery_off`.
+    pub recovery_ever_set: bool,
 }
 
 /// A remembered log head: the entry at `seq` has hash `hash`.
@@ -87,6 +94,9 @@ enum Effect<'a> {
         cak_commit: Commitment,
         members: &'a [MemberCks],
     },
+    RecoveryOn(PublicKeys),
+    RecoveryOff,
+    Recover(Uuid, PublicKeys),
 }
 
 impl LogState {
@@ -135,6 +145,8 @@ impl LogState {
             cak_commit: *cak_commit,
             head_seq: 0,
             head_hash: entry.hash(),
+            recovery: None,
+            recovery_ever_set: false,
         })
     }
 
@@ -181,6 +193,19 @@ impl LogState {
                     }
                 }
             }
+            Effect::RecoveryOn(keys) => {
+                self.recovery = Some(keys);
+                self.recovery_ever_set = true;
+            }
+            Effect::RecoveryOff => {
+                self.recovery = None;
+                self.recovery_ever_set = true;
+            }
+            Effect::Recover(user, keys) => {
+                if let Some(m) = self.members.get_mut(&user) {
+                    m.keys = keys;
+                }
+            }
         }
         self.head_seq = entry.seq();
         self.head_hash = entry.hash();
@@ -203,12 +228,23 @@ impl LogState {
             return Err(LogError::NotGenesis);
         }
 
-        let signer = self.members.get(&u.signer).ok_or(LogError::NotAuthorized)?;
-        let leaving = matches!(&u.body, EntryBody::Remove { user } if *user == u.signer);
-        if signer.role != Role::Manager && !leaving {
-            return Err(LogError::NotAuthorized);
+        if u.signer == RECOVERY_SIGNER {
+            // The recovery signer may sign only `recover`, only while recovery
+            // is on, and verifies against the logged recovery key. The nil id
+            // is never looked up in `members`.
+            if !matches!(u.body, EntryBody::Recover { .. }) {
+                return Err(LogError::NotAuthorized);
+            }
+            let recovery = self.recovery.as_ref().ok_or(LogError::RecoveryNotOn)?;
+            entry.verify_signature(&recovery.ed25519)?;
+        } else {
+            let signer = self.members.get(&u.signer).ok_or(LogError::NotAuthorized)?;
+            let leaving = matches!(&u.body, EntryBody::Remove { user } if *user == u.signer);
+            if signer.role != Role::Manager && !leaving {
+                return Err(LogError::NotAuthorized);
+            }
+            entry.verify_signature(&signer.keys.ed25519)?;
         }
-        entry.verify_signature(&signer.keys.ed25519)?;
 
         match &u.body {
             EntryBody::Genesis { .. } => Err(LogError::NotGenesis),
@@ -220,6 +256,9 @@ impl LogState {
                 ck_commits,
                 via_rules,
             } => {
+                if *user == RECOVERY_SIGNER {
+                    return Err(LogError::ReservedId);
+                }
                 if self.members.contains_key(user) {
                     return Err(LogError::AlreadyMember);
                 }
@@ -277,9 +316,27 @@ impl LogState {
                 }
                 Ok(Effect::Remove(*user))
             }
-            // Replaced by the recovery rules in the next task.
-            EntryBody::RecoveryOn { .. } | EntryBody::RecoveryOff | EntryBody::Recover { .. } => {
-                Err(LogError::NotAuthorized)
+            EntryBody::RecoveryOn { keys } => {
+                if self.recovery.as_ref() == Some(keys) {
+                    return Err(LogError::RecoveryKeyUnchanged);
+                }
+                Ok(Effect::RecoveryOn(*keys))
+            }
+            EntryBody::RecoveryOff => {
+                if self.recovery.is_none() {
+                    return Err(LogError::RecoveryNotOn);
+                }
+                Ok(Effect::RecoveryOff)
+            }
+            EntryBody::Recover { user, keys } => {
+                let member = self.members.get(user).ok_or(LogError::UnknownMember)?;
+                if *user == u.signer {
+                    return Err(LogError::NotAuthorized);
+                }
+                if member.keys == *keys {
+                    return Err(LogError::KeysUnchanged);
+                }
+                Ok(Effect::Recover(*user, *keys))
             }
             EntryBody::Rotate {
                 key_id,

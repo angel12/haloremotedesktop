@@ -73,6 +73,19 @@ pub enum LogError {
     /// The log has a different entry than a remembered checkpoint.
     #[error("log forks from a remembered checkpoint")]
     Fork,
+    /// Admin recovery is not on: a `recovery_off`, or an entry signed by the
+    /// recovery signer, while it is off.
+    #[error("admin recovery is not on")]
+    RecoveryNotOn,
+    /// A `recovery_on` while on names the current recovery key.
+    #[error("the recovery key is already that key")]
+    RecoveryKeyUnchanged,
+    /// A `recover` names the member's current keys.
+    #[error("the member already has these keys")]
+    KeysUnchanged,
+    /// An `add` names the nil user id.
+    #[error("the nil id is reserved for the recovery signer")]
+    ReservedId,
     /// The recovery key's successor chain is broken.
     #[error("the recovery key's successor chain is broken")]
     BadSuccession,

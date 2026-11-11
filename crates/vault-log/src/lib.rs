@@ -72,6 +72,21 @@
 //! leaves the state unchanged when one fails. A [`Checkpoint`] is a remembered
 //! head; [`check_checkpoint`] detects a log that was rolled back or forked.
 //!
+//! Admin recovery adds to the state the recovery key while recovery is on
+//! ([`LogState::recovery`]) and whether the log ever turned it on or off
+//! ([`LogState::recovery_ever_set`]). The rules:
+//!
+//! - `recovery_on` and `recovery_off` are signed by a Manager. `recovery_on`
+//!   while on must name a different key (a replacement); `recovery_off` needs
+//!   recovery on.
+//! - [`RECOVERY_SIGNER`] may sign only `recover`, only while recovery is on,
+//!   and its signature verifies against the current recovery key. The nil id
+//!   is never a member: an `add` of it is refused.
+//! - `recover` (signed by a Manager or the recovery signer) names a current
+//!   member other than its signer, with keys different from theirs. It
+//!   replaces only the member's keys; role, scope, key commitments and rules
+//!   stay. Later entries the member signs verify against the new keys.
+//!
 //! # Statements
 //!
 //! Two standalone signed statements live beside the log, for recovery. All
