@@ -81,7 +81,7 @@
 //!   recovery on.
 //! - [`RECOVERY_SIGNER`] may sign only `recover`, only while recovery is on,
 //!   and its signature verifies against the current recovery key. The nil id
-//!   is never a member: an `add` of it is refused.
+//!   is never a member: a genesis creator or an `add` naming it is refused.
 //! - `recover` (signed by a Manager or the recovery signer) names a current
 //!   member other than its signer, with keys different from theirs. It
 //!   replaces only the member's keys; role, scope, key commitments and rules

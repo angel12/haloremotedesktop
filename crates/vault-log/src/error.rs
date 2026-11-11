@@ -83,7 +83,7 @@ pub enum LogError {
     /// A `recover` names the member's current keys.
     #[error("the member already has these keys")]
     KeysUnchanged,
-    /// An `add` names the nil user id.
+    /// An `add`, or a genesis creator, names the nil user id.
     #[error("the nil id is reserved for the recovery signer")]
     ReservedId,
     /// The recovery key's successor chain is broken.

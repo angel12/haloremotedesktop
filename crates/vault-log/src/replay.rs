@@ -102,7 +102,8 @@ enum Effect<'a> {
 impl LogState {
     /// Builds the state from a genesis entry, checking the genesis rules: a
     /// Genesis body, seq 0, zero previous hash, signed by the creator, whose
-    /// key is in the body. The creator becomes a Manager with scope All.
+    /// key is in the body, not the nil id (reserved for the recovery signer).
+    /// The creator becomes a Manager with scope All.
     pub fn from_genesis(entry: &LogEntry) -> Result<LogState, LogError> {
         let EntryBody::Genesis {
             creator,
@@ -121,6 +122,9 @@ impl LogState {
         }
         if u.prev_hash != GENESIS_PREV_HASH {
             return Err(LogError::BadPrevHash);
+        }
+        if *creator == RECOVERY_SIGNER {
+            return Err(LogError::ReservedId);
         }
         if u.signer != *creator {
             return Err(LogError::NotAuthorized);

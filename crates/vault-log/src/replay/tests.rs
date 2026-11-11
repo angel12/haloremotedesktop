@@ -1337,6 +1337,14 @@ fn the_nil_user_cannot_be_added() {
 }
 
 #[test]
+fn the_nil_user_cannot_create_a_vault() {
+    let u = genesis_entry(id(VAULT), 100, Uuid::nil(), keys(1), 1, [1; 32], 1, [2; 32]);
+    let g = sign_as(1, u);
+    assert_eq!(LogState::from_genesis(&g), Err(LogError::ReservedId));
+    assert_eq!(replay(id(VAULT), &[g]), Err(LogError::ReservedId));
+}
+
+#[test]
 fn recovery_entries_keep_the_chain_rules() {
     let (s, _) = team_with_recovery();
     let mut u = s.next_entry(RECOVERY_SIGNER, 0, recover(3, 0x33));
