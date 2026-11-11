@@ -246,6 +246,8 @@ struct Committed {
     /// Everyone who lost access: removed by the entries or by an
     /// administrator.
     departed: Vec<Uuid>,
+    /// What recomputing the pending grants after the rotation changed.
+    rules: crate::rules::RecomputeEffect,
 }
 
 /// The shape a commit's entries must have: any `remove` or `change` entries,
@@ -334,6 +336,12 @@ fn commit_rotation(
         .collect::<Result<Vec<_>, _>>()?;
     check_entry_shape(&entries, rotation.new_key_id)?;
     let mut before = store::vault_members(conn, vault_id)?;
+    let live_before = before.clone();
+    let admin_removed: Vec<Uuid> = store::list_members(conn, vault_id)?
+        .into_iter()
+        .filter(|m| m.removed_reason == Some(api::RemovedReason::Admin))
+        .map(|m| m.user_id)
+        .collect();
     let departed = departed_members(conn, &state)?;
     before.extend(&departed);
     for entry in &entries {
@@ -380,8 +388,16 @@ fn commit_rotation(
         .collect();
     for user in &departed {
         store::delete_overlays(conn, vault_id, *user)?;
+        // A Manager removing a member with live access sticks (like `/log`);
+        // removing one the directory or an administrator already cut off
+        // is only the log catching up.
+        if live_before.contains(user) || admin_removed.contains(user) {
+            store::add_exclusion(conn, vault_id, *user, now)?;
+        }
     }
+    let rules = crate::rules::recompute(conn, vault_id, now)?;
     Ok(Committed {
+        rules,
         key_id: state.key_id,
         head,
         members: state.members.keys().copied().collect(),
@@ -436,6 +452,7 @@ pub async fn commit(
             outcome
         })
         .await?;
+    done.rules.announce(&state, id, false);
     state.vault_gone(id, &done.departed);
     state.members_changed(id, &done.members);
     state.rekeyed(id, done.key_id, &done.members);

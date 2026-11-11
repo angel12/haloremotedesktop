@@ -626,18 +626,25 @@ pub async fn put_keypair(
         wrapped_by_recovery: pair.wrapped_by_recovery.into_bytes(),
         updated_at: now,
     };
-    let inserted = state
+    let (inserted, rules) = state
         .db()
-        .run(move |conn| -> Result<bool, StoreError> {
+        .run(move |conn| -> Result<_, StoreError> {
             let tx = immediate(conn)?;
             let inserted = store::insert_key_pair(&tx, auth.user_id, &stored, now)?;
+            let mut rules = crate::rules::SyncRulesEffect::default();
             if inserted {
                 store::set_passphrase_at(&tx, auth.device_id, now)?;
+                // A directory user with a key pair can now get pending grants.
+                // Only a user in some directory group can be affected.
+                if !store::user_groups(&tx, auth.user_id)?.is_empty() {
+                    rules = crate::rules::recompute_all(&tx, now)?;
+                }
             }
             tx.commit()?;
-            Ok(inserted)
+            Ok((inserted, rules))
         })
         .await?;
+    rules.announce(&state);
     if inserted {
         Ok(StatusCode::CREATED)
     } else {

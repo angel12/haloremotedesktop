@@ -48,6 +48,78 @@ pub fn user_groups(conn: &Connection, user_id: Uuid) -> Result<Vec<String>, Stor
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Users whose cached groups contain `group_dn` (normalised here).
+pub fn users_in_group(conn: &Connection, group_dn: &str) -> Result<Vec<Uuid>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT user_id FROM user_groups WHERE group_dn = ?1 ORDER BY user_id")?;
+    let rows = stmt.query_map([normalize_dn(group_dn)], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// How many enabled directory users are in the group (a rule's
+/// `matching_users`).
+pub fn count_active_users_in_group(conn: &Connection, group_dn: &str) -> Result<u32, StoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM user_groups g JOIN users u ON u.id = g.user_id
+         WHERE g.group_dn = ?1 AND u.source = 'ldap' AND u.disabled = 0",
+        [normalize_dn(group_dn)],
+        |row| row.get(0),
+    )?)
+}
+
+/// Vaults where rules may have something to do: those with rules, pending
+/// grants or rule-managed members.
+pub fn vaults_with_rule_activity(conn: &Connection) -> Result<Vec<Uuid>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT vault_id FROM vault_rules
+         UNION SELECT vault_id FROM pending_grants
+         UNION SELECT vault_id FROM rule_exclusions
+         UNION SELECT vault_id FROM grants WHERE via_rules IS NOT NULL
+         ORDER BY 1",
+    )?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+// ---- exclusions: manual removals stick (§5.5) ----
+
+/// Remembers that a Manager removed the user (or they left) while rules
+/// could still give them access: no pending grant until they stop matching
+/// every rule of the vault.
+pub fn add_exclusion(
+    conn: &Connection,
+    vault_id: Uuid,
+    user_id: Uuid,
+    now: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO rule_exclusions (vault_id, user_id, created_at)
+         VALUES (?1, ?2, ?3)",
+        params![vault_id, user_id, now],
+    )?;
+    Ok(())
+}
+
+/// The vault's excluded users.
+pub fn exclusions(conn: &Connection, vault_id: Uuid) -> Result<Vec<Uuid>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT user_id FROM rule_exclusions WHERE vault_id = ?1 ORDER BY user_id")?;
+    let rows = stmt.query_map([vault_id], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Lifts the exclusion. False if there was none.
+pub fn delete_exclusion(
+    conn: &Connection,
+    vault_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "DELETE FROM rule_exclusions WHERE vault_id = ?1 AND user_id = ?2",
+        params![vault_id, user_id],
+    )? == 1)
+}
+
 // ---- TOTP enrolments ----
 
 /// Starts an enrolment for the user with a fresh `secret`, replacing any
@@ -739,5 +811,106 @@ mod tests {
         crate::store::delete_vault(&conn, v, 9).unwrap().unwrap();
         assert_eq!((count("vault_rules"), count("pending_grants")), (0, 0));
         assert_eq!(count("user_groups"), 1, "group cache is the user's");
+    }
+
+    #[test]
+    fn group_lookups_count_only_enabled_directory_users() {
+        let conn = test_conn();
+        let dana = crate::store::create_directory_user(&conn, "dana", "d", "cn=dana", 0).unwrap();
+        let eli = crate::store::create_directory_user(&conn, "eli", "e", "cn=eli", 0).unwrap();
+        let local = user_with_keys(&conn, "lou");
+        for user in [dana.id, eli.id, local] {
+            put_user_groups(&conn, user, &["CN=Ops, DC=t".to_string()]).unwrap();
+        }
+        let mut both = vec![dana.id, eli.id, local];
+        both.sort();
+        // The DN is normalised on the way in.
+        assert_eq!(users_in_group(&conn, "cn=ops,dc=t").unwrap(), both);
+        assert!(users_in_group(&conn, "cn=other,dc=t").unwrap().is_empty());
+        assert_eq!(
+            count_active_users_in_group(&conn, "cn=ops,dc=t").unwrap(),
+            2
+        );
+        crate::store::set_user_disabled(&conn, eli.id, true, crate::store::DisabledBy::Directory)
+            .unwrap();
+        assert_eq!(
+            count_active_users_in_group(&conn, "cn=ops,dc=t").unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn rule_activity_covers_rules_pending_grants_exclusions_and_rule_managed_members() {
+        let conn = test_conn();
+        let ada = user_with_keys(&conn, "ada");
+        let dana = user_with_keys(&conn, "dana");
+        let (v1, v2, v3, v4, v5) = (
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            Uuid::from_u128(3),
+            Uuid::from_u128(4),
+            Uuid::from_u128(5),
+        );
+        for v in [v1, v2, v3, v4, v5] {
+            create_vault(&conn, v, ada, &[1], 1).unwrap();
+        }
+        assert!(vaults_with_rule_activity(&conn).unwrap().is_empty());
+        insert_rule(
+            &conn,
+            v1,
+            &rule(9, "cn=g,dc=t", Role::Viewer, Scope::None),
+            1,
+        )
+        .unwrap();
+        replace_pending_grants(
+            &conn,
+            v2,
+            &[PendingGrantRow {
+                user_id: dana,
+                role: Role::Viewer,
+                scope: Scope::None,
+                rule_ids: vec![Uuid::from_u128(9)],
+                created_at: 1,
+            }],
+        )
+        .unwrap();
+        add_exclusion(&conn, v3, dana, 1).unwrap();
+        conn.execute(
+            "INSERT INTO grants (vault_id, user_id, role, scope, wrapped_vk, created_at, key_id,
+                                 cak_key_id, via_rules)
+             VALUES (?1, ?2, 'viewer', '\"none\"', x'01', 1, 1, 2, '[]')",
+            params![v4, dana],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE grants SET via_rules = NULL WHERE vault_id = ?1",
+            [v4],
+        )
+        .unwrap();
+        let mut expected = vec![v1, v2, v3];
+        expected.sort();
+        assert_eq!(vaults_with_rule_activity(&conn).unwrap(), expected);
+        // A rule-managed member counts.
+        crate::store::set_via_rules(&conn, v4, dana, &[Uuid::from_u128(9)]).unwrap();
+        assert!(vaults_with_rule_activity(&conn).unwrap().contains(&v4));
+        assert!(!vaults_with_rule_activity(&conn).unwrap().contains(&v5));
+    }
+
+    #[test]
+    fn exclusions_are_added_once_listed_and_deleted() {
+        let conn = test_conn();
+        let dana = user_with_keys(&conn, "dana");
+        let vault = Uuid::from_u128(1);
+        assert!(exclusions(&conn, vault).unwrap().is_empty());
+        add_exclusion(&conn, vault, dana, 1).unwrap();
+        add_exclusion(&conn, vault, dana, 2).unwrap();
+        assert_eq!(exclusions(&conn, vault).unwrap(), [dana]);
+        assert!(exclusions(&conn, Uuid::from_u128(2)).unwrap().is_empty());
+        assert!(delete_exclusion(&conn, vault, dana).unwrap());
+        assert!(!delete_exclusion(&conn, vault, dana).unwrap());
+        // They go with the user.
+        add_exclusion(&conn, vault, dana, 1).unwrap();
+        delete_user(&conn, dana).unwrap();
+        assert!(exclusions(&conn, vault).unwrap().is_empty());
     }
 }

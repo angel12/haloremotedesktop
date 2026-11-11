@@ -263,6 +263,16 @@ impl AppState {
         );
     }
 
+    /// Tells a vault's Managers its pending grants changed.
+    pub fn pending_grants_changed(&self, vault_id: Uuid, managers: &[Uuid]) {
+        self.inner.hub.notify_users(
+            managers,
+            &StreamEvent::PendingGrants {
+                pending_grants: vault_id,
+            },
+        );
+    }
+
     /// Tells the members' streams the vault was rekeyed to `key_id`.
     pub fn rekeyed(&self, vault_id: Uuid, key_id: u32, members: &[Uuid]) {
         self.inner.hub.notify_users(

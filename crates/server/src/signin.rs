@@ -114,8 +114,14 @@ enum Verified {
     Unavailable,
 }
 
-/// A user to sign out of every stream once the transaction committed.
-type SignOut = Option<Uuid>;
+/// What to tell the streams once the transaction committed.
+#[derive(Default)]
+struct SignOut {
+    /// A user to sign out of every stream (the directory disabled them).
+    user: Option<Uuid>,
+    /// Pending grants and cut-offs the user's groups changed.
+    rules: crate::rules::SyncRulesEffect,
+}
 
 /// `Err(seconds)` if `key` is locked under `policy`.
 pub fn check_key(
@@ -270,7 +276,7 @@ fn settle(
 ) -> Result<(SignInCheck, SignOut), StoreError> {
     let [ip, user, totp] = keys;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut signed_out = None;
+    let mut signed_out = SignOut::default();
     let check = match (verified, secrets) {
         (Verified::Unavailable, _) => SignInCheck::DirectoryUnavailable,
         (
@@ -368,9 +374,15 @@ fn settle_directory(
         }
     };
 
+    let groups_before = store::user_groups(tx, id)?;
     let effect = directory_check::apply_found(tx, id, Some(found), settings, now)?;
     if effect.disabled_now {
-        *signed_out = Some(id);
+        signed_out.user = Some(id);
+    }
+    // Pending grants and cut-offs follow a change of groups or of whether
+    // the account is enabled (§5.4); otherwise nothing they depend on moved.
+    if effect.disabled_now || effect.enabled_now || groups_before != store::user_groups(tx, id)? {
+        signed_out.rules = crate::rules::recompute_all(tx, now)?;
     }
     let secrets = store::user_secrets(tx, id)?.ok_or(StoreError::Corrupt("directory user"))?;
     let disabled = secrets.user.disabled;
@@ -516,9 +528,10 @@ pub async fn check_sign_in(
             .await;
         drop(reservation);
         let (check, signed_out) = settled?;
-        if let Some(user) = signed_out {
+        if let Some(user) = signed_out.user {
             state.user_signed_out(user, SignOutReason::Disabled);
         }
+        signed_out.rules.announce(&state);
         Ok(check)
     });
     task.await.map_err(|e| StoreError::Worker(e.to_string()))?

@@ -17,9 +17,10 @@
 //!    newly missing users;
 //! 4. otherwise one write transaction applies every user
 //!    (`directory_check::apply_found`), runs the
-//!    pending-grant recompute hook ([`crate::rules::recompute_all`], a stub
-//!    until Task 6) and stores the status `Ok`; after commit the users
-//!    disabled by the run get their streams signed out.
+//!    pending-grant recompute ([`crate::rules::recompute_all`]: pending
+//!    grants and the cut-offs of spec §5.5) and stores the status `Ok`; after commit the users
+//!    disabled by the run get their streams signed out and the rules'
+//!    pokes (`vault_gone`, `members_changed`, `pending_grants`) go out.
 //!
 //! A kept last enabled admin (§4.2) is a warning, not a failure: the status
 //! is `Ok` and its `error` field carries the warning text
@@ -257,14 +258,15 @@ pub async fn run_hooked(
             };
             store::put_sync_status(&tx, &status)?;
             tx.commit()?;
-            Ok(Some((status, signed_out)))
+            Ok(Some((status, signed_out, rules_effect)))
         })
         .await;
     match applied {
-        Ok(Some((status, signed_out))) => {
+        Ok(Some((status, signed_out, rules_effect))) => {
             for user in signed_out {
                 state.user_signed_out(user, SignOutReason::Disabled);
             }
+            rules_effect.announce(state);
             Ok(RunResult::Finished(status))
         }
         Ok(None) => {

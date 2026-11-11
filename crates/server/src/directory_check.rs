@@ -114,11 +114,24 @@ pub async fn check_user(state: &AppState, user_id: Uuid) -> Result<CheckEffect, 
         .db()
         .run(move |conn| -> Result<_, StoreError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let groups_before = store::user_groups(&tx, user_id)?;
             let effect = apply_found(&tx, user_id, found.as_ref(), &settings, now)?;
+            // Pending grants and cut-offs follow a change of groups or of
+            // whether the account is enabled; otherwise nothing moved.
+            let moved = effect.disabled_now
+                || effect.enabled_now
+                || groups_before != store::user_groups(&tx, user_id)?;
+            let rules = if moved {
+                crate::rules::recompute_all(&tx, now)?
+            } else {
+                crate::rules::SyncRulesEffect::default()
+            };
             tx.commit()?;
-            Ok(effect)
+            Ok((effect, rules))
         })
         .await?;
+    let (effect, rules) = effect;
+    rules.announce(state);
     if effect.disabled_now {
         state.user_signed_out(user_id, SignOutReason::Disabled);
     }

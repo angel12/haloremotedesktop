@@ -2,6 +2,7 @@
 //! response and the 16 MiB body limit.
 
 mod auth;
+mod directory;
 mod error;
 pub mod extract;
 mod members;
@@ -43,6 +44,12 @@ fn api_routes() -> Router<AppState> {
             get(members::log).post(members::append),
         )
         .route("/vaults/{vault}/members", get(members::members))
+        .route("/vaults/{vault}/rules", get(directory::rules))
+        .route(
+            "/vaults/{vault}/pending-grants",
+            get(directory::pending_grants),
+        )
+        .route("/directory/groups", get(directory::groups))
         .route("/vaults/{vault}/leave", post(members::leave))
         .route("/vaults/{vault}/rotations", post(rotations::start))
         .route(

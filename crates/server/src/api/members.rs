@@ -22,7 +22,7 @@ use super::extract::{ApiJson, Authed};
 use super::vaults::{no_vault, vault_id};
 use super::Failure;
 use crate::store::{self, GrantRow, NewGrant, StoredHead};
-use crate::{AppState, StoreError};
+use crate::{rules, AppState, StoreError};
 
 /// The API role for a log role. The one place the two enums are converted.
 pub(super) fn role_from_log(role: vlog::Role) -> api::Role {
@@ -324,6 +324,8 @@ struct Appended {
     members: Vec<Uuid>,
     /// Whoever lost access.
     gone: Option<Uuid>,
+    /// What recomputing the vault's pending grants changed (spec §5.4).
+    rules: rules::RecomputeEffect,
 }
 
 fn finish(
@@ -334,12 +336,16 @@ fn finish(
     now: i64,
 ) -> Result<Appended, Failure> {
     let head = store::append_log(tx, vault_id, std::slice::from_ref(entry), now)?;
+    // After any append: pending grants follow the log, and members who no
+    // longer match a rule are cut off (which can set `rotation_due`).
+    let rules = rules::recompute(tx, vault_id, now)?;
     let vault = store::get_vault(tx, vault_id)?.ok_or_else(no_vault)?;
     Ok(Appended {
         head,
         rotation_due: vault.rotation_due.is_some(),
         members: store::vault_members(tx, vault_id)?,
         gone,
+        rules,
     })
 }
 
@@ -387,14 +393,30 @@ fn append_entry(
     let Some(mut state) = replay_stored(tx, vault_id)? else {
         return append_genesis(tx, vault_id, vault.owner_id, caller, entry, now);
     };
-    // Group rules arrive with the directory slice; until then the server
-    // accepts only manual entries, as before.
-    if matches!(
-        entry.body(),
-        EntryBody::Add { via_rules, .. } | EntryBody::Change { via_rules, .. }
-            if !via_rules.is_empty()
-    ) {
-        return Err(rules_unsupported());
+    // A fulfilment must be what the server's own rules computation gives
+    // that user (403), before anything is written.
+    if let EntryBody::Add {
+        user,
+        role,
+        scope,
+        via_rules,
+        ..
+    }
+    | EntryBody::Change {
+        user,
+        role,
+        scope,
+        via_rules,
+        ..
+    } = entry.body()
+    {
+        if !via_rules.is_empty()
+            && !rules::fulfilment_allowed(tx, vault_id, *user, *role, scope, via_rules)?
+        {
+            return Err(forbidden(
+                "the rules don't give that user this role and scope",
+            ));
+        }
     }
     let before = match entry.body() {
         EntryBody::Change { user, .. } => state.member(*user).cloned(),
@@ -405,7 +427,11 @@ fn append_entry(
     let mut gone = None;
     match entry.body() {
         EntryBody::Add {
-            user, role, scope, ..
+            user,
+            role,
+            scope,
+            via_rules,
+            ..
         } => {
             if store::get_user(tx, *user)?.is_some_and(|u| u.disabled) {
                 return Err(Failure::bad_request("that user is disabled"));
@@ -416,9 +442,20 @@ fn append_entry(
                 .ok_or_else(|| Failure::bad_request("an add needs that member's sealed keys"))?;
             let new = fresh_grant(*user, *role, scope, state.key_id, state.cak_key_id, grant)?;
             store::insert_grant(tx, vault_id, &new, now)?;
+            // Added by hand (or by the rules): any exclusion is over.
+            store::delete_exclusion(tx, vault_id, *user)?;
+            // After the insert (which leaves the member manual). Replay has
+            // checked the rules are live and give exactly this role and scope.
+            if !via_rules.is_empty() {
+                store::set_via_rules(tx, vault_id, *user, via_rules)?;
+            }
         }
         EntryBody::Change {
-            user, role, scope, ..
+            user,
+            role,
+            scope,
+            via_rules,
+            ..
         } => {
             check_derived_cak(state.cak_key_id, scope)?;
             let held = store::grant_for(tx, vault_id, *user)?.ok_or_else(|| {
@@ -439,11 +476,25 @@ fn append_entry(
                 &scope_from_log(scope),
                 &keys,
             )?;
+            // After the update (which makes the member manual).
+            if !via_rules.is_empty() {
+                store::set_via_rules(tx, vault_id, *user, via_rules)?;
+            }
             if before.is_some_and(|old| old.scope.narrowed_by(scope)) {
                 store::set_rotation_due(tx, vault_id, now)?;
             }
         }
         EntryBody::Remove { user } => {
+            // Removing a live member (or leaving) sticks while rules would
+            // bring them back, and so does an administrator's removal; a
+            // directory-departed member's remove is only the log catching up
+            // (they are offered again).
+            let by_admin = store::list_members(tx, vault_id)?
+                .iter()
+                .any(|m| m.user_id == *user && m.removed_reason == Some(api::RemovedReason::Admin));
+            if by_admin || store::grant_for(tx, vault_id, *user)?.is_some() {
+                store::add_exclusion(tx, vault_id, *user, now)?;
+            }
             store::delete_grant(tx, vault_id, *user)?;
             store::delete_overlays(tx, vault_id, *user)?;
             store::set_rotation_due(tx, vault_id, now)?;
@@ -455,16 +506,13 @@ fn append_entry(
                 "rotations are committed through /rotations",
             ))
         }
-        EntryBody::RuleAdd { .. } | EntryBody::RuleRemove { .. } => return Err(rules_unsupported()),
+        // Mirror the rule (R7); replay has validated the entry.
+        EntryBody::RuleAdd { rule } => store::insert_rule(tx, vault_id, rule, now)?,
+        EntryBody::RuleRemove { rule_id } => {
+            store::remove_rule(tx, vault_id, *rule_id)?;
+        }
     }
     finish(tx, vault_id, entry, gone, now)
-}
-
-fn rules_unsupported() -> Failure {
-    Failure::new(
-        ErrorCode::LogInvalid,
-        "group rules are not supported by this server",
-    )
 }
 
 async fn run_append(
@@ -490,6 +538,7 @@ async fn run_append(
     if let Some(user) = appended.gone {
         state.vault_gone(vault_id, &[user]);
     }
+    appended.rules.announce(state, vault_id, false);
     Ok(StoredHeadAndDue {
         head: appended.head,
         rotation_due: appended.rotation_due,
@@ -501,9 +550,13 @@ struct StoredHeadAndDue {
     rotation_due: bool,
 }
 
-/// `POST /vaults/{v}/log`: a `genesis` (legacy vaults), `add`, `change` or
-/// `remove` signed by the caller, with the subject's sealed keys for an add
-/// or a widening change. 409 `log_conflict` (with `log_head`) when it doesn't
+/// `POST /vaults/{v}/log`: a `genesis` (legacy vaults), `add`, `change`,
+/// `rule_add`, `rule_remove` or `remove` signed by the caller, with the
+/// subject's sealed keys for an add or a widening change. An `add` or
+/// `change` with `via_rules` is accepted like any other (the log checks the
+/// rules); a rule entry is mirrored into `vault_rules`; afterwards the
+/// vault's pending grants are recomputed (spec §5.4) and members matching no
+/// rule are cut off (§5.5). 409 `log_conflict` (with `log_head`) when it doesn't
 /// follow the head, 409 `log_missing` before a genesis, 400 `log_invalid`
 /// when it doesn't replay, 409 `last_manager`, `key_mismatch` and
 /// `rotation_required` as documented on those codes.

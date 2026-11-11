@@ -273,6 +273,15 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE grants ADD COLUMN via_rules TEXT;
     UPDATE grants SET removed_reason = 'admin' WHERE admin_removed_at IS NOT NULL;
     "#,
+    // v5: a manual removal sticks while the user still matches a rule.
+    r#"
+    CREATE TABLE rule_exclusions (
+        vault_id   BLOB NOT NULL,
+        user_id    BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (vault_id, user_id)
+    );
+    "#,
 ];
 
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
@@ -484,6 +493,7 @@ mod tests {
             "staged_records",
             "ldap_sync",
             "pending_grants",
+            "rule_exclusions",
             "throttle",
             "totp_enrolments",
             "user_groups",

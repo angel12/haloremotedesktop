@@ -174,6 +174,23 @@ pub fn set_via_rules(
     )? == 1)
 }
 
+/// Sets a live member's role in the grant mirror, leaving the keys alone:
+/// the server's enforcement of a rule narrowing a role (spec §5.5) until a
+/// Manager's `change` makes the log say the same. False if the member has no
+/// live grant.
+pub fn set_grant_role(
+    conn: &Connection,
+    vault_id: Uuid,
+    user_id: Uuid,
+    role: Role,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE grants SET role = ?3
+         WHERE vault_id = ?1 AND user_id = ?2 AND admin_removed_at IS NULL",
+        params![vault_id, user_id, role_text(role)],
+    )? == 1)
+}
+
 /// Deletes a member's grant and credential keys. Returns false if they had
 /// none.
 pub fn delete_grant(conn: &Connection, vault_id: Uuid, user_id: Uuid) -> Result<bool, StoreError> {
@@ -709,5 +726,31 @@ mod tests {
             ]
         );
         assert_eq!(admin_removed_members(&conn, vault).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn set_grant_role_changes_only_a_live_members_role() {
+        let conn = test_conn();
+        let (ada, bea) = (user_with_keys(&conn, "ada"), user_with_keys(&conn, "bea"));
+        let vault = Uuid::from_u128(1);
+        create_vault(&conn, vault, ada, &[1], 1).unwrap();
+        let grant = NewGrant {
+            user_id: bea,
+            role: Role::Editor,
+            scope: Scope::All,
+            key_id: 1,
+            cak_key_id: 2,
+            wrapped_vk: vec![1],
+            keys: GrantKeys::default(),
+        };
+        insert_grant(&conn, vault, &grant, 1).unwrap();
+        assert!(set_grant_role(&conn, vault, bea, Role::Viewer).unwrap());
+        let held = grant_for(&conn, vault, bea).unwrap().unwrap();
+        assert_eq!((held.role, held.scope), (Role::Viewer, Scope::All));
+        assert_eq!(held.wrapped_vk, vec![1]);
+        // No grant, or a departed one: nothing.
+        assert!(!set_grant_role(&conn, vault, Uuid::from_u128(7), Role::Viewer).unwrap());
+        mark_departed(&conn, vault, bea, RemovedReason::Directory, 2).unwrap();
+        assert!(!set_grant_role(&conn, vault, bea, Role::Editor).unwrap());
     }
 }

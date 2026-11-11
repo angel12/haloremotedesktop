@@ -295,7 +295,8 @@ pub async fn set_disabled(
     user_id: Uuid,
     disabled: bool,
 ) -> Result<(), AdminError> {
-    db(state, move |conn| {
+    let now = state.now();
+    let rules = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
         if disabled {
@@ -305,10 +306,13 @@ pub async fn set_disabled(
         if disabled {
             store::delete_admin_sessions_for(&tx, user_id)?;
         }
+        // Only enabled users are offered pending grants.
+        let rules = crate::rules::recompute_all(&tx, now)?;
         tx.commit()?;
-        Ok(())
+        Ok::<_, AdminError>(rules)
     })
     .await?;
+    rules.announce(state);
     if disabled {
         state.user_signed_out(user_id, SignOutReason::Disabled);
     }
@@ -378,6 +382,8 @@ fn remove_in_tx(
         return Err(AdminError::LastManager);
     }
     store::mark_admin_removed(conn, vault_id, user_id, now)?;
+    // An administrator's removal sticks while rules would bring them back.
+    store::add_exclusion(conn, vault_id, user_id, now)?;
     store::delete_overlays(conn, vault_id, user_id)?;
     store::set_rotation_due(conn, vault_id, now)?;
     Ok(others.iter().map(|m| m.user_id).collect())
@@ -417,7 +423,7 @@ pub async fn delete_user(
     vaults: VaultDisposition,
 ) -> Result<(), AdminError> {
     let now = state.now();
-    let (gone, removed) = db(state, move |conn| {
+    let (gone, removed, rules) = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
         guard_last_admin(&tx, &user)?;
@@ -438,11 +444,13 @@ pub async fn delete_user(
             }
         }
         store::delete_user(&tx, user_id)?;
+        let rules = crate::rules::recompute_all(&tx, now)?;
         tx.commit()?;
         tracing::info!(user = %user.username, ?vaults, "user deleted");
-        Ok::<_, AdminError>((gone, removed))
+        Ok::<_, AdminError>((gone, removed, rules))
     })
     .await?;
+    rules.announce(state);
     state.user_signed_out(user_id, SignOutReason::Deleted);
     for (vault, members) in gone {
         state.vault_gone(vault, &members);
