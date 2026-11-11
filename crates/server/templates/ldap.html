@@ -1,0 +1,101 @@
+{% extends "admin.html" %}
+{% block title %}Directory{% endblock %}
+{% block content %}
+<h1>Directory</h1>
+{% if unencrypted %}<div class="error" role="alert">Plain ldap:// is allowed: passwords and directory data cross the network unencrypted. Use ldaps:// or StartTLS.</div>{% endif %}
+{% if let Some(report) = report %}
+<section>
+<h2>Connection test: {% if report.passed %}passed{% else %}failed{% endif %}</h2>
+<table>
+<tr><th></th><th>Step</th><th>Time</th><th>Detail</th></tr>
+{% for step in report.steps %}<tr class="{{ step.class }}"><td>{{ step.symbol }}</td><td>{{ step.name }}</td><td>{{ step.millis }} ms</td><td>{{ step.detail }}</td></tr>
+{% endfor %}</table>
+{% if let Some(cert) = report.certificate %}<p>Certificate: <code>{{ cert.subject }}</code>, issued by <code>{{ cert.issuer }}</code>, expires {{ cert.not_after }}.</p>{% endif %}
+{% if let Some(user) = report.test_user %}<p>Test user <code>{{ user.username }}</code> (<code>{{ user.dn }}</code>): {% if user.disabled %}disabled in the directory, {% endif %}{% if user.allowed %}allowed to sign in{% else %}not allowed to sign in{% endif %}{% if user.admin %}, would be an admin{% endif %}; in {{ user.groups }} group(s).</p>{% endif %}
+</section>
+{% endif %}
+<section>
+<h2>Directory settings</h2>
+<form method="post" action="/admin/ldap">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<label class="inline"><input type="checkbox" name="enabled" value="on"{% if form.enabled %} checked{% endif %}> Enabled (the connection is tested before it is turned on)</label>
+<label for="preset">Preset</label>
+<select id="preset" name="preset">
+<option value="active_directory"{% if form.preset == "active_directory" %} selected{% endif %}>Active Directory</option>
+<option value="generic"{% if form.preset == "generic" %} selected{% endif %}>Generic LDAP (OpenLDAP, 389 DS, FreeIPA)</option>
+</select>
+<p><button class="secondary small" type="submit" name="fill" value="active_directory" formaction="/admin/ldap/preset">Fill Active Directory defaults</button>
+<button class="secondary small" type="submit" name="fill" value="generic" formaction="/admin/ldap/preset">Fill generic LDAP defaults</button></p>
+<label for="urls">Directory URLs (one per line, tried in order)</label>
+<textarea id="urls" name="urls" rows="2">{{ form.urls }}</textarea>
+<label class="inline"><input type="checkbox" name="allow_unencrypted" value="on"{% if form.allow_unencrypted %} checked{% endif %}> Allow plain ldap:// without TLS</label>
+<label for="custom_ca_pem">Custom CA certificate (PEM, optional)</label>
+<textarea id="custom_ca_pem" name="custom_ca_pem" rows="3">{{ form.custom_ca_pem }}</textarea>
+<label class="inline"><input type="checkbox" name="custom_ca_only" value="on"{% if form.custom_ca_only %} checked{% endif %}> Trust only this CA</label>
+<label for="bind_dn">Service account (bind DN)</label>
+<input id="bind_dn" name="bind_dn" type="text" value="{{ form.bind_dn }}" autocomplete="off">
+<label for="bind_password">Service account password</label>
+{% if password_from_env && !target_changed %}<input id="bind_password" name="bind_password" type="password" value="" disabled>
+<p class="muted">Set by HALO_LDAP_BIND_PASSWORD</p>
+{% else if password_from_env %}<input id="bind_password" name="bind_password" type="password" value="" autocomplete="new-password">
+<p class="muted">Set by HALO_LDAP_BIND_PASSWORD. Type it again to use a different server or account.</p>
+{% else %}<input id="bind_password" name="bind_password" type="password" value="" autocomplete="new-password">
+<p class="muted">{% if password_stored %}A password is stored. Leave empty to keep it.{% else %}No password is stored yet.{% endif %}</p>
+{% endif %}
+<label for="user_base">User base DN</label>
+<input id="user_base" name="user_base" type="text" value="{{ form.user_base }}">
+<label for="user_filter">User filter</label>
+<input id="user_filter" name="user_filter" type="text" value="{{ form.user_filter }}">
+<label for="username_attr">Username attribute</label>
+<input id="username_attr" name="username_attr" type="text" value="{{ form.username_attr }}">
+<label for="id_attr">Stable id attribute</label>
+<input id="id_attr" name="id_attr" type="text" value="{{ form.id_attr }}">
+<label for="disabled_filter">Disabled-account filter</label>
+<input id="disabled_filter" name="disabled_filter" type="text" value="{{ form.disabled_filter }}">
+<label for="group_base">Group base DN (empty: the user base)</label>
+<input id="group_base" name="group_base" type="text" value="{{ form.group_base }}">
+<label for="membership_filter">Group membership filter (uses {user_dn})</label>
+<input id="membership_filter" name="membership_filter" type="text" value="{{ form.membership_filter }}">
+<label for="group_name_attr">Group name attribute</label>
+<input id="group_name_attr" name="group_name_attr" type="text" value="{{ form.group_name_attr }}">
+<label for="required_group">Required group DN (empty: any user under the base)</label>
+<input id="required_group" name="required_group" type="text" value="{{ form.required_group }}">
+<label for="admin_group">Admin group DN (optional)</label>
+<input id="admin_group" name="admin_group" type="text" value="{{ form.admin_group }}">
+<label for="provisioning">Provisioning</label>
+<select id="provisioning" name="provisioning">
+<option value="automatic"{% if form.provisioning == "automatic" %} selected{% endif %}>Automatic: users are created at first sign-in</option>
+<option value="admin_added"{% if form.provisioning == "admin_added" %} selected{% endif %}>Admin added: only users an admin adds</option>
+</select>
+<label class="inline"><input type="checkbox" name="require_totp" value="on"{% if form.require_totp %} checked{% endif %}> Require a one-time code (TOTP) for directory users</label>
+<label for="test_username">Test user (optional, for the connection test)</label>
+<input id="test_username" name="test_username" type="text" value="{{ test_username }}" autocomplete="off">
+<p><button type="submit">Save</button>
+<button class="secondary" type="submit" formaction="/admin/ldap/test">Test connection</button></p>
+</form>
+</section>
+<section>
+<h2>Sync</h2>
+{% if let Some(sync) = sync %}
+<p>Last sync: <strong class="{{ sync.class }}">{{ sync.outcome }}</strong>, {{ sync.finished }}.</p>
+<p class="muted">Checked {{ sync.checked }}, disabled {{ sync.disabled }}, re-enabled {{ sync.enabled }}, gone {{ sync.gone }}, pending {{ sync.pending }}, removed {{ sync.removed }}.</p>
+{% if let Some(message) = sync.message %}<div class="{% if sync.outcome == "Ok" %}notice{% else %}error{% endif %}" role="alert">{{ message }}</div>{% endif %}
+{% if sync.paused %}
+<p>The sync is paused: applying it would mark users gone. Nothing was changed.</p>
+<form method="post" action="/admin/ldap/sync/apply" data-confirm="Apply the paused sync and mark these users gone?">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<button class="danger" type="submit">Apply anyway</button>
+<a class="button secondary" href="/admin/ldap">Keep paused</a>
+</form>
+{% endif %}
+{% else %}
+<p class="muted">No sync has run yet.</p>
+{% endif %}
+{% if directory_enabled %}
+<form method="post" action="/admin/ldap/sync">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<button type="submit">Sync now</button>
+</form>
+{% endif %}
+</section>
+{% endblock %}

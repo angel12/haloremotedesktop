@@ -15,6 +15,7 @@ mod devices;
 mod flash;
 mod format;
 mod invite;
+mod ldap;
 mod qr;
 pub mod session;
 mod settings;
@@ -117,6 +118,11 @@ pub fn router() -> Router<AppState> {
             "/admin/vaults/{id}/members/{user}/remove",
             post(vaults::remove_member),
         )
+        .route("/admin/ldap", get(ldap::page).post(ldap::save))
+        .route("/admin/ldap/test", post(ldap::test))
+        .route("/admin/ldap/preset", post(ldap::preset))
+        .route("/admin/ldap/sync", post(ldap::sync_now))
+        .route("/admin/ldap/sync/apply", post(ldap::sync_apply))
         .route("/admin/settings", get(settings::page))
         .route("/admin/settings/sessions", post(settings::save_sessions))
         .route("/admin/settings/backup", post(settings::backup_now))

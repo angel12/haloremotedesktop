@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Directory · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=440cf4734a43f1d9">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/ldap" class="active">Directory</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+<div class="error" role="alert">The connection test failed, so the directory was not enabled. Nothing was saved.</div>
+
+<h1>Directory</h1>
+
+
+<section>
+<h2>Connection test: failed</h2>
+<table>
+<tr><th></th><th>Step</th><th>Time</th><th>Detail</th></tr>
+<tr class="step-ok"><td>✓</td><td>Connect and TLS</td><td>31 ms</td><td>ldaps://dc1.example.com</td></tr>
+<tr class="step-failed"><td>✗</td><td>Service bind</td><td>14 ms</td><td>invalid credentials</td></tr>
+<tr class="step-skipped"><td>–</td><td>User base readable</td><td>0 ms</td><td>Skipped</td></tr>
+<tr class="step-skipped"><td>–</td><td>Test user</td><td>0 ms</td><td>No test user given</td></tr>
+<tr class="step-skipped"><td>–</td><td>Group search</td><td>0 ms</td><td>Skipped</td></tr>
+</table>
+
+
+</section>
+
+<section>
+<h2>Directory settings</h2>
+<form method="post" action="/admin/ldap">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<label class="inline"><input type="checkbox" name="enabled" value="on" checked> Enabled (the connection is tested before it is turned on)</label>
+<label for="preset">Preset</label>
+<select id="preset" name="preset">
+<option value="active_directory" selected>Active Directory</option>
+<option value="generic">Generic LDAP (OpenLDAP, 389 DS, FreeIPA)</option>
+</select>
+<p><button class="secondary small" type="submit" name="fill" value="active_directory" formaction="/admin/ldap/preset">Fill Active Directory defaults</button>
+<button class="secondary small" type="submit" name="fill" value="generic" formaction="/admin/ldap/preset">Fill generic LDAP defaults</button></p>
+<label for="urls">Directory URLs (one per line, tried in order)</label>
+<textarea id="urls" name="urls" rows="2">ldaps://dc1.example.com
+ldaps://dc2.example.com</textarea>
+<label class="inline"><input type="checkbox" name="allow_unencrypted" value="on"> Allow plain ldap:// without TLS</label>
+<label for="custom_ca_pem">Custom CA certificate (PEM, optional)</label>
+<textarea id="custom_ca_pem" name="custom_ca_pem" rows="3"></textarea>
+<label class="inline"><input type="checkbox" name="custom_ca_only" value="on"> Trust only this CA</label>
+<label for="bind_dn">Service account (bind DN)</label>
+<input id="bind_dn" name="bind_dn" type="text" value="cn=halo,ou=service,dc=example,dc=com" autocomplete="off">
+<label for="bind_password">Service account password</label>
+<input id="bind_password" name="bind_password" type="password" value="" autocomplete="new-password">
+<p class="muted">No password is stored yet.</p>
+
+<label for="user_base">User base DN</label>
+<input id="user_base" name="user_base" type="text" value="ou=people,dc=example,dc=com">
+<label for="user_filter">User filter</label>
+<input id="user_filter" name="user_filter" type="text" value="(&#38;(objectCategory=person)(objectClass=user))">
+<label for="username_attr">Username attribute</label>
+<input id="username_attr" name="username_attr" type="text" value="sAMAccountName">
+<label for="id_attr">Stable id attribute</label>
+<input id="id_attr" name="id_attr" type="text" value="objectGUID">
+<label for="disabled_filter">Disabled-account filter</label>
+<input id="disabled_filter" name="disabled_filter" type="text" value="(userAccountControl:1.2.840.113556.1.4.803:=2)">
+<label for="group_base">Group base DN (empty: the user base)</label>
+<input id="group_base" name="group_base" type="text" value="ou=groups,dc=example,dc=com">
+<label for="membership_filter">Group membership filter (uses {user_dn})</label>
+<input id="membership_filter" name="membership_filter" type="text" value="(&#38;(objectClass=group)(member:1.2.840.113556.1.4.1941:={user_dn}))">
+<label for="group_name_attr">Group name attribute</label>
+<input id="group_name_attr" name="group_name_attr" type="text" value="cn">
+<label for="required_group">Required group DN (empty: any user under the base)</label>
+<input id="required_group" name="required_group" type="text" value="cn=halo-users,ou=groups,dc=example,dc=com">
+<label for="admin_group">Admin group DN (optional)</label>
+<input id="admin_group" name="admin_group" type="text" value="cn=halo-admins,ou=groups,dc=example,dc=com">
+<label for="provisioning">Provisioning</label>
+<select id="provisioning" name="provisioning">
+<option value="automatic" selected>Automatic: users are created at first sign-in</option>
+<option value="admin_added">Admin added: only users an admin adds</option>
+</select>
+<label class="inline"><input type="checkbox" name="require_totp" value="on" checked> Require a one-time code (TOTP) for directory users</label>
+<label for="test_username">Test user (optional, for the connection test)</label>
+<input id="test_username" name="test_username" type="text" value="" autocomplete="off">
+<p><button type="submit">Save</button>
+<button class="secondary" type="submit" formaction="/admin/ldap/test">Test connection</button></p>
+</form>
+</section>
+<section>
+<h2>Sync</h2>
+
+<p class="muted">No sync has run yet.</p>
+
+
+</section>
+
+</main>
+</body>
+</html>

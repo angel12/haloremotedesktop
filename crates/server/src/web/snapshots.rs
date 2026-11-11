@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use super::devices::{DeviceRow, DevicesPage};
 use super::invite::{InviteDonePage, InvitePage};
+use super::ldap::{CertView, FormView, LdapPage, ReportView, StepView, SyncView, TestUserView};
 use super::settings::{BackupView, SettingsPage};
 use super::setup::{SetupPage, SignInEnrolPage, SignInPage, RESET_DONE, SETUP_DONE};
 use super::users::{DeletePage, LinkView, UserPage, UserRow, UserVaultRow, UsersPage};
@@ -483,6 +484,7 @@ fn settings() {
             access_ttl_minutes: "60".into(),
             idle_limit_days: "30".into(),
             passphrase_every_days: String::new(),
+            directory_sync_minutes: "60".into(),
             backup: Some(BackupView {
                 name: "halo-20231115-030000.db".into(),
                 size: "96.0 KiB".into(),
@@ -501,9 +503,216 @@ fn settings() {
             access_ttl_minutes: "4".into(),
             idle_limit_days: String::new(),
             passphrase_every_days: "14".into(),
+            directory_sync_minutes: "3".into(),
             backup: None,
             backup_hour: "03".into(),
             backup_keep: 7,
         },
     );
+}
+
+fn ldap_form() -> FormView {
+    let s =
+        halo_server_ldap::LdapSettings::preset_defaults(halo_server_ldap::Preset::ActiveDirectory);
+    FormView::from_settings(&s)
+}
+
+fn filled_form() -> FormView {
+    FormView {
+        enabled: true,
+        urls: "ldaps://dc1.example.com\nldaps://dc2.example.com".into(),
+        bind_dn: "cn=halo,ou=service,dc=example,dc=com".into(),
+        user_base: "ou=people,dc=example,dc=com".into(),
+        group_base: "ou=groups,dc=example,dc=com".into(),
+        required_group: "cn=halo-users,ou=groups,dc=example,dc=com".into(),
+        admin_group: "cn=halo-admins,ou=groups,dc=example,dc=com".into(),
+        ..ldap_form()
+    }
+}
+
+fn ldap_page(form: FormView) -> LdapPage {
+    LdapPage {
+        nav: nav("ldap"),
+        unencrypted: false,
+        form,
+        test_username: String::new(),
+        password_stored: false,
+        password_from_env: false,
+        target_changed: false,
+        report: None,
+        sync: None,
+        directory_enabled: false,
+    }
+}
+
+fn step(
+    symbol: &'static str,
+    class: &'static str,
+    name: &str,
+    millis: u64,
+    detail: &str,
+) -> StepView {
+    StepView {
+        symbol,
+        class,
+        name: name.into(),
+        millis,
+        detail: detail.into(),
+    }
+}
+
+fn sync_view(outcome: &'static str, message: Option<&str>, paused: bool) -> SyncView {
+    SyncView {
+        outcome,
+        class: if outcome == "Ok" {
+            "step-ok"
+        } else {
+            "step-failed"
+        },
+        finished: "2023-11-15 03:00 UTC".into(),
+        checked: 120,
+        disabled: 2,
+        enabled: 1,
+        gone: 3,
+        pending: 0,
+        removed: 0,
+        message: message.map(str::to_string),
+        paused,
+    }
+}
+
+#[test]
+fn ldap_empty() {
+    assert_snapshot("ldap_empty", &ldap_page(ldap_form()));
+}
+
+#[test]
+fn ldap_filled() {
+    let mut page = ldap_page(filled_form());
+    page.password_stored = true;
+    page.directory_enabled = true;
+    page.sync = Some(sync_view("Ok", None, false));
+    assert_snapshot("ldap_filled", &page);
+}
+
+#[test]
+fn ldap_env_password_and_plain_banner() {
+    let mut page = ldap_page(FormView {
+        urls: "ldap://dc1.example.com".into(),
+        allow_unencrypted: true,
+        ..filled_form()
+    });
+    page.password_from_env = true;
+    page.unencrypted = true;
+    page.sync = Some(sync_view(
+        "Ok",
+        Some("The last admin was kept enabled."),
+        false,
+    ));
+    assert_snapshot("ldap_env_password", &page);
+}
+
+#[test]
+fn ldap_test_report() {
+    let mut page = ldap_page(filled_form());
+    page.test_username = "dana".into();
+    page.report = Some(ReportView {
+        passed: true,
+        steps: vec![
+            step(
+                "\u{2713}",
+                "step-ok",
+                "Connect and TLS",
+                31,
+                "ldaps://dc1.example.com",
+            ),
+            step(
+                "\u{2713}",
+                "step-ok",
+                "Service bind",
+                12,
+                "bound as the service account",
+            ),
+            step(
+                "\u{2713}",
+                "step-ok",
+                "User base readable",
+                8,
+                "found 120 entries",
+            ),
+            step("\u{2713}", "step-ok", "Test user", 9, "found dana"),
+            step("\u{2713}", "step-ok", "Group search", 11, "3 groups"),
+        ],
+        certificate: Some(CertView {
+            subject: "CN=dc1.example.com".into(),
+            issuer: "CN=Example CA".into(),
+            not_after: "2027-01-01T00:00:00Z".into(),
+        }),
+        test_user: Some(TestUserView {
+            username: "dana".into(),
+            dn: "cn=dana,ou=people,dc=example,dc=com".into(),
+            allowed: true,
+            admin: false,
+            disabled: false,
+            groups: 3,
+        }),
+    });
+    assert_snapshot("ldap_test_pass", &page);
+
+    let mut page = ldap_page(filled_form());
+    page.nav.error = Some(
+        "The connection test failed, so the directory was not enabled. Nothing was saved.".into(),
+    );
+    page.report = Some(ReportView {
+        passed: false,
+        steps: vec![
+            step(
+                "\u{2713}",
+                "step-ok",
+                "Connect and TLS",
+                31,
+                "ldaps://dc1.example.com",
+            ),
+            step(
+                "\u{2717}",
+                "step-failed",
+                "Service bind",
+                14,
+                "invalid credentials",
+            ),
+            step(
+                "\u{2013}",
+                "step-skipped",
+                "User base readable",
+                0,
+                "Skipped",
+            ),
+            step(
+                "\u{2013}",
+                "step-skipped",
+                "Test user",
+                0,
+                "No test user given",
+            ),
+            step("\u{2013}", "step-skipped", "Group search", 0, "Skipped"),
+        ],
+        certificate: None,
+        test_user: None,
+    });
+    assert_snapshot("ldap_test_fail", &page);
+}
+
+#[test]
+fn ldap_sync_paused() {
+    let mut page = ldap_page(filled_form());
+    page.directory_enabled = true;
+    page.password_stored = true;
+    page.sync = Some(sync_view(
+        "Paused",
+        Some("Paused: 40 users are gone from the directory and 5 would be newly disabled."),
+        true,
+    ));
+    assert_snapshot("ldap_sync_paused", &page);
+    page.sync = Some(sync_view("Failed", Some("directory unreachable"), false));
+    assert_snapshot("ldap_sync_failed", &page);
 }
