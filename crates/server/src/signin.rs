@@ -39,7 +39,8 @@ use halo_server_ldap::{BindOutcome, DirectoryUser, LdapSettings, Provisioning};
 use rusqlite::{Connection, TransactionBehavior};
 use uuid::Uuid;
 
-use crate::store::{self, DirectoryCheck, FoundEntry, UserSecrets};
+use crate::directory_check;
+use crate::store::{self, UserSecrets};
 use crate::{AppState, StoreError};
 
 /// The address a throttle counts: IPv4 as is (IPv4-mapped IPv6 too), IPv6
@@ -332,14 +333,7 @@ fn settle_directory(
     signed_out: &mut SignOut,
 ) -> Result<SignInCheck, StoreError> {
     let [ip, user, totp] = keys;
-    let allowed = settings
-        .required_group
-        .as_deref()
-        .is_none_or(|group| found.in_group(group));
-    let admin = settings
-        .admin_group
-        .as_deref()
-        .map(|group| found.in_group(group));
+    let allowed = directory_check::in_required_group(found, settings);
 
     let id = match store::user_by_directory_id(tx, &found.directory_id)? {
         Some(existing) => existing.id,
@@ -374,27 +368,8 @@ fn settle_directory(
         }
     };
 
-    let effect = store::apply_directory_check(
-        tx,
-        id,
-        &DirectoryCheck {
-            found: Some(FoundEntry {
-                dn: found.dn.clone(),
-                username: found.username.clone(),
-                disabled: found.disabled,
-                groups: found.groups.clone(),
-                allowed,
-                admin,
-            }),
-        },
-        now,
-    )?;
-    if effect.kept_last_admin {
-        tracing::warn!(user = %found.username, "directory change skipped: last enabled admin");
-    }
+    let effect = directory_check::apply_found(tx, id, Some(found), settings, now)?;
     if effect.disabled_now {
-        store::revoke_user_devices(tx, id, now)?;
-        store::delete_admin_sessions_for(tx, id)?;
         *signed_out = Some(id);
     }
     let secrets = store::user_secrets(tx, id)?.ok_or(StoreError::Corrupt("directory user"))?;

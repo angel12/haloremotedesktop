@@ -12,6 +12,7 @@ pub mod cli;
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod directory_check;
 mod error;
 pub mod hub;
 pub mod serve;

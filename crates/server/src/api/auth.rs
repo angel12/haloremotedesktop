@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::extract::{ApiJson, Authed, ClientIp};
 use super::Failure;
+use crate::directory_check::{self, CheckError};
 use crate::signin::{self, SignInCheck};
 use crate::store::{self, ServerSettings, StoredKeyPair};
 use crate::{AppState, StoreError};
@@ -197,8 +198,9 @@ pub async fn refresh(
     ClientIp(ip): ClientIp,
     ApiJson(req): ApiJson<RefreshRequest>,
 ) -> Result<Json<RefreshResponse>, Failure> {
-    let now = state.now();
     let presented = hash_token(&req.refresh);
+    recheck_directory(&state, &presented).await?;
+    let now = state.now();
     let (outcome, revoked) = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
@@ -212,6 +214,140 @@ pub async fn refresh(
         state.device_signed_out(device, halo_server_api::SignOutReason::Revoked);
     }
     outcome.map(Json)
+}
+
+/// What a refresh needs to know before deciding whether to ask the
+/// directory.
+struct RecheckPeek {
+    device: Uuid,
+    user: Uuid,
+    checked_at: Option<i64>,
+    recheck_secs: i64,
+    /// The stored LDAP settings say the source is on.
+    ldap_enabled: bool,
+}
+
+/// Reads (no transaction kept) the live device a refresh token belongs to
+/// (current or retired) and, for an enabled directory user, when they were
+/// last checked. `None`: nothing to re-check (the refresh decision itself
+/// handles unknown tokens, revoked devices and disabled accounts).
+fn peek_recheck(
+    conn: &Connection,
+    presented: &halo_server_auth::TokenHash,
+) -> Result<Option<RecheckPeek>, StoreError> {
+    let device = match store::device_by_refresh(conn, presented)? {
+        Some(device) => device,
+        None => match store::device_by_retired_refresh(conn, presented)? {
+            Some(id) => match store::get_device(conn, id)? {
+                Some(device) => device,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
+        },
+    };
+    if device.revoked_at.is_some() {
+        return Ok(None);
+    }
+    let Some(user) = store::get_user(conn, device.user_id)? else {
+        return Ok(None);
+    };
+    if user.disabled || user.source != AccountSource::Ldap {
+        return Ok(None);
+    }
+    let Some(link) = store::directory_link(conn, user.id)? else {
+        return Ok(None);
+    };
+    Ok(Some(RecheckPeek {
+        device: device.id,
+        user: user.id,
+        checked_at: link.checked_at,
+        recheck_secs: store::get_settings(conn)?.access_ttl_secs,
+        ldap_enabled: store::get_ldap_settings(conn)?.is_some_and(|s| s.enabled),
+    }))
+}
+
+/// Directory users are checked again when their devices renew, at most once
+/// per access-token lifetime (spec §4.1). Runs before the refresh decision
+/// and outside any transaction. A directory that can't answer is a 503 that
+/// leaves the device and its refresh token untouched.
+async fn recheck_directory(
+    state: &AppState,
+    presented: &halo_server_auth::TokenHash,
+) -> Result<(), Failure> {
+    let peeked = {
+        let presented = *presented;
+        state
+            .db()
+            .run(move |conn| peek_recheck(conn, &presented))
+            .await?
+    };
+    let Some(peek) = peeked else {
+        return Ok(());
+    };
+    let unavailable = || {
+        Failure::retry_after(
+            ErrorCode::DirectoryUnavailable,
+            "can't reach the directory; try again later",
+            DIRECTORY_RETRY_SECS,
+        )
+    };
+    // Off in the stored settings: sign the device out. Enabled but without
+    // a usable handle (unusable settings, or between a save and the
+    // rebuild) is an outage, not a switch-off: the device stays.
+    let off_or_unavailable = |enabled: bool| async move {
+        if enabled {
+            return unavailable();
+        }
+        let now = state.now();
+        let device = peek.device;
+        match state
+            .db()
+            .run(move |conn| store::revoke_device(conn, device, now))
+            .await
+        {
+            Ok(_) => {
+                state.device_signed_out(device, halo_server_api::SignOutReason::Revoked);
+                Failure::new(
+                    ErrorCode::DirectoryDisabled,
+                    "the directory sign-in was turned off; sign in again",
+                )
+            }
+            Err(err) => Failure::from(err),
+        }
+    };
+    if state.directory().is_none() {
+        return Err(off_or_unavailable(peek.ldap_enabled).await);
+    }
+    let now = state.now();
+    let fresh = peek
+        .checked_at
+        .is_some_and(|at| (0..=peek.recheck_secs).contains(&(now - at)));
+    if fresh {
+        return Ok(());
+    }
+    match directory_check::check_user(state, peek.user).await {
+        // Disabled by this very check: its devices are revoked already, so
+        // say why rather than "device revoked".
+        Ok(effect) if effect.disabled_now => Err(Failure::new(
+            ErrorCode::UserDisabled,
+            "this account is disabled",
+        )),
+        Ok(_) | Err(CheckError::NotDirectoryUser) => Ok(()),
+        Err(CheckError::NoDirectory) => {
+            // The handle vanished meanwhile: decide by the stored flag.
+            let enabled = state
+                .db()
+                .run(|conn| store::get_ldap_settings(conn))
+                .await?
+                .is_some_and(|s| s.enabled);
+            Err(off_or_unavailable(enabled).await)
+        }
+        Err(CheckError::Directory(err)) => {
+            tracing::warn!("directory re-check at refresh failed: {err}");
+            Err(unavailable())
+        }
+        Err(CheckError::Store(err)) => Err(err.into()),
+    }
 }
 
 type RefreshOutcome = (Result<RefreshResponse, Failure>, Option<Uuid>);

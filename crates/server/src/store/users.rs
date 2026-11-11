@@ -243,6 +243,31 @@ pub fn user_by_directory_id(
         .map(|s| s.user))
 }
 
+/// A directory user's link to the directory and when it was last checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryLink {
+    pub directory_id: String,
+    /// `None` until the first check is recorded.
+    pub checked_at: Option<i64>,
+}
+
+/// The user's directory link; `None` for a local user or a missing one.
+pub fn directory_link(conn: &Connection, id: Uuid) -> Result<Option<DirectoryLink>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT directory_id, directory_checked_at FROM users
+             WHERE id = ?1 AND source = 'ldap' AND directory_id IS NOT NULL",
+            [id],
+            |row| {
+                Ok(DirectoryLink {
+                    directory_id: row.get(0)?,
+                    checked_at: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// One directory user, as the sync walks them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryUserRow {
