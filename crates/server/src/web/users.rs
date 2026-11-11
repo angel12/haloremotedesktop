@@ -20,6 +20,7 @@ use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav}
 use crate::admin::{self, AdminError, DirectoryCandidate, Link, UserSummary, VaultDisposition};
 use crate::api::extract::ClientIp;
 use crate::audit::AuditActor;
+use crate::store::recovery::HolderState;
 use crate::store::{DirectoryState, DisabledBy, User};
 use crate::AppState;
 use halo_server_api::AccountSource;
@@ -130,6 +131,16 @@ pub(crate) struct UserRow {
     pub devices: u32,
     pub vaults: u32,
     pub created: String,
+    /// "Recovery admin" or "Recovery admin (waiting)"; `None` when not one.
+    pub recovery_badge: Option<&'static str>,
+}
+
+/// The badge for a Recovery admin in this holder state.
+pub(crate) fn recovery_badge(state: Option<HolderState>) -> Option<&'static str> {
+    state.map(|state| match state {
+        HolderState::Confirmed => "Recovery admin",
+        HolderState::Waiting => "Recovery admin (waiting)",
+    })
 }
 
 impl UserRow {
@@ -162,6 +173,7 @@ impl UserRow {
             devices: summary.live_devices,
             vaults: summary.owned_vaults,
             created: when(user.created_at),
+            recovery_badge: recovery_badge(summary.recovery),
         }
     }
 }
@@ -459,6 +471,62 @@ action_handler!(
     "`POST /admin/users/{id}/reset-totp`: forgets a directory user's authenticator and signs them out."
 );
 
+/// `POST /admin/users/{id}/make-recovery-admin` (`on`) and
+/// `.../remove-recovery-admin`: never on oneself; making one needs a key
+/// pair. Back to the user page.
+async fn recovery_admin(
+    state: &AppState,
+    flashes: &Flashes,
+    auth: &AdminAuth,
+    ip: std::net::IpAddr,
+    id: &str,
+    on: bool,
+) -> Response {
+    let result = async {
+        let id = user_id(id)?;
+        if id == auth.user.id {
+            return Ok(Flash::error(NOT_YOURSELF));
+        }
+        let name = summary(state, id).await?.user.username;
+        admin::change_recovery_admin(state, &auth.actor(ip), id, on).await?;
+        Ok(Flash::notice(if on {
+            format!("{name} is now a Recovery admin.")
+        } else {
+            format!("{name} is no longer a Recovery admin.")
+        }))
+    }
+    .await;
+    let to = match Uuid::parse_str(id) {
+        Ok(id) => format!("{USERS}/{id}"),
+        Err(_) => USERS.to_string(),
+    };
+    let flash = result.unwrap_or_else(|err| Flash::error(error_text(&err)));
+    redirect_with(state, flashes, auth, &to, flash)
+}
+
+/// `POST /admin/users/{id}/make-recovery-admin`.
+pub async fn make_recovery_admin(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, .. }: AdminPost<NoFields>,
+) -> Response {
+    recovery_admin(&state, &flashes, &auth, ip, &id, true).await
+}
+
+/// `POST /admin/users/{id}/remove-recovery-admin`: deletes their holder row
+/// and sealed seed.
+pub async fn remove_recovery_admin(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, .. }: AdminPost<NoFields>,
+) -> Response {
+    recovery_admin(&state, &flashes, &auth, ip, &id, false).await
+}
+
 /// A vault on the user page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UserVaultRow {
@@ -487,6 +555,8 @@ pub(crate) struct UserPage {
     pub vaults: Vec<UserVaultRow>,
     /// Six groups of five digits, or `None` without a key pair.
     pub fingerprint: Option<String>,
+    /// "Recovery admin" or "Recovery admin (waiting)"; `None` when not one.
+    pub recovery_badge: Option<&'static str>,
 }
 
 /// `GET /admin/users/{id}`: the user's vaults and roles and their key
@@ -535,6 +605,7 @@ pub async fn detail(
                     })
                     .collect(),
                 fingerprint: detail.fingerprint,
+                recovery_badge: recovery_badge(detail.recovery),
             },
         ),
         Err(err) => service_error_page(&err),

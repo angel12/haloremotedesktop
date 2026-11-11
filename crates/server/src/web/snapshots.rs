@@ -17,6 +17,7 @@ use super::audit::{AuditPage, EventRow, GroupOption, EVENT_GROUPS};
 use super::devices::{DeviceRow, DevicesPage};
 use super::invite::{InviteDonePage, InvitePage};
 use super::ldap::{CertView, FormView, LdapPage, ReportView, StepView, SyncView, TestUserView};
+use super::recovery::RecoveryPage;
 use super::rules::{RuleRowView, RuleView, RulesPage};
 use super::settings::{BackupView, SettingsPage};
 use super::setup::{SetupPage, SignInEnrolPage, SignInPage, RESET_DONE, SETUP_DONE};
@@ -211,6 +212,7 @@ fn user_rows() -> Vec<UserRow> {
             devices: 0,
             vaults: 0,
             created: "2023-11-14 22:13 UTC".into(),
+            recovery_badge: Some("Recovery admin (waiting)"),
         },
         UserRow {
             id: id(2),
@@ -227,6 +229,7 @@ fn user_rows() -> Vec<UserRow> {
             devices: 2,
             vaults: 1,
             created: "2023-11-15 08:00 UTC".into(),
+            recovery_badge: None,
         },
         UserRow {
             id: id(3),
@@ -243,6 +246,7 @@ fn user_rows() -> Vec<UserRow> {
             devices: 1,
             vaults: 3,
             created: "2023-11-14 22:00 UTC".into(),
+            recovery_badge: Some("Recovery admin"),
         },
     ]
 }
@@ -307,6 +311,7 @@ fn directory_rows() -> Vec<UserRow> {
         devices: 1,
         vaults: 2,
         created: "2023-11-15 08:00 UTC".into(),
+        recovery_badge: None,
     };
     let mut rows = user_rows();
     rows.push(row(4, "dana"));
@@ -650,6 +655,7 @@ fn user() {
         created: "2023-11-14 22:13 UTC".into(),
         vaults,
         fingerprint: fingerprint.map(str::to_string),
+        recovery_badge: None,
     };
     assert_snapshot(
         "user",
@@ -670,6 +676,18 @@ fn user() {
         ),
     );
     assert_snapshot("user_no_keys", &page(None, Vec::new()));
+    for (name, badge) in [
+        ("user_recovery_admin", "Recovery admin"),
+        ("user_recovery_admin_waiting", "Recovery admin (waiting)"),
+    ] {
+        assert_snapshot(
+            name,
+            &UserPage {
+                recovery_badge: Some(badge),
+                ..page(Some("12345 67890 01234 56789 00042 99999"), Vec::new())
+            },
+        );
+    }
 
     let directory = |is_self, disabled, admin: bool| UserPage {
         nav: nav("users"),
@@ -688,6 +706,7 @@ fn user() {
         created: "2023-11-14 22:13 UTC".into(),
         vaults: Vec::new(),
         fingerprint: None,
+        recovery_badge: None,
     };
     assert_snapshot("user_directory", &directory(false, false, false));
     assert_snapshot(
@@ -695,6 +714,67 @@ fn user() {
         &directory(false, true, true),
     );
     assert_snapshot("user_directory_self", &directory(true, false, true));
+}
+
+#[test]
+fn recovery() {
+    use crate::admin::{RecoveryKeySummary, RecoveryStatus};
+    use crate::store::recovery::{HolderRow, HolderState};
+
+    let holder = |n: u8, name: &str, state| HolderRow {
+        user_id: id(n),
+        username: name.into(),
+        state,
+        public: None,
+        key_id: None,
+    };
+    assert_snapshot(
+        "recovery_not_set_up",
+        &RecoveryPage::new(
+            nav("settings"),
+            RecoveryStatus {
+                key: None,
+                holders: vec![holder(1, "ada", HolderState::Waiting)],
+                consider_replacing: false,
+                previous_key_vaults: 0,
+            },
+        ),
+    );
+    let key = RecoveryKeySummary {
+        fingerprint: "12345 67890 01234 56789 00042 99999".into(),
+        created_by: Some("ada".into()),
+        created_at: 1_700_000_000,
+    };
+    assert_snapshot(
+        "recovery_with_holders",
+        &RecoveryPage::new(
+            nav("settings"),
+            RecoveryStatus {
+                key: Some(key.clone()),
+                holders: vec![
+                    holder(1, "ada", HolderState::Confirmed),
+                    holder(2, "bob<script>", HolderState::Waiting),
+                ],
+                consider_replacing: true,
+                previous_key_vaults: 2,
+            },
+        ),
+    );
+    assert_snapshot(
+        "recovery_only_break_glass",
+        &RecoveryPage::new(
+            nav("settings"),
+            RecoveryStatus {
+                key: Some(RecoveryKeySummary {
+                    created_by: None,
+                    ..key
+                }),
+                holders: Vec::new(),
+                consider_replacing: false,
+                previous_key_vaults: 1,
+            },
+        ),
+    );
 }
 
 #[test]

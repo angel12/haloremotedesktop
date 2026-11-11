@@ -599,6 +599,35 @@ pub fn set_admin(conn: &Connection, id: Uuid, is_admin: bool) -> Result<bool, St
     )? == 1)
 }
 
+/// Whether the user carries the Recovery admin flag (`users.recovery_admin`).
+/// False for an unknown user.
+pub fn is_recovery_admin(conn: &Connection, id: Uuid) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT recovery_admin FROM users WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Sets or clears the Recovery admin flag. The holder row is the caller's
+/// ([`super::recovery::flag_holder`]). Returns false if no such user.
+pub fn set_recovery_admin(conn: &Connection, id: Uuid, on: bool) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE users SET recovery_admin = ?2 WHERE id = ?1",
+        params![id, on],
+    )? == 1)
+}
+
+/// Every user with the Recovery admin flag.
+pub fn recovery_admins(conn: &Connection) -> Result<Vec<Uuid>, StoreError> {
+    let mut stmt = conn.prepare("SELECT id FROM users WHERE recovery_admin = 1")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Admins, optionally only those not disabled.
 pub fn count_admins(conn: &Connection, enabled_only: bool) -> Result<u32, StoreError> {
     let sql = if enabled_only {

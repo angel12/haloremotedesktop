@@ -18,6 +18,7 @@ mod format;
 mod invite;
 mod ldap;
 mod qr;
+mod recovery;
 mod rules;
 pub mod session;
 mod settings;
@@ -109,6 +110,14 @@ pub fn router() -> Router<AppState> {
         .route("/admin/users/{id}/remove-admin", post(users::remove_admin))
         .route("/admin/users/{id}/sign-out", post(users::sign_out))
         .route(
+            "/admin/users/{id}/make-recovery-admin",
+            post(users::make_recovery_admin),
+        )
+        .route(
+            "/admin/users/{id}/remove-recovery-admin",
+            post(users::remove_recovery_admin),
+        )
+        .route(
             "/admin/users/{id}/delete",
             get(users::confirm_delete).post(users::delete),
         )
@@ -134,6 +143,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/settings/sessions", post(settings::save_sessions))
         .route("/admin/settings/audit", post(settings::save_audit))
         .route("/admin/settings/backup", post(settings::backup_now))
+        .route("/admin/settings/recovery", get(recovery::page))
         .route("/admin/audit", get(audit::page))
         .route("/admin/audit/export.csv", get(audit::export_csv))
         .route("/admin/audit/export.jsonl", get(audit::export_jsonl))
@@ -309,6 +319,7 @@ pub(crate) fn error_status(err: &AdminError) -> StatusCode {
         AdminError::Store(StoreError::UsernameTaken) => StatusCode::CONFLICT,
         AdminError::NotAdmin(_)
         | AdminError::NotDirectoryUser
+        | AdminError::NoKeyPair
         | AdminError::DirectoryAdmin
         | AdminError::Directory(_)
         | AdminError::WrongCode

@@ -49,6 +49,15 @@ impl Page {
         );
         self
     }
+
+    pub fn assert_not_contains(&self, text: &str) -> &Self {
+        assert!(
+            !self.body.contains(text),
+            "unexpected {text:?} in:\n{}",
+            self.body
+        );
+        self
+    }
 }
 
 /// The `value` of the first input named `name` in `html`.

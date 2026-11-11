@@ -149,6 +149,7 @@ async fn start_device(
             )?;
             let (access, expires_at) = issue_access(&tx, device.id, &settings, now)?;
             let has_keypair = store::get_key_pair(&tx, user.id)?.is_some();
+            let recovery_admin = store::is_recovery_admin(&tx, user.id)?;
             let actor = AuditActor::user(
                 user.id,
                 Some(user.username.clone()),
@@ -169,9 +170,9 @@ async fn start_device(
                 settings: settings.to_api(),
                 has_keypair,
                 source: user.source,
-                // Tasks 6-8 set these.
+                // Task 8 sets `keys_reset` and `recovery_request`.
                 keys_reset: false,
-                recovery_admin: false,
+                recovery_admin,
                 recovery_request: None,
             })
         })
@@ -495,9 +496,9 @@ fn refresh_in(
             expires_at,
             settings: settings.to_api(),
             source: user.source,
-            // Tasks 6-8 set these.
+            // Task 8 sets `keys_reset` and `recovery_request`.
             keys_reset: false,
-            recovery_admin: false,
+            recovery_admin: store::is_recovery_admin(conn, user.id)?,
             recovery_request: None,
         }),
         None,

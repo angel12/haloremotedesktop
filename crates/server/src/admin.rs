@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::audit::{self, AuditActor, AuditEvent};
 use crate::backup::{self, BackupInfo};
+use crate::store::recovery::{self as recovery_store, HolderState};
 use crate::store::{self, Device, ServerSettings, User, VaultStats};
 use crate::{AppState, StoreError};
 
@@ -77,6 +78,8 @@ pub enum AdminError {
     Hash,
     #[error("backup failed: {0}")]
     Backup(String),
+    #[error("that user has no key pair yet; they set one up when they first sign in to Halo")]
+    NoKeyPair,
 }
 
 impl From<AuthError> for AdminError {
@@ -136,6 +139,8 @@ pub struct UserSummary {
     pub solo_vaults: u32,
     /// An unused, unexpired invite is outstanding.
     pub invite_pending: bool,
+    /// Recovery admin flag and holder state; `None` when not flagged.
+    pub recovery: Option<HolderState>,
 }
 
 /// A row of the Devices page.
@@ -234,6 +239,8 @@ pub struct UserDetail {
     pub vaults: Vec<(Uuid, Role)>,
     /// The key fingerprint as six groups of five digits; `None` without a key pair.
     pub fingerprint: Option<String>,
+    /// Recovery admin flag and holder state; `None` when not flagged.
+    pub recovery: Option<HolderState>,
 }
 
 /// What a setup token is for.
@@ -437,6 +444,163 @@ pub async fn set_admin(
     .await?;
     state.audit_written();
     Ok(())
+}
+
+/// Deletes `user`'s holder row, if they have one, with
+/// `recovery.holder_removed` (`state`: what they were); removing a
+/// confirmed holder sets "Consider replacing the recovery key", since their
+/// device may have kept the seed. Returns the state they had.
+fn remove_holder(
+    conn: &Connection,
+    actor: &AuditActor,
+    user: &User,
+    now: i64,
+) -> Result<Option<HolderState>, AdminError> {
+    let Some(state) = recovery_store::holder_state(conn, user.id)? else {
+        return Ok(None);
+    };
+    recovery_store::unflag_holder(conn, user.id)?;
+    if state == HolderState::Confirmed {
+        recovery_store::set_consider_replacing(conn, now)?;
+    }
+    let event = AuditEvent::new(actor.clone(), audit::recovery::RECOVERY_HOLDER_REMOVED)
+        .target_user(user.id, user.username.clone())
+        .detail("state", holder_state_name(state));
+    log(conn, event, now)?;
+    Ok(Some(state))
+}
+
+fn holder_state_name(state: HolderState) -> &'static str {
+    match state {
+        HolderState::Waiting => "waiting",
+        HolderState::Confirmed => "confirmed",
+    }
+}
+
+/// Makes `user` a Recovery admin (`on`) or stops them being one, in the
+/// caller's transaction. Returns false when nothing changed (no events).
+///
+/// - On: the user needs a key pair ([`AdminError::NoKeyPair`]); they become
+///   a waiting holder until a holder shares the seed with them.
+///   `user.recovery_admin_granted`, plus `recovery.holder_waiting` while the
+///   server has a recovery key.
+/// - Off: their holder row and sealed seed are deleted.
+///   `user.recovery_admin_revoked` and `recovery.holder_removed`; removing
+///   a confirmed holder sets "Consider replacing the recovery key".
+///
+/// Whether an admin may do this to themselves is the caller's rule.
+pub fn set_recovery_admin(
+    conn: &Connection,
+    actor: &AuditActor,
+    user_id: Uuid,
+    on: bool,
+    now: i64,
+) -> Result<bool, AdminError> {
+    let user = require_user(conn, user_id)?;
+    if store::is_recovery_admin(conn, user_id)? == on {
+        return Ok(false);
+    }
+    if on {
+        if store::get_key_pair(conn, user_id)?.is_none() {
+            return Err(AdminError::NoKeyPair);
+        }
+        store::set_recovery_admin(conn, user_id, true)?;
+        recovery_store::flag_holder(conn, user_id, actor.id, now)?;
+        let event = AuditEvent::new(actor.clone(), audit::admin::USER_RECOVERY_ADMIN_GRANTED)
+            .target_user(user_id, user.username.clone());
+        log(conn, event, now)?;
+        if recovery_store::current_key(conn)?.is_some() {
+            let event = AuditEvent::new(actor.clone(), audit::recovery::RECOVERY_HOLDER_WAITING)
+                .target_user(user_id, user.username.clone());
+            log(conn, event, now)?;
+        }
+    } else {
+        store::set_recovery_admin(conn, user_id, false)?;
+        let event = AuditEvent::new(actor.clone(), audit::admin::USER_RECOVERY_ADMIN_REVOKED)
+            .target_user(user_id, user.username.clone());
+        log(conn, event, now)?;
+        remove_holder(conn, actor, &user, now)?;
+    }
+    Ok(true)
+}
+
+/// [`set_recovery_admin`] in its own transaction; then tells the other
+/// Recovery admins' streams how many holders wait.
+pub async fn change_recovery_admin(
+    state: &AppState,
+    actor: &AuditActor,
+    user_id: Uuid,
+    on: bool,
+) -> Result<bool, AdminError> {
+    let (now, actor) = (state.now(), actor.clone());
+    let (changed, notice) = db(state, move |conn| {
+        let tx = write_tx(conn)?;
+        let changed = set_recovery_admin(&tx, &actor, user_id, on, now)?;
+        let (mut holders, waiting) = recovery_store::holders_notice(&tx)?;
+        holders.retain(|h| Some(*h) != actor.id);
+        tx.commit()?;
+        Ok((changed, (holders, waiting)))
+    })
+    .await?;
+    if changed {
+        state.audit_written();
+        state.recovery_holders_changed(&notice.0, notice.1);
+    }
+    Ok(changed)
+}
+
+/// The server's recovery key as the web admin's Recovery page shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryKeySummary {
+    /// The recovery fingerprint, six groups of five digits.
+    pub fingerprint: String,
+    /// Who set it up (or replaced the previous one); `None` once deleted.
+    pub created_by: Option<String>,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+/// What the Recovery page shows (spec §7.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryStatus {
+    /// `None` until a Recovery admin sets the key up.
+    pub key: Option<RecoveryKeySummary>,
+    /// Every Recovery admin, by username.
+    pub holders: Vec<recovery_store::HolderRow>,
+    /// A confirmed holder was removed since the key was last replaced.
+    pub consider_replacing: bool,
+    /// Vaults whose escrow is sealed to an earlier key.
+    pub previous_key_vaults: u32,
+}
+
+/// The server's recovery key, its holders, and what needs attention.
+pub async fn recovery_status(state: &AppState) -> Result<RecoveryStatus, AdminError> {
+    db(state, |conn| {
+        let key = recovery_store::current_key(conn)?;
+        let previous_key_vaults = match &key {
+            Some(key) => recovery_store::vaults_on_previous_key(conn, key.id)?,
+            None => 0,
+        };
+        let key = match key {
+            Some(key) => Some(RecoveryKeySummary {
+                fingerprint: fingerprint(&UserPublicKeys {
+                    x25519: key.public.x25519,
+                    ed25519: key.public.ed25519,
+                })
+                .display(),
+                created_by: store::get_user(conn, key.created_by)?.map(|u| u.username),
+                created_at: key.created_at,
+            }),
+            None => None,
+        };
+        Ok(RecoveryStatus {
+            key,
+            holders: recovery_store::holders(conn)?,
+            consider_replacing: recovery_store::consider_replacing(conn)?,
+            previous_key_vaults,
+        })
+    })
+    .await
 }
 
 /// Revokes all of the user's devices. Returns how many were live.
@@ -698,7 +862,7 @@ pub async fn delete_user(
     vaults: VaultDisposition,
 ) -> Result<(), AdminError> {
     let (now, actor) = (state.now(), actor.clone());
-    let (gone, removed, rules) = db(state, move |conn| {
+    let (gone, removed, rules, notice) = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
         guard_last_admin(&tx, &user)?;
@@ -723,6 +887,7 @@ pub async fn delete_user(
                 }
             }
         }
+        let holder = remove_holder(&tx, &actor, &user, now)?;
         store::delete_user(&tx, user_id)?;
         let rules = crate::rules::recompute_all(&tx, now)?;
         let event = AuditEvent::new(actor, audit::admin::USER_DELETED)
@@ -735,12 +900,19 @@ pub async fn delete_user(
                 },
             );
         log(&tx, event, now)?;
+        let notice = match holder {
+            Some(_) => Some(recovery_store::holders_notice(&tx)?),
+            None => None,
+        };
         tx.commit()?;
         tracing::info!(user = %user.username, ?vaults, "user deleted");
-        Ok::<_, AdminError>((gone, removed, rules))
+        Ok::<_, AdminError>((gone, removed, rules, notice))
     })
     .await?;
     state.audit_written();
+    if let Some((holders, waiting)) = notice {
+        state.recovery_holders_changed(&holders, waiting);
+    }
     rules.announce(state);
     state.user_signed_out(user_id, SignOutReason::Deleted);
     for (vault, members) in gone {
@@ -779,7 +951,13 @@ pub async fn list_users(state: &AppState) -> Result<Vec<UserSummary>, AdminError
                     owned_vaults,
                     solo_vaults,
                     invite_pending,
+                    recovery: None,
                 });
+            }
+            for holder in recovery_store::holders(conn)? {
+                if let Some(row) = out.iter_mut().find(|s| s.user.id == holder.user_id) {
+                    row.recovery = Some(holder.state);
+                }
             }
             Ok(out)
         })
@@ -1026,10 +1204,12 @@ pub async fn user_detail(state: &AppState, user_id: Uuid) -> Result<UserDetail, 
                 UserPublicKeys::from_slices(&pair.public_x25519, &pair.public_ed25519).ok()
             })
             .map(|keys| fingerprint(&keys).display());
+        let recovery = recovery_store::holder_state(conn, user_id)?;
         Ok(UserDetail {
             user,
             vaults,
             fingerprint,
+            recovery,
         })
     })
     .await

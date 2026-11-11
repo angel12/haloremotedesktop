@@ -112,6 +112,8 @@ fn parse_forwarded(text: &str) -> Option<IpAddr> {
 pub struct Authed {
     pub user_id: Uuid,
     pub device_id: Uuid,
+    /// The access token's SHA-256 hash: a break-glass proof is bound to it.
+    pub token_hash: [u8; 32],
 }
 
 impl FromRequestParts<AppState> for Authed {
@@ -143,6 +145,7 @@ pub async fn authenticate_access(state: &AppState, token: &str) -> Result<Option
     Ok(owner.map(|o| Authed {
         user_id: o.user_id,
         device_id: o.device_id,
+        token_hash: hash.0,
     }))
 }
 

@@ -1,7 +1,7 @@
 {% extends "admin.html" %}
 {% block title %}{{ username }}{% endblock %}
 {% block content %}
-<h1>{{ username }}{% if is_admin %} <span class="badge">admin</span>{% endif %}</h1>
+<h1>{{ username }}{% if is_admin %} <span class="badge">admin</span>{% endif %}{% if let Some(badge) = recovery_badge %} <span class="badge">{{ badge }}</span>{% endif %}</h1>
 <p class="muted"><a href="/admin/users">All users</a> · <a href="/admin/audit?user={{ id }}">Activity</a></p>
 <section>
 <dl>
@@ -58,6 +58,19 @@
 {% endif %}
 </section>
 {% endif %}
+<section id="recovery">
+<h2>Recovery admin</h2>
+<p class="muted">Recovery admins hold the server&#39;s recovery key in their Halo app and approve recovery requests. See <a href="/admin/settings/recovery">Recovery</a>.</p>
+{% if is_self %}
+<p class="muted">This is your own account; ask another admin to change it.</p>
+{% elif recovery_badge.is_some() %}
+<form method="post" action="/admin/users/{{ id }}/remove-recovery-admin" data-confirm="Remove {{ username }} as a Recovery admin? Their copy of the recovery key is deleted from the server."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Remove Recovery admin</button></form>
+{% elif fingerprint.is_some() %}
+<form method="post" action="/admin/users/{{ id }}/make-recovery-admin" data-confirm="Make {{ username }} a Recovery admin? A Recovery admin shares the recovery key with them in their Halo app."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Make Recovery admin</button></form>
+{% else %}
+<p class="muted">A Recovery admin needs a key pair; {{ username }} sets one up when they first sign in to Halo.</p>
+{% endif %}
+</section>
 <section>
 <h2>Key fingerprint</h2>
 {% if let Some(fingerprint) = fingerprint %}

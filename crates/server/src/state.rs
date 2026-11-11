@@ -319,6 +319,18 @@ impl AppState {
         );
     }
 
+    /// Tells Recovery admins' streams the holders changed: `waiting` of them
+    /// wait for a holder to share the seed. `holders` are the flagged users
+    /// to tell (the caller leaves out whoever made the change).
+    pub fn recovery_holders_changed(&self, holders: &[Uuid], waiting: u32) {
+        self.inner.hub.notify_users(
+            holders,
+            &StreamEvent::RecoveryHolders {
+                recovery_holders: waiting,
+            },
+        );
+    }
+
     /// `public_url` without a trailing slash.
     pub fn public_url(&self) -> &str {
         &self.inner.config.public_url

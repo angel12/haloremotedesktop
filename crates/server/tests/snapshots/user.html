@@ -64,6 +64,13 @@
 
 </section>
 
+<section id="recovery">
+<h2>Recovery admin</h2>
+<p class="muted">Recovery admins hold the server&#39;s recovery key in their Halo app and approve recovery requests. See <a href="/admin/settings/recovery">Recovery</a>.</p>
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/make-recovery-admin" data-confirm="Make bob a Recovery admin? A Recovery admin shares the recovery key with them in their Halo app."><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Make Recovery admin</button></form>
+
+</section>
 <section>
 <h2>Key fingerprint</h2>
 

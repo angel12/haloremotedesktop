@@ -13,6 +13,7 @@ mod keys;
 mod log;
 mod members;
 mod records;
+pub mod recovery;
 mod rotations;
 mod settings;
 mod setup;
@@ -67,10 +68,11 @@ pub use throttle::{clear_throttle, get_throttle, put_throttle};
 pub use users::{
     accept_totp_step, apply_directory_check, clear_totp, count_admins, create_directory_user,
     create_user, delete_user, directory_link, directory_users, find_user_by_name, get_user,
-    list_users, search_users, set_admin, set_credentials, set_disabled, set_password_hash,
-    set_totp_secret, set_user_disabled, user_by_directory_id, user_secrets, user_secrets_by_name,
-    validate_username, CheckEffect, DirectoryCheck, DirectoryLink, DirectoryState,
-    DirectoryUserRow, DisabledBy, FoundEntry, User, UserSecrets, UserWithKeys, MAX_USER_SEARCH,
+    is_recovery_admin, list_users, recovery_admins, search_users, set_admin, set_credentials,
+    set_disabled, set_password_hash, set_recovery_admin, set_totp_secret, set_user_disabled,
+    user_by_directory_id, user_secrets, user_secrets_by_name, validate_username, CheckEffect,
+    DirectoryCheck, DirectoryLink, DirectoryState, DirectoryUserRow, DisabledBy, FoundEntry, User,
+    UserSecrets, UserWithKeys, MAX_USER_SEARCH,
 };
 pub use vaults::{
     clear_rotation_due, create_vault, create_vault_with_genesis, delete_vault, get_vault,

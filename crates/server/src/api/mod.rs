@@ -7,6 +7,7 @@ mod directory;
 mod error;
 pub mod extract;
 mod members;
+pub(crate) mod recovery;
 mod rotations;
 pub mod stream;
 mod vaults;
@@ -35,6 +36,16 @@ fn api_routes() -> Router<AppState> {
         .route("/me/device", patch(auth::rename_device))
         .route("/me/keypair", get(auth::get_keypair).put(auth::put_keypair))
         .route("/me/keypair/passphrase", post(auth::update_passphrase))
+        .route(
+            "/recovery/key",
+            get(recovery::get_key).put(recovery::put_key),
+        )
+        .route("/recovery/successor", post(recovery::successor))
+        .route("/recovery/holders", get(recovery::holders))
+        .route("/recovery/holders/{user}", put(recovery::share))
+        .route("/recovery/seed", get(recovery::seed))
+        .route("/recovery/challenge", post(recovery::challenge))
+        .route("/recovery/challenge/answer", post(recovery::answer))
         .route("/stream", get(stream::stream))
         .route("/users", get(members::users))
         .route("/vaults", get(vaults::list).post(vaults::create))
