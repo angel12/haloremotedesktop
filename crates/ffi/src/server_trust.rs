@@ -47,6 +47,10 @@
 //!     x25519, ed25519, verified, first_seen, username?, changed? } } } }
 //! ```
 //!
+//! A top-level `recovery` object maps each account id to the server
+//! recovery key pinned for it (`{ x25519, ed25519 }`), on first sight and
+//! moved only along signed successors (see [`crate::server_recovery`]).
+//!
 //! `changed` holds the keys last seen when they differ from the pinned ones
 //! and is cleared when the pinned keys are seen again. Nothing here re-pins a
 //! changed user: the fix is to remove and re-add them.
@@ -117,6 +121,14 @@ impl PinKeys {
         }
     }
 
+    /// The pinned keys, or `Corrupt` when they aren't 32 bytes each.
+    fn to_public(&self) -> Result<PublicKeys, HaloError> {
+        Ok(PublicKeys {
+            x25519: self.x25519.as_bytes().try_into().map_err(|_| damaged())?,
+            ed25519: self.ed25519.as_bytes().try_into().map_err(|_| damaged())?,
+        })
+    }
+
     fn matches(&self, keys: &PublicKeys) -> bool {
         self.x25519.as_bytes() == keys.x25519 && self.ed25519.as_bytes() == keys.ed25519
     }
@@ -166,6 +178,9 @@ struct PinsFile {
     version: u32,
     #[serde(default)]
     accounts: BTreeMap<String, BTreeMap<Uuid, Pin>>,
+    /// Each account's pinned server recovery key (spec 2026-11-11 §3.3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    recovery: BTreeMap<String, PinKeys>,
 }
 
 /// The pins of one server account (a view of the shared `pins.json`).
@@ -198,6 +213,7 @@ impl PinStore {
                 return Ok(PinsFile {
                     version: PINS_VERSION,
                     accounts: BTreeMap::new(),
+                    recovery: BTreeMap::new(),
                 })
             }
             Err(e) => return Err(HaloError::io(e)),
@@ -361,6 +377,51 @@ impl PinStore {
             self.write(&file)?;
         }
         Ok(SetVerified::Done)
+    }
+
+    /// The server recovery key this device pinned for the account, if any.
+    pub(crate) fn recovery_pin(&self) -> Result<Option<PublicKeys>, HaloError> {
+        let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.read()?
+            .recovery
+            .get(&self.account_id)
+            .map(PinKeys::to_public)
+            .transpose()
+    }
+
+    /// Pins the server recovery key on first sight: [`PinCheck::New`] when
+    /// pinned now, [`PinCheck::Match`] when it is the pinned key, and
+    /// [`PinCheck::Changed`] (nothing written) when another key is pinned.
+    pub(crate) fn pin_recovery(&self, keys: &PublicKeys) -> Result<PinCheck, HaloError> {
+        let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.read()?;
+        match file.recovery.get(&self.account_id) {
+            Some(pin) if pin.matches(keys) => Ok(PinCheck::Match),
+            Some(_) => Ok(PinCheck::Changed),
+            None => {
+                file.recovery
+                    .insert(self.account_id.clone(), PinKeys::of(keys));
+                self.write(&file)?;
+                Ok(PinCheck::New)
+            }
+        }
+    }
+
+    /// Replaces the pinned server recovery key: the caller has checked that
+    /// `keys` follow the pin through signed successors, or created them.
+    pub(crate) fn move_recovery_pin(&self, keys: &PublicKeys) -> Result<(), HaloError> {
+        let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.read()?;
+        if file
+            .recovery
+            .get(&self.account_id)
+            .is_some_and(|pin| pin.matches(keys))
+        {
+            return Ok(());
+        }
+        file.recovery
+            .insert(self.account_id.clone(), PinKeys::of(keys));
+        self.write(&file)
     }
 
     /// True when some of `users` have no pin yet, or a pin without a username.
@@ -1030,6 +1091,32 @@ mod tests {
             x25519: [n; 32],
             ed25519: [n + 1; 32],
         }
+    }
+
+    #[test]
+    fn the_recovery_pin_is_made_once_and_moved_only_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PinStore::new(dir.path(), "acct");
+        let other = PinStore::new(dir.path(), "other");
+        assert_eq!(store.recovery_pin().unwrap(), None);
+        assert_eq!(store.pin_recovery(&keys(1)).unwrap(), PinCheck::New);
+        assert_eq!(store.pin_recovery(&keys(1)).unwrap(), PinCheck::Match);
+        assert_eq!(store.pin_recovery(&keys(5)).unwrap(), PinCheck::Changed);
+        assert_eq!(store.recovery_pin().unwrap(), Some(keys(1)));
+        // Per account, and beside the member pins.
+        assert_eq!(other.recovery_pin().unwrap(), None);
+        let user = Uuid::new_v4();
+        store
+            .observe_all(&BTreeMap::from([(user, keys(7))]), &HashMap::new())
+            .unwrap();
+        store.move_recovery_pin(&keys(5)).unwrap();
+        assert_eq!(store.recovery_pin().unwrap(), Some(keys(5)));
+        assert!(store.get(user).unwrap().is_some());
+        // A file without recovery pins still reads.
+        let raw = fs::read_to_string(dir.path().join(PINS_FILE)).unwrap();
+        assert!(raw.contains("\"recovery\""));
+        fs::write(dir.path().join(PINS_FILE), r#"{"version":1,"accounts":{}}"#).unwrap();
+        assert_eq!(store.recovery_pin().unwrap(), None);
     }
 
     #[test]

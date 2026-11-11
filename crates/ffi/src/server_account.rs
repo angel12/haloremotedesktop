@@ -44,6 +44,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{HaloCore, KeyHandoff};
 use crate::registry::{VaultEntry, VaultRegistry};
+use crate::server_recovery::{HolderInfo, RecoveryMemory, RecoveryStatus};
 use crate::server_rotation::{Follow, TrustProblem};
 use crate::server_trust::{new_server_vault, refuses_vault, Fetched, StoredTrust, TrustCache};
 use crate::server_vault::{EngineHooks, ServerEngine};
@@ -707,6 +708,9 @@ struct Inner {
     /// Vault id -> entry id of the vaults syncing, so state changes don't
     /// open every core to find their entry.
     vault_entries: HashMap<Uuid, String>,
+    /// Recovery seeds in memory: a break-glass session's and a pending
+    /// set-up or replacement. Cleared with the key pair.
+    recovery: RecoveryMemory,
 }
 
 pub(crate) struct Shared {
@@ -1046,6 +1050,7 @@ impl Shared {
             let mut inner = lock(&self.inner);
             inner.session = None;
             inner.keys = None;
+            inner.recovery.clear();
             inner.sync.take()
         };
         if let Some(d) = driver {
@@ -1154,6 +1159,7 @@ impl ServerAccount {
                     sync: None,
                     gone: Vec::new(),
                     vault_entries: HashMap::new(),
+                    recovery: RecoveryMemory::default(),
                 }),
                 listener: Mutex::new(None),
                 timing,
@@ -1295,6 +1301,16 @@ impl ServerAccount {
         Fut: std::future::Future<Output = Result<T, ClientError>>,
     {
         self.shared.call(f)
+    }
+
+    /// This device's id on the server (signed into break-glass proofs).
+    pub(crate) fn device_id(&self) -> Uuid {
+        lock(&self.shared.inner).record.device_id
+    }
+
+    /// Runs `f` on the account's recovery seeds in memory.
+    pub(crate) fn with_recovery<R>(&self, f: impl FnOnce(&mut RecoveryMemory) -> R) -> R {
+        f(&mut lock(&self.shared.inner).recovery)
     }
 
     /// Like [`Self::call`], with the raw client error.
@@ -1543,15 +1559,20 @@ impl ServerAccount {
         revoked
     }
 
-    /// Halo locked: forgets the unlocked key pair (its secrets are zeroized
-    /// on drop) and nothing else. Sync keeps running and unlocked vaults stay
+    /// Halo locked: forgets the unlocked key pair and any recovery seed (a
+    /// break-glass session, a code not yet confirmed); their secrets are
+    /// zeroized on drop. Nothing else changes. Sync keeps running and unlocked vaults stay
     /// as they are; opening a vault from its grant, creating or attaching one
     /// needs `unlock_key_pair` (or `resume` with the Keychain's private key)
     /// again, and so does following a vault's rekey or member change (it waits
     /// for the key pair). Cheap; safe anywhere.
     pub fn lock_key_pair(&self) {
-        let keys = lock(&self.shared.inner).keys.take();
+        let (keys, recovery) = {
+            let mut inner = lock(&self.shared.inner);
+            (inner.keys.take(), std::mem::take(&mut inner.recovery))
+        };
         drop(keys);
+        drop(recovery);
         if let Some(l) = self.shared.listener() {
             l.status_changed(self.shared.account_id());
         }
@@ -1696,6 +1717,63 @@ impl ServerAccount {
             );
         }
         Ok(handoff)
+    }
+}
+
+/// Recovery admin flows (spec 2026-11-11 §3); the work is in
+/// `server_recovery.rs`.
+#[uniffi::export]
+impl ServerAccount {
+    /// Slow. Whether the server has a recovery key, its fingerprint, and
+    /// what this account can do with it.
+    pub fn recovery_status(&self) -> Result<RecoveryStatus, HaloError> {
+        crate::server_recovery::status(self)
+    }
+
+    /// Slow. Starts setting up the server's recovery key: returns the
+    /// break-glass code to show once. Nothing is uploaded until the code is
+    /// typed back with `confirm_break_glass_code`.
+    pub fn set_up_recovery(&self) -> Result<String, HaloError> {
+        crate::server_recovery::set_up(self)
+    }
+
+    /// Slow. The code typed back after `set_up_recovery` or
+    /// `replace_recovery_key`; when it matches, the key is uploaded.
+    /// `Invalid` when it doesn't match (try again) or nothing is pending.
+    pub fn confirm_break_glass_code(&self, typed: String) -> Result<(), HaloError> {
+        crate::server_recovery::confirm(self, &typed)
+    }
+
+    /// Slow. Acts as a recovery key holder until Halo locks, with the
+    /// break-glass code. `BreakGlassMismatch` when the code isn't for the
+    /// server's recovery key.
+    pub fn use_break_glass_code(&self, code: String) -> Result<(), HaloError> {
+        crate::server_recovery::use_break_glass(self, &code)
+    }
+
+    /// Slow. In a break-glass session, shares the recovery key with this
+    /// account, once an admin has made it a Recovery admin.
+    pub fn make_me_a_holder(&self) -> Result<(), HaloError> {
+        crate::server_recovery::make_me_a_holder(self)
+    }
+
+    /// Slow. Recovery admins waiting for the recovery key, with the
+    /// fingerprints of their keys (holders only).
+    pub fn waiting_holders(&self) -> Result<Vec<HolderInfo>, HaloError> {
+        crate::server_recovery::waiting_holders(self)
+    }
+
+    /// Slow. Shares the recovery key with a waiting Recovery admin, sealed
+    /// to their pinned key. `KeyChanged` when their key changed.
+    pub fn share_recovery_key(&self, user_id: String) -> Result<(), HaloError> {
+        crate::server_recovery::share(self, &user_id)
+    }
+
+    /// Slow. Starts replacing the recovery key (holders and break-glass
+    /// sessions): returns the new break-glass code to show once; confirm it
+    /// with `confirm_break_glass_code`.
+    pub fn replace_recovery_key(&self) -> Result<String, HaloError> {
+        crate::server_recovery::replace(self)
     }
 }
 
