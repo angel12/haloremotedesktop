@@ -670,6 +670,21 @@ pub async fn save(
             Msgs::error(text),
         );
     }
+    // With the environment password set, any new target (enabled or not)
+    // needs the password typed again, so a later test or enable with an empty
+    // field can never send it to a target nobody confirmed.
+    if env_password().is_some() {
+        if let Err(text) = password_to_send(&form, &stored) {
+            return rerender(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &stored,
+                nav,
+                &shown,
+                &form,
+                Msgs::error(text),
+            );
+        }
+    }
     if settings.enabled {
         let password = match password_to_send(&form, &stored) {
             Ok(password) => password,
