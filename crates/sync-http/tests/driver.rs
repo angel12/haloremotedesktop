@@ -192,7 +192,7 @@ async fn a_newer_server_pauses_with_update_required() {
                 let _ = s.read(&mut buf).await;
                 let _ = s
                     .write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nHalo-Api: 4.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        b"HTTP/1.1 400 Bad Request\r\nHalo-Api: 5.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await;
             });
@@ -208,7 +208,7 @@ async fn a_newer_server_pauses_with_update_required() {
     .await;
     assert!(matches!(
         s.halted(),
-        Some(SyncState::UpdateRequired { server }) if server.major == 4
+        Some(SyncState::UpdateRequired { server }) if server.major == 5
     ));
 }
 
