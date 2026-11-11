@@ -295,7 +295,7 @@ The Audit page's current filters, as **Download CSV** or **Download JSON Lines**
 - **Server settings ▸ Audit:** Keep events for.
 - **Users:**
   - badges "Recovery admin", "Recovery admin (waiting)", "Recovery requested", "Keys reset";
-  - **Make / Remove Recovery admin** (needs a key pair; not for oneself);
+  - **Make / Remove Recovery admin** (needs a key pair; an admin may make themselves one, but a new holder only receives the seed from an existing holder or through first-key setup);
   - **Reset keys…** with a typed username;
   - open requests with **Deny**, and **Approve** only while the server has no recovery key.
 - **Vaults:** a "Recoverable" column (On, Off, Not set); "No Manager can manage this vault" when every Manager is departed, keys-reset or gone and recovery is off.
@@ -399,3 +399,27 @@ Plan R1 (keys and log):
 - **New log errors:** `BadSuccession` (a broken successor chain), `RecoveryNotOn`, `RecoveryKeyUnchanged`, `KeysUnchanged` and `ReservedId`.
 - **The nil user id is refused in the log itself:** an `add` of it, or a genesis naming it as creator, fails replay with `ReservedId`, so it can only ever mean the recovery signer.
 - **`recover` may give a member keys equal to another member's or to the recovery key;** its signer could choose any keys it controls anyway, so replay only requires keys different from the member's own.
+
+Plan R2 (server):
+
+- **The audit tailer writes stdout from its own thread,** so slow stdout never stalls the runtime; `server.migrated` is written in the same transaction as the last migration step and echoed to stdout.
+- **The chain is anchored at its lowest row:** `seq` 1 with a zero `prev_hash`, or else the newest `audit.pruned` checkpoint's `through_seq` and `through_hash`; a deleted prefix therefore fails verification.
+- **Prune writes its `audit.pruned` checkpoint in the first batch's transaction,** so a crash cannot leave an unrecorded gap.
+- **The throttle summary is capped** at 1000 keys plus an overflow bucket, each key truncated to 64 characters.
+- **Sign-in failure reasons:** `locked` is never written (throttled refusals are summarised as `signin.throttled`, and the attempt that trips a lock is `totp`), and `not_admin` is added for a valid non-admin's web admin sign-in.
+- **`recovery.break_glass_used` is a new event** written when a break-glass proof succeeds (actor, ip, device).
+- **A break-glass proof is bound to the access token** (stored in `recovery_proofs`, no `Halo-Recovery-Proof` header) and signs the challenge message, so a proof cannot be reused on another session.
+- **`RequestExpired` maps to 404,** as there is no 410 arm in `http_status`.
+- **An admin may make themselves a Recovery admin,** since single-admin servers need it; the guard is that a new holder gets the seed only from an existing holder or first-key setup.
+- **A holder cannot approve their own request** (403), so every recovery that needs a holder involves two people.
+- **Reset keys denies the user's open requests,** and approval is refused when the request's device is revoked or the user is disabled (views show "Device signed out").
+- **Departed members** (removed admins or directory users) get no pending recover, because they have lost access and the rotation removes them.
+- **An unsigned (admin-approved) recovery goes to the vault's Managers** even in recoverable vaults, and is left out of `/recovery/pending`.
+- **A `recover` grant needs credential keys only for live credentials,** so a Selected scope naming deleted credentials is still recoverable by a holder.
+- **Escrow is refused (400) when it comes with other entries,** and `PUT` escrow is applied through `Appender::Reseal`.
+- **`GET /users/{id}/key-reset` returns `{"statement": blob}`** (the `ApproveRequest` shape), which R3 reads.
+- **An admin's device revoke targets the owner** (device in `device_id` and details), so it reaches the owner's Account Activity.
+- **Account Activity shows the IP only for the caller's own actions,** not for admins' actions on them.
+- **The CSV export guards against formula injection** by prefixing cells that start with `=`, `+`, `-` or `@`.
+- **Known limit:** the chain is unkeyed, so database write access can recompute it, and removing the newest rows is visible only against the stdout copy.
+- **`halo-server` depends on `sha2`, `ed25519-dalek` and `rand`** (already in the lock; `ThirdPartyNotices.txt` is unchanged), and `test-halo-server` seeds `cy` as a confirmed Recovery admin holding a recovery key made from the seed `[0x5a; 32]`.

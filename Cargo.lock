@@ -1904,6 +1904,7 @@ dependencies = [
  "halo-server-auth",
  "halo-server-ldap",
  "halo-sync-http",
+ "halo-vault-log",
  "reqwest",
  "serde_json",
  "tempfile",

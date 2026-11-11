@@ -11,6 +11,7 @@
 //! | password (all three) | [`PASSWORD`] (`halo-test-password`) |
 //! | TOTP secret (all three, base32) | [`TOTP_SECRET_BASE32`] |
 //! | key pair of `bea` and `cy` | made by `create_user_keys` with [`PASSPHRASE`] (`halo-test-passphrase`) and the app's default Argon2 parameters (`KdfParams::DEFAULT`), so they show up in `GET /users` and can be added to vaults; their Recovery Keys are discarded |
+//! | recovery key | made from [`RECOVERY_SEED`] (`[0x5a; 32]`); `cy` is a confirmed Recovery admin holding the seed sealed to their key; [`break_glass_code`] is its code |
 //! | key pair of `ada` | none: the app creates it on first sign-in |
 //!
 //! UI tests get a six-digit code from the **code port** (the API port + 1):
@@ -69,9 +70,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use halo_core_vault::{create_user_keys, KdfParams};
+use halo_core_vault::{create_user_keys, seal_recovery_seed, KdfParams, RecoverySeed};
 use halo_ldap_testserver::{Directory, LdapTestServer, Profile, TestCa, SERVICE_PASSWORD};
 use halo_server::state::ServerParts;
+use halo_server::store::recovery as recovery_store;
 use halo_server::{api, serve, store, AppState, Config, DataDir, Db, SystemClock};
 use halo_server_auth::{totp_at, PasswordParams, TotpSecret, TOTP_STEP_SECS};
 use halo_server_ldap::{LdapSettings, Preset, Provisioning};
@@ -98,6 +100,18 @@ pub const PASSWORD: &str = "halo-test-password";
 /// 20 bytes: "Halo test TOTP key!!".
 pub const TOTP_SECRET_BASE32: &str = "JBQWY3ZAORSXG5BAKRHVIUBANNSXSIJB";
 /// The API port when none is given (`--port`, or `HALO_TEST_SERVER_PORT`).
+/// The recovery seed the server's recovery key derives from (all `0x5a`):
+/// `cy` is a confirmed Recovery admin holding it.
+pub const RECOVERY_SEED: [u8; 32] = [0x5a; 32];
+
+/// The break-glass code of [`RECOVERY_SEED`] (11 groups of 5 characters).
+pub fn break_glass_code() -> String {
+    // A fixed 32-byte seed: construction cannot fail.
+    RecoverySeed::from_bytes(&RECOVERY_SEED)
+        .map(|seed| seed.break_glass_code().to_string())
+        .unwrap_or_default()
+}
+
 pub const DEFAULT_PORT: u16 = 8787;
 
 /// Why the server couldn't start.
@@ -366,6 +380,7 @@ async fn seed(state: &AppState) -> Result<(), StartError> {
     state
         .db()
         .run(move |conn| -> Result<(), halo_server::StoreError> {
+            let mut cy_keys = None;
             for name in USERNAMES {
                 let user = store::create_user(conn, name, false, now)?;
                 store::set_credentials(conn, user.id, Some(&hash), Some(&secret))?;
@@ -379,7 +394,28 @@ async fn seed(state: &AppState) -> Result<(), StartError> {
                         updated_at: now,
                     };
                     store::insert_key_pair(conn, user.id, &stored, now)?;
+                    if name == CY {
+                        cy_keys = Some((user.id, public));
+                    }
                 }
+            }
+            if let Some((cy_id, cy_public)) = cy_keys {
+                let seed = RecoverySeed::from_bytes(&RECOVERY_SEED)
+                    .map_err(|_| halo_server::StoreError::InvalidSetting("recovery seed"))?;
+                let sealed = seal_recovery_seed(&cy_public, cy_id, &seed)
+                    .map_err(|_| halo_server::StoreError::InvalidSetting("recovery seed"))?;
+                let recovery_public = seed.key_pair().public();
+                let recovery_public = halo_vault_log::PublicKeys {
+                    x25519: recovery_public.x25519,
+                    ed25519: recovery_public.ed25519,
+                };
+                let key_id = recovery_store::insert_first_key(conn, &recovery_public, cy_id, now)?
+                    .ok_or_else(|| {
+                        halo_server::StoreError::InvalidSetting("recovery key exists")
+                    })?;
+                store::set_recovery_admin(conn, cy_id, true)?;
+                recovery_store::flag_holder(conn, cy_id, None, now)?;
+                recovery_store::share_seed(conn, cy_id, &sealed, key_id, cy_id, now)?;
             }
             Ok(())
         })
