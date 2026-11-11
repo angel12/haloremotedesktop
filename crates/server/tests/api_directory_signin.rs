@@ -762,3 +762,78 @@ async fn the_web_admin_reports_an_unreachable_directory() {
     page.assert_status(503)
         .assert_contains("reach the directory");
 }
+
+/// The audit rows named `event`, oldest first.
+async fn audit_rows(server: &TestServer, event: &'static str) -> Vec<store::audit::AuditRow> {
+    server
+        .state
+        .db()
+        .run(move |conn| store::audit::rows_after(conn, 0, 10_000))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.event == event)
+        .collect()
+}
+
+fn reason(row: &store::audit::AuditRow) -> String {
+    let details: serde_json::Value = serde_json::from_str(&row.details).unwrap();
+    details["reason"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_wrong_directory_password_is_audited_as_password() {
+    let e = env(|_, _| {}).await;
+    // No Halo account yet: the typed name, no id.
+    let resp = post_signin(&e.server, &request("dana", "wrong-password", "")).await;
+    expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
+    e.server.clock.advance(60);
+    signed_in(&e.server, "dana", SEED_PASSWORD).await;
+    e.server.clock.advance(60);
+    let resp = post_signin(&e.server, &request("dana", "wrong-password", "")).await;
+    expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
+    let dana = user_named(&e.server, "dana").await.unwrap();
+    let failed = audit_rows(&e.server, "signin.failed").await;
+    assert_eq!(failed.len(), 2);
+    assert_eq!(
+        (
+            reason(&failed[0]),
+            failed[0].actor_id,
+            failed[0].actor_name.as_deref()
+        ),
+        ("password".to_string(), None, Some("dana"))
+    );
+    assert_eq!(
+        (reason(&failed[1]), failed[1].actor_id),
+        ("password".to_string(), Some(dana.id))
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_directory_is_audited_as_directory() {
+    let e = env(|_, _| {}).await;
+    e.ldap.set_unreachable(true);
+    let resp = post_signin(&e.server, &request("dana", SEED_PASSWORD, "")).await;
+    expect_error(resp, 503, ErrorCode::DirectoryUnavailable).await;
+    let failed = audit_rows(&e.server, "signin.failed").await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(reason(&failed[0]), "directory");
+    assert_eq!(failed[0].actor_name.as_deref(), Some("dana"));
+    assert_eq!(failed[0].ip.as_deref(), Some("127.0.0.1"));
+}
+
+#[tokio::test]
+async fn enrolling_an_authenticator_is_audited() {
+    let e = env(|s, _| s.require_totp = true).await;
+    let (token, secret) = start_enrolment(&e.server, "dana").await;
+    let resp = enrol(&e.server, &token, &code(&e.server, &secret)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dana = user_named(&e.server, "dana").await.unwrap();
+    let rows = audit_rows(&e.server, "totp.enrolled").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].actor_id, Some(dana.id));
+    assert_eq!(rows[0].target_id, Some(dana.id));
+    assert_eq!(rows[0].ip.as_deref(), Some("127.0.0.1"));
+    assert!(!rows[0].details.contains(&secret));
+    assert_eq!(audit_rows(&e.server, "signin.ok").await.len(), 1);
+}

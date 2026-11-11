@@ -191,7 +191,7 @@ async fn throttled_attempts_are_counted_not_written() {
     }
     let rows = audit_events(&server).await;
     let written = named(&rows, "signin.failed").len();
-    assert!((1..=4).contains(&written), "{written} rows");
+    assert_eq!(written, 4, "rows written before the throttle holds");
     let drained = server
         .state
         .throttle_summary()
@@ -333,7 +333,7 @@ async fn signout_password_keys_and_passphrase_are_recorded() {
     let out = one("signout");
     assert_eq!(out.device_id, Some(a.device_id));
     assert_eq!(out.actor_id, Some(ada.id));
-    assert!(changed.seq < revoked.seq || revoked.seq < changed.seq);
+    assert!(changed.seq < revoked.seq, "password.changed comes first");
     assert_clean(
         &server,
         &[
@@ -382,5 +382,37 @@ async fn web_admin_sign_in_is_recorded() {
     assert_eq!(ok[0].actor_name.as_deref(), Some("root"));
     assert_eq!(ok[0].ip.as_deref(), Some("127.0.0.1"));
     assert!(named(&rows, "signin.ok").is_empty());
+    assert_clean(&server, &["password-1", &code]).await;
+}
+
+#[tokio::test]
+async fn a_non_admin_at_the_web_sign_in_is_recorded_as_not_admin() {
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    let mut browser = Browser::new(&server);
+    let csrf = browser.get("/admin/signin").await.field("csrf");
+    let code = server.totp(&ada);
+    let page = browser
+        .post(
+            "/admin/signin",
+            &[
+                ("csrf", &csrf),
+                ("username", "ada"),
+                ("password", "password-1"),
+                ("code", &code),
+            ],
+        )
+        .await;
+    assert_eq!(page.status, 403);
+    let rows = audit_events(&server).await;
+    let failed = named(&rows, "admin.signin.failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(details(failed[0])["reason"], "not_admin");
+    assert_eq!(failed[0].actor_kind, "user");
+    assert_eq!(failed[0].actor_id, Some(ada.id));
+    assert_eq!(failed[0].actor_name.as_deref(), Some("ada"));
+    assert_eq!(failed[0].target_id, Some(ada.id));
+    assert_eq!(failed[0].ip.as_deref(), Some("127.0.0.1"));
+    assert!(named(&rows, "admin.signin.ok").is_empty());
     assert_clean(&server, &["password-1", &code]).await;
 }

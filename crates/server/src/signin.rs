@@ -111,8 +111,9 @@ pub(crate) struct AuditContext {
     pub username: String,
     /// A web admin sign-in (`admin.signin.*`, actor `admin`).
     pub web: bool,
-    /// A directory was asked, so an unknown local name may be a directory
-    /// user it refused.
+    /// A directory was asked, so a name with no local account may still be a
+    /// directory user (whose wrong password is `password`, not
+    /// `unknown_user`).
     pub directory: bool,
 }
 
@@ -175,6 +176,10 @@ enum Verified {
     Unavailable,
 }
 
+/// [`complete_enrolment`]'s transaction result: the check, and whether it
+/// appended audit rows.
+type Enrolled = (Option<SignInCheck>, bool);
+
 /// What to tell the streams once the transaction committed.
 #[derive(Default)]
 struct SignOut {
@@ -182,6 +187,8 @@ struct SignOut {
     user: Option<Uuid>,
     /// Pending grants and cut-offs the user's groups changed.
     rules: crate::rules::SyncRulesEffect,
+    /// The transaction appended audit rows (wake the tailer).
+    audited: bool,
 }
 
 /// `Err(seconds)` if `key` is locked under `policy`.
@@ -340,11 +347,20 @@ fn settle(
     let [_, user, totp] = keys;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut signed_out = SignOut::default();
-    let who: Option<Who> = secrets
+    let rows_before = crate::store::audit::max_seq(&tx)?;
+    let mut who: Option<Who> = secrets
         .as_ref()
         .map(|s| (s.user.id, s.user.username.clone()));
+    if who.is_none() && audit.directory {
+        // A directory user's Halo account, if it exists, is the actor.
+        who = store::find_user_by_name(&tx, audit.username.trim())?.map(|u| (u.id, u.username));
+    }
     let check = match (verified, secrets) {
-        (Verified::Unavailable, _) => SignInCheck::DirectoryUnavailable,
+        (Verified::Unavailable, _) => {
+            // Not a throttle failure, but worth a row.
+            audit.failed(&tx, who.as_ref(), "directory", now)?;
+            SignInCheck::DirectoryUnavailable
+        }
         (
             Verified::Directory {
                 user: found,
@@ -380,14 +396,16 @@ fn settle(
         }
         (Verified::Local(Verdict::MissingTotp), Some(_)) => SignInCheck::TotpRequired,
         _ => {
-            let reason = match (&who, audit.directory) {
-                (Some(_), _) => "password",
-                (None, true) => "directory",
-                (None, false) => "unknown_user",
+            // A wrong directory password is a wrong password (spec §3.2).
+            let reason = if who.is_none() && !audit.directory {
+                "unknown_user"
+            } else {
+                "password"
             };
             wrong_password(&tx, keys, now, audit, who.as_ref(), reason)?
         }
     };
+    signed_out.audited = crate::store::audit::max_seq(&tx)? != rows_before;
     tx.commit()?;
     Ok((check, signed_out))
 }
@@ -649,7 +667,9 @@ pub async fn check_sign_in(
             .await;
         drop(reservation);
         let (check, signed_out) = settled?;
-        state.audit_written();
+        if signed_out.audited {
+            state.audit_written();
+        }
         if let Some(user) = signed_out.user {
             state.user_signed_out(user, SignOutReason::Disabled);
         }
@@ -687,11 +707,11 @@ pub async fn complete_enrolment(
     let directory_on = state.directory().is_some();
     let result = state
         .db()
-        .run(move |conn| -> Result<Option<SignInCheck>, StoreError> {
+        .run(move |conn| -> Result<Enrolled, StoreError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some((user_id, secret)) = store::find_enrolment(&tx, &hash, now)? else {
                 tx.commit()?;
-                return Ok(None);
+                return Ok((None, false));
             };
             let usable = store::user_secrets(&tx, user_id)?.filter(|u| {
                 directory_on && u.user.source == AccountSource::Ldap && u.totp_secret.is_none()
@@ -699,11 +719,11 @@ pub async fn complete_enrolment(
             let Some(user) = usable else {
                 store::delete_enrolment(&tx, &hash)?;
                 tx.commit()?;
-                return Ok(None);
+                return Ok((None, false));
             };
             if admin_only && !user.user.is_admin {
                 // Dropped, not committed: the token stays usable.
-                return Ok(Some(SignInCheck::Ok(Box::new(user))));
+                return Ok((Some(SignInCheck::Ok(Box::new(user))), false));
             }
             // The check and the delete share this write transaction, so of
             // two requests with the right code only one gets here.
@@ -739,11 +759,14 @@ pub async fn complete_enrolment(
                 }
             };
             tx.commit()?;
-            Ok(Some(check))
+            Ok((Some(check), true))
         })
         .await;
-    state.audit_written();
-    result
+    let (check, wrote) = result?;
+    if wrote {
+        state.audit_written();
+    }
+    Ok(check)
 }
 
 #[cfg(test)]

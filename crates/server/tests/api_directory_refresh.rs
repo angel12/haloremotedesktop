@@ -225,6 +225,11 @@ async fn re_enabled_in_the_directory_works_after_a_new_sign_in() {
     e.dir.set_disabled("dana", false);
     let again = sign_in(&e.server, "dana", SEED_PASSWORD).await;
     assert!(!user_named(&e.server, "dana").await.disabled);
+    let dana = user_named(&e.server, "dana").await;
+    assert_eq!(
+        audit_named(&e.server, "user.enabled_by_directory").await,
+        [("directory".to_string(), Some(dana.id))]
+    );
     e.server.clock.advance(STALE);
     refreshed(&e.server, &again.refresh).await;
 }

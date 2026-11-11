@@ -54,6 +54,22 @@ async fn signed_in(state: &AppState, user: &store::User, ip: std::net::IpAddr) -
     }
 }
 
+/// Records a right password and code from an account that is not an admin
+/// (`admin.signin.failed`, reason `not_admin`; actor the user), in its own
+/// transaction.
+async fn not_admin(
+    state: &AppState,
+    user: &store::User,
+    ip: std::net::IpAddr,
+) -> Result<(), StoreError> {
+    let actor = AuditActor::user(user.id, Some(user.username.clone()), Some(ip), None);
+    let event = AuditEvent::new(actor, audit::admin::ADMIN_SIGNIN_FAILED)
+        .target_user(user.id, user.username.clone())
+        .detail("reason", "not_admin");
+    audit::record(state, event).await?;
+    Ok(())
+}
+
 // ---- Sign-in ----
 
 #[derive(Template)]
@@ -131,7 +147,12 @@ pub async fn signin(
             }
             signed_in(&state, &secrets.user, ip).await
         }
-        Ok(SignInCheck::Ok(_)) => error(StatusCode::FORBIDDEN, "This account is not an admin."),
+        Ok(SignInCheck::Ok(secrets)) => {
+            if let Err(err) = not_admin(&state, &secrets.user, ip).await {
+                return server_error(&err);
+            }
+            error(StatusCode::FORBIDDEN, "This account is not an admin.")
+        }
         Ok(SignInCheck::Disabled) => error(StatusCode::FORBIDDEN, "This account is disabled."),
         Ok(SignInCheck::WrongCredentials) => error(
             StatusCode::UNAUTHORIZED,
@@ -214,7 +235,10 @@ pub async fn signin_enrol(
             }
             signed_in(&state, &secrets.user, ip).await
         }
-        Ok(Some(SignInCheck::Ok(_))) => {
+        Ok(Some(SignInCheck::Ok(secrets))) => {
+            if let Err(err) = not_admin(&state, &secrets.user, ip).await {
+                return server_error(&err);
+            }
             again(StatusCode::FORBIDDEN, "This account is not an admin.")
         }
         Ok(Some(SignInCheck::Disabled)) => {
