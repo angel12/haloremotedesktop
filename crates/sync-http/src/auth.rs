@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use halo_server_api::{ErrorCode, SessionSettings, SignInResponse};
+use halo_server_api::{ErrorCode, RequestState, SessionSettings, SignInResponse};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -37,6 +37,17 @@ pub trait TokenSink: Send + Sync {
 /// plus `directory_disabled` (the directory no longer lets the account in).
 fn ends_session(code: ErrorCode) -> bool {
     code.requires_sign_in() || code == ErrorCode::DirectoryDisabled
+}
+
+/// What the last sign-in or refresh said about the account's recovery state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccountFlags {
+    /// An administrator reset the user's keys: a new key pair is needed.
+    pub keys_reset: bool,
+    /// The user may act as a recovery administrator.
+    pub recovery_admin: bool,
+    /// The state of the user's latest recovery request, if any.
+    pub recovery_request: Option<RequestState>,
 }
 
 /// An access token is renewed this long before its lifetime ends.
@@ -88,6 +99,8 @@ pub struct Session {
     timing: RefreshTiming,
     /// A copy of the latest settings, readable without waiting for a refresh.
     last_settings: Arc<std::sync::Mutex<Option<SessionSettings>>>,
+    /// A copy of the latest account flags, like `last_settings`.
+    last_flags: Arc<std::sync::Mutex<Option<AccountFlags>>>,
 }
 
 fn lifetime(settings: &SessionSettings) -> Duration {
@@ -116,6 +129,7 @@ async fn refresh_task(
     sink: Arc<dyn TokenSink>,
     timing: RefreshTiming,
     last_settings: Arc<std::sync::Mutex<Option<SessionSettings>>>,
+    last_flags: Arc<std::sync::Mutex<Option<AccountFlags>>>,
     mut t: OwnedMutexGuard<Tokens>,
     stale: Option<String>,
 ) -> Result<Zeroizing<String>, ClientError> {
@@ -174,6 +188,11 @@ async fn refresh_task(
     t.access = None;
     t.settings = Some(reply.settings);
     *last_settings.lock().unwrap_or_else(|e| e.into_inner()) = Some(reply.settings);
+    *last_flags.lock().unwrap_or_else(|e| e.into_inner()) = Some(AccountFlags {
+        keys_reset: reply.keys_reset,
+        recovery_admin: reply.recovery_admin,
+        recovery_request: reply.recovery_request,
+    });
     let access = Zeroizing::new(reply.access.clone());
     // Persist before use: until the sink has it, the new access token stays unused.
     t.unsaved = Some((access.clone(), Instant::now() + lifetime(&reply.settings)));
@@ -187,6 +206,7 @@ impl Session {
         sink: Arc<dyn TokenSink>,
         tokens: Tokens,
         settings: Option<SessionSettings>,
+        flags: Option<AccountFlags>,
     ) -> Self {
         Session {
             api,
@@ -194,6 +214,7 @@ impl Session {
             tokens: Arc::new(Mutex::new(tokens)),
             timing: RefreshTiming::default(),
             last_settings: Arc::new(std::sync::Mutex::new(settings)),
+            last_flags: Arc::new(std::sync::Mutex::new(flags)),
         }
     }
 
@@ -208,7 +229,7 @@ impl Session {
             outcome_unknown_at: None,
             directory_down_until: None,
         };
-        Session::new(api, sink, tokens, None)
+        Session::new(api, sink, tokens, None, None)
     }
 
     /// A session right after sign-in. The caller has already stored
@@ -226,7 +247,17 @@ impl Session {
             outcome_unknown_at: None,
             directory_down_until: None,
         };
-        Session::new(api, sink, tokens, Some(signed_in.settings))
+        Session::new(
+            api,
+            sink,
+            tokens,
+            Some(signed_in.settings),
+            Some(AccountFlags {
+                keys_reset: signed_in.keys_reset,
+                recovery_admin: signed_in.recovery_admin,
+                recovery_request: signed_in.recovery_request,
+            }),
+        )
     }
 
     /// Replaces the refresh timing (tests).
@@ -247,6 +278,12 @@ impl Session {
     /// [`Self::settings`] without waiting for a refresh in progress.
     pub fn last_settings(&self) -> Option<SessionSettings> {
         *self.last_settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The account's recovery flags from the last token response (`None`
+    /// for a resumed session until its first refresh).
+    pub fn last_flags(&self) -> Option<AccountFlags> {
+        *self.last_flags.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub async fn is_signed_out(&self) -> bool {
@@ -273,6 +310,7 @@ impl Session {
             self.sink.clone(),
             self.timing,
             self.last_settings.clone(),
+            self.last_flags.clone(),
             guard,
             stale,
         ));

@@ -30,7 +30,7 @@ use halo_core_store::VaultKeys;
 use halo_core_vault::{create_user_keys, RecoveryKey, UserKeyPair, UserPublicKeys, VaultKey};
 use halo_server_api::{
     Blob, ChangePasswordRequest, DeviceInfo, EnrolTotpRequest, ErrorCode, KeyPair,
-    PassphraseUpdate, SignInRequest, SignInResponse,
+    PassphraseUpdate, RequestState, SignInRequest, SignInResponse,
 };
 use halo_sync_http::{
     ApiClient, ClientError, ServerSync, ServerUrl, Session, SignInAnswer, SyncObserver, SyncState,
@@ -208,6 +208,34 @@ pub struct ServerAccountInfo {
     /// `Directory`: the password is the organisation's; `change_password`
     /// is refused, so hide it.
     pub source: AccountSource,
+    /// The user may act as a Recovery admin (from the last token response).
+    pub recovery_admin: bool,
+    /// An administrator reset this account's keys: set up a new key pair.
+    pub keys_reset: bool,
+    /// The state of the user's latest recovery request, if any.
+    pub recovery_request: Option<RecoveryRequestState>,
+}
+
+/// Where the user's own recovery request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RecoveryRequestState {
+    Open,
+    Approved,
+    Denied,
+    Cancelled,
+    Expired,
+}
+
+impl From<RequestState> for RecoveryRequestState {
+    fn from(s: RequestState) -> Self {
+        match s {
+            RequestState::Open => Self::Open,
+            RequestState::Approved => Self::Approved,
+            RequestState::Denied => Self::Denied,
+            RequestState::Cancelled => Self::Cancelled,
+            RequestState::Expired => Self::Expired,
+        }
+    }
 }
 
 /// Sync state shown per server and per vault.
@@ -460,6 +488,24 @@ pub trait ServerAccountListener: Send + Sync {
     /// group a rule names), and the rotation that goes with it landed. Show
     /// a notice such as "dana left the groups that gave access".
     fn members_left_groups(&self, entry_id: String, usernames: Vec<String>);
+    /// As a Recovery admin, `count` recovery requests wait for a decision
+    /// (0 when none): show or clear the badge.
+    fn recovery_requests_changed(&self, count: u32);
+    /// As a Recovery admin, `count` other admins wait for the seed to be
+    /// shared with them (0 when none).
+    fn recovery_holders_changed(&self, count: u32);
+    /// The vault has members approved for recovery whose keys a Manager's
+    /// device should re-issue.
+    fn pending_recovers_changed(&self, entry_id: String);
+    /// The user's own recovery request reached `state`.
+    fn recovery_request_changed(&self, state: RecoveryRequestState);
+    /// Recovery was turned on for the vault: its escrow was stored.
+    fn recovery_turned_on(&self, entry_id: String);
+    /// The server's Recovery Key changed: the vault's escrow was re-sealed
+    /// to the key with this `fingerprint`.
+    fn recovery_key_changed(&self, entry_id: String, fingerprint: String);
+    /// A recovery pass over the user's vaults finished `done` of `total`.
+    fn recovery_progress(&self, done: u32, total: u32);
 }
 
 // --- errors ----------------------------------------------------------------------
@@ -606,6 +652,35 @@ pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
                 "That person's key differs from the one the server holds. Look them up again.",
                 false,
             ),
+            ErrorCode::RecoveryNotSetUp => HaloError::new(
+                K::RecoveryNotSetUp,
+                "This server has no Recovery Key yet. A Recovery admin sets it up first.",
+                false,
+            ),
+            ErrorCode::NotRecoveryAdmin => HaloError::new(
+                K::NotRecoveryAdmin,
+                "Only a Recovery admin can do that.",
+                false,
+            ),
+            ErrorCode::RequestPending => HaloError::new(
+                K::RecoveryRequestPending,
+                "You already have an open recovery request.",
+                false,
+            ),
+            ErrorCode::KeysReset => HaloError::new(
+                K::KeysReset,
+                "An administrator reset your keys. Set up a new key pair.",
+                false,
+            ),
+            ErrorCode::RecoveryExists
+            | ErrorCode::StatementInvalid
+            | ErrorCode::NoRequest
+            | ErrorCode::NoPendingRecover
+            | ErrorCode::RequestExpired => HaloError::new(K::Invalid, error.message, false),
+            // The server's escrow set changed meanwhile: reload and retry.
+            ErrorCode::EscrowRequired | ErrorCode::EscrowInvalid => {
+                HaloError::new(K::Invalid, error.message, true)
+            }
             _ => HaloError::new(K::Unexpected, error.message, true),
         },
     }
@@ -754,6 +829,33 @@ impl SyncObserver for Observer {
             vault,
             crate::server_grants::Trigger::Event,
         );
+    }
+
+    fn recovery_requests(&self, count: u32) {
+        if let Some(l) = self.shared.upgrade().and_then(|s| s.listener()) {
+            l.recovery_requests_changed(count);
+        }
+    }
+
+    fn recovery_holders(&self, count: u32) {
+        if let Some(l) = self.shared.upgrade().and_then(|s| s.listener()) {
+            l.recovery_holders_changed(count);
+        }
+    }
+
+    fn pending_recovers(&self, vault: Uuid) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        if let (Some(entry), Some(l)) = (shared.entry_for_vault(vault), shared.listener()) {
+            l.pending_recovers_changed(entry);
+        }
+    }
+
+    fn recovery_request(&self, state: RequestState) {
+        if let Some(l) = self.shared.upgrade().and_then(|s| s.listener()) {
+            l.recovery_request_changed(state.into());
+        }
     }
 
     fn stream_ready(&self) {
@@ -1200,6 +1302,11 @@ impl ServerAccount {
     pub fn info(&self) -> ServerAccountInfo {
         let inner = lock(&self.shared.inner);
         let settings = inner.session.as_ref().and_then(|s| s.last_settings());
+        let flags = inner
+            .session
+            .as_ref()
+            .and_then(|s| s.last_flags())
+            .unwrap_or_default();
         ServerAccountInfo {
             account_id: inner.record.account_id.clone(),
             url: inner.record.url.clone(),
@@ -1210,6 +1317,9 @@ impl ServerAccount {
             key_pair_unlocked: inner.keys.is_some(),
             passphrase_every_days: settings.and_then(|s| s.passphrase_every_days),
             source: inner.record.source,
+            recovery_admin: flags.recovery_admin,
+            keys_reset: flags.keys_reset,
+            recovery_request: flags.recovery_request.map(Into::into),
         }
     }
 
@@ -1304,7 +1414,7 @@ impl ServerAccount {
         }))?;
         match put {
             Ok(()) => {}
-            Err(e) if e.status() == Some(409) => {
+            Err(e) if e.status() == Some(409) && e.code() != Some(ErrorCode::KeysReset) => {
                 return Err(HaloError::new(
                     ErrorKind::KeyPairExists,
                     "Another device already set up this account. Enter your Halo passphrase.",

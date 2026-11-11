@@ -36,6 +36,8 @@ mod server_members;
 #[cfg(test)]
 mod server_members_tests;
 mod server_move;
+#[cfg(test)]
+mod server_recovery_tests;
 mod server_rotation;
 #[cfg(test)]
 mod server_rotation_tests;
@@ -77,9 +79,9 @@ pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, Serve
 pub use registry::{BackupAdd, VaultEntry, VaultKind, VaultRegistry};
 pub use server_access::{SavedSignIn, VaultAccess};
 pub use server_account::{
-    server_invite_info, AccountSource, KeyPairSetup, ServerAccount, ServerAccountInfo,
-    ServerAccountListener, ServerInvite, ServerSignIn, ServerSignInOutcome, ServerSignedIn,
-    ServerStatus, ServerTotpEnrolment, ServerVaultInfo, TotpEnrolmentInfo,
+    server_invite_info, AccountSource, KeyPairSetup, RecoveryRequestState, ServerAccount,
+    ServerAccountInfo, ServerAccountListener, ServerInvite, ServerSignIn, ServerSignInOutcome,
+    ServerSignedIn, ServerStatus, ServerTotpEnrolment, ServerVaultInfo, TotpEnrolmentInfo,
 };
 pub use server_members::{
     CredentialChoice, CredentialScope, FingerprintInfo, KeyTrust, MemberInfo, MemberRole,
