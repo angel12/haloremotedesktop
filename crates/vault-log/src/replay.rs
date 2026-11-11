@@ -277,6 +277,10 @@ impl LogState {
                 }
                 Ok(Effect::Remove(*user))
             }
+            // Replaced by the recovery rules in the next task.
+            EntryBody::RecoveryOn { .. } | EntryBody::RecoveryOff | EntryBody::Recover { .. } => {
+                Err(LogError::NotAuthorized)
+            }
             EntryBody::Rotate {
                 key_id,
                 vk_commit,

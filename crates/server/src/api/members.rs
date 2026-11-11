@@ -511,6 +511,12 @@ fn append_entry(
         EntryBody::RuleRemove { rule_id } => {
             store::remove_rule(tx, vault_id, *rule_id)?;
         }
+        EntryBody::RecoveryOn { .. } | EntryBody::RecoveryOff | EntryBody::Recover { .. } => {
+            return Err(Failure::new(
+                ErrorCode::LogInvalid,
+                "recovery entries are not supported yet",
+            ));
+        }
     }
     finish(tx, vault_id, entry, gone, now)
 }

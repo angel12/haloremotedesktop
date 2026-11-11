@@ -30,7 +30,16 @@
 //! 7 RuleRemove  rule_id 16
 //! 8 Add via rules     the kind 2 body ‖ count u32 ‖ rule_ids 16*
 //! 9 Change via rules  the kind 3 body ‖ count u32 ‖ rule_ids 16*
+//! 10 RecoveryOn   x25519 32 ‖ ed25519 32
+//! 11 RecoveryOff  (empty)
+//! 12 Recover      user 16 ‖ x25519 32 ‖ ed25519 32
 //! ```
+//!
+//! Kinds 10 to 12 are the admin-recovery entries. Kind 10 turns recovery on
+//! (or replaces the recovery key), kind 11 turns it off, and kind 12 gives an
+//! existing member new keys. A recovery entry may be signed by
+//! [`RECOVERY_SIGNER`] (the nil id), which stands for the vault's recovery key;
+//! the codec does not judge signers, replay does.
 //!
 //! An `Add` or `Change` with no `via_rules` is kind 2 or 3, byte-identical to
 //! the format before group rules; with `via_rules` it is kind 8 or 9. The
@@ -86,7 +95,7 @@ mod replay;
 mod statement;
 mod types;
 
-pub use entry::{EntryBody, LogEntry, UnsignedEntry};
+pub use entry::{EntryBody, LogEntry, UnsignedEntry, RECOVERY_SIGNER};
 pub use error::LogError;
 pub use replay::{check_checkpoint, genesis_entry, replay, Checkpoint, LogState, Member};
 pub use statement::{
