@@ -161,8 +161,8 @@ never holds a password, a code, a key or a vault's contents.
   expands to its details. **Download CSV** and **Download JSON Lines** export the current filters
   (each export is itself an event).
 - **Verify chain** on that page, or `halo-server audit verify` on the command line (the server may be
-  running or not), recomputes every event's hash. It prints "*n* events, chain intact" and exits 0, or
-  names the first broken event and exits 1:
+  running or not), recomputes every event's hash. It prints `audit log intact: <n> events` or `audit log empty` and exits 0, or
+  `audit log broken at event <seq>` and exits 1:
 
   ```sh
   docker compose exec halo halo-server audit verify
@@ -184,8 +184,10 @@ the log level:
 
 Collect these lines with Docker's log driver, for example `json-file` with rotation you size
 yourself, or `syslog`, `fluentd`, `gelf` or `journald` to ship them off the host. Filter on the
-`halo_audit` key. A crash between a commit and its line can lose one line at most; the next start
-writes any missing ones.
+`halo_audit` key. A crash between a commit and its line can lose that line: on start the writer begins at the
+newest row (only this boot's migration or restore events are echoed), so a lost line is not
+reprinted. The table (Verify chain, `audit verify`, the exports) is the complete record; the stdout
+copy is the independent check on it.
 
 ### What the audit log can and cannot prove
 

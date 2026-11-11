@@ -99,19 +99,19 @@ pub const PASSPHRASE: &str = "halo-test-passphrase";
 pub const PASSWORD: &str = "halo-test-password";
 /// 20 bytes: "Halo test TOTP key!!".
 pub const TOTP_SECRET_BASE32: &str = "JBQWY3ZAORSXG5BAKRHVIUBANNSXSIJB";
-/// The API port when none is given (`--port`, or `HALO_TEST_SERVER_PORT`).
 /// The recovery seed the server's recovery key derives from (all `0x5a`):
 /// `cy` is a confirmed Recovery admin holding it.
 pub const RECOVERY_SEED: [u8; 32] = [0x5a; 32];
 
 /// The break-glass code of [`RECOVERY_SEED`] (11 groups of 5 characters).
 pub fn break_glass_code() -> String {
-    // A fixed 32-byte seed: construction cannot fail.
     RecoverySeed::from_bytes(&RECOVERY_SEED)
-        .map(|seed| seed.break_glass_code().to_string())
-        .unwrap_or_default()
+        .expect("a fixed 32-byte seed is always valid")
+        .break_glass_code()
+        .to_string()
 }
 
+/// The API port when none is given (`--port`, or `HALO_TEST_SERVER_PORT`).
 pub const DEFAULT_PORT: u16 = 8787;
 
 /// Why the server couldn't start.

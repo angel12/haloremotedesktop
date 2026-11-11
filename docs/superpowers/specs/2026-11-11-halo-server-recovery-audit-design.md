@@ -423,3 +423,9 @@ Plan R2 (server):
 - **The CSV export guards against formula injection** by prefixing cells that start with `=`, `+`, `-` or `@`.
 - **Known limit:** the chain is unkeyed, so database write access can recompute it, and removing the newest rows is visible only against the stdout copy.
 - **`halo-server` depends on `sha2`, `ed25519-dalek` and `rand`** (already in the lock; `ThirdPartyNotices.txt` is unchanged), and `test-halo-server` seeds `cy` as a confirmed Recovery admin holding a recovery key made from the seed `[0x5a; 32]`.
+- **Reset keys clears both wraps** (passphrase and recovery) of the user's key pair and keeps the public keys, so existing grants to them stay addressable.
+- **`PUT /vaults/{v}/escrow` is an alias of `/log`** that accepts a `recovery_on` only while recovery is already on, applied through `Appender::Reseal`.
+- **`recovery_on` accepts any key the server has had in its chain,** so a Manager whose pin is behind the current key can still write.
+- **Keep paused became a CSRF-protected POST form** on the web admin.
+- **A directory add writes `user.created` with source `directory`.**
+- **`test-halo-server` depends on `halo-vault-log`** (for `PublicKeys`; already in the lock).
