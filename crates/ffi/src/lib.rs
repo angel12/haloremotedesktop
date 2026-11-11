@@ -7,6 +7,8 @@ uniffi::setup_scaffolding!();
 
 mod backup;
 mod credentials;
+#[cfg(test)]
+mod directory_e2e;
 mod error;
 mod fb;
 mod graphical;
@@ -67,8 +69,9 @@ pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, Serve
 pub use registry::{BackupAdd, VaultEntry, VaultKind, VaultRegistry};
 pub use server_access::{SavedSignIn, VaultAccess};
 pub use server_account::{
-    server_invite_info, KeyPairSetup, ServerAccount, ServerAccountInfo, ServerAccountListener,
-    ServerInvite, ServerSignIn, ServerSignedIn, ServerStatus, ServerVaultInfo,
+    server_invite_info, AccountSource, KeyPairSetup, ServerAccount, ServerAccountInfo,
+    ServerAccountListener, ServerInvite, ServerSignIn, ServerSignInOutcome, ServerSignedIn,
+    ServerStatus, ServerTotpEnrolment, ServerVaultInfo, TotpEnrolmentInfo,
 };
 pub use server_members::{
     CredentialChoice, CredentialScope, FingerprintInfo, KeyTrust, MemberInfo, MemberRole,

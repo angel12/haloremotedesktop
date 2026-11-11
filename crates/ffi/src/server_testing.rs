@@ -53,7 +53,8 @@ impl Harness {
             .registry
             .clone()
             .sign_in_to_server(self.sign_in_form_for(user, &device.name))
-            .unwrap();
+            .unwrap()
+            .signed_in();
         signed.account.set_listener(Some(device.listener.clone()));
         signed
     }
@@ -63,7 +64,8 @@ impl Harness {
             .registry
             .clone()
             .sign_in_to_server(self.sign_in_form(&device.name))
-            .unwrap();
+            .unwrap()
+            .signed_in();
         signed.account.set_listener(Some(device.listener.clone()));
         signed
     }
