@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Add Vault → Server… (server spec §5.1): sign in, then set up the key pair (first
 /// device: a Halo passphrase and its Recovery Key) or unlock it (later devices), then pick
@@ -123,38 +124,84 @@ struct ServerSignInSheet: View {
     }
 }
 
-/// URL, username, password and TOTP code. Links prefill the first two; an invite link
-/// in the URL field is looked up for its server and username.
+/// URL, username and password; the code field appears when the server asks for one, and a
+/// directory account without an authenticator goes through "Set Up Two-Factor". Links prefill
+/// the URL and username; an invite link in the URL field is looked up for its server and username.
 struct ServerSignInForm: View {
     @Environment(AppStore.self) private var store
     let request: ServerSignInRequest
     let onCancel: () -> Void
     let onSignedIn: (ServerStore, Bool) -> Void
 
-    @State private var url = ""
-    @State private var username = ""
-    @State private var password = ""
-    @State private var code = ""
-    @State private var working = false
-    @State private var error: String?
-    @State private var started = false
+    @State private var model: ServerSignInModel<AppStoreSignInBackend>?
 
-    private var check: ServerAddress.Check { ServerAddress.check(url) }
+    var body: some View {
+        Group {
+            if let model {
+                ServerSignInContent(model: model, request: request, onCancel: onCancel)
+            } else {
+                // A view of its own, so onAppear fires and creates the model.
+                Color.clear
+            }
+        }
+        .onAppear {
+            guard model == nil else { return }
+            let model = ServerSignInModel(backend: AppStoreSignInBackend(store: store)) { account in
+                onSignedIn(account.server, account.hasKeyPair)
+            }
+            model.url = request.url
+            model.username = request.username
+            if let account = store.server(Self.accountId(of: request)) {
+                model.url = account.url
+                model.username = account.username
+            }
+            self.model = model
+        }
+        // A halo://server link must not replace the sheet mid-enrolment.
+        .onChange(of: model?.isEnrolling ?? false) { _, enrolling in
+            if enrolling { store.serverSignInInProgress = true }
+        }
+        // Closing the sheet (or moving past the form) leaves no password or code behind.
+        .onDisappear { model?.close() }
+    }
+
+    private static func accountId(of request: ServerSignInRequest) -> String? {
+        switch request.purpose {
+        case .signInAgain(let id), .addVaultFrom(let id): id
+        case .addVault, .convertMoved: nil
+        }
+    }
+}
+
+private struct ServerSignInContent: View {
+    @Bindable var model: ServerSignInModel<AppStoreSignInBackend>
+    let request: ServerSignInRequest
+    let onCancel: () -> Void
+    @State private var inviteError: String?
+    @State private var lookingUp = false
+
+    private var check: ServerAddress.Check { ServerAddress.check(model.url) }
     private var invite: ServerLink? {
-        if case .invite = ServerLink.parse(url) { return ServerLink.parse(url) }
+        if case .invite = ServerLink.parse(model.url) { return ServerLink.parse(model.url) }
         return nil
     }
 
-    private var canSignIn: Bool {
-        guard case .ok = check, invite == nil else { return false }
-        return !username.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty
-            && code.count >= 6 && !working
+    private var address: String? {
+        guard case .ok(let address, _) = check, invite == nil else { return nil }
+        return address
     }
 
     var body: some View {
+        switch model.step {
+        case .form: form
+        case .enrolment(let info): enrolment(info)
+        }
+    }
+
+    private var form: some View {
         Form {
             Section {
-                TextField("https://halo.example.com", text: $url)
+                TextField("https://halo.example.com", text: $model.url)
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
@@ -163,7 +210,7 @@ struct ServerSignInForm: View {
                     .accessibilityIdentifier("serverURL")
                 if case .invite(let server, let token) = invite {
                     Button("Use Invite Link") { lookUp(server: server, token: token) }
-                        .disabled(working)
+                        .disabled(model.working || lookingUp)
                         .accessibilityIdentifier("serverUseInvite")
                 }
             } header: {
@@ -174,102 +221,141 @@ struct ServerSignInForm: View {
                     Text(warning)
                         .foregroundStyle(.orange)
                         .accessibilityIdentifier("serverPlainHttpWarning")
-                case .refused(let text) where !url.isEmpty && invite == nil:
+                case .refused(let text) where !model.url.isEmpty && invite == nil:
                     Text(text).foregroundStyle(.red)
                 default:
                     EmptyView()
                 }
             }
             Section {
-                TextField("Username", text: $username)
+                TextField("Username", text: $model.username)
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
                     .textContentType(.username)
                     .accessibilityIdentifier("serverUsername")
-                SecureField("Password", text: $password)
+                SecureField("Password", text: $model.password)
                     .textContentType(.password)
+                    .onSubmit { if !model.showsCode { submitForm() } }
                     .accessibilityIdentifier("serverPassword")
-                TextField("Code from your authenticator app", text: $code)
-                    .textContentType(.oneTimeCode)
-                    #if os(iOS)
-                    .keyboardType(.numberPad)
-                    #endif
-                    .onSubmit(signIn)
-                    .accessibilityIdentifier("serverCode")
+                if model.showsCode {
+                    TextField("Code from your authenticator app", text: $model.code)
+                        .textContentType(.oneTimeCode)
+                        #if os(iOS)
+                        .keyboardType(.numberPad)
+                        #endif
+                        .onSubmit(submitForm)
+                        .accessibilityIdentifier("server.signin.code")
+                }
             } header: {
                 Text("Account")
             } footer: {
                 Text("This device signs in as \u{201C}\(DeviceIdentity.name)\u{201D}.")
             }
-            if let error {
+            if let error = model.error ?? inviteError {
                 Text(error)
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("serverError")
             }
             Section {
-                Button(action: signIn) {
-                    if working { ProgressView() } else { Text("Sign In") }
+                Button(action: submitForm) {
+                    if model.working { ProgressView() } else { Text(model.directoryDown ? "Try Again" : "Sign In") }
                 }
-                .disabled(!canSignIn)
-                .accessibilityIdentifier("serverSignIn")
+                .disabled(address == nil || !model.canSubmitForm)
+                .accessibilityIdentifier(model.directoryDown ? "server.signin.tryAgain" : "serverSignIn")
                 Button("Cancel", role: .cancel, action: onCancel)
             }
         }
         .formStyle(.grouped)
-        .onAppear {
-            guard !started else { return }
-            started = true
-            url = request.url
-            username = request.username
-            if let account = store.server(accountId(of: request)) {
-                url = account.url
-                username = account.username
-            }
-        }
     }
 
-    private func accountId(of request: ServerSignInRequest) -> String? {
-        switch request.purpose {
-        case .signInAgain(let id), .addVaultFrom(let id): id
-        case .addVault, .convertMoved: nil
+    private func enrolment(_ info: TotpEnrolmentInfo) -> some View {
+        Form {
+            Section {
+                if let image = FingerprintQR.image(for: info.otpauthUri) {
+                    Image(decorative: image, scale: 1)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 180, height: 180)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityLabel("QR code for your authenticator app")
+                        .accessibilityIdentifier("server.enrol.qr")
+                }
+                Text(model.groupedSecret)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("server.enrol.secret")
+                Button("Copy Secret") { copyToPasteboard(info.secretBase32) }
+                    .accessibilityIdentifier("server.enrol.copy")
+            } header: {
+                Text("Set Up Two-Factor")
+            } footer: {
+                Text("Your organisation needs a second factor. Scan the code with an authenticator app, or type the secret into it, then enter the code it shows.")
+            }
+            Section {
+                TextField("Code from your authenticator app", text: $model.code)
+                    .textContentType(.oneTimeCode)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+                    .onSubmit(submitEnrolment)
+                    .accessibilityIdentifier("server.enrol.code")
+            }
+            if let error = model.error {
+                Text(error)
+                    .foregroundStyle(.red)
+                    .accessibilityIdentifier("server.enrol.error")
+            }
+            Section {
+                Button(action: submitEnrolment) {
+                    if model.working { ProgressView() } else { Text(model.directoryDown ? "Try Again" : "Continue") }
+                }
+                .disabled(address == nil || !model.canContinueEnrolment)
+                .accessibilityIdentifier("server.enrol.continue")
+                Button("Cancel", role: .cancel, action: onCancel)
+            }
         }
+        .formStyle(.grouped)
+        .navigationTitle("Set Up Two-Factor")
+    }
+
+    private func submitForm() {
+        guard let address else { return }
+        Task { await model.submitForm(address: address) }
+    }
+
+    private func submitEnrolment() {
+        guard let address else { return }
+        Task { await model.submitEnrolment(address: address) }
     }
 
     private func lookUp(server: String, token: String) {
-        working = true
-        error = nil
+        lookingUp = true
+        inviteError = nil
         Task {
-            defer { working = false }
+            defer { lookingUp = false }
             do {
                 let invite = try await Task.detached { try serverInviteInfo(url: server, token: token) }.value
-                url = invite.server
-                username = invite.username
+                model.url = invite.server
+                model.username = invite.username
             } catch {
-                self.error = presentableMessage(error)
+                inviteError = presentableMessage(error)
             }
         }
     }
+}
 
-    private func signIn() {
-        guard canSignIn, case .ok(let address, _) = check else { return }
-        working = true
-        error = nil
-        let (user, pass, totp) = (username.trimmingCharacters(in: .whitespaces), password, code)
-        Task {
-            defer { working = false }
-            do {
-                let (server, hasKeyPair) = try await store.signInToServer(
-                    url: address, username: user, password: pass, totp: totp)
-                password = ""
-                onSignedIn(server, hasKeyPair)
-            } catch {
-                code = ""
-                self.error = signInMessage(error, host: URL(string: address)?.host() ?? address)
-            }
-        }
-    }
+private func copyToPasteboard(_ text: String) {
+    #if os(macOS)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    #else
+    UIPasteboard.general.setItems([[UTType.plainText.identifier: text]], options: [
+        .expirationDate: Date().addingTimeInterval(120), .localOnly: true,
+    ])
+    #endif
 }
 
 /// First device: a new Halo passphrase for the key pair (the new-vault screen's fields).

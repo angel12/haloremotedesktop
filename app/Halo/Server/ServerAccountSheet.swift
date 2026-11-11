@@ -80,8 +80,13 @@ struct ServerAccountView: View {
                     Text("How this device appears in the server's web admin.")
                 }
                 Section("Security") {
-                    NavigationLink("Change Password") { ChangeServerPasswordView(server: server) }
-                        .accessibilityIdentifier("changeServerPassword")
+                    if server.info.source == .directory {
+                        Text("Signed in with your organisation\u{2019}s directory account.")
+                            .accessibilityIdentifier("server.account.directoryNote")
+                    } else {
+                        NavigationLink("Change Password") { ChangeServerPasswordView(server: server) }
+                            .accessibilityIdentifier("changeServerPassword")
+                    }
                     NavigationLink("Change Halo Passphrase") { ChangeHaloPassphraseView(server: server) }
                         .disabled(!server.keyPairUnlocked)
                         .accessibilityIdentifier("changeHaloPassphrase")

@@ -700,17 +700,29 @@ final class AppStore {
     /// in again to the same server and user reuses its account (and resumes its vaults).
     /// Returns the account and whether it already has a key pair.
     func signInToServer(url: String, username: String, password: String, totp: String) async throws
-        -> (server: ServerStore, hasKeyPair: Bool) {
+        -> ServerSignInStep<ServerSignedInAccount> {
         guard let registry else { throw Self.noRegistry }
         let request = ServerSignIn(url: url, username: username, password: password, totp: totp,
                                    deviceName: DeviceIdentity.name, platform: DeviceIdentity.platform)
         let outcome = try await Task.detached { try registry.signInToServer(request: request) }.value
-        // Task 2 of plan L4 replaces this with the code and enrolment steps.
-        let signedIn: ServerSignedIn
         switch outcome {
-        case .signedIn(let value): signedIn = value
-        case .totpRequired, .totpEnrolment: throw Self.signInStepUnsupported
+        case .signedIn(let value): return .signedIn(await completeSignIn(value))
+        case .totpRequired: return .totpRequired
+        case .totpEnrolment(let info): return .totpEnrolment(info)
         }
+    }
+
+    /// Finishes a directory account's sign-in with the first authenticator code (the token
+    /// from `.totpEnrolment`). A wrong code throws `.signInFailed` and spends nothing.
+    func enrolTotpOnServer(url: String, token: String, totp: String) async throws -> ServerSignedInAccount {
+        guard let registry else { throw Self.noRegistry }
+        let request = ServerTotpEnrolment(url: url, token: token, totp: totp,
+                                          deviceName: DeviceIdentity.name, platform: DeviceIdentity.platform)
+        let signedIn = try await Task.detached { try registry.enrolTotpOnServer(request: request) }.value
+        return await completeSignIn(signedIn)
+    }
+
+    private func completeSignIn(_ signedIn: ServerSignedIn) async -> ServerSignedInAccount {
         let accountId = signedIn.account.info().accountId
         do {
             try keyStore.save(key: Data(signedIn.refreshToken.utf8), account: VaultKeyAccount.refreshToken(accountId))
@@ -727,7 +739,7 @@ final class AppStore {
         server.signedIn()
         await reconcileEntries()
         resumePendingMoves()
-        return (server, signedIn.hasKeyPair)
+        return ServerSignedInAccount(server: server, hasKeyPair: signedIn.hasKeyPair)
     }
 
     /// First device: makes the key pair under a new Halo passphrase and uploads it. Returns
@@ -1030,11 +1042,6 @@ final class AppStore {
 
     private static let busyError = HaloError.Failed(
         kind: .unexpected, message: "Halo is busy. Try again in a moment.", retryable: true)
-
-    /// Temporary (plan L4 task 2 adds the steps): sign-in needs an authenticator code or setup.
-    private static let signInStepUnsupported = HaloError.Failed(
-        kind: .signInFailed, message: "This account needs a two-factor step that this version of Halo can't show yet.",
-        retryable: false)
 
     private static let noRegistry = HaloError.Failed(
         kind: .unexpected, message: "Halo couldn't open its list of vaults.", retryable: false)

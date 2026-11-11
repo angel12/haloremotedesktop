@@ -130,8 +130,12 @@ enum TestHaloServer {
     @MainActor
     static func signIn(_ store: AppStore) async throws -> ServerStore {
         let totp = await Task.detached { code() }.value
-        let (server, hasKeyPair) = try await store.signInToServer(
-            url: url, username: username, password: password, totp: totp)
+        guard case .signedIn(let account) = try await store.signInToServer(
+            url: url, username: username, password: password, totp: totp) else {
+            throw HaloError.Failed(kind: .signInFailed, message: "The test server asked for a second step.",
+                                   retryable: false)
+        }
+        let (server, hasKeyPair) = (account.server, account.hasKeyPair)
         if !hasKeyPair {
             do {
                 _ = try await store.setUpKeyPair(server, passphrase: passphrase)

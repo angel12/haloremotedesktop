@@ -110,7 +110,10 @@ extension XCUIApplication {
         }
         let password = secureTextFields["serverPassword"]
         password.tap(); password.typeText(TestServer.haloServerPassword)
-        let code = textFields["serverCode"]
+        // The first round has no code field; the server asks for one.
+        buttons["serverSignIn"].tap()
+        let code = textFields["server.signin.code"]
+        XCTAssertTrue(code.waitForExistence(timeout: 10), debugDescription)
         code.tap(); code.typeText(TestServer.haloServerCode())
         buttons["serverSignIn"].tap()
     }
