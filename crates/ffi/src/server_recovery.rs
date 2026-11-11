@@ -139,6 +139,14 @@ fn copy_seed(seed: &RecoverySeed) -> RecoverySeed {
     RecoverySeed::from_bytes(seed.as_bytes()).expect("a seed's own bytes are a seed")
 }
 
+impl ServerAccount {
+    /// Whether a break-glass session's seed is held (tests).
+    #[cfg(test)]
+    pub(crate) fn has_break_glass_for_tests(&self) -> bool {
+        self.with_recovery(|m| m.break_glass.is_some())
+    }
+}
+
 // --- keys and errors -------------------------------------------------------------
 
 fn to_user(keys: &PublicKeys) -> UserPublicKeys {
@@ -280,7 +288,9 @@ pub(crate) fn check_pin(
 
 /// A holder endpoint call. Refused with `not_recovery_admin` while this
 /// account is in a break-glass session, the proof is made again (for a
-/// renewed access token) and the call retried once.
+/// renewed access token) and the call retried once, but only when the
+/// session's seed is still the server's current, trusted key; a stale seed
+/// is forgotten instead.
 fn holder_call_raw<T, F, Fut>(
     account: &ServerAccount,
     f: F,
@@ -295,6 +305,14 @@ where
             else {
                 return Ok(Err(e));
             };
+            let current = matches!(
+                server_key(account),
+                Ok(Some(server)) if server.trusted && server.keys == keys_of(&seed)
+            );
+            if !current {
+                forget_break_glass(account, &seed);
+                return Ok(Err(e));
+            }
             if prove(account, &seed).is_err() {
                 return Ok(Err(e));
             }
@@ -347,14 +365,35 @@ struct Usable {
     break_glass: bool,
 }
 
+/// Forgets the break-glass session if it is still `seed`'s.
+fn forget_break_glass(account: &ServerAccount, seed: &RecoverySeed) {
+    account.with_recovery(|m| {
+        if m.break_glass
+            .as_ref()
+            .is_some_and(|s| s.as_bytes() == seed.as_bytes())
+        {
+            m.break_glass = None;
+        }
+    });
+}
+
 /// The break-glass session's seed, or the holder's own (fetched and opened
 /// with the unlocked key pair), checked against the server's trusted key.
+/// A break-glass seed for an earlier key ends the session and the holder's
+/// own seed is tried.
 fn usable_seed(account: &ServerAccount) -> Result<Usable, HaloError> {
     let server = server_key(account)?.ok_or_else(not_set_up)?;
     if !server.trusted {
         return Err(key_changed(&server.keys));
     }
     let held = account.with_recovery(|m| m.break_glass.as_ref().map(copy_seed));
+    let held = match held {
+        Some(seed) if keys_of(&seed) != server.keys => {
+            forget_break_glass(account, &seed);
+            None
+        }
+        other => other,
+    };
     let (seed, break_glass) = match held {
         Some(seed) => (seed, true),
         None => (own_seed(account)?, false),
@@ -461,6 +500,7 @@ pub(crate) fn set_up(account: &ServerAccount) -> Result<String, HaloError> {
             "This server already has a recovery key.",
         ));
     }
+    refuse_if_pinned(account)?;
     // The seed is sealed to this account's key pair when confirmed.
     account.keys_copy()?;
     let seed = RecoverySeed::generate();
@@ -521,8 +561,27 @@ fn forget_pending(account: &ServerAccount, seed: &RecoverySeed) {
     });
 }
 
+/// The server says it has no recovery key, but this device pinned one for
+/// the account: the server lost it or is lying, and a new first key would
+/// silently replace the pin. `RecoveryKeyChanged`.
+fn refuse_if_pinned(account: &ServerAccount) -> Result<(), HaloError> {
+    match account.pins()?.recovery_pin()? {
+        None => Ok(()),
+        Some(pinned) => Err(HaloError::new(
+            ErrorKind::RecoveryKeyChanged,
+            format!(
+                "This server says it has no recovery key, but this device saw one ({}). \
+                 Ask your server administrator before setting up a new one.",
+                fingerprint_of(&pinned)
+            ),
+            false,
+        )),
+    }
+}
+
 /// `PUT /recovery/key` with the seed sealed to this account; pins the key.
 fn upload_first(account: &ServerAccount, seed: &RecoverySeed) -> Result<(), HaloError> {
+    refuse_if_pinned(account)?;
     let me = account.keys_copy()?;
     let keys = keys_of(seed);
     let sealed =
@@ -551,9 +610,11 @@ fn upload_first(account: &ServerAccount, seed: &RecoverySeed) -> Result<(), Halo
 }
 
 /// `POST /recovery/successor`: `new` replaces `old`, signed by the current
-/// seed, sealed to every confirmed holder whose pinned key still matches and
-/// to this account when it is one. Holders whose key changed are left out
-/// (they wait again, and `waiting_holders` shows the change). Moves the pin.
+/// seed, sealed to every confirmed holder this device had already pinned with
+/// the same keys, and to this account when it is one (spec §3.5: they were
+/// already trusted). Holders seen for the first time here, or whose keys
+/// changed, are left out: they wait again for an explicit share, and
+/// `waiting_holders` shows them. Moves the pin.
 fn upload_successor(
     account: &ServerAccount,
     new_seed: &RecoverySeed,
@@ -569,7 +630,6 @@ fn upload_successor(
     let new = keys_of(new_seed);
     let me = account.user_id();
     let mut seen = BTreeMap::new();
-    let mut names = HashMap::new();
     let mut self_confirmed = false;
     for holder in holders(account)? {
         if holder.state != HolderState::Confirmed {
@@ -581,13 +641,13 @@ fn upload_successor(
         }
         if let Some(keys) = wire_keys(&holder.public_x25519, &holder.public_ed25519) {
             seen.insert(holder.user_id, keys);
-            names.insert(holder.user_id, holder.username);
         }
     }
-    let checks = account.pins()?.observe_all(&seen, &names)?;
+    // Read only: a holder first seen now is neither pinned nor trusted.
+    let checks = account.pins()?.peek(&seen)?;
     let mut sealed_seeds = Vec::with_capacity(seen.len() + 1);
     for (user, keys) in &seen {
-        if checks.get(user) == Some(&PinCheck::Changed) {
+        if checks.get(user) != Some(&PinCheck::Match) {
             continue;
         }
         sealed_seeds.push(SealedSeed {
@@ -634,7 +694,12 @@ fn upload_successor(
 pub(crate) fn use_break_glass(account: &ServerAccount, code: &str) -> Result<(), HaloError> {
     let seed = RecoverySeed::parse_break_glass_code(code).map_err(break_glass_format)?;
     let server = server_key(account)?.ok_or_else(not_set_up)?;
-    if keys_of(&seed) != server.keys {
+    let typed = keys_of(&seed);
+    if typed != server.keys {
+        // The code is for the key this device trusts: the server moved away.
+        if account.pins()?.recovery_pin()? == Some(typed) {
+            return Err(key_changed(&server.keys));
+        }
         return Err(HaloError::new(
             ErrorKind::BreakGlassMismatch,
             "That break-glass code isn't for this server's recovery key.",
