@@ -352,6 +352,7 @@ Plan L2 (server):
 - **Fulfilment is checked at append:** an `add` or `change` with rules must name exactly the live rules the user matches and carry their result, for an eligible, non-excluded user; otherwise 403 and nothing is written.
 - **Pending grants are recomputed** wherever they can change: append, leave, rotation commit, sync, directory sign-in and refresh (when groups or the account changed), key pair upload, the web admin's disable, enable and delete of a user, rule deletion.
 - **The LDAP form needs the password re-typed** whenever URLs, bind DN, TLS or CA settings differ from the stored ones, so the stored or environment password never reaches a server the admin just typed. With `HALO_LDAP_BIND_PASSWORD` set, the typed one must equal it.
+- **Final review fixes:** `pending_grants` events go to the vault's Managers only. `/directory/groups` answers 403 for non-Managers and 503 `directory_unavailable`. `/vaults/{v}/rules` adds `admin_removed` and serves DNs normalised (lower case). Reset TOTP also revokes the user's devices and admin sessions. A refresh with the source switched off signs the device out (stream reason `revoked`). The web sign-in shows the enrolment page to non-admin directory users and refuses them before storing anything. A sync applies only answers newer than each user's last per-user check (a sign-in or refresh during a long lookup wins). With `HALO_LDAP_BIND_PASSWORD` set, the typed password is needed for any change of target on every save, enabled or not, so a later test or enable with an empty field can't send it to an unconfirmed server. A rotation commit's entries may not carry `via_rules`; `rules::recompute` returns early for vaults with no rule activity; a directory name that isn't a valid Halo username is logged at warn and flagged in Test connection's test-user step.
 - **`test-halo-server`'s code port** also answers for a named user (`dana\n`) and her pending enrolment.
 
 Plan L3 (client):
@@ -371,4 +372,7 @@ Plan L4 (app):
 Known limits, in addition to §5.6:
 
 - **First enrolment:** whoever holds a directory user's password before that user's first sign-in can set up the user's authenticator. The web admin's Reset TOTP reopens this window. It is the same exposure as an unused invite link for a local account.
+- **Throttle keys use the typed username.**
+- **A directory-disabled or gone last enabled admin keeps working** (the last-admin rule) until another admin exists.
+- **§5.6 in effect lets the server operator read any vault with a live rule** at that rule's scope, by claiming a never-seen user is in the group.
 - **Never-seen users** a ruled group admits are pinned on first use; they get exactly that rule's access, never more and never Manager.
