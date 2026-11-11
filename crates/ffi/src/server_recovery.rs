@@ -121,6 +121,19 @@ pub(crate) struct RecoveryMemory {
     /// The key pair of the user's own open recovery request, adopted once a
     /// Recovery admin approves it ([`crate::server_recovery_requests`]).
     requested: Option<UserKeyPair>,
+    /// The requested key pair once adopted, until Swift is handed its
+    /// private bytes for the Keychain (once).
+    adopted: Option<UserKeyPair>,
+    /// The open requests this device listed, by id: the new keys (and the
+    /// old ones) shown with them. An approval signs only these.
+    shown: HashMap<Uuid, ShownRequest>,
+}
+
+/// The keys of a recovery request as this device showed them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShownRequest {
+    pub(crate) new: PublicKeys,
+    pub(crate) old: Option<PublicKeys>,
 }
 
 impl RecoveryMemory {
@@ -143,6 +156,39 @@ impl RecoveryMemory {
     pub(crate) fn requested(&self) -> Option<UserKeyPair> {
         let bytes = self.requested.as_ref()?.private_bytes();
         UserKeyPair::from_private_bytes(&bytes).ok()
+    }
+
+    /// Takes the requested key pair out, so only one caller adopts it.
+    pub(crate) fn take_requested(&mut self) -> Option<UserKeyPair> {
+        self.requested.take()
+    }
+
+    /// Puts back a requested key pair whose adoption couldn't be decided
+    /// (the server couldn't be asked), unless another took its place.
+    pub(crate) fn restore_requested(&mut self, keys: UserKeyPair) {
+        if self.requested.is_none() {
+            self.requested = Some(keys);
+        }
+    }
+
+    /// Keeps an adopted key pair until Swift is handed it.
+    pub(crate) fn set_adopted(&mut self, keys: UserKeyPair) {
+        self.adopted = Some(keys);
+    }
+
+    /// The adopted key pair not yet handed to Swift; handed out once.
+    pub(crate) fn take_adopted(&mut self) -> Option<UserKeyPair> {
+        self.adopted.take()
+    }
+
+    /// Remembers the requests just listed (replacing the earlier list).
+    pub(crate) fn set_shown(&mut self, shown: HashMap<Uuid, ShownRequest>) {
+        self.shown = shown;
+    }
+
+    /// The keys shown for request `id`, if this device listed it.
+    pub(crate) fn shown(&self, id: Uuid) -> Option<ShownRequest> {
+        self.shown.get(&id).copied()
     }
 
     /// Forgets the requested key pair if it is still `keys` (any one when

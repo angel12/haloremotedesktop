@@ -10,29 +10,36 @@
 //! approves. Once the server reports the approval (the stream's
 //! `recovery_request` event, or [`status`]), [`adopt_if_approved`] checks
 //! that `GET /me/keypair` now holds exactly the requested public keys and
-//! makes them the account's. Locking or signing out forgets the pending key
-//! pair; after an approval the new passphrase unlocks it as usual.
+//! makes them the account's. Only then are the private bytes handed to
+//! Swift for the Keychain, once, in [`RecoveryRequestInfo::private_key`].
+//! Locking or signing out forgets the pending key pair; after an approval
+//! the new passphrase unlocks it as usual.
 //!
 //! # Holders
 //!
-//! [`approve`] signs a `key_reset` statement with the recovery seed (a
-//! holder's own, or a break-glass session's) and then runs the holder pass
-//! ([`crate::server_recovery_pass`]) at once, so the recoverable vaults
-//! come back before it returns.
+//! [`list`] remembers the keys it showed for each request. [`approve`]
+//! signs a `key_reset` statement only for a request this device listed, and
+//! only when the server still names exactly those keys (and, when this
+//! device pinned the user, their pinned keys as the old ones), with the
+//! recovery seed (a holder's own, or a break-glass session's). Then it runs
+//! the holder pass ([`crate::server_recovery_pass`]) at once, so the
+//! recoverable vaults come back before it returns.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use halo_core_vault::{create_user_keys, fingerprint};
+use halo_core_vault::{create_user_keys, fingerprint, UserKeyPair};
 use halo_server_api::{
     ApproveRequest, Blob, ErrorCode, MyRecoveryRequest, RecoveryRequestBody, RequestState,
     RequestVaultState as WireVaultState,
 };
-use halo_vault_log::KeyResetStatement;
+use halo_vault_log::{KeyResetStatement, PublicKeys};
 use uuid::Uuid;
 
 use crate::error::{ErrorKind, HaloError};
-use crate::server_account::{from_client, KeyPairSetup, RecoveryRequestState, ServerAccount};
-use crate::server_recovery::{holder_call, to_user, usable_seed, wire_keys};
+use crate::halo_core::KeyHandoff;
+use crate::server_account::{from_client, RecoveryRequestState, ServerAccount};
+use crate::server_recovery::{holder_call, to_user, usable_seed, wire_keys, ShownRequest};
 use crate::server_trust::now_secs;
 
 // --- what Swift sees -------------------------------------------------------------
@@ -71,7 +78,7 @@ pub struct RequestVaultInfo {
 }
 
 /// The user's own latest recovery request.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct RecoveryRequestInfo {
     /// Where the request stands.
     pub state: RecoveryRequestState,
@@ -81,6 +88,10 @@ pub struct RecoveryRequestInfo {
     pub expires_at: i64,
     /// The user's vaults, each as it comes back.
     pub vaults: Vec<RequestVaultInfo>,
+    /// The requested key pair's private bytes, for the Keychain: given once,
+    /// by the first call after this device adopted the keys (the server holds
+    /// exactly them). `None` otherwise, and never before the approval.
+    pub private_key: Option<KeyHandoff>,
 }
 
 /// An open recovery request, as a Recovery admin sees it.
@@ -108,10 +119,7 @@ pub struct RecoveryRequestView {
 // --- the requester ---------------------------------------------------------------
 
 /// [`ServerAccount::request_recovery`].
-pub(crate) fn request(
-    account: &ServerAccount,
-    passphrase: &str,
-) -> Result<KeyPairSetup, HaloError> {
+pub(crate) fn request(account: &ServerAccount, passphrase: &str) -> Result<String, HaloError> {
     let kdf = account.registry()?.kdf();
     let new = create_user_keys(passphrase, kdf).map_err(HaloError::from_vault)?;
     let public = new.keys.public();
@@ -125,19 +133,27 @@ pub(crate) fn request(
         let body = body.clone();
         async move { api.create_recovery_request(&access, &body).await }
     })?;
-    let private_key = crate::KeyHandoff {
-        bytes: new.keys.private_bytes().to_vec(),
-    };
     account.with_recovery(|m| m.set_requested(new.keys));
     account.update_flags(|f| f.recovery_request = Some(RequestState::Open));
-    Ok(KeyPairSetup {
-        recovery_code: new.recovery_key.display(),
-        private_key,
-    })
+    Ok(new.recovery_key.display())
 }
 
 /// [`ServerAccount::recovery_request_status`].
 pub(crate) fn status(account: &ServerAccount) -> Result<Option<RecoveryRequestInfo>, HaloError> {
+    let Some(mine) = refresh(account)? else {
+        return Ok(None);
+    };
+    let private_key = account
+        .with_recovery(|m| m.take_adopted())
+        .map(|keys| KeyHandoff {
+            bytes: keys.private_bytes().to_vec(),
+        });
+    Ok(Some(info_of(account, &mine, private_key)))
+}
+
+/// `GET /me/recovery-request`: records where it stands and adopts the
+/// requested keys once approved. Hands nothing to Swift.
+fn refresh(account: &ServerAccount) -> Result<Option<MyRecoveryRequest>, HaloError> {
     let mine = match account
         .call_raw(|api, access| async move { api.my_recovery_request(&access).await })?
     {
@@ -152,7 +168,7 @@ pub(crate) fn status(account: &ServerAccount) -> Result<Option<RecoveryRequestIn
     if mine.state == RequestState::Approved {
         adopt_if_approved(account)?;
     }
-    Ok(Some(info_of(account, &mine)))
+    Ok(Some(mine))
 }
 
 /// Records where the request stands, and forgets the requested key pair
@@ -167,8 +183,13 @@ pub(crate) fn decided(account: &ServerAccount, state: RequestState) {
     }
 }
 
-fn info_of(account: &ServerAccount, mine: &MyRecoveryRequest) -> RecoveryRequestInfo {
+fn info_of(
+    account: &ServerAccount,
+    mine: &MyRecoveryRequest,
+    private_key: Option<KeyHandoff>,
+) -> RecoveryRequestInfo {
     RecoveryRequestInfo {
+        private_key,
         state: mine.state.into(),
         created_at: mine.created_at,
         expires_at: mine.expires_at,
@@ -186,16 +207,24 @@ fn info_of(account: &ServerAccount, mine: &MyRecoveryRequest) -> RecoveryRequest
 
 /// After an approval: makes the requested key pair the account's, once the
 /// server's key pair is exactly it. True when adopted; false when no
-/// request's keys wait on this device.
+/// request's keys wait on this device. The keys are taken out first, so two
+/// callers never both adopt them.
 pub(crate) fn adopt_if_approved(account: &ServerAccount) -> Result<bool, HaloError> {
-    let Some(requested) = account.with_recovery(|m| m.requested()) else {
+    let Some(requested) = account.with_recovery(|m| m.take_requested()) else {
         return Ok(false);
     };
-    let (_, server) = account.fetch_key_pair()?;
+    let server = match account.fetch_key_pair() {
+        Ok((_, server)) => server,
+        Err(e) => {
+            // Undecided: kept for the next try.
+            account.with_recovery(|m| m.restore_requested(requested));
+            return Err(e);
+        }
+    };
     if server != requested.public() {
         // The approval named these keys, so the server replaced them since
-        // (an administrator's reset) or is lying: they open nothing.
-        account.with_recovery(|m| m.forget_requested(Some(&requested)));
+        // (an administrator's reset) or is lying: they open nothing, and are
+        // dropped (taken out above).
         return Err(HaloError::new(
             ErrorKind::KeyChanged,
             "Your account's keys on the server aren't the ones you asked for. \
@@ -203,7 +232,9 @@ pub(crate) fn adopt_if_approved(account: &ServerAccount) -> Result<bool, HaloErr
             false,
         ));
     }
-    account.with_recovery(|m| m.forget_requested(Some(&requested)));
+    let copy = UserKeyPair::from_private_bytes(&requested.private_bytes())
+        .map_err(HaloError::from_vault)?;
+    account.with_recovery(|m| m.set_adopted(copy));
     account.adopt_keys(requested);
     Ok(true)
 }
@@ -220,7 +251,8 @@ pub(crate) fn check_in_background(account: &Arc<ServerAccount>) {
     let _ = std::thread::Builder::new()
         .name("halo-recovery-adopt".to_owned())
         .spawn(move || {
-            let _ = status(&account);
+            // The private bytes wait for `recovery_request_status`.
+            let _ = refresh(&account);
         });
 }
 
@@ -257,6 +289,19 @@ pub(crate) fn list(account: &ServerAccount) -> Result<Vec<RecoveryRequestView>, 
     let open = holder_call(account, |api, access| async move {
         api.recovery_requests(&access).await
     })?;
+    let shown: HashMap<Uuid, ShownRequest> = open
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r.id,
+                ShownRequest {
+                    new: wire_keys(&r.public_x25519, &r.public_ed25519)?,
+                    old: old_keys(r),
+                },
+            ))
+        })
+        .collect();
+    account.with_recovery(|m| m.set_shown(shown));
     Ok(open
         .into_iter()
         .map(|r| RecoveryRequestView {
@@ -274,6 +319,22 @@ pub(crate) fn list(account: &ServerAccount) -> Result<Vec<RecoveryRequestView>, 
         .collect())
 }
 
+fn old_keys(r: &halo_server_api::OpenRequest) -> Option<PublicKeys> {
+    match (&r.old_public_x25519, &r.old_public_ed25519) {
+        (Some(x), Some(e)) => wire_keys(x, e),
+        _ => None,
+    }
+}
+
+fn keys_changed_since_shown() -> HaloError {
+    HaloError::new(
+        ErrorKind::KeyChanged,
+        "This request's keys changed since Halo showed it. Nothing was approved; \
+         check the request again with the person.",
+        false,
+    )
+}
+
 fn request_id(id: &str) -> Result<Uuid, HaloError> {
     Uuid::parse_str(id).map_err(|_| HaloError::not_found())
 }
@@ -281,6 +342,13 @@ fn request_id(id: &str) -> Result<Uuid, HaloError> {
 /// [`ServerAccount::approve_recovery_request`].
 pub(crate) fn approve(account: &ServerAccount, id: &str) -> Result<(), HaloError> {
     let id = request_id(id)?;
+    let Some(shown) = account.with_recovery(|m| m.shown(id)) else {
+        return Err(HaloError::new(
+            ErrorKind::NotFound,
+            "Halo hasn't shown that request. Look at the requests again.",
+            false,
+        ));
+    };
     // Passes wait until this approval and its own pass are done, so the
     // progress and what was refused are this call's.
     let passes = &account.follow().holders;
@@ -301,17 +369,24 @@ pub(crate) fn approve(account: &ServerAccount, id: &str) -> Result<(), HaloError
             "Another Recovery admin must approve your own request.",
         ));
     }
+    // Exactly the keys whose fingerprint was shown, or nothing is signed.
     let new = wire_keys(&request.public_x25519, &request.public_ed25519)
-        .ok_or_else(|| HaloError::unexpected("The server sent keys Halo doesn't understand."))?;
-    let old = match (&request.old_public_x25519, &request.old_public_ed25519) {
-        (Some(x), Some(e)) => wire_keys(x, e),
-        _ => None,
+        .ok_or_else(keys_changed_since_shown)?;
+    let old = old_keys(&request);
+    if new != shown.new || old != shown.old {
+        return Err(keys_changed_since_shown());
     }
-    .ok_or_else(|| {
+    let old = old.ok_or_else(|| {
         HaloError::invalid(
             "This person has no keys to reset. A server administrator approves it in the web admin.",
         )
     })?;
+    // The keys this device knows the person by are the ones being reset.
+    if let Some(pin) = account.pins()?.get(request.user_id)? {
+        if wire_keys(&pin.x25519, &pin.ed25519) != Some(old) {
+            return Err(HaloError::key_changed(&request.username));
+        }
+    }
     let statement = KeyResetStatement {
         request_id: request.id,
         user_id: request.user_id,

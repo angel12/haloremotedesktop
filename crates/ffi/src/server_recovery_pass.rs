@@ -23,8 +23,13 @@
 //! credential's key to the new keys, signs `recover` as the recovery signer
 //! and posts it; a `log_conflict` is retried from a fresh fetch (at most
 //! [`MAX_ATTEMPTS`] times). Progress goes to
-//! [`crate::ServerAccountListener::recovery_progress`].
+//! [`crate::ServerAccountListener::recovery_progress`]. What a background
+//! pass refuses goes to
+//! [`crate::ServerAccountListener::recovery_regrant_refused`] (once per vault,
+//! member and reason until a pass no longer refuses it); an approval's own
+//! pass reports it in the approval's error instead.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -74,6 +79,8 @@ pub(crate) struct HolderPasses {
     running: Mutex<()>,
     /// Tests that look at pending recovers before a pass touches them.
     paused: AtomicBool,
+    /// Refusals already reported: `(vault, member, message)`.
+    reported: Mutex<HashSet<(Uuid, Uuid, String)>>,
 }
 
 impl HolderPasses {
@@ -194,13 +201,41 @@ fn run_in_background(account: &ServerAccount) {
             pass(account)
         };
         match result {
-            Ok(_) => return,
+            Ok(refused) => {
+                report(account, &refused);
+                return;
+            }
             Err(e) if !is_retryable(&e) || attempt + 1 == MAX_ATTEMPTS => return,
             Err(_) => {}
         }
         std::thread::sleep(delay);
         delay = (delay * 2).min(timing.backoff_max);
     }
+}
+
+/// Tells the listener of refusals not reported before. The set is replaced,
+/// so a refusal that went away and came back is told again.
+fn report(account: &ServerAccount, refused: &[Refusal]) {
+    let now: HashSet<(Uuid, Uuid, String)> = refused
+        .iter()
+        .map(|r| (r.vault, r.user, r.error.to_string()))
+        .collect();
+    let before = std::mem::replace(&mut *lock(&account.follow().holders.reported), now);
+    let Some(l) = account.listener() else {
+        return;
+    };
+    for r in refused {
+        if !before.contains(&(r.vault, r.user, r.error.to_string())) {
+            l.recovery_regrant_refused(r.vault.to_string(), r.error.to_string());
+        }
+    }
+}
+
+/// A recover a pass refused.
+struct Refusal {
+    vault: Uuid,
+    user: Uuid,
+    error: HaloError,
 }
 
 /// A pass on the caller's thread, which holds [`HolderPasses::run_lock`]
@@ -220,8 +255,8 @@ pub(crate) fn run_held(account: &ServerAccount) -> Option<HaloError> {
     }
 }
 
-fn refused_error(refused: &[HaloError]) -> Option<HaloError> {
-    let first = refused.first()?;
+fn refused_error(refused: &[Refusal]) -> Option<HaloError> {
+    let first = &refused.first()?.error;
     let vaults = if refused.len() == 1 {
         "1 vault".to_owned()
     } else {
@@ -236,7 +271,7 @@ fn refused_error(refused: &[HaloError]) -> Option<HaloError> {
 
 /// One pass over the pending recovers. `Ok` with the refusals when it ran
 /// to its end.
-fn pass(account: &ServerAccount) -> Result<Vec<HaloError>, HaloError> {
+fn pass(account: &ServerAccount) -> Result<Vec<Refusal>, HaloError> {
     let pending = match holder_call_raw(account, |api, access| async move {
         api.recovery_pending(&access).await
     })? {
@@ -263,7 +298,11 @@ fn pass(account: &ServerAccount) -> Result<Vec<HaloError>, HaloError> {
     for item in &pending {
         match recover_one(account, &current, item.vault_id, item.user_id) {
             Ok(Outcome::Posted | Outcome::Skipped) => {}
-            Ok(Outcome::Refused(e)) => refused.push(e),
+            Ok(Outcome::Refused(error)) => refused.push(Refusal {
+                vault: item.vault_id,
+                user: item.user_id,
+                error,
+            }),
             Err(e) => {
                 // Say it is over, whichever way it ended.
                 progress(account, total, total);
@@ -409,6 +448,10 @@ fn recover_request(
     if member.keys == new {
         return Ok(None);
     }
+    // The reset is of the keys the log holds for them.
+    if reset.statement.old != member.keys {
+        return Err(bad_key_reset());
+    }
     let to = to_user(&new);
     let mut grant = GrantKeys {
         user_id: user,
@@ -483,4 +526,325 @@ fn recover_request(
         entry: Blob(entry.to_bytes().to_vec()),
         grant,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Every check of [`recover_request`], on a log built by hand: manager
+    //! `m` made the vault, added `u` with one selected credential (`c1`;
+    //! `c2` is another credential), and turned recovery on.
+
+    use halo_core_vault::{
+        seal_escrow_cak, seal_escrow_vault_key, wrap_credential_key, RecoverySeed, UserKeyPair,
+        VaultKey,
+    };
+    use halo_server_api::{Escrow, RecordOut};
+    use halo_vault_log::{
+        genesis_entry, CkCommitment, KeyResetStatement, LogState, PublicKeys, Role,
+    };
+
+    use super::*;
+
+    const CAK_ID: u32 = 2;
+
+    fn public(keys: &UserKeyPair) -> PublicKeys {
+        let p = keys.public();
+        PublicKeys {
+            x25519: p.x25519,
+            ed25519: p.ed25519,
+        }
+    }
+
+    struct Fixture {
+        vault: Uuid,
+        u: Uuid,
+        old: UserKeyPair,
+        new: UserKeyPair,
+        seed: RecoverySeed,
+        vk: VaultKey,
+        cak: VaultKey,
+        c1: (Uuid, VaultKey),
+        c2: (Uuid, VaultKey),
+        m: Uuid,
+        m_keys: UserKeyPair,
+        /// The member's scope.
+        scope: Vec<Uuid>,
+        /// The log's recovery key (the seed's unless changed).
+        recovery: PublicKeys,
+    }
+
+    fn fixture() -> Fixture {
+        let seed = RecoverySeed::generate();
+        let recovery = public(&seed.key_pair());
+        let c1 = (Uuid::new_v4(), VaultKey::generate());
+        Fixture {
+            vault: Uuid::new_v4(),
+            u: Uuid::new_v4(),
+            old: UserKeyPair::generate(),
+            new: UserKeyPair::generate(),
+            seed,
+            vk: VaultKey::generate(),
+            cak: VaultKey::generate(),
+            scope: vec![c1.0],
+            c1,
+            c2: (Uuid::new_v4(), VaultKey::generate()),
+            m: Uuid::new_v4(),
+            m_keys: UserKeyPair::generate(),
+            recovery,
+        }
+    }
+
+    impl Fixture {
+        fn usable(&self) -> Usable {
+            Usable {
+                seed: RecoverySeed::from_bytes(self.seed.as_bytes()).unwrap(),
+                keys: public(&self.seed.key_pair()),
+                break_glass: false,
+            }
+        }
+
+        fn log(&self) -> Vec<LogEntry> {
+            let genesis = sign(
+                &self.m_keys,
+                genesis_entry(
+                    self.vault,
+                    1,
+                    self.m,
+                    public(&self.m_keys),
+                    1,
+                    commit_vault_key(&self.vk, self.vault, 1),
+                    CAK_ID,
+                    commit_cak(&self.cak, self.vault, CAK_ID),
+                ),
+            )
+            .unwrap();
+            let mut state = LogState::from_genesis(&genesis).unwrap();
+            let mut log = vec![genesis];
+            let ck_commits = self
+                .scope
+                .iter()
+                .map(|id| {
+                    let ck = if *id == self.c1.0 {
+                        &self.c1.1
+                    } else {
+                        &self.c2.1
+                    };
+                    CkCommitment {
+                        credential_id: *id,
+                        commitment: commit_credential_key(ck, self.vault, *id),
+                    }
+                })
+                .collect();
+            for body in [
+                EntryBody::Add {
+                    user: self.u,
+                    keys: public(&self.old),
+                    role: Role::Viewer,
+                    scope: Scope::Selected(self.scope.clone()),
+                    ck_commits,
+                    via_rules: Vec::new(),
+                },
+                EntryBody::RecoveryOn {
+                    keys: self.recovery,
+                },
+            ] {
+                let entry = sign(&self.m_keys, state.next_entry(self.m, 2, body)).unwrap();
+                state.apply(&entry).unwrap();
+                log.push(entry);
+            }
+            log
+        }
+
+        fn record(&self, (id, ck): &(Uuid, VaultKey)) -> RecordOut {
+            let wrapped = wrap_credential_key(&self.cak, CAK_ID, *id, ck).unwrap();
+            let mut envelope = CAK_ID.to_le_bytes().to_vec();
+            envelope.extend_from_slice(&u16::try_from(wrapped.len()).unwrap().to_le_bytes());
+            envelope.extend_from_slice(&wrapped);
+            envelope.extend_from_slice(b"inner");
+            RecordOut {
+                id: id.to_string(),
+                rtype: RTYPE_CREDENTIAL.to_owned(),
+                schema: CREDENTIAL_KEYED_SCHEMA_VERSION,
+                seq: 1,
+                envelope: Blob(envelope),
+                deleted: false,
+                key_id: 1,
+            }
+        }
+
+        fn key_reset(&self, signer: &RecoverySeed, user: Uuid, new: PublicKeys) -> Blob {
+            let statement = KeyResetStatement {
+                request_id: Uuid::new_v4(),
+                user_id: user,
+                old: public(&self.old),
+                new,
+                time: 3,
+            };
+            let signature = signer.key_pair().sign(&statement.signing_message());
+            Blob(statement.into_signed(signature).to_bytes())
+        }
+
+        fn material(&self) -> RecoveryMaterial {
+            let to = to_user(&public(&self.seed.key_pair()));
+            let new = public(&self.new);
+            RecoveryMaterial {
+                log: self
+                    .log()
+                    .iter()
+                    .map(|e| Blob(e.to_bytes().to_vec()))
+                    .collect(),
+                escrow: Escrow {
+                    key_id: 1,
+                    cak_key_id: CAK_ID,
+                    sealed_vk: Blob(seal_escrow_vault_key(&to, self.vault, &self.vk).unwrap()),
+                    sealed_cak: Blob(seal_escrow_cak(&to, self.vault, &self.cak).unwrap()),
+                },
+                new_public_x25519: Blob(new.x25519.to_vec()),
+                new_public_ed25519: Blob(new.ed25519.to_vec()),
+                key_reset: self.key_reset(&self.seed, self.u, new),
+                credentials: vec![self.record(&self.c1), self.record(&self.c2)],
+            }
+        }
+
+        fn run(&self, material: &RecoveryMaterial) -> Result<Option<RecoverRequest>, HaloError> {
+            recover_request(&self.usable(), self.vault, self.u, material)
+        }
+    }
+
+    fn refused_with<T: std::fmt::Debug>(r: Result<T, HaloError>, kind: ErrorKind) {
+        assert_eq!(r.expect_err("expected a refusal").kind(), kind);
+    }
+
+    #[test]
+    fn a_good_recover_seals_only_the_selected_live_credential() {
+        let f = fixture();
+        let request = f.run(&f.material()).unwrap().unwrap();
+        let entry = LogEntry::from_bytes(request.entry.as_bytes()).unwrap();
+        assert_eq!(entry.signer(), RECOVERY_SIGNER);
+        assert_eq!(
+            entry.body(),
+            &EntryBody::Recover {
+                user: f.u,
+                keys: public(&f.new)
+            }
+        );
+        // c2 was served but isn't in the scope: not sealed.
+        let sealed: Vec<Uuid> = request
+            .grant
+            .wrapped_cks
+            .iter()
+            .map(|c| c.credential_id)
+            .collect();
+        assert_eq!(sealed, vec![f.c1.0]);
+        let opened = halo_core_vault::open_credential_key(
+            &f.new,
+            f.vault,
+            f.u,
+            f.c1.0,
+            request.grant.wrapped_cks[0].sealed.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(opened.as_bytes(), f.c1.1.as_bytes());
+        assert!(request.grant.wrapped_cak.is_none());
+    }
+
+    #[test]
+    fn a_log_naming_another_recovery_key_is_refused() {
+        let mut f = fixture();
+        f.recovery = public(&RecoverySeed::generate().key_pair());
+        refused_with(f.run(&f.material()), ErrorKind::RecoveryKeyChanged);
+    }
+
+    #[test]
+    fn an_escrow_for_another_generation_is_refused() {
+        let f = fixture();
+        let mut m = f.material();
+        m.escrow.key_id = 2;
+        refused_with(f.run(&m), ErrorKind::EscrowMismatch);
+        let mut m = f.material();
+        m.escrow.cak_key_id = 3;
+        refused_with(f.run(&m), ErrorKind::EscrowMismatch);
+    }
+
+    #[test]
+    fn an_escrow_with_other_keys_is_refused() {
+        let f = fixture();
+        let to = to_user(&public(&f.seed.key_pair()));
+        let mut m = f.material();
+        m.escrow.sealed_cak = Blob(seal_escrow_cak(&to, f.vault, &VaultKey::generate()).unwrap());
+        refused_with(f.run(&m), ErrorKind::EscrowMismatch);
+    }
+
+    #[test]
+    fn a_key_reset_signed_by_another_key_is_refused() {
+        let f = fixture();
+        let mut m = f.material();
+        m.key_reset = f.key_reset(&RecoverySeed::generate(), f.u, public(&f.new));
+        refused_with(f.run(&m), ErrorKind::RecoveryKeyChanged);
+    }
+
+    #[test]
+    fn a_key_reset_naming_another_user_is_refused() {
+        let f = fixture();
+        let mut m = f.material();
+        m.key_reset = f.key_reset(&f.seed, Uuid::new_v4(), public(&f.new));
+        refused_with(f.run(&m), ErrorKind::RecoveryKeyChanged);
+    }
+
+    #[test]
+    fn a_key_reset_naming_other_new_keys_is_refused() {
+        let f = fixture();
+        let mut m = f.material();
+        m.key_reset = f.key_reset(&f.seed, f.u, public(&UserKeyPair::generate()));
+        refused_with(f.run(&m), ErrorKind::RecoveryKeyChanged);
+    }
+
+    #[test]
+    fn a_key_reset_of_other_old_keys_is_refused() {
+        let f = fixture();
+        let mut m = f.material();
+        let statement = KeyResetStatement {
+            request_id: Uuid::new_v4(),
+            user_id: f.u,
+            old: public(&UserKeyPair::generate()),
+            new: public(&f.new),
+            time: 3,
+        };
+        let signature = f.seed.key_pair().sign(&statement.signing_message());
+        m.key_reset = Blob(statement.into_signed(signature).to_bytes());
+        refused_with(f.run(&m), ErrorKind::RecoveryKeyChanged);
+    }
+
+    #[test]
+    fn a_credential_key_that_misses_its_commitment_is_refused() {
+        let f = fixture();
+        let mut m = f.material();
+        // The server serves c1 framed with another CK.
+        m.credentials[0] = f.record(&(f.c1.0, VaultKey::generate()));
+        refused_with(f.run(&m), ErrorKind::EscrowMismatch);
+    }
+
+    #[test]
+    fn an_unkeyed_record_is_refused() {
+        let f = fixture();
+        let mut m = f.material();
+        m.credentials[0].schema = CREDENTIAL_KEYED_SCHEMA_VERSION - 1;
+        refused_with(f.run(&m), ErrorKind::EscrowMismatch);
+    }
+
+    #[test]
+    fn a_member_who_has_the_new_keys_is_skipped() {
+        let mut f = fixture();
+        // The log already lists them under the new keys.
+        f.old = UserKeyPair::from_private_bytes(&f.new.private_bytes()).unwrap();
+        assert!(f.run(&f.material()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_log_that_does_not_verify_is_refused() {
+        let f = fixture();
+        let mut m = f.material();
+        m.log.remove(1);
+        refused_with(f.run(&m), ErrorKind::MemberLogMismatch);
+    }
 }

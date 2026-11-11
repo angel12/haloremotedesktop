@@ -513,6 +513,11 @@ pub trait ServerAccountListener: Send + Sync {
     fn recovery_key_changed(&self, entry_id: String, fingerprint: String);
     /// A recovery pass over the user's vaults finished `done` of `total`.
     fn recovery_progress(&self, done: u32, total: u32);
+    /// As a Recovery admin, Halo refused to re-grant a recovered member in
+    /// the vault `vault_id` (a server vault id; this device may not have the
+    /// vault) and signed nothing: `message` says why (its recovery copy or
+    /// member list doesn't check out). The member stays waiting.
+    fn recovery_regrant_refused(&self, vault_id: String, message: String);
 }
 
 // --- errors ----------------------------------------------------------------------
@@ -873,15 +878,12 @@ impl SyncObserver for Observer {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
+        let account = ServerAccount { shared };
         // Record it first, so `info()` agrees when the listener looks.
-        if let Some(session) = lock(&shared.inner).session.clone() {
-            session.update_flags(|f| f.recovery_request = Some(state));
-        }
-        if let Some(l) = shared.listener() {
+        crate::server_recovery_requests::decided(&account, state);
+        if let Some(l) = account.listener() {
             l.recovery_request_changed(state.into());
         }
-        let account = ServerAccount { shared };
-        crate::server_recovery_requests::decided(&account, state);
         if state == RequestState::Approved {
             crate::server_recovery_requests::check_in_background(&Arc::new(account));
         }
@@ -1313,6 +1315,37 @@ impl ServerAccount {
         crate::server_recovery_pass::request_if_holder(&self.handle());
     }
 
+    /// Checks Keychain keys given to `resume` against `GET /me/keypair` on a
+    /// thread of its own (launch needs no network): keys the server no
+    /// longer holds (another device recovered the account) are forgotten
+    /// and the account shows locked. Offline or signed out, they are kept.
+    fn check_resumed_keys(&self, public: UserPublicKeys) {
+        let account = self.handle();
+        let _ = std::thread::Builder::new()
+            .name("halo-key-check".to_owned())
+            .spawn(move || {
+                let Ok((_, server)) = account.shared.fetch_key_pair() else {
+                    return;
+                };
+                if server == public {
+                    return;
+                }
+                let forgotten = {
+                    let mut inner = lock(&account.shared.inner);
+                    let ours = inner.keys.as_ref().is_some_and(|k| k.public() == public);
+                    if ours {
+                        inner.keys = None;
+                    }
+                    ours
+                };
+                if forgotten {
+                    if let Some(l) = account.shared.listener() {
+                        l.status_changed(account.shared.account_id());
+                    }
+                }
+            });
+    }
+
     /// What the last token response said about the account's recovery state
     /// (updated by the stream and the recovery calls since).
     pub(crate) fn flags(&self) -> AccountFlags {
@@ -1412,7 +1445,10 @@ impl ServerAccount {
     /// On launch: the refresh token and (when unlocked with biometrics) the
     /// private key bytes from the Keychain. Starts syncing. No network call
     /// is needed; a refused session shows as `SignedOut`. An empty token (none
-    /// in the Keychain) is `SignedOut` at once: show "Sign in again".
+    /// in the Keychain) is `SignedOut` at once: show "Sign in again". The
+    /// private key is used at once and checked against the server's public
+    /// keys in the background: keys the server no longer holds are forgotten
+    /// (`status_changed`, `key_pair_unlocked` false; unlock again).
     pub fn resume(
         &self,
         refresh_token: String,
@@ -1426,24 +1462,29 @@ impl ServerAccount {
                 false,
             ));
         }
+        let mut resumed = None;
         if let Some(bytes) = private_key {
             let bytes = Zeroizing::new(bytes);
             let keys = UserKeyPair::from_private_bytes(&bytes)
                 .map_err(|_| HaloError::invalid("A server key is 64 bytes."))?;
+            resumed = Some(keys.public());
             lock(&self.shared.inner).keys = Some(keys);
             self.keys_ready();
         }
-        if self.shared.session().is_ok() {
-            return Ok(());
+        if self.shared.session().is_err() {
+            let session = Arc::new(Session::resume(
+                self.shared.api.clone(),
+                refresh_token.to_string(),
+                Arc::new(Sink {
+                    shared: Arc::downgrade(&self.shared),
+                }),
+            ));
+            self.shared.start(session)?;
         }
-        let session = Arc::new(Session::resume(
-            self.shared.api.clone(),
-            refresh_token.to_string(),
-            Arc::new(Sink {
-                shared: Arc::downgrade(&self.shared),
-            }),
-        ));
-        self.shared.start(session)
+        if let Some(public) = resumed {
+            self.check_resumed_keys(public);
+        }
+        Ok(())
     }
 
     pub fn status(&self) -> ServerStatus {
@@ -1843,13 +1884,13 @@ impl ServerAccount {
     /// Slow. "I lost my passphrase and Recovery Key": makes a new key pair
     /// wrapped by `passphrase` and a new Recovery Key, and asks a Recovery
     /// admin to approve it. Returns the Recovery Key to show (the existing
-    /// screens) and the new private bytes. The old key pair stays the
-    /// account's until the approval: keep `private_key` and save it to the
-    /// Keychain only once `recovery_request_changed(Approved)` arrives or
-    /// `recovery_request_status` says `Approved`; by then the account has
-    /// adopted the new keys itself (`info().key_pair_unlocked`).
-    /// `RecoveryRequestPending` when one is open already.
-    pub fn request_recovery(&self, passphrase: String) -> Result<KeyPairSetup, HaloError> {
+    /// screens). The old key pair stays the account's until the approval;
+    /// the new private bytes are handed over only after this device adopted
+    /// them: on `recovery_request_changed(Approved)` (or `status_changed`
+    /// with `info().key_pair_unlocked`), call `recovery_request_status` and
+    /// save its `private_key` to the Keychain. `RecoveryRequestPending` when
+    /// one is open already.
+    pub fn request_recovery(&self, passphrase: String) -> Result<String, HaloError> {
         let passphrase = Zeroizing::new(passphrase);
         crate::server_recovery_requests::request(self, &passphrase)
     }
@@ -1857,7 +1898,9 @@ impl ServerAccount {
     /// Slow. The user's latest recovery request, with each vault as it comes
     /// back; `None` when they never asked. Once approved, it also adopts the
     /// requested key pair on this device if that hasn't happened yet
-    /// (`KeyChanged` when the server holds other keys).
+    /// (`KeyChanged` when the server holds other keys: nothing is adopted or
+    /// handed out). The first call after the adoption carries the private
+    /// bytes for the Keychain (`private_key`).
     pub fn recovery_request_status(&self) -> Result<Option<RecoveryRequestInfo>, HaloError> {
         crate::server_recovery_requests::status(self)
     }

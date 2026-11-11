@@ -112,6 +112,8 @@ pub(crate) struct Recorder {
     pub(crate) recovery_key_changed: Mutex<Vec<(String, String)>>,
     /// `(done, total)` of each `recovery_progress`.
     pub(crate) recovery_progress: Mutex<Vec<(u32, u32)>>,
+    /// `(vault_id, message)` per `recovery_regrant_refused`.
+    pub(crate) regrant_refused: Mutex<Vec<(String, String)>>,
     /// Makes `group_grants_progress` panic (a listener that misbehaves).
     pub(crate) panic_on_grants_progress: std::sync::atomic::AtomicBool,
 }
@@ -198,6 +200,12 @@ impl ServerAccountListener for Recorder {
     }
     fn recovery_progress(&self, done: u32, total: u32) {
         self.recovery_progress.lock().unwrap().push((done, total));
+    }
+    fn recovery_regrant_refused(&self, vault_id: String, message: String) {
+        self.regrant_refused
+            .lock()
+            .unwrap()
+            .push((vault_id, message));
     }
 }
 

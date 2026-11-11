@@ -155,19 +155,24 @@ fn log_len(core: &HaloCore) -> usize {
 }
 
 /// bob, on a fresh device, asks for recovery with a new passphrase.
-fn bob_asks(s: &Scene, device: &Device) -> (Arc<ServerAccount>, UserKeyPair) {
+fn bob_asks(s: &Scene, device: &Device) -> Arc<ServerAccount> {
     let bob = s.h.sign_in_as(&s.bob_user, device).account;
     bob.follow().pause_rotations(true);
-    let setup = bob.request_recovery("new passphrase".into()).unwrap();
-    assert!(!setup.recovery_code.is_empty());
-    let keys = UserKeyPair::from_private_bytes(&setup.private_key.bytes).unwrap();
-    // Pending until approved: not the account's keys yet.
+    let code = bob.request_recovery("new passphrase".into()).unwrap();
+    assert!(!code.is_empty());
+    // Pending until approved: not the account's keys yet, and not handed out.
     assert!(!bob.info().key_pair_unlocked);
     assert_eq!(
         bob.info().recovery_request,
         Some(RecoveryRequestState::Open)
     );
-    (bob, keys)
+    assert!(bob
+        .recovery_request_status()
+        .unwrap()
+        .unwrap()
+        .private_key
+        .is_none());
+    bob
 }
 
 fn the_request_of(ada: &ServerAccount, username: &str) -> crate::RecoveryRequestView {
@@ -182,7 +187,7 @@ fn the_request_of(ada: &ServerAccount, username: &str) -> crate::RecoveryRequest
 fn a_lost_account_comes_back_through_a_holder() {
     let s = scene();
     let d_new = Device::new("Bob's new Mac");
-    let (bob_new, new_keys) = bob_asks(&s, &d_new);
+    let bob_new = bob_asks(&s, &d_new);
     let status = bob_new.recovery_request_status().unwrap().unwrap();
     assert_eq!(status.state, RecoveryRequestState::Open);
     assert!(status.expires_at > status.created_at);
@@ -191,7 +196,6 @@ fn a_lost_account_comes_back_through_a_holder() {
     assert_eq!(view.recoverable_vaults, 2);
     assert_eq!(view.manager_vaults, 0);
     assert_eq!(view.device_name.as_deref(), Some("Bob's new Mac"));
-    assert_eq!(view.fingerprint, fingerprint(&new_keys.public()).display());
 
     let team_log = log_len(&s.team_core);
     s.ada.approve_recovery_request(view.id.clone()).unwrap();
@@ -206,6 +210,17 @@ fn a_lost_account_comes_back_through_a_holder() {
     });
     let after = bob_new.recovery_request_status().unwrap().unwrap();
     assert_eq!(after.state, RecoveryRequestState::Approved);
+    // The private bytes for the Keychain, once, now that they were adopted:
+    // the keys whose fingerprint ada was shown.
+    let new_keys =
+        UserKeyPair::from_private_bytes(&after.private_key.clone().unwrap().bytes).unwrap();
+    assert_eq!(view.fingerprint, fingerprint(&new_keys.public()).display());
+    assert!(bob_new
+        .recovery_request_status()
+        .unwrap()
+        .unwrap()
+        .private_key
+        .is_none());
     assert_eq!(after.vaults.len(), 2);
     assert!(
         after
@@ -270,7 +285,7 @@ fn a_lost_account_comes_back_through_a_holder() {
 fn a_request_can_be_cancelled_and_holds_back_a_new_key_pair_meanwhile() {
     let s = scene();
     let d_new = Device::new("Bob's new Mac");
-    let (bob_new, _) = bob_asks(&s, &d_new);
+    let bob_new = bob_asks(&s, &d_new);
     assert_eq!(
         kind(bob_new.setup_key_pair("another".into())),
         ErrorKind::RecoveryRequestPending
@@ -303,7 +318,7 @@ fn no_request_means_no_status() {
 fn a_denial_reaches_the_requester() {
     let s = scene();
     let d_new = Device::new("Bob's new Mac");
-    let (bob_new, _) = bob_asks(&s, &d_new);
+    let bob_new = bob_asks(&s, &d_new);
     let view = the_request_of(&s.ada, "bob");
     s.ada.deny_recovery_request(view.id).unwrap();
     eventually("bob told of the denial", || {
@@ -351,7 +366,7 @@ fn an_escrow_that_does_not_match_the_log_is_refused_and_nothing_is_signed() {
         Ok(())
     });
     let d_new = Device::new("Bob's new Mac");
-    let (bob_new, _) = bob_asks(&s, &d_new);
+    let bob_new = bob_asks(&s, &d_new);
     let team_log = log_len(&s.team_core);
     let view = the_request_of(&s.ada, "bob");
     let refused = s.ada.approve_recovery_request(view.id).unwrap_err();
@@ -386,7 +401,7 @@ fn a_holder_unlocking_later_finishes_what_is_left() {
     let s = scene();
     s.ada.follow().holders.pause(true);
     let d_new = Device::new("Bob's new Mac");
-    let (bob_new, _) = bob_asks(&s, &d_new);
+    let bob_new = bob_asks(&s, &d_new);
     let view = the_request_of(&s.ada, "bob");
     s.ada.approve_recovery_request(view.id).unwrap();
     eventually("bob's keys adopted", || bob_new.info().key_pair_unlocked);
@@ -425,7 +440,7 @@ fn a_holder_unlocking_later_finishes_what_is_left() {
 fn keys_the_server_does_not_hold_are_never_adopted() {
     let s = scene();
     let d_new = Device::new("Bob's new Mac");
-    let (bob_new, _) = bob_asks(&s, &d_new);
+    let bob_new = bob_asks(&s, &d_new);
     // No stream: the approval is seen only by asking.
     bob_new.stop_sync_for_tests();
     let view = the_request_of(&s.ada, "bob");
@@ -446,8 +461,173 @@ fn keys_the_server_does_not_hold_are_never_adopted() {
         ErrorKind::KeyChanged
     );
     assert!(!bob_new.info().key_pair_unlocked);
-    // The requested keys are gone: asking again adopts nothing.
+    // The requested keys are gone: asking again adopts and hands out nothing.
     let status = bob_new.recovery_request_status().unwrap().unwrap();
     assert_eq!(status.state, RecoveryRequestState::Approved);
+    assert!(status.private_key.is_none());
     assert!(!bob_new.info().key_pair_unlocked);
+}
+
+/// The server swaps the keys of bob's open request (or his stored keys).
+fn swap_request_keys(s: &Scene, keys: &UserKeyPair) {
+    let (bob_id, p) = (s.bob_user.id, keys.public());
+    tamper(&s.h, move |conn| {
+        conn.execute(
+            "UPDATE recovery_requests SET public_x25519 = ?1, public_ed25519 = ?2 \
+             WHERE user_id = ?3 AND state = 'open'",
+            rusqlite::params![p.x25519.to_vec(), p.ed25519.to_vec(), bob_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    });
+}
+
+#[test]
+fn an_approval_signs_only_the_keys_shown() {
+    let s = scene();
+    let d_new = Device::new("Bob's new Mac");
+    let bob_new = bob_asks(&s, &d_new);
+    let team_log = log_len(&s.team_core);
+    let view = the_request_of(&s.ada, "bob");
+
+    // Not listed on this device: nothing to approve.
+    let d_other = Device::new("Ada's iPad");
+    let ada_other = s.h.sign_in_as(&s.h.user, &d_other).account;
+    ada_other.follow().holders.pause(true);
+    ada_other.unlock_key_pair(PASSPHRASE.into()).unwrap();
+    assert_eq!(
+        kind(ada_other.approve_recovery_request(view.id.clone())),
+        ErrorKind::NotFound
+    );
+
+    // Shown with one fingerprint, then swapped for an attacker's keys.
+    swap_request_keys(&s, &UserKeyPair::generate());
+    assert_eq!(
+        kind(s.ada.approve_recovery_request(view.id.clone())),
+        ErrorKind::KeyChanged
+    );
+    // Nothing signed, nothing posted: the request is still open.
+    assert_eq!(
+        bob_new.recovery_request_status().unwrap().unwrap().state,
+        RecoveryRequestState::Open
+    );
+    assert_eq!(the_request_of(&s.ada, "bob").id, view.id);
+    let members = s.ada.vault_members(s.team.id.clone()).unwrap();
+    assert_eq!(members.refresh().unwrap().log.len(), team_log);
+    assert!(s
+        .d_ada
+        .listener
+        .recovery_progress
+        .lock()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn an_approval_needs_the_old_keys_this_device_pinned() {
+    let s = scene();
+    // The server claims other old keys for bob than the ones ada pinned
+    // when she added him.
+    let other = UserKeyPair::generate().public();
+    let bob_id = s.bob_user.id;
+    tamper(&s.h, move |conn| {
+        conn.execute(
+            "UPDATE user_keys SET public_x25519 = ?1, public_ed25519 = ?2 WHERE user_id = ?3",
+            rusqlite::params![other.x25519.to_vec(), other.ed25519.to_vec(), bob_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    });
+    let d_new = Device::new("Bob's new Mac");
+    let bob_new = bob_asks(&s, &d_new);
+    let view = the_request_of(&s.ada, "bob");
+    assert_eq!(
+        kind(s.ada.approve_recovery_request(view.id)),
+        ErrorKind::KeyChanged
+    );
+    assert_eq!(
+        bob_new.recovery_request_status().unwrap().unwrap().state,
+        RecoveryRequestState::Open
+    );
+}
+
+#[test]
+fn a_background_pass_reports_what_it_refuses() {
+    let s = scene();
+    let team_vault = vault_of(&s.team_core);
+    let to = UserPublicKeys {
+        x25519: s.recovery.x25519,
+        ed25519: s.recovery.ed25519,
+    };
+    let forged = seal_escrow_vault_key(&to, team_vault, &VaultKey::generate()).unwrap();
+    tamper(&s.h, move |conn| {
+        conn.execute(
+            "UPDATE vault_escrow SET sealed_vk = ?1 WHERE vault_id = ?2",
+            rusqlite::params![forged, team_vault],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    });
+    s.ada.follow().holders.pause(true);
+    let d_new = Device::new("Bob's new Mac");
+    let bob_new = bob_asks(&s, &d_new);
+    let view = the_request_of(&s.ada, "bob");
+    s.ada.approve_recovery_request(view.id).unwrap();
+
+    // Another of ada's devices unlocks: its pass recovers bob's own vault
+    // and reports the team vault, once.
+    let d_other = Device::new("Ada's iPad");
+    let ada_other = s.h.sign_in_as(&s.h.user, &d_other).account;
+    ada_other.follow().pause_rotations(true);
+    ada_other.unlock_key_pair(PASSPHRASE.into()).unwrap();
+    eventually("the refusal reported", || {
+        !d_other.listener.regrant_refused.lock().unwrap().is_empty()
+    });
+    let refused = d_other.listener.regrant_refused.lock().unwrap().clone();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].0, team_vault.to_string());
+    assert!(refused[0].1.contains("recovery copy"), "{refused:?}");
+    eventually("bob's own vault recovered", || {
+        bob_new
+            .recovery_request_status()
+            .unwrap()
+            .unwrap()
+            .vaults
+            .iter()
+            .any(|v| v.state == RequestVaultState::Recovered)
+    });
+    // The same refusal isn't told again by the next pass.
+    ada_other.lock_key_pair();
+    ada_other.unlock_key_pair(PASSPHRASE.into()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert_eq!(d_other.listener.regrant_refused.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn keychain_keys_the_server_no_longer_holds_are_forgotten() {
+    let s = scene();
+    // The right keys stay.
+    let d_mac2 = Device::new("Bob's Mac 2");
+    let signed = s.h.sign_in_as(&s.bob_user, &d_mac2);
+    let right = signed.account.unlock_key_pair("bob's pw".into()).unwrap();
+    signed.account.lock_key_pair();
+    signed
+        .account
+        .resume(signed.refresh_token.clone(), Some(right.bytes.clone()))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(signed.account.info().key_pair_unlocked);
+
+    // Keys from an earlier key pair (as after a recovery elsewhere) go.
+    let stale = UserKeyPair::generate();
+    signed
+        .account
+        .resume(
+            signed.refresh_token.clone(),
+            Some(stale.private_bytes().to_vec()),
+        )
+        .unwrap();
+    eventually("the stale keys forgotten", || {
+        !signed.account.info().key_pair_unlocked
+    });
 }
