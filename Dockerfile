@@ -39,10 +39,11 @@ RUN find crates -type f -exec touch {} + \
     && cp target/release/halo-server /usr/local/bin/halo-server
 
 FROM debian:bookworm-slim
-# tzdata: the nightly backup runs at `backup_hour` in the container's local
+# ca-certificates: the system roots LDAPS/StartTLS trust for a publicly signed
+# directory. tzdata: the nightly backup runs at `backup_hour` in the container's local
 # time, set with TZ (e.g. TZ=Europe/London).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tzdata \
+    && apt-get install -y --no-install-recommends tzdata ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 halo \
     && useradd --system --uid 10001 --gid halo --home-dir /data --shell /usr/sbin/nologin halo \
