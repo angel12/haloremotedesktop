@@ -6,13 +6,13 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use halo_server_auth::{TotpSecret, SIGN_IN_BACKOFF};
 use serde::Deserialize;
-use uuid::Uuid;
 
 use super::qr::TotpView;
 use super::session::{self, AdminPost, NoFields, PublicPost};
 use super::{error_status, error_text, message_page, render};
 use crate::admin::{self, AdminError, SetupTarget};
 use crate::api::extract::ClientIp;
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::signin::{self, SignInCheck};
 use crate::store;
 use crate::{AppState, StoreError};
@@ -42,9 +42,13 @@ fn too_many(retry_after: u64) -> Response {
     )
 }
 
-/// Signs `user_id` in and goes to the admin home.
-async fn signed_in(state: &AppState, user_id: Uuid) -> Response {
-    match session::start_session(state, user_id).await {
+/// Signs the admin in (`admin.signin.ok` in the session's transaction) and
+/// goes to the admin home.
+async fn signed_in(state: &AppState, user: &store::User, ip: std::net::IpAddr) -> Response {
+    let actor = AuditActor::admin(user.id, user.username.clone(), Some(ip));
+    let event = AuditEvent::new(actor, audit::admin::ADMIN_SIGNIN_OK)
+        .target_user(user.id, user.username.clone());
+    match session::start_session(state, user.id, Some(event)).await {
         Ok(cookie) => see_other("/admin", Some(cookie)),
         Err(err) => server_error(&err),
     }
@@ -125,7 +129,7 @@ pub async fn signin(
             if let Err(err) = session::end_presented_session(&state, &headers).await {
                 return server_error(&err);
             }
-            signed_in(&state, secrets.user.id).await
+            signed_in(&state, &secrets.user, ip).await
         }
         Ok(SignInCheck::Ok(_)) => error(StatusCode::FORBIDDEN, "This account is not an admin."),
         Ok(SignInCheck::Disabled) => error(StatusCode::FORBIDDEN, "This account is disabled."),
@@ -208,7 +212,7 @@ pub async fn signin_enrol(
             if let Err(err) = session::end_presented_session(&state, &headers).await {
                 return server_error(&err);
             }
-            signed_in(&state, secrets.user.id).await
+            signed_in(&state, &secrets.user, ip).await
         }
         Ok(Some(SignInCheck::Ok(_))) => {
             again(StatusCode::FORBIDDEN, "This account is not an admin.")

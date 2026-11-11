@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::extract::{ApiJson, Authed, ClientIp};
 use super::Failure;
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::directory_check::{self, CheckError};
 use crate::signin::{self, SignInCheck};
 use crate::store::{self, ServerSettings, StoredKeyPair};
@@ -51,6 +52,22 @@ fn clip(text: &str, max: usize, fallback: &str) -> String {
 
 fn immediate(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>, StoreError> {
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+/// The authenticated user acting from their device (looked up for the name
+/// they have now).
+fn user_actor(
+    conn: &Connection,
+    auth: &Authed,
+    ip: std::net::IpAddr,
+) -> Result<AuditActor, StoreError> {
+    let name = store::get_user(conn, auth.user_id)?.map(|u| u.username);
+    Ok(AuditActor::user(
+        auth.user_id,
+        name,
+        Some(ip),
+        Some(auth.device_id),
+    ))
 }
 
 fn check_failure(check: SignInCheck) -> Result<Box<store::UserSecrets>, Failure> {
@@ -115,7 +132,7 @@ async fn start_device(
     ip: std::net::IpAddr,
 ) -> Result<SignInResponse, Failure> {
     let now = state.now();
-    state
+    let response = state
         .db()
         .run(move |conn| -> Result<SignInResponse, Failure> {
             let tx = immediate(conn)?;
@@ -132,6 +149,15 @@ async fn start_device(
             )?;
             let (access, expires_at) = issue_access(&tx, device.id, &settings, now)?;
             let has_keypair = store::get_key_pair(&tx, user.id)?.is_some();
+            let actor = AuditActor::user(
+                user.id,
+                Some(user.username.clone()),
+                Some(ip),
+                Some(device.id),
+            );
+            let event = AuditEvent::new(actor, audit::auth::SIGNIN_OK)
+                .target_user(user.id, user.username.clone());
+            store::audit::append(&tx, &event, now)?;
             tx.commit().map_err(StoreError::from)?;
             tracing::info!(user = %user.username, device = %device.id, "device signed in");
             Ok(SignInResponse {
@@ -149,7 +175,9 @@ async fn start_device(
                 recovery_request: None,
             })
         })
-        .await
+        .await?;
+    state.audit_written();
+    Ok(response)
 }
 
 /// `POST /auth/signin`.
@@ -209,11 +237,12 @@ pub async fn refresh(
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
-            let result = refresh_in(&tx, &presented, &ip.to_string(), now)?;
+            let result = refresh_in(&tx, &presented, ip, now)?;
             tx.commit().map_err(StoreError::from)?;
             Ok(result)
         })
         .await?;
+    state.audit_written();
     if let Some(device) = revoked {
         state.device_signed_out(device, halo_server_api::SignOutReason::Revoked);
     }
@@ -377,9 +406,23 @@ fn refused(code: ErrorCode, message: &str) -> RefreshOutcome {
 fn refresh_in(
     conn: &Connection,
     presented: &halo_server_auth::TokenHash,
-    ip: &str,
+    client_ip: std::net::IpAddr,
     now: i64,
 ) -> Result<RefreshOutcome, StoreError> {
+    let ip = client_ip.to_string();
+    let ip = ip.as_str();
+    // The device's owner, on the device, for the events a refresh can write.
+    let revoked_event = |device: &store::Device, user: &store::User, event: &'static str| {
+        let actor = AuditActor::user(
+            user.id,
+            Some(user.username.clone()),
+            Some(client_ip),
+            Some(device.id),
+        );
+        AuditEvent::new(actor, event)
+            .target_device(device.id, Some(device.name.clone()))
+            .detail("last_seen_at", device.last_seen_at)
+    };
     let (device, current) = match store::device_by_refresh(conn, presented)? {
         Some(device) => (device, true),
         None => match store::device_by_retired_refresh(conn, presented)? {
@@ -406,6 +449,8 @@ fn refresh_in(
     if let Some(limit) = settings.idle_limit_secs() {
         if now - device.last_seen_at > limit {
             store::revoke_device(conn, device.id, now)?;
+            let event = revoked_event(&device, &user, audit::auth::DEVICE_IDLE_EXPIRED);
+            store::audit::append(conn, &event, now)?;
             return Ok((
                 Err(Failure::new(
                     ErrorCode::IdleExpired,
@@ -424,6 +469,8 @@ fn refresh_in(
     } else {
         store::revoke_device(conn, device.id, now)?;
         tracing::warn!(device = %device.id, "refresh token reused; device revoked");
+        let event = revoked_event(&device, &user, audit::auth::REFRESH_REUSE);
+        store::audit::append(conn, &event, now)?;
         return Ok((
             Err(Failure::new(
                 ErrorCode::RefreshReused,
@@ -458,12 +505,26 @@ fn refresh_in(
 }
 
 /// `POST /auth/signout`: revokes the calling device.
-pub async fn signout(State(state): State<AppState>, auth: Authed) -> Result<StatusCode, Failure> {
+pub async fn signout(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    auth: Authed,
+) -> Result<StatusCode, Failure> {
     let now = state.now();
     state
         .db()
-        .run(move |conn| store::revoke_device(conn, auth.device_id, now))
+        .run(move |conn| -> Result<(), StoreError> {
+            let tx = immediate(conn)?;
+            if store::revoke_device(&tx, auth.device_id, now)? {
+                let event = AuditEvent::new(user_actor(&tx, &auth, ip)?, audit::auth::SIGNOUT)
+                    .target_device(auth.device_id, None);
+                store::audit::append(&tx, &event, now)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
+    state.audit_written();
     state.device_signed_out(auth.device_id, halo_server_api::SignOutReason::Revoked);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -574,10 +635,21 @@ pub async fn change_password(
             store::set_password_hash(&tx, auth.user_id, &hash)?;
             let revoked = store::revoke_other_devices(&tx, auth.user_id, auth.device_id, now)?;
             store::delete_admin_sessions_for(&tx, auth.user_id)?;
+            let actor = user_actor(&tx, &auth, ip)?;
+            let changed = AuditEvent::new(actor.clone(), audit::auth::PASSWORD_CHANGED)
+                .target_user(auth.user_id, actor.name.clone().unwrap_or_default());
+            store::audit::append(&tx, &changed, now)?;
+            for device in &revoked {
+                let event = AuditEvent::new(actor.clone(), audit::auth::DEVICE_REVOKED)
+                    .target_device(*device, None)
+                    .detail("reason", "password_changed");
+                store::audit::append(&tx, &event, now)?;
+            }
             tx.commit()?;
             Ok::<_, StoreError>(revoked)
         })
         .await?;
+    state.audit_written();
     for device in &revoked {
         state.device_signed_out(*device, halo_server_api::SignOutReason::Revoked);
     }
@@ -615,6 +687,7 @@ fn check_wrapped(blob: &[u8], what: &str) -> Result<(), Failure> {
 /// `PUT /me/keypair`: the first upload; 409 if one exists.
 pub async fn put_keypair(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     auth: Authed,
     ApiJson(pair): ApiJson<KeyPair>,
 ) -> Result<StatusCode, Failure> {
@@ -641,6 +714,9 @@ pub async fn put_keypair(
             let inserted = store::insert_key_pair(&tx, auth.user_id, &stored, now)?;
             let mut rules = crate::rules::SyncRulesEffect::default();
             if inserted {
+                let event =
+                    AuditEvent::new(user_actor(&tx, &auth, ip)?, audit::auth::KEYPAIR_CREATED);
+                store::audit::append(&tx, &event, now)?;
                 store::set_passphrase_at(&tx, auth.device_id, now)?;
                 // A directory user with a key pair can now get pending grants.
                 // Only a user in some directory group can be affected.
@@ -653,6 +729,7 @@ pub async fn put_keypair(
         })
         .await?;
     rules.announce(&state);
+    state.audit_written();
     if inserted {
         Ok(StatusCode::CREATED)
     } else {
@@ -666,6 +743,7 @@ pub async fn put_keypair(
 /// `POST /me/keypair/passphrase`: replaces only the passphrase wrap.
 pub async fn update_passphrase(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     auth: Authed,
     ApiJson(update): ApiJson<PassphraseUpdate>,
 ) -> Result<StatusCode, Failure> {
@@ -686,11 +764,15 @@ pub async fn update_passphrase(
             )?;
             if updated {
                 store::set_passphrase_at(&tx, auth.device_id, now)?;
+                let event =
+                    AuditEvent::new(user_actor(&tx, &auth, ip)?, audit::auth::PASSPHRASE_CHANGED);
+                store::audit::append(&tx, &event, now)?;
             }
             tx.commit()?;
             Ok(updated)
         })
         .await?;
+    state.audit_written();
     if updated {
         Ok(StatusCode::NO_CONTENT)
     } else {

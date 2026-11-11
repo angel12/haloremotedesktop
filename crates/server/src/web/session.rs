@@ -20,11 +20,13 @@ use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use halo_server_auth::{hash_token, new_token, TokenHash};
+use rusqlite::TransactionBehavior;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use super::message_page;
+use crate::audit::AuditEvent;
 use crate::store::{self, AdminSession, User};
 use crate::{AppState, StoreError};
 
@@ -108,7 +110,13 @@ fn is_token(text: &str) -> bool {
 }
 
 /// Starts an admin session for `user_id`; returns the `Set-Cookie` value.
-pub async fn start_session(state: &AppState, user_id: Uuid) -> Result<HeaderValue, StoreError> {
+/// `audit` (the `admin.signin.ok` event) is appended in the session's own
+/// transaction.
+pub async fn start_session(
+    state: &AppState,
+    user_id: Uuid,
+    audit: Option<AuditEvent>,
+) -> Result<HeaderValue, StoreError> {
     let token = new_token();
     let now = state.now();
     let session = AdminSession {
@@ -120,8 +128,17 @@ pub async fn start_session(state: &AppState, user_id: Uuid) -> Result<HeaderValu
     let hash = token.hash;
     state
         .db()
-        .run(move |conn| store::create_admin_session(conn, &hash, &session))
+        .run(move |conn| -> Result<(), StoreError> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            store::create_admin_session(&tx, &hash, &session)?;
+            if let Some(event) = &audit {
+                store::audit::append(&tx, event, now)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
+    state.audit_written();
     Ok(set_cookie(
         state,
         ADMIN_COOKIE,

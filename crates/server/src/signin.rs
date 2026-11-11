@@ -39,6 +39,7 @@ use halo_server_ldap::{BindOutcome, DirectoryUser, LdapSettings, Provisioning};
 use rusqlite::{Connection, TransactionBehavior};
 use uuid::Uuid;
 
+use crate::audit::{self, ActorKind, AuditActor, AuditEvent};
 use crate::directory_check;
 use crate::store::{self, UserSecrets};
 use crate::{AppState, StoreError};
@@ -99,6 +100,66 @@ pub enum SignInCheck {
     },
     /// The directory couldn't be asked. Not counted as a failure.
     DirectoryUnavailable,
+}
+
+/// What a sign-in's audit rows need to know about the attempt (spec §6.2).
+#[derive(Debug, Clone)]
+pub(crate) struct AuditContext {
+    /// The client's address.
+    pub ip: IpAddr,
+    /// The username as typed.
+    pub username: String,
+    /// A web admin sign-in (`admin.signin.*`, actor `admin`).
+    pub web: bool,
+    /// A directory was asked, so an unknown local name may be a directory
+    /// user it refused.
+    pub directory: bool,
+}
+
+/// A user the attempt resolved to: id and stored name.
+type Who = (Uuid, String);
+
+/// Longest typed username kept as an unknown actor's name.
+const TYPED_NAME_MAX: usize = 64;
+
+impl AuditContext {
+    fn actor(&self, who: Option<&Who>) -> AuditActor {
+        AuditActor {
+            kind: if self.web {
+                ActorKind::Admin
+            } else {
+                ActorKind::User
+            },
+            id: who.map(|w| w.0),
+            name: Some(match who {
+                Some(w) => w.1.clone(),
+                None => self.username.trim().chars().take(TYPED_NAME_MAX).collect(),
+            }),
+            ip: Some(self.ip.to_string()),
+            device_id: None,
+        }
+    }
+
+    /// Appends `signin.failed` / `admin.signin.failed` with `reason`.
+    fn failed(
+        &self,
+        conn: &Connection,
+        who: Option<&Who>,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let name = if self.web {
+            audit::admin::ADMIN_SIGNIN_FAILED
+        } else {
+            audit::auth::SIGNIN_FAILED
+        };
+        let mut event = AuditEvent::new(self.actor(who), name).detail("reason", reason);
+        if let Some((id, username)) = who {
+            event = event.target_user(*id, username.clone());
+        }
+        crate::store::audit::append(conn, &event, now)?;
+        Ok(())
+    }
 }
 
 /// What step 2 found out.
@@ -265,6 +326,7 @@ fn verify(
 /// Step 3: records the outcome in one write transaction. The second value
 /// is a user whose streams to sign out after the commit (the directory
 /// disabled them).
+#[allow(clippy::too_many_arguments)]
 fn settle(
     conn: &mut Connection,
     keys: &[String; 3],
@@ -273,10 +335,14 @@ fn settle(
     code: &str,
     require_totp_override: bool,
     now: i64,
+    audit: &AuditContext,
 ) -> Result<(SignInCheck, SignOut), StoreError> {
-    let [ip, user, totp] = keys;
+    let [_, user, totp] = keys;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut signed_out = SignOut::default();
+    let who: Option<Who> = secrets
+        .as_ref()
+        .map(|s| (s.user.id, s.user.username.clone()));
     let check = match (verified, secrets) {
         (Verified::Unavailable, _) => SignInCheck::DirectoryUnavailable,
         (
@@ -294,9 +360,11 @@ fn settle(
             require_totp_override,
             now,
             &mut signed_out,
+            audit,
         )?,
         (Verified::Local(Verdict::Ok { totp_step }), Some(secrets)) => {
             if secrets.user.disabled {
+                audit.failed(&tx, who.as_ref(), "disabled", now)?;
                 SignInCheck::Disabled
             } else if store::accept_totp_step(&tx, secrets.user.id, totp_step)? {
                 store::clear_throttle(&tx, user)?;
@@ -304,12 +372,21 @@ fn settle(
                 SignInCheck::Ok(secrets)
             } else {
                 // Another request used this code a moment ago.
-                wrong_totp(&tx, ip, user, totp, now)?
+                wrong_totp(&tx, keys, now, audit, who.as_ref())?
             }
         }
-        (Verified::Local(Verdict::WrongTotp), Some(_)) => wrong_totp(&tx, ip, user, totp, now)?,
+        (Verified::Local(Verdict::WrongTotp), Some(_)) => {
+            wrong_totp(&tx, keys, now, audit, who.as_ref())?
+        }
         (Verified::Local(Verdict::MissingTotp), Some(_)) => SignInCheck::TotpRequired,
-        _ => wrong_password(&tx, ip, user, now)?,
+        _ => {
+            let reason = match (&who, audit.directory) {
+                (Some(_), _) => "password",
+                (None, true) => "directory",
+                (None, false) => "unknown_user",
+            };
+            wrong_password(&tx, keys, now, audit, who.as_ref(), reason)?
+        }
     };
     tx.commit()?;
     Ok((check, signed_out))
@@ -317,12 +394,16 @@ fn settle(
 
 fn wrong_password(
     conn: &Connection,
-    ip: &str,
-    user: &str,
+    keys: &[String; 3],
     now: i64,
+    audit: &AuditContext,
+    who: Option<&Who>,
+    reason: &str,
 ) -> Result<SignInCheck, StoreError> {
+    let [ip, user, _] = keys;
     fail_key(conn, ip, SIGN_IN_BACKOFF, now)?;
     fail_key(conn, user, SIGN_IN_BACKOFF, now)?;
+    audit.failed(conn, who, reason, now)?;
     Ok(SignInCheck::WrongCredentials)
 }
 
@@ -337,8 +418,9 @@ fn settle_directory(
     require_totp_override: bool,
     now: i64,
     signed_out: &mut SignOut,
+    audit: &AuditContext,
 ) -> Result<SignInCheck, StoreError> {
-    let [ip, user, totp] = keys;
+    let [_, user, totp] = keys;
     let allowed = directory_check::in_required_group(found, settings);
 
     let id = match store::user_by_directory_id(tx, &found.directory_id)? {
@@ -349,7 +431,7 @@ fn settle_directory(
                     user = %found.username,
                     "directory user refused: no Halo account and none may be created"
                 );
-                return wrong_password(tx, ip, user, now);
+                return wrong_password(tx, keys, now, audit, None, "directory");
             }
             match store::create_directory_user(
                 tx,
@@ -367,14 +449,14 @@ fn settle_directory(
                         user = %found.username,
                         "directory user refused: the directory username isn't a valid Halo username"
                     );
-                    return wrong_password(tx, ip, user, now);
+                    return wrong_password(tx, keys, now, audit, None, "directory");
                 }
                 Err(StoreError::UsernameTaken) => {
                     tracing::info!(
                         user = %found.username,
                         "directory user refused: the name is taken by another account"
                     );
-                    return wrong_password(tx, ip, user, now);
+                    return wrong_password(tx, keys, now, audit, None, "directory");
                 }
                 Err(err) => return Err(err),
             }
@@ -393,12 +475,14 @@ fn settle_directory(
     }
     let secrets = store::user_secrets(tx, id)?.ok_or(StoreError::Corrupt("directory user"))?;
     let disabled = secrets.user.disabled;
+    let who: Who = (id, secrets.user.username.clone());
 
     // A disabled account is reported only after what a sign-in needs
     // passed (the password, and the code if one can be asked for), as for
     // local accounts; it is never enrolled or marked as having used a code.
     if !(settings.require_totp || require_totp_override) {
         return if disabled {
+            audit.failed(tx, Some(&who), "disabled", now)?;
             Ok(SignInCheck::Disabled)
         } else {
             store::clear_throttle(tx, user)?;
@@ -408,6 +492,7 @@ fn settle_directory(
     }
     let Some(secret) = secrets.totp_secret.as_deref() else {
         if disabled {
+            audit.failed(tx, Some(&who), "disabled", now)?;
             return Ok(SignInCheck::Disabled);
         }
         let fresh = TotpSecret::generate();
@@ -420,15 +505,18 @@ fn settle_directory(
     };
     match check_totp(Some(secret), secrets.totp_last_step, code, now) {
         TotpCheck::Missing => Ok(SignInCheck::TotpRequired),
-        TotpCheck::Wrong => wrong_totp(tx, ip, user, totp, now),
-        TotpCheck::Ok(_) if disabled => Ok(SignInCheck::Disabled),
+        TotpCheck::Wrong => wrong_totp(tx, keys, now, audit, Some(&who)),
+        TotpCheck::Ok(_) if disabled => {
+            audit.failed(tx, Some(&who), "disabled", now)?;
+            Ok(SignInCheck::Disabled)
+        }
         TotpCheck::Ok(step) => {
             if store::accept_totp_step(tx, id, step)? {
                 store::clear_throttle(tx, user)?;
                 store::clear_throttle(tx, totp)?;
                 Ok(SignInCheck::Ok(Box::new(secrets)))
             } else {
-                wrong_totp(tx, ip, user, totp, now)
+                wrong_totp(tx, keys, now, audit, Some(&who))
             }
         }
     }
@@ -436,13 +524,15 @@ fn settle_directory(
 
 fn wrong_totp(
     conn: &Connection,
-    ip: &str,
-    user: &str,
-    totp: &str,
+    keys: &[String; 3],
     now: i64,
+    audit: &AuditContext,
+    who: Option<&Who>,
 ) -> Result<SignInCheck, StoreError> {
+    let [ip, user, totp] = keys;
     fail_key(conn, ip, SIGN_IN_BACKOFF, now)?;
     fail_key(conn, user, SIGN_IN_BACKOFF, now)?;
+    audit.failed(conn, who, "totp", now)?;
     Ok(match fail_key(conn, totp, TOTP_LOCKOUT, now)? {
         Some(retry_after) => SignInCheck::TotpLocked { retry_after },
         None => SignInCheck::WrongCredentials,
@@ -484,7 +574,22 @@ pub async fn check_sign_in(
                 .await?
         };
         let (reservation, secrets) = match reserved {
-            Reserved::Refused(check) => return Ok(check),
+            Reserved::Refused(check) => {
+                // Refusals aren't rows; they're counted and summarised
+                // (spec §6.2). The user's key, or the address when no name.
+                if matches!(
+                    check,
+                    SignInCheck::Throttled { .. } | SignInCheck::TotpLocked { .. }
+                ) {
+                    let key = if username.trim().is_empty() {
+                        ip_key(ip)
+                    } else {
+                        user_key(&username)
+                    };
+                    state.throttle_summary().note(&key, now);
+                }
+                return Ok(check);
+            }
             Reserved::Go(reservation, secrets) => (reservation, secrets),
         };
         let directory = if secrets.is_none() {
@@ -492,6 +597,7 @@ pub async fn check_sign_in(
         } else {
             None
         };
+        let directory_asked = directory.is_some();
         let (verified, secrets) = match directory {
             Some(directory) => {
                 let verified = match directory.authenticate(username.trim(), &password).await {
@@ -519,6 +625,13 @@ pub async fn check_sign_in(
                 (Verified::Local(verdict), secrets)
             }
         };
+        let audit = AuditContext {
+            ip,
+            username: username.clone(),
+            // The web admin is the caller that passes `true`.
+            web: require_totp_override,
+            directory: directory_asked,
+        };
         let settled = state
             .db()
             .run(move |conn| {
@@ -530,11 +643,13 @@ pub async fn check_sign_in(
                     &totp,
                     require_totp_override,
                     now,
+                    &audit,
                 )
             })
             .await;
         drop(reservation);
         let (check, signed_out) = settled?;
+        state.audit_written();
         if let Some(user) = signed_out.user {
             state.user_signed_out(user, SignOutReason::Disabled);
         }
@@ -567,9 +682,10 @@ pub async fn complete_enrolment(
     let now = state.now();
     let hash = halo_server_auth::hash_token(token);
     let code = code.to_string();
+    let client_ip = ip;
     let ip = ip_key(ip);
     let directory_on = state.directory().is_some();
-    state
+    let result = state
         .db()
         .run(move |conn| -> Result<Option<SignInCheck>, StoreError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -591,28 +707,43 @@ pub async fn complete_enrolment(
             }
             // The check and the delete share this write transaction, so of
             // two requests with the right code only one gets here.
+            let audit = AuditContext {
+                ip: client_ip,
+                username: user.user.username.clone(),
+                web: admin_only,
+                directory: true,
+            };
+            let who: Who = (user.user.id, user.user.username.clone());
             let check = match check_totp(Some(&secret), None, &code, now) {
                 TotpCheck::Ok(step) if !user.user.disabled => {
                     store::delete_enrolment(&tx, &hash)?;
                     store::set_totp_secret(&tx, user_id, &secret, Some(step))?;
+                    let event =
+                        AuditEvent::new(audit.actor(Some(&who)), audit::auth::TOTP_ENROLLED)
+                            .target_user(who.0, who.1.clone());
+                    store::audit::append(&tx, &event, now)?;
                     let enrolled = store::user_secrets(&tx, user_id)?
                         .ok_or(StoreError::Corrupt("enrolled user"))?;
                     SignInCheck::Ok(Box::new(enrolled))
                 }
                 TotpCheck::Ok(_) => {
                     store::delete_enrolment(&tx, &hash)?;
+                    audit.failed(&tx, Some(&who), "disabled", now)?;
                     SignInCheck::Disabled
                 }
                 TotpCheck::Missing | TotpCheck::Wrong => {
                     store::record_wrong_enrolment_code(&tx, &hash)?;
                     fail_key(&tx, &ip, SIGN_IN_BACKOFF, now)?;
+                    audit.failed(&tx, Some(&who), "totp", now)?;
                     SignInCheck::WrongCredentials
                 }
             };
             tx.commit()?;
             Ok(Some(check))
         })
-        .await
+        .await;
+    state.audit_written();
+    result
 }
 
 #[cfg(test)]
@@ -666,6 +797,12 @@ mod tests {
                         totp,
                         false,
                         now,
+                        &AuditContext {
+                            ip,
+                            username: username.to_string(),
+                            web: false,
+                            directory: false,
+                        },
                     )
                     .unwrap();
                     drop(reservation);
@@ -844,6 +981,12 @@ mod tests {
             "",
             false,
             NOW,
+            &AuditContext {
+                ip: ip(),
+                username: "dana".into(),
+                web: false,
+                directory: true,
+            },
         )
         .unwrap();
         drop(reservation);
