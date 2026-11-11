@@ -407,6 +407,16 @@ pub async fn record(state: &AppState, event: AuditEvent) -> Result<i64, StoreErr
 /// How long a throttle key's refusals are counted before they are summarised.
 pub const THROTTLE_WINDOW_SECS: i64 = 3_600;
 
+/// Most throttle keys [`ThrottleSummary`] counts separately at once.
+pub const THROTTLE_MAX_KEYS: usize = 1_000;
+
+/// Where [`ThrottleSummary`] counts refusals for keys past
+/// [`THROTTLE_MAX_KEYS`].
+pub const THROTTLE_OVERFLOW_KEY: &str = "overflow";
+
+/// Longest throttle key [`ThrottleSummary`] keeps, in characters.
+pub const THROTTLE_KEY_CHARS: usize = 64;
+
 /// Counts sign-in refusals per throttle key, so the audit log gets one
 /// `signin.throttled` per key per hour rather than one row per attempt.
 /// Lives in memory: counts not yet drained are lost on restart.
@@ -425,9 +435,26 @@ impl ThrottleSummary {
     }
 
     /// Counts one refusal for `key` at `now`; the key's window starts at its
-    /// first refusal.
+    /// first refusal. Keys are cut to [`THROTTLE_KEY_CHARS`] characters (they
+    /// can hold whatever was typed as a username). Once
+    /// [`THROTTLE_MAX_KEYS`] keys are being counted, refusals for further
+    /// keys are counted under [`THROTTLE_OVERFLOW_KEY`].
     pub fn note(&self, key: &str, now: i64) {
+        let key = match key.char_indices().nth(THROTTLE_KEY_CHARS) {
+            Some((end, _)) => &key[..end],
+            None => key,
+        };
         let mut windows = self.windows();
+        let key = if windows.contains_key(key) {
+            key
+        } else {
+            let counted = windows.len() - usize::from(windows.contains_key(THROTTLE_OVERFLOW_KEY));
+            if counted < THROTTLE_MAX_KEYS {
+                key
+            } else {
+                THROTTLE_OVERFLOW_KEY
+            }
+        };
         let entry = windows.entry(key.to_string()).or_insert((now, 0));
         entry.1 += 1;
     }
@@ -513,20 +540,57 @@ impl Drop for TailerHandle {
 
 impl Tailer {
     /// Starts the tailer at the current highest `seq` (older rows are never
-    /// printed), writing lines to `out` (stdout in production). The start
-    /// point is read before this returns, so rows committed afterwards are
-    /// all printed.
+    /// printed), or just below the `server.migrated` row this process's
+    /// [`crate::Db::open`] wrote, so that one reaches stdout too. Lines go to
+    /// `out` (stdout in production) from a thread of their own, never
+    /// blocking the async runtime. The start point is read before this
+    /// returns, so rows committed afterwards are all printed.
     pub async fn spawn(
         state: &AppState,
         out: Box<dyn Write + Send>,
     ) -> Result<TailerHandle, StoreError> {
-        let after = state.db().run(|conn| store::max_seq(conn)).await?;
-        let task = tokio::spawn(tail(state.clone(), after, out));
+        let mut after = state.db().run(|conn| store::max_seq(conn)).await?;
+        if let Some(migrated) = state.db().migrated_audit_seq() {
+            after = after.min(migrated - 1);
+        }
+        let lines = spawn_writer(out)?;
+        let task = tokio::spawn(tail(state.clone(), after, lines));
         Ok(TailerHandle { task })
     }
 }
 
-async fn tail(state: AppState, mut after: i64, mut out: Box<dyn Write + Send>) {
+/// Lines queued for the writer thread before the tailer waits.
+const WRITE_QUEUE: usize = 1_024;
+
+/// A thread that writes each line it receives to `out`, until the sender
+/// is dropped. A failing writer is logged once per streak of failures.
+fn spawn_writer(
+    mut out: Box<dyn Write + Send>,
+) -> Result<tokio::sync::mpsc::Sender<String>, StoreError> {
+    let (sender, mut lines) = tokio::sync::mpsc::channel::<String>(WRITE_QUEUE);
+    std::thread::Builder::new()
+        .name("halo-audit-stdout".into())
+        .spawn(move || {
+            let mut failing = false;
+            while let Some(line) = lines.blocking_recv() {
+                match writeln!(out, "{line}").and_then(|()| out.flush()) {
+                    Ok(()) if failing => {
+                        tracing::info!("audit: writing to stdout works again");
+                        failing = false;
+                    }
+                    Ok(()) => {}
+                    Err(err) if !failing => {
+                        tracing::warn!("audit: writing to stdout failed: {err}");
+                        failing = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        })?;
+    Ok(sender)
+}
+
+async fn tail(state: AppState, mut after: i64, lines: tokio::sync::mpsc::Sender<String>) {
     let mut poll = tokio::time::interval(TAIL_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut flush = tokio::time::interval(THROTTLE_FLUSH);
@@ -556,8 +620,9 @@ async fn tail(state: AppState, mut after: i64, mut out: Box<dyn Write + Send>) {
             };
             for row in &rows {
                 let line = serde_json::json!({ "halo_audit": row_json(row) });
-                if let Err(err) = writeln!(out, "{line}").and_then(|()| out.flush()) {
-                    tracing::warn!("audit: writing to stdout failed: {err}");
+                if lines.send(line.to_string()).await.is_err() {
+                    tracing::warn!("audit: the stdout writer stopped; no more audit lines");
+                    return;
                 }
                 after = row.seq;
             }
@@ -625,6 +690,41 @@ mod tests {
         summary.note("b", 200);
         assert_eq!(summary.drain(3_600), vec![("b".to_string(), 2)]);
         assert_eq!(summary.drain(3_700), vec![("a".to_string(), 1)]);
+    }
+
+    #[test]
+    fn throttle_summary_cuts_long_keys_on_a_char_boundary() {
+        let summary = ThrottleSummary::default();
+        let long = format!("signin-user:{}", "é".repeat(100));
+        summary.note(&long, 0);
+        summary.note(&long, 1);
+        let drained = summary.drain(3_600);
+        assert_eq!(drained.len(), 1);
+        let (key, count) = &drained[0];
+        assert_eq!(key.chars().count(), THROTTLE_KEY_CHARS);
+        assert!(long.starts_with(key.as_str()));
+        assert_eq!(*count, 2);
+        summary.note("short", 0);
+        assert_eq!(summary.drain(3_600), vec![("short".to_string(), 1)]);
+    }
+
+    #[test]
+    fn throttle_summary_folds_keys_past_the_cap_into_overflow() {
+        let summary = ThrottleSummary::default();
+        for i in 0..THROTTLE_MAX_KEYS {
+            summary.note(&format!("k{i:04}"), 0);
+        }
+        summary.note("extra-1", 5);
+        summary.note("extra-2", 6);
+        summary.note("k0000", 7); // already counted: stays its own
+        let drained = summary.drain(3_700);
+        assert_eq!(drained.len(), THROTTLE_MAX_KEYS + 1);
+        assert!(drained.contains(&(THROTTLE_OVERFLOW_KEY.to_string(), 2)));
+        assert!(drained.contains(&("k0000".to_string(), 2)));
+        assert!(drained.iter().all(|(key, _)| !key.starts_with("extra")));
+        // Drained: new keys are counted on their own again.
+        summary.note("extra-3", 4_000);
+        assert_eq!(summary.drain(7_600), vec![("extra-3".to_string(), 1)]);
     }
 
     #[test]

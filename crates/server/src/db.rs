@@ -409,6 +409,13 @@ pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
 /// records nothing. The time is the system clock's: no server clock exists
 /// yet.
 pub fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
+    migrate_recording(conn).map(|(version, _)| version)
+}
+
+/// [`migrate`], also returning the `seq` of the `server.migrated` row it
+/// wrote, if it wrote one.
+fn migrate_recording(conn: &mut Connection) -> Result<(u32, Option<i64>), StoreError> {
+    let mut migrated = None;
     let supported = u32::try_from(MIGRATIONS.len()).unwrap_or(u32::MAX);
     let mut from: Option<u32> = None;
     loop {
@@ -418,7 +425,7 @@ pub fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
             return Err(StoreError::TooNew { found, supported });
         }
         let Some(sql) = MIGRATIONS.get(found as usize) else {
-            return Ok(supported);
+            return Ok((supported, migrated));
         };
         let version = found + 1;
         let from = *from.get_or_insert(found);
@@ -432,7 +439,11 @@ pub fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
             let event = AuditEvent::new(AuditActor::system(), audit::server::SERVER_MIGRATED)
                 .detail("from", from)
                 .detail("to", version);
-            crate::store::audit::append(&tx, &event, crate::Clock::now(&crate::SystemClock))?;
+            migrated = Some(crate::store::audit::append(
+                &tx,
+                &event,
+                crate::Clock::now(&crate::SystemClock),
+            )?);
         }
         tx.commit()
             .map_err(|source| StoreError::Migration { version, source })?;
@@ -451,6 +462,8 @@ struct DbInner {
     returned: Condvar,
     /// Slots for [`Db::run`]: waiting here holds no thread.
     slots: Semaphore,
+    /// The `server.migrated` row [`Db::open`] wrote, if it migrated.
+    migrated_seq: Option<i64>,
 }
 
 struct Pool {
@@ -471,7 +484,7 @@ impl Db {
     /// Opens (creating if needed) the database and runs migrations.
     pub fn open(path: &Path) -> Result<Db, StoreError> {
         let mut conn = open_connection(path)?;
-        migrate(&mut conn)?;
+        let (_, migrated_seq) = migrate_recording(&mut conn)?;
         Ok(Db {
             inner: Arc::new(DbInner {
                 path: path.to_path_buf(),
@@ -481,12 +494,20 @@ impl Db {
                 }),
                 returned: Condvar::new(),
                 slots: Semaphore::new(MAX_CONNECTIONS),
+                migrated_seq,
             }),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// The `seq` of the `server.migrated` audit row this handle's
+    /// [`Db::open`] wrote, if opening migrated an existing database. The
+    /// [`crate::audit::Tailer`] starts just below it.
+    pub fn migrated_audit_seq(&self) -> Option<i64> {
+        self.inner.migrated_seq
     }
 
     fn pool(&self) -> MutexGuard<'_, Pool> {
@@ -887,6 +908,7 @@ mod tests {
         assert_eq!(rows[0].actor_kind, "system");
         let details: serde_json::Value = serde_json::from_str(&rows[0].details).unwrap();
         assert_eq!(details, serde_json::json!({ "from": 6, "to": 7 }));
+        assert_eq!(db.migrated_audit_seq(), Some(1));
         drop(db);
         // Reopening at the current version records nothing more.
         let db = Db::open(&path).unwrap();
@@ -894,6 +916,7 @@ mod tests {
             .run_blocking(|conn| crate::store::audit::max_seq(conn))
             .unwrap();
         assert_eq!(count, 1);
+        assert_eq!(db.migrated_audit_seq(), None);
     }
 
     #[test]

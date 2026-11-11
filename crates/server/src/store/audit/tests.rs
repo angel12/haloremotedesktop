@@ -418,3 +418,134 @@ fn activity_is_one_users_rows_since_a_time() {
 fn hex_is_lower_case() {
     assert_eq!(hex(&[0x00, 0xab, 0x0f, 0xff]), "00ab0fff");
 }
+
+#[test]
+fn deleting_the_oldest_rows_breaks_the_chain() {
+    let mut conn = test_conn();
+    for n in 1..=5 {
+        write(&mut conn, &simple(n), n);
+    }
+    conn.execute_batch("SAVEPOINT s").unwrap();
+    conn.execute("DELETE FROM audit_log WHERE seq = 1", [])
+        .unwrap();
+    assert_eq!(verify(&conn).unwrap(), Verification::Broken { seq: 2 });
+    conn.execute_batch("ROLLBACK TO s; RELEASE s").unwrap();
+    conn.execute("DELETE FROM audit_log WHERE seq <= 3", [])
+        .unwrap();
+    assert_eq!(verify(&conn).unwrap(), Verification::Broken { seq: 4 });
+}
+
+#[test]
+fn rows_deleted_past_a_real_prune_break_the_chain() {
+    let mut conn = test_conn();
+    for n in 1..=6 {
+        write(&mut conn, &simple(n), n);
+    }
+    assert_eq!(prune(&conn, 3, 100).unwrap(), 2);
+    assert_eq!(verify(&conn).unwrap(), Verification::Intact { events: 5 });
+    // Removing the row after the cut leaves the checkpoint pointing nowhere.
+    conn.execute("DELETE FROM audit_log WHERE seq = 3", [])
+        .unwrap();
+    assert_eq!(verify(&conn).unwrap(), Verification::Broken { seq: 4 });
+}
+
+#[test]
+fn a_forged_checkpoint_does_not_anchor() {
+    let mut conn = test_conn();
+    for n in 1..=4 {
+        write(&mut conn, &simple(n), n);
+    }
+    conn.execute("DELETE FROM audit_log WHERE seq = 1", [])
+        .unwrap();
+    // A checkpoint with the wrong hash, appended properly to the chain.
+    let event = AuditEvent::new(AuditActor::system(), audit::server::AUDIT_PRUNED)
+        .detail("through_seq", 1)
+        .detail("through_hash", hex(&[7; 32]))
+        .detail("count", 1);
+    write(&mut conn, &event, 10);
+    assert_eq!(verify(&conn).unwrap(), Verification::Broken { seq: 2 });
+}
+
+#[test]
+fn an_unreadable_row_is_broken_not_an_error() {
+    let mut conn = test_conn();
+    for n in 1..=3 {
+        write(&mut conn, &simple(n), n);
+    }
+    conn.execute("UPDATE audit_log SET hash = x'00' WHERE seq = 2", [])
+        .unwrap();
+    assert_eq!(verify(&conn).unwrap(), Verification::Broken { seq: 2 });
+}
+
+/// 12,001 rows at time 1, then one at 50.
+fn many_old_rows(conn: &mut Connection) {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    for n in 1..=12_001 {
+        append(&tx, &simple(n), 1).unwrap();
+    }
+    tx.commit().unwrap();
+    write(conn, &simple(0), 50);
+}
+
+#[test]
+fn an_interrupted_prune_is_recorded_verifies_and_is_finished_later() {
+    let mut conn = test_conn();
+    many_old_rows(&mut conn);
+    // The checkpoint lands with the first batch, before any later one.
+    assert_eq!(prune_batches(&conn, 10, 100, 1).unwrap(), 5_000);
+    let pruned = query(
+        &conn,
+        &AuditFilter {
+            event_prefix: Some("audit.pruned".into()),
+            ..Default::default()
+        },
+        None,
+        10,
+    )
+    .unwrap();
+    assert_eq!(pruned.len(), 1);
+    let details: serde_json::Value = serde_json::from_str(&pruned[0].details).unwrap();
+    assert_eq!(details["through_seq"], 12_001);
+    assert_eq!(details["count"], 12_001);
+    assert_eq!(
+        verify(&conn).unwrap(),
+        Verification::Intact { events: 7_003 }
+    );
+    // The next prune, with nothing newer to cut, finishes the old cut and
+    // writes no second checkpoint.
+    assert_eq!(prune(&conn, 10, 200).unwrap(), 7_001);
+    assert_eq!(max_seq(&conn).unwrap(), 12_003);
+    assert_eq!(verify(&conn).unwrap(), Verification::Intact { events: 2 });
+}
+
+#[test]
+fn a_tampered_row_inside_an_unfinished_prune_is_caught() {
+    let mut conn = test_conn();
+    many_old_rows(&mut conn);
+    prune_batches(&conn, 10, 100, 1).unwrap();
+    conn.execute("UPDATE audit_log SET details = '{}' WHERE seq = 6000", [])
+        .unwrap();
+    assert_eq!(verify(&conn).unwrap(), Verification::Broken { seq: 6_000 });
+}
+
+#[test]
+fn a_second_prune_during_an_unfinished_one_keeps_the_chain_anchored() {
+    let mut conn = test_conn();
+    many_old_rows(&mut conn);
+    prune_batches(&conn, 10, 100, 1).unwrap();
+    // A second prune with a later cut-off (the row at 50 and the first
+    // checkpoint at 100 now count as old) cuts further and records it.
+    write(&mut conn, &simple(0), 500);
+    let deleted = prune(&conn, 300, 600).unwrap();
+    assert_eq!(deleted, 7_003);
+    assert_eq!(verify(&conn).unwrap(), Verification::Intact { events: 2 });
+    // A second prune with an earlier cut-off than the unfinished one still
+    // finishes the earlier cut.
+    let mut conn = test_conn();
+    many_old_rows(&mut conn);
+    prune_batches(&conn, 10, 100, 1).unwrap();
+    assert_eq!(prune(&conn, 0, 200).unwrap(), 7_001);
+    assert_eq!(verify(&conn).unwrap(), Verification::Intact { events: 2 });
+}

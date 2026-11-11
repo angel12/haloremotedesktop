@@ -223,3 +223,96 @@ async fn throttle_summaries_become_signin_throttled_events() {
         0
     );
 }
+
+/// Waits up to 3 s for `out` to hold at least `n` lines.
+async fn wait_lines(out: &Captured, n: usize) -> Vec<serde_json::Value> {
+    let mut lines = Vec::new();
+    for _ in 0..150 {
+        lines = out.lines();
+        if lines.len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    lines
+}
+
+#[tokio::test]
+async fn the_tailer_prints_this_boots_server_migrated() {
+    use halo_server::db::{open_connection, MIGRATIONS};
+    use halo_server::state::ServerParts;
+    use halo_server::{AppState, Config, DataDir, Db, ManualClock};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = DataDir(dir.path().to_path_buf());
+    {
+        let conn = open_connection(&data_dir.db_path()).unwrap();
+        for sql in &MIGRATIONS[..6] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 6).unwrap();
+    }
+    let db = Db::open(&data_dir.db_path()).unwrap();
+    assert_eq!(db.migrated_audit_seq(), Some(1));
+    let state = AppState::new(ServerParts {
+        db,
+        config: Config::parse("").unwrap(),
+        data_dir,
+        clock: Arc::new(ManualClock::new(1_700_000_000)),
+        password_params: halo_server_auth::PasswordParams::INSECURE_FOR_TESTS,
+        ping_interval: halo_server::api::stream::PING_INTERVAL,
+        min_staged_bytes: halo_server::store::MIN_STAGED_BYTES,
+    })
+    .unwrap();
+    let out = Captured::default();
+    let tailer = Tailer::spawn(&state, Box::new(out.clone())).await.unwrap();
+    halo_server::serve::record_start(&state).await.unwrap();
+    let lines = wait_lines(&out, 2).await;
+    let events: Vec<_> = lines
+        .iter()
+        .map(|l| l["halo_audit"]["event"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(events, ["server.migrated", "server.started"]);
+    tailer.abort();
+}
+
+/// A writer that fails its first `failures` writes.
+struct Flaky {
+    failures: usize,
+    inner: Captured,
+}
+
+impl Write for Flaky {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.failures > 0 {
+            self.failures -= 1;
+            return Err(std::io::Error::other("stdout closed"));
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_tailer_keeps_going_after_write_errors() {
+    let server = TestServer::start().await;
+    let out = Captured::default();
+    let flaky = Flaky {
+        failures: 2,
+        inner: out.clone(),
+    };
+    let tailer = Tailer::spawn(&server.state, Box::new(flaky)).await.unwrap();
+    for _ in 0..3 {
+        audit::record(
+            &server.state,
+            AuditEvent::new(AuditActor::system(), audit::server::BACKUP_MADE),
+        )
+        .await
+        .unwrap();
+    }
+    let lines = wait_lines(&out, 1).await;
+    assert_eq!(lines.len(), 1, "two lost to errors, the third written");
+    tailer.abort();
+}

@@ -256,22 +256,101 @@ pub enum Verification {
     Empty,
 }
 
-/// Recomputes the chain oldest first (spec §6.4). The lowest remaining row's
-/// `prev_hash` is trusted (pruning removes a prefix); every row's hash is
-/// recomputed, and every later row's `prev_hash` must be the hash before it.
+/// A prune's cut: the last deleted `seq` and its hash.
+type Checkpoint = (i64, [u8; 32]);
+
+/// Where the newest `audit.pruned` row says the chain was cut: the last
+/// deleted `seq` and its hash. `None` when nothing was ever pruned;
+/// `Some(None)` when that row's details don't parse.
+fn latest_checkpoint(conn: &Connection) -> Result<Option<Option<Checkpoint>>, StoreError> {
+    let details: Option<String> = conn
+        .query_row(
+            "SELECT details FROM audit_log WHERE event = ?1 ORDER BY seq DESC LIMIT 1",
+            [audit::server::AUDIT_PRUNED],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(details.map(|details| parse_checkpoint(&details)))
+}
+
+fn parse_checkpoint(details: &str) -> Option<Checkpoint> {
+    let value: serde_json::Value = serde_json::from_str(details).ok()?;
+    let seq = value.get("through_seq")?.as_i64()?;
+    let hash = value.get("through_hash")?.as_str()?;
+    let mut bytes = [0u8; 32];
+    if hash.len() != 64 || !hash.is_ascii() {
+        return None;
+    }
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hash.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some((seq, bytes))
+}
+
+/// Recomputes the chain oldest first (spec §6.4).
+///
+/// The lowest row is anchored: it is `seq` 1 with a zero `prev_hash`, or
+/// the newest `audit.pruned` row says the chain was cut just below it
+/// (`through_seq` = its `seq` − 1, `through_hash` = its `prev_hash`). While a
+/// prune is unfinished (rows at or below `through_seq` remain), the row at
+/// `through_seq` must instead have `through_hash` as its hash. Anything else
+/// is [`Verification::Broken`] at the lowest row: rows were removed from the
+/// start. Every row's hash is recomputed, and every later row's `prev_hash`
+/// must be the hash before it. A row that can't be read is broken too.
 pub fn verify(conn: &Connection) -> Result<Verification, StoreError> {
+    let checkpoint = latest_checkpoint(conn)?;
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM audit_log ORDER BY seq"))?;
     let mut rows = stmt.query([])?;
     let mut previous: Option<[u8; 32]> = None;
+    // An unfinished prune's cut, still to be met while walking.
+    let mut pending: Option<(i64, [u8; 32], i64)> = None;
     let mut events = 0u64;
     while let Some(row) = rows.next()? {
-        let row = row_from(row)?;
-        let linked = previous.is_none_or(|hash| hash == row.prev_hash);
-        if !linked || row_hash(&row.prev_hash, &row) != row.hash {
+        let seq: i64 = row.get(0)?;
+        let Ok(row) = row_from(row) else {
+            return Ok(Verification::Broken { seq });
+        };
+        match previous {
+            None => {
+                let anchored = if row.seq == 1 && row.prev_hash == [0; 32] {
+                    true
+                } else {
+                    match checkpoint {
+                        Some(Some((through, hash))) if through == row.seq - 1 => {
+                            hash == row.prev_hash
+                        }
+                        Some(Some((through, hash))) if through >= row.seq => {
+                            pending = Some((through, hash, row.seq));
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if !anchored {
+                    return Ok(Verification::Broken { seq: row.seq });
+                }
+            }
+            Some(hash) if hash != row.prev_hash => {
+                return Ok(Verification::Broken { seq: row.seq });
+            }
+            Some(_) => {}
+        }
+        if row_hash(&row.prev_hash, &row) != row.hash {
             return Ok(Verification::Broken { seq: row.seq });
+        }
+        if let Some((through, hash, lowest)) = pending {
+            if row.seq == through {
+                if row.hash != hash {
+                    return Ok(Verification::Broken { seq: lowest });
+                }
+                pending = None;
+            }
         }
         previous = Some(row.hash);
         events += 1;
+    }
+    if let Some((_, _, lowest)) = pending {
+        return Ok(Verification::Broken { seq: lowest });
     }
     Ok(if events == 0 {
         Verification::Empty
@@ -280,28 +359,41 @@ pub fn verify(conn: &Connection) -> Result<Verification, StoreError> {
     })
 }
 
-/// Deletes events older than `before_time` and returns how many went; if any
-/// did, appends `audit.pruned` (`{ through_seq, through_hash, count }`, actor
-/// `system`) at `now`. The lowest remaining row's `prev_hash` is then
-/// `through_hash`.
+/// Deletes events older than `before_time` and returns how many went.
 ///
 /// Only a prefix of the chain goes: rows up to (not including) the first
-/// one at or after `before_time`, and never the newest row. Each batch of
-/// [`PRUNE_BATCH`] rows is its own Immediate transaction (the last one also
-/// appends the event), so call this with no transaction open on `conn`.
+/// one at or after `before_time`, and never the newest row. The cut is
+/// decided first, and its checkpoint, `audit.pruned` (`{ through_seq,
+/// through_hash, count }`, actor `system`, at `now`), is appended in the
+/// first batch's transaction, so a failure part-way leaves a recorded cut
+/// that [`verify`] accepts and the next prune finishes. Each batch of
+/// [`PRUNE_BATCH`] rows is its own Immediate transaction, so call this with
+/// no transaction open on `conn`. No new cut and nothing left of an earlier
+/// one: nothing is deleted and no event written.
 pub fn prune(conn: &Connection, before_time: i64, now: i64) -> Result<u64, StoreError> {
-    let mut through: Option<(i64, [u8; 32])> = None;
+    prune_batches(conn, before_time, now, usize::MAX)
+}
+
+/// [`prune`], stopping after `max_batches` transactions (tests use this to
+/// leave a prune unfinished).
+fn prune_batches(
+    conn: &Connection,
+    before_time: i64,
+    now: i64,
+    max_batches: usize,
+) -> Result<u64, StoreError> {
+    let mut through: Option<i64> = None;
     let mut count = 0u64;
-    loop {
+    for _ in 0..max_batches {
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let (through_seq, through_hash) = match through {
-            Some(found) => found,
+        let through_seq = match through {
+            Some(seq) => seq,
             None => {
-                let Some(found) = prune_point(&tx, before_time)? else {
+                let Some(seq) = start_prune(&tx, before_time, now)? else {
                     return Ok(0);
                 };
-                through = Some(found);
-                found
+                through = Some(seq);
+                seq
             }
         };
         let deleted = tx.execute(
@@ -309,25 +401,50 @@ pub fn prune(conn: &Connection, before_time: i64, now: i64) -> Result<u64, Store
                (SELECT seq FROM audit_log WHERE seq <= ?1 ORDER BY seq LIMIT ?2)",
             params![through_seq, PRUNE_BATCH],
         )?;
-        count += deleted as u64;
+        count += u64::try_from(deleted).unwrap_or(u64::MAX);
         let more: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM audit_log WHERE seq <= ?1)",
             [through_seq],
             |row| row.get(0),
         )?;
-        if !more {
-            if count > 0 {
-                let event = AuditEvent::new(AuditActor::system(), audit::server::AUDIT_PRUNED)
-                    .detail("through_seq", through_seq)
-                    .detail("through_hash", hex(&through_hash))
-                    .detail("count", count);
-                append(&tx, &event, now)?;
-            }
-            tx.commit()?;
-            return Ok(count);
-        }
         tx.commit()?;
+        if !more {
+            break;
+        }
     }
+    Ok(count)
+}
+
+/// Decides how far a prune deletes, inside its first transaction: a new cut
+/// past the newest checkpoint is recorded with `audit.pruned`; otherwise an
+/// unfinished earlier cut (rows at or below it remain) is resumed with no new
+/// event. `None`: nothing to delete.
+fn start_prune(conn: &Connection, before_time: i64, now: i64) -> Result<Option<i64>, StoreError> {
+    let earlier = latest_checkpoint(conn)?.flatten().map(|(seq, _)| seq);
+    if let Some((cut, cut_hash)) = prune_point(conn, before_time)? {
+        if earlier.is_none_or(|earlier| cut > earlier) {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE seq <= ?1",
+                [cut],
+                |row| row.get(0),
+            )?;
+            let event = AuditEvent::new(AuditActor::system(), audit::server::AUDIT_PRUNED)
+                .detail("through_seq", cut)
+                .detail("through_hash", hex(&cut_hash))
+                .detail("count", count);
+            append(conn, &event, now)?;
+            return Ok(Some(cut));
+        }
+    }
+    let Some(earlier) = earlier else {
+        return Ok(None);
+    };
+    let unfinished: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE seq <= ?1)",
+        [earlier],
+        |row| row.get(0),
+    )?;
+    Ok(unfinished.then_some(earlier))
 }
 
 /// The last row [`prune`] may delete, and its hash: the row before the first
