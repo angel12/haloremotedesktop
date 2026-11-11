@@ -38,6 +38,18 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
     func setCredentialSharing(credentialId: String, userIds: [String]) throws {
         try record("share \(credentialId) \(userIds)")
     }
+    var groupRules: [GroupRuleInfo] = []
+    var groups: [DirectoryGroupInfo] = []
+    func rules() throws -> [GroupRuleInfo] { try record("rules"); return groupRules }
+    func searchGroups(query: String) throws -> [DirectoryGroupInfo] {
+        try record("searchGroups \(query)")
+        return groups.filter { $0.name.hasPrefix(query) }
+    }
+    func addRule(groupDn: String, groupName: String, role: MemberRole, scope: CredentialScope) throws -> String {
+        try record("addRule \(groupName) \(role) \(scope)")
+        return "rule-1"
+    }
+    func removeRule(ruleId: String) throws { try record("removeRule \(ruleId)") }
     var qrMatches = true
     func verifyQr(payload: String) throws -> Bool {
         try record("verifyQr \(payload)")
@@ -52,7 +64,7 @@ final class MembersModelTests: XCTestCase {
     private func member(_ name: String, role: MemberRole = .viewer, scope: CredentialScope = .none,
                         trust: KeyTrust = .new, me: Bool = false, departed: Bool = false) -> MemberInfo {
         MemberInfo(userId: "id-\(name)", username: name, role: role, scope: scope, trust: trust,
-                   fingerprint: fp, isMe: me, departed: departed)
+                   fingerprint: fp, isMe: me, departed: departed, viaGroups: [])
     }
 
     func testScopeSummaryText() {

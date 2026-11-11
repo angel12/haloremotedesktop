@@ -42,6 +42,15 @@ extension HaloError {
     }
 }
 
+/// A sign-in or enrolment failure for the sheet: a directory that can't be reached names the
+/// server and offers another try; the credentials weren't rejected.
+func signInMessage(_ error: Error, host: String) -> String {
+    if let halo = error as? HaloError, halo.kind == .directoryUnavailable {
+        return "\(host) can't reach its directory. Try again later."
+    }
+    return presentableMessage(error)
+}
+
 /// A user-presentable message for any error thrown while talking to the core or Keychain.
 func presentableMessage(_ error: Error) -> String {
     if let halo = error as? HaloError {

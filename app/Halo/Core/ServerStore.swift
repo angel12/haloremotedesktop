@@ -13,6 +13,7 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     /// Guards `saving`.
     private let lock = NSLock()
     private var saving = true
+    private var progressSequence: UInt64 = 0
     private let onStatus: @Sendable () -> Void
     private let onVaultStatus: @Sendable (String) -> Void
     private let onVaultGone: @Sendable (String) -> Void
@@ -21,6 +22,10 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     private let onTrustProblem: @Sendable (String, TrustProblem) -> Void
     private let onForbidden: @Sendable (String, String) -> Void
     private let onAdminRemoved: @Sendable (String, [String]) -> Void
+    private let onGroupRulesRemoved: @Sendable (String, [String]) -> Void
+    private let onGroupGrantsProgress: @Sendable (String, UInt32, UInt64) -> Void
+    private let onGroupGrantRefused: @Sendable (String, String, String) -> Void
+    private let onLeftGroups: @Sendable (String, [String]) -> Void
 
     init(keyStore: VaultKeyStore, onStatus: @escaping @Sendable () -> Void,
          onVaultStatus: @escaping @Sendable (String) -> Void, onVaultGone: @escaping @Sendable (String) -> Void,
@@ -28,7 +33,11 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
          onRotation: @escaping @Sendable (String, UInt32, UInt32) -> Void = { _, _, _ in },
          onTrustProblem: @escaping @Sendable (String, TrustProblem) -> Void = { _, _ in },
          onForbidden: @escaping @Sendable (String, String) -> Void = { _, _ in },
-         onAdminRemoved: @escaping @Sendable (String, [String]) -> Void = { _, _ in }) {
+         onAdminRemoved: @escaping @Sendable (String, [String]) -> Void = { _, _ in },
+         onGroupRulesRemoved: @escaping @Sendable (String, [String]) -> Void = { _, _ in },
+         onGroupGrantsProgress: @escaping @Sendable (String, UInt32, UInt64) -> Void = { _, _, _ in },
+         onGroupGrantRefused: @escaping @Sendable (String, String, String) -> Void = { _, _, _ in },
+         onLeftGroups: @escaping @Sendable (String, [String]) -> Void = { _, _ in }) {
         self.keyStore = keyStore
         self.onStatus = onStatus
         self.onVaultStatus = onVaultStatus
@@ -38,6 +47,10 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
         self.onTrustProblem = onTrustProblem
         self.onForbidden = onForbidden
         self.onAdminRemoved = onAdminRemoved
+        self.onGroupRulesRemoved = onGroupRulesRemoved
+        self.onGroupGrantsProgress = onGroupGrantsProgress
+        self.onGroupGrantRefused = onGroupGrantRefused
+        self.onLeftGroups = onLeftGroups
     }
 
     /// True only once stored: Rust keeps the new token unused until then and asks again.
@@ -64,6 +77,19 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     func vaultTrustProblem(entryId: String, problem: TrustProblem) { onTrustProblem(entryId, problem) }
     func recordForbidden(entryId: String, recordId: String) { onForbidden(entryId, recordId) }
     func membersRemovedByAdmin(entryId: String, usernames: [String]) { onAdminRemoved(entryId, usernames) }
+    func groupRulesRemovedByAdmin(entryId: String, groupNames: [String]) { onGroupRulesRemoved(entryId, groupNames) }
+    func groupGrantsProgress(entryId: String, adding: UInt32) {
+        // Numbered here, on the callback thread, before the hop to the main actor.
+        let sequence = lock.withLock { () -> UInt64 in
+            progressSequence += 1
+            return progressSequence
+        }
+        onGroupGrantsProgress(entryId, adding, sequence)
+    }
+    func groupGrantRefused(entryId: String, username: String, reason: String) {
+        onGroupGrantRefused(entryId, username, reason)
+    }
+    func membersLeftGroups(entryId: String, usernames: [String]) { onLeftGroups(entryId, usernames) }
 }
 
 /// One server account (one per server): its sign-in state, its sync status and its
@@ -101,6 +127,12 @@ final class ServerStore: Identifiable {
     @ObservationIgnored var onRecordForbidden: ((String) -> Void)?
     /// This device signed the removal of members a server administrator cut off (usernames).
     @ObservationIgnored var onMembersRemovedByAdmin: ((String, [String]) -> Void)?
+    /// Directory groups (slice 4): rules an administrator deleted (group names), people still to
+    /// add, a refused grant (username, reason), members the directory cut off (usernames).
+    @ObservationIgnored var onGroupRulesRemovedByAdmin: ((String, [String]) -> Void)?
+    @ObservationIgnored var onGroupGrantsProgress: ((String, UInt32, UInt64) -> Void)?
+    @ObservationIgnored var onGroupGrantRefused: ((String, String, String) -> Void)?
+    @ObservationIgnored var onMembersLeftGroups: ((String, [String]) -> Void)?
 
     /// Sets the listener first, as `resume` and token rotation need it.
     init(account: ServerAccount, keyStore: VaultKeyStore, passphrases: PassphraseSchedule) {
@@ -126,6 +158,18 @@ final class ServerStore: Identifiable {
             onForbidden: { [weak self] entry, _ in Task { @MainActor in self?.onRecordForbidden?(entry) } },
             onAdminRemoved: { [weak self] entry, names in
                 Task { @MainActor in self?.onMembersRemovedByAdmin?(entry, names) }
+            },
+            onGroupRulesRemoved: { [weak self] entry, names in
+                Task { @MainActor in self?.onGroupRulesRemovedByAdmin?(entry, names) }
+            },
+            onGroupGrantsProgress: { [weak self] entry, adding, sequence in
+                Task { @MainActor in self?.onGroupGrantsProgress?(entry, adding, sequence) }
+            },
+            onGroupGrantRefused: { [weak self] entry, username, reason in
+                Task { @MainActor in self?.onGroupGrantRefused?(entry, username, reason) }
+            },
+            onLeftGroups: { [weak self] entry, names in
+                Task { @MainActor in self?.onMembersLeftGroups?(entry, names) }
             }
         )
         self.bridge = bridge

@@ -104,6 +104,14 @@ final class VaultStore: Identifiable {
     /// Members a server administrator cut off whose removal this device signed (§5.4), until
     /// dismissed: "<name> was removed by the server administrator".
     private(set) var adminRemovals: [String] = []
+    /// People still to add from directory groups (`groupGrantsProgress`); 0 once the pass is done.
+    private(set) var groupGrantsAdding: UInt32 = 0
+    @ObservationIgnored private var lastGrantSequence: UInt64 = 0
+    /// The most notices kept; the oldest are dropped.
+    static let groupNoticeLimit = 10
+    /// Dismissible directory-group notices (refused grants, departures, rules removed by an
+    /// administrator), oldest first; an identical notice is kept once.
+    private(set) var groupNotices: [SharedVaultNotice] = []
 
     /// Nil when the database couldn't be opened (`phase` is `.failed`).
     @ObservationIgnored private(set) var core: HaloCore?
@@ -175,6 +183,8 @@ final class VaultStore: Identifiable {
         // Before `phase` changes, so the library made for it already knows its role.
         access = next == .unlocked ? core.access() : nil
         if next != .unlocked {
+            // A locked or signed-out vault runs no pass: the banner must not outlive it.
+            groupGrantsAdding = 0
             rotation = nil
             rotationDue = false
         }
@@ -246,11 +256,53 @@ final class VaultStore: Identifiable {
         }
     }
 
-    /// Dismisses a banner the person may dismiss (a refused edit, a removal by the administrator).
+    /// `groupGrantsProgress`: people still to add from directory groups; 0 clears the banner.
+    /// `sequence` is assigned by the bridge in callback order: an update older than the last
+    /// applied one (callbacks hop to the main actor out of order) is ignored.
+    func groupGrantsProgress(adding: UInt32, sequence: UInt64? = nil) {
+        if let sequence {
+            guard sequence > lastGrantSequence else { return }
+            lastGrantSequence = sequence
+        }
+        groupGrantsAdding = adding
+    }
+
+    /// The vault synced after a pass (level-triggered): the banner can't stay up.
+    func clearGroupGrantsProgress() { groupGrantsAdding = 0 }
+
+    /// `groupGrantRefused`: a pending grant this device wouldn't sign (username "" for the
+    /// "...and n more" summary).
+    func groupGrantRefused(username: String, reason: String) {
+        addGroupNotice(.grantRefused(username: username, reason: reason))
+    }
+
+    /// `membersLeftGroups`: the rotation removed members the directory cut off. One notice per call.
+    func membersLeftGroups(_ usernames: [String]) {
+        guard !usernames.isEmpty else { return }
+        addGroupNotice(.leftGroups(usernames: usernames))
+    }
+
+    /// `groupRulesRemovedByAdmin`: this device signed the removal of rules an administrator deleted.
+    func groupRulesRemovedByAdmin(_ groupNames: [String]) {
+        guard !groupNames.isEmpty else { return }
+        addGroupNotice(.rulesRemovedByAdmin(groupNames: groupNames))
+    }
+
+    private func addGroupNotice(_ notice: SharedVaultNotice) {
+        guard !groupNotices.contains(notice) else { return }
+        groupNotices.append(notice)
+        if groupNotices.count > Self.groupNoticeLimit {
+            groupNotices.removeFirst(groupNotices.count - Self.groupNoticeLimit)
+        }
+    }
+
+    /// Dismisses a banner the person may dismiss (a refused edit, a removal by the administrator,
+    /// a directory-group notice).
     func dismiss(_ notice: SharedVaultNotice) {
         switch notice {
         case .noPermission: permissionNotice = false
         case .removedByAdmin(let username): adminRemovals.removeAll { $0 == username }
+        case .grantRefused, .leftGroups, .rulesRemovedByAdmin: groupNotices.removeAll { $0 == notice }
         default: break
         }
     }
@@ -263,6 +315,8 @@ final class VaultStore: Identifiable {
         if let trustProblem { notices.append(.trust(trustProblem, vault: name)) }
         if permissionNotice { notices.append(.noPermission) }
         notices += adminRemovals.map { .removedByAdmin(username: $0) }
+        if groupGrantsAdding > 0 { notices.append(.addingFromGroups(count: groupGrantsAdding)) }
+        notices += groupNotices
         return notices
     }
 
@@ -523,6 +577,14 @@ enum SharedVaultNotice: Equatable {
     case noPermission
     /// A Manager's device signed the removal of a member a server administrator cut off.
     case removedByAdmin(username: String)
+    /// A Manager's device is adding people the vault's group rules admit (quiet, not dismissible).
+    case addingFromGroups(count: UInt32)
+    /// A pending group grant this device refused; the username is empty for the "...and n more" line.
+    case grantRefused(username: String, reason: String)
+    /// Members the directory cut off, removed by this device's rotation.
+    case leftGroups(usernames: [String])
+    /// Rules the server's administrator deleted; this device signed their removal.
+    case rulesRemovedByAdmin(groupNames: [String])
 
     var title: String {
         switch self {
@@ -531,6 +593,12 @@ enum SharedVaultNotice: Equatable {
         case .trust(let problem, let vault): SharedVaultWording.message(for: problem, vault: vault).title
         case .noPermission: "You no longer have permission to edit this"
         case .removedByAdmin(let username): "\(username) was removed by the server administrator"
+        case .addingFromGroups(let count): "Adding \(count) \(count == 1 ? "member" : "members") from groups…"
+        case .grantRefused(let username, let reason): username.isEmpty ? reason : "\(username): \(reason)"
+        case .leftGroups(let usernames):
+            "\(usernames.joined(separator: ", ")) no longer \(usernames.count == 1 ? "has" : "have") access through their groups."
+        case .rulesRemovedByAdmin(let groupNames):
+            "An administrator removed the group rules for \(groupNames.joined(separator: ", "))."
         }
     }
 
@@ -543,6 +611,7 @@ enum SharedVaultNotice: Equatable {
         case .noPermission: "Your change was undone. Ask a Manager if you need to edit here."
         case .removedByAdmin:
             "Halo signed the removal for this vault and changed its keys. Ask your server's admin if this is unexpected."
+        case .addingFromGroups, .grantRefused, .leftGroups, .rulesRemovedByAdmin: nil
         }
     }
 
@@ -555,7 +624,7 @@ enum SharedVaultNotice: Equatable {
     /// The person can dismiss it.
     var isDismissible: Bool {
         switch self {
-        case .noPermission, .removedByAdmin: true
+        case .noPermission, .removedByAdmin, .grantRefused, .leftGroups, .rulesRemovedByAdmin: true
         default: false
         }
     }
@@ -569,6 +638,10 @@ enum SharedVaultNotice: Equatable {
         case .trust(.keysMismatch, _): "trustKeysMismatch"
         case .noPermission: "noPermission"
         case .removedByAdmin(let username): "removedByAdmin-\(username)"
+        case .addingFromGroups: "addingFromGroups"
+        case .grantRefused(let username, let reason): "grantRefused-\(username)-\(reason)"
+        case .leftGroups(let usernames): "leftGroups-\(usernames.joined(separator: ","))"
+        case .rulesRemovedByAdmin(let groupNames): "rulesRemovedByAdmin-\(groupNames.joined(separator: ","))"
         }
     }
 }

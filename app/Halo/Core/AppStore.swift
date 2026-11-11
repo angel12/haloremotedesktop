@@ -704,7 +704,13 @@ final class AppStore {
         guard let registry else { throw Self.noRegistry }
         let request = ServerSignIn(url: url, username: username, password: password, totp: totp,
                                    deviceName: DeviceIdentity.name, platform: DeviceIdentity.platform)
-        let signedIn = try await Task.detached { try registry.signInToServer(request: request) }.value
+        let outcome = try await Task.detached { try registry.signInToServer(request: request) }.value
+        // Task 2 of plan L4 replaces this with the code and enrolment steps.
+        let signedIn: ServerSignedIn
+        switch outcome {
+        case .signedIn(let value): signedIn = value
+        case .totpRequired, .totpEnrolment: throw Self.signInStepUnsupported
+        }
         let accountId = signedIn.account.info().accountId
         do {
             try keyStore.save(key: Data(signedIn.refreshToken.utf8), account: VaultKeyAccount.refreshToken(accountId))
@@ -1025,6 +1031,11 @@ final class AppStore {
     private static let busyError = HaloError.Failed(
         kind: .unexpected, message: "Halo is busy. Try again in a moment.", retryable: true)
 
+    /// Temporary (plan L4 task 2 adds the steps): sign-in needs an authenticator code or setup.
+    private static let signInStepUnsupported = HaloError.Failed(
+        kind: .signInFailed, message: "This account needs a two-factor step that this version of Halo can't show yet.",
+        retryable: false)
+
     private static let noRegistry = HaloError.Failed(
         kind: .unexpected, message: "Halo couldn't open its list of vaults.", retryable: false)
 
@@ -1045,9 +1056,11 @@ final class AppStore {
         // again and calls back, so the notice returns until the copy is removed.
         server.onVaultGone = { [weak self] entry in self?.vault(entry)?.gone = true }
         // An attached vault's name arrives with its first pull.
-        server.onVaultStatusChange = { [weak self] entry in
-            guard let self, let vault = self.vault(entry) else { return }
+        server.onVaultStatusChange = { [weak self, weak server] entry in
+            guard let self, let server, let vault = self.vault(entry) else { return }
             self.adoptName(of: vault)
+            // A pass is over once the vault synced: never leave "Adding…" up.
+            if server.vaultStatuses[entry] == .synced { vault.clearGroupGrantsProgress() }
         }
         server.onMembersChanged = { [weak self, weak server] entry in
             guard let self, let server, let vault = self.vault(entry) else { return }
@@ -1062,7 +1075,31 @@ final class AppStore {
         server.onMembersRemovedByAdmin = { [weak self] entry, names in
             self?.vault(entry)?.membersRemovedByAdmin(names)
         }
+        server.onGroupRulesRemovedByAdmin = { [weak self] entry, names in
+            self?.vault(entry)?.groupRulesRemovedByAdmin(names)
+        }
+        server.onGroupGrantsProgress = { [weak self] entry, adding, sequence in
+            self?.vault(entry)?.groupGrantsProgress(adding: adding, sequence: sequence)
+        }
+        server.onGroupGrantRefused = { [weak self, weak server] entry, username, reason in
+            guard let self, let server, let vault = self.vault(entry) else { return }
+            Task {
+                await self.noteGroupGrantRefused(vault, username: username, reason: reason) {
+                    await server.membersInfo(entryId: vault.id)
+                }
+            }
+        }
+        server.onMembersLeftGroups = { [weak self] entry, names in
+            self?.vault(entry)?.membersLeftGroups(names)
+        }
         return server
+    }
+
+    /// A refused group grant: the notice, then the member list is read again.
+    func noteGroupGrantRefused(_ vault: VaultStore, username: String, reason: String,
+                               fetch: @escaping () async -> MembersInfo?) async {
+        vault.groupGrantRefused(username: username, reason: reason)
+        await refreshMembers(of: vault, fetch: fetch)
     }
 
     /// Reads a shared vault's member list and updates its role, rotation state and notices.

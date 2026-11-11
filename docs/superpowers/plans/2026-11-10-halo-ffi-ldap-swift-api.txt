@@ -88,8 +88,10 @@
 #   the removal; members the rule admitted stay until the server finds they match no live rule, then the normal
 #   departure (below) applies.
 # - MemberInfo.viaGroups: the names of the groups whose rules keep this membership; EMPTY means added by hand.
-#   A member can have both; a member with viaGroups is rule-managed: editing them by hand is refused, and their
-#   access follows the groups. Show "via halo-ops, halo-users".
+#   A member can have both; a member with viaGroups is rule-managed: their access follows the groups until someone
+#   edits them by hand. Editing a rule-managed member by hand IS allowed (R17): it makes them a manual member, and
+#   the rules stop managing them. Warn first ("Editing by hand stops their groups from managing them"). Show
+#   "via halo-ops, halo-users".
 # Fulfilment of pending grants (R15): what Halo does by itself
 # - A directory user a rule admits has no keys sealed to them until a Manager's app signs the add (or a change when
 #   their result moved). The server only lists them. A Manager's DEVICE does it, automatically, with the vault unlocked:

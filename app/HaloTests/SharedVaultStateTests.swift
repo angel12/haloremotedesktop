@@ -52,6 +52,134 @@ final class SharedVaultStateTests: XCTestCase {
         wait(for: [members, rotation, trust, forbidden, adminRemoved], timeout: 5)
     }
 
+    func testTheBridgeForwardsTheFourGroupCallbacks() {
+        let rules = expectation(description: "rules")
+        let progress = expectation(description: "progress")
+        let refused = expectation(description: "refused")
+        let left = expectation(description: "left")
+        let bridge = ServerBridge(
+            keyStore: EphemeralKeyStore(), onStatus: {}, onVaultStatus: { _ in }, onVaultGone: { _ in },
+            onGroupRulesRemoved: { entry, names in
+                XCTAssertEqual([entry] + names, ["e1", "ops", "dev"])
+                rules.fulfill()
+            },
+            onGroupGrantsProgress: { entry, adding, sequence in
+                XCTAssertEqual([entry, "\(adding)", "\(sequence)"], ["e1", "3", "1"])
+                progress.fulfill()
+            },
+            onGroupGrantRefused: { entry, username, reason in
+                XCTAssertEqual([entry, username, reason], ["e1", "dana", "No."])
+                refused.fulfill()
+            },
+            onLeftGroups: { entry, names in
+                XCTAssertEqual([entry] + names, ["e1", "a", "b"])
+                left.fulfill()
+            })
+        bridge.groupRulesRemovedByAdmin(entryId: "e1", groupNames: ["ops", "dev"])
+        bridge.groupGrantsProgress(entryId: "e1", adding: 3)
+        bridge.groupGrantRefused(entryId: "e1", username: "dana", reason: "No.")
+        bridge.membersLeftGroups(entryId: "e1", usernames: ["a", "b"])
+        wait(for: [rules, progress, refused, left], timeout: 5)
+    }
+
+    // MARK: Directory group notices
+
+    func testGroupGrantProgressShowsAQuietBannerAndZeroClearsIt() async throws {
+        let vault = try await localVault()
+        vault.groupGrantsProgress(adding: 3)
+        XCTAssertEqual(vault.sharedNotices, [.addingFromGroups(count: 3)])
+        XCTAssertEqual(vault.sharedNotices.first?.title, "Adding 3 members from groups…")
+        XCTAssertEqual(vault.sharedNotices.first?.isDismissible, false)
+        XCTAssertEqual(vault.sharedNotices.first?.isBlocking, false)
+        vault.groupGrantsProgress(adding: 1)
+        XCTAssertEqual(vault.sharedNotices.first?.title, "Adding 1 member from groups…")
+        vault.groupGrantsProgress(adding: 0)
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
+    func testLockingOrSigningOutClearsTheAddingBanner() async throws {
+        let vault = try await localVault()
+        vault.groupGrantsProgress(adding: 2)
+        vault.lock()
+        XCTAssertTrue(vault.sharedNotices.isEmpty, "an interrupted pass leaves no banner")
+    }
+
+    func testAnOlderProgressUpdateIsIgnored() async throws {
+        let vault = try await localVault()
+        vault.groupGrantsProgress(adding: 0, sequence: 5)
+        vault.groupGrantsProgress(adding: 3, sequence: 4)
+        XCTAssertTrue(vault.sharedNotices.isEmpty, "the late 3 arrived after the 0 that followed it")
+        vault.groupGrantsProgress(adding: 2, sequence: 6)
+        XCTAssertEqual(vault.sharedNotices, [.addingFromGroups(count: 2)])
+        vault.clearGroupGrantsProgress()
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
+    func testTheBridgeNumbersProgressCallsInOrder() {
+        let seen = Mutex()
+        let bridge = ServerBridge(
+            keyStore: EphemeralKeyStore(), onStatus: {}, onVaultStatus: { _ in }, onVaultGone: { _ in },
+            onGroupGrantsProgress: { _, _, sequence in seen.add(sequence) })
+        for n in 0..<3 { bridge.groupGrantsProgress(entryId: "e1", adding: UInt32(n)) }
+        XCTAssertEqual(seen.values, [1, 2, 3])
+    }
+
+    func testOnlyTheNewestGroupNoticesAreKept() async throws {
+        let vault = try await localVault()
+        for n in 0..<(VaultStore.groupNoticeLimit + 3) { vault.groupGrantRefused(username: "u\(n)", reason: "No.") }
+        XCTAssertEqual(vault.groupNotices.count, VaultStore.groupNoticeLimit)
+        XCTAssertEqual(vault.groupNotices.first?.title, "u3: No.")
+    }
+
+    func testARefusedGrantReloadsTheMembers() async throws {
+        let store = try await TestVault.unlockedStore()
+        let vault = try XCTUnwrap(store.vaults.first)
+        let fetched = Mutex()
+        await store.noteGroupGrantRefused(vault, username: "dana", reason: "No.") {
+            fetched.add(1)
+            return self.info(rotationDue: true)
+        }
+        XCTAssertEqual(fetched.values, [1])
+        XCTAssertTrue(vault.sharedNotices.map(\.title).contains("dana: No."))
+        XCTAssertTrue(vault.sharedNotices.contains(.rotationPending), "the refreshed list was applied")
+    }
+
+    func testARefusedGroupGrantIsADismissibleNoticeWithTheNameAndReason() async throws {
+        let vault = try await localVault()
+        vault.groupGrantRefused(username: "dana", reason: "That person's key changed.")
+        vault.groupGrantRefused(username: "dana", reason: "That person's key changed.")
+        vault.groupGrantRefused(username: "", reason: "...and 2 more group grants were refused.")
+        let notices = vault.sharedNotices
+        XCTAssertEqual(notices.map(\.title), ["dana: That person's key changed.",
+                                              "...and 2 more group grants were refused."])
+        XCTAssertTrue(notices.allSatisfy(\.isDismissible))
+        XCTAssertEqual(Set(notices.map(\.identifier)).count, 2)
+        vault.dismiss(notices[0])
+        XCTAssertEqual(vault.sharedNotices.map(\.title), ["...and 2 more group grants were refused."])
+    }
+
+    func testMembersWhoLeftTheirGroupsAreOneNoticePerCall() async throws {
+        let vault = try await localVault()
+        vault.membersLeftGroups(["ann", "bob"])
+        vault.membersLeftGroups(["cy"])
+        vault.membersLeftGroups([])
+        XCTAssertEqual(vault.sharedNotices.map(\.title), [
+            "ann, bob no longer have access through their groups.",
+            "cy no longer has access through their groups."])
+        vault.dismiss(vault.sharedNotices[0])
+        XCTAssertEqual(vault.sharedNotices.count, 1)
+    }
+
+    func testRulesRemovedByAnAdministratorAreANotice() async throws {
+        let vault = try await localVault()
+        vault.groupRulesRemovedByAdmin(["halo-ops", "halo-dev"])
+        let notice = try XCTUnwrap(vault.sharedNotices.first)
+        XCTAssertEqual(notice.title, "An administrator removed the group rules for halo-ops, halo-dev.")
+        XCTAssertTrue(notice.isDismissible)
+        vault.dismiss(notice)
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
     // MARK: Access
 
     func testAVaultWithoutARoleIsFullyEditable() async throws {
@@ -199,7 +327,7 @@ final class SharedVaultStateTests: XCTestCase {
 
     private func changedMember() -> MemberInfo {
         MemberInfo(userId: "u2", username: "bob", role: .viewer, scope: .none, trust: .keyChanged,
-                   fingerprint: FingerprintInfo(digits: "1", qrPayload: "p"), isMe: false, departed: false)
+                   fingerprint: FingerprintInfo(digits: "1", qrPayload: "p"), isMe: false, departed: false, viaGroups: [])
     }
 
     func testAKeyChangedBannerStaysWhileAMemberStillShowsIt() async throws {
@@ -329,4 +457,12 @@ final class SharedVaultStateTests: XCTestCase {
         }
         XCTAssertNil(err(.invalid).title)
     }
+}
+
+/// Collects values from any thread.
+private final class Mutex: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [UInt64] = []
+    func add(_ value: UInt64) { lock.withLock { items.append(value) } }
+    var values: [UInt64] { lock.withLock { items } }
 }

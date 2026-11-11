@@ -19,6 +19,8 @@ struct ServerStatusSummary: Equatable {
             self.init("Syncing", "arrow.triangle.2.circlepath", .working)
         case .offline(let host):
             self.init("Can't reach \(host)", "wifi.slash", .attention)
+        case .directoryUnavailable:
+            self.init("Can't reach the directory", "person.2.slash", .attention)
         case .signedOut:
             self.init("Signed out", "person.crop.circle.badge.xmark", .problem, needsSignIn: true)
         case .updateRequired:

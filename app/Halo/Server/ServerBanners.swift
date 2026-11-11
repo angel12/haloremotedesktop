@@ -87,7 +87,9 @@ struct SharedVaultNoticeRow: View {
         case .rotationPending: "clock.badge.exclamationmark"
         case .trust: "exclamationmark.shield"
         case .noPermission: "lock"
-        case .removedByAdmin: "person.crop.circle.badge.minus"
+        case .removedByAdmin, .leftGroups, .rulesRemovedByAdmin: "person.crop.circle.badge.minus"
+        case .addingFromGroups: "person.2"
+        case .grantRefused: "exclamationmark.circle"
         }
     }
 
@@ -96,7 +98,8 @@ struct SharedVaultNoticeRow: View {
         case .updatingKeys: .secondary
         case .rotationPending, .noPermission: .orange
         case .trust: .red
-        case .removedByAdmin: .secondary
+        case .removedByAdmin, .addingFromGroups, .leftGroups, .rulesRemovedByAdmin: .secondary
+        case .grantRefused: .orange
         }
     }
 }

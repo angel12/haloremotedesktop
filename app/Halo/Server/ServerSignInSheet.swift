@@ -266,7 +266,7 @@ struct ServerSignInForm: View {
                 onSignedIn(server, hasKeyPair)
             } catch {
                 code = ""
-                self.error = presentableMessage(error)
+                self.error = signInMessage(error, host: URL(string: address)?.host() ?? address)
             }
         }
     }
