@@ -365,7 +365,7 @@ In addition to slices 2–4:
 | Malicious server | Swapped escrow, forged `key_reset`, a recovery key without successor, a `recover` naming keys other than the approved ones, recovery material for a vault without a pending recover: each refused |
 | Web admin | Snapshots of Audit, Recovery and the user page badges; CSRF on every form; Approve only without a key; Reset keys' typed confirmation |
 | `test-halo-server` | `cy` (who has a key pair) is a confirmed Recovery admin; the server starts with a recovery key from a fixed test seed, whose break-glass code the test helpers know |
-| App UI tests | `bea` requests recovery, `cy` approves in their app (a second launch, as in slice 3's two-device tests), `bea` sees her vault again; Members ▸ History lists the `recover`; Account Activity shows the sign-in |
+| App UI tests | `bea` requests recovery, `cy` approves in their app (a second launch, as in slice 3's two-device tests), `bea` sees the vault again; Members ▸ History lists the `recover`; Account Activity shows the sign-in |
 | Manual | §12 |
 
 ## 11. Plans
