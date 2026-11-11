@@ -10,11 +10,12 @@ use std::collections::HashSet;
 use std::fmt;
 
 use halo_core_vault::{fingerprint, UserPublicKeys};
-use halo_server_api::{Role, Scope, SignOutReason};
+use halo_server_api::{AccountSource, Role, Scope, SignOutReason};
 use halo_server_auth::{
     check_password_strength, hash_token, invite_is_usable, new_token, verify_totp, AuthError,
     TotpSecret, INVITE_TTL_SECS,
 };
+use halo_server_ldap::Provisioning;
 use halo_vault_log as vlog;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
@@ -22,6 +23,12 @@ use uuid::Uuid;
 use crate::backup::{self, BackupInfo};
 use crate::store::{self, Device, ServerSettings, User, VaultStats};
 use crate::{AppState, StoreError};
+
+/// The most users "Add directory user" lists.
+pub const DIRECTORY_SEARCH_LIMIT: usize = 50;
+
+/// The longest username prefix a search uses (longer ones are cut).
+pub const DIRECTORY_SEARCH_PREFIX_MAX: usize = 64;
 
 /// `reset-admin` links last a day.
 pub const RESET_LINK_TTL_SECS: i64 = 24 * 3600;
@@ -58,6 +65,13 @@ pub enum AdminError {
     PasswordTooLong,
     #[error("a username is required")]
     UsernameRequired,
+    #[error("that user signs in with the directory; there is no authenticator to reset here")]
+    NotDirectoryUser,
+    /// Adding or looking up a directory user failed; the text says why.
+    #[error("{0}")]
+    Directory(String),
+    #[error("this user is an admin through the directory's admin group; remove them from that group to remove admin")]
+    DirectoryAdmin,
     #[error("password hashing failed")]
     Hash,
     #[error("backup failed: {0}")]
@@ -164,6 +178,35 @@ pub struct MemberDetail {
     /// administrator removed them, or their user was deleted); the rotation
     /// that completes it is pending.
     pub admin_removed: bool,
+    /// Names of the group rules that grant this member access (empty for a
+    /// manual member).
+    pub via_groups: Vec<String>,
+}
+
+/// A group rule as the vault page and the Group rules page show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleDetail {
+    pub rule_id: Uuid,
+    pub group_name: String,
+    /// The group's DN, normalised.
+    pub group_dn: String,
+    pub role: Role,
+    /// "All", "None" or "3 credentials".
+    pub scope: String,
+    /// A server admin deleted it; waiting for a Manager's app to sign the removal.
+    pub admin_removed: bool,
+    /// Enabled directory users in the group.
+    pub matching_users: u32,
+    /// Usernames of the members the rule grants access to (not departed).
+    pub via_members: Vec<String>,
+}
+
+/// A rule with its vault, for the Group rules page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleListing {
+    pub vault_id: Uuid,
+    pub owner_username: Option<String>,
+    pub rule: RuleDetail,
 }
 
 /// The vault page.
@@ -179,6 +222,7 @@ pub struct VaultDetail {
     /// Live credential records, the denominator of a Selected scope.
     pub credentials: usize,
     pub members: Vec<MemberDetail>,
+    pub rules: Vec<RuleDetail>,
 }
 
 /// The user page.
@@ -319,12 +363,18 @@ pub async fn set_disabled(
     Ok(())
 }
 
-/// Makes or removes an admin; never removes the last one.
+/// Makes or removes an admin; never removes the last one, nor an admin who
+/// is one because of the directory's admin group ([`AdminError::DirectoryAdmin`]). Either way the
+/// flag is now set by hand: a directory user's `admin_from_directory` is
+/// cleared, so the directory's admin group no longer decides it.
 pub async fn set_admin(state: &AppState, user_id: Uuid, is_admin: bool) -> Result<(), AdminError> {
     db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
         if !is_admin {
+            if user.is_admin && user.admin_from_directory {
+                return Err(AdminError::DirectoryAdmin);
+            }
             guard_last_admin(&tx, &user)?;
             store::delete_admin_sessions_for(&tx, user_id)?;
         }
@@ -348,6 +398,139 @@ pub async fn sign_out_all(state: &AppState, user_id: Uuid) -> Result<usize, Admi
     .await?;
     state.user_signed_out(user_id, SignOutReason::Revoked);
     Ok(devices.len())
+}
+
+/// Forgets a directory user's authenticator and signs out their devices and
+/// admin sessions; they enrol a new one at their next sign-in. Refused for a
+/// local user (re-issue their invite instead).
+pub async fn reset_totp(state: &AppState, user_id: Uuid) -> Result<(), AdminError> {
+    let now = state.now();
+    db(state, move |conn| {
+        let tx = write_tx(conn)?;
+        let user = require_user(&tx, user_id)?;
+        if user.source != AccountSource::Ldap {
+            return Err(AdminError::NotDirectoryUser);
+        }
+        store::clear_totp(&tx, user_id)?;
+        store::revoke_user_devices(&tx, user_id, now)?;
+        store::delete_admin_sessions_for(&tx, user_id)?;
+        tx.commit()?;
+        tracing::info!(user = %user.username, "directory user's authenticator reset");
+        Ok(())
+    })
+    .await?;
+    state.user_signed_out(user_id, SignOutReason::Revoked);
+    Ok(())
+}
+
+/// A directory account found by a search, for "Add directory user".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryCandidate {
+    pub username: String,
+    pub dn: String,
+    /// Disabled in the directory.
+    pub disabled: bool,
+    /// Already linked to a Halo user.
+    pub linked: bool,
+    /// A Halo user (another one) already has this username.
+    pub name_taken: bool,
+}
+
+/// Whether "Add directory user" is on: the directory is enabled and only
+/// admin-added users may have accounts.
+pub fn can_add_directory_users(state: &AppState) -> bool {
+    state
+        .directory()
+        .is_some_and(|d| d.settings().provisioning == Provisioning::AdminAdded)
+}
+
+fn directory_for_adding(state: &AppState) -> Result<halo_server_ldap::Directory, AdminError> {
+    let directory = state
+        .directory()
+        .ok_or_else(|| AdminError::Directory("the directory is not turned on".into()))?;
+    if directory.settings().provisioning != Provisioning::AdminAdded {
+        return Err(AdminError::Directory(
+            "directory users get accounts when they sign in; adding them is for \"Only users an admin added\"".into(),
+        ));
+    }
+    Ok(directory)
+}
+
+/// Searches the directory for usernames starting with `prefix` (at most
+/// [`DIRECTORY_SEARCH_LIMIT`]).
+pub async fn search_directory_users(
+    state: &AppState,
+    prefix: &str,
+) -> Result<Vec<DirectoryCandidate>, AdminError> {
+    let directory = directory_for_adding(state)?;
+    let prefix: String = prefix.chars().take(DIRECTORY_SEARCH_PREFIX_MAX).collect();
+    let found = directory
+        .search_users(&prefix, DIRECTORY_SEARCH_LIMIT)
+        .await
+        .map_err(|err| AdminError::Directory(err.to_string()))?;
+    db(state, move |conn| {
+        let linked: HashSet<String> = store::directory_users(conn)?
+            .into_iter()
+            .map(|u| u.directory_id)
+            .collect();
+        let names: HashSet<String> = store::list_users(conn)?
+            .into_iter()
+            .map(|u| u.username.to_lowercase())
+            .collect();
+        Ok(found
+            .into_iter()
+            .map(|u| {
+                let is_linked = linked.contains(&u.directory_id);
+                DirectoryCandidate {
+                    name_taken: !is_linked && names.contains(&u.username.to_lowercase()),
+                    linked: is_linked,
+                    username: u.username,
+                    dn: u.dn,
+                    disabled: u.disabled,
+                }
+            })
+            .collect())
+    })
+    .await
+}
+
+/// Adds the directory user `username` as a Halo user linked by their
+/// directory id, with their groups cached. Needs provisioning "Only users an
+/// admin added"; refuses a username that is taken, a user outside the
+/// required group and one the directory has disabled.
+pub async fn add_directory_user(state: &AppState, username: &str) -> Result<User, AdminError> {
+    let directory = directory_for_adding(state)?;
+    let found = directory
+        .find_by_username(username)
+        .await
+        .map_err(|err| AdminError::Directory(err.to_string()))?
+        .ok_or_else(|| AdminError::Directory("no such user in the directory".into()))?;
+    if !crate::directory_check::in_required_group(&found, directory.settings()) {
+        return Err(AdminError::Directory(
+            "that user is not in the directory's required group".into(),
+        ));
+    }
+    if found.disabled {
+        return Err(AdminError::Directory(
+            "that account is disabled in the directory".into(),
+        ));
+    }
+    let now = state.now();
+    db(state, move |conn| {
+        let tx = write_tx(conn)?;
+        let user = store::create_directory_user(
+            &tx,
+            &found.username,
+            &found.directory_id,
+            &found.dn,
+            now,
+        )?;
+        store::put_user_groups(&tx, user.id, &found.groups)?;
+        tx.commit()?;
+        tracing::info!(user = %user.username, "directory user added");
+        Ok(user)
+    })
+    .await
 }
 
 /// Removes `user_id` from the vault as an administrator: they lose access at
@@ -548,6 +731,87 @@ fn log_members(
     Ok(vlog::replay(vault_id, &entries).map_err(corrupt)?.members)
 }
 
+fn scope_text(scope: &vlog::Scope) -> String {
+    match scope {
+        vlog::Scope::All => "All".to_string(),
+        vlog::Scope::None => "None".to_string(),
+        vlog::Scope::Selected(ids) if ids.len() == 1 => "1 credential".to_string(),
+        vlog::Scope::Selected(ids) => format!("{} credentials", ids.len()),
+    }
+}
+
+fn api_role(role: vlog::Role) -> Role {
+    match role {
+        vlog::Role::Viewer => Role::Viewer,
+        vlog::Role::Editor => Role::Editor,
+        vlog::Role::Manager => Role::Manager,
+    }
+}
+
+/// The vault's rules (admin-removed ones included) with their match counts
+/// and the members they grant.
+fn rule_details(
+    conn: &Connection,
+    vault_id: Uuid,
+    members: &[store::MemberRow],
+) -> Result<Vec<RuleDetail>, AdminError> {
+    store::vault_rules(conn, vault_id)?
+        .into_iter()
+        .map(|rule| {
+            Ok(RuleDetail {
+                via_members: members
+                    .iter()
+                    .filter(|m| !m.admin_removed && m.via_rules.contains(&rule.rule_id))
+                    .map(|m| m.username.clone())
+                    .collect(),
+                matching_users: if rule.admin_removed_at.is_some() {
+                    0
+                } else {
+                    store::count_active_users_in_group(conn, &rule.group_dn)?
+                },
+                rule_id: rule.rule_id,
+                role: api_role(rule.role),
+                scope: scope_text(&rule.scope),
+                admin_removed: rule.admin_removed_at.is_some(),
+                group_name: rule.group_name,
+                group_dn: rule.group_dn,
+            })
+        })
+        .collect()
+}
+
+/// Every group rule of the live vaults, by vault then age.
+pub async fn list_rules(state: &AppState) -> Result<Vec<RuleListing>, AdminError> {
+    db(state, |conn| {
+        let mut out = Vec::new();
+        let owners: std::collections::HashMap<Uuid, Option<String>> = store::vault_stats(conn)?
+            .into_iter()
+            .map(|stats| (stats.id, stats.owner_username))
+            .collect();
+        let mut vaults: Vec<Uuid> = store::all_rules(conn)?
+            .into_iter()
+            .map(|(vault, _)| vault)
+            .collect();
+        vaults.dedup();
+        for vault in vaults {
+            // Rules of deleted vaults are not listed.
+            let Some(owner) = owners.get(&vault) else {
+                continue;
+            };
+            let members = store::list_members(conn, vault)?;
+            for rule in rule_details(conn, vault, &members)? {
+                out.push(RuleListing {
+                    vault_id: vault,
+                    owner_username: owner.clone(),
+                    rule,
+                });
+            }
+        }
+        Ok(out)
+    })
+    .await
+}
+
 /// One vault's members, key-rotation state and log size, for its page.
 pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetail, AdminError> {
     db(state, move |conn| {
@@ -559,9 +823,17 @@ pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetai
             .filter_map(|id| Uuid::parse_str(id).ok())
             .collect();
         let covered = |ids: &[Uuid]| ids.iter().filter(|id| live.contains(id)).count();
-        let mut members: Vec<MemberDetail> = store::list_members(conn, vault_id)?
+        let rows = store::list_members(conn, vault_id)?;
+        let rules = rule_details(conn, vault_id, &rows)?;
+        let mut members: Vec<MemberDetail> = rows
             .into_iter()
             .map(|m| MemberDetail {
+                via_groups: m
+                    .via_rules
+                    .iter()
+                    .filter_map(|id| rules.iter().find(|r| r.rule_id == *id))
+                    .map(|r| r.group_name.clone())
+                    .collect(),
                 scope: match &m.scope {
                     Scope::All => ScopeView::All,
                     Scope::None => ScopeView::None,
@@ -598,6 +870,7 @@ pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetai
                 },
                 added_at: 0,
                 admin_removed: true,
+                via_groups: Vec::new(),
             });
         }
         Ok(VaultDetail {
@@ -608,6 +881,7 @@ pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetai
             log_entries: store::log_len(conn, vault_id)?,
             credentials: live.len(),
             members,
+            rules,
         })
     })
     .await

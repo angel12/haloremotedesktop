@@ -17,6 +17,7 @@ mod format;
 mod invite;
 mod ldap;
 mod qr;
+mod rules;
 pub mod session;
 mod settings;
 mod setup;
@@ -97,7 +98,9 @@ pub fn router() -> Router<AppState> {
         .route("/admin/setup", get(setup::setup_page).post(setup::setup))
         .route("/admin/setup/done", get(setup::setup_done))
         .route("/admin/users", get(users::list).post(users::add))
+        .route("/admin/users/directory", post(users::add_directory))
         .route("/admin/users/{id}", get(users::detail))
+        .route("/admin/users/{id}/reset-totp", post(users::reset_totp))
         .route("/admin/users/{id}/invite", post(users::reissue))
         .route("/admin/users/{id}/disable", post(users::disable))
         .route("/admin/users/{id}/enable", post(users::enable))
@@ -118,6 +121,8 @@ pub fn router() -> Router<AppState> {
             "/admin/vaults/{id}/members/{user}/remove",
             post(vaults::remove_member),
         )
+        .route("/admin/rules", get(rules::list))
+        .route("/admin/rules/{vault}/{rule}/delete", post(rules::delete))
         .route("/admin/ldap", get(ldap::page).post(ldap::save))
         .route("/admin/ldap/test", post(ldap::test))
         .route("/admin/ldap/preset", post(ldap::preset))
@@ -296,6 +301,9 @@ pub(crate) fn error_status(err: &AdminError) -> StatusCode {
         | AdminError::AdminExists => StatusCode::CONFLICT,
         AdminError::Store(StoreError::UsernameTaken) => StatusCode::CONFLICT,
         AdminError::NotAdmin(_)
+        | AdminError::NotDirectoryUser
+        | AdminError::DirectoryAdmin
+        | AdminError::Directory(_)
         | AdminError::WrongCode
         | AdminError::WeakPassword(_)
         | AdminError::PasswordTooLong

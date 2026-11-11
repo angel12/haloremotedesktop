@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>dana · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=440cf4734a43f1d9">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users" class="active">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/rules">Group rules</a>
+<a href="/admin/ldap">Directory</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+
+
+<h1>dana <span class="badge">admin</span></h1>
+<p class="muted"><a href="/admin/users">All users</a></p>
+<section>
+<dl>
+<dt>Source</dt>
+<dd>LDAP <span class="badge">Admin from directory</span></dd>
+<dt>Status</dt>
+<dd>Active</dd>
+<dt>Created</dt>
+<dd>2023-11-14 22:13 UTC</dd>
+</dl>
+</section>
+<section>
+<h2>Vaults</h2>
+
+<p class="muted">Not a member of any vault.</p>
+
+</section>
+
+<section id="actions">
+<h2>Actions</h2>
+
+<p class="muted">This is your own account; ask another admin to change it.</p>
+
+</section>
+
+<section>
+<h2>Key fingerprint</h2>
+
+<p class="muted">No key pair yet</p>
+
+</section>
+
+</main>
+</body>
+</html>

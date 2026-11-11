@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Group rules · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=440cf4734a43f1d9">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/rules" class="active">Group rules</a>
+<a href="/admin/ldap">Directory</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+
+
+<h1>Group rules</h1>
+<section>
+
+<table>
+<thead><tr><th>Vault</th><th>Owner</th><th>Group</th><th>Role</th><th>Scope</th><th>Matching users</th><th>Members via the rule</th><th>Actions</th></tr></thead>
+<tbody>
+
+<tr id="rule-00000001-0000-4000-8000-000000000001">
+<td><a href="/admin/vaults/00000006-0000-4000-8000-000000000006"><code>00000006</code></a></td>
+<td>ada</td>
+<td>halo-ops<br><code>cn=halo-ops,ou=groups,dc=halo,dc=test</code></td>
+<td>Editor</td>
+<td>All</td>
+<td>3</td>
+<td>dana, eli</td>
+<td class="actions">
+
+<form method="post" action="/admin/rules/00000006-0000-4000-8000-000000000006/00000001-0000-4000-8000-000000000001/delete" data-confirm="Delete this rule? Its group stops granting access to vault 00000006, and members it added are cut off.">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="small danger" type="submit">Delete</button>
+</form>
+
+</td>
+</tr>
+
+<tr id="rule-00000002-0000-4000-8000-000000000002">
+<td><a href="/admin/vaults/00000006-0000-4000-8000-000000000006"><code>00000006</code></a></td>
+<td>ada</td>
+<td>halo-&#60;b&#62;<br><code>cn=halo-&#60;b&#62;,ou=groups,dc=halo,dc=test</code></td>
+<td>Viewer</td>
+<td>1 credential</td>
+<td>3</td>
+<td>dana, eli</td>
+<td class="actions">
+
+<form method="post" action="/admin/rules/00000006-0000-4000-8000-000000000006/00000002-0000-4000-8000-000000000002/delete" data-confirm="Delete this rule? Its group stops granting access to vault 00000006, and members it added are cut off.">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="small danger" type="submit">Delete</button>
+</form>
+
+</td>
+</tr>
+
+<tr id="rule-00000003-0000-4000-8000-000000000003">
+<td><a href="/admin/vaults/00000007-0000-4000-8000-000000000007"><code>00000007</code></a></td>
+<td><span class="muted">deleted user</span></td>
+<td>old-group<br><code>cn=old-group,ou=groups,dc=halo,dc=test</code></td>
+<td>Viewer</td>
+<td>None</td>
+<td>3</td>
+<td>None</td>
+<td class="actions">
+
+<span class="muted">Removed by an admin, waiting for a Manager</span>
+
+</td>
+</tr>
+
+</tbody>
+</table>
+<p class="muted">A deleted rule stays listed until a Manager's app removes it.</p>
+
+</section>
+
+</main>
+</body>
+</html>

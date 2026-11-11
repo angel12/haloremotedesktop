@@ -16,9 +16,12 @@ use uuid::Uuid;
 use super::devices::{DeviceRow, DevicesPage};
 use super::invite::{InviteDonePage, InvitePage};
 use super::ldap::{CertView, FormView, LdapPage, ReportView, StepView, SyncView, TestUserView};
+use super::rules::{RuleRowView, RuleView, RulesPage};
 use super::settings::{BackupView, SettingsPage};
 use super::setup::{SetupPage, SignInEnrolPage, SignInPage, RESET_DONE, SETUP_DONE};
-use super::users::{DeletePage, LinkView, UserPage, UserRow, UserVaultRow, UsersPage};
+use super::users::{
+    CandidateView, DeletePage, DirectoryAdd, LinkView, UserPage, UserRow, UserVaultRow, UsersPage,
+};
 use super::vaults::{MemberView, VaultPage, VaultRow, VaultsPage};
 use super::{MessagePage, Nav};
 
@@ -198,6 +201,11 @@ fn user_rows() -> Vec<UserRow> {
             is_admin: false,
             disabled: false,
             status: "Invite pending",
+            source: "Local",
+            directory: false,
+            disabled_by_directory: false,
+            gone: false,
+            admin_from_directory: false,
             is_self: false,
             devices: 0,
             vaults: 0,
@@ -209,6 +217,11 @@ fn user_rows() -> Vec<UserRow> {
             is_admin: false,
             disabled: true,
             status: "Disabled",
+            source: "Local",
+            directory: false,
+            disabled_by_directory: false,
+            gone: false,
+            admin_from_directory: false,
             is_self: false,
             devices: 2,
             vaults: 1,
@@ -220,6 +233,11 @@ fn user_rows() -> Vec<UserRow> {
             is_admin: true,
             disabled: false,
             status: "Active",
+            source: "Local",
+            directory: false,
+            disabled_by_directory: false,
+            gone: false,
+            admin_from_directory: false,
             is_self: true,
             devices: 1,
             vaults: 3,
@@ -237,6 +255,8 @@ fn users() {
             rows: user_rows(),
             link: None,
             new_username: String::new(),
+            directory_add: None,
+            admin_group: String::new(),
         },
     );
     assert_snapshot(
@@ -251,6 +271,8 @@ fn users() {
                 expires: Some("2023-11-21 22:13 UTC".into()),
             }),
             new_username: String::new(),
+            directory_add: None,
+            admin_group: String::new(),
         },
     );
     let mut error_nav = nav("users");
@@ -262,8 +284,90 @@ fn users() {
             rows: user_rows(),
             link: None,
             new_username: "has space".into(),
+            directory_add: None,
+            admin_group: String::new(),
         },
     );
+}
+
+fn directory_rows() -> Vec<UserRow> {
+    let row = |n: u8, name: &str| UserRow {
+        id: id(n),
+        username: name.into(),
+        is_admin: false,
+        disabled: false,
+        status: "Active",
+        source: "LDAP",
+        directory: true,
+        disabled_by_directory: false,
+        gone: false,
+        admin_from_directory: false,
+        is_self: false,
+        devices: 1,
+        vaults: 2,
+        created: "2023-11-15 08:00 UTC".into(),
+    };
+    let mut rows = user_rows();
+    rows.push(row(4, "dana"));
+    rows.push(UserRow {
+        disabled: true,
+        status: "Disabled",
+        disabled_by_directory: true,
+        ..row(5, "eli")
+    });
+    rows.push(UserRow {
+        gone: true,
+        ..row(6, "fay<b>")
+    });
+    rows.push(UserRow {
+        is_admin: true,
+        admin_from_directory: true,
+        ..row(7, "gus")
+    });
+    rows
+}
+
+#[test]
+fn users_with_directory_users() {
+    let page = |directory_add| UsersPage {
+        nav: nav("users"),
+        rows: directory_rows(),
+        link: None,
+        new_username: String::new(),
+        directory_add,
+        admin_group: "cn=halo-admins,ou=groups,dc=halo,dc=test".into(),
+    };
+    assert_snapshot("users_directory", &page(None));
+    assert_snapshot(
+        "users_directory_search",
+        &page(Some(DirectoryAdd {
+            query: "d".into(),
+            searched: true,
+            results: vec![
+                CandidateView {
+                    username: "dana".into(),
+                    dn: "cn=dana,ou=people,dc=halo,dc=test".into(),
+                    note: Some("Already added"),
+                },
+                CandidateView {
+                    username: "dee<script>".into(),
+                    dn: "cn=dee,ou=people,dc=halo,dc=test".into(),
+                    note: None,
+                },
+            ],
+            error: None,
+        })),
+    );
+    assert_snapshot(
+        "users_directory_search_error",
+        &page(Some(DirectoryAdd {
+            query: "d".into(),
+            searched: true,
+            results: Vec::new(),
+            error: Some("Can't reach the directory: connection refused.".into()),
+        })),
+    );
+    assert_snapshot("users_directory_form", &page(Some(DirectoryAdd::default())));
 }
 
 #[test]
@@ -317,6 +421,8 @@ fn hostile_names_are_escaped_in_text_and_attributes() {
         rows: user_rows(),
         link: None,
         new_username: "x\" onfocus=\"alert(1)".into(),
+        directory_add: None,
+        admin_group: String::new(),
     }
     .render()
     .expect("renders");
@@ -404,6 +510,7 @@ fn member(n: u8, name: &str, role: &'static str, scope: &str, removed: bool) -> 
         scope: scope.into(),
         added: "2023-11-14 22:13 UTC".into(),
         admin_removed: removed,
+        via: String::new(),
     }
 }
 
@@ -418,6 +525,7 @@ fn vault() {
         rotation_due: rotation_due.map(str::to_string),
         log_entries: 4,
         members,
+        rules: Vec::new(),
     };
     assert_snapshot(
         "vault",
@@ -443,13 +551,101 @@ fn vault() {
     );
 }
 
+fn rule_view(n: u8, group: &str, role: &'static str, scope: &str, removed: bool) -> RuleView {
+    RuleView {
+        rule_id: id(n),
+        group_name: group.into(),
+        group_dn: format!("cn={group},ou=groups,dc=halo,dc=test"),
+        role,
+        scope: scope.into(),
+        matching_users: 3,
+        members: if removed {
+            "None".into()
+        } else {
+            "dana, eli".into()
+        },
+        admin_removed: removed,
+    }
+}
+
+#[test]
+fn vault_with_rules() {
+    let mut dana = member(2, "dana", "Editor", "All", false);
+    dana.via = "halo-ops".into();
+    let mut eli = member(3, "eli", "Viewer", "None", false);
+    eli.via = "halo-ops, halo-<b>".into();
+    assert_snapshot(
+        "vault_rules",
+        &VaultPage {
+            nav: nav("vaults"),
+            id: id(6),
+            short_id: "00000006".into(),
+            owner: Some("ada".into()),
+            created: "2023-11-14 22:13 UTC".into(),
+            rotation_due: None,
+            log_entries: 6,
+            members: vec![member(1, "ada", "Manager", "All", false), dana, eli],
+            rules: vec![
+                rule_view(1, "halo-ops", "Editor", "All", false),
+                rule_view(2, "halo-<b>", "Viewer", "2 credentials", false),
+                rule_view(3, "old-group", "Viewer", "None", true),
+            ],
+        },
+    );
+}
+
+#[test]
+fn rules() {
+    let row = |vault: u8, owner: Option<&str>, rule| RuleRowView {
+        vault_id: id(vault),
+        short_id: format!("0000000{vault}"),
+        owner: owner.map(str::to_string),
+        rule,
+    };
+    assert_snapshot(
+        "rules",
+        &RulesPage {
+            nav: nav("rules"),
+            rows: vec![
+                row(
+                    6,
+                    Some("ada"),
+                    rule_view(1, "halo-ops", "Editor", "All", false),
+                ),
+                row(
+                    6,
+                    Some("ada"),
+                    rule_view(2, "halo-<b>", "Viewer", "1 credential", false),
+                ),
+                row(7, None, rule_view(3, "old-group", "Viewer", "None", true)),
+            ],
+        },
+    );
+    assert_snapshot(
+        "rules_empty",
+        &RulesPage {
+            nav: nav("rules"),
+            rows: Vec::new(),
+        },
+    );
+}
+
 #[test]
 fn user() {
     let page = |fingerprint: Option<&str>, vaults| UserPage {
         nav: nav("users"),
+        id: id(2),
         username: "bob".into(),
         status: "Active",
+        source: "Local",
+        directory: false,
+        disabled: false,
+        disabled_by_directory: false,
+        gone: false,
+        admin_from_directory: false,
+        is_self: false,
         is_admin: false,
+        admin_group: String::new(),
         created: "2023-11-14 22:13 UTC".into(),
         vaults,
         fingerprint: fingerprint.map(str::to_string),
@@ -473,6 +669,31 @@ fn user() {
         ),
     );
     assert_snapshot("user_no_keys", &page(None, Vec::new()));
+
+    let directory = |is_self, disabled, admin: bool| UserPage {
+        nav: nav("users"),
+        id: id(4),
+        username: "dana".into(),
+        status: if disabled { "Disabled" } else { "Active" },
+        source: "LDAP",
+        directory: true,
+        disabled,
+        disabled_by_directory: disabled,
+        gone: false,
+        admin_from_directory: admin,
+        is_self,
+        is_admin: admin,
+        admin_group: "cn=halo-admins,ou=groups,dc=halo,dc=test".into(),
+        created: "2023-11-14 22:13 UTC".into(),
+        vaults: Vec::new(),
+        fingerprint: None,
+    };
+    assert_snapshot("user_directory", &directory(false, false, false));
+    assert_snapshot(
+        "user_directory_admin_disabled",
+        &directory(false, true, true),
+    );
+    assert_snapshot("user_directory_self", &directory(true, false, true));
 }
 
 #[test]

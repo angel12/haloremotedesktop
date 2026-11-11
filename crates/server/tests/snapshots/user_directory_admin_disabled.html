@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>dana · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=440cf4734a43f1d9">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users" class="active">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/rules">Group rules</a>
+<a href="/admin/ldap">Directory</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+
+
+<h1>dana <span class="badge">admin</span></h1>
+<p class="muted"><a href="/admin/users">All users</a></p>
+<section>
+<dl>
+<dt>Source</dt>
+<dd>LDAP <span class="badge">Admin from directory</span></dd>
+<dt>Status</dt>
+<dd>Disabled <span class="badge">Disabled by directory</span></dd>
+<dt>Created</dt>
+<dd>2023-11-14 22:13 UTC</dd>
+</dl>
+</section>
+<section>
+<h2>Vaults</h2>
+
+<p class="muted">Not a member of any vault.</p>
+
+</section>
+
+<section id="actions">
+<h2>Actions</h2>
+
+<div class="actions">
+<form method="post" action="/admin/users/00000004-0000-4000-8000-000000000004/reset-totp" data-confirm="Forget dana&#39;s authenticator and sign out their devices? They set up a new one at their next sign-in."><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Reset TOTP</button></form>
+<form method="post" action="/admin/users/00000004-0000-4000-8000-000000000004/sign-out" data-confirm="Sign dana out on all their devices?"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Sign out all devices</button></form>
+
+<form method="post" action="/admin/users/00000004-0000-4000-8000-000000000004/enable"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Enable</button></form>
+
+
+<span class="muted">Admin from cn=halo-admins,ou=groups,dc=halo,dc=test; remove them from that group to remove admin.</span>
+<form method="post" action="/admin/users/00000004-0000-4000-8000-000000000004/make-admin" data-confirm="Keep dana as an admin by hand, whatever the directory&#39;s admin group says?"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Make admin by hand</button></form>
+
+<a class="button small danger" href="/admin/users/00000004-0000-4000-8000-000000000004/delete">Delete</a>
+</div>
+
+</section>
+
+<section>
+<h2>Key fingerprint</h2>
+
+<p class="muted">No key pair yet</p>
+
+</section>
+
+</main>
+</body>
+</html>

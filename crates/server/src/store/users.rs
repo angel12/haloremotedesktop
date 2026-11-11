@@ -587,9 +587,11 @@ pub fn set_user_disabled(
     )? == 1)
 }
 
+/// An administrator's setting of the admin flag. It is then set by hand, so
+/// `admin_from_directory` is cleared (the directory never changes it).
 pub fn set_admin(conn: &Connection, id: Uuid, is_admin: bool) -> Result<bool, StoreError> {
     Ok(conn.execute(
-        "UPDATE users SET is_admin = ?2 WHERE id = ?1",
+        "UPDATE users SET is_admin = ?2, admin_from_directory = 0 WHERE id = ?1",
         params![id, is_admin],
     )? == 1)
 }

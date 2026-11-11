@@ -5,7 +5,7 @@
 //! an error, or a new invite link, shown once by the next page.
 
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Extension;
@@ -17,8 +17,10 @@ use super::format::{short_id, when};
 use super::session::{AdminAuth, AdminPost, NoFields};
 use super::vaults::role_label;
 use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav};
-use crate::admin::{self, AdminError, Link, UserSummary, VaultDisposition};
+use crate::admin::{self, AdminError, DirectoryCandidate, Link, UserSummary, VaultDisposition};
+use crate::store::{DirectoryState, DisabledBy, User};
 use crate::AppState;
+use halo_server_api::AccountSource;
 
 const USERS: &str = "/admin/users";
 
@@ -52,6 +54,61 @@ impl LinkView {
     }
 }
 
+/// The directory's admin group DN, or "the directory's admin group".
+fn admin_group(state: &AppState) -> String {
+    state
+        .directory()
+        .and_then(|d| d.settings().admin_group.clone())
+        .unwrap_or_else(|| "the directory's admin group".to_string())
+}
+
+fn source_label(user: &User) -> &'static str {
+    match user.source {
+        AccountSource::Local => "Local",
+        AccountSource::Ldap => "LDAP",
+    }
+}
+
+/// A directory search result, as the Users page lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CandidateView {
+    pub username: String,
+    pub dn: String,
+    /// Why it can't be added, if it can't.
+    pub note: Option<&'static str>,
+}
+
+impl CandidateView {
+    fn new(candidate: DirectoryCandidate) -> CandidateView {
+        let note = if candidate.linked {
+            Some("Already added")
+        } else if candidate.name_taken {
+            Some("Username taken")
+        } else if candidate.disabled {
+            Some("Disabled in the directory")
+        } else {
+            None
+        };
+        CandidateView {
+            username: candidate.username,
+            dn: candidate.dn,
+            note,
+        }
+    }
+}
+
+/// The "Add directory user" section.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct DirectoryAdd {
+    /// The search typed.
+    pub query: String,
+    /// Set once a search ran.
+    pub searched: bool,
+    pub results: Vec<CandidateView>,
+    /// The directory's error, if the search failed.
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UserRow {
     pub id: Uuid,
@@ -59,6 +116,13 @@ pub(crate) struct UserRow {
     pub is_admin: bool,
     pub disabled: bool,
     pub status: &'static str,
+    /// "Local" or "LDAP".
+    pub source: &'static str,
+    /// A directory user: no invite or password actions, Reset TOTP instead.
+    pub directory: bool,
+    pub disabled_by_directory: bool,
+    pub gone: bool,
+    pub admin_from_directory: bool,
     /// The signed-in admin's own row: no re-issue, disable, remove-admin or delete.
     pub is_self: bool,
     pub devices: u32,
@@ -69,8 +133,11 @@ pub(crate) struct UserRow {
 impl UserRow {
     fn new(summary: &UserSummary, me: Uuid) -> UserRow {
         let user = &summary.user;
+        let directory = user.source == AccountSource::Ldap;
         let status = if user.disabled {
             "Disabled"
+        } else if directory {
+            "Active"
         } else if summary.invite_pending {
             "Invite pending"
         } else if !user.has_password {
@@ -84,6 +151,11 @@ impl UserRow {
             is_admin: user.is_admin,
             disabled: user.disabled,
             status,
+            source: source_label(user),
+            directory,
+            disabled_by_directory: user.disabled && user.disabled_by == Some(DisabledBy::Directory),
+            gone: user.directory_state == Some(DirectoryState::Gone),
+            admin_from_directory: user.is_admin && user.admin_from_directory,
             is_self: user.id == me,
             devices: summary.live_devices,
             vaults: summary.owned_vaults,
@@ -100,20 +172,58 @@ pub(crate) struct UsersPage {
     pub link: Option<LinkView>,
     /// The add-user form's username, after a rejected add.
     pub new_username: String,
+    /// Present when provisioning is "Only users an admin added" and the
+    /// directory is on.
+    pub directory_add: Option<DirectoryAdd>,
+    /// The directory's admin group (DN), for the "Admin from" note.
+    pub admin_group: String,
 }
 
-/// `GET /admin/users`, with the session's flash.
+#[derive(Deserialize)]
+pub struct UsersQuery {
+    /// A username prefix to search the directory for.
+    #[serde(default)]
+    q: String,
+}
+
+/// `GET /admin/users`, with the session's flash. `?q=` searches the
+/// directory for users to add.
 pub async fn list(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    Query(search): Query<UsersQuery>,
     auth: AdminAuth,
 ) -> Response {
     let (nav, flash) = Nav::with_flash(&state, &flashes, &auth, "users");
+    let directory_add = if admin::can_add_directory_users(&state) {
+        let query: String = search
+            .q
+            .trim()
+            .chars()
+            .take(admin::DIRECTORY_SEARCH_PREFIX_MAX)
+            .collect();
+        let mut add = DirectoryAdd {
+            searched: !query.is_empty(),
+            query,
+            ..DirectoryAdd::default()
+        };
+        if add.searched {
+            match admin::search_directory_users(&state, &add.query).await {
+                Ok(found) => add.results = found.into_iter().map(CandidateView::new).collect(),
+                Err(err) => add.error = Some(error_text(&err)),
+            }
+        }
+        Some(add)
+    } else {
+        None
+    };
     match admin::list_users(&state).await {
         Ok(users) => render(
             StatusCode::OK,
             &UsersPage {
                 nav,
+                directory_add,
+                admin_group: admin_group(&state),
                 rows: users
                     .iter()
                     .map(|u| UserRow::new(u, auth.user.id))
@@ -167,6 +277,30 @@ pub async fn add(
             form: vec![("username".into(), form.username)],
             ..Flash::default()
         },
+    };
+    redirect_with(&state, &flashes, &auth, USERS, flash)
+}
+
+#[derive(Deserialize)]
+pub struct AddDirectoryUser {
+    #[serde(default)]
+    username: String,
+}
+
+/// `POST /admin/users/directory`: adds the directory user (provisioning
+/// "Only users an admin added"); they then sign in with their directory
+/// password.
+pub async fn add_directory(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    AdminPost { auth, form }: AdminPost<AddDirectoryUser>,
+) -> Response {
+    let flash = match admin::add_directory_user(&state, form.username.trim()).await {
+        Ok(user) => Flash::notice(format!(
+            "Added {}. They sign in with their directory password.",
+            user.username
+        )),
+        Err(err) => Flash::error(error_text(&err)),
     };
     redirect_with(&state, &flashes, &auth, USERS, flash)
 }
@@ -225,11 +359,17 @@ enum Action {
     MakeAdmin,
     RemoveAdmin,
     SignOut,
+    ResetTotp,
 }
 
 async fn act(state: &AppState, me: Uuid, id: &str, action: Action) -> Result<Flash, AdminError> {
     let id = user_id(id)?;
-    if id == me && matches!(action, Action::Disable | Action::RemoveAdmin) {
+    if id == me
+        && matches!(
+            action,
+            Action::Disable | Action::RemoveAdmin | Action::ResetTotp
+        )
+    {
         return Ok(Flash::error(NOT_YOURSELF));
     }
     let name = summary(state, id).await?.user.username;
@@ -249,6 +389,10 @@ async fn act(state: &AppState, me: Uuid, id: &str, action: Action) -> Result<Fla
         Action::RemoveAdmin => {
             admin::set_admin(state, id, false).await?;
             format!("{name} is no longer an admin.")
+        }
+        Action::ResetTotp => {
+            admin::reset_totp(state, id).await?;
+            format!("Reset {name}'s authenticator. They set up a new one at their next sign-in.")
         }
         Action::SignOut => {
             let n = admin::sign_out_all(state, id).await?;
@@ -296,6 +440,12 @@ action_handler!(
     "`POST /admin/users/{id}/sign-out`: revokes all the user's devices."
 );
 
+action_handler!(
+    reset_totp,
+    Action::ResetTotp,
+    "`POST /admin/users/{id}/reset-totp`: forgets a directory user's authenticator and signs them out."
+);
+
 /// A vault on the user page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UserVaultRow {
@@ -308,9 +458,18 @@ pub(crate) struct UserVaultRow {
 #[template(path = "user.html")]
 pub(crate) struct UserPage {
     pub nav: Nav,
+    pub id: Uuid,
     pub username: String,
     pub status: &'static str,
+    pub source: &'static str,
+    pub directory: bool,
+    pub disabled: bool,
+    pub disabled_by_directory: bool,
+    pub gone: bool,
+    pub admin_from_directory: bool,
+    pub is_self: bool,
     pub is_admin: bool,
+    pub admin_group: String,
     pub created: String,
     pub vaults: Vec<UserVaultRow>,
     /// Six groups of five digits, or `None` without a key pair.
@@ -335,6 +494,16 @@ pub async fn detail(
             StatusCode::OK,
             &UserPage {
                 nav,
+                id: detail.user.id,
+                source: source_label(&detail.user),
+                directory: detail.user.source == AccountSource::Ldap,
+                disabled: detail.user.disabled,
+                disabled_by_directory: detail.user.disabled
+                    && detail.user.disabled_by == Some(DisabledBy::Directory),
+                gone: detail.user.directory_state == Some(DirectoryState::Gone),
+                admin_from_directory: detail.user.is_admin && detail.user.admin_from_directory,
+                is_self: detail.user.id == auth.user.id,
+                admin_group: admin_group(&state),
                 username: detail.user.username.clone(),
                 status: if detail.user.disabled {
                     "Disabled"
