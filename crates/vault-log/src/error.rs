@@ -73,4 +73,7 @@ pub enum LogError {
     /// The log has a different entry than a remembered checkpoint.
     #[error("log forks from a remembered checkpoint")]
     Fork,
+    /// The recovery key's successor chain is broken.
+    #[error("the recovery key's successor chain is broken")]
+    BadSuccession,
 }

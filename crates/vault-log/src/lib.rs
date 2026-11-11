@@ -62,17 +62,37 @@
 //! for the next entry (chain, signer, membership, managers, rotation) and
 //! leaves the state unchanged when one fails. A [`Checkpoint`] is a remembered
 //! head; [`check_checkpoint`] detects a log that was rolled back or forked.
+//!
+//! # Statements
+//!
+//! Two standalone signed statements live beside the log, for recovery. All
+//! integers are big-endian and a key pair is `x25519 32 ‖ ed25519 32`.
+//!
+//! ```text
+//! successor  SUCCESSOR_CONTEXT ‖ old 64 ‖ new 64 ‖ time u64 ‖ signature 64
+//! key reset  KEY_RESET_CONTEXT ‖ request_id 16 ‖ user_id 16 ‖ old 64 ‖ new 64
+//!              ‖ time u64 ‖ signature 64
+//! ```
+//!
+//! The signature covers everything before it. A [`SignedSuccessor`] is signed
+//! by the old recovery key; a [`SignedKeyReset`] by the recovery key.
+//! [`follow_successors`] walks a chain of successors from a pinned key.
 
 #![forbid(unsafe_code)]
 
 mod entry;
 mod error;
 mod replay;
+mod statement;
 mod types;
 
 pub use entry::{EntryBody, LogEntry, UnsignedEntry};
 pub use error::LogError;
 pub use replay::{check_checkpoint, genesis_entry, replay, Checkpoint, LogState, Member};
+pub use statement::{
+    follow_successors, KeyResetStatement, SignedKeyReset, SignedSuccessor, SuccessorStatement,
+    KEY_RESET_CONTEXT, SUCCESSOR_CONTEXT,
+};
 pub use types::{
     rule_result, CkCommitment, Commitment, MemberCks, PublicKeys, Role, Rule, Scope,
     MAX_GROUP_DN_LEN, MAX_GROUP_NAME_LEN,
