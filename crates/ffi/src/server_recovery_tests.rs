@@ -7,7 +7,7 @@ use halo_server::audit::AuditActor;
 use halo_server_api::{
     ApiError, ApproveRequest, Blob, ErrorCode, PutRecoveryKey, RecoveryRequestBody,
 };
-use halo_sync_http::ClientError;
+use halo_sync_http::{ClientError, SyncObserver};
 use halo_vault_log::{KeyResetStatement, PublicKeys};
 
 use crate::server_account::from_client;
@@ -106,8 +106,22 @@ fn recovery_codes_map_to_kinds() {
     ] {
         assert_eq!(kind_of(code), ErrorKind::Invalid, "{code:?}");
     }
-    assert!(retryable(ErrorCode::EscrowRequired));
-    assert!(!retryable(ErrorCode::NoRequest));
+    for code in [ErrorCode::EscrowRequired, ErrorCode::EscrowInvalid] {
+        assert!(retryable(code), "{code:?}");
+    }
+    for code in [
+        ErrorCode::RecoveryNotSetUp,
+        ErrorCode::NotRecoveryAdmin,
+        ErrorCode::RequestPending,
+        ErrorCode::KeysReset,
+        ErrorCode::RecoveryExists,
+        ErrorCode::StatementInvalid,
+        ErrorCode::NoRequest,
+        ErrorCode::NoPendingRecover,
+        ErrorCode::RequestExpired,
+    ] {
+        assert!(!retryable(code), "{code:?}");
+    }
 }
 
 #[test]
@@ -202,4 +216,50 @@ fn the_listener_hears_that_a_request_was_approved() {
         d_dee.listener.recovery_request.lock().unwrap().last()
             == Some(&RecoveryRequestState::Approved)
     });
+    assert_eq!(
+        dee.account.info().recovery_request,
+        Some(RecoveryRequestState::Approved)
+    );
+}
+
+#[test]
+fn a_streamed_approval_updates_the_account_state() {
+    // The same flow as above, checking `info()` once the listener heard.
+    let h = Harness::new();
+    let d = Device::new("Mac");
+    let signed = h.sign_in(&d);
+    let observer = signed.account.observer_for_tests();
+    observer.recovery_request(halo_server_api::RequestState::Approved);
+    assert_eq!(
+        signed.account.info().recovery_request,
+        Some(RecoveryRequestState::Approved)
+    );
+    assert_eq!(
+        d.listener.recovery_request.lock().unwrap().as_slice(),
+        [RecoveryRequestState::Approved]
+    );
+}
+
+#[test]
+fn the_observer_forwards_counts_and_pending_recovers() {
+    let h = Harness::new();
+    let d = Device::new("Mac");
+    let signed = h.sign_in(&d);
+    signed
+        .account
+        .setup_key_pair("correct horse".into())
+        .unwrap();
+    let entry = signed.account.create_vault("Team".into()).unwrap();
+    let core = d.registry.core(entry.id.clone()).unwrap();
+    let vault = core.header_vault_id().unwrap();
+    let observer = signed.account.observer_for_tests();
+    observer.recovery_requests(3);
+    observer.recovery_holders(2);
+    observer.pending_recovers(vault);
+    assert_eq!(d.listener.recovery_requests.lock().unwrap().as_slice(), [3]);
+    assert_eq!(d.listener.recovery_holders.lock().unwrap().as_slice(), [2]);
+    assert_eq!(
+        d.listener.pending_recovers.lock().unwrap().as_slice(),
+        [entry.id]
+    );
 }

@@ -286,6 +286,14 @@ impl Session {
         *self.last_flags.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Changes the remembered account flags, such as when the stream says
+    /// the recovery request moved on. The next token response replaces them
+    /// with the server's.
+    pub fn update_flags(&self, change: impl FnOnce(&mut AccountFlags)) {
+        let mut flags = self.last_flags.lock().unwrap_or_else(|e| e.into_inner());
+        change(flags.get_or_insert_with(AccountFlags::default));
+    }
+
     pub async fn is_signed_out(&self) -> bool {
         self.tokens.lock().await.signed_out.is_some()
     }

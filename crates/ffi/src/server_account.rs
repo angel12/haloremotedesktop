@@ -219,10 +219,15 @@ pub struct ServerAccountInfo {
 /// Where the user's own recovery request stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum RecoveryRequestState {
+    /// Waiting for a Recovery admin to decide.
     Open,
+    /// A Recovery admin approved it: the keys were reset.
     Approved,
+    /// A Recovery admin refused it.
     Denied,
+    /// The user withdrew it.
     Cancelled,
+    /// Nobody decided in time.
     Expired,
 }
 
@@ -853,7 +858,14 @@ impl SyncObserver for Observer {
     }
 
     fn recovery_request(&self, state: RequestState) {
-        if let Some(l) = self.shared.upgrade().and_then(|s| s.listener()) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        // Record it first, so `info()` agrees when the listener looks.
+        if let Some(session) = lock(&shared.inner).session.clone() {
+            session.update_flags(|f| f.recovery_request = Some(state));
+        }
+        if let Some(l) = shared.listener() {
             l.recovery_request_changed(state.into());
         }
     }
@@ -1423,6 +1435,9 @@ impl ServerAccount {
             }
             Err(e) => return Err(from_client(e, &host)),
         }
+        if let Some(session) = lock(&self.shared.inner).session.clone() {
+            session.update_flags(|f| f.keys_reset = false);
+        }
         let recovery_code = new.recovery_key.display();
         let private_key = self.shared.set_keys(new.keys);
         self.keys_ready();
@@ -1717,6 +1732,14 @@ impl ServerAccount {
                 .unlock_key_pair(passphrase.into())
                 .map(|k| k.bytes.clone())
                 .unwrap_or_default(),
+        }
+    }
+
+    /// The sync observer for this account (tests).
+    #[cfg(test)]
+    pub(crate) fn observer_for_tests(&self) -> impl SyncObserver {
+        Observer {
+            shared: Arc::downgrade(&self.shared),
         }
     }
 
