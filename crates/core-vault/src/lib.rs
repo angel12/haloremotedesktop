@@ -7,7 +7,9 @@ mod error;
 mod fingerprint;
 mod header;
 mod key;
+mod printable;
 mod recovery;
+mod recovery_seed;
 mod sealed;
 mod user_keys;
 
@@ -23,6 +25,7 @@ pub use header::{
 };
 pub use key::VaultKey;
 pub use recovery::RecoveryKey;
+pub use recovery_seed::{RecoverySeed, RECOVERY_SEED_LEN};
 pub use sealed::{
     open_cak, open_credential_key, open_sealed, open_vault_key, seal_cak, seal_credential_key,
     seal_to, seal_vault_key, PURPOSE_CAK, PURPOSE_CREDENTIAL_KEY, PURPOSE_VAULT_KEY,

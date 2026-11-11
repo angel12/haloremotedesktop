@@ -1,32 +1,15 @@
 use std::fmt;
 
-use data_encoding::{Encoding, BASE32_NOPAD};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::VaultError;
+use crate::{printable, VaultError};
 
 const KEY_LEN: usize = 16;
-const CHECK_LEN: usize = 2;
-const GROUP: usize = 5;
 
 /// 128-bit random key shown once to the user as a printable code with a 16-bit checksum.
 pub struct RecoveryKey(Zeroizing<[u8; KEY_LEN]>);
-
-fn checksum(key: &[u8]) -> [u8; CHECK_LEN] {
-    let digest = Sha256::digest(key);
-    [digest[0], digest[1]]
-}
-
-/// Base32 without padding that ignores non-zero trailing bits, so a typo in the
-/// last character is reported by the checksum rather than as a format error.
-fn lenient_base32() -> Encoding {
-    let mut spec = BASE32_NOPAD.specification();
-    spec.check_trailing_bits = false;
-    spec.encoding().expect("valid base32 specification")
-}
 
 impl RecoveryKey {
     pub(crate) fn generate() -> Self {
@@ -42,42 +25,13 @@ impl RecoveryKey {
 
     /// Grouped base32 such as `MFRGG-ZDFMZ-…`. Show once; never log.
     pub fn display(&self) -> String {
-        let mut raw = Zeroizing::new([0u8; KEY_LEN + CHECK_LEN]);
-        raw[..KEY_LEN].copy_from_slice(&self.0[..]);
-        raw[KEY_LEN..].copy_from_slice(&checksum(&self.0[..]));
-        let encoded = Zeroizing::new(BASE32_NOPAD.encode(&raw[..]));
-        encoded
-            .as_bytes()
-            .chunks(GROUP)
-            .map(|c| std::str::from_utf8(c).expect("base32 is ascii"))
-            .collect::<Vec<_>>()
-            .join("-")
+        printable::encode(&self.0[..])
     }
 
     pub fn parse(input: &str) -> Result<Self, VaultError> {
-        let mut cleaned = Zeroizing::new(String::with_capacity(input.len()));
-        for c in input.chars().filter(char::is_ascii_alphanumeric) {
-            cleaned.push(match c.to_ascii_uppercase() {
-                '0' => 'O',
-                '1' => 'I',
-                '8' => 'B',
-                other => other,
-            });
-        }
-        let raw = Zeroizing::new(
-            lenient_base32()
-                .decode(cleaned.as_bytes())
-                .map_err(|_| VaultError::BadRecoveryKeyFormat)?,
-        );
-        if raw.len() != KEY_LEN + CHECK_LEN {
-            return Err(VaultError::BadRecoveryKeyFormat);
-        }
-        let (key, check) = raw.split_at(KEY_LEN);
-        if check != checksum(key) {
-            return Err(VaultError::RecoveryKeyTypo);
-        }
+        let key = printable::decode(input, KEY_LEN)?;
         let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
-        bytes.copy_from_slice(key);
+        bytes.copy_from_slice(&key);
         Ok(Self(bytes))
     }
 

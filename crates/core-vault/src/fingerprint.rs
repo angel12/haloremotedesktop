@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::UserPublicKeys;
 
 const QR_PREFIX: &str = "halo-fp:";
+const RECOVERY_QR_PREFIX: &str = "halo-recovery-fp:";
 
 /// SHA-256 of a user's two public keys.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -60,6 +61,21 @@ impl Fingerprint {
         let bytes = HEXLOWER.decode(hex.as_bytes()).ok()?;
         let digest: [u8; 32] = bytes.try_into().ok()?;
         Some((user_id, Fingerprint(digest)))
+    }
+
+    /// `"halo-recovery-fp:<64 lowercase hex digits>"`: the recovery key's
+    /// fingerprint, which names no user.
+    pub fn recovery_qr_payload(&self) -> String {
+        format!("{RECOVERY_QR_PREFIX}{}", HEXLOWER.encode(&self.0))
+    }
+
+    /// Reverses [`Self::recovery_qr_payload`]; anything not in exactly that
+    /// form is `None`.
+    pub fn parse_recovery_qr(payload: &str) -> Option<Fingerprint> {
+        let hex = payload.strip_prefix(RECOVERY_QR_PREFIX)?;
+        let bytes = HEXLOWER.decode(hex.as_bytes()).ok()?;
+        let digest: [u8; 32] = bytes.try_into().ok()?;
+        Some(Fingerprint(digest))
     }
 }
 
@@ -166,6 +182,39 @@ mod tests {
         ];
         for payload in bad {
             assert_eq!(Fingerprint::parse_qr(&payload), None, "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn recovery_qr_payload_round_trips() {
+        let fp = fingerprint(&keys(4, 5));
+        let payload = fp.recovery_qr_payload();
+        assert_eq!(
+            payload,
+            format!("halo-recovery-fp:{}", HEXLOWER.encode(&fp.0))
+        );
+        assert_eq!(Fingerprint::parse_recovery_qr(&payload), Some(fp));
+    }
+
+    #[test]
+    fn bad_recovery_qr_payloads_are_none() {
+        let fp = fingerprint(&keys(4, 5));
+        let hex = HEXLOWER.encode(&fp.0);
+        let user = fp.qr_payload(Uuid::from_u128(0xAB));
+        let bad = [
+            user,
+            format!("halo-recovery-fp:{}", hex.to_uppercase()),
+            format!("halo-recovery-fp:{}", &hex[..62]),
+            format!("halo-recovery-fp:{hex}0"),
+            format!(" halo-recovery-fp:{hex}"),
+            String::new(),
+        ];
+        for payload in bad {
+            assert_eq!(
+                Fingerprint::parse_recovery_qr(&payload),
+                None,
+                "{payload:?}"
+            );
         }
     }
 }
