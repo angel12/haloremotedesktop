@@ -279,13 +279,15 @@ pub struct DirectoryUserRow {
     pub is_admin: bool,
     pub admin_from_directory: bool,
     pub directory_state: Option<DirectoryState>,
+    /// When the directory last answered for this user (any path).
+    pub directory_checked_at: Option<i64>,
 }
 
 /// Every user with `source = ldap`, by username.
 pub fn directory_users(conn: &Connection) -> Result<Vec<DirectoryUserRow>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, username, directory_id, disabled, disabled_by, is_admin, admin_from_directory,
-                directory_state
+                directory_state, directory_checked_at
          FROM users WHERE source = 'ldap' AND directory_id IS NOT NULL
          ORDER BY username COLLATE NOCASE",
     )?;
@@ -301,6 +303,7 @@ pub fn directory_users(conn: &Connection) -> Result<Vec<DirectoryUserRow>, Store
             is_admin: row.get(5)?,
             admin_from_directory: row.get(6)?,
             directory_state: state.as_deref().and_then(DirectoryState::parse),
+            directory_checked_at: row.get(8)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

@@ -406,6 +406,29 @@ async fn settings_reloaded_mid_run_discard_the_run() {
     assert!(user_named(&e.server, "dana").await.disabled);
 }
 
+#[tokio::test]
+async fn a_user_rechecked_mid_run_keeps_the_newer_answer() {
+    let e = env(|_, _| {}).await;
+    sign_in(&e.server, "dana").await;
+    e.dir.set_disabled("dana", true);
+    let result =
+        directory_sync::run_hooked(&e.server.state, false, directory_sync::RUN_TIMEOUT, async {
+            // The directory changed and a sign-in re-checked dana after the
+            // lookup began.
+            e.dir.set_disabled("dana", false);
+            e.server.clock.advance(30);
+            sign_in(&e.server, "dana").await;
+        })
+        .await
+        .unwrap();
+    let RunResult::Finished(st) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(st.counts.disabled, 0);
+    assert_eq!(st.counts.checked, 0);
+    assert!(!user_named(&e.server, "dana").await.disabled);
+}
+
 async fn store_settings(server: &TestServer) -> LdapSettings {
     server
         .state

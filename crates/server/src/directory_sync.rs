@@ -228,6 +228,11 @@ pub async fn run_hooked(
                 else {
                     continue;
                 };
+                // A sign-in or refresh re-checked this user after the
+                // lookup began: its answer is newer than ours.
+                if user.directory_checked_at.is_some_and(|at| at > started_at) {
+                    continue;
+                }
                 let entry = found.get(&user.directory_id);
                 let effect = apply_found(&tx, user.id, entry, &settings, now)?;
                 counts.checked += 1;
@@ -381,6 +386,7 @@ mod tests {
             is_admin: false,
             admin_from_directory: false,
             directory_state: state,
+            directory_checked_at: None,
         }
     }
 
