@@ -4,11 +4,13 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use halo_server_api::{
-    ChangePasswordRequest, DeviceRename, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate,
-    RefreshRequest, RefreshResponse, SignInRequest, SignInResponse,
+    AccountSource, ApiError, ChangePasswordRequest, DeviceInfo, DeviceRename, EnrolTotpRequest,
+    EnrolmentInfo, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate, RefreshRequest,
+    RefreshResponse, SignInRequest, SignInResponse,
 };
 use halo_server_auth::{
-    check_password_strength, hash_token, invite_is_usable, new_token, AuthError, SIGN_IN_BACKOFF,
+    check_password_strength, hash_token, invite_is_usable, new_token, otpauth_uri, AuthError,
+    TotpSecret, SIGN_IN_BACKOFF,
 };
 use rusqlite::{Connection, TransactionBehavior};
 use uuid::Uuid;
@@ -71,19 +73,48 @@ fn check_failure(check: SignInCheck) -> Result<Box<store::UserSecrets>, Failure>
             ErrorCode::UserDisabled,
             "this account is disabled",
         )),
+        SignInCheck::TotpRequired => Err(Failure::new(
+            ErrorCode::TotpRequired,
+            "enter the code from your authenticator",
+        )),
+        SignInCheck::TotpEnrolment {
+            token,
+            secret,
+            username,
+        } => {
+            let secret = TotpSecret::from_bytes(secret).map_err(|_| Failure::internal())?;
+            Err(Failure(ApiError {
+                enrolment: Some(Box::new(EnrolmentInfo {
+                    token,
+                    secret_base32: secret.to_base32(),
+                    otpauth_uri: otpauth_uri("Halo", &username, &secret),
+                })),
+                ..ApiError::new(
+                    ErrorCode::TotpEnrolmentRequired,
+                    "set up an authenticator to finish signing in",
+                )
+            }))
+        }
+        SignInCheck::DirectoryUnavailable => Err(Failure::retry_after(
+            ErrorCode::DirectoryUnavailable,
+            "can't reach the directory; try again later",
+            DIRECTORY_RETRY_SECS,
+        )),
     }
 }
 
-/// `POST /auth/signin`.
-pub async fn signin(
-    State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    ApiJson(req): ApiJson<SignInRequest>,
-) -> Result<Json<SignInResponse>, Failure> {
-    let check = signin::check_sign_in(&state, ip, &req.username, &req.password, &req.totp).await?;
-    let user = check_failure(check)?.user;
+/// The `retry_after` of a `directory_unavailable` answer.
+pub(crate) const DIRECTORY_RETRY_SECS: u64 = 60;
+
+/// Creates the device and its tokens for a signed-in user.
+async fn start_device(
+    state: &AppState,
+    user: store::User,
+    device: DeviceInfo,
+    ip: std::net::IpAddr,
+) -> Result<SignInResponse, Failure> {
     let now = state.now();
-    let response = state
+    state
         .db()
         .run(move |conn| -> Result<SignInResponse, Failure> {
             let tx = immediate(conn)?;
@@ -92,8 +123,8 @@ pub async fn signin(
             let device = store::create_device(
                 &tx,
                 user.id,
-                &clip(&req.device.name, MAX_DEVICE_NAME, "Unnamed device"),
-                &clip(&req.device.platform, MAX_PLATFORM, "unknown"),
+                &clip(&device.name, MAX_DEVICE_NAME, "Unnamed device"),
+                &clip(&device.platform, MAX_PLATFORM, "unknown"),
                 &refresh.hash,
                 Some(&ip.to_string()),
                 now,
@@ -110,11 +141,54 @@ pub async fn signin(
                 expires_at,
                 settings: settings.to_api(),
                 has_keypair,
-                source: halo_server_api::AccountSource::Local,
+                source: user.source,
             })
         })
-        .await?;
-    Ok(Json(response))
+        .await
+}
+
+/// `POST /auth/signin`.
+pub async fn signin(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    ApiJson(req): ApiJson<SignInRequest>,
+) -> Result<Json<SignInResponse>, Failure> {
+    let check =
+        signin::check_sign_in(&state, ip, &req.username, &req.password, &req.totp, false).await?;
+    let user = check_failure(check)?.user;
+    Ok(Json(start_device(&state, user, req.device, ip).await?))
+}
+
+/// `POST /auth/signin/enrol`: finishes a directory user's first TOTP
+/// enrolment (the token from `totp_enrolment_required`) and signs the
+/// device in. Throttled by `ip:`.
+pub async fn enrol(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    ApiJson(req): ApiJson<EnrolTotpRequest>,
+) -> Result<Json<SignInResponse>, Failure> {
+    let (key, now) = (signin::ip_key(ip), state.now());
+    if let Err(retry_after) = state
+        .db()
+        .run(move |conn| signin::check_key(conn, &key, SIGN_IN_BACKOFF, now))
+        .await?
+    {
+        return Err(Failure::retry_after(
+            ErrorCode::Throttled,
+            "too many failed sign-ins; try again later",
+            retry_after,
+        ));
+    }
+    let check = signin::complete_enrolment(&state, ip, &req.enrolment_token, &req.totp, false)
+        .await?
+        .ok_or_else(|| {
+            Failure::new(
+                ErrorCode::EnrolmentExpired,
+                "this enrolment expired or was used; sign in again",
+            )
+        })?;
+    let user = check_failure(check)?.user;
+    Ok(Json(start_device(&state, user, req.device, ip).await?))
 }
 
 /// `POST /auth/refresh`: rotates the refresh token and issues an access token.
@@ -233,7 +307,7 @@ fn refresh_in(
             access,
             expires_at,
             settings: settings.to_api(),
-            source: halo_server_api::AccountSource::Local,
+            source: user.source,
         }),
         None,
     ))
@@ -326,13 +400,20 @@ pub async fn change_password(
         }
         Err(_) => return Err(Failure::bad_request("password is too long")),
     }
-    let username = state
+    let account = state
         .db()
         .run(move |conn| store::get_user(conn, auth.user_id))
         .await?
-        .ok_or_else(Failure::unauthorized)?
-        .username;
-    let check = signin::check_sign_in(&state, ip, &username, &req.current, &req.totp).await?;
+        .ok_or_else(Failure::unauthorized)?;
+    if account.source == AccountSource::Ldap {
+        return Err(Failure::new(
+            ErrorCode::PasswordManagedByDirectory,
+            "this account's password is managed by the directory",
+        ));
+    }
+    let username = account.username;
+    let check =
+        signin::check_sign_in(&state, ip, &username, &req.current, &req.totp, false).await?;
     check_failure(check)?;
     // Hash with no database connection held.
     let hash = state

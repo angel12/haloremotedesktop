@@ -14,7 +14,7 @@ mod token;
 mod totp;
 
 pub use error::AuthError;
-pub use identity::{IdentitySource, Local, StoredCredentials, Verdict};
+pub use identity::{check_totp, IdentitySource, Local, StoredCredentials, TotpCheck, Verdict};
 pub use password::{
     check_password_strength, PasswordHasher, PasswordParams, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN,
 };

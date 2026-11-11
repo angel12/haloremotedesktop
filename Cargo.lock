@@ -1820,6 +1820,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "halo-core-vault",
+ "halo-ldap-testserver",
  "halo-server",
  "halo-server-api",
  "halo-server-auth",

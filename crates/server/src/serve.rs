@@ -146,6 +146,7 @@ pub async fn run(
     extra: Router<AppState>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
+    state.reload_directory().await?;
     if let Some(link) = admin::ensure_setup_link(&state).await? {
         tracing::warn!("No admin yet. Create one at {}", link.url);
     }

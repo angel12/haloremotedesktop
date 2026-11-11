@@ -91,6 +91,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/admin", get(home))
         .route("/admin/signin", get(setup::signin_page).post(setup::signin))
+        .route("/admin/signin/enrol", post(setup::signin_enrol))
         .route("/admin/signout", post(setup::signout))
         .route("/admin/setup", get(setup::setup_page).post(setup::setup))
         .route("/admin/setup/done", get(setup::setup_done))

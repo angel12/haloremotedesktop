@@ -50,6 +50,7 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 rcgen.workspace = true
 halo-tls.workspace = true
+halo-ldap-testserver.workspace = true
 
 [lints]
 workspace = true

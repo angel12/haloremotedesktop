@@ -24,6 +24,7 @@ use crate::{AppState, StoreError};
 fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/auth/signin", post(auth::signin))
+        .route("/auth/signin/enrol", post(auth::enrol))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/signout", post(auth::signout))
         .route("/invite/{token}", get(auth::invite))

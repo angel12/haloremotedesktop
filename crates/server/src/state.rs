@@ -1,17 +1,18 @@
 //! Shared server state handed to every handler and service.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use halo_server_api::{SignOutReason, StreamEvent};
 use halo_server_auth::{AuthError, Local, PasswordHasher, PasswordParams};
+use halo_server_ldap::Directory;
 use tokio::sync::Semaphore;
 
 use crate::signin::SignInGate;
 use uuid::Uuid;
 
 use crate::hub::Hub;
-use crate::{Clock, Config, DataDir, Db};
+use crate::{store, Clock, Config, DataDir, Db, StoreError};
 
 /// What [`AppState::new`] is built from.
 pub struct ServerParts {
@@ -45,6 +46,8 @@ struct Inner {
     hub: Arc<Hub>,
     ping_interval: Duration,
     min_staged_bytes: u64,
+    /// The directory client (R9): `None` while the LDAP source is off.
+    directory: RwLock<Option<Directory>>,
 }
 
 impl AppState {
@@ -64,6 +67,7 @@ impl AppState {
                 hub: Hub::new(),
                 ping_interval: parts.ping_interval,
                 min_staged_bytes: parts.min_staged_bytes,
+                directory: RwLock::new(None),
             }),
         })
     }
@@ -120,6 +124,48 @@ impl AppState {
         let password = password.to_string();
         self.with_hasher(move |local| local.hasher().hash(&password))
             .await?
+    }
+
+    /// The directory client, if the LDAP source is enabled. A cheap clone
+    /// out of the lock; never held across an await.
+    pub fn directory(&self) -> Option<Directory> {
+        match self.inner.directory.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Replaces the directory client (`None` turns the LDAP source off).
+    pub fn set_directory(&self, directory: Option<Directory>) {
+        match self.inner.directory.write() {
+            Ok(mut guard) => *guard = directory,
+            Err(poisoned) => *poisoned.into_inner() = directory,
+        }
+    }
+
+    /// Rebuilds the directory client from the stored settings: `None` when
+    /// they are missing, disabled or unusable (logged). The
+    /// `HALO_LDAP_BIND_PASSWORD` environment variable overrides the stored
+    /// bind password. Run at start and after every settings save.
+    pub async fn reload_directory(&self) -> Result<(), StoreError> {
+        let settings = self.db().run(|conn| store::get_ldap_settings(conn)).await?;
+        let directory = settings.filter(|s| s.enabled).and_then(|mut settings| {
+            if let Some(password) = std::env::var("HALO_LDAP_BIND_PASSWORD")
+                .ok()
+                .filter(|p| !p.is_empty())
+            {
+                settings.bind_password = password;
+            }
+            match Directory::new(settings) {
+                Ok(directory) => Some(directory),
+                Err(err) => {
+                    tracing::warn!("LDAP settings unusable, directory sign-in is off: {err}");
+                    None
+                }
+            }
+        });
+        self.set_directory(directory);
+        Ok(())
     }
 
     /// Sign-in attempts in flight (see [`crate::signin`]).

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::devices::{DeviceRow, DevicesPage};
 use super::invite::{InviteDonePage, InvitePage};
 use super::settings::{BackupView, SettingsPage};
-use super::setup::{SetupPage, SignInPage, RESET_DONE, SETUP_DONE};
+use super::setup::{SetupPage, SignInEnrolPage, SignInPage, RESET_DONE, SETUP_DONE};
 use super::users::{DeletePage, LinkView, UserPage, UserRow, UserVaultRow, UsersPage};
 use super::vaults::{MemberView, VaultPage, VaultRow, VaultsPage};
 use super::{MessagePage, Nav};
@@ -99,6 +99,30 @@ fn signin() {
             csrf: CSRF.into(),
             username: "root<script>".into(),
             error: Some("Wrong username, password or code.".into()),
+        },
+    );
+}
+
+#[test]
+fn signin_enrol() {
+    assert_snapshot(
+        "signin_enrol",
+        &SignInEnrolPage {
+            csrf: CSRF.into(),
+            username: "dana".into(),
+            token: "enrol-token".into(),
+            totp: fixed_totp("dana"),
+            error: None,
+        },
+    );
+    assert_snapshot(
+        "signin_enrol_error",
+        &SignInEnrolPage {
+            csrf: CSRF.into(),
+            username: "dana".into(),
+            token: "enrol-token".into(),
+            totp: fixed_totp("dana"),
+            error: Some("That code is wrong; check the time on your phone.".into()),
         },
     );
 }
