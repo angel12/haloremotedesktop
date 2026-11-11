@@ -13,7 +13,8 @@ use crate::admin::{self, AdminError};
 use crate::api::stream::PING_INTERVAL;
 use crate::state::ServerParts;
 use crate::{
-    api, backup, tls, AppState, Config, ConfigError, DataDir, Db, StoreError, SystemClock,
+    api, backup, directory_sync, tls, AppState, Config, ConfigError, DataDir, Db, StoreError,
+    SystemClock,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -151,6 +152,10 @@ pub async fn run(
         tracing::warn!("No admin yet. Create one at {}", link.url);
     }
     let backups = tokio::spawn(backup::nightly(state.clone()));
+    let sync = tokio::spawn(directory_sync::scheduler(
+        state.clone(),
+        directory_sync::Timing::production(),
+    ));
     let config = state.config().clone();
     let listener = TcpListener::bind(config.listen)
         .await
@@ -179,6 +184,7 @@ pub async fn run(
         }
     };
     backups.abort();
+    sync.abort();
     Ok(result?)
 }
 

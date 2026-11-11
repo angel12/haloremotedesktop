@@ -278,17 +278,20 @@ pub struct DirectoryUserRow {
     pub disabled_by: Option<DisabledBy>,
     pub is_admin: bool,
     pub admin_from_directory: bool,
+    pub directory_state: Option<DirectoryState>,
 }
 
 /// Every user with `source = ldap`, by username.
 pub fn directory_users(conn: &Connection) -> Result<Vec<DirectoryUserRow>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT id, username, directory_id, disabled, disabled_by, is_admin, admin_from_directory
+        "SELECT id, username, directory_id, disabled, disabled_by, is_admin, admin_from_directory,
+                directory_state
          FROM users WHERE source = 'ldap' AND directory_id IS NOT NULL
          ORDER BY username COLLATE NOCASE",
     )?;
     let rows = stmt.query_map([], |row| {
         let disabled_by: Option<String> = row.get(4)?;
+        let state: Option<String> = row.get(7)?;
         Ok(DirectoryUserRow {
             id: row.get(0)?,
             username: row.get(1)?,
@@ -297,6 +300,7 @@ pub fn directory_users(conn: &Connection) -> Result<Vec<DirectoryUserRow>, Store
             disabled_by: disabled_by.as_deref().and_then(DisabledBy::parse),
             is_admin: row.get(5)?,
             admin_from_directory: row.get(6)?,
+            directory_state: state.as_deref().and_then(DirectoryState::parse),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
