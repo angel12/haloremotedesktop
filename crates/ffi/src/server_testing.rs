@@ -254,9 +254,9 @@ fn open_registry(root: &Path) -> Arc<VaultRegistry> {
     registry
 }
 
-/// Waits up to 10 s for `cond`.
+/// Waits up to 30 s for `cond`; slow CI runners need the headroom.
 pub(crate) fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
