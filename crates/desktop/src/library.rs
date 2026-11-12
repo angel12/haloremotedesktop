@@ -4,8 +4,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use halo_ffi::{HaloCore, NodeKindTag, NodeRow, Position, VaultRegistry};
-use iced::widget::{button, checkbox, column, row, rule, scrollable, space, text};
+use iced::widget::{button, column, container, row, space};
 use iced::{Element, Fill, Task};
+
+use crate::ui::{self, Icon};
 
 pub enum Outcome {
     Stay,
@@ -33,6 +35,8 @@ pub enum TrashMessage {
     Empty,
     ConfirmEmpty,
     Cancel,
+    /// Closes the pane; the Trash is a sidebar page now, so nothing sends it.
+    #[allow(dead_code)]
     Close,
 }
 
@@ -95,68 +99,76 @@ impl TrashPane {
     }
 
     pub fn view(&self) -> Element<'_, TrashMessage> {
-        let mut header = row![text("Trash").size(24).width(Fill)]
-            .spacing(8)
+        let mut header = row![ui::title("Trash"), space::horizontal()]
+            .spacing(ui::SPACE_S)
             .align_y(iced::Center);
         // A shared vault's Viewer can look but not restore or delete.
         let can_edit = self.core.access().is_none_or(|a| a.can_edit);
         if can_edit && !self.rows.is_empty() && !self.confirm_empty {
-            header = header.push(
-                button("Empty Trash")
-                    .style(button::danger)
-                    .on_press(TrashMessage::Empty),
-            );
+            header = header.push(ui::destructive_button(
+                "Empty Trash",
+                Some(TrashMessage::Empty),
+            ));
         }
-        header = header.push(button("Done").on_press(TrashMessage::Close));
-        let mut body = column![header].spacing(10).max_width(620);
+        let mut body = column![header].spacing(ui::SPACE_M);
         if let Some(e) = &self.error {
-            body = body.push(text(e.as_str()));
+            body = body.push(ui::error(e.as_str()));
         }
         if self.confirm_empty {
-            body = body.push(
-                column![
-                    text(format!(
-                        "Delete {} for good? This can't be undone.",
-                        match self.rows.len() {
-                            1 => "the item in the Trash".to_owned(),
-                            n => format!("all {n} items in the Trash"),
-                        }
-                    )),
-                    row![
-                        button("Cancel")
-                            .style(button::secondary)
-                            .on_press(TrashMessage::Cancel),
-                        button("Delete")
-                            .style(button::danger)
-                            .on_press(TrashMessage::ConfirmEmpty),
-                    ]
-                    .spacing(12),
-                ]
-                .spacing(8),
-            );
-        }
-        body = body.push(rule::horizontal(1));
-        if self.rows.is_empty() {
-            body = body.push(text("The Trash is empty."));
-        }
-        for r in &self.rows {
-            let kind = match r.kind {
-                NodeKindTag::Folder => "Folder".to_owned(),
-                NodeKindTag::Host => r.address.clone().unwrap_or_default(),
+            let what = match self.rows.len() {
+                1 => "the item in the Trash".to_owned(),
+                n => format!("all {n} items in the Trash"),
             };
             body = body.push(
-                row![
-                    column![text(r.name.as_str()), text(kind).size(12)]
-                        .spacing(2)
-                        .width(Fill),
-                    button(text("Restore").size(13))
-                        .style(button::secondary)
-                        .on_press_maybe(can_edit.then(|| TrashMessage::Restore(r.id.clone()))),
-                ]
-                .align_y(iced::Center),
+                container(
+                    column![
+                        ui::headline("Empty the Trash?"),
+                        ui::footnote(format!("Delete {what} for good? This can't be undone.")),
+                        ui::dialog_buttons(
+                            Some(("Cancel", TrashMessage::Cancel)),
+                            ui::push("Empty Trash")
+                                .style(ui::destructive_prominent)
+                                .on_press(TrashMessage::ConfirmEmpty),
+                        ),
+                    ]
+                    .spacing(ui::SPACE_S),
+                )
+                .padding(ui::SPACE_M)
+                .width(Fill)
+                .style(ui::card_style),
             );
         }
-        scrollable(body).into()
+        if self.rows.is_empty() {
+            return column![body, ui::unavailable(Icon::Trash2, "Trash is empty", None)]
+                .spacing(ui::SPACE_M)
+                .height(Fill)
+                .into();
+        }
+        let rows: Vec<Element<'_, TrashMessage>> = self
+            .rows
+            .iter()
+            .map(|r| {
+                let (icon, kind) = match r.kind {
+                    NodeKindTag::Folder => (Icon::Folder, "Folder".to_owned()),
+                    NodeKindTag::Host => (Icon::Monitor, r.address.clone().unwrap_or_default()),
+                };
+                row![
+                    ui::tinted_icon(icon, 14.0),
+                    column![ui::body(r.name.as_str()), ui::caption(kind)]
+                        .spacing(2)
+                        .width(Fill),
+                    ui::link_button(
+                        "Restore",
+                        can_edit.then(|| TrashMessage::Restore(r.id.clone())),
+                    ),
+                ]
+                .spacing(ui::SPACE_S)
+                .align_y(iced::Center)
+                .into()
+            })
+            .collect();
+        body = body.push(ui::section(None, rows, None));
+        ui::scroll(body).height(Fill).into()
     }
 }
 
@@ -292,45 +304,60 @@ impl MovePane {
     }
 
     pub fn view(&self) -> Element<'_, MoveMessage> {
-        let mut body = column![row![
-            text(format!("Move {}", self.title)).size(24).width(Fill),
-            button("Cancel")
-                .style(button::secondary)
-                .on_press(MoveMessage::Close),
-        ]
-        .align_y(iced::Center)]
-        .spacing(10)
-        .max_width(620);
+        let mut body = column![ui::title("Move to…")].spacing(ui::SPACE_M);
         if self.other_vaults {
-            body = body
-                .push(text(
-                    "Choose where it goes. To another vault, it can be copied instead.",
-                ))
-                .push(
-                    checkbox(self.copy)
-                        .label("Copy to another vault, keeping the original")
-                        .on_toggle(MoveMessage::Copy),
-                );
+            body = body.push(ui::section(
+                None,
+                vec![ui::form_row(
+                    "Copy to another vault",
+                    ui::switch(self.copy).on_toggle(MoveMessage::Copy),
+                )],
+                Some(
+                    ui::footnote(
+                        "Choose where it goes. To another vault, it can be copied instead, \
+                         keeping the original.",
+                    )
+                    .into(),
+                ),
+            ));
         } else {
-            body = body.push(text("Choose where it goes."));
+            body = body.push(ui::footnote(format!(
+                "Choose where \u{201c}{}\u{201d} goes.",
+                self.title
+            )));
         }
         if let Some(e) = &self.error {
-            body = body.push(text(e.as_str()));
+            body = body.push(ui::error(e.as_str()));
         }
-        body = body.push(rule::horizontal(1));
+        let mut list = column![].spacing(2);
         for (i, d) in self.destinations.iter().enumerate() {
-            body = body.push(
+            let icon = if d.parent.is_none() {
+                Icon::LibraryBig
+            } else {
+                Icon::Folder
+            };
+            list = list.push(
                 row![
                     space().width(f32::from(d.depth) * 16.0),
-                    button(text(d.label.as_str()).size(14))
-                        .style(button::text)
-                        .width(Fill)
-                        .on_press(MoveMessage::Pick(i)),
+                    button(
+                        row![ui::tinted_icon(icon, 14.0), ui::body(d.label.as_str())]
+                            .spacing(ui::SPACE_S)
+                            .align_y(iced::Center),
+                    )
+                    .style(ui::list_row(false))
+                    .width(Fill)
+                    .padding([4, 8])
+                    .on_press(MoveMessage::Pick(i)),
                 ]
                 .align_y(iced::Center),
             );
         }
-        scrollable(body).into()
+        body = body.push(list);
+        body = body.push(ui::dialog_buttons(
+            None,
+            ui::secondary_button("Cancel", Some(MoveMessage::Close)),
+        ));
+        body.into()
     }
 }
 

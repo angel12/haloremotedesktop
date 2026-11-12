@@ -8,9 +8,11 @@ use halo_ffi::{
     CredChoice, CredentialInput, GuestKindRecord, GuestPower, GuestSummaryRecord, HaloCore,
     ProxmoxGuestRecord, ProxmoxListError, SecretInput, ServerCertificate, Target,
 };
-use iced::widget::{button, column, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, row};
 use iced::{Element, Fill, Font, Task};
 use zeroize::Zeroize;
+
+use crate::ui::{self, Icon};
 
 enum State {
     Loading,
@@ -254,17 +256,19 @@ impl GuestPicker {
     }
 
     pub fn view(&self) -> Element<'_, GuestMessage> {
-        let title = text(format!("Choose a Guest on {}", self.host_name)).size(24);
-        let cancel = button("Cancel")
-            .style(button::secondary)
-            .on_press(GuestMessage::Cancel);
+        let title = ui::title("Choose Guest");
+        let host = ui::footnote(format!("On {}", self.host_name));
+        let cancel = || Some(("Cancel", GuestMessage::Cancel));
         let body: Element<'_, GuestMessage> = match &self.state {
-            State::Loading => text("Asking the server for its guests…").into(),
+            State::Loading => ui::footnote("Asking the server for its guests…").into(),
             State::Failed(message) => column![
-                text(message.as_str()),
-                row![cancel, button("Try Again").on_press(GuestMessage::Retry)].spacing(12),
+                ui::error(message.as_str()),
+                ui::dialog_buttons(
+                    cancel(),
+                    ui::primary_button("Try Again", Some(GuestMessage::Retry)),
+                ),
             ]
-            .spacing(12)
+            .spacing(ui::SPACE_M)
             .into(),
             State::Token {
                 token_id,
@@ -272,41 +276,52 @@ impl GuestPicker {
                 rejected,
                 error,
             } => {
-                let mut c = column![text(if *rejected {
+                let mut c = column![].spacing(ui::SPACE_M);
+                if let Some(e) = error {
+                    c = c.push(ui::error(e.as_str()));
+                }
+                let ready = !token_id.trim().is_empty() && !secret.is_empty();
+                let note = if *rejected {
                     "The server refused that API token. Enter another."
                 } else {
                     "Halo lists and opens guests with a Proxmox VE API token. Create one in \
                      Datacenter › Permissions › API Tokens, then enter it here. It's saved \
                      in this vault."
-                })]
-                .spacing(12);
-                if let Some(e) = error {
-                    c = c.push(text(e.as_str()));
-                }
-                let ready = !token_id.trim().is_empty() && !secret.is_empty();
-                c.push(
-                    text_input("Token ID (user@realm!name)", token_id)
-                        .on_input(GuestMessage::TokenId),
-                )
-                .push(
-                    text_input("Secret", secret)
-                        .secure(true)
-                        .on_input(GuestMessage::TokenSecret)
-                        .on_submit_maybe(ready.then_some(GuestMessage::SaveToken)),
-                )
-                .push(
-                    row![
-                        cancel,
-                        button("Save and Continue")
-                            .on_press_maybe(ready.then_some(GuestMessage::SaveToken)),
-                    ]
-                    .spacing(12),
-                )
+                };
+                c.push(ui::section(
+                    Some("API Token"),
+                    vec![
+                        ui::form_row(
+                            "Token ID",
+                            ui::field("user@realm!name", token_id).on_input(GuestMessage::TokenId),
+                        ),
+                        ui::form_row(
+                            "Secret",
+                            ui::field("Secret", secret)
+                                .secure(true)
+                                .on_input(GuestMessage::TokenSecret)
+                                .on_submit_maybe(ready.then_some(GuestMessage::SaveToken)),
+                        ),
+                    ],
+                    Some(ui::footnote(note).into()),
+                ))
+                .push(ui::dialog_buttons(
+                    cancel(),
+                    ui::primary_button(
+                        "Save and Continue",
+                        ready.then_some(GuestMessage::SaveToken),
+                    ),
+                ))
                 .into()
             }
             State::Certificate { certificate, old } => {
-                let mono = Font::MONOSPACE;
-                let mut c = column![text(match old {
+                let mono = |s: String| {
+                    container(ui::body(s).font(Font::MONOSPACE).size(ui::CALLOUT))
+                        .padding([6, 8])
+                        .width(Fill)
+                        .style(ui::code_style)
+                };
+                let note = match old {
                     None => format!(
                         "Halo doesn't know {}:{}'s certificate yet. Check its fingerprint \
                          before you trust it.",
@@ -318,63 +333,78 @@ impl GuestPicker {
                          connection.",
                         certificate.host, certificate.port
                     ),
-                })]
-                .spacing(12);
+                };
+                let mut c = column![ui::footnote(note)].spacing(ui::SPACE_M);
                 if let Some(old) = old {
-                    c = c.push(
-                        text(format!(
-                            "Previous SHA-256:\n{}",
-                            crate::tabs::fingerprint_lines(old)
-                        ))
-                        .font(mono)
-                        .size(13),
-                    );
+                    c = c
+                        .push(ui::caption("Previous SHA-256"))
+                        .push(mono(crate::tabs::fingerprint_lines(old)));
                 }
-                c.push(text(format!("Subject: {}", certificate.subject)).size(13))
-                    .push(text(format!("Issuer: {}", certificate.issuer)).size(13))
-                    .push(
-                        text(format!(
-                            "SHA-256:\n{}",
-                            crate::tabs::fingerprint_lines(&certificate.sha256)
-                        ))
-                        .font(mono)
-                        .size(13),
-                    )
-                    .push(row![cancel, button("Trust").on_press(GuestMessage::Trust)].spacing(12))
-                    .into()
+                c.push(ui::section(
+                    None,
+                    vec![
+                        ui::form_row("Subject", ui::body(certificate.subject.as_str())),
+                        ui::form_row("Issuer", ui::body(certificate.issuer.as_str())),
+                    ],
+                    None,
+                ))
+                .push(ui::caption("SHA-256"))
+                .push(mono(crate::tabs::fingerprint_lines(&certificate.sha256)))
+                .push(ui::dialog_buttons(
+                    cancel(),
+                    ui::primary_button("Trust", Some(GuestMessage::Trust)),
+                ))
+                .into()
             }
             State::List(guests) => {
-                let mut list = column![].spacing(4);
+                let mut list = column![].spacing(2);
                 for (i, g) in guests.iter().enumerate() {
                     let name = g.name.clone().unwrap_or_else(|| format!("{}", g.vmid));
+                    let icon = match g.kind {
+                        GuestKindRecord::Qemu => Icon::Monitor,
+                        GuestKindRecord::Lxc => Icon::Server,
+                    };
                     list = list.push(
                         button(
                             row![
-                                text(name).width(Fill),
-                                text(format!(
-                                    "{} {} · {} · {}",
-                                    kind_name(g.kind),
-                                    g.vmid,
-                                    g.node,
-                                    power_name(g.state)
-                                ))
-                                .size(13),
+                                ui::tinted_icon(icon, 14.0),
+                                column![
+                                    ui::body(name),
+                                    ui::caption(format!(
+                                        "{} {} · {} · {}",
+                                        kind_name(g.kind),
+                                        g.vmid,
+                                        g.node,
+                                        power_name(g.state)
+                                    )),
+                                ]
+                                .spacing(2)
+                                .width(Fill),
                             ]
-                            .spacing(12)
+                            .spacing(ui::SPACE_S)
                             .align_y(iced::Center),
                         )
-                        .style(button::secondary)
+                        .style(ui::list_row(false))
                         .width(Fill)
+                        .padding([5, 8])
                         .on_press(GuestMessage::Pick(i)),
                     );
                 }
                 if guests.is_empty() {
-                    list = list.push(text("This token can't see any guests."));
+                    list = list.push(ui::footnote("This token can't see any guests."));
                 }
-                column![scrollable(list), cancel].spacing(16).into()
+                column![
+                    list,
+                    ui::dialog_buttons(
+                        None,
+                        ui::secondary_button("Cancel", Some(GuestMessage::Cancel)),
+                    ),
+                ]
+                .spacing(ui::SPACE_M)
+                .into()
             }
         };
-        column![title, body].spacing(16).max_width(560).into()
+        column![title, host, body].spacing(ui::SPACE_M).into()
     }
 }
 

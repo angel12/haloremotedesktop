@@ -10,12 +10,11 @@ use halo_ffi::{
     CredChoice, CredKindTag, CredentialRow, FieldInput, FieldKind, FieldModel, FieldValue,
     HaloCore, InspectorModel, OriginModel, ProtocolTag, Target,
 };
-use iced::widget::{
-    button, checkbox, column, container, pick_list, row, rule, scrollable, space, text, text_input,
-};
+use iced::widget::{button, column, container, pick_list, row};
 use iced::{Element, Fill, Task};
 
 use crate::app::{protocol_name, PROTOCOLS};
+use crate::ui::{self, Icon};
 
 pub struct Inspector {
     pub vault: String,
@@ -49,6 +48,8 @@ pub enum InspectorMessage {
     RemoveConnection(String),
     MakeDefault(String),
     ChooseGuest,
+    /// Closes the pane. The column stays open now, so nothing sends it.
+    #[allow(dead_code)]
     Done,
 }
 
@@ -457,22 +458,13 @@ impl Inspector {
 
     fn control<'a>(&'a self, field: &'a FieldModel) -> Element<'a, InspectorMessage> {
         let key = field.key.clone();
-        let saveable = |key: String, typed: bool| -> Element<'a, InspectorMessage> {
-            if typed {
-                button(text("Save").size(13))
-                    .on_press(InspectorMessage::Save(key))
-                    .into()
-            } else {
-                space().width(0).into()
-            }
-        };
         match &field.kind {
             FieldKind::Text { placeholder, .. } => self.typed_row(field, placeholder),
             FieldKind::Integer { .. } => self.typed_row(field, ""),
             FieldKind::Tags => self.typed_row(field, "Comma-separated"),
             FieldKind::Toggle => {
                 let on = matches!(field.value, FieldValue::Bool { value: true });
-                checkbox(on)
+                ui::switch(on)
                     .on_toggle(move |v| InspectorMessage::Toggle(key.clone(), v))
                     .into()
             }
@@ -491,6 +483,8 @@ impl Inspector {
                 pick_list(choices, selected, move |c: Choice| {
                     InspectorMessage::Choice(key.clone(), c.id)
                 })
+                .text_size(ui::BODY)
+                .style(ui::menu_style)
                 .width(Fill)
                 .into()
             }
@@ -506,7 +500,9 @@ impl Inspector {
                 let pick = pick_list(ResolutionMode::ALL, Some(mode), {
                     let key = key.clone();
                     move |m| InspectorMessage::Resolution(key.clone(), m)
-                });
+                })
+                .text_size(ui::BODY)
+                .style(ui::menu_style);
                 if mode != ResolutionMode::Fixed {
                     return pick.width(Fill).into();
                 }
@@ -517,25 +513,22 @@ impl Inspector {
                         .get(&k)
                         .cloned()
                         .unwrap_or_else(|| current.to_string());
-                    text_input(name, &value)
+                    ui::field(name, &value)
                         .on_input(move |s| InspectorMessage::Draft(k.clone(), s))
                         .on_submit(InspectorMessage::Save(key.clone()))
-                        .width(70)
+                        .width(Fill)
                 };
                 let typed = self
                     .drafts
                     .keys()
                     .any(|k| k.starts_with(&format!("{key}.")));
-                row![
-                    pick,
-                    part("width", width),
-                    text("×"),
-                    part("height", height),
-                    saveable(key.clone(), typed),
-                ]
-                .spacing(6)
-                .align_y(iced::Center)
-                .into()
+                let mut sizes = row![part("width", width), ui::body("×"), part("height", height)]
+                    .spacing(ui::SPACE_S)
+                    .align_y(iced::Center);
+                if typed {
+                    sizes = sizes.push(save_button(key.clone()));
+                }
+                column![pick.width(Fill), sizes].spacing(ui::SPACE_S).into()
             }
             FieldKind::Credential => {
                 let options = self.credential_options(field);
@@ -548,6 +541,8 @@ impl Inspector {
                 pick_list(options, selected, |o: CredentialOption| {
                     InspectorMessage::Credential(o.choice)
                 })
+                .text_size(ui::BODY)
+                .style(ui::menu_style)
                 .width(Fill)
                 .into()
             }
@@ -566,32 +561,59 @@ impl Inspector {
             .get(&key)
             .cloned()
             .unwrap_or_else(|| value_text(&field.value));
-        let mut line = row![text_input(placeholder, &current)
+        let mut line = row![ui::field(placeholder, &current)
             .on_input({
                 let key = key.clone();
                 move |s| InspectorMessage::Draft(key.clone(), s)
             })
             .on_submit(InspectorMessage::Save(key.clone()))
             .width(Fill)]
-        .spacing(6);
+        .spacing(ui::SPACE_S)
+        .align_y(iced::Center);
         if self.drafts.contains_key(&key) {
-            line = line.push(button(text("Save").size(13)).on_press(InspectorMessage::Save(key)));
+            line = line.push(save_button(key));
         }
         line.into()
     }
 
     fn field_row<'a>(&'a self, field: &'a FieldModel) -> Element<'a, InspectorMessage> {
-        let mut note = row![].spacing(8).align_y(iced::Center);
+        // Short controls sit on the label's line; text goes full width below it.
+        let inline = matches!(
+            field.kind,
+            FieldKind::Toggle | FieldKind::Choice { .. } | FieldKind::Integer { .. }
+        );
+        let main: Element<'a, InspectorMessage> = if self.read_only {
+            if inline {
+                ui::form_row(field.label.as_str(), ui::body(shown(field)))
+            } else {
+                column![ui::caption(field.label.as_str()), ui::body(shown(field))]
+                    .spacing(ui::SPACE_XS)
+                    .into()
+            }
+        } else if inline {
+            ui::form_row(field.label.as_str(), self.control(field))
+        } else {
+            column![ui::caption(field.label.as_str()), self.control(field)]
+                .spacing(ui::SPACE_XS)
+                .into()
+        };
+        let mut notes = column![].spacing(2);
         if let FieldValue::Credential {
             name: Some(name), ..
         } = &field.value
         {
             if !field.overridden {
-                note = note.push(text(format!("uses {name}")).size(12));
+                notes = notes.push(ui::caption(format!("Uses {name}")));
             }
         }
+        let mut origin_line = row![].spacing(ui::SPACE_S).align_y(iced::Center);
+        let mut has_origin = false;
         if let Some(from) = origin(field) {
-            note = note.push(text(from).size(12));
+            origin_line = origin_line.push(ui::caption(format!("↳ {from}")));
+            has_origin = true;
+        } else if field.overridden && field.inheritable {
+            origin_line = origin_line.push(ui::caption("Set here"));
+            has_origin = true;
         }
         if field.overridden && field.inheritable && !self.read_only {
             let reset = if matches!(field.kind, FieldKind::Credential) {
@@ -599,56 +621,46 @@ impl Inspector {
             } else {
                 InspectorMessage::Inherit(field.key.clone())
             };
-            note = note.push(
-                button(text("Reset").size(12))
-                    .style(button::text)
-                    .padding([0, 4])
-                    .on_press(reset),
-            );
+            origin_line = origin_line.push(ui::link_button("Reset to inherited", Some(reset)));
+            has_origin = true;
         }
-        let control = if self.read_only {
-            text(shown(field)).into()
-        } else {
-            self.control(field)
-        };
-        row![
-            text(field.label.as_str()).width(150),
-            column![control, note].spacing(2).width(Fill),
-        ]
-        .spacing(12)
-        .align_y(iced::alignment::Vertical::Top)
-        .into()
+        if has_origin {
+            notes = notes.push(origin_line);
+        }
+        column![main, notes].spacing(ui::SPACE_XS).into()
     }
 
     pub fn view(&self) -> Element<'_, InspectorMessage> {
         let Some(model) = &self.model else {
-            return text(self.error.clone().unwrap_or_default()).into();
+            return ui::unavailable(
+                Icon::FolderX,
+                "This item no longer exists",
+                self.error.as_deref(),
+            );
         };
         let on_node = matches!(self.target, Target::Node { .. });
-        let mut header = row![text(model.title.as_str()).size(24).width(Fill)]
-            .spacing(8)
-            .align_y(iced::Center);
+        let mut header = row![].spacing(ui::SPACE_S).align_y(iced::Center);
         if !on_node {
-            header = header.push(
-                button("Back")
-                    .style(button::secondary)
-                    .on_press(InspectorMessage::Back),
-            );
+            header = header.push(ui::icon_button(
+                Icon::ChevronLeft,
+                Some(InspectorMessage::Back),
+            ));
         }
-        header = header.push(button("Done").on_press(InspectorMessage::Done));
-        let mut body = column![header].spacing(14);
+        header = header.push(ui::headline(model.title.as_str()).size(ui::TITLE3));
+        let mut body = column![header].spacing(ui::SPACE_M);
         if let Some(e) = &self.error {
-            body = body.push(text(e.as_str()));
+            body = body.push(ui::error(e.as_str()));
         }
         if self.read_only {
-            body = body.push(text("You can view this vault but not change it.").size(13));
+            body = body.push(ui::footnote("You can view this vault but not change it."));
         }
         for section in &model.sections {
-            let mut fields = column![text(section.title.as_str()).size(15)].spacing(10);
-            for field in &section.fields {
-                fields = fields.push(self.field_row(field));
-            }
-            body = body.push(rule::horizontal(1)).push(fields);
+            let rows: Vec<Element<'_, InspectorMessage>> = section
+                .fields
+                .iter()
+                .map(|field| self.field_row(field))
+                .collect();
+            body = body.push(ui::section(Some(section.title.as_str()), rows, None));
         }
         if let Target::Endpoint { host, endpoint } = &self.target {
             let proxmox = self
@@ -667,25 +679,30 @@ impl Inspector {
                         || "No guest chosen".to_owned(),
                         |g| crate::guests::label(&g),
                     );
-                body = body.push(rule::horizontal(1)).push(
-                    row![
-                        text("Guest").width(150),
-                        text(guest).width(Fill),
-                        button(text("Choose Guest…").size(13))
-                            .style(button::secondary)
-                            .on_press_maybe(
-                                (!self.read_only).then_some(InspectorMessage::ChooseGuest)
+                body = body.push(ui::section(
+                    None,
+                    vec![column![
+                        ui::form_row(
+                            "Guest",
+                            ui::secondary_button(
+                                "Choose Guest…",
+                                (!self.read_only).then_some(InspectorMessage::ChooseGuest),
                             ),
+                        ),
+                        ui::caption(guest),
                     ]
-                    .spacing(12)
-                    .align_y(iced::Center),
-                );
+                    .spacing(ui::SPACE_XS)
+                    .into()],
+                    None,
+                ));
             }
         }
         if on_node {
-            body = body.push(rule::horizontal(1)).push(self.links_view(model));
+            body = body.push(self.links_view(model));
         }
-        scrollable(container(body.max_width(640)).padding([0, 4])).into()
+        ui::scroll(container(body).padding(16).width(Fill))
+            .height(Fill)
+            .into()
     }
 
     /// A computer's connections, or a folder's per-protocol defaults.
@@ -705,51 +722,86 @@ impl Inspector {
         } else {
             "Defaults for computers in this folder"
         };
-        let mut list = column![text(title).size(15)].spacing(8);
+        let mut rows: Vec<Element<'a, InspectorMessage>> = Vec::new();
         for link in &model.links {
-            let mut line = row![text(link.title.as_str()).width(Fill)]
-                .spacing(6)
-                .align_y(iced::Center);
-            line = line.push(
-                button(text("Settings").size(13))
-                    .style(button::secondary)
-                    .on_press(InspectorMessage::Open(link.target.clone())),
-            );
-            if let (Target::Endpoint { endpoint, .. }, false) = (&link.target, self.read_only) {
-                let default = endpoints
-                    .iter()
-                    .flatten()
-                    .any(|e| &e.id == endpoint && e.is_default);
+            let Target::Endpoint { endpoint, .. } = &link.target else {
+                // A folder's per-protocol defaults: a row that opens them.
+                rows.push(
+                    button(
+                        row![
+                            ui::body(link.title.as_str()).width(Fill),
+                            ui::icon(Icon::ChevronRight, ui::BODY).style(ui::secondary_text),
+                        ]
+                        .align_y(iced::Center),
+                    )
+                    .width(Fill)
+                    .padding([2, 0])
+                    .style(ui::list_row(false))
+                    .on_press(InspectorMessage::Open(link.target.clone()))
+                    .into(),
+                );
+                continue;
+            };
+            let found = endpoints.iter().flatten().find(|e| &e.id == endpoint);
+            let default = found.is_some_and(|e| e.is_default);
+            let mut head = row![].spacing(ui::SPACE_S).align_y(iced::Center);
+            if let Some(e) = found {
+                head = head.push(ui::tinted_icon(crate::app::protocol_icon(e.protocol), 14.0));
+            }
+            head = head.push(ui::body(link.title.as_str()));
+            if default {
+                head = head.push(ui::pill("Default"));
+            }
+            let mut actions = row![ui::link_button(
+                "Settings",
+                Some(InspectorMessage::Open(link.target.clone())),
+            )]
+            .spacing(ui::SPACE_M)
+            .align_y(iced::Center);
+            if !self.read_only {
                 if !default {
-                    line = line.push(
-                        button(text("Make Default").size(13))
-                            .style(button::text)
-                            .on_press(InspectorMessage::MakeDefault(endpoint.clone())),
-                    );
+                    actions = actions.push(ui::link_button(
+                        "Make Default",
+                        Some(InspectorMessage::MakeDefault(endpoint.clone())),
+                    ));
                 }
-                line = line.push(
-                    button(text("Remove").size(13))
-                        .style(button::text)
+                actions = actions.push(
+                    button(ui::body("Remove").size(ui::CALLOUT))
+                        .padding(0)
+                        .style(ui::destructive)
                         .on_press(InspectorMessage::RemoveConnection(endpoint.clone())),
                 );
             }
-            list = list.push(line);
+            rows.push(column![head, actions].spacing(ui::SPACE_XS).into());
         }
         if is_host && !self.read_only {
             if model.links.is_empty() {
-                list = list.push(text("No connections yet."));
+                rows.push(ui::footnote("No connections yet.").into());
             }
             let options: Vec<NewConnection> =
                 PROTOCOLS.iter().copied().map(NewConnection).collect();
-            list = list.push(
+            rows.push(
                 pick_list(options, None::<NewConnection>, |n| {
                     InspectorMessage::AddConnection(n.0)
                 })
-                .placeholder("Add a connection…"),
+                .placeholder("Add Connection…")
+                .text_size(ui::BODY)
+                .style(ui::menu_style)
+                .width(Fill)
+                .into(),
             );
         }
-        list.into()
+        ui::section(Some(title), rows, None)
     }
+}
+
+/// The small prominent Save button beside a field with unsaved text.
+fn save_button<'a>(key: String) -> Element<'a, InspectorMessage> {
+    button(ui::body("Save").size(ui::CALLOUT))
+        .padding([2, 8])
+        .style(ui::prominent)
+        .on_press(InspectorMessage::Save(key))
+        .into()
 }
 
 #[cfg(test)]
