@@ -1290,6 +1290,9 @@ async fn a_vault_left_behind_by_a_second_recovery_goes_to_its_managers() {
         waiting[0].new_public_ed25519.as_bytes(),
         second.public().ed25519
     );
+    // The latest statement (B to C) doesn't reset this log's keys (A): it
+    // is left out, and the Manager compares fingerprints instead.
+    assert_eq!(waiting[0].key_reset, None);
     let waiting: Vec<ManagerPendingRecover> = ada
         .get(&format!("/vaults/{kept}/pending-recovers"))
         .await

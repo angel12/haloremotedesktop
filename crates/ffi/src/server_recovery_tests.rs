@@ -583,6 +583,60 @@ mod readd {
         assert_eq!(t.log_len(), before + 1);
         t.attach(&bob_new, &d_new, &["db login", "root login"]);
     }
+    /// Two approvals (A to B, then B to C) with no re-add in between: the
+    /// vault's log still holds A, the latest statement resets B, so the
+    /// server leaves it out and ada's Mac (which pinned A) re-adds bob by
+    /// the fingerprint comparison.
+    #[test]
+    fn a_readd_after_two_recoveries_works_from_a_device_pinning_the_oldest_keys() {
+        let (t, _, _) = with_recovery_key();
+        let oldest = log_keys(&t.bob.keys_copy().unwrap());
+        let d_first = Device::new("Bob's new Mac");
+        let bob_first = bob_asks(&t, &d_first);
+        holder_approves(&t, &bob_first);
+        // ada's Mac pins A, so it refuses to sign a reset of B: she
+        // approves the second request on another device, which first sees
+        // bob with B.
+        let d_second = Device::new("Bob's newer Mac");
+        let bob_second = bob_asks(&t, &d_second);
+        let d_ada2 = Device::new("Ada's iPhone");
+        let ada2 = t.h.sign_in_as(&t.h.user, &d_ada2).account;
+        ada2.unlock_key_pair("pw".into()).unwrap();
+        let view = ada2
+            .recovery_requests()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.username == "bob")
+            .unwrap();
+        ada2.approve_recovery_request(view.id).unwrap();
+        eventually("bob's newest keys adopted", || {
+            bob_second.info().key_pair_unlocked
+        });
+        let newest = bob_second.keys_copy().unwrap();
+        let before = t.log_len();
+
+        let pending = t.m.pending_recovers().unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(
+            pending[0].fingerprint,
+            fingerprint(&newest.public()).display()
+        );
+        let pin = t.ada.pins().unwrap().get(t.bob.user_id()).unwrap().unwrap();
+        assert_eq!(pin.x25519.as_bytes(), &oldest.x25519);
+
+        t.m.readd(Trio::id(&t.bob)).unwrap();
+        assert!(t.m.pending_recovers().unwrap().is_empty());
+        assert_eq!(t.log_len(), before + 1);
+        let log = t.ada_core.stored_trust().unwrap().log;
+        assert_eq!(
+            log.last().unwrap().body(),
+            &EntryBody::Recover {
+                user: t.bob.user_id(),
+                keys: log_keys(&newest),
+            }
+        );
+    }
+
     #[test]
     fn a_readd_that_cannot_check_the_servers_keys_is_refused() {
         let (t, _) = members();

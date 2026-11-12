@@ -1123,7 +1123,8 @@ pub async fn put_escrow(
 
 /// `GET /vaults/{v}/pending-recovers` (Manager): the members waiting for a
 /// Manager to re-add them after an approved reset, with their new keys, the
-/// signed `key_reset` (none after a web admin's approval) and who approved
+/// signed `key_reset` (none after a web admin's approval, nor when it resets
+/// other keys than the vault's log holds for them) and who approved
 /// it when. Leaves out those holders handle (a recoverable vault and a signed
 /// `key_reset` of the keys its log holds for them) and those whose keys an
 /// admin reset since. 404 for a
@@ -1148,11 +1149,11 @@ pub async fn manager_pending(
             for row in recovery_store::pending_recovers_in(&tx, id)? {
                 // Those holders handle, and those whose keys an admin reset
                 // since (nothing to re-add them with), are left out.
-                let keys = log
+                let logged = log
                     .as_ref()
                     .and_then(|log| log.member(row.user_id))
                     .map(|m| m.keys);
-                if holders_can_act(&tx, vault.recovery, row.user_id, keys.as_ref())?
+                if holders_can_act(&tx, vault.recovery, row.user_id, logged.as_ref())?
                     || store::keys_reset_at(&tx, row.user_id)?.is_some()
                 {
                     continue;
@@ -1172,7 +1173,16 @@ pub async fn manager_pending(
                         .unwrap_or_default(),
                     new_public_x25519: Blob(keys.x25519.to_vec()),
                     new_public_ed25519: Blob(keys.ed25519.to_vec()),
-                    key_reset: store::key_reset_statement(&tx, row.user_id)?.map(Blob),
+                    // Only a statement of the keys this log holds: after a
+                    // second recovery the latest names newer old keys, and
+                    // the Manager compares fingerprints instead.
+                    key_reset: store::key_reset_statement(&tx, row.user_id)?
+                        .filter(|st| {
+                            logged.as_ref().is_some_and(|logged| {
+                                recovery_store::statement_resets(Some(st), logged)
+                            })
+                        })
+                        .map(Blob),
                     approved_at: request.and_then(|r| r.decided_at).unwrap_or(row.created_at),
                     approved_by_name: approver,
                 });
