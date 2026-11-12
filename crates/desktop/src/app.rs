@@ -1947,6 +1947,16 @@ impl App {
                 }
                 self.save_tabs();
             }
+            Message::Tab(id, TabMessage::Close) => return self.update(Message::CloseTab(id)),
+            Message::Tab(id, TabMessage::EditConnection) => {
+                if let Some(tab) = self.tab(id) {
+                    let (vault, host) = (tab.vault.clone(), tab.host.clone());
+                    let task = self.update(Message::EditNode { vault, id: host });
+                    // Edit beside the session, as the Mac does.
+                    self.active = Some(id);
+                    return task;
+                }
+            }
             Message::Tab(_, TabMessage::Toolbar(tabs::ToolbarAction::FullScreen)) => {
                 return self.set_full_screen(!self.full_screen);
             }

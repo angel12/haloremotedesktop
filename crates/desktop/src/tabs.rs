@@ -327,6 +327,12 @@ pub enum TabMessage {
     /// Go ahead (true) or not with the power action or typing waiting to be confirmed.
     ConfirmPower(bool),
     ConfirmType(bool),
+    /// Hide the notice banner.
+    DismissNotice,
+    /// Close this tab (handled by the app).
+    Close,
+    /// Open this connection's computer in the inspector (handled by the app).
+    EditConnection,
 }
 
 fn close_message(reason: &CloseReason, host: &str, certificates: bool) -> String {
@@ -650,6 +656,9 @@ impl Tab {
                     s.pending_type = Some((text, skipped));
                 }
             }
+            TabMessage::DismissNotice => self.notice = None,
+            // The app acts on these before they reach the tab.
+            TabMessage::Close | TabMessage::EditConnection => {}
             TabMessage::ConfirmType(go) => {
                 let pending = match &mut self.body {
                     Body::Screen(s) => s.pending_type.take(),
@@ -1303,20 +1312,38 @@ impl Tab {
         let mut c = column![ui::body(message).align_x(iced::Center)]
             .spacing(ui::SPACE_M)
             .align_x(iced::Center);
+        let buttons = |secondary: Element<'static, TabMessage>,
+                       default: Option<Element<'static, TabMessage>>| {
+            let mut r = row![secondary].spacing(ui::SPACE_S);
+            if let Some(d) = default {
+                r = r.push(d);
+            }
+            r
+        };
+        let cancel = || ui::secondary_button("Cancel", Some(TabMessage::Close)).into();
         if self.closed.is_some() {
-            c = c.push(ui::primary_button("Reconnect", Some(TabMessage::Reconnect)));
+            c = c.push(buttons(
+                ui::secondary_button("Edit Connection", Some(TabMessage::EditConnection)).into(),
+                Some(ui::primary_button("Reconnect", Some(TabMessage::Reconnect)).into()),
+            ));
         } else {
             match self.state {
                 SessionState::Reconnecting { .. } => {
-                    c = c.push(ui::secondary_button(
-                        "Retry Now",
-                        Some(TabMessage::Reconnect),
+                    c = c.push(buttons(
+                        cancel(),
+                        Some(ui::secondary_button("Retry Now", Some(TabMessage::Reconnect)).into()),
                     ));
                 }
                 SessionState::GuestOff => {
-                    c = c.push(ui::primary_button("Start", Some(TabMessage::StartGuest)));
+                    c = c.push(buttons(
+                        ui::secondary_button("Close", Some(TabMessage::Close)).into(),
+                        Some(ui::primary_button("Start", Some(TabMessage::StartGuest)).into()),
+                    ));
                 }
-                _ => {}
+                SessionState::Connecting | SessionState::Authenticating => {
+                    c = c.push(buttons(cancel(), None));
+                }
+                SessionState::Connected => {}
             }
         }
         Some(overlay_card(c))
@@ -1371,6 +1398,7 @@ impl Tab {
                                 }
                             }),
                             text(n.as_str()).size(ui::CALLOUT),
+                            ui::icon_button(Icon::X, Some(TabMessage::DismissNotice)),
                         ]
                         .spacing(ui::SPACE_S)
                         .align_y(iced::Center),
