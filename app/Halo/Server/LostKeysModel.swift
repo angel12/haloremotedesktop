@@ -29,17 +29,25 @@ enum KeyPairStart: Equatable {
         return hasKeyPair ? .passphrase : .newPassphrase
     }
 
+    /// From the account's own `info()` (fresh after a sign-in; the listener's request state
+    /// may not have arrived yet).
+    static func of(_ info: ServerAccountInfo, hasKeyPair: Bool = true) -> KeyPairStart {
+        after(hasKeyPair: hasKeyPair, keyPairUnlocked: info.keyPairUnlocked,
+              keysReset: info.keysReset, request: info.recoveryRequest)
+    }
+
     @MainActor
     static func of(_ server: ServerStore, hasKeyPair: Bool = true) -> KeyPairStart {
-        after(hasKeyPair: hasKeyPair, keyPairUnlocked: server.keyPairUnlocked,
-              keysReset: server.info.keysReset, request: server.recoveryRequestState)
+        server.refresh()
+        return of(server.info, hasKeyPair: hasKeyPair)
     }
 }
 
 /// Lost both the passphrase and the Recovery Key (spec §5.2): the typed-username check, the
 /// request, and the waiting screen's state. Every status read is handed to `received` first,
 /// with its private key (which Rust gives out once, after adopting the new keys): the app saves
-/// it to the Keychain there and opens the recovered vaults. The model never keeps it.
+/// it to the Keychain there and opens the recovered vaults, and answers false when the key
+/// came but couldn't be saved. The model never keeps it.
 @MainActor @Observable
 final class LostKeysModel {
     enum Phase: Equatable {
@@ -72,7 +80,13 @@ final class LostKeysModel {
         let recovered: Bool
     }
 
+    static let keyNotSavedMessage =
+        "Couldn't save your new key on this device. Unlock with your new passphrase to finish."
+
     let username: String
+    /// The new private key came but couldn't be saved: unlocking with the new passphrase
+    /// hands it over again (and saves it the usual way).
+    private(set) var keyNotSaved = false
     /// The latest answer, without its private key.
     private(set) var info: RecoveryRequestInfo?
     private(set) var loaded = false
@@ -80,11 +94,11 @@ final class LostKeysModel {
     var error: String?
 
     @ObservationIgnored private let account: any LostKeysAccount
-    @ObservationIgnored private let received: @MainActor (RecoveryRequestInfo) async -> Void
+    @ObservationIgnored private let received: @MainActor (RecoveryRequestInfo) async -> Bool
     @ObservationIgnored private var generation = 0
 
     init(account: any LostKeysAccount, username: String,
-         received: @escaping @MainActor (RecoveryRequestInfo) async -> Void = { _ in }) {
+         received: @escaping @MainActor (RecoveryRequestInfo) async -> Bool = { _ in true }) {
         self.account = account
         self.username = username
         self.received = received
@@ -140,6 +154,12 @@ final class LostKeysModel {
         }
     }
 
+    /// "Your new key: 12345 …" while the request is open and this device knows the new keys.
+    var fingerprintLine: String? {
+        guard phase == .open, let fingerprint = info?.fingerprint else { return nil }
+        return "Your new key: \(fingerprint)"
+    }
+
     /// The vaults the request listed, in its order. `name` maps an entry id on this device to
     /// its vault's name; others show their short id.
     func rows(name: (String) -> String?) -> [VaultRow] {
@@ -186,11 +206,13 @@ final class LostKeysModel {
         let account = account
         do {
             var answer = try await Task.detached { try account.recoveryRequestStatus() }.value
-            if let answer { await received(answer) }
+            var saved = true
+            if let answer { saved = await received(answer) }
             answer?.privateKey = nil
+            if !saved { keyNotSaved = true }
             guard mine == generation else { return }
             info = answer
-            error = nil
+            error = keyNotSaved ? Self.keyNotSavedMessage : nil
         } catch {
             guard mine == generation else { return }
             self.error = presentableMessage(error)

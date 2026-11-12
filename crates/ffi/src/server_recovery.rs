@@ -158,6 +158,11 @@ impl RecoveryMemory {
         UserKeyPair::from_private_bytes(&bytes).ok()
     }
 
+    /// The public keys of the requested key pair, if one waits for approval.
+    pub(crate) fn requested_public(&self) -> Option<UserPublicKeys> {
+        self.requested.as_ref().map(UserKeyPair::public)
+    }
+
     /// Takes the requested key pair out, so only one caller adopts it.
     pub(crate) fn take_requested(&mut self) -> Option<UserKeyPair> {
         self.requested.take()

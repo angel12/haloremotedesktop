@@ -111,7 +111,11 @@ struct ServerSignInSheet: View {
                                 showLostKeys(.lostKeys)
                             },
                             onCancelled: { leaveLostKeys(server) },
-                            onClose: { dismiss() })
+                            onClose: { dismiss() },
+                            onKeyNotSaved: {
+                                notice = LostKeysModel.keyNotSavedMessage
+                                step = .passphrase
+                            })
                     }
                 }
             }

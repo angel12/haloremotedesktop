@@ -79,7 +79,10 @@
 #   (There is no private key in the return value: it reaches Swift once, below.)
 # - recoveryRequestStatus() -> RecoveryRequestInfo?: nil when they never asked. state (RecoveryRequestState .open,
 #   .approved, .denied, .cancelled, .expired), createdAt, expiresAt, vaults: [RequestVaultInfo] (vaultId, entryId?,
-#   state RequestVaultState .recovered, .waitingForHolder, .waitingForManager), privateKey: KeyHandoff?. Once
+#   state RequestVaultState .recovered, .waitingForHolder, .waitingForManager), fingerprint: String? (R4 Task 2 fix:
+#   the new keys' fingerprint, six groups of five digits like RecoveryRequestView.fingerprint, for the requester to
+#   compare with the admin; from the requested keys while they wait on this device, the account's keys once adopted;
+#   nil when this device doesn't know them), privateKey: KeyHandoff?. Once
 #   approved, THIS CALL ADOPTS the requested key pair on the device if that has not happened (.keyChanged when the
 #   server holds other keys: nothing is adopted or handed out), and the first call after the adoption carries the
 #   private bytes for the Keychain in `privateKey`, ONCE; every later call has nil.
@@ -223,7 +226,8 @@
 9271: public struct PendingRecoverInfo: Equatable, Hashable { userId: String; username: String; fingerprint: String;
           approvedAt: Int64; approvedBy: String? }
 9425: public struct RecoveryRequestInfo: Equatable, Hashable { state: RecoveryRequestState; createdAt: Int64;
-          expiresAt: Int64; vaults: [RequestVaultInfo]; privateKey: KeyHandoff? }   (privateKey: once, see App contract)
+          expiresAt: Int64; vaults: [RequestVaultInfo]; fingerprint: String?; privateKey: KeyHandoff? }
+          (privateKey: once, see App contract; fingerprint added in R4 Task 2 fix round 1, memberwise init order as shown)
 9528: public struct RecoveryRequestView: Equatable, Hashable { id: String; username: String; createdAt: Int64;
           deviceName: String?; ip: String?; fingerprint: String; recoverableVaults: UInt32; managerVaults: UInt32 }
 9659: public struct RecoveryStatus: Equatable, Hashable { setUp: Bool; fingerprint: String?; qr: String?;

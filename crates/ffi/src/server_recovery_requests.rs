@@ -88,6 +88,12 @@ pub struct RecoveryRequestInfo {
     pub expires_at: i64,
     /// The user's vaults, each as it comes back.
     pub vaults: Vec<RequestVaultInfo>,
+    /// The new keys' fingerprint (six groups of five digits), for the user to
+    /// compare with the one a Recovery admin sees: the requested keys while
+    /// they wait on this device, the account's keys once adopted. `None` when
+    /// this device doesn't know them (the request was made elsewhere, or the
+    /// app restarted before approval).
+    pub fingerprint: Option<String>,
     /// The requested key pair's private bytes, for the Keychain: given once,
     /// by the first call after this device adopted the keys (the server holds
     /// exactly them). `None` otherwise, and never before the approval.
@@ -188,8 +194,14 @@ fn info_of(
     mine: &MyRecoveryRequest,
     private_key: Option<KeyHandoff>,
 ) -> RecoveryRequestInfo {
+    let new_keys = account.with_recovery(|m| m.requested_public()).or_else(|| {
+        (mine.state == RequestState::Approved)
+            .then(|| account.keys_copy().ok().map(|k| k.public()))
+            .flatten()
+    });
     RecoveryRequestInfo {
         private_key,
+        fingerprint: new_keys.map(|k| fingerprint(&k).display()),
         state: mine.state.into(),
         created_at: mine.created_at,
         expires_at: mine.expires_at,

@@ -823,22 +823,30 @@ final class AppStore {
     /// unlocked), so its private key reaches the Keychain with no screen open.
     func readRecoveryRequest(of server: ServerStore) async {
         let account = server.account
-        let read = Task.detached { try account.recoveryRequestStatus() }
-        guard let info = try? await read.value else { return }
-        await recoveryRequestReceived(info, on: server)
+        do {
+            guard let info = try await Task.detached(operation: { try account.recoveryRequestStatus() }).value
+            else { return }
+            if !(await recoveryRequestReceived(info, on: server)) { message = LostKeysModel.keyNotSavedMessage }
+        } catch {
+            message = presentableMessage(error)
+        }
     }
 
     /// Every read of the user's request comes here first: the private key Rust hands out ONCE,
     /// after adopting the new keys, goes into the Keychain; then the recovered vaults on this
-    /// device open from their new grants (Halo doesn't attach them by itself).
-    func recoveryRequestReceived(_ info: RecoveryRequestInfo, on server: ServerStore) async {
+    /// device open from their new grants (Halo doesn't attach them by itself). False when the
+    /// key came but the Keychain refused it: it isn't handed out again, so the new passphrase
+    /// must unlock the key pair (which saves it the usual way).
+    @discardableResult
+    func recoveryRequestReceived(_ info: RecoveryRequestInfo, on server: ServerStore) async -> Bool {
+        var saved = true
         if let key = info.privateKey {
-            if !server.savePrivateKey(key) { message = Self.biometricsUnavailable }
-            passphrases.record(server.id)
+            saved = server.savePrivateKey(key)
+            if saved { passphrases.record(server.id) }
         }
-        guard info.state == .approved else { return }
+        guard info.state == .approved else { return saved }
         server.refresh()
-        guard server.keyPairUnlocked else { return }
+        guard server.keyPairUnlocked else { return saved }
         let recovered = Set(info.vaults.filter { $0.state == .recovered }.compactMap(\.entryId))
         for vault in vaults where recovered.contains(vault.id) && vault.serverAccountId == server.id
             && vault.phase == .locked {
@@ -848,6 +856,7 @@ final class AppStore {
             } catch { vault.message = presentableMessage(error) }
         }
         derivePhase()
+        return saved
     }
 
     // MARK: Server Account sheet (server spec §5.2)
@@ -1160,7 +1169,9 @@ final class AppStore {
             Task { await self.readRecoveryRequest(of: server) }
         }
         server.onKeyPairUnlocked = { [weak self, weak server] in
-            guard let self, let server, server.recoveryRequestState != nil else { return }
+            // Only a request that may still hand over keys (a decided one has none to give).
+            guard let self, let server, let state = server.recoveryRequestState,
+                  state == .open || state == .approved else { return }
             Task { await self.readRecoveryRequest(of: server) }
         }
         return server

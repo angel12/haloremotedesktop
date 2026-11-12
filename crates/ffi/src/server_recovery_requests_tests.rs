@@ -198,6 +198,15 @@ fn a_lost_account_comes_back_through_a_holder() {
     assert!(status.expires_at > status.created_at);
 
     let view = the_request_of(&s.ada, "bob");
+    // The requester sees the fingerprint the holder compares with.
+    assert_eq!(
+        status.fingerprint.as_deref(),
+        Some(view.fingerprint.as_str())
+    );
+    // A device that didn't make the request doesn't know the new keys.
+    let elsewhere = s.bob.recovery_request_status().unwrap().unwrap();
+    assert_eq!(elsewhere.state, RecoveryRequestState::Open);
+    assert_eq!(elsewhere.fingerprint, None);
     assert_eq!(view.recoverable_vaults, 2);
     assert_eq!(view.manager_vaults, 0);
     assert_eq!(view.device_name.as_deref(), Some("Bob's new Mac"));
@@ -220,6 +229,11 @@ fn a_lost_account_comes_back_through_a_holder() {
     let new_keys =
         UserKeyPair::from_private_bytes(&after.private_key.clone().unwrap().bytes).unwrap();
     assert_eq!(view.fingerprint, fingerprint(&new_keys.public()).display());
+    // Adopted: still the same fingerprint, now from the account's keys.
+    assert_eq!(
+        after.fingerprint.as_deref(),
+        Some(view.fingerprint.as_str())
+    );
     assert!(bob_new
         .recovery_request_status()
         .unwrap()

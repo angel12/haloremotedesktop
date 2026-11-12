@@ -87,6 +87,8 @@ struct RecoveryWaitingView: View {
     let onAskAgain: () -> Void
     let onCancelled: () -> Void
     let onClose: () -> Void
+    /// The new private key couldn't be saved: the new passphrase must unlock the key pair.
+    let onKeyNotSaved: () -> Void
     @State private var confirmingCancel = false
 
     var body: some View {
@@ -100,6 +102,15 @@ struct RecoveryWaitingView: View {
                 }
                 if let detail = model.detail {
                     Text(detail).foregroundStyle(.secondary)
+                }
+            }
+            if let line = model.fingerprintLine {
+                Section {
+                    Text(line)
+                        .font(.system(.body, design: .monospaced))
+                        .accessibilityIdentifier("recoveryFingerprint")
+                } footer: {
+                    Text("The Recovery admin compares it with you before approving.")
                 }
             }
             let rows = model.rows { store.vault($0)?.name }
@@ -160,6 +171,7 @@ struct RecoveryWaitingView: View {
         // vaults that come back one by one.
         .onChange(of: server.recoveryRequestState) { _, _ in Task { await model.refresh() } }
         .onChange(of: server.keyPairUnlocked) { _, _ in Task { await model.refresh() } }
+        .onChange(of: model.keyNotSaved) { _, notSaved in if notSaved { onKeyNotSaved() } }
         .task(id: model.phase) {
             guard model.phase == .open || model.phase == .approved else { return }
             while !Task.isCancelled {
