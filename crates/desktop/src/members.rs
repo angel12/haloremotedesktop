@@ -23,14 +23,12 @@ use halo_ffi::{
     PendingRecoverInfo, SavedSignIn, ServerAccount, UserCandidate, VaultMembers, VaultRecovery,
     VaultRecoveryState,
 };
-use iced::widget::{
-    button, checkbox, column, pick_list, qr_code, radio, row, rule, scrollable, text, text_input,
-    toggler, Column,
-};
-use iced::{Element, Fill, Font, Task};
+use iced::widget::{button, column, container, pick_list, qr_code, row, space, text, Column};
+use iced::{border, Element, Fill, Font, Task, Theme};
 
 use crate::dates::{day, stamp};
 use crate::server::Event;
+use crate::ui::{self, Icon};
 use crate::worker::blocking;
 
 const TURN_OFF_RECOVERY: &str = "Admins won't be able to recover this vault. Keys will rotate.";
@@ -1197,15 +1195,24 @@ impl MembersPane {
     // --- view ---------------------------------------------------------------------
 
     pub fn view(&self) -> Element<'_, MembersMessage> {
-        let mut body = column![row![
-            text(format!("{}: Members", self.name)).size(24).width(Fill),
-            button("Done").on_press(MembersMessage::Close),
-        ]
-        .align_y(iced::Center)]
-        .spacing(12)
-        .max_width(620);
+        let mut body = Column::new().spacing(ui::SPACE_M);
         body = match &self.mode {
-            Mode::List => self.list_view(body),
+            Mode::List => {
+                body = body.push(
+                    column![ui::title("Members"), ui::caption(self.name.as_str())].spacing(2),
+                );
+                let body = self.list_view(body);
+                body.push(
+                    row![
+                        ui::destructive_button("Leave Vault…", Some(MembersMessage::StartLeave)),
+                        ui::dialog_buttons(
+                            None,
+                            ui::primary_button("Done", Some(MembersMessage::Close)),
+                        ),
+                    ]
+                    .align_y(iced::Center),
+                )
+            }
             Mode::Add(f) => body.push(self.add_view(f)),
             Mode::Edit(f) => body.push(self.edit_view(f)),
             Mode::Verify(f) => body.push(self.verify_view(f)),
@@ -1255,12 +1262,11 @@ impl MembersPane {
                 "Leave Vault".into(),
             )),
         };
-        // Room for the scrollbar, which draws over the content.
-        scrollable(body.padding(iced::padding::right(16))).into()
+        body.into()
     }
 
     /// A question with the call it asks about. Only Cancel backs out; the
-    /// button is a danger one except for trusting a key.
+    /// button is a destructive one except for trusting a key.
     fn confirm_view(&self, title: String, message: &str, go: String) -> Column<'_, MembersMessage> {
         let danger = !go.starts_with("Trust");
         let label = if self.busy {
@@ -1269,28 +1275,24 @@ impl MembersPane {
             go
         };
         let mut go =
-            button(text(label)).on_press_maybe((!self.busy).then_some(MembersMessage::Confirm));
-        if danger {
-            go = go.style(button::danger);
-        }
+            ui::push(label).on_press_maybe((!self.busy).then_some(MembersMessage::Confirm));
+        go = if danger {
+            go.style(ui::destructive_prominent)
+        } else {
+            go.style(ui::prominent)
+        };
         column![
-            text(title).size(18),
-            text(message.to_owned()),
+            ui::title(title),
+            ui::footnote(message.to_owned()),
             self.error_line(&self.error),
-            row![
-                button("Cancel")
-                    .style(button::secondary)
-                    .on_press(MembersMessage::Back),
-                go,
-            ]
-            .spacing(12),
+            ui::dialog_buttons(Some(("Cancel", MembersMessage::Back)), go),
         ]
-        .spacing(10)
+        .spacing(ui::SPACE_M)
     }
 
     fn error_line<'a>(&self, error: &'a Option<String>) -> Element<'a, MembersMessage> {
         match error {
-            Some(e) => text(e.as_str()).style(text::danger).into(),
+            Some(e) => ui::error(e.as_str()).into(),
             None => column![].into(),
         }
     }
@@ -1298,7 +1300,7 @@ impl MembersPane {
     fn list_view<'a>(&'a self, mut body: Column<'a, MembersMessage>) -> Column<'a, MembersMessage> {
         body = body.push(self.error_line(&self.error));
         if !self.loaded {
-            return body.push(text("Checking the member list…"));
+            return body.push(ui::footnote("Checking the member list…"));
         }
         let Some(info) = &self.info else {
             return body;
@@ -1307,25 +1309,20 @@ impl MembersPane {
 
         let waiting = self.waiting();
         if !waiting.is_empty() {
-            body = body
-                .push(rule::horizontal(1))
-                .push(text("Waiting for you").size(18));
-            for p in waiting {
-                body = body.push(self.waiting_row(p));
-            }
-            body = body.push(
-                text(
-                    "An administrator reset these members' keys. Compare the fingerprint with \
-                     them before you re-add them.",
-                )
-                .size(13)
-                .style(text::secondary),
-            );
+            body = body.push(ui::section(
+                Some("Waiting for you"),
+                waiting.into_iter().map(|p| self.waiting_row(p)).collect(),
+                Some(
+                    ui::footnote(
+                        "An administrator reset these members' keys. Compare the fingerprint \
+                         with them before you re-add them.",
+                    )
+                    .into(),
+                ),
+            ));
         }
 
-        body = body
-            .push(rule::horizontal(1))
-            .push(text("Members").size(18));
+        let mut rows: Vec<Element<'a, MembersMessage>> = Vec::new();
         if self.rotation.is_some() || info.rotating {
             let line = match self.rotation {
                 Some((done, total)) if total > 0 => {
@@ -1333,20 +1330,20 @@ impl MembersPane {
                 }
                 _ => "Rotating the vault's keys…".to_owned(),
             };
-            body = body.push(text(line).size(13).style(text::warning));
+            rows.push(warning_row(line));
         } else if info.rotation_due {
-            body = body.push(text("Key rotation pending").size(13).style(text::warning));
+            rows.push(warning_row("Key rotation pending".to_owned()));
         }
         for m in &info.members {
-            body = body.push(self.member_row(m, manager));
+            rows.push(self.member_row(m, manager));
         }
         if manager {
-            body = body.push(
-                button("Add Member…")
-                    .style(button::secondary)
-                    .on_press_maybe((!self.busy).then_some(MembersMessage::StartAdd)),
-            );
+            rows.push(trailing(ui::link_button(
+                "Add Member…",
+                (!self.busy).then_some(MembersMessage::StartAdd),
+            )));
         }
+        body = body.push(ui::section(Some("Members"), rows, None));
 
         if manager || !self.rules.is_empty() || self.rules_error.is_some() {
             body = body.push(self.groups_view(manager));
@@ -1356,12 +1353,7 @@ impl MembersPane {
             body = body.push(self.sharing_view());
         }
         body = body.push(self.history_view());
-        body = body.push(self.saved_view());
-        body.push(rule::horizontal(1)).push(
-            button("Leave Vault…")
-                .style(button::danger)
-                .on_press(MembersMessage::StartLeave),
-        )
+        body.push(self.saved_view())
     }
 
     fn waiting_row<'a>(&'a self, p: &'a PendingRecoverInfo) -> Element<'a, MembersMessage> {
@@ -1369,27 +1361,26 @@ impl MembersPane {
             Some(by) => format!("Approved {} by {by}", stamp(p.approved_at)),
             None => format!("Approved {}", stamp(p.approved_at)),
         };
-        let go = |label: &'static str, message| {
-            button(text(label).size(13))
-                .style(button::secondary)
-                .on_press_maybe((!self.busy).then_some(message))
-        };
+        let go =
+            |label: &'static str, message| ui::link_button(label, (!self.busy).then_some(message));
         column![
-            text(format!("{} (keys reset)", p.username)),
-            text(format!("New key: {}", p.fingerprint))
-                .size(13)
-                .font(Font::MONOSPACE),
-            text(approved).size(13).style(text::secondary),
+            row![
+                ui::icon(Icon::UserRound, 18.0).style(ui::secondary_text),
+                ui::body(format!("{} (keys reset)", p.username)),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+            mono(format!("New key: {}", p.fingerprint)),
+            ui::caption(approved),
             row![
                 go("Re-add", MembersMessage::Readd(p.user_id.clone())),
                 go("Not now", MembersMessage::NotNow(p.user_id.clone())),
-                go(
+                danger_link(
                     "Remove Instead…",
-                    MembersMessage::StartRemoveInstead(p.user_id.clone())
-                )
-                .style(button::danger),
+                    (!self.busy).then(|| MembersMessage::StartRemoveInstead(p.user_id.clone())),
+                ),
             ]
-            .spacing(8),
+            .spacing(12),
         ]
         .spacing(4)
         .into()
@@ -1403,59 +1394,62 @@ impl MembersPane {
         };
         let (badge, warn) = badge(m);
         let mut details = column![
-            text(name),
-            text(format!(
+            ui::body(name),
+            ui::caption(format!(
                 "{} · {}",
                 role_title(m.role),
                 scope_summary(&m.scope)
-            ))
-            .size(13)
-            .style(text::secondary),
-        ];
+            )),
+        ]
+        .spacing(1);
         if !m.via_groups.is_empty() {
-            details = details.push(
-                text(format!("via {}", m.via_groups.join(", ")))
-                    .size(13)
-                    .style(text::secondary),
-            );
+            details = details.push(ui::caption(format!("via {}", m.via_groups.join(", "))));
         }
         let top = row![
+            ui::icon(Icon::UserRound, 18.0).style(ui::secondary_text),
             details.width(Fill),
-            text(badge)
-                .size(13)
-                .style(if warn { text::danger } else { text::secondary }),
+            badge_pill(badge, warn),
         ]
-        .spacing(8);
+        .spacing(8)
+        .align_y(iced::Center);
         // What the row offers: comparing is for everyone else, changing for Managers.
-        let go = |label: &'static str, message| {
-            button(text(label).size(13))
-                .style(button::secondary)
-                .on_press_maybe((!self.busy).then_some(message))
-        };
-        let mut actions = row![].spacing(8);
+        let go =
+            |label: &'static str, message| ui::link_button(label, (!self.busy).then_some(message));
+        let mut actions = row![].spacing(12);
+        let mut any = false;
         if !m.is_me {
+            any = true;
             actions = actions.push(go(
                 "Verify…",
                 MembersMessage::StartVerify(m.user_id.clone()),
             ));
         }
         if manager && !m.departed {
+            any = true;
             actions = actions.push(go(
                 "Change Role or Access…",
                 MembersMessage::StartEdit(m.user_id.clone()),
             ));
         }
         if manager && !m.is_me {
-            actions = actions.push(
-                go("Remove…", MembersMessage::StartRemove(m.user_id.clone())).style(button::danger),
-            );
+            any = true;
+            actions = actions.push(danger_link(
+                "Remove…",
+                (!self.busy).then(|| MembersMessage::StartRemove(m.user_id.clone())),
+            ));
         }
-        column![top, actions].spacing(4).into()
+        let mut c = column![top].spacing(4);
+        if any {
+            c = c.push(container(actions).padding(iced::padding::left(26)));
+        }
+        c.into()
     }
 
-    fn groups_view(&self, manager: bool) -> Column<'_, MembersMessage> {
-        let mut c = column![rule::horizontal(1), text("Directory groups").size(18)].spacing(8);
-        c = c.push(self.error_line(&self.rules_error));
+    fn groups_view(&self, manager: bool) -> Element<'_, MembersMessage> {
+        let mut rows: Vec<Element<'_, MembersMessage>> = Vec::new();
+        if self.rules_error.is_some() {
+            rows.push(self.error_line(&self.rules_error));
+        }
         for r in &self.rules {
             let people = if r.matching_users == 1 {
                 "1 person".to_owned()
@@ -1463,123 +1457,124 @@ impl MembersPane {
                 format!("{} people", r.matching_users)
             };
             let mut details = column![
-                text(r.group_name.as_str()),
-                text(format!(
+                ui::body(r.group_name.as_str()),
+                ui::caption(format!(
                     "{} · {} · {people}",
                     role_title(r.role),
                     scope_summary(&r.scope)
-                ))
-                .size(13)
-                .style(text::secondary),
-            ];
+                )),
+            ]
+            .spacing(1);
             if r.removed_by_admin {
                 details = details.push(
-                    text("Removed by an administrator")
-                        .size(13)
-                        .style(text::warning),
+                    ui::caption("Removed by an administrator")
+                        .style(ui::tone_text(ui::Tone::Attention)),
                 );
             }
-            let mut line = row![details.width(Fill)].align_y(iced::Center);
+            let mut line = row![
+                ui::icon(Icon::Users, 18.0).style(ui::secondary_text),
+                details.width(Fill)
+            ]
+            .spacing(8)
+            .align_y(iced::Center);
             if manager {
-                line = line.push(
-                    button(text("Remove…").size(13))
-                        .style(button::danger)
-                        .on_press_maybe(
-                            (!self.busy)
-                                .then_some(MembersMessage::StartRemoveRule(r.rule_id.clone())),
-                        ),
-                );
+                line = line.push(danger_link(
+                    "Remove…",
+                    (!self.busy).then(|| MembersMessage::StartRemoveRule(r.rule_id.clone())),
+                ));
             }
-            c = c.push(line);
+            rows.push(line.into());
         }
         if self.rules.is_empty() && self.rules_loaded && self.rules_error.is_none() {
-            c = c.push(text("No group rules.").size(13).style(text::secondary));
+            rows.push(ui::caption("No group rules.").into());
         }
         if self.grants > 0 {
-            c = c.push(
-                text(format!(
-                    "Adding {} {} the group rules admit…",
-                    self.grants,
-                    if self.grants == 1 { "person" } else { "people" }
-                ))
-                .size(13)
-                .style(text::warning),
-            );
+            rows.push(warning_row(format!(
+                "Adding {} {} the group rules admit…",
+                self.grants,
+                if self.grants == 1 { "person" } else { "people" }
+            )));
         }
         if manager {
-            c = c.push(
-                button("Add Group Rule…")
-                    .style(button::secondary)
-                    .on_press_maybe((!self.busy).then_some(MembersMessage::StartAddRule)),
-            );
+            rows.push(trailing(ui::link_button(
+                "Add Group Rule…",
+                (!self.busy).then_some(MembersMessage::StartAddRule),
+            )));
         }
-        c.push(text(TRUST_LINE).size(13).style(text::secondary))
+        ui::section(
+            Some("Directory groups"),
+            rows,
+            Some(ui::footnote(TRUST_LINE).into()),
+        )
     }
 
-    fn recovery_view(&self, manager: bool) -> Column<'_, MembersMessage> {
-        let mut c = column![rule::horizontal(1), text("Recovery").size(18)].spacing(8);
-        c = c.push(self.error_line(&self.recovery_error));
+    fn recovery_view(&self, manager: bool) -> Element<'_, MembersMessage> {
+        let mut rows: Vec<Element<'_, MembersMessage>> = Vec::new();
+        if self.recovery_error.is_some() {
+            rows.push(self.error_line(&self.recovery_error));
+        }
         let status = match &self.recovery {
             Some(_) if self.recovery_on() => "Recoverable by admins",
             Some(_) => "Not recoverable",
             None => "Checking…",
         };
         if manager {
-            c = c.push(
-                toggler(self.recovery_on())
-                    .label("Admin recovery")
-                    .on_toggle_maybe(
-                        (self.recovery.is_some() && !self.busy)
-                            .then_some(MembersMessage::ToggleRecovery),
-                    ),
-            );
+            rows.push(ui::form_row(
+                "Admin recovery",
+                ui::switch(self.recovery_on()).on_toggle_maybe(
+                    (self.recovery.is_some() && !self.busy)
+                        .then_some(MembersMessage::ToggleRecovery),
+                ),
+            ));
         }
-        c = c.push(text(status).size(13).style(text::secondary));
+        rows.push(ui::form_row("Status", ui::caption(status)));
         if let Some(fp) = self
             .recovery
             .as_ref()
             .filter(|_| self.recovery_on())
             .and_then(|r| r.fingerprint.as_ref())
         {
-            c = c.push(
-                text(format!("Recovery key: {fp}"))
-                    .size(13)
-                    .font(Font::MONOSPACE),
-            );
+            rows.push(ui::form_row("Recovery key", mono(fp.to_string())));
         }
         if let Some(changed) = self.changed_key.as_ref().filter(|_| manager) {
-            c = c.push(
+            rows.push(
                 column![
-                    text("The server's recovery key changed").style(text::warning),
-                    text("Compare this fingerprint with a Recovery admin before you trust it:")
-                        .size(13)
-                        .style(text::secondary),
-                    text(changed.as_str()).size(13).font(Font::MONOSPACE),
-                    button("Trust New Key")
-                        .style(button::secondary)
-                        .on_press_maybe((!self.busy).then_some(MembersMessage::StartTrust)),
+                    warning_row("The server's recovery key changed".to_owned()),
+                    ui::caption(
+                        "Compare this fingerprint with a Recovery admin before you trust it:"
+                    ),
+                    mono(changed.clone()),
+                    ui::link_button(
+                        "Trust New Key",
+                        (!self.busy).then_some(MembersMessage::StartTrust),
+                    ),
                 ]
-                .spacing(4),
+                .spacing(4)
+                .into(),
             );
         }
-        c
+        ui::section(Some("Recovery"), rows, None)
     }
 
-    fn sharing_view(&self) -> Column<'_, MembersMessage> {
-        let mut c = column![rule::horizontal(1), text("Credential sharing").size(18)].spacing(8);
+    fn sharing_view(&self) -> Element<'_, MembersMessage> {
+        let mut rows: Vec<Element<'_, MembersMessage>> = Vec::new();
         let choices: Vec<Choice> = self.credentials.iter().cloned().map(Choice).collect();
         let picked = self
             .sharing
             .as_ref()
             .and_then(|s| choices.iter().find(|c| c.0.id == s.credential).cloned());
-        c = c.push(
+        rows.push(ui::form_row(
+            "Credential",
             pick_list(choices, picked, |c: Choice| {
                 MembersMessage::PickCredential(c.0.id)
             })
-            .placeholder("Choose a credential"),
-        );
+            .placeholder("Choose a credential")
+            .text_size(ui::BODY)
+            .padding([3, 8])
+            .style(ui::menu_style),
+        ));
         let Some(s) = self.sharing.as_ref().filter(|s| s.loaded) else {
-            return c;
+            return ui::section(Some("Credential sharing"), rows, None);
         };
         let live: Vec<&MemberInfo> = self
             .info
@@ -1587,270 +1582,251 @@ impl MembersPane {
             .flat_map(|i| &i.members)
             .filter(|m| !m.departed)
             .collect();
+        let mut notes = column![].spacing(4);
         if live.iter().any(|m| m.scope == CredentialScope::All) {
-            c = c.push(
-                text("Members with all credentials always have it.")
-                    .size(13)
-                    .style(text::secondary),
-            );
+            notes = notes.push(ui::footnote("Members with all credentials always have it."));
         }
         let selectable = self.selectable();
         if selectable.is_empty() {
-            c = c.push(
-                text(
-                    "No member has Selected credentials. Choose Selected for someone in \
-                     Members first.",
-                )
-                .size(13)
-                .style(text::secondary),
-            );
+            notes = notes.push(ui::footnote(
+                "No member has Selected credentials. Choose Selected for someone in \
+                 Members first.",
+            ));
         }
         for m in selectable {
             let id = m.user_id.clone();
-            c = c.push(
-                checkbox(s.ticked.contains(&m.user_id))
-                    .label(m.username.as_str())
+            rows.push(ui::form_row(
+                m.username.as_str(),
+                ui::switch(s.ticked.contains(&m.user_id))
                     .on_toggle(move |on| MembersMessage::ToggleShare(id.clone(), on)),
-            );
+            ));
         }
         if !s.original.is_subset(&s.ticked) {
-            c = c.push(
-                text("Taking this credential away from someone rotates the vault's keys.")
-                    .size(13)
-                    .style(text::secondary),
-            );
+            notes = notes.push(ui::footnote(
+                "Taking this credential away from someone rotates the vault's keys.",
+            ));
         }
-        c.push(
-            button("Save")
-                .on_press_maybe(
-                    (s.ticked != s.original && !self.busy).then_some(MembersMessage::SaveSharing),
-                )
-                .style(button::secondary),
-        )
+        rows.push(trailing(ui::secondary_button(
+            "Save",
+            (s.ticked != s.original && !self.busy).then_some(MembersMessage::SaveSharing),
+        )));
+        ui::section(Some("Credential sharing"), rows, Some(notes.into()))
     }
 
-    fn history_view(&self) -> Column<'_, MembersMessage> {
-        let mut c = column![rule::horizontal(1)].spacing(8);
+    fn history_view(&self) -> Element<'_, MembersMessage> {
         let shown = !matches!(self.history, HistoryState::Hidden);
-        c = c.push(
-            button(if shown { "Hide History" } else { "History" })
-                .style(button::secondary)
-                .on_press(MembersMessage::ToggleHistory),
-        );
+        let mut rows: Vec<Element<'_, MembersMessage>> = vec![ui::form_row(
+            "Vault history",
+            ui::link_button(
+                if shown { "Hide" } else { "Show" },
+                Some(MembersMessage::ToggleHistory),
+            ),
+        )];
         match &self.history {
             HistoryState::Hidden => {}
-            HistoryState::Loading => c = c.push(text("Loading…").size(13)),
+            HistoryState::Loading => rows.push(ui::caption("Loading…").into()),
             HistoryState::Shown(items) if items.is_empty() => {
-                c = c.push(text("No history yet").size(13).style(text::secondary));
+                rows.push(ui::caption("No history yet").into());
             }
             HistoryState::Shown(items) => {
                 for i in items {
-                    c = c.push(
-                        column![
-                            text(i.text.as_str()),
-                            text(stamp(i.time)).size(13).style(text::secondary),
-                        ]
-                        .spacing(2),
+                    rows.push(
+                        column![ui::body(i.text.as_str()), ui::caption(stamp(i.time))]
+                            .spacing(2)
+                            .into(),
                     );
                 }
             }
         }
-        c
+        ui::section(None, rows, None)
     }
 
-    fn saved_view(&self) -> Column<'_, MembersMessage> {
-        let mut c = column![rule::horizontal(1), text("My saved sign-ins").size(18)].spacing(8);
-        if self.saved.is_empty() {
-            c = c.push(
-                text("None. A sign-in saved for one computer appears here.")
-                    .size(13)
-                    .style(text::secondary),
-            );
-        }
+    fn saved_view(&self) -> Element<'_, MembersMessage> {
+        let mut rows: Vec<Element<'_, MembersMessage>> = Vec::new();
         for s in &self.saved {
-            c = c.push(
+            rows.push(
                 row![
                     column![
-                        text(s.host_name.as_str()),
-                        text(s.username.as_str()).size(13).style(text::secondary),
+                        ui::body(s.host_name.as_str()),
+                        ui::caption(s.username.as_str()),
                     ]
+                    .spacing(1)
                     .width(Fill),
-                    button(text("Delete").size(13))
-                        .style(button::danger)
-                        .on_press(MembersMessage::DeleteSaved(s.host_id.clone())),
+                    danger_link(
+                        "Delete",
+                        Some(MembersMessage::DeleteSaved(s.host_id.clone())),
+                    ),
                 ]
-                .align_y(iced::Center),
+                .align_y(iced::Center)
+                .into(),
             );
         }
-        c
+        let footer = self
+            .saved
+            .is_empty()
+            .then(|| ui::footnote("None. A sign-in saved for one computer appears here.").into());
+        ui::section(Some("My saved sign-ins"), rows, footer)
     }
 
-    /// Role and credential pickers; `roles` are the roles on offer.
+    /// Role and credential pickers as form rows; `roles` are the roles on offer.
     fn draft_fields<'a>(
         &'a self,
         draft: &'a Draft,
         roles: &[MemberRole],
-    ) -> Column<'a, MembersMessage> {
-        let mut c = column![].spacing(8);
-        let mut line = row![text("Role")].spacing(12);
-        for r in roles {
-            line = line.push(radio(
-                role_title(*r),
-                *r,
-                Some(draft.role),
-                MembersMessage::SetRole,
-            ));
-        }
-        c = c.push(line);
+    ) -> Vec<Element<'a, MembersMessage>> {
+        let role_options: Vec<(&'static str, MemberRole)> =
+            roles.iter().map(|r| (role_title(*r), *r)).collect();
+        let mut rows = vec![ui::form_row(
+            "Role",
+            segmented(&role_options, Some(draft.role), MembersMessage::SetRole),
+        )];
         if !draft.scope_shown() {
-            return c.push(
-                text("A Manager always has access to all credentials.")
-                    .size(13)
-                    .style(text::secondary),
-            );
+            rows.push(ui::caption("A Manager always has access to all credentials.").into());
+            return rows;
         }
-        let mut line = row![text("Credentials")].spacing(12);
-        for (label, kind) in [
-            ("All", ScopeKind::All),
-            ("None", ScopeKind::None),
-            ("Selected", ScopeKind::Selected),
-        ] {
-            line = line.push(radio(
-                label,
-                kind,
+        rows.push(ui::form_row(
+            "Credentials",
+            segmented(
+                &[
+                    ("All", ScopeKind::All),
+                    ("None", ScopeKind::None),
+                    ("Selected", ScopeKind::Selected),
+                ],
                 Some(draft.kind),
                 MembersMessage::SetScope,
-            ));
-        }
-        c = c.push(line);
+            ),
+        ));
         if draft.kind == ScopeKind::Selected {
             if self.credentials.is_empty() {
-                c = c.push(
-                    text("This vault has no credentials yet.")
-                        .size(13)
-                        .style(text::secondary),
-                );
+                rows.push(ui::caption("This vault has no credentials yet.").into());
             }
             for cred in &self.credentials {
                 let id = cred.id.clone();
-                c = c.push(
-                    checkbox(draft.selected.contains(&cred.id))
-                        .label(cred.name.as_str())
+                rows.push(ui::form_row(
+                    cred.name.as_str(),
+                    ui::switch(draft.selected.contains(&cred.id))
                         .on_toggle(move |on| MembersMessage::ToggleCredential(id.clone(), on)),
-                );
+                ));
             }
             if draft.selected.is_empty() {
-                c = c.push(
-                    text("Tick at least one credential, or choose None.")
-                        .size(13)
-                        .style(text::secondary),
-                );
+                rows.push(ui::caption("Tick at least one credential, or choose None.").into());
             }
         }
-        c
+        rows
     }
 
     fn form_buttons<'a>(&'a self, go: &'a str, enabled: bool) -> Element<'a, MembersMessage> {
-        row![
-            button("Cancel")
-                .style(button::secondary)
-                .on_press(MembersMessage::Back),
-            button(text(if self.busy { "Working…" } else { go }))
-                .on_press_maybe((enabled && !self.busy).then_some(MembersMessage::Confirm)),
-        ]
-        .spacing(12)
-        .into()
+        ui::dialog_buttons(
+            Some(("Cancel", MembersMessage::Back)),
+            ui::primary_button(
+                if self.busy { "Working…" } else { go },
+                (enabled && !self.busy).then_some(MembersMessage::Confirm),
+            ),
+        )
     }
 
     fn add_view<'a>(&'a self, f: &'a AddForm) -> Column<'a, MembersMessage> {
-        let mut c = column![
-            text("Add Member").size(18),
-            self.error_line(&self.error),
-            text_input("Search by username", &f.query).on_input(MembersMessage::Query),
-        ]
-        .spacing(10);
+        let mut search: Vec<Element<'a, MembersMessage>> =
+            vec![ui::field("Search by username", &f.query)
+                .on_input(MembersMessage::Query)
+                .into()];
         if f.searching {
-            c = c.push(text("Searching…").size(13));
+            search.push(ui::caption("Searching…").into());
         }
         if let Some(e) = &f.search_error {
-            c = c.push(text(e.as_str()).style(text::danger));
+            search.push(ui::error(e.as_str()).into());
         }
-        for r in &f.results {
-            let (title, warn) = trust_badge(&r.trust);
-            let on = f.picked.as_ref().is_some_and(|p| p.user_id == r.user_id);
-            c = c.push(
-                button(row![
-                    text(r.username.as_str()).width(Fill),
-                    text(title)
-                        .size(13)
-                        .style(if warn { text::danger } else { text::base }),
-                ])
-                .width(Fill)
-                .style(if on {
-                    button::primary
-                } else {
-                    button::secondary
-                })
-                .on_press(MembersMessage::Pick(r.user_id.clone())),
-            );
+        let mut c = column![
+            ui::title("Add Member"),
+            self.error_line(&self.error),
+            ui::section(None, search, None),
+        ]
+        .spacing(ui::SPACE_M);
+        if !f.results.is_empty() {
+            let mut rows: Vec<Element<'a, MembersMessage>> = Vec::new();
+            for r in &f.results {
+                let (title, warn) = trust_badge(&r.trust);
+                let on = f.picked.as_ref().is_some_and(|p| p.user_id == r.user_id);
+                rows.push(
+                    button(
+                        row![
+                            ui::icon(Icon::UserRound, 16.0),
+                            ui::body(r.username.as_str()).width(Fill),
+                            badge_pill(title, warn),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Center),
+                    )
+                    .width(Fill)
+                    .padding([3, 6])
+                    .style(ui::list_row(on))
+                    .on_press(MembersMessage::Pick(r.user_id.clone()))
+                    .into(),
+                );
+            }
+            c = c.push(ui::section(Some("Results"), rows, None));
         }
         let Some(p) = &f.picked else {
             return c.push(self.form_buttons("Add", false));
         };
         let (title, _) = trust_badge(&p.trust);
-        c = c
-            .push(rule::horizontal(1))
-            .push(text(p.username.as_str()).size(16))
-            .push(text(format!("Fingerprint: {title}")).size(13));
+        let mut rows: Vec<Element<'a, MembersMessage>> =
+            vec![ui::form_row("Fingerprint", ui::caption(title))];
         match p.trust {
             KeyTrust::KeyChanged => {
-                c = c.push(
-                    text(format!(
+                rows.push(
+                    ui::error(format!(
                         "{}'s key changed. Halo won't add them.",
                         p.username
                     ))
-                    .size(13)
-                    .style(text::danger),
+                    .into(),
                 );
             }
             KeyTrust::New => {
-                c = c.push(
-                    text("Compare fingerprints with them before they read credentials.")
-                        .size(13)
-                        .style(text::secondary),
+                rows.push(
+                    ui::caption("Compare fingerprints with them before they read credentials.")
+                        .into(),
                 );
             }
             _ => {}
         }
-        c.push(
-            button("Verify…")
-                .style(button::secondary)
-                .on_press(MembersMessage::VerifyCandidate),
-        )
-        .push(self.draft_fields(
-            &f.draft,
-            &[MemberRole::Viewer, MemberRole::Editor, MemberRole::Manager],
-        ))
-        .push(self.form_buttons("Add", p.trust != KeyTrust::KeyChanged && f.draft.complete()))
+        rows.push(trailing(ui::link_button(
+            "Verify…",
+            Some(MembersMessage::VerifyCandidate),
+        )));
+        c.push(ui::section(Some(p.username.as_str()), rows, None))
+            .push(ui::section(
+                None,
+                self.draft_fields(
+                    &f.draft,
+                    &[MemberRole::Viewer, MemberRole::Editor, MemberRole::Manager],
+                ),
+                None,
+            ))
+            .push(self.form_buttons("Add", p.trust != KeyTrust::KeyChanged && f.draft.complete()))
     }
 
     fn edit_view<'a>(&'a self, f: &'a EditForm) -> Column<'a, MembersMessage> {
         let mut c = column![
-            text(format!("Change {}", f.username)).size(18),
+            ui::title(format!("Change {}", f.username)),
             self.error_line(&self.error),
-            self.draft_fields(
-                &f.draft,
-                &[MemberRole::Viewer, MemberRole::Editor, MemberRole::Manager],
+            ui::section(
+                None,
+                self.draft_fields(
+                    &f.draft,
+                    &[MemberRole::Viewer, MemberRole::Editor, MemberRole::Manager],
+                ),
+                Some(
+                    ui::footnote("Taking away a role or credentials rotates the vault's keys.")
+                        .into()
+                ),
             ),
-            text("Taking away a role or credentials rotates the vault's keys.")
-                .size(13)
-                .style(text::secondary),
         ]
-        .spacing(10);
+        .spacing(ui::SPACE_M);
         if f.asking {
             c = c
-                .push(text(format!("Change {} by hand?", f.username)))
-                .push(text(HAND_EDIT_WARNING).size(13).style(text::warning))
+                .push(ui::headline(format!("Change {} by hand?", f.username)))
+                .push(warning_row(HAND_EDIT_WARNING.to_owned()))
                 .push(self.form_buttons("Change by Hand", true));
         } else {
             c = c.push(self.form_buttons("Save", f.draft.complete()));
@@ -1859,91 +1835,176 @@ impl MembersPane {
     }
 
     fn rule_view<'a>(&'a self, f: &'a RuleForm) -> Column<'a, MembersMessage> {
-        let mut c = column![
-            text("Add Group Rule").size(18),
-            self.error_line(&self.rules_error),
-            text_input("Search by group name", &f.query).on_input(MembersMessage::GroupQuery),
-        ]
-        .spacing(10);
+        let mut search: Vec<Element<'a, MembersMessage>> =
+            vec![ui::field("Search by group name", &f.query)
+                .on_input(MembersMessage::GroupQuery)
+                .into()];
         if f.searching {
-            c = c.push(text("Searching…").size(13));
+            search.push(ui::caption("Searching…").into());
         }
         if let Some(e) = &f.search_error {
-            c = c.push(text(e.as_str()).style(text::danger));
+            search.push(ui::error(e.as_str()).into());
         }
-        for g in &f.results {
-            let on = f.picked.as_ref().is_some_and(|p| p.dn == g.dn);
-            c = c.push(
-                button(text(g.name.as_str()))
+        let mut c = column![
+            ui::title("Add Group Rule"),
+            self.error_line(&self.rules_error),
+            ui::section(None, search, None),
+        ]
+        .spacing(ui::SPACE_M);
+        if !f.results.is_empty() {
+            let mut rows: Vec<Element<'a, MembersMessage>> = Vec::new();
+            for g in &f.results {
+                let on = f.picked.as_ref().is_some_and(|p| p.dn == g.dn);
+                rows.push(
+                    button(
+                        row![ui::icon(Icon::Users, 16.0), ui::body(g.name.as_str())]
+                            .spacing(8)
+                            .align_y(iced::Center),
+                    )
                     .width(Fill)
-                    .style(if on {
-                        button::primary
-                    } else {
-                        button::secondary
-                    })
-                    .on_press(MembersMessage::PickGroup(g.dn.clone())),
-            );
+                    .padding([3, 6])
+                    .style(ui::list_row(on))
+                    .on_press(MembersMessage::PickGroup(g.dn.clone()))
+                    .into(),
+                );
+            }
+            c = c.push(ui::section(Some("Groups"), rows, None));
         }
         if let Some(p) = &f.picked {
-            c = c
-                .push(rule::horizontal(1))
-                .push(text(p.name.as_str()).size(16))
+            c = c.push(ui::section(
+                Some(p.name.as_str()),
                 // A rule never makes a Manager.
-                .push(self.draft_fields(&f.draft, &[MemberRole::Viewer, MemberRole::Editor]))
-                .push(
-                    text(
+                self.draft_fields(&f.draft, &[MemberRole::Viewer, MemberRole::Editor]),
+                Some(
+                    ui::footnote(
                         "Everyone in the group gets this. A rule never makes a Manager; add \
                          Managers by hand.",
                     )
-                    .size(13)
-                    .style(text::secondary),
-                );
+                    .into(),
+                ),
+            ));
         }
-        c.push(text(TRUST_LINE).size(13).style(text::secondary))
+        c.push(ui::footnote(TRUST_LINE))
             .push(self.form_buttons("Add", f.picked.is_some() && f.draft.complete()))
     }
 
     fn verify_view<'a>(&'a self, f: &'a VerifyForm) -> Column<'a, MembersMessage> {
-        fn section<'a>(
+        fn fingerprint<'a>(
             title: String,
             info: &'a FingerprintInfo,
             qr: Option<&'a qr_code::Data>,
-        ) -> Column<'a, MembersMessage> {
-            let mut c = column![
-                text(title).size(16),
-                text(info.digits.as_str()).font(Font::MONOSPACE),
-            ]
-            .spacing(6);
+        ) -> Element<'a, MembersMessage> {
+            let mut rows: Vec<Element<'a, MembersMessage>> =
+                vec![ui::headline(title).into(), mono(info.digits.clone())];
             if let Some(data) = qr {
-                c = c.push(crate::qr::code(data, 5.0));
+                rows.push(crate::qr::code(data, 5.0).into());
             }
-            c
+            ui::section(None, rows, None)
         }
         column![
-            text(format!("Verify {}", f.username)).size(18),
+            ui::title(format!("Verify {}", f.username)),
             self.error_line(&self.error),
-            section("Your fingerprint".into(), &f.mine, f.my_qr.as_ref()),
-            section(
+            fingerprint("Your fingerprint".into(), &f.mine, f.my_qr.as_ref()),
+            fingerprint(
                 format!("{}'s fingerprint", f.username),
                 &f.theirs,
                 f.their_qr.as_ref(),
             ),
-            text(
+            ui::footnote(
                 "Read the digits out to each other, or compare the codes, in person or on a \
                  call you trust. Mark them verified only when both match.",
-            )
-            .size(13)
-            .style(text::secondary),
-            row![
-                button("Close")
-                    .style(button::secondary)
-                    .on_press(MembersMessage::Back),
-                button("Mark as Verified").on_press(MembersMessage::MarkVerified),
-            ]
-            .spacing(12),
+            ),
+            ui::dialog_buttons(
+                Some(("Close", MembersMessage::Back)),
+                ui::primary_button("Mark as Verified", Some(MembersMessage::MarkVerified)),
+            ),
         ]
-        .spacing(10)
+        .spacing(ui::SPACE_M)
     }
+}
+
+/// A row's trailing action, right-aligned.
+fn trailing<'a>(b: iced::widget::Button<'a, MembersMessage>) -> Element<'a, MembersMessage> {
+    row![space::horizontal(), b].into()
+}
+
+/// A red inline action, for removing and deleting.
+fn danger_link<'a>(
+    label: &'static str,
+    on_press: Option<MembersMessage>,
+) -> iced::widget::Button<'a, MembersMessage> {
+    button(text(label).size(ui::CALLOUT))
+        .padding(0)
+        .style(|theme: &Theme, status| button::Style {
+            text_color: match status {
+                button::Status::Disabled => ui::tertiary(theme),
+                _ => theme.palette().danger,
+            },
+            ..ui::link(theme, status)
+        })
+        .on_press_maybe(on_press)
+}
+
+/// A caution line: a warning triangle and the text.
+fn warning_row<'a>(s: String) -> Element<'a, MembersMessage> {
+    row![
+        ui::icon(Icon::TriangleAlert, ui::CALLOUT).style(|t: &Theme| text::Style {
+            color: Some(ui::tone_color(t, ui::Tone::Attention)),
+        }),
+        ui::footnote(s).style(ui::tone_text(ui::Tone::Attention)),
+    ]
+    .spacing(6)
+    .align_y(iced::Center)
+    .into()
+}
+
+/// A fingerprint or key in a monospaced box.
+fn mono<'a>(s: String) -> Element<'a, MembersMessage> {
+    container(text(s).size(ui::CALLOUT).font(Font::MONOSPACE))
+        .padding([4, 8])
+        .style(ui::code_style)
+        .into()
+}
+
+/// A trust or role badge: red when it needs attention.
+fn badge_pill<'a>(label: String, warn: bool) -> Element<'a, MembersMessage> {
+    if !warn {
+        return ui::pill(label);
+    }
+    container(
+        text(label)
+            .size(ui::CAPTION)
+            .style(ui::tone_text(ui::Tone::Problem)),
+    )
+    .padding([1, 6])
+    .style(|t: &Theme| container::Style {
+        background: Some(
+            ui::tone_color(t, ui::Tone::Problem)
+                .scale_alpha(0.12)
+                .into(),
+        ),
+        border: border::rounded(999),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// A macOS-style segmented control.
+fn segmented<'a, T: Copy + PartialEq + 'a>(
+    options: &[(&'static str, T)],
+    selected: Option<T>,
+    on: fn(T) -> MembersMessage,
+) -> Element<'a, MembersMessage> {
+    let mut r = row![].spacing(2);
+    for (label, value) in options {
+        r = r.push(
+            button(text(*label).size(ui::CALLOUT))
+                .padding([2, 10])
+                .style(ui::segment(selected == Some(*value)))
+                .on_press(on(*value)),
+        );
+    }
+    container(r).padding(2).style(ui::group_style).into()
 }
 
 /// A call that changes the vault.

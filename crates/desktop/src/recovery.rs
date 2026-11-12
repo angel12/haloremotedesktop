@@ -22,13 +22,14 @@ use halo_ffi::{
     RecoveryRequestState, RecoveryRequestView, RecoveryRole, RecoveryStatus, RequestVaultState,
     ServerAccount, ServerAccountInfo, VaultRegistry, VaultState,
 };
-use iced::widget::{button, column, qr_code, row, rule, scrollable, text, text_input};
-use iced::{Element, Fill, Font, Task};
+use iced::widget::{button, column, container, qr_code, row, space, text};
+use iced::{Element, Fill, Font, Task, Theme};
 use zeroize::Zeroize;
 
 use crate::dates::{ago, day, stamp};
 use crate::keys::{self, KeyStore};
 use crate::server::Event;
+use crate::ui::{self, Icon};
 use crate::worker::blocking;
 
 /// [`blocking`], but not started until the task is polled.
@@ -931,70 +932,75 @@ impl RecoveryPane {
             Section::Activity => "Account Activity",
             Section::LostKeys => "Recover Your Account",
         };
-        let mut body = column![row![
-            text(title).size(24).width(Fill),
-            button("Done").on_press(RecoveryMessage::Close),
-        ]
-        .align_y(iced::Center)]
-        .spacing(12)
-        .max_width(620);
+        let mut body = column![ui::title(title)].spacing(ui::SPACE_M);
 
         let tabs = self.sections();
         if tabs.len() > 1 {
             let free = !self.busy && !matches!(self.mode, Mode::RecoveryKey(_));
-            let mut bar = row![].spacing(8);
+            let mut bar = row![].spacing(2);
             for (section, label) in tabs {
-                let b = button(text(label).size(14)).style(if section == self.section {
-                    button::primary
-                } else {
-                    button::secondary
-                });
-                bar = bar.push(b.on_press_maybe(
-                    (free && section != self.section).then_some(RecoveryMessage::Show(section)),
-                ));
+                bar = bar.push(
+                    button(text(label).size(ui::CALLOUT))
+                        .padding([2, 10])
+                        .style(ui::segment(section == self.section))
+                        .on_press_maybe(
+                            (free && section != self.section)
+                                .then_some(RecoveryMessage::Show(section)),
+                        ),
+                );
             }
-            body = body.push(bar);
+            body = body.push(container(bar).padding(2).style(ui::group_style));
         }
 
-        body = match &self.mode {
+        let is_modal = matches!(
+            self.mode,
             Mode::ShowCode { .. }
-            | Mode::UseBreakGlass { .. }
-            | Mode::ConfirmReplace
-            | Mode::ConfirmApprove(_)
-            | Mode::ConfirmDeny(_)
-            | Mode::RecoveryKey(_)
-            | Mode::ConfirmCancel => body.push(self.modal()),
-            _ => match self.section {
+                | Mode::UseBreakGlass { .. }
+                | Mode::ConfirmReplace
+                | Mode::ConfirmApprove(_)
+                | Mode::ConfirmDeny(_)
+                | Mode::RecoveryKey(_)
+                | Mode::ConfirmCancel
+        );
+        body = if is_modal {
+            body.push(self.modal())
+        } else {
+            match self.section {
                 Section::Admin => body.push(self.admin_view()),
                 Section::Activity => body.push(self.activity_view()),
                 Section::LostKeys => body.push(self.lost_keys_view()),
-            },
+            }
         };
 
         if let Some(w) = &self.warning {
-            body = body.push(text(format!("Needs attention: {w}")).size(14));
+            body = body.push(warning_row(w.clone()));
         }
         if let Some(n) = &self.notice {
-            body = body.push(text(n.as_str()));
+            body = body.push(ui::footnote(n.as_str()));
         }
         if let Some(e) = &self.error {
-            body = body.push(text(e.as_str()));
+            body = body.push(ui::error(e.as_str()));
         }
-        // Room for the scrollbar, which draws over the content.
-        scrollable(body.padding(iced::padding::right(16))).into()
+        if !is_modal {
+            body = body.push(ui::dialog_buttons(
+                None,
+                ui::primary_button("Done", Some(RecoveryMessage::Close)),
+            ));
+        }
+        body.into()
     }
 
     /// The screens that replace the page: a code to save, a break-glass code
     /// to type, or a question to answer.
     fn modal(&self) -> Element<'_, RecoveryMessage> {
         let go = |label: &'static str, working: &'static str, on: bool| {
-            button(if self.busy { working } else { label })
-                .on_press_maybe((on && !self.busy).then_some(RecoveryMessage::Submit))
+            ui::primary_button(
+                if self.busy { working } else { label },
+                (on && !self.busy).then_some(RecoveryMessage::Submit),
+            )
         };
         let back = |label: &'static str| {
-            button(label)
-                .style(button::secondary)
-                .on_press_maybe((!self.busy).then_some(RecoveryMessage::Back))
+            ui::secondary_button(label, (!self.busy).then_some(RecoveryMessage::Back))
         };
         match &self.mode {
             Mode::ShowCode {
@@ -1004,104 +1010,114 @@ impl RecoveryPane {
                 error,
             } => {
                 let mut c = column![
-                    text("Save the Break-Glass Code").size(18),
-                    text("Print it or write it down. It's the only copy outside Halo.").size(13),
-                    text(code.as_str()).font(Font::MONOSPACE).size(16),
-                    button("Copy")
-                        .style(button::secondary)
-                        .on_press(RecoveryMessage::CopyCode),
-                    text("Type the whole code to confirm you have it."),
-                    text_input("Break-glass code", typed)
-                        .on_input(|s| RecoveryMessage::Field(0, s))
-                        .on_submit(RecoveryMessage::Submit),
-                ]
-                .spacing(10);
-                if let Some(e) = error {
-                    c = c.push(text(e.as_str()));
-                }
-                c.push(
+                    ui::title("Save the Break-Glass Code"),
+                    ui::footnote("Print it or write it down. It's the only copy outside Halo."),
+                    mono(code.as_str(), ui::BODY),
                     row![
-                        back("Cancel"),
-                        go(
-                            if *replacing {
-                                "Replace Key"
-                            } else {
-                                "Set Up Recovery"
-                            },
-                            "Working…",
-                            !typed.trim().is_empty(),
-                        ),
-                    ]
-                    .spacing(12),
-                )
+                        space::horizontal(),
+                        ui::link_button("Copy", Some(RecoveryMessage::CopyCode)),
+                    ],
+                    ui::section(
+                        None,
+                        vec![ui::field("Break-glass code", typed)
+                            .on_input(|s| RecoveryMessage::Field(0, s))
+                            .on_submit(RecoveryMessage::Submit)
+                            .into()],
+                        Some(ui::footnote("Type the whole code to confirm you have it.").into()),
+                    ),
+                ]
+                .spacing(ui::SPACE_M);
+                if let Some(e) = error {
+                    c = c.push(ui::error(e.as_str()));
+                }
+                c.push(buttons(
+                    Some(back("Cancel")),
+                    go(
+                        if *replacing {
+                            "Replace Key"
+                        } else {
+                            "Set Up Recovery"
+                        },
+                        "Working…",
+                        !typed.trim().is_empty(),
+                    ),
+                ))
                 .into()
             }
             Mode::UseBreakGlass { code, error } => {
                 let mut c = column![
-                    text("Use Break-Glass Code").size(18),
-                    text(
+                    ui::title("Use Break-Glass Code"),
+                    ui::footnote(
                         "With the printed break-glass code you can act as a holder until Halo \
                          locks. Halo checks it against the server's recovery key and keeps it \
                          only until then."
-                    )
-                    .size(13),
-                    text_input("Break-glass code", code)
-                        .secure(true)
-                        .on_input(|s| RecoveryMessage::Field(0, s))
-                        .on_submit(RecoveryMessage::Submit),
+                    ),
+                    ui::section(
+                        None,
+                        vec![ui::field("Break-glass code", code)
+                            .secure(true)
+                            .on_input(|s| RecoveryMessage::Field(0, s))
+                            .on_submit(RecoveryMessage::Submit)
+                            .into()],
+                        None,
+                    ),
                 ]
-                .spacing(10);
+                .spacing(ui::SPACE_M);
                 if let Some(e) = error {
-                    c = c.push(text(e.as_str()));
+                    c = c.push(ui::error(e.as_str()));
                 }
-                c.push(
-                    row![
-                        back("Cancel"),
-                        go("Use Code", "Checking…", !code.trim().is_empty())
-                    ]
-                    .spacing(12),
-                )
+                c.push(buttons(
+                    Some(back("Cancel")),
+                    go("Use Code", "Checking…", !code.trim().is_empty()),
+                ))
                 .into()
             }
             Mode::ConfirmReplace => column![
-                text("Replace the recovery key?").size(18),
-                text(
+                ui::title("Replace the recovery key?"),
+                ui::footnote(
                     "You'll get a new break-glass code, and the old code stops working. Every \
                      holder gets the new key; vaults move to it when a Manager opens them."
                 ),
-                row![back("Cancel"), go("Replace Recovery Key", "Working…", true)].spacing(12),
+                buttons(
+                    Some(back("Cancel")),
+                    go("Replace Recovery Key", "Working…", true)
+                ),
             ]
-            .spacing(10)
+            .spacing(ui::SPACE_M)
             .into(),
             Mode::ConfirmApprove(id) => self.request_view(id, true),
             Mode::ConfirmDeny(id) => self.request_view(id, false),
-            Mode::RecoveryKey(code) => column![
-                text("Save Your New Recovery Key").size(18),
-                text(
+            Mode::RecoveryKey(code) => {
+                column![
+                ui::title("Save Your New Recovery Key"),
+                ui::footnote(
                     "Print it or write it down. It unlocks your account if you forget your new \
                      passphrase, and Halo can't show it again."
                 ),
-                text(code.as_str()).font(Font::MONOSPACE).size(18),
-                row![
-                    button("Copy")
-                        .style(button::secondary)
-                        .on_press(RecoveryMessage::CopyCode),
-                    button("I've Saved It").on_press(RecoveryMessage::Back),
-                ]
-                .spacing(12),
+                mono(code.as_str(), ui::TITLE3),
+                buttons(
+                    Some(ui::secondary_button("Copy", Some(RecoveryMessage::CopyCode))),
+                    ui::primary_button("I've Saved It", Some(RecoveryMessage::Back)),
+                ),
             ]
-            .spacing(10)
-            .into(),
+                .spacing(ui::SPACE_M)
+                .into()
+            }
             Mode::ConfirmCancel => column![
-                text("Cancel your recovery request?").size(18),
-                text("Do this if your passphrase turned up. You can ask again later."),
-                row![
-                    back("Keep Waiting"),
-                    go("Cancel Request", "Working…", true).style(button::danger),
-                ]
-                .spacing(12),
+                ui::title("Cancel your recovery request?"),
+                ui::footnote("Do this if your passphrase turned up. You can ask again later."),
+                buttons(
+                    Some(back("Keep Waiting")),
+                    ui::push(if self.busy {
+                        "Working…"
+                    } else {
+                        "Cancel Request"
+                    })
+                    .style(ui::destructive_prominent)
+                    .on_press_maybe((!self.busy).then_some(RecoveryMessage::Submit)),
+                ),
             ]
-            .spacing(10)
+            .spacing(ui::SPACE_M)
             .into(),
             Mode::None | Mode::NewPassphrase { .. } => column![].into(),
         }
@@ -1110,224 +1126,228 @@ impl RecoveryPane {
     /// One open request to approve or deny: the person, their new fingerprint
     /// to compare, and the vaults it brings back.
     fn request_view(&self, id: &str, approve: bool) -> Element<'_, RecoveryMessage> {
+        let back = || ui::secondary_button("Back", (!self.busy).then_some(RecoveryMessage::Back));
         let Some(request) = self.requests.iter().find(|r| r.id == id) else {
             return column![
-                text("This request is no longer open."),
-                button("Back")
-                    .style(button::secondary)
-                    .on_press_maybe((!self.busy).then_some(RecoveryMessage::Back)),
+                ui::footnote("This request is no longer open."),
+                buttons(None, back()),
             ]
-            .spacing(10)
+            .spacing(ui::SPACE_M)
             .into();
         };
-        let mut c = column![
-            text(format!("{}'s recovery request", request.username)).size(18),
-            text(format!("Asked {}", stamp(request.created_at))).size(13),
-        ]
-        .spacing(10);
+        let mut facts: Vec<Element<'_, RecoveryMessage>> = vec![ui::form_row(
+            "Asked",
+            ui::caption(stamp(request.created_at)),
+        )];
         if let Some(device) = &request.device_name {
-            c = c.push(text(format!("Device: {device}")).size(13));
+            facts.push(ui::form_row("Device", ui::caption(device.as_str())));
         }
         if let Some(ip) = &request.ip {
-            c = c.push(text(format!("IP address: {ip}")).size(13));
+            facts.push(ui::form_row("IP address", ui::caption(ip.as_str())));
         }
-        c = c.push(text("New fingerprint").size(14)).push(
-            text(if request.fingerprint.is_empty() {
-                "No fingerprint"
-            } else {
-                request.fingerprint.as_str()
-            })
-            .font(Font::MONOSPACE),
-        );
-        c = c
-            .push(
-                text(format!(
-                    "Check with {} in person or by phone and compare this fingerprint with the \
-                     one on their screen.",
-                    request.username
-                ))
-                .size(13),
-            )
-            .push(text(vault_counts(
+        let mut c = column![
+            ui::title(format!("{}'s recovery request", request.username)),
+            ui::section(None, facts, None),
+            ui::section(
+                Some("New fingerprint"),
+                vec![mono(
+                    if request.fingerprint.is_empty() {
+                        "No fingerprint"
+                    } else {
+                        request.fingerprint.as_str()
+                    },
+                    ui::CALLOUT,
+                )],
+                Some(
+                    ui::footnote(format!(
+                        "Check with {} in person or by phone and compare this fingerprint with \
+                         the one on their screen.",
+                        request.username
+                    ))
+                    .into(),
+                ),
+            ),
+            ui::body(vault_counts(
                 request.recoverable_vaults,
                 request.manager_vaults,
-            )))
-            .push(
-                text(format!(
-                    "Recoverable vaults come back from their recovery copies. The others come \
-                     back when a Manager re-adds {}.",
-                    request.username
-                ))
-                .size(13),
-            );
+            )),
+            ui::footnote(format!(
+                "Recoverable vaults come back from their recovery copies. The others come \
+                 back when a Manager re-adds {}.",
+                request.username
+            )),
+        ]
+        .spacing(ui::SPACE_M);
         let locked = !self.info.key_pair_unlocked;
         if locked {
-            c = c.push(text("Unlock your Halo key pair to use recovery.").size(13));
+            c = c.push(warning_row(
+                "Unlock your Halo key pair to use recovery.".into(),
+            ));
         }
         let busy_here = self.approving.as_deref() == Some(id);
         if busy_here {
-            c = c.push(text(match self.progress {
+            c = c.push(ui::footnote(match self.progress {
                 Some((done, total)) if total > 0 => {
                     format!("Recovering vaults: {done} of {total}")
                 }
                 _ => "Approving…".into(),
             }));
         }
+        if !approve {
+            c = c.push(ui::footnote(format!(
+                "{} is told to contact their administrator.",
+                request.username
+            )));
+        }
         let action = if approve {
-            button(if busy_here { "Approving…" } else { "Approve" }).on_press_maybe(
+            ui::primary_button(
+                if busy_here { "Approving…" } else { "Approve" },
                 (!self.busy && !locked && !request.fingerprint.is_empty())
                     .then_some(RecoveryMessage::Submit),
             )
         } else {
-            button("Deny")
-                .style(button::danger)
+            ui::push("Deny")
+                .style(ui::destructive_prominent)
                 .on_press_maybe((!self.busy && !locked).then_some(RecoveryMessage::Submit))
         };
-        let mut c = c.push(
-            row![
-                button("Back")
-                    .style(button::secondary)
-                    .on_press_maybe((!self.busy).then_some(RecoveryMessage::Back)),
-                action,
-            ]
-            .spacing(12),
-        );
-        if !approve {
-            c = c.push(
-                text(format!(
-                    "{} is told to contact their administrator.",
-                    request.username
-                ))
-                .size(13),
-            );
-        }
-        c.into()
+        c.push(buttons(Some(back()), action)).into()
     }
 
     fn admin_view(&self) -> Element<'_, RecoveryMessage> {
-        let mut c = column![text("Recovery Key").size(18)].spacing(10);
+        let mut c = column![].spacing(ui::SPACE_M);
         let Some(status) = &self.status else {
             return c
-                .push(text(if self.admin_loaded {
-                    "Couldn't read the recovery status."
-                } else {
-                    "Asking the server…"
-                }))
+                .push(ui::section(
+                    Some("Recovery Key"),
+                    vec![ui::caption(if self.admin_loaded {
+                        "Couldn't read the recovery status."
+                    } else {
+                        "Asking the server…"
+                    })
+                    .into()],
+                    None,
+                ))
                 .into();
         };
+        let mut key: Vec<Element<'_, RecoveryMessage>> = Vec::new();
         match (&status.fingerprint, status.set_up) {
             (Some(fingerprint), true) => {
-                c = c.push(text(fingerprint.as_str()).font(Font::MONOSPACE));
+                key.push(mono(fingerprint.as_str(), ui::CALLOUT));
                 if let Some(data) = &self.qr {
-                    c = c.push(crate::qr::code(data, 4.0));
+                    key.push(crate::qr::code(data, 4.0).into());
                 }
             }
-            _ => c = c.push(text("Not set up")),
+            _ => key.push(ui::caption("Not set up").into()),
         }
         if let Some(role) = role_title(status.role) {
-            c = c.push(text(format!("You: {role}")).size(14));
+            key.push(ui::form_row("You", ui::caption(role)));
         }
         if status.key_changed {
-            c = c.push(text(
-                "The server's recovery key changed, and this device can't confirm the new one. \
-                 Nothing uses it until it is checked: compare this fingerprint with another \
-                 Recovery admin.",
-            ));
-        }
-        if !status.set_up && !self.info.recovery_admin {
-            c = c.push(
-                text(format!(
-                    "A Recovery admin sets up recovery for {}.",
-                    self.info.host
-                ))
-                .size(13),
+            key.push(
+                ui::footnote(
+                    "The server's recovery key changed, and this device can't confirm the new \
+                     one. Nothing uses it until it is checked: compare this fingerprint with \
+                     another Recovery admin.",
+                )
+                .style(ui::tone_text(ui::Tone::Attention))
+                .into(),
             );
         }
         let locked = !self.info.key_pair_unlocked;
         let can = !locked && !self.busy;
         let holds_key = matches!(status.role, RecoveryRole::Holder | RecoveryRole::BreakGlass);
+        let mut footer = column![].spacing(4);
+        if !status.set_up && !self.info.recovery_admin {
+            footer = footer.push(ui::footnote(format!(
+                "A Recovery admin sets up recovery for {}.",
+                self.info.host
+            )));
+        }
+        c = c.push(ui::section(Some("Recovery Key"), key, Some(footer.into())));
         if locked && (status.set_up || self.info.recovery_admin) {
-            c = c.push(text("Unlock your Halo key pair to use recovery.").size(13));
+            c = c.push(warning_row(
+                "Unlock your Halo key pair to use recovery.".into(),
+            ));
         }
         let secondary = |label: &'static str, message: RecoveryMessage| {
-            button(label)
-                .style(button::secondary)
-                .on_press_maybe(can.then_some(message))
+            ui::secondary_button(label, can.then_some(message))
         };
         if !status.set_up {
             if self.info.recovery_admin {
-                c = c
-                    .push(secondary("Set Up Recovery…", RecoveryMessage::SetUp))
-                    .push(
-                        text(
+                c = c.push(ui::section(
+                    None,
+                    vec![left(secondary("Set Up Recovery…", RecoveryMessage::SetUp))],
+                    Some(
+                        ui::footnote(
                             "Lets Recovery admins give people who lost their passphrase and \
                              Recovery Key new keys. You'll get a break-glass code to print or \
                              write down.",
                         )
-                        .size(13),
-                    );
+                        .into(),
+                    ),
+                ));
             }
             return c.into();
         }
         if !holds_key {
             return c
-                .push(secondary(
-                    "Use Break-Glass Code…",
-                    RecoveryMessage::AskBreakGlass,
+                .push(ui::section(
+                    None,
+                    vec![left(secondary(
+                        "Use Break-Glass Code…",
+                        RecoveryMessage::AskBreakGlass,
+                    ))],
+                    Some(
+                        ui::footnote(
+                            "With the printed break-glass code you can act as a holder until \
+                             Halo locks. Nothing is stored.",
+                        )
+                        .into(),
+                    ),
                 ))
-                .push(
-                    text(
-                        "With the printed break-glass code you can act as a holder until Halo \
-                         locks. Nothing is stored.",
-                    )
-                    .size(13),
-                )
                 .into();
         }
 
         if !self.holders.is_empty() {
-            c = c
-                .push(rule::horizontal(1))
-                .push(text("Holders to Confirm").size(18));
+            let mut rows: Vec<Element<'_, RecoveryMessage>> = Vec::new();
             for holder in &self.holders {
                 let changed = holder.trust == KeyTrust::KeyChanged;
                 let mut h = column![
                     row![
-                        text(holder.username.as_str()).width(Fill),
-                        text(trust_title(&holder.trust)).size(13),
-                    ],
-                    text(format!(
+                        ui::body(holder.username.as_str()).width(Fill),
+                        ui::pill(trust_title(&holder.trust)),
+                    ]
+                    .align_y(iced::Center),
+                    ui::caption(format!(
                         "{} was made a Recovery admin. Compare this fingerprint with theirs, \
                          then share the recovery key with them.",
                         holder.username
-                    ))
-                    .size(13),
-                    text(holder.fingerprint.as_str())
-                        .font(Font::MONOSPACE)
-                        .size(13),
+                    )),
+                    mono(holder.fingerprint.as_str(), ui::CALLOUT),
                 ]
                 .spacing(4);
                 if changed {
-                    h = h.push(
-                        text(format!(
-                            "{}'s key changed. Halo won't share the recovery key with it.",
-                            holder.username
-                        ))
-                        .size(13),
-                    );
+                    h = h.push(ui::error(format!(
+                        "{}'s key changed. Halo won't share the recovery key with it.",
+                        holder.username
+                    )));
                 }
-                c = c.push(
-                    h.push(button("Share").style(button::secondary).on_press_maybe(
-                        (can && !changed).then(|| RecoveryMessage::Share(holder.user_id.clone())),
-                    )),
+                rows.push(
+                    h.push(row![
+                        space::horizontal(),
+                        ui::link_button(
+                            "Share",
+                            (can && !changed)
+                                .then(|| RecoveryMessage::Share(holder.user_id.clone())),
+                        ),
+                    ])
+                    .into(),
                 );
             }
+            c = c.push(ui::section(Some("Holders to Confirm"), rows, None));
         }
 
-        c = c.push(rule::horizontal(1)).push(text("Requests").size(18));
-        if self.requests.is_empty() {
-            c = c.push(text("No open requests").size(13));
-        }
+        let mut rows: Vec<Element<'_, RecoveryMessage>> = Vec::new();
         for request in &self.requests {
             let detail = [
                 Some(ago(request.created_at)),
@@ -1338,58 +1358,65 @@ impl RecoveryPane {
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ");
-            c = c.push(
+            rows.push(
                 row![
+                    ui::icon(Icon::UserRound, 18.0).style(ui::secondary_text),
                     column![
-                        text(request.username.as_str()),
-                        text(detail).size(13),
-                        text(vault_counts(
+                        ui::body(request.username.as_str()),
+                        ui::caption(detail),
+                        ui::caption(vault_counts(
                             request.recoverable_vaults,
                             request.manager_vaults
-                        ))
-                        .size(13),
+                        )),
                     ]
+                    .spacing(1)
                     .width(Fill),
-                    button("Approve…").style(button::secondary).on_press_maybe(
-                        can.then(|| RecoveryMessage::AskApprove(request.id.clone()))
+                    ui::link_button(
+                        "Approve…",
+                        can.then(|| RecoveryMessage::AskApprove(request.id.clone())),
                     ),
-                    button("Deny…")
-                        .style(button::danger)
-                        .on_press_maybe(can.then(|| RecoveryMessage::AskDeny(request.id.clone()))),
+                    danger_link(
+                        "Deny…",
+                        can.then(|| RecoveryMessage::AskDeny(request.id.clone())),
+                    ),
                 ]
                 .spacing(8)
-                .align_y(iced::Center),
+                .align_y(iced::Center)
+                .into(),
             );
         }
+        let none = self
+            .requests
+            .is_empty()
+            .then(|| ui::footnote("No open requests").into());
+        c = c.push(ui::section(Some("Requests"), rows, none));
 
-        c = c
-            .push(rule::horizontal(1))
-            .push(secondary(
-                "Replace Recovery Key…",
-                RecoveryMessage::AskReplace,
-            ))
-            .push(
-                text("If the break-glass code or a holder's device may be lost or exposed.")
-                    .size(13),
-            );
+        let mut rows = vec![left(secondary(
+            "Replace Recovery Key…",
+            RecoveryMessage::AskReplace,
+        ))];
+        let mut footer = column![ui::footnote(
+            "If the break-glass code or a holder's device may be lost or exposed."
+        )]
+        .spacing(4);
         if status.role == RecoveryRole::BreakGlass && self.info.recovery_admin {
-            c = c
-                .push(secondary("Make Me a Holder", RecoveryMessage::MakeHolder))
-                .push(
-                    text(
-                        "You're a Recovery admin waiting for the key: keep it on your own key \
-                         pair, so you won't need the code again.",
-                    )
-                    .size(13),
-                );
+            rows.push(left(secondary(
+                "Make Me a Holder",
+                RecoveryMessage::MakeHolder,
+            )));
+            footer = footer.push(ui::footnote(
+                "Make Me a Holder: you're a Recovery admin waiting for the key. Keep it on \
+                 your own key pair, so you won't need the code again.",
+            ));
         }
-        c.into()
+        c.push(ui::section(None, rows, Some(footer.into()))).into()
     }
 
     fn activity_view(&self) -> Element<'_, RecoveryMessage> {
-        let mut c = column![].spacing(10);
+        let mut c = column![].spacing(ui::SPACE_M);
+        let mut rows: Vec<Element<'_, RecoveryMessage>> = Vec::new();
         if !self.activity_loaded && self.error.is_none() {
-            c = c.push(text("Asking the server…"));
+            c = c.push(ui::footnote("Asking the server…"));
         }
         for item in &self.activity {
             let detail = [
@@ -1402,34 +1429,36 @@ impl RecoveryPane {
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ");
-            c = c.push(column![text(item.text.as_str()), text(detail).size(13)].spacing(2));
-        }
-        if self.activity_loaded && self.activity.is_empty() && self.error.is_none() {
-            c = c.push(text("No recent activity").size(13));
+            rows.push(
+                column![ui::body(item.text.as_str()), ui::caption(detail)]
+                    .spacing(2)
+                    .into(),
+            );
         }
         if self.next.is_some() {
-            c = c.push(
-                button(if self.loading_activity {
+            rows.push(left(ui::link_button(
+                if self.loading_activity {
                     "Loading…"
                 } else {
                     "Load More"
-                })
-                .style(button::secondary)
-                .on_press_maybe((!self.loading_activity).then_some(RecoveryMessage::LoadMore)),
-            );
+                },
+                (!self.loading_activity).then_some(RecoveryMessage::LoadMore),
+            )));
         }
-        c.into()
+        let none = (self.activity_loaded && self.activity.is_empty() && self.error.is_none())
+            .then(|| ui::footnote("No recent activity").into());
+        c.push(ui::section(None, rows, none)).into()
     }
 
     fn lost_keys_view(&self) -> Element<'_, RecoveryMessage> {
         if !self.request_loaded && self.error.is_none() {
-            return text("Asking the server…").into();
+            return ui::footnote("Asking the server…").into();
         }
         let state = self.request.as_ref().map(|r| r.state);
         if self.waiting() {
             return self.waiting_view();
         }
-        let mut c = column![].spacing(10);
+        let mut c = column![].spacing(ui::SPACE_M);
         if let Some(head) = match state {
             Some(RecoveryRequestState::Denied) => {
                 Some("Your recovery request was denied. Contact your administrator.")
@@ -1438,11 +1467,11 @@ impl RecoveryPane {
             Some(RecoveryRequestState::Expired) => Some("Your recovery request expired."),
             _ => None,
         } {
-            c = c.push(text(head).size(18));
+            c = c.push(ui::headline(head));
             if state == Some(RecoveryRequestState::Expired) {
-                c = c.push(
-                    text("Requests expire after 7 days. Ask again to make a new one.").size(13),
-                );
+                c = c.push(ui::footnote(
+                    "Requests expire after 7 days. Ask again to make a new one.",
+                ));
             }
         }
         let Mode::NewPassphrase {
@@ -1452,43 +1481,49 @@ impl RecoveryPane {
         else {
             return c.into();
         };
-        c.push(text("Lost your passphrase and Recovery Key").size(18))
-            .push(text(format!(
+        c.push(ui::headline("Lost your passphrase and Recovery Key"))
+            .push(ui::footnote(format!(
                 "Halo makes you a new key pair and asks a Recovery admin on {} to approve it.",
                 self.info.host
             )))
-            .push(text("Vaults recoverable by admins come back after approval.").size(13))
-            .push(text("Other shared vaults come back when a Manager re-adds you.").size(13))
-            .push(
-                text(
-                    "Saved sign-ins, and vaults with recovery off where nobody else is a \
-                     Manager, are lost.",
-                )
-                .size(13),
-            )
-            .push(rule::horizontal(1))
-            .push(text("Choose a new Halo passphrase").size(16))
-            .push(
-                text(format!(
-                    "It unlocks your vaults on {} once a Recovery admin approves your request.",
-                    self.info.host
-                ))
-                .size(13),
-            )
-            .push(field("New Halo passphrase", passphrase, 0))
-            .push(field("Confirm the new passphrase", confirm, 1))
-            .push(
-                button(if self.busy {
-                    "Asking for recovery…"
-                } else if state.is_some() {
-                    "Ask Again"
-                } else {
-                    "Ask for Recovery"
-                })
-                .on_press_maybe(
+            .push(ui::footnote(
+                "Vaults recoverable by admins come back after approval.",
+            ))
+            .push(ui::footnote(
+                "Other shared vaults come back when a Manager re-adds you.",
+            ))
+            .push(ui::footnote(
+                "Saved sign-ins, and vaults with recovery off where nobody else is a Manager, \
+                 are lost.",
+            ))
+            .push(ui::section(
+                Some("Choose a new Halo passphrase"),
+                vec![
+                    field("New Halo passphrase", passphrase, 0).into(),
+                    field("Confirm the new passphrase", confirm, 1).into(),
+                ],
+                Some(
+                    ui::footnote(format!(
+                        "It unlocks your vaults on {} once a Recovery admin approves your \
+                         request.",
+                        self.info.host
+                    ))
+                    .into(),
+                ),
+            ))
+            .push(ui::dialog_buttons(
+                None,
+                ui::primary_button(
+                    if self.busy {
+                        "Asking for recovery…"
+                    } else if state.is_some() {
+                        "Ask Again"
+                    } else {
+                        "Ask for Recovery"
+                    },
                     (!self.busy && !passphrase.is_empty()).then_some(RecoveryMessage::Submit),
                 ),
-            )
+            ))
             .into()
     }
 
@@ -1499,38 +1534,42 @@ impl RecoveryPane {
             return column![].into();
         };
         let open = info.state == RecoveryRequestState::Open;
-        let mut c = column![text(if open {
-            "Waiting for a Recovery admin"
-        } else {
-            "Recovery approved"
-        })
-        .size(18)]
-        .spacing(10);
-        c = c.push(
-            text(if open {
+        let mut c = column![
+            ui::headline(if open {
+                "Waiting for a Recovery admin"
+            } else {
+                "Recovery approved"
+            }),
+            ui::footnote(if open {
                 "A Recovery admin will check with you in person or by phone before approving. \
                  If your passphrase turns up, cancel the request."
             } else {
                 "Your new keys are ready. Vaults recoverable by admins come back one by one; \
                  other shared vaults come back when a Manager re-adds you."
-            })
-            .size(13),
-        );
-        c = c.push(text(format!("Asked {}", stamp(info.created_at))).size(13));
+            }),
+        ]
+        .spacing(ui::SPACE_M);
+        let mut dates: Vec<Element<'_, RecoveryMessage>> =
+            vec![ui::form_row("Asked", ui::caption(stamp(info.created_at)))];
         if open {
-            c = c.push(text(format!("Expires {}", stamp(info.expires_at))).size(13));
+            dates.push(ui::form_row("Expires", ui::caption(stamp(info.expires_at))));
+        }
+        c = c.push(ui::section(None, dates, None));
+        if open {
             if let Some(fingerprint) = &info.fingerprint {
-                c = c
-                    .push(text("Your new key").size(14))
-                    .push(text(fingerprint.as_str()).font(Font::MONOSPACE))
-                    .push(
-                        text("The Recovery admin compares it with you before approving.").size(13),
-                    );
+                c = c.push(ui::section(
+                    Some("Your new key"),
+                    vec![mono(fingerprint.as_str(), ui::CALLOUT)],
+                    Some(
+                        ui::footnote("The Recovery admin compares it with you before approving.")
+                            .into(),
+                    ),
+                ));
             }
         }
         if !info.vaults.is_empty() {
             let names = self.registry.vaults();
-            c = c.push(rule::horizontal(1)).push(text("Vaults").size(16));
+            let mut rows: Vec<Element<'_, RecoveryMessage>> = Vec::new();
             for v in &info.vaults {
                 let name = v
                     .entry_id
@@ -1547,22 +1586,88 @@ impl RecoveryPane {
                         format!("Waiting for a Manager of {name}")
                     }
                 };
-                c = c.push(column![text(name), text(status).size(13)].spacing(2));
+                rows.push(
+                    column![ui::body(name), ui::caption(status)]
+                        .spacing(2)
+                        .into(),
+                );
             }
+            c = c.push(ui::section(Some("Vaults"), rows, None));
         }
-        let mut actions = row![button("Check Again")
-            .style(button::secondary)
-            .on_press_maybe((!self.loading_request).then_some(RecoveryMessage::Check))]
-        .spacing(12);
-        if open {
-            actions = actions.push(
-                button("Cancel Request")
-                    .style(button::danger)
+        let check = ui::secondary_button(
+            "Check Again",
+            (!self.loading_request).then_some(RecoveryMessage::Check),
+        );
+        let actions = if open {
+            buttons(
+                Some(check),
+                ui::push("Cancel Request")
+                    .style(ui::destructive)
                     .on_press_maybe((!self.busy).then_some(RecoveryMessage::AskCancel)),
-            );
-        }
+            )
+        } else {
+            buttons(None, check)
+        };
         c.push(actions).into()
     }
+}
+
+/// Right-aligned buttons with the default last, as `ui::dialog_buttons`, for
+/// buttons that can be disabled while a call runs.
+fn buttons<'a>(
+    cancel: Option<iced::widget::Button<'a, RecoveryMessage>>,
+    default: iced::widget::Button<'a, RecoveryMessage>,
+) -> Element<'a, RecoveryMessage> {
+    let mut r = row![space::horizontal()]
+        .spacing(ui::SPACE_S)
+        .align_y(iced::Center);
+    if let Some(c) = cancel {
+        r = r.push(c);
+    }
+    r.push(default).into()
+}
+
+/// A button on its own row, left-aligned.
+fn left<'a>(b: iced::widget::Button<'a, RecoveryMessage>) -> Element<'a, RecoveryMessage> {
+    row![b, space::horizontal()].into()
+}
+
+/// A red inline action.
+fn danger_link<'a>(
+    label: &'static str,
+    on_press: Option<RecoveryMessage>,
+) -> iced::widget::Button<'a, RecoveryMessage> {
+    button(text(label).size(ui::CALLOUT))
+        .padding(0)
+        .style(|theme: &Theme, status| button::Style {
+            text_color: match status {
+                button::Status::Disabled => ui::tertiary(theme),
+                _ => theme.palette().danger,
+            },
+            ..ui::link(theme, status)
+        })
+        .on_press_maybe(on_press)
+}
+
+/// A caution line: a warning triangle and the text.
+fn warning_row<'a>(s: String) -> Element<'a, RecoveryMessage> {
+    row![
+        ui::icon(Icon::TriangleAlert, ui::CALLOUT).style(|t: &Theme| text::Style {
+            color: Some(ui::tone_color(t, ui::Tone::Attention)),
+        }),
+        ui::footnote(s).style(ui::tone_text(ui::Tone::Attention)),
+    ]
+    .spacing(6)
+    .align_y(iced::Center)
+    .into()
+}
+
+/// A key or code in a monospaced box.
+fn mono<'a>(s: &str, size: f32) -> Element<'a, RecoveryMessage> {
+    container(text(s.to_owned()).size(size).font(Font::MONOSPACE))
+        .padding([4, 8])
+        .style(ui::code_style)
+        .into()
 }
 
 /// Asks for recovery with the new passphrase (which is wiped here).
@@ -1699,7 +1804,7 @@ fn field<'a>(
     value: &'a str,
     i: usize,
 ) -> iced::widget::TextInput<'a, RecoveryMessage> {
-    text_input(placeholder, value)
+    ui::field(placeholder, value)
         .secure(true)
         .on_input(move |s| RecoveryMessage::Field(i, s))
         .on_submit(RecoveryMessage::Submit)
