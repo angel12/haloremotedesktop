@@ -116,7 +116,7 @@ pub fn deny_recovery_request(&self, id: String) -> Result<(), HaloError>;
 ```rust
 pub fn recovery(&self) -> Result<VaultRecovery, HaloError>; // { state: on | off | not_set, fingerprint: Option<String> }
 pub fn set_recovery(&self, on: bool) -> Result<(), HaloError>;   // Manager only (NotAllowed otherwise); off → server sets rotation_due, rotation follows as usual
-pub fn trust_new_recovery_key(&self) -> Result<(), HaloError>;   // Manager confirms a key with no successor chain: re-pin and re-sign recovery_on
+pub fn trust_new_recovery_key(&self, fingerprint: String) -> Result<(), HaloError>;   // Manager confirms the key whose fingerprint they compared; refused unless the server's key still has that fingerprint
 ```
 **Behaviour:**
 - **Creation:** if the server has a recovery key (`GET /recovery/key`; pin it or check it against the pin), append `recovery_on { keys }` with escrow (`seal_escrow_vault_key`, `seal_escrow_cak` at `key_id` 1, `cak_key_id` 2) right after `POST /vaults`, in the same call; a failure there leaves the vault created without recovery (the auto-on rule retries at next open).
