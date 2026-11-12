@@ -309,12 +309,17 @@ async fn the_certificate_and_token_are_asked_once_then_the_console_opens() {
     assert!(can_save);
     s.h.answer_credential(prompt_id, answer(TOKEN_ID, TOKEN_SECRET, true));
 
-    assert_eq!(
-        next_interesting(&s.h, "the status").await,
-        SessionEvent::GuestStatus {
-            state: GuestPower::Running,
-            uptime_secs: 86412
-        }
+    // The test server's uptime is 86,412 s plus the real time since it
+    // started, so allow for a slow run instead of asking for the exact base.
+    let SessionEvent::GuestStatus { state, uptime_secs } =
+        next_interesting(&s.h, "the status").await
+    else {
+        panic!("expected the guest status");
+    };
+    assert_eq!(state, GuestPower::Running);
+    assert!(
+        (86_412..86_412 + 60).contains(&uptime_secs),
+        "uptime {uptime_secs} s is not the server's 86,412 s plus a little elapsed time"
     );
     connected(&s.h).await;
     fb_size(&s.fb, (1024, 768)).await;
