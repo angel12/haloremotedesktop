@@ -28,6 +28,7 @@ mod settings;
 mod shortcuts;
 mod tabs;
 mod terminal;
+mod ui;
 mod vault;
 mod worker;
 
@@ -42,6 +43,13 @@ fn main() -> iced::Result {
     )
     .title(app::App::title)
     .subscription(app::App::subscription)
+    .theme(app::App::theme)
+    .settings(iced::Settings {
+        default_text_size: ui::BODY.into(),
+        antialiasing: true,
+        ..iced::Settings::default()
+    })
+    .font(ui::ICON_FONT_BYTES)
     .window(window())
     .run()
 }

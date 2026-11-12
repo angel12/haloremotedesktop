@@ -25,6 +25,8 @@ chrono.workspace = true
 # RDP sound: ALSA (and PipeWire through it) on Linux, WASAPI on Windows.
 cpal = "0.18"
 zeroize.workspace = true
+# SF-Symbol-like icons: the Lucide icon font (ISC).
+lucide-icons = "1.72"
 
 [dev-dependencies]
 halo-ssh-testserver.workspace = true

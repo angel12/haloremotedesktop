@@ -2557,6 +2557,7 @@ dependencies = [
  "halo-vnc-testserver",
  "iced",
  "keyring",
+ "lucide-icons",
  "russh",
  "serde",
  "serde_json",
@@ -4541,6 +4542,12 @@ name = "lru"
 version = "0.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
+
+[[package]]
+name = "lucide-icons"
+version = "1.72.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11070677a9acffcd1c09f9e4ca20772b52fb2a3b8211802ac59ad29029e84290"
 
 [[package]]
 name = "lyon"

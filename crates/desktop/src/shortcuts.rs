@@ -15,6 +15,8 @@ pub enum Shortcut {
     CloseTab,
     /// F11.
     FullScreen,
+    /// Ctrl+Alt+I, the Mac's ⌥⌘I.
+    ToggleInspector,
 }
 
 pub fn shortcut(key: &Key, m: Modifiers) -> Option<Shortcut> {
@@ -26,6 +28,11 @@ pub fn shortcut(key: &Key, m: Modifiers) -> Option<Shortcut> {
             Some(Shortcut::PreviousTab)
         }
         Key::Named(Named::F11) if m.is_empty() => Some(Shortcut::FullScreen),
+        Key::Character(c)
+            if m.control() && m.alt() && !m.shift() && c.eq_ignore_ascii_case("i") =>
+        {
+            Some(Shortcut::ToggleInspector)
+        }
         Key::Character(c)
             if m.control() && m.shift() && !m.alt() && c.eq_ignore_ascii_case("w") =>
         {

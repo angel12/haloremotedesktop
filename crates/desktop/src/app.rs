@@ -11,7 +11,7 @@ use halo_ffi::{
     VaultRegistry, VaultState,
 };
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, rule, scrollable, space, text, text_input,
+    button, column, container, pick_list, row, scrollable, space, text, text_input,
 };
 use iced::{Element, Fill, Font, Subscription, Task};
 use zeroize::Zeroize;
@@ -29,6 +29,7 @@ use crate::server::{self, Events, Server, ServerMessage, ServerPane};
 use crate::settings::Settings;
 use crate::shortcuts::Shortcut;
 use crate::tabs::{self, Tab, TabMessage};
+use crate::ui::{self, Icon};
 use crate::vault::{self, VaultMessage, VaultPane};
 use crate::worker::blocking;
 
@@ -91,6 +92,14 @@ pub struct App {
     full_screen: bool,
     /// The monitor's size in logical pixels, for RDP's "match the display".
     monitor: Option<iced::Size>,
+    /// The system's light or dark appearance.
+    mode: iced::theme::Mode,
+    /// While a sheet is up: the detail it covers (a computer, Trash), shown
+    /// again when the sheet closes.
+    behind: Option<Pane>,
+    /// The inspector column, editing the selected computer or folder.
+    inspector: Option<Inspector>,
+    show_inspector: bool,
 }
 
 struct Vault {
@@ -237,7 +246,6 @@ enum Pane {
         endpoints: HashMap<String, EndpointInfo>,
     },
     Guests(GuestPicker),
-    Inspector(Inspector),
     Credentials(CredentialsPane),
     Trash(TrashPane),
     Move(MovePane),
@@ -262,6 +270,11 @@ enum Pane {
 }
 
 impl Pane {
+    /// Shown as a sheet over the window rather than in the detail column.
+    fn is_sheet(&self) -> bool {
+        !matches!(self, Pane::Empty | Pane::Node { .. } | Pane::Trash(_))
+    }
+
     fn vault(&self) -> Option<&str> {
         match self {
             Pane::Empty | Pane::Settings => None,
@@ -270,7 +283,6 @@ impl Pane {
             | Pane::NewFolder { vault, .. }
             | Pane::NewHost { vault, .. } => Some(vault),
             Pane::Guests(picker) => Some(&picker.vault),
-            Pane::Inspector(p) => Some(&p.vault),
             Pane::Credentials(p) => Some(&p.vault),
             Pane::Trash(p) => Some(&p.vault),
             Pane::Move(p) => Some(&p.vault),
@@ -323,6 +335,8 @@ pub enum Message {
     PendingRecovers(String, usize),
     /// Nothing to do (a background check found nothing).
     Ignore,
+    /// The system switched between light and dark appearance.
+    Appearance(iced::theme::Mode),
     DismissNotice,
     // Creating a vault.
     NewVault,
@@ -397,6 +411,8 @@ pub enum Message {
         endpoint: String,
     },
     Guests(GuestMessage),
+    /// Show or hide the inspector column (Ctrl+Alt+I).
+    ToggleInspector,
     EditNode {
         vault: String,
         id: String,
@@ -459,6 +475,10 @@ impl App {
             waiting: Vec::new(),
             full_screen: false,
             monitor: None,
+            mode: iced::theme::Mode::Light,
+            behind: None,
+            inspector: None,
+            show_inspector: true,
         };
         let (keys, events) = (app.keys(), app.events.clone());
         let load = Task::perform(
@@ -471,7 +491,12 @@ impl App {
         let monitor = iced::window::latest()
             .and_then(iced::window::monitor_size)
             .map(Message::Monitor);
-        (app, Task::batch([load, scale, monitor]))
+        let mode = iced::system::theme().map(Message::Appearance);
+        (app, Task::batch([load, scale, monitor, mode]))
+    }
+
+    pub fn theme(&self) -> iced::Theme {
+        crate::ui::theme(self.mode)
     }
 
     pub fn title(&self) -> String {
@@ -522,11 +547,20 @@ impl App {
             _ => None,
         });
         let network = Subscription::run(network).map(Message::Network);
+        let appearance = iced::system::theme_changes().map(Message::Appearance);
         Subscription::batch(
-            [sessions, window, activity, core_events, shortcuts, network]
-                .into_iter()
-                .chain(frames)
-                .chain(ticks),
+            [
+                sessions,
+                window,
+                activity,
+                core_events,
+                shortcuts,
+                network,
+                appearance,
+            ]
+            .into_iter()
+            .chain(frames)
+            .chain(ticks),
         )
     }
 
@@ -859,6 +893,7 @@ impl App {
                     return self.update(Message::CloseTab(id));
                 }
             }
+            Shortcut::ToggleInspector => return self.update(Message::ToggleInspector),
             Shortcut::FullScreen => {
                 if self.full_screen || self.active.is_some() {
                     return self.set_full_screen(!self.full_screen);
@@ -889,10 +924,84 @@ impl App {
         self.tabs.iter().find(|t| t.id == id)
     }
 
-    /// Shows the Library with this pane.
+    /// Shows the Library with this pane. A sheet keeps the detail it covers;
+    /// closing it (showing `Empty`) brings that detail back.
     fn show(&mut self, pane: Pane) {
-        self.pane = pane;
+        let old = std::mem::replace(&mut self.pane, pane);
+        if self.pane.is_sheet() {
+            if !old.is_sheet() {
+                self.behind = Some(old);
+            }
+        } else {
+            let restore = matches!(self.pane, Pane::Empty) && old.is_sheet();
+            match self.behind.take() {
+                Some(Pane::Node {
+                    ref vault, ref row, ..
+                }) if restore => {
+                    let (vault, id) = (vault.clone(), row.id.clone());
+                    self.select_node(vault, id);
+                }
+                Some(behind) if restore => self.pane = behind,
+                _ => {}
+            }
+            self.sync_inspector();
+        }
         self.active = None;
+    }
+
+    /// The computer or folder selected in the sidebar, even under a sheet.
+    fn selected(&self) -> Option<(&str, &NodeRow)> {
+        let pane = if self.pane.is_sheet() {
+            self.behind.as_ref()?
+        } else {
+            &self.pane
+        };
+        match pane {
+            Pane::Node { vault, row, .. } => Some((vault, row)),
+            _ => None,
+        }
+    }
+
+    /// Opens, keeps or closes the inspector so it follows the selection.
+    fn sync_inspector(&mut self) {
+        let want = self
+            .show_inspector
+            .then(|| self.selected().map(|(v, r)| (v.to_owned(), r.id.clone())))
+            .flatten();
+        let Some((vault, id)) = want else {
+            self.inspector = None;
+            return;
+        };
+        if self
+            .inspector
+            .as_ref()
+            .is_some_and(|i| i.vault == vault && i.node == id)
+        {
+            return;
+        }
+        self.inspector = self
+            .vault(&vault)
+            .and_then(Vault::unlocked_core)
+            .cloned()
+            .map(|core| Inspector::open(vault, id, core));
+    }
+
+    fn select_node(&mut self, vault: String, id: String) {
+        let row = self
+            .vault(&vault)
+            .and_then(|v| v.unlocked_core().and_then(|c| c.node(id.clone()).ok()))
+            .filter(|r| !r.deleted);
+        let core = self.vault(&vault).and_then(|v| v.unlocked_core().cloned());
+        if let (Some(row), Some(core)) = (row, core) {
+            let endpoints = endpoint_info(&core, &row);
+            self.show(Pane::Node {
+                vault,
+                row,
+                endpoints,
+            });
+        } else {
+            self.show(Pane::Empty);
+        }
     }
 
     /// Reloads one vault's tree and the pane's row, showing any failure.
@@ -920,6 +1029,41 @@ impl App {
             (Pane::Unlock { .. }, Some(_)) | (_, None) => self.pane = Pane::Empty,
             _ => {}
         }
+        self.after_refresh(vault_id);
+    }
+
+    /// Keeps what a sheet covers and the inspector in step with a reloaded vault.
+    fn after_refresh(&mut self, vault_id: &str) {
+        let core = self
+            .vault(vault_id)
+            .and_then(|v| v.unlocked_core().cloned());
+        if let Some(Pane::Node {
+            vault,
+            row,
+            endpoints,
+        }) = &mut self.behind
+        {
+            if vault == vault_id {
+                match core.as_ref().and_then(|c| c.node(row.id.clone()).ok()) {
+                    Some(fresh) if !fresh.deleted => {
+                        if let Some(core) = &core {
+                            *endpoints = endpoint_info(core, &fresh);
+                        }
+                        *row = fresh;
+                    }
+                    _ => self.behind = None,
+                }
+            }
+        }
+        if core.is_none() && self.behind.as_ref().and_then(Pane::vault) == Some(vault_id) {
+            self.behind = None;
+        }
+        if core.is_none() && self.inspector.as_ref().is_some_and(|i| i.vault == vault_id) {
+            self.inspector = None;
+        }
+        if !self.pane.is_sheet() {
+            self.sync_inspector();
+        }
     }
 
     /// Reloads a vault's tree and search hits, leaving the pane alone unless the
@@ -937,6 +1081,7 @@ impl App {
         if locked && self.pane.vault() == Some(vault_id) && !matches!(self.pane, Pane::Vault(_)) {
             self.pane = Pane::Empty;
         }
+        self.after_refresh(vault_id);
     }
 
     /// Where a new item goes: inside the selected folder, beside the selected computer,
@@ -953,6 +1098,11 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Appearance(mode) => {
+                if mode != iced::theme::Mode::None {
+                    self.mode = mode;
+                }
+            }
             Message::Loaded(Ok(loaded)) => {
                 let Loaded {
                     registry,
@@ -994,11 +1144,12 @@ impl App {
                 if let Some(first_locked) =
                     self.vaults.iter().find(|v| v.state == VaultState::Locked)
                 {
-                    self.pane = Pane::Unlock {
-                        vault: first_locked.entry.id.clone(),
+                    let vault = first_locked.entry.id.clone();
+                    self.show(Pane::Unlock {
+                        vault,
                         secret: String::new(),
                         recovery: false,
-                    };
+                    });
                 }
             }
             Message::Loaded(Err(e)) => {
@@ -1102,6 +1253,7 @@ impl App {
                 let core = self.vault(&vault).and_then(|v| v.unlocked_core().cloned());
                 if let (Some(row), Some(core)) = (row, core) {
                     let endpoints = endpoint_info(&core, &row);
+                    self.behind = None;
                     self.show(Pane::Node {
                         vault,
                         row,
@@ -1110,9 +1262,19 @@ impl App {
                 }
             }
             Message::EditNode { vault, id } => {
-                if let Some(core) = self.vault(&vault).and_then(|v| v.unlocked_core().cloned()) {
-                    self.show(Pane::Inspector(Inspector::open(vault, id, core)));
+                self.show_inspector = true;
+                if self
+                    .selected()
+                    .is_none_or(|(v, r)| v != vault || r.id != id)
+                {
+                    self.select_node(vault, id);
+                } else {
+                    self.sync_inspector();
                 }
+            }
+            Message::ToggleInspector => {
+                self.show_inspector = !self.show_inspector;
+                self.sync_inspector();
             }
             Message::MoveNode { vault, id } => {
                 if let Some(registry) = self.registry.clone() {
@@ -1165,14 +1327,14 @@ impl App {
                 self.run_search();
             }
             Message::Inspector(message) => {
-                let Pane::Inspector(pane) = &mut self.pane else {
+                let Some(pane) = &mut self.inspector else {
                     return Task::none();
                 };
                 let (task, outcome) = pane.update(message);
                 let (vault, node) = (pane.vault.clone(), pane.node.clone());
                 match outcome {
                     inspector::Outcome::Stay => {}
-                    inspector::Outcome::Changed => self.refresh_keeping_pane(&vault),
+                    inspector::Outcome::Changed => self.refresh(&vault),
                     inspector::Outcome::ChooseGuest { host, endpoint } => {
                         return self.update(Message::ChooseGuest {
                             vault,
@@ -1181,7 +1343,12 @@ impl App {
                         });
                     }
                     inspector::Outcome::Close => {
-                        return self.update(Message::SelectNode { vault, id: node });
+                        if self
+                            .selected()
+                            .is_none_or(|(v, r)| v != vault || r.id != node)
+                        {
+                            self.select_node(vault, node);
+                        }
                     }
                 }
                 return task.map(Message::Inspector);
@@ -1465,7 +1632,7 @@ impl App {
                         if let Some(e) = key_error {
                             self.notice = Some(key_not_saved(&e));
                         }
-                        self.pane = Pane::Empty;
+                        self.show(Pane::Empty);
                         // A server vault's unlock opened the account's others too.
                         let ids: Vec<String> =
                             self.vaults.iter().map(|v| v.entry.id.clone()).collect();
@@ -1663,7 +1830,7 @@ impl App {
                     }
                 }
             }
-            Message::FormCancel => self.pane = Pane::Empty,
+            Message::FormCancel => self.show(Pane::Empty),
             Message::FormSubmit => return self.submit_form(),
             Message::Trash { vault, id } => {
                 let Some(core) = self.vault(&vault).and_then(|v| v.unlocked_core().cloned()) else {
@@ -1671,7 +1838,8 @@ impl App {
                 };
                 match core.trash_nodes(vec![id]) {
                     Ok(()) => {
-                        self.pane = Pane::Empty;
+                        self.behind = None;
+                        self.show(Pane::Empty);
                         self.refresh(&vault);
                     }
                     Err(e) => self.notice = Some(e.to_string()),
@@ -1868,76 +2036,157 @@ impl App {
 
     pub fn view(&self) -> Element<'_, Message> {
         let body: Element<'_, Message> = match &self.screen {
-            Screen::Loading => centered(text("Opening your vaults…")),
-            Screen::Fatal(e) => centered(
+            Screen::Loading => {
+                ui::screen(column![ui::footnote("Opening your vaults…")].align_x(iced::Center))
+            }
+            Screen::Fatal(e) => ui::screen(
                 column![
-                    text("Halo couldn't open its data folder").size(22),
-                    text(e.as_str()),
-                    text(format!("Folder: {}", self.root.display())).size(13),
+                    ui::icon(Icon::TriangleAlert, 48.0).style(|t: &iced::Theme| text::Style {
+                        color: Some(t.palette().warning),
+                    }),
+                    ui::large_title("Halo can't open its data"),
+                    ui::body(e.as_str()).align_x(iced::Center),
+                    ui::caption(format!("Data folder: {}", self.root.display())),
                 ]
-                .spacing(12),
+                .align_x(iced::Center),
             ),
             Screen::Create(form) => self.create_view(form),
             Screen::RecoveryKey { code } => recovery_view(code),
-            Screen::Main if self.full_screen && self.active.is_some() => self.main_view(),
-            Screen::Main => row![
-                container(self.sidebar()).width(300).height(Fill),
-                rule::vertical(1),
-                column![self.tab_bar(), self.main_view()].width(Fill),
-            ]
-            .into(),
+            Screen::Main if self.full_screen && self.active.is_some() => self.detail(),
+            Screen::Main => self.main_window(),
         };
         match &self.notice {
             None => body,
             Some(n) => column![
+                body,
+                ui::hr(),
                 container(
                     row![
-                        text(n.as_str()).width(Fill),
-                        button("Dismiss")
-                            .style(button::text)
-                            .on_press(Message::DismissNotice),
+                        ui::icon(Icon::CircleAlert, ui::CALLOUT).style(ui::secondary_text),
+                        ui::footnote(n.as_str()),
+                        ui::icon_button(Icon::X, Some(Message::DismissNotice)),
                     ]
-                    .spacing(12)
+                    .spacing(ui::SPACE_S)
                     .align_y(iced::Center),
                 )
-                .padding([8, 16])
-                .style(container::bordered_box),
-                body,
+                .center_x(Fill)
+                .padding([2, 8])
+                .style(ui::bar_style),
             ]
             .into(),
         }
+    }
+
+    /// Sidebar, detail and inspector columns, with any sheet on top.
+    fn main_window(&self) -> Element<'_, Message> {
+        let mut columns = row![
+            container(self.sidebar())
+                .width(260)
+                .height(Fill)
+                .style(ui::sidebar_style),
+            ui::vr(),
+            column![self.toolbar(), ui::hr(), self.tab_bar(), self.detail()].width(Fill),
+        ];
+        if self.show_inspector {
+            columns = columns
+                .push(ui::vr())
+                .push(container(self.inspector_column()).width(330).height(Fill));
+        }
+        if !self.pane.is_sheet() {
+            return columns.into();
+        }
+        self.sheet(columns.into())
+    }
+
+    /// The window toolbar: the title on the left, then Credentials, Settings,
+    /// Lock and the inspector toggle on the right, as on the Mac.
+    fn toolbar(&self) -> Element<'_, Message> {
+        let title = match self.active.and_then(|id| self.tab(id)) {
+            Some(tab) => tab.title().to_owned(),
+            None => self
+                .selected()
+                .map_or_else(|| "Halo".to_owned(), |(_, r)| r.name.clone()),
+        };
+        let any_unlocked = self.vaults.iter().any(|v| v.state == VaultState::Unlocked);
+        let credentials = self
+            .current_vault()
+            .map(|v| Message::OpenCredentials(v.to_owned()));
+        container(
+            row![
+                ui::headline(title).width(Fill),
+                ui::icon_button(Icon::KeyRound, credentials),
+                ui::icon_button(Icon::Settings, Some(Message::OpenSettings)),
+                ui::icon_button(Icon::Lock, any_unlocked.then_some(Message::LockAll)),
+                space().width(ui::SPACE_S),
+                button(ui::icon(Icon::PanelRight, 15.0))
+                    .padding([5, 7])
+                    .style(if self.show_inspector {
+                        ui::tab(true)
+                    } else {
+                        ui::tab(false)
+                    })
+                    .on_press(Message::ToggleInspector),
+            ]
+            .spacing(2)
+            .align_y(iced::Center),
+        )
+        .padding([6, 12])
+        .height(44)
+        .align_y(iced::Center)
+        .into()
+    }
+
+    /// The vault a vault-wide action (Credentials) acts on: the selection's,
+    /// else the first unlocked one.
+    fn current_vault(&self) -> Option<&str> {
+        self.selected()
+            .map(|(v, _)| v)
+            .or_else(|| self.pane.vault())
+            .filter(|v| {
+                self.vault(v)
+                    .is_some_and(|v| v.state == VaultState::Unlocked)
+            })
+            .or_else(|| {
+                self.vaults
+                    .iter()
+                    .find(|v| v.state == VaultState::Unlocked)
+                    .map(|v| v.entry.id.as_str())
+            })
     }
 
     fn tab_bar(&self) -> Element<'_, Message> {
         if self.tabs.is_empty() && self.waiting.is_empty() {
             return space().height(0).into();
         }
-        let style = |selected: bool| {
-            if selected {
-                button::primary
-            } else {
-                button::text
-            }
-        };
-        let mut bar = row![button("Library")
-            .style(style(self.active.is_none()))
+        let mut bar = row![button(ui::icon_label(Icon::LibraryBig, "Library"))
+            .padding([5, 10])
+            .style(ui::tab(self.active.is_none()))
             .on_press(Message::SelectTab(None))]
         .spacing(4)
-        .padding([4, 8])
+        .padding([4, 6])
         .align_y(iced::Center);
+        let close = |message: Message| {
+            button(ui::icon(Icon::X, 11.0))
+                .padding(2)
+                .style(ui::plain)
+                .on_press(message)
+        };
         for tab in &self.tabs {
             let selected = self.active == Some(tab.id);
             bar = bar.push(
-                row![
-                    button(text(tab.title().to_owned()).size(14))
-                        .style(style(selected))
-                        .on_press(Message::SelectTab(Some(tab.id))),
-                    button(text("×").size(14))
-                        .style(button::text)
-                        .padding([4, 6])
-                        .on_press(Message::CloseTab(tab.id)),
-                ]
-                .align_y(iced::Center),
+                button(
+                    row![
+                        ui::dot(tab.tone(), 8.0),
+                        text(tab.title().to_owned()).size(ui::BODY),
+                        close(Message::CloseTab(tab.id)),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Center),
+                )
+                .padding([3, 4])
+                .padding(iced::Padding::from([3, 4]).left(10))
+                .style(ui::tab(selected))
+                .on_press(Message::SelectTab(Some(tab.id))),
             );
         }
         // Last launch's tabs, not connected: a click connects one.
@@ -1948,125 +2197,353 @@ impl App {
                 .and_then(|c| c.node(saved.host.clone()).ok())
                 .map_or_else(|| "Not connected".to_owned(), |r| r.name);
             bar = bar.push(
-                row![
-                    button(text(name).size(14).style(text::secondary))
-                        .style(button::text)
-                        .on_press(Message::SelectWaiting(*id)),
-                    button(text("×").size(14))
-                        .style(button::text)
-                        .padding([4, 6])
-                        .on_press(Message::CloseWaiting(*id)),
-                ]
-                .align_y(iced::Center),
+                button(
+                    row![
+                        ui::dot(ui::Tone::Idle, 8.0),
+                        text(name).size(ui::BODY).style(ui::secondary_text),
+                        close(Message::CloseWaiting(*id)),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Center),
+                )
+                .padding(iced::Padding::from([3, 4]).left(10))
+                .style(ui::tab(false))
+                .on_press(Message::SelectWaiting(*id)),
             );
         }
         column![
-            scrollable(bar).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(4).scroller_width(4)
-            )),
-            rule::horizontal(1)
+            container(scrollable(bar).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(0).scroller_width(0)
+            )))
+            .width(Fill)
+            .style(ui::bar_style),
+            ui::hr(),
         ]
         .into()
     }
 
-    fn main_view(&self) -> Element<'_, Message> {
-        match self.active.and_then(|id| self.tab(id)) {
-            Some(tab) => {
-                let id = tab.id;
-                tab.view(self.full_screen).map(move |m| Message::Tab(id, m))
-            }
-            None => container(self.pane_view())
-                .padding(24)
+    /// The detail column: the open tab, else the selection's summary.
+    fn detail(&self) -> Element<'_, Message> {
+        if let Some(tab) = self.active.and_then(|id| self.tab(id)) {
+            let id = tab.id;
+            return container(tab.view(self.full_screen).map(move |m| Message::Tab(id, m)))
                 .width(Fill)
                 .height(Fill)
+                .style(ui::session_style)
+                .into();
+        }
+        const NONE: &Pane = &Pane::Empty;
+        let pane = if self.pane.is_sheet() {
+            self.behind.as_ref().unwrap_or(NONE)
+        } else {
+            &self.pane
+        };
+        let content: Element<'_, Message> = match pane {
+            Pane::Node {
+                vault,
+                row,
+                endpoints,
+            } => node_view(
+                vault,
+                row,
+                endpoints,
+                self.vault(vault).is_none_or(Vault::can_edit),
+                self.show_inspector,
+            ),
+            Pane::Trash(p) => container(p.view().map(Message::TrashPane))
+                .padding(ui::SPACE_L)
                 .into(),
+            _ if self.vaults.iter().any(|v| v.state == VaultState::Unlocked) => ui::unavailable(
+                Icon::Monitor,
+                "Select a computer",
+                Some("Choose a computer in the sidebar to see its connections."),
+            ),
+            _ => ui::unavailable(
+                Icon::Lock,
+                "Halo is locked",
+                Some("Choose a vault in the sidebar to unlock it."),
+            ),
+        };
+        container(content).width(Fill).height(Fill).into()
+    }
+
+    fn inspector_column(&self) -> Element<'_, Message> {
+        match &self.inspector {
+            Some(inspector) => inspector.view().map(Message::Inspector),
+            None => ui::unavailable(Icon::PanelRight, "Nothing selected", None),
+        }
+    }
+
+    /// The sheet for the current pane, over `base`.
+    fn sheet<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
+        let close = Some(("Cancel", Message::FormCancel));
+        match &self.pane {
+            Pane::Settings => ui::sheet(
+                base,
+                Some("Settings".into()),
+                520.0,
+                self.settings_view(),
+                Some(ui::dialog_buttons(
+                    None,
+                    ui::primary_button("Done", Some(Message::FormCancel)),
+                )),
+            ),
+            Pane::Unlock {
+                vault,
+                secret,
+                recovery,
+            } => {
+                let name = self.vault(vault).map_or("", |v| v.entry.name.as_str());
+                let submit = (!self.busy && !secret.is_empty()).then_some(Message::UnlockSubmit);
+                let field = if *recovery {
+                    ui::field("XXXXX-XXXXX-…", secret).font(Font::MONOSPACE)
+                } else {
+                    ui::field("Passphrase", secret).secure(true)
+                }
+                .on_input(Message::UnlockSecret)
+                .on_submit_maybe(submit.clone());
+                let mut body = column![ui::section(
+                    None,
+                    vec![
+                        ui::form_row(
+                            "Use Recovery Key",
+                            ui::switch(*recovery).on_toggle(Message::UnlockUseRecovery),
+                        ),
+                        ui::form_row(
+                            if *recovery {
+                                "Recovery Key"
+                            } else {
+                                "Passphrase"
+                            },
+                            field
+                        ),
+                    ],
+                    None,
+                ),]
+                .spacing(ui::SPACE_S);
+                if self.keyring_available && !self.settings.remember_keys {
+                    body = body.push(ui::footnote(
+                        "To skip this step at launch, turn on Remember Vault Keys in Settings.",
+                    ));
+                }
+                ui::sheet(
+                    base,
+                    Some(format!("Unlock {name}")),
+                    420.0,
+                    body,
+                    Some(ui::dialog_buttons(
+                        close,
+                        ui::primary_button(if self.busy { "Unlocking…" } else { "Unlock" }, submit),
+                    )),
+                )
+            }
+            Pane::NewFolder { name, .. } => ui::sheet(
+                base,
+                Some("New Folder".into()),
+                400.0,
+                ui::section(
+                    None,
+                    vec![ui::form_row(
+                        "Name",
+                        ui::field("Name", name)
+                            .on_input(Message::FormName)
+                            .on_submit(Message::FormSubmit),
+                    )],
+                    None,
+                ),
+                Some(ui::dialog_buttons(
+                    close,
+                    ui::primary_button("Create", Some(Message::FormSubmit)),
+                )),
+            ),
+            Pane::NewHost {
+                name,
+                address,
+                protocols,
+                port,
+                ..
+            } => {
+                let connections = PROTOCOLS
+                    .into_iter()
+                    .map(|p| {
+                        row![
+                            ui::tinted_icon(protocol_icon(p), 14.0),
+                            text(protocol_name(p)).size(ui::BODY).width(Fill),
+                            ui::switch(protocols.contains(&p))
+                                .on_toggle(move |on| Message::FormProtocol(p, on)),
+                        ]
+                        .spacing(ui::SPACE_S)
+                        .align_y(iced::Center)
+                        .into()
+                    })
+                    .collect();
+                ui::sheet(
+                    base,
+                    Some("New Computer".into()),
+                    460.0,
+                    column![
+                        ui::section(
+                            None,
+                            vec![
+                                ui::form_row(
+                                    "Name",
+                                    ui::field("Name", name).on_input(Message::FormName),
+                                ),
+                                ui::form_row(
+                                    "Address",
+                                    ui::field("host name or IP", address)
+                                        .on_input(Message::FormAddress)
+                                        .on_submit(Message::FormSubmit),
+                                ),
+                                ui::form_row(
+                                    "Port",
+                                    ui::field("Default", port)
+                                        .on_input(Message::FormPort)
+                                        .on_submit(Message::FormSubmit),
+                                ),
+                            ],
+                            Some(
+                                ui::footnote(
+                                    "Leave Port empty to use each connection's usual port."
+                                )
+                                .into()
+                            ),
+                        ),
+                        ui::section(Some("Connections"), connections, None),
+                    ]
+                    .spacing(ui::SPACE_L),
+                    Some(ui::dialog_buttons(
+                        close,
+                        ui::primary_button("Create", Some(Message::FormSubmit)),
+                    )),
+                )
+            }
+            Pane::Guests(p) => ui::sheet(base, None, 480.0, p.view().map(Message::Guests), None),
+            Pane::Credentials(p) => {
+                ui::sheet(base, None, 560.0, p.view().map(Message::Credentials), None)
+            }
+            Pane::Move(p) => ui::sheet(base, None, 440.0, p.view().map(Message::Move), None),
+            Pane::Vault(p) => ui::sheet(base, None, 540.0, p.view().map(Message::VaultPane), None),
+            Pane::Server(p) => ui::sheet(base, None, 500.0, p.view().map(Message::Server), None),
+            Pane::Members(p) => ui::sheet(base, None, 600.0, p.view().map(Message::Members), None),
+            Pane::Recovery(p) => {
+                ui::sheet(base, None, 600.0, p.view().map(Message::Recovery), None)
+            }
+            Pane::Empty | Pane::Node { .. } | Pane::Trash(_) => base,
         }
     }
 
     fn create_view<'a>(&'a self, form: &'a CreateForm) -> Element<'a, Message> {
         let ready = !self.busy && !form.passphrase.is_empty() && !form.name.trim().is_empty();
         let submit = ready.then_some(Message::CreateSubmit);
-        let mut buttons = row![].spacing(12);
-        if form.cancellable {
-            buttons = buttons.push(
-                button("Cancel")
-                    .style(button::secondary)
-                    .on_press(Message::CreateCancel),
-            );
-        }
-        buttons = buttons.push(
-            button(if self.busy {
+        let create = ui::primary_button(
+            if self.busy {
                 "Creating…"
             } else {
                 "Create Vault"
-            })
-            .on_press_maybe(submit.clone()),
+            },
+            submit.clone(),
         );
-        centered(
+        let mut buttons = row![].spacing(ui::SPACE_S);
+        if form.cancellable {
+            buttons = buttons.push(ui::secondary_button("Cancel", Some(Message::CreateCancel)));
+        }
+        buttons = buttons.push(create);
+        ui::screen(
             column![
-                text(if form.cancellable {
+                ui::tinted_icon(Icon::Monitor, 56.0),
+                ui::large_title(if form.cancellable {
                     "New Vault"
                 } else {
                     "Welcome to Halo"
-                })
-                .size(28),
-                text(
+                }),
+                ui::body(
                     "Halo keeps your computers and their credentials in an encrypted vault. \
                      Choose a passphrase to protect it."
-                ),
-                text_input("Vault name", &form.name).on_input(Message::CreateName),
-                text_input("Passphrase", &form.passphrase)
-                    .secure(true)
-                    .on_input(Message::CreatePassphrase),
-                text_input("Confirm passphrase", &form.confirm)
-                    .secure(true)
-                    .on_input(Message::CreateConfirm)
-                    .on_submit_maybe(submit),
+                )
+                .align_x(iced::Center),
+                container(ui::section(
+                    None,
+                    vec![
+                        ui::form_row(
+                            "Vault name",
+                            ui::field("Halo", &form.name).on_input(Message::CreateName),
+                        ),
+                        ui::form_row(
+                            "Passphrase",
+                            ui::field("Required", &form.passphrase)
+                                .secure(true)
+                                .on_input(Message::CreatePassphrase),
+                        ),
+                        ui::form_row(
+                            "Confirm",
+                            ui::field("Type it again", &form.confirm)
+                                .secure(true)
+                                .on_input(Message::CreateConfirm)
+                                .on_submit_maybe(submit),
+                        ),
+                    ],
+                    None,
+                ))
+                .max_width(420),
                 buttons,
             ]
-            .spacing(14)
-            .max_width(440),
+            .align_x(iced::Center),
         )
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
-        let mut list = column![].spacing(2).padding(8);
+        let mut list = column![].spacing(1).padding([4, 10]);
         if self.search.trim().is_empty() {
             for vault in &self.vaults {
                 list = list.push(self.vault_header(vault));
                 if vault.state != VaultState::Unlocked || vault.collapsed {
+                    list = list.push(self.vault_status_rows(vault));
                     continue;
                 }
                 let id = &vault.entry.id;
-                for f in &vault.favorites {
-                    list = list.push(self.node_button(id, f, format!("★ {}", f.name), 1));
+                if !vault.favorites.is_empty() {
+                    list = list.push(sidebar_label(Icon::Star, "Favorites", 0));
+                    for f in &vault.favorites {
+                        list = list.push(self.node_row(id, f, 1, None));
+                    }
                 }
-                list = self.push_children(list, vault, None, 1);
+                list = self.push_children(list, vault, None, 0);
                 if vault.rows.get(&None).is_none_or(Vec::is_empty) {
-                    list = list.push(container(text("No computers yet").size(13)).padding([4, 28]));
+                    list = list.push(container(ui::caption("No computers yet")).padding([4, 8]));
                 }
-                let trash = match vault.trash_count {
-                    0 => "Trash".to_owned(),
-                    n => format!("Trash ({n})"),
-                };
-                let mut links = row![
-                    space().width(22),
-                    button(text("Credentials").size(12))
-                        .style(button::text)
-                        .on_press(Message::OpenCredentials(id.clone())),
-                    button(text(trash).size(12))
-                        .style(button::text)
-                        .on_press(Message::OpenTrash(id.clone())),
+                let trash_selected =
+                    self.active.is_none() && matches!(&self.pane, Pane::Trash(p) if p.vault == *id);
+                let mut trash = row![
+                    ui::tinted_icon(Icon::Trash2, 14.0),
+                    ui::body("Trash").width(Fill),
                 ]
-                .spacing(4);
+                .spacing(ui::SPACE_S)
+                .align_y(iced::Center);
+                if vault.trash_count > 0 {
+                    trash = trash.push(ui::pill(vault.trash_count.to_string()));
+                }
+                list = list.push(
+                    button(trash)
+                        .width(Fill)
+                        .padding([4, 8])
+                        .style(ui::list_row(trash_selected))
+                        .on_press(Message::OpenTrash(id.clone())),
+                );
                 if vault.is_server() {
-                    links = links.push(
-                        button(text("Members").size(12))
-                            .style(button::text)
-                            .on_press(Message::OpenMembers(id.clone())),
+                    list = list.push(
+                        button(
+                            row![ui::tinted_icon(Icon::Users, 14.0), ui::body("Members"),]
+                                .spacing(ui::SPACE_S)
+                                .align_y(iced::Center),
+                        )
+                        .width(Fill)
+                        .padding([4, 8])
+                        .style(ui::list_row(false))
+                        .on_press(Message::OpenMembers(id.clone())),
                     );
                 }
-                list = list.push(links);
+                list = list.push(space().height(ui::SPACE_S));
             }
         } else {
             for (vault, hit) in &self.hits {
@@ -2077,12 +2554,18 @@ impl App {
                 } else {
                     hit.path.join(" › ")
                 };
+                let selected = self.selected().is_some_and(|(_, r)| r.id == hit.row.id);
                 list = list.push(
-                    button(column![
-                        text(hit.row.name.as_str()).size(14),
-                        text(path).size(11)
-                    ])
-                    .style(button::text)
+                    button(
+                        row![
+                            ui::tinted_icon(node_icon(&hit.row), 14.0),
+                            column![ui::body(hit.row.name.as_str()), ui::caption(path)],
+                        ]
+                        .spacing(ui::SPACE_S)
+                        .align_y(iced::Center),
+                    )
+                    .style(ui::list_row(selected))
+                    .padding([4, 8])
                     .width(Fill)
                     .on_press(Message::SelectNode {
                         vault: vault.clone(),
@@ -2091,128 +2574,234 @@ impl App {
                 );
             }
             if self.hits.is_empty() {
-                list = list.push(container(text("Nothing matches.").size(13)).padding([4, 8]));
+                list = list.push(container(ui::caption("No results")).padding([4, 8]));
             }
         }
-        let any_unlocked = self.vaults.iter().any(|v| v.state == VaultState::Unlocked);
-        column![
-            container(text_input("Search", &self.search).on_input(Message::Search)).padding([8, 8]),
-            scrollable(list).height(Fill),
-            rule::horizontal(1),
-            row![
-                button("New Vault")
-                    .style(button::text)
-                    .on_press(Message::NewVault),
-                button("Settings")
-                    .style(button::text)
-                    .on_press(Message::OpenSettings),
-                space::horizontal(),
-                button("Lock")
-                    .style(button::text)
-                    .on_press_maybe(any_unlocked.then_some(Message::LockAll)),
-            ]
-            .padding(8),
-        ]
-        .into()
+        let editable = self
+            .current_vault()
+            .filter(|v| self.vault(v).is_some_and(Vault::can_edit))
+            .map(str::to_owned);
+        let search = text_input("Search connections", &self.search)
+            .on_input(Message::Search)
+            .size(ui::BODY)
+            .padding(iced::Padding::from([4, 10]))
+            .icon(text_input::Icon {
+                font: ui::ICON_FONT,
+                code_point: Icon::Search.unicode(),
+                size: Some(12.into()),
+                spacing: 6.0,
+                side: text_input::Side::Left,
+            })
+            .style(ui::search_style);
+        let mut search_row = row![search].spacing(2).align_y(iced::Center);
+        if !self.search.is_empty() {
+            search_row = search_row.push(ui::icon_button(
+                Icon::CircleX,
+                Some(Message::Search(String::new())),
+            ));
+        }
+        search_row = search_row
+            .push(ui::icon_button(
+                Icon::FolderPlus,
+                editable.clone().map(Message::NewFolder),
+            ))
+            .push(ui::icon_button(Icon::Plus, editable.map(Message::NewHost)));
+        let mut c = column![
+            container(search_row).padding([8, 10]),
+            ui::scroll(list).height(Fill),
+            container(
+                row![button(ui::icon_label(Icon::SquarePlus, "New Vault"))
+                    .padding([4, 6])
+                    .style(ui::plain)
+                    .on_press(Message::NewVault)]
+                .spacing(4)
+            )
+            .padding([6, 10]),
+        ];
+        if let Some(footer) = self.sync_footer() {
+            c = c.push(ui::hr()).push(footer);
+        }
+        c.into()
     }
 
-    /// A row in the sidebar that selects `row`.
-    fn node_button<'a>(
+    /// The sidebar's bottom line: how the servers are syncing.
+    fn sync_footer(&self) -> Option<Element<'_, Message>> {
+        if self.servers.is_empty() {
+            return None;
+        }
+        let problems: Vec<String> = self
+            .servers
+            .iter()
+            .map(|s| server::status_label(&s.status))
+            .filter(|l| !l.is_empty())
+            .collect();
+        let (tone, label, glyph) = match problems.first() {
+            None => (ui::Tone::Good, "Up to date".to_owned(), Icon::Cloud),
+            Some(p) if p == "syncing" => (
+                ui::Tone::Working,
+                "Syncing…".to_owned(),
+                Icon::CloudDownload,
+            ),
+            Some(p) => (ui::Tone::Attention, capitalized(p), Icon::CloudAlert),
+        };
+        Some(
+            container(
+                row![
+                    ui::icon(glyph, ui::CALLOUT).style(ui::tone_text(tone)),
+                    text(label).size(ui::SUBHEADLINE).style(ui::tone_text(tone)),
+                ]
+                .spacing(6)
+                .align_y(iced::Center),
+            )
+            .padding([6, 16])
+            .width(Fill)
+            .into(),
+        )
+    }
+
+    /// A row in the sidebar for a computer or folder.
+    fn node_row<'a>(
         &'a self,
         vault: &str,
-        row: &NodeRow,
-        label: String,
+        r: &'a NodeRow,
         depth: u16,
+        toggle: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
-        let selected = self.active.is_none()
-            && matches!(&self.pane, Pane::Node { row: r, .. } if r.id == row.id);
+        let selected = self.active.is_none() && self.selected().is_some_and(|(_, s)| s.id == r.id);
+        let connected = self
+            .tabs
+            .iter()
+            .any(|t| t.host == r.id && t.tone() == ui::Tone::Good);
+        let mut label = row![
+            ui::tinted_icon(node_icon(r), 14.0),
+            ui::body(r.name.as_str()),
+        ]
+        .spacing(ui::SPACE_S)
+        .align_y(iced::Center);
+        if connected {
+            label = label.push(ui::dot(ui::Tone::Good, 7.0));
+        }
+        if r.favorite {
+            label = label.push(
+                ui::icon(Icon::Star, 10.0).style(|_: &iced::Theme| text::Style {
+                    color: Some(iced::Color::from_rgb8(0xFF, 0xCC, 0x00)),
+                }),
+            );
+        }
+        label = label.push(space::horizontal());
+        if let Some(address) = r.address.as_deref() {
+            label = label.push(ui::caption(address).wrapping(text::Wrapping::None));
+        }
         row![
-            space().width(f32::from(depth) * 14.0 + 21.0),
-            button(text(label).size(14))
-                .style(if selected {
-                    button::primary
-                } else {
-                    button::text
-                })
+            space().width(f32::from(depth) * 16.0),
+            toggle.unwrap_or_else(|| space().width(16).into()),
+            button(label)
+                .style(ui::list_row(selected))
                 .width(Fill)
-                .padding([3, 6])
+                .padding([4, 6])
                 .on_press(Message::SelectNode {
                     vault: vault.to_owned(),
-                    id: row.id.clone(),
+                    id: r.id.clone(),
                 }),
         ]
         .align_y(iced::Center)
         .into()
     }
 
+    /// A vault's section header: disclosure, kind, name and status.
     fn vault_header<'a>(&'a self, vault: &'a Vault) -> Element<'a, Message> {
-        let status: String = match (vault.state, &vault.error) {
-            (_, Some(_)) => "can't open".into(),
-            (VaultState::Unlocked, _) if vault.is_server() => self.sync_label(vault),
-            (VaultState::Unlocked, _) => String::new(),
-            (VaultState::Locked, _) => "locked".into(),
-            (VaultState::NoVault, _) => "not set up".into(),
-            (VaultState::Failed, _) => "failed".into(),
+        let (status, tone) = match (vault.state, &vault.error) {
+            (_, Some(_)) => ("Can't open".to_owned(), ui::Tone::Problem),
+            (VaultState::Unlocked, _) if vault.is_server() => {
+                (capitalized(&self.sync_label(vault)), ui::Tone::Idle)
+            }
+            (VaultState::Unlocked, _) => (String::new(), ui::Tone::Idle),
+            (VaultState::Locked, _) => (String::new(), ui::Tone::Idle),
+            (VaultState::NoVault, _) => ("Not set up".into(), ui::Tone::Idle),
+            (VaultState::Failed, _) => ("Failed".into(), ui::Tone::Problem),
         };
         let id = vault.entry.id.clone();
-        let selected = self.active.is_none()
-            && match &self.pane {
-                Pane::Unlock { vault: v, .. } => *v == id,
-                Pane::Vault(p) => p.vault == id,
-                _ => false,
-            };
         let unlocked = vault.state == VaultState::Unlocked;
-        let toggle: Element<'a, Message> = if unlocked {
-            button(text(if vault.collapsed { "▸" } else { "▾" }).size(13))
-                .style(button::text)
-                .padding([2, 4])
-                .on_press(Message::ToggleVault(id.clone()))
-                .into()
-        } else {
-            space().width(21).into()
-        };
-        // An unlocked vault's name opens its page; a locked one's, the unlock form.
+        // An unlocked vault's name opens its settings; a locked one's, the unlock form.
         let open = if unlocked {
             Message::OpenVault(id.clone())
         } else {
             Message::VaultClicked(id.clone())
         };
-        let mut header = row![
-            toggle,
-            button(
-                row![
-                    text(vault.entry.name.as_str()).font(Font {
-                        weight: iced::font::Weight::Bold,
-                        ..Font::DEFAULT
-                    }),
-                    text(status).size(12),
-                ]
-                .spacing(8)
-                .align_y(iced::Center),
-            )
-            .style(if selected {
-                button::primary
-            } else {
-                button::text
-            })
-            .width(Fill)
-            .on_press(open),
+        let kind = match vault.entry.kind {
+            VaultKind::Icloud => Icon::Cloud,
+            VaultKind::Local => Icon::HardDrive,
+            VaultKind::Server { .. } => Icon::Server,
+        };
+        let mut name = row![
+            ui::icon(kind, 12.0).style(ui::secondary_text),
+            text(vault.entry.name.as_str())
+                .size(ui::SUBHEADLINE)
+                .font(ui::bold())
+                .style(ui::secondary_text),
         ]
+        .spacing(6)
         .align_y(iced::Center);
-        if unlocked && vault.can_edit() {
-            header = header
-                .push(
-                    button(text("+ Folder").size(12))
-                        .style(button::text)
-                        .on_press(Message::NewFolder(id.clone())),
-                )
-                .push(
-                    button(text("+ Computer").size(12))
-                        .style(button::text)
-                        .on_press(Message::NewHost(id)),
-                );
+        if unlocked && !vault.can_edit() {
+            name = name.push(ui::pill("View only"));
         }
-        header.into()
+        if !status.is_empty() {
+            name = name.push(text(status).size(ui::CAPTION).style(ui::tone_text(tone)));
+        }
+        let chevron = if vault.collapsed || !unlocked {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        };
+        row![
+            button(name)
+                .style(ui::plain)
+                .padding([4, 4])
+                .width(Fill)
+                .on_press(open),
+            button(ui::icon(chevron, 11.0))
+                .padding([4, 6])
+                .style(ui::plain)
+                .on_press_maybe(unlocked.then(|| Message::ToggleVault(id))),
+        ]
+        .padding(iced::Padding::ZERO.top(6))
+        .align_y(iced::Center)
+        .into()
+    }
+
+    /// What a vault that isn't open shows under its header.
+    fn vault_status_rows<'a>(&'a self, vault: &'a Vault) -> Element<'a, Message> {
+        let id = vault.entry.id.clone();
+        match (vault.state, &vault.error) {
+            (VaultState::Unlocked, _) => space().height(ui::SPACE_XS).into(),
+            (_, Some(_)) | (VaultState::Failed, _) => row![
+                ui::icon(Icon::TriangleAlert, 12.0).style(|t: &iced::Theme| text::Style {
+                    color: Some(t.palette().warning),
+                }),
+                text(format!("Can't open {}", vault.entry.name))
+                    .size(ui::CALLOUT)
+                    .style(|t: &iced::Theme| text::Style {
+                        color: Some(t.palette().warning),
+                    }),
+            ]
+            .spacing(6)
+            .padding([4, 8])
+            .into(),
+            (VaultState::NoVault, _) => sidebar_label(Icon::FolderX, "Not set up", 0),
+            (VaultState::Locked, _) => column![
+                row![
+                    ui::icon(Icon::Lock, 12.0).style(ui::secondary_text),
+                    ui::footnote("Locked"),
+                ]
+                .spacing(6)
+                .align_y(iced::Center)
+                .padding([4, 8]),
+                container(ui::link_button("Unlock…", Some(Message::VaultClicked(id))))
+                    .padding([0, 28]),
+                space().height(ui::SPACE_S),
+            ]
+            .into(),
+        }
     }
 
     fn push_children<'a>(
@@ -2227,43 +2816,25 @@ impl App {
         };
         for r in rows {
             let expanded = vault.expanded.contains(&r.id);
-            let toggle: Element<'a, Message> = if r.kind == NodeKindTag::Folder && r.has_children {
-                button(text(if expanded { "▾" } else { "▸" }).size(13))
-                    .style(button::text)
-                    .padding([2, 4])
-                    .on_press(Message::ToggleFolder {
-                        vault: vault.entry.id.clone(),
-                        id: r.id.clone(),
-                    })
-                    .into()
-            } else {
-                space().width(21).into()
-            };
-            let selected = self.active.is_none()
-                && matches!(&self.pane, Pane::Node { row, .. } if row.id == r.id);
-            let label = match r.kind {
-                NodeKindTag::Folder => format!("📁 {}", r.name),
-                NodeKindTag::Host => r.name.clone(),
-            };
-            list = list.push(
-                row![
-                    space().width(f32::from(depth) * 14.0),
-                    toggle,
-                    button(text(label).size(14))
-                        .style(if selected {
-                            button::primary
-                        } else {
-                            button::text
-                        })
-                        .width(Fill)
-                        .padding([3, 6])
-                        .on_press(Message::SelectNode {
-                            vault: vault.entry.id.clone(),
-                            id: r.id.clone(),
-                        }),
-                ]
-                .align_y(iced::Center),
-            );
+            let toggle = (r.kind == NodeKindTag::Folder && r.has_children).then(|| {
+                button(ui::icon(
+                    if expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    10.0,
+                ))
+                .style(ui::plain)
+                .padding([3, 3])
+                .width(16)
+                .on_press(Message::ToggleFolder {
+                    vault: vault.entry.id.clone(),
+                    id: r.id.clone(),
+                })
+                .into()
+            });
+            list = list.push(self.node_row(&vault.entry.id, r, depth, toggle));
             if expanded {
                 list = self.push_children(list, vault, Some(r.id.clone()), depth + 1);
             }
@@ -2271,245 +2842,148 @@ impl App {
         list
     }
 
-    fn pane_view(&self) -> Element<'_, Message> {
-        match &self.pane {
-            Pane::Empty => centered(text(
-                if self.vaults.iter().any(|v| v.state == VaultState::Unlocked) {
-                    "Select a computer, or add one with + Computer."
-                } else {
-                    "Select a vault to unlock it."
-                },
-            )),
-            Pane::Settings => self.settings_view(),
-            Pane::Unlock {
-                vault,
-                secret,
-                recovery,
-            } => {
-                let name = self.vault(vault).map_or("", |v| v.entry.name.as_str());
-                let submit = (!self.busy && !secret.is_empty()).then_some(Message::UnlockSubmit);
-                let mut form = column![
-                    text(format!("Unlock {name}")).size(24),
-                    text_input(
-                        if *recovery {
-                            "Recovery Key"
-                        } else {
-                            "Passphrase"
-                        },
-                        secret
-                    )
-                    .secure(!*recovery)
-                    .on_input(Message::UnlockSecret)
-                    .on_submit_maybe(submit.clone()),
-                    checkbox(*recovery)
-                        .label("Use my Recovery Key instead")
-                        .on_toggle(Message::UnlockUseRecovery),
-                    button(if self.busy { "Unlocking…" } else { "Unlock" }).on_press_maybe(submit),
-                ]
-                .spacing(14)
-                .max_width(400);
-                if self.keyring_available && !self.settings.remember_keys {
-                    form = form.push(
-                        text(
-                            "To skip this step at launch, turn on Remember Vault Keys in \
-                             Settings.",
-                        )
-                        .size(13),
-                    );
-                }
-                centered(form)
-            }
-            Pane::Node {
-                vault,
-                row,
-                endpoints,
-            } => node_view(
-                vault,
-                row,
-                endpoints,
-                self.vault(vault).is_none_or(Vault::can_edit),
-            ),
-            Pane::Guests(picker) => picker.view().map(Message::Guests),
-            Pane::Inspector(p) => p.view().map(Message::Inspector),
-            Pane::Credentials(p) => p.view().map(Message::Credentials),
-            Pane::Trash(p) => p.view().map(Message::TrashPane),
-            Pane::Move(p) => p.view().map(Message::Move),
-            Pane::Vault(p) => p.view().map(Message::VaultPane),
-            Pane::Server(p) => p.view().map(Message::Server),
-            Pane::Members(p) => p.view().map(Message::Members),
-            Pane::Recovery(p) => p.view().map(Message::Recovery),
-            Pane::NewFolder { name, .. } => form(
-                "New Folder",
-                column![text_input("Name", name)
-                    .on_input(Message::FormName)
-                    .on_submit(Message::FormSubmit)],
-            ),
-            Pane::NewHost {
-                name,
-                address,
-                protocols,
-                port,
-                ..
-            } => {
-                let mut checks = column![text("Connect with").size(13)].spacing(6);
-                for p in PROTOCOLS {
-                    checks = checks.push(
-                        checkbox(protocols.contains(&p))
-                            .label(protocol_name(p))
-                            .on_toggle(move |on| Message::FormProtocol(p, on)),
-                    );
-                }
-                form(
-                    "New Computer",
-                    column![
-                        text_input("Name", name).on_input(Message::FormName),
-                        text_input("Address (host name or IP)", address)
-                            .on_input(Message::FormAddress)
-                            .on_submit(Message::FormSubmit),
-                        text_input("Port (optional; each connection's default if empty)", port)
-                            .on_input(Message::FormPort)
-                            .on_submit(Message::FormSubmit),
-                        checks,
-                    ]
-                    .spacing(12),
-                )
-            }
-        }
-    }
-
     fn settings_view(&self) -> Element<'_, Message> {
-        let mut remember = checkbox(self.settings.remember_keys).label("Remember vault keys");
+        let minutes = self.settings.auto_lock_minutes;
+        let choices = [0, 1, 5, 15, 30, 60].map(AutoLockChoice);
+        let security = ui::section(
+            Some("Security"),
+            vec![ui::form_row(
+                "Lock vaults after",
+                pick_list(choices, Some(AutoLockChoice(minutes)), |m| {
+                    Message::AutoLock(m.0)
+                })
+                .text_size(ui::BODY)
+                .padding([3, 8])
+                .style(ui::menu_style),
+            )],
+            Some(
+                ui::footnote(
+                    "Counted from the last key press, click or scroll in Halo. Open \
+                     connections keep running while their vault is locked.",
+                )
+                .into(),
+            ),
+        );
+        let mut remember = ui::switch(self.settings.remember_keys);
         if self.keyring_available {
             remember = remember.on_toggle(Message::RememberKeys);
         }
-        let mut c = column![
-            text("Settings").size(26),
-            remember,
-            text(
-                "Keeps each vault's key in the system keyring, so vaults unlock by \
-                 themselves when Halo starts. The keyring opens when you log in and doesn't \
-                 ask again, so anyone using your account could open your vaults. When this \
-                 is off, Halo asks for your passphrase each time and keeps no keys."
-            )
-            .size(13),
-        ]
-        .spacing(12)
-        .max_width(560);
-        c = c
-            .push(rule::horizontal(1))
-            .push(text("Halo Servers").size(18));
-        if self.servers.is_empty() {
-            c = c.push(
-                text(
-                    "A Halo server syncs vaults between your devices, encrypted with your Halo \
-                     passphrase.",
-                )
-                .size(13),
-            );
-        }
-        for s in &self.servers {
-            let label = server::status_label(&s.status);
-            c = c.push(
+        let keys_note = if !self.keyring_available {
+            "The system keyring isn't available, so Halo asks for your passphrase each time."
+        } else {
+            "Keeps each vault's key in the system keyring, so vaults unlock by themselves \
+             when Halo starts. Anyone using your account could then open your vaults. When \
+             this is off, Halo asks for your passphrase each time and keeps no keys."
+        };
+        let keys = ui::section(
+            Some("Vault Keys"),
+            vec![ui::form_row("Remember vault keys", remember)],
+            Some(ui::footnote(keys_note).into()),
+        );
+        let mut server_rows: Vec<Element<'_, Message>> = self
+            .servers
+            .iter()
+            .map(|s| {
+                let label = server::status_label(&s.status);
                 row![
+                    ui::tinted_icon(Icon::Server, 14.0),
                     column![
-                        text(format!("{} on {}", s.info.username, s.info.host)),
-                        text(if label.is_empty() {
-                            "in sync".to_owned()
+                        ui::body(format!("{} on {}", s.info.username, s.info.host)),
+                        ui::caption(if label.is_empty() {
+                            "Up to date".to_owned()
                         } else {
-                            label
-                        })
-                        .size(12),
+                            capitalized(&label)
+                        }),
                     ]
                     .width(Fill),
-                    button(text("Open").size(13))
-                        .style(button::secondary)
-                        .on_press(Message::OpenServer(s.id().to_owned())),
+                    ui::secondary_button("Open", Some(Message::OpenServer(s.id().to_owned()))),
                 ]
-                .align_y(iced::Center),
-            );
-        }
-        c = c.push(
-            button(text("Sign In to a Server…").size(14))
-                .style(button::secondary)
-                .on_press(Message::SignInServer),
-        );
-        let minutes = self.settings.auto_lock_minutes;
-        let choices = [0, 1, 5, 15, 30, 60].map(AutoLockChoice);
-        c = c.push(rule::horizontal(1)).push(
-            row![
-                text("Lock vaults after").width(Fill),
-                pick_list(choices, Some(AutoLockChoice(minutes)), |m| {
-                    Message::AutoLock(m.0)
-                }),
-            ]
-            .spacing(12)
-            .align_y(iced::Center),
-        );
-        c = c.push(
-            text(
-                "Counted from the last key press, click or scroll in Halo. Open \
-                 connections keep running while their vault is locked.",
-            )
-            .size(13),
-        );
-        if !self.keyring_available {
-            c = c.push(text("The keyring is turned off (HALO_NO_KEYRING is set).").size(13));
-        } else if self.settings.remember_keys {
-            c = c.push(
-                text(
-                    "Already-unlocked vaults are remembered the next time you unlock them \
-                     with your passphrase.",
+                .spacing(ui::SPACE_S)
+                .align_y(iced::Center)
+                .into()
+            })
+            .collect();
+        server_rows
+            .push(ui::link_button("Sign In to a Server…", Some(Message::SignInServer)).into());
+        let servers = ui::section(
+            Some("Servers"),
+            server_rows,
+            self.servers.is_empty().then(|| {
+                ui::footnote(
+                    "A Halo server syncs vaults between your devices, encrypted with your \
+                     Halo passphrase.",
                 )
-                .size(13),
-            );
-        }
-        c.into()
+                .into()
+            }),
+        );
+        column![security, keys, servers].spacing(ui::SPACE_L).into()
     }
 }
 
-fn centered<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content).center(Fill).padding(24).into()
-}
-
-fn form<'a>(title: &'a str, fields: iced::widget::Column<'a, Message>) -> Element<'a, Message> {
-    column![
-        text(title).size(24),
-        fields,
-        row![
-            button("Cancel")
-                .style(button::secondary)
-                .on_press(Message::FormCancel),
-            button("Add").on_press(Message::FormSubmit),
-        ]
-        .spacing(12),
+/// A non-selectable label row in the sidebar (Favorites, Not set up).
+fn sidebar_label<'a>(i: Icon, label: &'a str, depth: u16) -> Element<'a, Message> {
+    row![
+        space().width(f32::from(depth) * 16.0 + 16.0),
+        row![ui::tinted_icon(i, 14.0), ui::body(label)]
+            .spacing(ui::SPACE_S)
+            .align_y(iced::Center)
+            .padding([4, 6]),
     ]
-    .spacing(16)
-    .max_width(440)
     .into()
 }
 
+fn capitalized(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The sidebar symbol of a computer or folder.
+fn node_icon(row: &NodeRow) -> Icon {
+    match row.kind {
+        NodeKindTag::Folder => Icon::Folder,
+        NodeKindTag::Host => Icon::Monitor,
+    }
+}
+
+/// Each connection type's symbol (the Mac's SF Symbols, in Lucide).
+pub(crate) fn protocol_icon(p: ProtocolTag) -> Icon {
+    match p {
+        ProtocolTag::Rdp => Icon::PcCase,
+        ProtocolTag::Ssh => Icon::SquareTerminal,
+        ProtocolTag::Vnc => Icon::Monitor,
+        ProtocolTag::ScreenSharing => Icon::AppWindowMac,
+        ProtocolTag::Proxmox => Icon::Server,
+        ProtocolTag::PiKvm => Icon::Cpu,
+    }
+}
+
 fn recovery_view(code: &str) -> Element<'_, Message> {
-    centered(
+    ui::screen(
         column![
-            text("Your Recovery Key").size(28),
-            text(
+            ui::tinted_icon(Icon::KeyRound, 48.0),
+            ui::large_title("Your Recovery Key"),
+            ui::body(
                 "If you forget your passphrase, this key is the only way back into your \
                  vault. Halo doesn't keep a copy: write it down or save it in a password \
                  manager now. It won't be shown again."
-            ),
-            container(text(code).font(Font::MONOSPACE).size(18))
-                .padding(16)
-                .style(container::bordered_box),
+            )
+            .align_x(iced::Center),
+            container(text(code).font(Font::MONOSPACE).size(17))
+                .padding([12, 16])
+                .style(ui::code_style),
             row![
-                button("Copy")
-                    .style(button::secondary)
-                    .on_press(Message::CopyRecoveryKey),
-                button("I've Saved My Recovery Key").on_press(Message::RecoveryKeySaved),
+                ui::secondary_button("Copy", Some(Message::CopyRecoveryKey)),
+                ui::primary_button(
+                    "I've Saved My Recovery Key",
+                    Some(Message::RecoveryKeySaved)
+                ),
             ]
-            .spacing(12),
+            .spacing(ui::SPACE_S),
         ]
-        .spacing(16)
-        .max_width(520),
+        .align_x(iced::Center),
     )
 }
 
@@ -2552,31 +3026,30 @@ fn endpoint_info(core: &HaloCore, row: &NodeRow) -> HashMap<String, EndpointInfo
         .collect()
 }
 
-/// `can_edit`: false for a shared vault's Viewer, who sees details only.
+/// The detail column's summary of the selected computer or folder, as the
+/// Mac shows it before a tab is open: its symbol, name and address, a Connect
+/// button per connection, and its actions. `can_edit`: false for a shared
+/// vault's Viewer, who sees details only.
 fn node_view<'a>(
     vault: &'a str,
     row: &'a NodeRow,
     info: &'a HashMap<String, EndpointInfo>,
     can_edit: bool,
+    inspector_shown: bool,
 ) -> Element<'a, Message> {
-    let mut details = column![text(row.name.as_str()).size(26)].spacing(10);
+    let mut details = column![
+        ui::tinted_icon(node_icon(row), 48.0),
+        text(row.name.as_str()).size(ui::TITLE).font(ui::bold()),
+    ]
+    .spacing(ui::SPACE_S)
+    .align_x(iced::Center);
     match row.kind {
-        NodeKindTag::Folder => details = details.push(text("Folder").size(13)),
+        NodeKindTag::Folder => details = details.push(ui::footnote("Folder")),
         NodeKindTag::Host => {
-            details = details.push(text(row.address.as_deref().unwrap_or("No address")));
-            let mut endpoints = column![text("Connections").size(13)].spacing(6);
+            details = details.push(ui::footnote(row.address.as_deref().unwrap_or("No address")));
+            let mut endpoints = column![].spacing(ui::SPACE_M).align_x(iced::Center);
             for e in &row.endpoints {
                 let extra = info.get(&e.id).cloned().unwrap_or_default();
-                let mut line = protocol_name(e.protocol).to_owned();
-                if let Some(label) = &e.label {
-                    line = format!("{line} — {label}");
-                }
-                if let Some(port) = extra.port {
-                    line = format!("{line}, port {port}");
-                }
-                if e.is_default {
-                    line.push_str("  (default)");
-                }
                 let proxmox = e.protocol == ProtocolTag::Proxmox;
                 // A Proxmox connection opens a guest's console: it needs one chosen.
                 let connectable = !proxmox || extra.guest.is_some();
@@ -2590,72 +3063,111 @@ fn node_view<'a>(
                     },
                     protocol: e.protocol,
                 });
-                let mut line_row = row![text(line).width(Fill)]
-                    .spacing(8)
-                    .align_y(iced::Center);
-                if proxmox {
-                    line_row = line_row.push(
-                        button(text("Choose Guest…").size(13))
-                            .style(button::text)
-                            .on_press(Message::ChooseGuest {
-                                vault: vault.to_owned(),
-                                host: row.id.clone(),
-                                endpoint: e.id.clone(),
-                            }),
-                    );
+                let name = match &e.label {
+                    Some(label) => format!("Connect with {} ({label})", protocol_name(e.protocol)),
+                    None => format!("Connect with {}", protocol_name(e.protocol)),
+                };
+                let mut item = column![button(
+                    row![
+                        ui::icon(protocol_icon(e.protocol), ui::BODY),
+                        text(name).size(ui::BODY),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Center),
+                )
+                .padding([5, 14])
+                .style(ui::prominent)
+                .on_press_maybe(connect)]
+                .spacing(4)
+                .align_x(iced::Center);
+                let mut notes = Vec::new();
+                if let Some(port) = extra.port {
+                    notes.push(format!("Port {port}"));
                 }
-                line_row = line_row.push(
-                    button(text("Connect").size(13))
-                        .style(button::secondary)
-                        .on_press_maybe(connect),
-                );
-                endpoints = endpoints.push(line_row);
-                if proxmox {
-                    let guest = extra
-                        .guest
-                        .as_ref()
-                        .map_or_else(|| "No guest chosen".to_owned(), guests::label);
-                    endpoints = endpoints.push(text(format!("Guest: {guest}")).size(13));
+                if e.is_default && row.endpoints.len() > 1 {
+                    notes.push("Default".to_owned());
                 }
+                if proxmox {
+                    notes.push(match &extra.guest {
+                        Some(g) => format!("Guest: {}", guests::label(g)),
+                        None => "No guest chosen".to_owned(),
+                    });
+                }
+                if !notes.is_empty() {
+                    item = item.push(ui::caption(notes.join(" · ")));
+                }
+                if proxmox {
+                    item = item.push(ui::link_button(
+                        "Choose Guest…",
+                        Some(Message::ChooseGuest {
+                            vault: vault.to_owned(),
+                            host: row.id.clone(),
+                            endpoint: e.id.clone(),
+                        }),
+                    ));
+                }
+                endpoints = endpoints.push(item);
             }
             if row.endpoints.is_empty() {
-                endpoints = endpoints.push(text("None yet"));
+                endpoints = endpoints.push(ui::footnote(
+                    "No connections yet. Add one in the inspector.",
+                ));
             }
-            details = details.push(endpoints);
+            details = details.push(space().height(ui::SPACE_S)).push(endpoints);
         }
     }
     let (vault_id, id) = (vault.to_owned(), row.id.clone());
-    let mut actions = row![
-        button(if can_edit { "Edit…" } else { "Details…" }).on_press(Message::EditNode {
-            vault: vault_id.clone(),
-            id: id.clone(),
-        }),
-        button(if row.favorite {
-            "★ Favorite"
-        } else {
-            "☆ Favorite"
-        })
-        .style(button::secondary)
+    let mut actions = row![].spacing(ui::SPACE_S);
+    if !inspector_shown {
+        actions = actions.push(
+            button(ui::icon_label(
+                Icon::PanelRight,
+                if can_edit { "Edit" } else { "Details" },
+            ))
+            .padding([3, 10])
+            .style(ui::bordered)
+            .on_press(Message::EditNode {
+                vault: vault_id.clone(),
+                id: id.clone(),
+            }),
+        );
+    }
+    actions = actions.push(
+        button(ui::icon_label(
+            if row.favorite {
+                Icon::StarOff
+            } else {
+                Icon::Star
+            },
+            if row.favorite {
+                "Unfavorite"
+            } else {
+                "Favorite"
+            },
+        ))
+        .padding([3, 10])
+        .style(ui::bordered)
         .on_press(Message::Favorite {
             vault: vault_id.clone(),
             id: id.clone(),
             on: !row.favorite,
         }),
-    ]
-    .spacing(8);
+    );
     if can_edit {
         actions = actions
             .push(
-                button("Move…")
-                    .style(button::secondary)
+                button(ui::icon_label(Icon::FolderInput, "Move…"))
+                    .padding([3, 10])
+                    .style(ui::bordered)
                     .on_press(Message::MoveNode {
                         vault: vault_id.clone(),
                         id: id.clone(),
                     }),
             )
             .push(
-                button("Move to Trash")
-                    .style(button::danger)
+                button(ui::icon_label(Icon::Trash2, "Move to Trash"))
+                    .padding([3, 10])
+                    .style(ui::destructive)
                     .on_press(Message::Trash {
                         vault: vault_id,
                         id,
@@ -2663,9 +3175,15 @@ fn node_view<'a>(
             );
     }
     details = details
-        .push(space().height(12))
-        .push(actions.wrap().vertical_spacing(8));
-    scrollable(details.max_width(560)).into()
+        .push(space().height(ui::SPACE_L))
+        .push(actions.wrap().vertical_spacing(ui::SPACE_S));
+    ui::scroll(
+        container(details.max_width(480))
+            .center_x(Fill)
+            .padding(ui::SPACE_XL),
+    )
+    .height(Fill)
+    .into()
 }
 
 /// The keyboard layout for RDP, as a BCP-47 tag from the locale

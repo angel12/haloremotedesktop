@@ -488,6 +488,20 @@ impl Tab {
         (self.id << 16) | (self.generation & 0xffff)
     }
 
+    /// The tab's status dot: green connected, orange on the way, red closed,
+    /// grey when the guest is off.
+    pub fn tone(&self) -> crate::ui::Tone {
+        use crate::ui::Tone;
+        if self.closed.is_some() {
+            return Tone::Problem;
+        }
+        match self.state {
+            SessionState::Connected => Tone::Good,
+            SessionState::GuestOff => Tone::Idle,
+            _ => Tone::Working,
+        }
+    }
+
     pub fn title(&self) -> &str {
         self.remote_title
             .as_deref()
