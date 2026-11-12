@@ -874,6 +874,30 @@ final class AppStore {
         try await Task.detached { try account.changePassword(current: current, new: new, totp: totp) }.value
     }
 
+    /// Face ID / Touch ID (or the device passcode) before a sensitive change, through the
+    /// Keychain helper that guards the key pair's item. False: cancelled or failed. An account
+    /// whose item isn't there (nothing to prompt with) goes ahead.
+    func confirmItsYou(_ server: ServerStore, reason: String) async -> Bool {
+        let account = server.privateKeyAccount
+        guard keyStore.contains(account: account) else { return true }
+        let keys = (try? await keyStore.load(accounts: [account], reason: reason)) ?? [:]
+        return keys[account] != nil
+    }
+
+    /// Set New Passphrase (key pair unlocked): wraps the key pair under a new Halo passphrase
+    /// without the old one. Every other device keeps the key; the Recovery Key still works.
+    func setNewPassphrase(_ server: ServerStore, passphrase: String) async throws {
+        let account = server.account
+        try await Task.detached { try account.setNewPassphrase(passphrase: passphrase) }.value
+        passphrases.record(server.id)
+    }
+
+    /// New Recovery Key (key pair unlocked): the old one stops working. Returns the code to show.
+    func newRecoveryKey(_ server: ServerStore) async throws -> String {
+        let account = server.account
+        return try await Task.detached { try account.newRecoveryKey() }.value
+    }
+
     /// Re-wraps the key pair under a new Halo passphrase on the server. The private key, and
     /// so its Keychain item and every vault, stay the same.
     func changeHaloPassphrase(_ server: ServerStore, old: String, new: String) async throws {
