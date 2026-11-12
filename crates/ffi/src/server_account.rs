@@ -30,7 +30,7 @@ use halo_core_store::VaultKeys;
 use halo_core_vault::{create_user_keys, RecoveryKey, UserKeyPair, UserPublicKeys, VaultKey};
 use halo_server_api::{
     Blob, ChangePasswordRequest, DeviceInfo, EnrolTotpRequest, ErrorCode, KeyPair,
-    PassphraseUpdate, RequestState, SignInRequest, SignInResponse,
+    PassphraseUpdate, RecoveryKeyUpdate, RequestState, SignInRequest, SignInResponse,
 };
 use halo_sync_http::{
     AccountFlags, ApiClient, ClientError, ServerSync, ServerUrl, Session, SignInAnswer,
@@ -44,6 +44,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{HaloCore, KeyHandoff};
 use crate::registry::{VaultEntry, VaultRegistry};
+use crate::server_history::ActivityPage;
 use crate::server_recovery::{HolderInfo, RecoveryMemory, RecoveryStatus};
 use crate::server_recovery_requests::{RecoveryRequestInfo, RecoveryRequestView};
 use crate::server_rotation::{Follow, TrustProblem};
@@ -1393,6 +1394,11 @@ impl ServerAccount {
         self.shared.call(f)
     }
 
+    /// The account's username.
+    pub(crate) fn username(&self) -> String {
+        lock(&self.shared.inner).record.username.clone()
+    }
+
     /// This device's id on the server (signed into break-glass proofs).
     pub(crate) fn device_id(&self) -> Uuid {
         lock(&self.shared.inner).record.device_id
@@ -1624,6 +1630,57 @@ impl ServerAccount {
         })?;
         lock(&self.shared.inner).keys = Some(keys);
         Ok(())
+    }
+
+    /// Slow. Server Account ▸ Set New Passphrase… (after a biometric
+    /// prompt, spec 2026-11-11 §5.1): re-wraps the unlocked key pair under
+    /// `passphrase` (`Locked` when it isn't unlocked; `WrongVaultKey` when
+    /// the server's key pair is another one now). The private bytes, and so
+    /// the Keychain item, are unchanged.
+    pub fn set_new_passphrase(&self, passphrase: String) -> Result<(), HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
+        let keys = self.unlocked_and_current()?;
+        let kdf = self.shared.registry()?.kdf();
+        let wrapped = keys
+            .wrap_with_passphrase(&passphrase, kdf)
+            .map_err(vault_error)?;
+        drop(passphrase);
+        let update = PassphraseUpdate {
+            wrapped_by_passphrase: Blob(wrapped),
+        };
+        self.shared.call(|api, access| {
+            let update = update.clone();
+            async move { api.update_passphrase_wrap(&access, &update).await }
+        })
+    }
+
+    /// Slow. Server Account ▸ New Recovery Key… (spec 2026-11-11 §5.1):
+    /// re-wraps the unlocked key pair under a new Recovery Key and returns
+    /// its code, to show once and have typed back; the old Recovery Key
+    /// opens nothing from then on. `Locked` when the key pair isn't
+    /// unlocked; `WrongVaultKey` when the server's key pair is another one.
+    pub fn new_recovery_key(&self) -> Result<String, HaloError> {
+        let keys = self.unlocked_and_current()?;
+        let kdf = self.shared.registry()?.kdf();
+        let recovery = RecoveryKey::generate();
+        let wrapped = keys
+            .wrap_with_recovery(&recovery, kdf)
+            .map_err(vault_error)?;
+        let update = RecoveryKeyUpdate {
+            wrapped_by_recovery: Blob(wrapped),
+        };
+        self.shared.call(|api, access| {
+            let update = update.clone();
+            async move { api.update_recovery_wrap(&access, &update).await }
+        })?;
+        Ok(recovery.display())
+    }
+
+    /// Slow. Server Account ▸ Account Activity: this account's own events
+    /// on the server, newest first, a page at a time. Pass the previous
+    /// page's `next` as `before` for the one after it (`None` for the first).
+    pub fn account_activity(&self, before: Option<u64>) -> Result<ActivityPage, HaloError> {
+        crate::server_history::activity(self, before)
     }
 
     /// Changes the account's password (TOTP required).
@@ -1952,6 +2009,21 @@ impl ServerAccount {
 }
 
 impl ServerAccount {
+    /// The unlocked key pair, when the server's key pair is still this one
+    /// (a wrap for other keys would open nothing).
+    fn unlocked_and_current(&self) -> Result<UserKeyPair, HaloError> {
+        let keys = self.shared.keys_copy()?;
+        let (_, public) = self.shared.fetch_key_pair()?;
+        if public != keys.public() {
+            return Err(HaloError::new(
+                ErrorKind::WrongVaultKey,
+                "This device's Halo keys are no longer your account's. Lock Halo and unlock it again.",
+                false,
+            ));
+        }
+        Ok(keys)
+    }
+
     /// Stops syncing without telling the server (as when the app quits).
     #[cfg(test)]
     pub(crate) fn sign_out_locally_for_tests(&self) {

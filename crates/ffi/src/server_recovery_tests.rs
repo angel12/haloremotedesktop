@@ -263,3 +263,324 @@ fn the_observer_forwards_counts_and_pending_recovers() {
         [entry.id]
     );
 }
+
+// --- Managers re-add members whose keys were reset (spec §4.3, §5.5) ----------------
+
+mod readd {
+    use std::sync::Arc;
+
+    use halo_core_vault::{fingerprint, RecoverySeed, UserKeyPair};
+    use halo_server::admin;
+    use halo_server::audit::AuditActor;
+    use halo_vault_log::{EntryBody, PublicKeys, SignedKeyReset};
+
+    use crate::server_members_tests::{all, kind, trio, Trio};
+    use crate::server_testing::{eventually, Device};
+    use crate::server_trust_tests::{sql_err, tamper};
+    use crate::{ErrorKind, KeyTrust, MemberRole, ServerAccount};
+
+    fn log_keys(keys: &UserKeyPair) -> PublicKeys {
+        let p = keys.public();
+        PublicKeys {
+            x25519: p.x25519,
+            ed25519: p.ed25519,
+        }
+    }
+
+    /// bob (Editor) and cy (Viewer) are members; cy's device has opened
+    /// the vault, so it pinned bob's keys.
+    fn members() -> (Trio, crate::VaultEntry) {
+        let t = trio();
+        t.add(&t.bob, MemberRole::Editor, all()).unwrap();
+        t.add(&t.cy, MemberRole::Viewer, all()).unwrap();
+        let (cy_entry, _) = t.attach(&t.cy, &t.d_cy, &["db login", "root login"]);
+        (t, cy_entry)
+    }
+
+    /// bob asks for recovery on a new device; returns that account.
+    fn bob_asks(t: &Trio, device: &Device) -> Arc<ServerAccount> {
+        let bob = t.h.sign_in_as(&t.bob_user, device).account;
+        bob.follow().pause_rotations(true);
+        bob.request_recovery("new passphrase".into()).unwrap();
+        bob
+    }
+
+    /// A web admin approves bob's request (the server has no recovery key).
+    fn admin_approves(t: &Trio, bob_new: &ServerAccount) {
+        let request = bob_new
+            .call(|api, access| async move { api.my_recovery_request(&access).await })
+            .unwrap();
+        t.h.admin(admin::approve_request_without_key(
+            &t.h.server.state,
+            &AuditActor::cli(),
+            t.bob_user.id,
+            request.id,
+        ))
+        .unwrap();
+        eventually("bob's new keys adopted", || {
+            bob_new.info().key_pair_unlocked
+        });
+    }
+
+    fn trust_of(m: &crate::VaultMembers, who: &ServerAccount) -> KeyTrust {
+        let id = Trio::id(who);
+        m.list()
+            .unwrap()
+            .members
+            .into_iter()
+            .find(|m| m.user_id == id)
+            .expect("a member")
+            .trust
+    }
+
+    #[test]
+    fn a_manager_re_adds_a_member_whose_keys_were_reset() {
+        let (t, cy_entry) = members();
+        let cy_m = t.cy.vault_members(cy_entry.id.clone()).unwrap();
+        assert_eq!(trust_of(&cy_m, &t.bob), KeyTrust::New);
+        let old_keys = t.bob.keys_copy().unwrap();
+        let d_new = Device::new("Bob's new Mac");
+        let bob_new = bob_asks(&t, &d_new);
+        let before = t.log_len();
+        admin_approves(&t, &bob_new);
+
+        // ada hears of it; nothing is re-added by itself.
+        eventually("ada told", || {
+            t.d_ada
+                .listener
+                .pending_recovers
+                .lock()
+                .unwrap()
+                .contains(&t.entry.id)
+        });
+        let new_keys = bob_new.keys_copy().unwrap();
+        let pending = t.m.pending_recovers().unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].user_id, Trio::id(&t.bob));
+        assert_eq!(pending[0].username, "bob");
+        assert_eq!(
+            pending[0].fingerprint,
+            fingerprint(&new_keys.public()).display()
+        );
+        assert!(pending[0].approved_at > 0);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(t.log_len(), before);
+        // Only a Manager sees the list.
+        assert_eq!(kind(cy_m.pending_recovers()), ErrorKind::NotAllowed);
+        // With no signed reset, a search shows bob's keys as changed.
+        let found = t.m.search_users("bob".into()).unwrap();
+        assert_eq!(found[0].trust, KeyTrust::KeyChanged);
+
+        t.m.readd(Trio::id(&t.bob)).unwrap();
+        assert!(t.m.pending_recovers().unwrap().is_empty());
+        let log = t.ada_core.stored_trust().unwrap().log;
+        assert_eq!(log.len(), before + 1);
+        let last = log.last().unwrap();
+        assert_eq!(last.signer(), t.ada.user_id());
+        assert_eq!(
+            last.body(),
+            &EntryBody::Recover {
+                user: t.bob.user_id(),
+                keys: log_keys(&new_keys),
+            }
+        );
+        // Same role and scope; ada's own pin moved with the entry.
+        let bob_row = t.member(&t.bob).unwrap();
+        assert_eq!(bob_row.role, MemberRole::Editor);
+        assert!(
+            matches!(bob_row.trust, KeyTrust::KeysReset { at } if at == last.unsigned().time),
+            "{:?}",
+            bob_row.trust
+        );
+        assert!(t.info().rotation_due);
+        // Not again.
+        assert_eq!(kind(t.m.readd(Trio::id(&t.bob))), ErrorKind::NotFound);
+
+        // bob opens the vault on the new device.
+        let (bob_entry, _) = t.attach(&bob_new, &d_new, &["db login", "root login"]);
+
+        // cy's device moves its pin for bob: keys reset, not changed.
+        assert!(matches!(
+            trust_of(&cy_m, &t.bob),
+            KeyTrust::KeysReset { .. }
+        ));
+        let pin = t.cy.pins().unwrap().get(t.bob.user_id()).unwrap().unwrap();
+        assert_eq!(pin.x25519.as_bytes(), new_keys.public().x25519);
+        assert!(!pin.verified && pin.changed.is_none());
+        // Comparing in person makes it Verified.
+        cy_m.mark_verified(Trio::id(&t.bob)).unwrap();
+        assert_eq!(trust_of(&cy_m, &t.bob), KeyTrust::Verified);
+
+        // An entry bob signs with his new keys doesn't close the vault for
+        // a device that last saw his old ones.
+        let d_cy2 = Device::new("Cy's iPad");
+        let cy2 = t.h.sign_in_as(&t.cy_user, &d_cy2).account;
+        cy2.unlock_key_pair("pw".into()).unwrap();
+        let pins = cy2.pins().unwrap();
+        pins.observe_all(
+            &std::collections::BTreeMap::from([(t.bob.user_id(), log_keys(&old_keys))]),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let bob_m = bob_new.vault_members(bob_entry.id).unwrap();
+        bob_m.leave().unwrap();
+        let cy2_entry = cy2.attach_vault(t.entry.id.clone()).unwrap();
+        let cy2_m = cy2.vault_members(cy2_entry.id).unwrap();
+        assert!(cy2_m.list().is_ok());
+        let moved = pins.get(t.bob.user_id()).unwrap().unwrap();
+        assert_eq!(moved.x25519.as_bytes(), new_keys.public().x25519);
+        assert!(moved.keys_reset_at.is_some());
+    }
+
+    #[test]
+    fn remove_instead_removes_the_member() {
+        let (t, _) = members();
+        let d_new = Device::new("Bob's new Mac");
+        let bob_new = bob_asks(&t, &d_new);
+        admin_approves(&t, &bob_new);
+        eventually("bob pending", || t.m.pending_recovers().unwrap().len() == 1);
+        t.m.remove_instead(Trio::id(&t.bob)).unwrap();
+        assert!(t.member(&t.bob).is_none());
+        assert!(t.m.pending_recovers().unwrap().is_empty());
+        assert_eq!(kind(t.m.readd(Trio::id(&t.bob))), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_readd_is_bound_to_the_keys_shown() {
+        let (t, _) = members();
+        let d_new = Device::new("Bob's new Mac");
+        let bob_new = bob_asks(&t, &d_new);
+        admin_approves(&t, &bob_new);
+        let before = t.log_len();
+        // Not listed on this screen yet: nothing to re-add.
+        assert_eq!(kind(t.m.readd(Trio::id(&t.bob))), ErrorKind::NotFound);
+        assert_eq!(t.m.pending_recovers().unwrap().len(), 1);
+        // The server then swaps bob's keys for others.
+        let other = UserKeyPair::generate().public();
+        let bob_id = t.bob_user.id;
+        tamper(&t.h, move |conn| {
+            conn.execute(
+                "UPDATE user_keys SET public_x25519 = ?1, public_ed25519 = ?2 WHERE user_id = ?3",
+                rusqlite::params![other.x25519.to_vec(), other.ed25519.to_vec(), bob_id],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        });
+        assert_eq!(kind(t.m.readd(Trio::id(&t.bob))), ErrorKind::KeyChanged);
+        assert_eq!(t.log_len(), before);
+    }
+
+    /// ada holds the server's recovery key; the vault had recovery on (so
+    /// cy's device pinned that key) and then off.
+    fn with_recovery_key() -> (Trio, crate::VaultEntry, RecoverySeed) {
+        let t = trio();
+        t.h.admin(admin::change_recovery_admin(
+            &t.h.server.state,
+            &AuditActor::cli(),
+            t.h.user.id,
+            true,
+        ))
+        .unwrap();
+        let code = t.ada.set_up_recovery().unwrap();
+        t.ada.confirm_break_glass_code(code.clone()).unwrap();
+        let seed = RecoverySeed::parse_break_glass_code(&code).unwrap();
+        t.m.set_recovery(true).unwrap();
+        t.add(&t.bob, MemberRole::Editor, all()).unwrap();
+        t.add(&t.cy, MemberRole::Viewer, all()).unwrap();
+        let (cy_entry, _) = t.attach(&t.cy, &t.d_cy, &["db login", "root login"]);
+        t.m.set_recovery(false).unwrap();
+        assert!(t.cy.pins().unwrap().recovery_pin().unwrap().is_some());
+        (t, cy_entry, seed)
+    }
+
+    fn holder_approves(t: &Trio, bob_new: &ServerAccount) {
+        let view = t
+            .ada
+            .recovery_requests()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.username == "bob")
+            .unwrap();
+        t.ada.approve_recovery_request(view.id).unwrap();
+        eventually("bob's new keys adopted", || {
+            bob_new.info().key_pair_unlocked
+        });
+    }
+
+    #[test]
+    fn a_signed_reset_moves_pins_outside_vaults() {
+        let (t, cy_entry, _) = with_recovery_key();
+        let d_new = Device::new("Bob's new Mac");
+        let bob_new = bob_asks(&t, &d_new);
+        holder_approves(&t, &bob_new);
+        // cy looks bob up: the reset, signed by the pinned recovery key,
+        // moves cy's pin before any vault shows it.
+        let cy_m = t.cy.vault_members(cy_entry.id).unwrap();
+        let found = cy_m.search_users("bob".into()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(
+            matches!(found[0].trust, KeyTrust::KeysReset { .. }),
+            "{:?}",
+            found[0].trust
+        );
+        let pin = t.cy.pins().unwrap().get(t.bob.user_id()).unwrap().unwrap();
+        assert_eq!(
+            pin.x25519.as_bytes(),
+            bob_new.keys_copy().unwrap().public().x25519
+        );
+    }
+
+    #[test]
+    fn a_readd_checks_the_signed_reset_against_the_pinned_recovery_key() {
+        let (t, _, _) = with_recovery_key();
+        let d_new = Device::new("Bob's new Mac");
+        let bob_new = bob_asks(&t, &d_new);
+        holder_approves(&t, &bob_new);
+        let before = t.log_len();
+        let pending = t.m.pending_recovers().unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].approved_by.as_deref(), Some("ada"));
+
+        // The server serves a reset signed by another key.
+        let bob_id = t.bob_user.id;
+        let original: Vec<u8> =
+            t.h.admin(
+                t.h.server
+                    .state
+                    .db()
+                    .run(move |conn| halo_server::store::key_reset_statement(conn, bob_id)),
+            )
+            .unwrap()
+            .unwrap();
+        let mut forged = SignedKeyReset::from_bytes(&original).unwrap().statement;
+        forged.time += 1;
+        let other = RecoverySeed::generate().key_pair();
+        let signature = other.sign(&forged.signing_message());
+        let bytes = forged.into_signed(signature).to_bytes();
+        tamper(&t.h, move |conn| {
+            conn.execute(
+                "UPDATE user_keys SET key_reset_statement = ?1 WHERE user_id = ?2",
+                rusqlite::params![bytes, bob_id],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        });
+        let refused = t.m.readd(Trio::id(&t.bob)).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::KeysMismatch, "{refused}");
+        assert_eq!(t.log_len(), before);
+
+        // The genuine one goes through.
+        tamper(&t.h, move |conn| {
+            conn.execute(
+                "UPDATE user_keys SET key_reset_statement = ?1 WHERE user_id = ?2",
+                rusqlite::params![original, bob_id],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        });
+        t.m.readd(Trio::id(&t.bob)).unwrap();
+        assert_eq!(t.m.history().unwrap()[0].text, "ada gave bob new keys");
+        assert_eq!(t.log_len(), before + 1);
+        t.attach(&bob_new, &d_new, &["db login", "root login"]);
+    }
+}

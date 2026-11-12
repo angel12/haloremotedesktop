@@ -34,9 +34,24 @@
 //!   and then start a rotation in the background; leaving the derived CAK
 //!   (§6.3) rotates *before* the first Selected or None member and the change
 //!   is made once that rotation is done, so a rotation that fails stops it.
+//!
+//! # Re-adding after a key reset (spec 2026-11-11 §5.5)
+//!
+//! When an admin approves a reset of a member's keys and no holder re-grants
+//! them (recovery off, or an approval without a recovery key), the server
+//! lists them for the vault's Managers (`pending_recovers_changed`). Nothing
+//! happens without a Manager: [`VaultMembers::readd`] re-adds exactly the
+//! keys [`VaultMembers::pending_recovers`] showed last, once they are still
+//! the server's for that person and, when the server serves a signed
+//! `key_reset` and this device has a recovery pin, the statement is signed
+//! by that key and names the member's keys in the log as old and the new
+//! ones as new. It seals the vault's keys for the member's role and scope (a
+//! Selected scope: the live credentials, each as the log commits to it),
+//! signs `recover` and posts it with the grant; a rotation follows.
+//! [`VaultMembers::remove_instead`] removes them instead.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use halo_core_store::{RepoError, VaultKeys};
 use halo_core_vault::{
@@ -44,16 +59,20 @@ use halo_core_vault::{
     UserKeyPair, UserPublicKeys, VaultKey, CAK_DERIVED_KEY_ID,
 };
 use halo_server_api::{
-    AppendLogRequest, Blob, ErrorCode, GrantKeys, LeaveRequest, PutEscrow, SealedCk, UserOut,
+    AppendLogRequest, Blob, ErrorCode, GrantKeys, LeaveRequest, ManagerPendingRecover, PutEscrow,
+    SealedCk, UserOut,
 };
 use halo_vault_log::{
-    CkCommitment, EntryBody, LogEntry, LogState, PublicKeys, Role, Scope, UnsignedEntry,
+    CkCommitment, EntryBody, LogEntry, LogState, Member, PublicKeys, Role, Scope, SignedKeyReset,
+    UnsignedEntry,
 };
 use uuid::Uuid;
 
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::HaloCore;
 use crate::server_account::{from_client, ServerAccount};
+use crate::server_history::HistoryItem;
+use crate::server_recovery::{fingerprint_of, wire_keys};
 use crate::server_recovery_vault::VaultRecovery;
 use crate::server_trust::{now_secs, Fetched, Pin, PinCheck, PinStore, SetVerified};
 
@@ -86,6 +105,10 @@ pub enum KeyTrust {
     Verified,
     /// The keys differ from the ones pinned: blocking.
     KeyChanged,
+    /// The pin moved to keys an admin-approved reset gave this person
+    /// (shown "Keys reset *date*"); not compared in person since. `at` is
+    /// Unix seconds, as the reset claims.
+    KeysReset { at: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -131,6 +154,21 @@ pub struct UserCandidate {
     pub username: String,
     pub trust: KeyTrust,
     pub fingerprint: FingerprintInfo,
+}
+
+/// A member whose keys an admin reset, waiting for a Manager to re-add
+/// them (spec 2026-11-11 §5.5).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PendingRecoverInfo {
+    pub user_id: String,
+    pub username: String,
+    /// The new keys' fingerprint (six groups of five digits): compare it
+    /// with the one on the person's screen.
+    pub fingerprint: String,
+    /// When the reset was approved (Unix seconds).
+    pub approved_at: i64,
+    /// Who approved it; `None` when the server doesn't say.
+    pub approved_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -206,6 +244,10 @@ pub(crate) fn trust_of(pin: Option<&Pin>) -> KeyTrust {
     match pin {
         Some(p) if p.changed.is_some() => KeyTrust::KeyChanged,
         Some(p) if p.verified => KeyTrust::Verified,
+        Some(Pin {
+            keys_reset_at: Some(at),
+            ..
+        }) => KeyTrust::KeysReset { at: *at },
         _ => KeyTrust::New,
     }
 }
@@ -225,6 +267,9 @@ pub struct VaultMembers {
     pub(crate) entry_id: String,
     pub(crate) vault: Uuid,
     me: UserPublicKeys,
+    /// The new keys of each pending recover `pending_recovers` showed last:
+    /// a re-add seals only to those.
+    shown_recovers: Mutex<HashMap<Uuid, PublicKeys>>,
 }
 
 #[uniffi::export]
@@ -249,6 +294,7 @@ impl ServerAccount {
             entry_id,
             vault,
             me,
+            shown_recovers: Mutex::default(),
         }))
     }
 }
@@ -277,6 +323,8 @@ pub(crate) enum RotationReason {
     /// Recovery was just turned off (the server set `rotation_due`): keys a
     /// holder may have kept must open nothing new.
     RecoveryOff,
+    /// A member was just given new keys (the server set `rotation_due`).
+    Recovered,
 }
 
 /// What to post for a change.
@@ -525,7 +573,7 @@ impl VaultMembers {
             );
             names.insert(u.id, u.username.clone());
         }
-        self.account.pins()?.observe_all(&seen, &names)
+        self.account.observe_people(&seen, &names)
     }
 
     /// The sealed keys and credential-key commitments for `user` (with
@@ -750,6 +798,163 @@ impl VaultMembers {
 
     fn change_to(&self, user: Uuid, role: Role, scope: &Scope) -> Result<bool, HaloError> {
         self.mutate(|fresh| self.change_step(fresh, user, role, scope))
+    }
+}
+
+fn not_pending() -> HaloError {
+    HaloError::new(
+        ErrorKind::NotFound,
+        "That person isn't waiting to be re-added. Look at the list again.",
+        false,
+    )
+}
+
+impl VaultMembers {
+    fn shown_recovers(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, PublicKeys>> {
+        self.shown_recovers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `GET /vaults/{v}/pending-recovers`, kept to members of the verified
+    /// log whose keys there differ from the new ones, with those new keys.
+    fn pending_in(
+        &self,
+        fresh: &Fresh,
+    ) -> Result<Vec<(ManagerPendingRecover, PublicKeys)>, HaloError> {
+        let vault = self.vault;
+        let listed = self.account.call(|api, access| async move {
+            api.manager_pending_recovers(&access, vault).await
+        })?;
+        Ok(listed
+            .into_iter()
+            .filter_map(|p| {
+                let keys = wire_keys(&p.new_public_x25519, &p.new_public_ed25519)?;
+                let member = fresh.state.member(p.user_id)?;
+                (member.keys != keys).then_some((p, keys))
+            })
+            .collect())
+    }
+
+    /// A served `key_reset` for `user`, when this device has a recovery
+    /// pin: signed by that key, naming `user`, their keys in the log as old
+    /// and `new` as new. `KeysMismatch` otherwise.
+    fn check_key_reset(
+        fresh: &Fresh,
+        user: Uuid,
+        old: &PublicKeys,
+        new: &PublicKeys,
+        statement: &[u8],
+    ) -> Result<(), HaloError> {
+        let Some(recovery) = fresh.pins.recovery_pin()? else {
+            return Ok(());
+        };
+        let reset =
+            SignedKeyReset::from_bytes(statement).map_err(|_| HaloError::keys_mismatch())?;
+        let st = &reset.statement;
+        if reset.verify(&recovery.ed25519).is_err()
+            || st.user_id != user
+            || st.old != *old
+            || st.new != *new
+        {
+            return Err(HaloError::keys_mismatch());
+        }
+        Ok(())
+    }
+
+    /// The vault's keys for a member given `keys`, by their role and scope
+    /// in the log: a Selected scope gets the keys of its live credentials,
+    /// each the one the log commits to (a `recover` commits to nothing new).
+    fn seal_recovered(
+        &self,
+        fresh: &Fresh,
+        user: Uuid,
+        keys: &PublicKeys,
+        member: &Member,
+    ) -> Result<GrantKeys, HaloError> {
+        let scope = match &member.scope {
+            Scope::Selected(ids) => {
+                let gone = self.deleted_since(ids, ids)?;
+                Scope::Selected(
+                    ids.iter()
+                        .filter(|id| !gone.contains(id))
+                        .copied()
+                        .collect(),
+                )
+            }
+            other => other.clone(),
+        };
+        let (grant, commits) = self.seal_for(fresh, user, keys, &scope, &[])?;
+        if commits.iter().any(|c| !member.ck_commits.contains(c)) {
+            return Err(HaloError::keys_mismatch());
+        }
+        Ok(grant)
+    }
+
+    /// The `recover` of `user` with the keys `shown`, after every check
+    /// (see the module docs).
+    fn readd_step(&self, fresh: &Fresh, user: Uuid, shown: PublicKeys) -> Result<Step, HaloError> {
+        self.require_manager(fresh)?;
+        let member = fresh.state.member(user).ok_or_else(not_pending)?;
+        let (pending, new) = self
+            .pending_in(fresh)?
+            .into_iter()
+            .find(|(p, _)| p.user_id == user)
+            .ok_or_else(not_pending)?;
+        let name = if pending.username.is_empty() {
+            "This person".to_owned()
+        } else {
+            pending.username.clone()
+        };
+        if new != shown {
+            return Err(HaloError::key_changed(&name));
+        }
+        // The keys the server holds for them now. Not found (disabled, or
+        // beyond the first results): the server checks its own on append.
+        if !pending.username.is_empty() {
+            let found = self
+                .account
+                .call(|api, access| {
+                    let name = pending.username.clone();
+                    async move { api.users(&access, &name).await }
+                })?
+                .users
+                .into_iter()
+                .find(|u| u.id == user);
+            if let Some(u) = found {
+                if wire_keys(&u.public_x25519, &u.public_ed25519) != Some(new) {
+                    return Err(HaloError::key_changed(&name));
+                }
+            }
+        }
+        if let Some(statement) = &pending.key_reset {
+            Self::check_key_reset(fresh, user, &member.keys, &new, statement.as_bytes())?;
+        }
+        let grant = self.seal_recovered(fresh, user, &new, member)?;
+        let entry = sign(
+            &fresh.me,
+            fresh.state.next_entry(
+                self.my_id(),
+                now_secs(),
+                EntryBody::Recover { user, keys: new },
+            ),
+        )?;
+        Ok(Step::Post(
+            Posting::Append(AppendLogRequest {
+                escrow: None,
+                entry: Blob(entry.to_bytes().to_vec()),
+                grant: Some(grant),
+            }),
+            Some(RotationReason::Recovered),
+        ))
+    }
+
+    /// Usernames for the users of a verified log: from the pins (which
+    /// verifying fills from the server), and this account's own.
+    pub(crate) fn usernames(&self, pins: &PinStore) -> Result<HashMap<Uuid, String>, HaloError> {
+        let mut names = pins.usernames()?;
+        names.insert(self.my_id(), self.account.username());
+        Ok(names)
     }
 }
 
@@ -1036,6 +1241,70 @@ impl VaultMembers {
     /// (`NotAllowed`); `RecoveryNotSetUp` when the server has no key.
     pub fn trust_new_recovery_key(&self, fingerprint: String) -> Result<(), HaloError> {
         self.trust_new_key(&fingerprint)
+    }
+
+    /// Members whose keys an admin reset and who wait for a Manager to
+    /// re-add them (spec 2026-11-11 §5.5; `pending_recovers_changed` says
+    /// when to ask again), with their new keys' fingerprints. Managers only
+    /// (`NotAllowed`). `readd` acts on what this call showed last.
+    pub fn pending_recovers(&self) -> Result<Vec<PendingRecoverInfo>, HaloError> {
+        let fresh = self.refresh_unchecked()?;
+        self.require_manager(&fresh)?;
+        let pending = self.pending_in(&fresh)?;
+        *self.shown_recovers() = pending.iter().map(|(p, k)| (p.user_id, *k)).collect();
+        Ok(pending
+            .into_iter()
+            .map(|(p, keys)| PendingRecoverInfo {
+                user_id: p.user_id.to_string(),
+                username: p.username,
+                fingerprint: fingerprint_of(&keys),
+                approved_at: p.approved_at,
+                approved_by: p.approved_by_name,
+            })
+            .collect())
+    }
+
+    /// **Re-add**: gives a member whose keys were reset the vault's keys
+    /// again, with the same role and scope, sealed to the new keys
+    /// `pending_recovers` showed (signs `recover`; a key rotation follows).
+    /// `NotFound` when they aren't listed there (any more); `KeyChanged`
+    /// when the server now has other keys for them than the ones shown;
+    /// `KeysMismatch` when the signed reset doesn't check out against this
+    /// device's recovery pin. Managers only (`NotAllowed`); nobody re-adds
+    /// themselves.
+    pub fn readd(&self, user_id: String) -> Result<(), HaloError> {
+        let user = parse_user(&user_id)?;
+        if user == self.my_id() {
+            return Err(HaloError::invalid("Another Manager has to re-add you."));
+        }
+        let shown = self
+            .shown_recovers()
+            .get(&user)
+            .copied()
+            .ok_or_else(not_pending)?;
+        self.mutate(|fresh| self.readd_step(fresh, user, shown))?;
+        self.shown_recovers().remove(&user);
+        Ok(())
+    }
+
+    /// **Remove Instead**: removes a member whose keys were reset rather
+    /// than re-adding them (as `remove`; a key rotation follows).
+    pub fn remove_instead(&self, user_id: String) -> Result<(), HaloError> {
+        let user = parse_user(&user_id)?;
+        self.remove(user_id)?;
+        self.shown_recovers().remove(&user);
+        Ok(())
+    }
+
+    /// Members ▸ History: every entry of the verified member list, newest
+    /// first, in plain English, with the time its signer claimed. Every
+    /// member may ask; it fetches nothing beyond the verification.
+    pub fn history(&self) -> Result<Vec<HistoryItem>, HaloError> {
+        let fresh = self.refresh_unchecked()?;
+        let names = self.usernames(&fresh.pins)?;
+        Ok(crate::server_history::history_of(&fresh.log, &|u| {
+            names.get(&u).cloned()
+        }))
     }
 
     /// The vault's credentials by name, for the scope picker.

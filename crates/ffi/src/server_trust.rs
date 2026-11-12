@@ -53,7 +53,28 @@
 //!
 //! `changed` holds the keys last seen when they differ from the pinned ones
 //! and is cleared when the pinned keys are seen again. Nothing here re-pins a
-//! changed user: the fix is to remove and re-add them.
+//! changed user on the server's word: the fix is to remove and re-add them.
+//!
+//! # Keys reset (spec 2026-11-11 §4.3)
+//!
+//! The one legitimate key change is a reset an admin approved. A pin moves
+//! to the new keys ([`PinStore::move_pin`]: `verified` and `changed`
+//! cleared, `keys_reset_at` and `reset_from` recorded, shown as "Keys reset
+//! *date*") when
+//!
+//! - a verified log has a `recover` of the user, and the pin holds keys the
+//!   log gave them before it (since their latest `add`): [`verify`] moves it
+//!   once the whole open has verified, and a recovered member who signed
+//!   later entries doesn't close the vault;
+//! - outside vaults (search results, holder lists, group grants), the
+//!   user's keys differ from the pin and the device has a recovery pin:
+//!   `GET /users/{id}/key-reset` must serve a `key_reset` statement signed by
+//!   that key, naming the pinned keys as old and the keys seen as new
+//!   ([`ServerAccount::observe_people`]).
+//!
+//! A log that still names the keys a pin was moved from (the reset not yet
+//! re-granted in that vault) is not a key change either: they were the
+//! user's keys until the reset.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -72,7 +93,7 @@ use halo_server_api::{
 };
 use halo_vault_log::{
     check_checkpoint, follow_successors, genesis_entry, replay, Checkpoint, EntryBody, LogEntry,
-    LogError, LogState, PublicKeys, Role, Scope, RECOVERY_SIGNER,
+    LogError, LogState, PublicKeys, Role, Scope, SignedKeyReset, RECOVERY_SIGNER,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -150,6 +171,13 @@ pub(crate) struct Pin {
     /// The keys last seen when they differ from the pinned ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<PinKeys>,
+    /// When the pin last moved to keys an admin-approved reset gave the
+    /// user (Unix seconds, as the `recover` or `key_reset` claims).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_reset_at: Option<i64>,
+    /// The keys pinned before that move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_from: Option<PinKeys>,
 }
 
 /// What a pin says about keys just seen.
@@ -272,6 +300,8 @@ impl PinStore {
                             first_seen: now_secs(),
                             username: names.get(user).cloned(),
                             changed: None,
+                            keys_reset_at: None,
+                            reset_from: None,
                         },
                     );
                     dirty = true;
@@ -377,6 +407,74 @@ impl PinStore {
             self.write(&file)?;
         }
         Ok(SetVerified::Done)
+    }
+
+    /// The username each pinned user is known by (those with one).
+    pub(crate) fn usernames(&self) -> Result<HashMap<Uuid, String>, HaloError> {
+        let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(self
+            .read()?
+            .accounts
+            .get(&self.account_id)
+            .map(|pins| {
+                pins.iter()
+                    .filter_map(|(u, p)| Some((*u, p.username.clone()?)))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// The keys pinned for `user`, if any.
+    pub(crate) fn pinned_keys(&self, user: Uuid) -> Result<Option<PublicKeys>, HaloError> {
+        self.get(user)?
+            .map(|pin| {
+                PinKeys {
+                    x25519: pin.x25519,
+                    ed25519: pin.ed25519,
+                }
+                .to_public()
+            })
+            .transpose()
+    }
+
+    /// Moves `user`'s pin to `keys` after a verified reset (a `recover` in a
+    /// verified log, or a `key_reset` signed by the pinned recovery key):
+    /// the old keys are kept in `reset_from`, `verified` and `changed` are
+    /// cleared and `keys_reset_at` is `at`. Nothing for a user with no pin
+    /// (they are pinned on first sight), or one already pinned to `keys`.
+    pub(crate) fn move_pin(&self, user: Uuid, keys: &PublicKeys, at: i64) -> Result<(), HaloError> {
+        let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.read()?;
+        let Some(pin) = file
+            .accounts
+            .get_mut(&self.account_id)
+            .and_then(|pins| pins.get_mut(&user))
+        else {
+            return Ok(());
+        };
+        let pinned = PinKeys {
+            x25519: pin.x25519.clone(),
+            ed25519: pin.ed25519.clone(),
+        };
+        if pinned.matches(keys) {
+            return Ok(());
+        }
+        let new = PinKeys::of(keys);
+        pin.x25519 = new.x25519;
+        pin.ed25519 = new.ed25519;
+        pin.verified = false;
+        pin.changed = None;
+        pin.keys_reset_at = Some(at);
+        pin.reset_from = Some(pinned);
+        self.write(&file)
+    }
+
+    /// Whether `keys` are the ones `user`'s pin was moved from by a reset.
+    fn moved_from(&self, user: Uuid, keys: &PublicKeys) -> Result<bool, HaloError> {
+        Ok(self
+            .get(user)?
+            .and_then(|pin| pin.reset_from)
+            .is_some_and(|from| from.matches(keys)))
     }
 
     /// The server recovery key this device pinned for the account, if any.
@@ -543,29 +641,66 @@ fn log_error(e: LogError) -> HaloError {
     }
 }
 
-/// The newest keys each user has in the log, and every user who signed. The
-/// recovery signer ([`RECOVERY_SIGNER`]) is no user: replay checks its
-/// signatures against the logged recovery key, and it has no pin.
-fn keys_in_log(entries: &[LogEntry]) -> (BTreeMap<Uuid, PublicKeys>, BTreeSet<Uuid>) {
-    let mut keys = BTreeMap::new();
-    let mut signers = BTreeSet::new();
+/// What a log says of its users' keys.
+#[derive(Debug, Default)]
+struct LogKeys {
+    /// The newest keys each user has: from their latest `add` (or the
+    /// genesis), or a `recover` after it.
+    keys: BTreeMap<Uuid, PublicKeys>,
+    /// Every user who signed. The recovery signer ([`RECOVERY_SIGNER`]) is
+    /// no user: replay checks its signatures against the logged recovery
+    /// key, and it has no pin.
+    signers: BTreeSet<Uuid>,
+    /// The users with a `recover` since their latest `add`: the keys each
+    /// `recover` replaced (oldest first) and the time of the last one.
+    resets: BTreeMap<Uuid, (Vec<PublicKeys>, i64)>,
+}
+
+fn keys_in_log(entries: &[LogEntry]) -> LogKeys {
+    let mut out = LogKeys::default();
     for entry in entries {
         if entry.signer() != RECOVERY_SIGNER {
-            signers.insert(entry.signer());
+            out.signers.insert(entry.signer());
         }
         match entry.body() {
             EntryBody::Genesis {
-                creator, keys: k, ..
-            } => {
-                keys.insert(*creator, *k);
+                creator: user,
+                keys: k,
+                ..
             }
-            EntryBody::Add { user, keys: k, .. } => {
-                keys.insert(*user, *k);
+            | EntryBody::Add { user, keys: k, .. } => {
+                out.keys.insert(*user, *k);
+                out.resets.remove(user);
+            }
+            EntryBody::Recover { user, keys: k } => {
+                let before = out.keys.insert(*user, *k);
+                let (replaced, at) = out.resets.entry(*user).or_default();
+                replaced.extend(before);
+                *at = entry.unsigned().time;
             }
             _ => {}
         }
     }
-    (keys, signers)
+    out
+}
+
+/// The pins a verified log moves: each user whose pin holds keys a
+/// `recover` in the log replaced (since their latest `add`), with their
+/// newest keys and when the last `recover` claims it happened.
+fn pin_moves(
+    pins: &PinStore,
+    log: &LogKeys,
+) -> Result<BTreeMap<Uuid, (PublicKeys, i64)>, HaloError> {
+    let mut moves = BTreeMap::new();
+    for (user, (replaced, at)) in &log.resets {
+        let Some(pinned) = pins.pinned_keys(*user)? else {
+            continue;
+        };
+        if replaced.contains(&pinned) && log.keys.get(user) != Some(&pinned) {
+            moves.insert(*user, (log.keys[user], *at));
+        }
+    }
+    Ok(moves)
 }
 
 /// Whose vault is being opened, and where their pins are.
@@ -597,26 +732,34 @@ pub(crate) fn verify(
         check_checkpoint(entries, cp).map_err(|_| HaloError::log_mismatch())?;
     }
 
-    let (seen, signers) = keys_in_log(entries);
-    let checks = pins.peek(&seen)?;
-    let blocking = checks
-        .iter()
-        .find(|(u, c)| **c == PinCheck::Changed && signers.contains(u))
-        .map(|(u, _)| *u);
-    if let Some(changed) = blocking {
+    let log_keys = keys_in_log(entries);
+    let moves = pin_moves(pins, &log_keys)?;
+    let checks = pins.peek(&log_keys.keys)?;
+    // Keys that differ from a pin: not those a verified `recover` moves the
+    // pin past, nor those the pin was moved from by a reset (the log hasn't
+    // caught up with it yet).
+    let mut changed = BTreeMap::new();
+    for (u, c) in &checks {
+        if *c == PinCheck::Changed
+            && !moves.contains_key(u)
+            && !pins.moved_from(*u, &log_keys.keys[u])?
+        {
+            changed.insert(*u, log_keys.keys[u]);
+        }
+    }
+    let blocking = changed
+        .keys()
+        .find(|u| log_keys.signers.contains(u))
+        .copied();
+    if let Some(changed_user) = blocking {
         // The warning is kept (those users already have a pin); nobody is
         // pinned from a log that isn't accepted.
-        let known: BTreeMap<Uuid, PublicKeys> = checks
-            .iter()
-            .filter(|(_, c)| **c == PinCheck::Changed)
-            .map(|(u, _)| (*u, seen[u]))
-            .collect();
-        pins.observe_all(&known, names)?;
+        pins.observe_all(&changed, names)?;
         let name = pins
-            .get(changed)?
+            .get(changed_user)?
             .and_then(|p| p.username)
-            .or_else(|| names.get(&changed).cloned())
-            .unwrap_or_else(|| format!("A member ({changed})"));
+            .or_else(|| names.get(&changed_user).cloned())
+            .unwrap_or_else(|| format!("A member ({changed_user})"));
         return Err(HaloError::key_changed(&name));
     }
 
@@ -631,8 +774,19 @@ pub(crate) fn verify(
         ));
     }
     let keys = open_grant(vault, user, me, &state, member, grant)?;
-    // Everything checked out: only now are the log's members pinned (first
-    // sight) or compared and flagged (a non-signer whose key changed).
+    // Everything checked out: only now do pins move along the log's
+    // `recover`s, and are the log's members pinned (first sight) or
+    // compared and flagged (a non-signer whose key changed). Keys a pin was
+    // moved from are left alone.
+    for (u, (keys, at)) in &moves {
+        pins.move_pin(*u, keys, *at)?;
+    }
+    let mut seen = log_keys.keys;
+    for (u, c) in &checks {
+        if *c == PinCheck::Changed && !moves.contains_key(u) && !changed.contains_key(u) {
+            seen.remove(u);
+        }
+    }
     pins.observe_all(&seen, names)?;
     // The recovery key a Manager signed in is pinned on first sight
     // (spec 2026-11-11 §3.3) when the server's own key couldn't be pinned
@@ -894,13 +1048,82 @@ impl ServerAccount {
             })?;
         let trust = match crate::server_members::trust_of(pin.as_ref()) {
             KeyTrust::KeyChanged => Some(KeyTrust::KeyChanged),
-            KeyTrust::New | KeyTrust::Verified => None,
+            KeyTrust::New | KeyTrust::Verified | KeyTrust::KeysReset { .. } => None,
         };
         Some((name, signer, trust))
     }
 
     pub(crate) fn pins(&self) -> Result<PinStore, HaloError> {
         Ok(PinStore::new(self.registry()?.root(), &self.account_id()))
+    }
+
+    /// [`PinStore::observe_all`] for people seen outside a vault (search
+    /// results, holder lists, group grants), where the one way past a
+    /// changed key is a reset an admin approved: for each user whose keys
+    /// differ from their pin, when this device has a recovery pin, the
+    /// server's `key_reset` statement (`GET /users/{id}/key-reset`) must be
+    /// signed by that key, name the user, the pinned keys as old and the
+    /// keys seen as new. Then the pin moves ([`PinStore::move_pin`]) and the
+    /// check is [`PinCheck::Match`]. Anything else leaves it `Changed`.
+    pub(crate) fn observe_people(
+        &self,
+        seen: &BTreeMap<Uuid, PublicKeys>,
+        names: &HashMap<Uuid, String>,
+    ) -> Result<BTreeMap<Uuid, PinCheck>, HaloError> {
+        let pins = self.pins()?;
+        let mut checks = pins.observe_all(seen, names)?;
+        let changed: Vec<Uuid> = checks
+            .iter()
+            .filter(|(_, c)| **c == PinCheck::Changed)
+            .map(|(u, _)| *u)
+            .collect();
+        if changed.is_empty() {
+            return Ok(checks);
+        }
+        let Some(recovery) = pins.recovery_pin()? else {
+            return Ok(checks);
+        };
+        for user in changed {
+            if self.follow_key_reset(&pins, &recovery, user, &seen[&user])? {
+                checks.insert(user, PinCheck::Match);
+            }
+        }
+        Ok(checks)
+    }
+
+    /// Moves `user`'s pin to `new` when the server's `key_reset` statement
+    /// for them checks out against `recovery` (see
+    /// [`Self::observe_people`]); false, with nothing changed, otherwise.
+    /// The fetch is best effort: a server that can't serve one moves nothing.
+    fn follow_key_reset(
+        &self,
+        pins: &PinStore,
+        recovery: &PublicKeys,
+        user: Uuid,
+        new: &PublicKeys,
+    ) -> Result<bool, HaloError> {
+        let Some(pinned) = pins.pinned_keys(user)? else {
+            return Ok(false);
+        };
+        let Ok(Ok(served)) =
+            self.call_raw(|api, access| async move { api.key_reset_of(&access, user).await })
+        else {
+            return Ok(false);
+        };
+        let Ok(reset) = SignedKeyReset::from_bytes(served.statement.as_bytes()) else {
+            return Ok(false);
+        };
+        let statement = &reset.statement;
+        if reset.verify(&recovery.ed25519).is_err()
+            || statement.user_id != user
+            || statement.old != pinned
+            || statement.new != *new
+        {
+            return Ok(false);
+        }
+        let at = i64::try_from(statement.time).unwrap_or(i64::MAX);
+        pins.move_pin(user, new, at)?;
+        Ok(true)
     }
 
     pub(crate) fn vault_summary(&self, vault: Uuid) -> Result<VaultSummary, HaloError> {
@@ -980,8 +1203,7 @@ impl ServerAccount {
         entries: &[LogEntry],
         pins: &PinStore,
     ) -> HashMap<Uuid, String> {
-        let (seen, _) = keys_in_log(entries);
-        let users: BTreeSet<Uuid> = seen.keys().copied().collect();
+        let users: BTreeSet<Uuid> = keys_in_log(entries).keys.keys().copied().collect();
         if !pins.lacks_names(&users).unwrap_or(false) {
             return HashMap::new();
         }
@@ -1450,6 +1672,195 @@ mod tests {
         // The good grant pins.
         verify(&who, &new.cache.log, None, &new.cache.grant, &names).unwrap();
         assert!(pins.get(user).unwrap().is_some());
+    }
+
+    fn public(k: &UserKeyPair) -> PublicKeys {
+        let p = k.public();
+        PublicKeys {
+            x25519: p.x25519,
+            ed25519: p.ed25519,
+        }
+    }
+
+    /// ada's vault: bob added as a Manager with `bob_old`, then whatever
+    /// `more` appends (each signed by the key pair given with it).
+    fn with_bob(
+        ada: &UserKeyPair,
+        ada_id: Uuid,
+        bob: Uuid,
+        bob_old: &UserKeyPair,
+        more: &[(&UserKeyPair, Uuid, EntryBody)],
+    ) -> (Uuid, NewServerVault, Vec<LogEntry>) {
+        let vault = Uuid::new_v4();
+        let new = new_server_vault(
+            ada,
+            ada_id,
+            vault,
+            &VaultKey::generate(),
+            &VaultKey::generate(),
+        )
+        .unwrap();
+        let mut log = new.cache.log.clone();
+        let mut push = |signer: &UserKeyPair, id: Uuid, body: EntryBody| {
+            let state = replay(vault, &log).unwrap();
+            let unsigned = state.next_entry(id, 500 + log.len() as i64, body);
+            let message = unsigned.signing_message().unwrap();
+            log.push(unsigned.into_signed(signer.sign(&message)).unwrap());
+        };
+        push(
+            ada,
+            ada_id,
+            EntryBody::Add {
+                user: bob,
+                keys: public(bob_old),
+                role: Role::Manager,
+                scope: Scope::All,
+                ck_commits: Vec::new(),
+                via_rules: Vec::new(),
+            },
+        );
+        for (signer, id, body) in more {
+            push(signer, *id, body.clone());
+        }
+        (vault, new, log)
+    }
+
+    fn add_cy() -> EntryBody {
+        EntryBody::Add {
+            user: Uuid::new_v4(),
+            keys: keys(40),
+            role: Role::Viewer,
+            scope: Scope::All,
+            ck_commits: Vec::new(),
+            via_rules: Vec::new(),
+        }
+    }
+
+    /// A verified `recover` moves the pin, so a recovered Manager who signs
+    /// later entries doesn't close the vault.
+    #[test]
+    fn a_verified_recover_moves_the_pin_of_the_member_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = PinStore::new(dir.path(), "acct");
+        let (ada, bob_old, bob_new) = (
+            UserKeyPair::generate(),
+            UserKeyPair::generate(),
+            UserKeyPair::generate(),
+        );
+        let (ada_id, bob) = (Uuid::new_v4(), Uuid::new_v4());
+        let recover = EntryBody::Recover {
+            user: bob,
+            keys: public(&bob_new),
+        };
+        let (vault, new, log) = with_bob(
+            &ada,
+            ada_id,
+            bob,
+            &bob_old,
+            &[(&ada, ada_id, recover), (&bob_new, bob, add_cy())],
+        );
+        pins.observe_all(
+            &BTreeMap::from([(bob, public(&bob_old))]),
+            &HashMap::from([(bob, "bob".to_owned())]),
+        )
+        .unwrap();
+        pins.set_verified(bob, true).unwrap();
+        let who = Who {
+            vault,
+            user: ada_id,
+            me: &ada,
+            pins: &pins,
+        };
+        verify(&who, &log, None, &new.cache.grant, &HashMap::new()).unwrap();
+        let pin = pins.get(bob).unwrap().unwrap();
+        assert_eq!(pin.x25519.as_bytes(), public(&bob_new).x25519);
+        assert!(!pin.verified && pin.changed.is_none());
+        assert_eq!(pin.keys_reset_at, Some(502));
+        assert_eq!(pin.reset_from, Some(PinKeys::of(&public(&bob_old))));
+        assert_eq!(
+            crate::server_members::trust_of(Some(&pin)),
+            KeyTrust::KeysReset { at: 502 }
+        );
+        // Again: nothing moves twice.
+        verify(&who, &log, None, &new.cache.grant, &HashMap::new()).unwrap();
+        assert_eq!(pins.get(bob).unwrap().unwrap(), pin);
+    }
+
+    /// A `recover` doesn't wash out a pin of keys the log never gave the user.
+    #[test]
+    fn a_recover_does_not_move_a_pin_of_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = PinStore::new(dir.path(), "acct");
+        let (ada, bob_old, bob_new) = (
+            UserKeyPair::generate(),
+            UserKeyPair::generate(),
+            UserKeyPair::generate(),
+        );
+        let (ada_id, bob) = (Uuid::new_v4(), Uuid::new_v4());
+        let recover = EntryBody::Recover {
+            user: bob,
+            keys: public(&bob_new),
+        };
+        let (vault, new, log) = with_bob(
+            &ada,
+            ada_id,
+            bob,
+            &bob_old,
+            &[(&ada, ada_id, recover), (&bob_new, bob, add_cy())],
+        );
+        pins.observe_all(&BTreeMap::from([(bob, keys(5))]), &HashMap::new())
+            .unwrap();
+        let who = Who {
+            vault,
+            user: ada_id,
+            me: &ada,
+            pins: &pins,
+        };
+        let err = verify(&who, &log, None, &new.cache.grant, &HashMap::new())
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::KeyChanged);
+        let pin = pins.get(bob).unwrap().unwrap();
+        assert_eq!(pin.x25519.as_bytes(), &[5; 32]);
+        assert_eq!(pin.keys_reset_at, None);
+    }
+
+    /// A pin moved by a signed reset outside the vault accepts the keys it
+    /// moved from in a log that hasn't re-granted the user yet.
+    #[test]
+    fn a_log_behind_a_reset_is_not_a_key_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = PinStore::new(dir.path(), "acct");
+        let (ada, bob_old, bob_new) = (
+            UserKeyPair::generate(),
+            UserKeyPair::generate(),
+            UserKeyPair::generate(),
+        );
+        let (ada_id, bob) = (Uuid::new_v4(), Uuid::new_v4());
+        let (vault, new, log) = with_bob(&ada, ada_id, bob, &bob_old, &[(&bob_old, bob, add_cy())]);
+        pins.observe_all(&BTreeMap::from([(bob, public(&bob_old))]), &HashMap::new())
+            .unwrap();
+        pins.move_pin(bob, &public(&bob_new), 77).unwrap();
+        let who = Who {
+            vault,
+            user: ada_id,
+            me: &ada,
+            pins: &pins,
+        };
+        verify(&who, &log, None, &new.cache.grant, &HashMap::new()).unwrap();
+        let pin = pins.get(bob).unwrap().unwrap();
+        assert_eq!(pin.x25519.as_bytes(), public(&bob_new).x25519);
+        assert_eq!(pin.changed, None);
+        assert_eq!(pin.keys_reset_at, Some(77));
+        // Keys from before that are still a change.
+        pins.move_pin(bob, &keys(9), 78).unwrap();
+        assert_eq!(
+            verify(&who, &log, None, &new.cache.grant, &HashMap::new())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::KeyChanged
+        );
     }
 
     #[test]

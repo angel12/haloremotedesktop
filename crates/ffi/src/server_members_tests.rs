@@ -49,6 +49,7 @@ pub(crate) struct Trio {
     pub(crate) ada: Arc<ServerAccount>,
     pub(crate) bob: Arc<ServerAccount>,
     pub(crate) cy: Arc<ServerAccount>,
+    pub(crate) bob_user: halo_server::testing::TestUser,
     pub(crate) cy_user: halo_server::testing::TestUser,
     /// The refresh token bob signed in with (before any rotation).
     pub(crate) bob_token: String,
@@ -106,6 +107,7 @@ pub(crate) fn trio() -> Trio {
         ada,
         bob,
         cy,
+        bob_user: bob_u,
         cy_user: cy_u,
         bob_token,
         cy_token,

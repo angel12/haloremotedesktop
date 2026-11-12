@@ -12,7 +12,8 @@ const KEY_LEN: usize = 16;
 pub struct RecoveryKey(Zeroizing<[u8; KEY_LEN]>);
 
 impl RecoveryKey {
-    pub(crate) fn generate() -> Self {
+    /// A new random Recovery Key (to wrap a key pair under and show once).
+    pub fn generate() -> Self {
         let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
         OsRng.fill_bytes(&mut bytes[..]);
         Self(bytes)

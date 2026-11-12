@@ -860,8 +860,8 @@ pub(crate) fn waiting_holders(account: &ServerAccount) -> Result<Vec<HolderInfo>
         .iter()
         .map(|(h, _)| (h.user_id, h.username.clone()))
         .collect();
+    account.observe_people(&seen, &names)?;
     let pins = account.pins()?;
-    pins.observe_all(&seen, &names)?;
     waiting
         .into_iter()
         .map(|(h, keys)| {
@@ -891,7 +891,7 @@ pub(crate) fn share(account: &ServerAccount, user_id: &str) -> Result<(), HaloEr
         .find(|h| h.user_id == user && h.state == HolderState::Waiting)
         .ok_or_else(not_waiting)?;
     let keys = wire_keys(&holder.public_x25519, &holder.public_ed25519).ok_or_else(not_waiting)?;
-    let checks = account.pins()?.observe_all(
+    let checks = account.observe_people(
         &BTreeMap::from([(user, keys)]),
         &HashMap::from([(user, holder.username.clone())]),
     )?;

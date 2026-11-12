@@ -447,10 +447,9 @@ impl VaultMembers {
             }
         }
         // Last, so a grant refused for any other reason leaves no pin behind.
-        let pins = self.account.pins()?;
         let seen = BTreeMap::from([(user, keys)]);
         let names = HashMap::from([(user, grant.username.clone())]);
-        if pins.observe_all(&seen, &names)?.get(&user) == Some(&PinCheck::Changed) {
+        if self.account.observe_people(&seen, &names)?.get(&user) == Some(&PinCheck::Changed) {
             return refuse("That person's key changed.");
         }
         Ok(Verdict::Go {

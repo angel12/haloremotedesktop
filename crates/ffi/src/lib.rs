@@ -30,6 +30,9 @@ mod server_grants;
 mod server_grants_lying_tests;
 #[cfg(test)]
 mod server_grants_tests;
+mod server_history;
+#[cfg(test)]
+mod server_history_tests;
 #[cfg(test)]
 mod server_lying_tests;
 mod server_members;
@@ -93,9 +96,10 @@ pub use server_account::{
     ServerAccountInfo, ServerAccountListener, ServerInvite, ServerSignIn, ServerSignInOutcome,
     ServerSignedIn, ServerStatus, ServerTotpEnrolment, ServerVaultInfo, TotpEnrolmentInfo,
 };
+pub use server_history::{ActivityItem, ActivityPage, HistoryItem, HistoryKind};
 pub use server_members::{
     CredentialChoice, CredentialScope, FingerprintInfo, KeyTrust, MemberInfo, MemberRole,
-    MembersInfo, UserCandidate, VaultMembers,
+    MembersInfo, PendingRecoverInfo, UserCandidate, VaultMembers,
 };
 pub use server_move::ServerMoveProgress;
 pub use server_recovery::{HolderInfo, RecoveryRole, RecoveryStatus};
