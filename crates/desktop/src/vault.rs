@@ -567,7 +567,8 @@ impl VaultPane {
                 .spacing(10),
             ),
         };
-        scrollable(body).into()
+        // Room for the scrollbar, which draws over the content.
+        scrollable(body.padding(iced::padding::right(16))).into()
     }
 
     fn overview(&self) -> Element<'_, VaultMessage> {
@@ -585,7 +586,12 @@ impl VaultPane {
         let mut c = column![
             text(kind),
             row![
-                link("Rename", Section::Rename, unlocked),
+                // A shared vault's settings are a Manager's to change.
+                link(
+                    "Rename",
+                    Section::Rename,
+                    unlocked && self.core.access().is_none_or(|a| a.can_manage),
+                ),
                 link("Change Passphrase", Section::ChangePassphrase, unlocked),
                 link("New Recovery Key", Section::NewRecoveryKey, unlocked),
                 link("Forgot Passphrase", Section::ResetPassphrase, unlocked),

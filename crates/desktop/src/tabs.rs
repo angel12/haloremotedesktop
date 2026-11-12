@@ -78,6 +78,11 @@ pub enum Prompt {
         secret: String,
         save: bool,
         can_save: bool,
+        /// "Save for me" (a shared vault's member without every credential):
+        /// `Some(on)` when offered.
+        save_for_me: Option<bool>,
+        /// An API token rather than a password.
+        token: bool,
         rejected: bool,
         message: Option<String>,
     },
@@ -110,6 +115,12 @@ impl Drop for Prompt {
             Prompt::Kbd { answers, .. } => answers.iter_mut().for_each(Zeroize::zeroize),
             _ => {}
         }
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.forget_save_for_me();
     }
 }
 
@@ -279,6 +290,9 @@ pub struct Tab {
     prompt: Option<Prompt>,
     closed: Option<String>,
     notice: Option<String>,
+    /// A sign-in to keep with Save for me once the connection works (a
+    /// rejected one is never kept): user name, secret, and whether it's a token.
+    pending_save: Option<(String, String, bool)>,
 }
 
 /// What a tab message changes.
@@ -297,6 +311,7 @@ pub enum TabMessage {
     Username(String),
     Secret(String),
     Save(bool),
+    SaveForMe(bool),
     KbdAnswer(usize, String),
     /// Answer prompt `id`: accept or trust, or cancel. An answer to a prompt
     /// that's gone (a second click on its button) doesn't reach the next one.
@@ -445,6 +460,7 @@ impl Tab {
             prompt: None,
             closed: None,
             notice: None,
+            pending_save: None,
         })
     }
 
@@ -575,6 +591,15 @@ impl Tab {
             TabMessage::Save(on) => {
                 if let Some(Prompt::Credential { save, .. }) = &mut self.prompt {
                     *save = on;
+                }
+            }
+            TabMessage::SaveForMe(on) => {
+                if let Some(Prompt::Credential {
+                    save_for_me: Some(s),
+                    ..
+                }) = &mut self.prompt
+                {
+                    *s = on;
                 }
             }
             TabMessage::KbdAnswer(i, s) => {
@@ -742,6 +767,7 @@ impl Tab {
             SessionEvent::State { state } => {
                 if state == SessionState::Connected {
                     self.notice = None;
+                    self.commit_save_for_me();
                 }
                 self.state = state;
             }
@@ -834,6 +860,20 @@ impl Tab {
                 message,
                 ..
             } => {
+                // A shared vault's member: a Viewer can't write to the vault,
+                // and one without every credential can keep a sign-in for
+                // themselves instead.
+                let access = self.core.access();
+                let can_save = can_save && access.as_ref().is_none_or(|a| a.can_edit);
+                let offers_for_me = access
+                    .as_ref()
+                    .is_some_and(|a| a.scope != halo_ffi::CredentialScope::All)
+                    && matches!(
+                        kind,
+                        CredentialPromptKind::UsernamePassword { .. }
+                            | CredentialPromptKind::ApiToken { .. }
+                    );
+                let token = matches!(kind, CredentialPromptKind::ApiToken { .. });
                 let (title, username, username_label, secret_label) = match kind {
                     CredentialPromptKind::UsernamePassword { username_hint } => (
                         "Sign In".to_owned(),
@@ -863,6 +903,8 @@ impl Tab {
                     secret: String::new(),
                     save: can_save,
                     can_save,
+                    save_for_me: offers_for_me.then_some(false),
+                    token,
                     rejected: reason == PromptReason::Rejected,
                     message,
                 });
@@ -883,6 +925,7 @@ impl Tab {
             }
             SessionEvent::Closed { reason } => {
                 self.prompt = None;
+                self.forget_save_for_me();
                 let certificates = matches!(self.protocol, ProtocolTag::Rdp | ProtocolTag::Proxmox);
                 self.closed = Some(close_message(&reason, &self.host_name, certificates));
             }
@@ -931,6 +974,39 @@ impl Tab {
         Task::none()
     }
 
+    /// Save for me, once the sign-in worked: keeps it for this member only,
+    /// named for the computer.
+    fn commit_save_for_me(&mut self) {
+        let Some((username, mut secret, token)) = self.pending_save.take() else {
+            return;
+        };
+        let secret_input = if token {
+            halo_ffi::SecretInput::ApiToken {
+                secret: secret.clone(),
+            }
+        } else {
+            halo_ffi::SecretInput::Password {
+                password: secret.clone(),
+            }
+        };
+        secret.zeroize();
+        let input = halo_ffi::CredentialInput {
+            name: self.host_name.clone(),
+            username,
+            domain: None,
+            secret: secret_input,
+        };
+        if let Err(e) = self.core.save_for_me(self.host.clone(), input) {
+            self.notice = Some(format!("Couldn't save the sign-in for you: {e}"));
+        }
+    }
+
+    fn forget_save_for_me(&mut self) {
+        if let Some((_, mut secret, _)) = self.pending_save.take() {
+            secret.zeroize();
+        }
+    }
+
     fn answer(&mut self, accept: bool) {
         let Some(prompt) = self.prompt.take() else {
             return;
@@ -945,15 +1021,24 @@ impl Tab {
                 username,
                 secret,
                 save,
+                save_for_me,
+                token,
                 ..
-            } => self.session.answer_credential(
-                *id,
-                accept.then(|| CredentialAnswer {
-                    username: username.clone().unwrap_or_default(),
-                    secret: secret.clone(),
-                    save: *save,
-                }),
-            ),
+            } => {
+                self.forget_save_for_me();
+                if accept && *save_for_me == Some(true) {
+                    let user = username.clone().unwrap_or_default();
+                    self.pending_save = Some((user, secret.clone(), *token));
+                }
+                self.session.answer_credential(
+                    *id,
+                    accept.then(|| CredentialAnswer {
+                        username: username.clone().unwrap_or_default(),
+                        secret: secret.clone(),
+                        save: *save,
+                    }),
+                );
+            }
             Prompt::Kbd { id, answers, .. } => {
                 if let Session::Ssh(ssh) = &self.session {
                     ssh.answer_kbd_interactive(*id, accept.then(|| answers.clone()));
@@ -1383,6 +1468,7 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
             secret,
             save,
             can_save,
+            save_for_me,
             rejected,
             message,
             ..
@@ -1409,6 +1495,13 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
                     checkbox(*save)
                         .label("Save in this vault")
                         .on_toggle(TabMessage::Save),
+                );
+            }
+            if let Some(on) = save_for_me {
+                c = c.push(
+                    checkbox(*on)
+                        .label("Save for me")
+                        .on_toggle(TabMessage::SaveForMe),
                 );
             }
             c.push(buttons(id, "Cancel", "Sign In"))

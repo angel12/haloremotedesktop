@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 halo-ffi = { path = "../ffi" }
 halo-framebuffer.workspace = true
-iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "crisp", "thread-pool", "linux-theme-detection", "x11", "wayland"] }
+iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "crisp", "thread-pool", "linux-theme-detection", "x11", "wayland", "qr_code"] }
 # Vault keys between unlocks: Secret Service on Linux, Credential Manager on Windows.
 keyring = "4"
 # The terminal emulator behind SSH tabs (the same one Alacritty uses).
@@ -21,6 +21,7 @@ alacritty_terminal = "0.26"
 serde.workspace = true
 serde_json.workspace = true
 directories = "6"
+chrono.workspace = true
 # RDP sound: ALSA (and PipeWire through it) on Linux, WASAPI on Windows.
 cpal = "0.18"
 zeroize.workspace = true

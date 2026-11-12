@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use halo_ffi::{
-    ChangeSet, CoreListener, RecoveryRequestState, ServerAccount, ServerAccountInfo,
+    AccountSource, ChangeSet, CoreListener, RecoveryRequestState, ServerAccount, ServerAccountInfo,
     ServerAccountListener, ServerSignIn, ServerSignInOutcome, ServerSignedIn, ServerStatus,
     ServerTotpEnrolment, ServerVaultInfo, TotpEnrolmentInfo, TrustProblem, VaultEntry, VaultKind,
     VaultRegistry,
@@ -23,9 +23,11 @@ use iced::{Element, Fill, Font, Task};
 use zeroize::Zeroize;
 
 use crate::keys::{self, KeyStore};
+use crate::recovery::Section;
 use crate::worker::blocking;
 
-/// Something the core reported from one of its threads.
+/// Something the core reported from one of its threads. Vaults are named by
+/// their registry entry id, accounts by their account id.
 #[derive(Debug, Clone)]
 pub enum Event {
     /// An account's `status()` or `info()` may have changed.
@@ -34,10 +36,58 @@ pub enum Event {
     VaultGone(String),
     /// A vault's contents changed (sync pulled edits, or another window).
     VaultChanged(String),
-    /// Something to tell the user, about a vault (its entry id) or the account.
+    /// Something to tell the user, about a vault or the account.
     Notice {
         vault: Option<String>,
         message: String,
+    },
+    /// A shared vault's members, roles, scopes or group rules may have
+    /// changed: reload them, and the vault's access.
+    MembersChanged(String),
+    /// A key rotation this device runs staged `done` of `total` records
+    /// (`total` is 0 until counted; `done == total` just before it commits).
+    Rotation {
+        vault: String,
+        done: u32,
+        total: u32,
+    },
+    /// This device is adding people the vault's group rules admit: `adding`
+    /// still to do, 0 once the pass is done.
+    GroupGrants {
+        vault: String,
+        adding: u32,
+    },
+    /// Members whose keys an admin reset wait for a Manager: reload
+    /// `pending_recovers`.
+    PendingRecovers(String),
+    /// A Manager's open found the server's recovery key changed to one this
+    /// device can't confirm. `fingerprint` is the one to compare and trust.
+    RecoveryKeyChanged {
+        vault: String,
+        fingerprint: String,
+    },
+    /// This device turned admin recovery on for the vault by itself.
+    RecoveryTurnedOn(String),
+    /// A Recovery admin's badge counts: open requests, or admins waiting for
+    /// the Recovery Key (whichever changed; 0 clears).
+    RecoveryRequests {
+        account: String,
+        count: u32,
+    },
+    RecoveryHolders {
+        account: String,
+        count: u32,
+    },
+    /// The user's own recovery request reached `state`.
+    RecoveryRequest {
+        account: String,
+        state: RecoveryRequestState,
+    },
+    /// A recovery pass over the account's vaults finished `done` of `total`.
+    RecoveryProgress {
+        account: String,
+        done: u32,
+        total: u32,
     },
 }
 
@@ -83,8 +133,9 @@ impl Events {
         })
     }
 
-    fn account_listener(&self, keyring: bool) -> Arc<AccountWatch> {
+    fn account_listener(&self, account: String, keyring: bool) -> Arc<AccountWatch> {
         Arc::new(AccountWatch {
+            account,
             tx: self.tx.clone(),
             saving: AtomicBool::new(keyring),
         })
@@ -105,6 +156,8 @@ impl CoreListener for VaultWatch {
 }
 
 struct AccountWatch {
+    /// The account's id, for the account-wide events.
+    account: String,
     tx: UnboundedSender<Event>,
     /// Off once signed out, so a rotation racing the sign-out can't put the
     /// token back; off too without a keyring.
@@ -136,108 +189,164 @@ impl ServerAccountListener for AccountWatch {
         let _ = self.tx.unbounded_send(Event::VaultGone(entry_id));
     }
 
-    // Shared vaults and recovery. This app has no member or recovery screens
-    // yet (the Mac app has them): what the user has to know becomes a notice,
-    // and progress and counts are left out.
+    // Shared vaults and recovery: the Members and Recovery screens reload on
+    // these; what the user has to know also becomes a notice (the Mac app's
+    // wording).
 
-    fn members_changed(&self, _entry_id: String) {}
+    fn members_changed(&self, entry_id: String) {
+        self.send(Event::MembersChanged(entry_id));
+    }
 
-    fn rotation_progress(&self, _entry_id: String, _done: u32, _total: u32) {}
+    fn rotation_progress(&self, entry_id: String, done: u32, total: u32) {
+        self.send(Event::Rotation {
+            vault: entry_id,
+            done,
+            total,
+        });
+    }
 
     fn vault_trust_problem(&self, entry_id: String, problem: TrustProblem) {
-        let message = match problem {
-            TrustProblem::KeyChanged { username } => format!(
-                "{username}'s key changed. The vault stays as it was until a Manager checks it."
-            ),
-            TrustProblem::LogMismatch | TrustProblem::KeysMismatch => {
-                "The server's member list didn't check out, so the vault stays as it was.".into()
-            }
-        };
-        self.notice(Some(entry_id), message);
+        self.notice(Some(entry_id), trust_problem(&problem));
     }
 
     fn record_forbidden(&self, entry_id: String, _record_id: String) {
-        let _ = self
-            .tx
-            .unbounded_send(Event::VaultChanged(entry_id.clone()));
+        self.send(Event::VaultChanged(entry_id.clone()));
         self.notice(
             Some(entry_id),
-            "Your role doesn't allow that change, so it wasn't kept.".into(),
+            "You no longer have permission to edit this. Your change was undone; ask a Manager \
+             if you need to edit here."
+                .into(),
         );
     }
 
     fn members_removed_by_admin(&self, entry_id: String, usernames: Vec<String>) {
+        self.send(Event::MembersChanged(entry_id.clone()));
         let message = format!(
-            "{} removed by the server administrator.",
+            "{} removed by the server administrator. Halo signed the removal and changed the \
+             vault's keys.",
             people(&usernames, "was", "were")
         );
         self.notice(Some(entry_id), message);
     }
 
-    fn group_rules_removed_by_admin(&self, _entry_id: String, _group_names: Vec<String>) {}
-
-    fn group_grants_progress(&self, _entry_id: String, _adding: u32) {}
-
-    fn group_grant_refused(&self, entry_id: String, username: String, reason: String) {
-        self.notice(
-            Some(entry_id),
-            format!("Couldn't add {username} from a directory group: {reason}"),
-        );
-    }
-
-    fn members_left_groups(&self, entry_id: String, usernames: Vec<String>) {
-        let message = format!(
-            "{} the groups that gave access.",
-            people(&usernames, "left", "left")
-        );
-        self.notice(Some(entry_id), message);
-    }
-
-    fn recovery_requests_changed(&self, _count: u32) {}
-
-    fn recovery_holders_changed(&self, _count: u32) {}
-
-    fn pending_recovers_changed(&self, _entry_id: String) {}
-
-    fn recovery_request_changed(&self, state: RecoveryRequestState) {
-        let message = match state {
-            RecoveryRequestState::Open => return,
-            RecoveryRequestState::Approved => {
-                "Your recovery request was approved: sign in again to set a new passphrase."
-            }
-            RecoveryRequestState::Denied => "Your recovery request was refused.",
-            RecoveryRequestState::Cancelled => "Your recovery request was withdrawn.",
-            RecoveryRequestState::Expired => "Your recovery request expired.",
-        };
-        self.notice(None, message.into());
-    }
-
-    fn recovery_turned_on(&self, entry_id: String) {
-        self.notice(Some(entry_id), "Now recoverable by admins.".into());
-    }
-
-    fn recovery_key_changed(&self, entry_id: String, fingerprint: String) {
+    fn group_rules_removed_by_admin(&self, entry_id: String, group_names: Vec<String>) {
+        self.send(Event::MembersChanged(entry_id.clone()));
         self.notice(
             Some(entry_id),
             format!(
-                "The server's recovery key changed to {fingerprint}. A Manager has to confirm it."
+                "An administrator removed the group rules for {}.",
+                group_names.join(", ")
             ),
         );
     }
 
-    fn recovery_progress(&self, _done: u32, _total: u32) {}
+    fn group_grants_progress(&self, entry_id: String, adding: u32) {
+        self.send(Event::GroupGrants {
+            vault: entry_id,
+            adding,
+        });
+    }
 
-    fn recovery_regrant_refused(&self, _vault_id: String, message: String) {
+    fn group_grant_refused(&self, entry_id: String, username: String, reason: String) {
+        self.send(Event::MembersChanged(entry_id.clone()));
+        let message = if username.is_empty() {
+            reason
+        } else {
+            format!("{username}: {reason}")
+        };
+        self.notice(Some(entry_id), message);
+    }
+
+    fn members_left_groups(&self, entry_id: String, usernames: Vec<String>) {
+        self.send(Event::MembersChanged(entry_id.clone()));
+        let verb = if usernames.len() == 1 { "has" } else { "have" };
+        self.notice(
+            Some(entry_id),
+            format!(
+                "{} no longer {verb} access through their groups.",
+                usernames.join(", ")
+            ),
+        );
+    }
+
+    fn recovery_requests_changed(&self, count: u32) {
+        self.send(Event::RecoveryRequests {
+            account: self.account.clone(),
+            count,
+        });
+    }
+
+    fn recovery_holders_changed(&self, count: u32) {
+        self.send(Event::RecoveryHolders {
+            account: self.account.clone(),
+            count,
+        });
+    }
+
+    fn pending_recovers_changed(&self, entry_id: String) {
+        self.send(Event::PendingRecovers(entry_id));
+    }
+
+    fn recovery_request_changed(&self, state: RecoveryRequestState) {
+        self.send(Event::RecoveryRequest {
+            account: self.account.clone(),
+            state,
+        });
+    }
+
+    fn recovery_turned_on(&self, entry_id: String) {
+        self.send(Event::RecoveryTurnedOn(entry_id));
+    }
+
+    fn recovery_key_changed(&self, entry_id: String, fingerprint: String) {
+        self.send(Event::RecoveryKeyChanged {
+            vault: entry_id,
+            fingerprint,
+        });
+    }
+
+    fn recovery_progress(&self, done: u32, total: u32) {
+        self.send(Event::RecoveryProgress {
+            account: self.account.clone(),
+            done,
+            total,
+        });
+    }
+
+    fn recovery_regrant_refused(&self, vault_id: String, message: String) {
+        // A server vault id: this device may not have the vault.
+        let _ = vault_id;
         self.notice(
             None,
-            format!("Couldn't restore a recovered member: {message}"),
+            format!("Couldn't recover a member's access to a vault: {message}"),
         );
     }
 }
 
 impl AccountWatch {
+    fn send(&self, event: Event) {
+        let _ = self.tx.unbounded_send(event);
+    }
+
     fn notice(&self, vault: Option<String>, message: String) {
-        let _ = self.tx.unbounded_send(Event::Notice { vault, message });
+        self.send(Event::Notice { vault, message });
+    }
+}
+
+/// The blocking notice for a vault whose member list or keys failed a check
+/// (also what opening it says, in the error's own words).
+pub fn trust_problem(problem: &TrustProblem) -> String {
+    match problem {
+        TrustProblem::KeyChanged { username } => format!(
+            "{username}'s key changed. Halo stopped following this vault's members until it's \
+             dealt with: compare fingerprints with {username}, or a Manager removes them."
+        ),
+        TrustProblem::LogMismatch => "The server's member list was rolled back, changed or isn't \
+             validly signed. Halo keeps the vault as it was; ask your server's admin."
+            .into(),
+        TrustProblem::KeysMismatch => "The keys the server holds don't match the signed member \
+             list. Halo keeps the vault as it was; ask your server's admin."
+            .into(),
     }
 }
 
@@ -257,6 +366,10 @@ pub struct Server {
     pub info: ServerAccountInfo,
     pub status: ServerStatus,
     watch: Arc<AccountWatch>,
+    /// As a Recovery admin: open recovery requests, and admins waiting for
+    /// the Recovery Key (the server reports both).
+    pub recovery_requests: u32,
+    pub recovery_holders: u32,
 }
 
 impl Server {
@@ -317,9 +430,9 @@ pub fn resume_all(
     let servers = accounts
         .into_iter()
         .map(|account| {
-            let watch = events.account_listener(keyring);
-            account.set_listener(Some(watch.clone()));
             let id = account.info().account_id;
+            let watch = events.account_listener(id.clone(), keyring);
+            account.set_listener(Some(watch.clone()));
             let token = if keyring {
                 KeyStore::System
                     .load_item(&keys::server_refresh(&id))
@@ -340,6 +453,8 @@ pub fn resume_all(
                 status: account.status(),
                 account,
                 watch,
+                recovery_requests: 0,
+                recovery_holders: 0,
             };
             if server.info.key_pair_unlocked {
                 open_vaults(registry, &server.account);
@@ -485,6 +600,8 @@ enum Mode {
     Enrol {
         url: String,
         info: TotpEnrolmentInfo,
+        /// `info.otpauth_uri` as a QR code, for a phone's authenticator app.
+        qr: Option<iced::widget::qr_code::Data>,
         code: String,
     },
     /// The key pair: set it up (a new account) or unlock it.
@@ -503,6 +620,19 @@ enum Mode {
         old: String,
         new: String,
         confirm: String,
+    },
+    /// A new Halo passphrase without the old one (the key pair is unlocked).
+    SetNewPassphrase {
+        new: String,
+        confirm: String,
+    },
+    /// The password that signs in to the server (a Halo account, not a
+    /// directory one).
+    ChangePassword {
+        current: String,
+        new: String,
+        confirm: String,
+        code: String,
     },
     ConfirmSignOut,
 }
@@ -527,6 +657,20 @@ impl Drop for Mode {
             Mode::RecoveryKey(code) => code.zeroize(),
             Mode::ChangePassphrase { old, new, confirm } => {
                 old.zeroize();
+                new.zeroize();
+                confirm.zeroize();
+            }
+            Mode::SetNewPassphrase { new, confirm } => {
+                new.zeroize();
+                confirm.zeroize();
+            }
+            Mode::ChangePassword {
+                current,
+                new,
+                confirm,
+                ..
+            } => {
+                current.zeroize();
                 new.zeroize();
                 confirm.zeroize();
             }
@@ -566,6 +710,12 @@ pub enum ServerMessage {
     VaultAdded(Result<VaultEntry, String>),
     SyncNow,
     ChangePassphrase,
+    SetNewPassphrase,
+    ChangePassword,
+    NewRecoveryKey,
+    RecoveryKeyMade(Result<String, String>),
+    /// Recovery, Account Activity, or asking for recovery.
+    OpenRecovery(Section),
     Done(Result<(), String>),
     SignOut,
     ConfirmSignOut,
@@ -583,6 +733,8 @@ pub enum Outcome {
     VaultsChanged,
     SignedOut(String),
     Removed(String),
+    /// The account's (its id) recovery or activity page.
+    OpenRecovery(String, Section),
     Close,
 }
 
@@ -690,6 +842,12 @@ impl ServerPane {
                     (Mode::ChangePassphrase { old, .. }, 0) => old,
                     (Mode::ChangePassphrase { new, .. }, 1) => new,
                     (Mode::ChangePassphrase { confirm, .. }, _) => confirm,
+                    (Mode::SetNewPassphrase { new, .. }, 0) => new,
+                    (Mode::SetNewPassphrase { confirm, .. }, _) => confirm,
+                    (Mode::ChangePassword { current, .. }, 0) => current,
+                    (Mode::ChangePassword { new, .. }, 1) => new,
+                    (Mode::ChangePassword { confirm, .. }, 2) => confirm,
+                    (Mode::ChangePassword { code, .. }, _) => code,
                     _ => return (Task::none(), Outcome::Stay),
                 };
                 *slot = value;
@@ -720,20 +878,26 @@ impl ServerPane {
                             Mode::SignIn { url, .. } => url.trim().to_owned(),
                             _ => String::new(),
                         };
+                        let qr = iced::widget::qr_code::Data::new(&info.otpauth_uri).ok();
                         self.mode = Mode::Enrol {
                             url,
                             info,
+                            qr,
                             code: String::new(),
                         };
                     }
                     Ok(SignInStep::SignedIn(account, has_key_pair)) => {
-                        let watch = self.events.account_listener(KeyStore::available());
+                        let watch = self
+                            .events
+                            .account_listener(account.info().account_id, KeyStore::available());
                         account.set_listener(Some(watch.clone()));
                         let server = Server {
                             info: account.info(),
                             status: account.status(),
                             account: account.clone(),
                             watch,
+                            recovery_requests: 0,
+                            recovery_holders: 0,
                         };
                         self.account = Some(server.id().to_owned());
                         self.watch = Some(server.watch.clone());
@@ -846,6 +1010,47 @@ impl ServerPane {
                 };
                 Task::none()
             }
+            ServerMessage::SetNewPassphrase => {
+                self.error = None;
+                self.mode = Mode::SetNewPassphrase {
+                    new: String::new(),
+                    confirm: String::new(),
+                };
+                Task::none()
+            }
+            ServerMessage::ChangePassword => {
+                self.error = None;
+                self.mode = Mode::ChangePassword {
+                    current: String::new(),
+                    new: String::new(),
+                    confirm: String::new(),
+                    code: String::new(),
+                };
+                Task::none()
+            }
+            ServerMessage::NewRecoveryKey => {
+                let Some(account) = self.account().cloned() else {
+                    return (Task::none(), Outcome::Stay);
+                };
+                self.slow(
+                    move || account.new_recovery_key().map_err(|e| e.to_string()),
+                    ServerMessage::RecoveryKeyMade,
+                )
+            }
+            ServerMessage::RecoveryKeyMade(result) => {
+                self.busy = false;
+                match result {
+                    Ok(code) => self.mode = Mode::RecoveryKey(code),
+                    Err(e) => self.error = Some(e),
+                }
+                Task::none()
+            }
+            ServerMessage::OpenRecovery(section) => {
+                if let Some(id) = self.account.clone() {
+                    outcome = Outcome::OpenRecovery(id, section);
+                }
+                Task::none()
+            }
             ServerMessage::Done(result) => {
                 self.busy = false;
                 match result {
@@ -922,7 +1127,9 @@ impl ServerPane {
                     ServerMessage::SignedIn,
                 )
             }
-            Mode::Enrol { url, info, code } => {
+            Mode::Enrol {
+                url, info, code, ..
+            } => {
                 let request = ServerTotpEnrolment {
                     url: url.clone(),
                     token: info.token.clone(),
@@ -982,6 +1189,43 @@ impl ServerPane {
                     ServerMessage::Done,
                 )
             }
+            Mode::SetNewPassphrase { new, confirm } => {
+                if new != confirm {
+                    self.error = Some("The passphrases don't match.".into());
+                    return Task::none();
+                }
+                let Some(account) = self.account().cloned() else {
+                    return Task::none();
+                };
+                let new = new.clone();
+                self.slow(
+                    move || account.set_new_passphrase(new).map_err(|e| e.to_string()),
+                    ServerMessage::Done,
+                )
+            }
+            Mode::ChangePassword {
+                current,
+                new,
+                confirm,
+                code,
+            } => {
+                if new != confirm {
+                    self.error = Some("The passwords don't match.".into());
+                    return Task::none();
+                }
+                let Some(account) = self.account().cloned() else {
+                    return Task::none();
+                };
+                let (current, new, code) = (current.clone(), new.clone(), code.trim().to_owned());
+                self.slow(
+                    move || {
+                        account
+                            .change_password(current, new, code)
+                            .map_err(|e| e.to_string())
+                    },
+                    ServerMessage::Done,
+                )
+            }
             _ => Task::none(),
         }
     }
@@ -1033,13 +1277,17 @@ impl ServerPane {
                 ]
                 .spacing(10),
             ),
-            Mode::Enrol { info, code, .. } => body.push(
+            Mode::Enrol { info, qr, code, .. } => body.push(
                 column![
                     text("Set Up an Authenticator").size(18),
                     text(
-                        "Your organisation's accounts sign in with a code. Add this key to your \
-                         authenticator app, then enter the code it shows."
+                        "Your organisation's accounts sign in with a code. Scan this with your \
+                         authenticator app, or add the key by hand, then enter the code it shows."
                     ),
+                    match qr {
+                        Some(data) => Element::from(crate::qr::code(data, 5.0)),
+                        None => Element::from(text("")),
+                    },
                     text(info.secret_base32.as_str())
                         .font(Font::MONOSPACE)
                         .size(18),
@@ -1089,7 +1337,41 @@ impl ServerPane {
                             .on_toggle(ServerMessage::Recovery),
                     );
                 }
-                body.push(c.push(go(if *setup { "Set Up" } else { "Unlock" })))
+                c = c.push(go(if *setup { "Set Up" } else { "Unlock" }));
+                if !*setup && self.account.is_some() {
+                    let info = self.server.as_ref().map(|(_, info, _)| info);
+                    let reset = info.is_some_and(|i| i.keys_reset);
+                    let asked = info.and_then(|i| i.recovery_request);
+                    let (line, label) = if reset {
+                        (
+                            Some(
+                                "An administrator reset this account's keys: ask for recovery \
+                                  to get your vaults back.",
+                            ),
+                            "Recover My Account…",
+                        )
+                    } else if matches!(
+                        asked,
+                        Some(RecoveryRequestState::Open | RecoveryRequestState::Approved)
+                    ) {
+                        (
+                            Some("You asked a Recovery admin to give you access again."),
+                            "See My Recovery Request…",
+                        )
+                    } else {
+                        (None, "Lost your passphrase and Recovery Key?")
+                    };
+                    c = c.push(rule::horizontal(1));
+                    if let Some(line) = line {
+                        c = c.push(text(line).size(13));
+                    }
+                    c = c.push(
+                        button(text(label).size(13))
+                            .style(button::text)
+                            .on_press(ServerMessage::OpenRecovery(Section::LostKeys)),
+                    );
+                }
+                body.push(c)
             }
             Mode::RecoveryKey(code) => body.push(
                 column![
@@ -1126,6 +1408,50 @@ impl ServerPane {
                 ]
                 .spacing(10),
             ),
+            Mode::SetNewPassphrase { new, confirm } => body.push(
+                column![
+                    text("Set a New Halo Passphrase").size(18),
+                    text(
+                        "A new passphrase doesn't need the old one. Every device signed in to this \
+                         server uses it; your Recovery Key still works."
+                    ),
+                    field("New passphrase", new, 0, true),
+                    field("Confirm the new passphrase", confirm, 1, true),
+                    row![
+                        button("Cancel")
+                            .style(button::secondary)
+                            .on_press(ServerMessage::Back),
+                        go("Set Passphrase"),
+                    ]
+                    .spacing(12),
+                ]
+                .spacing(10),
+            ),
+            Mode::ChangePassword {
+                current,
+                new,
+                confirm,
+                code,
+            } => body.push(
+                column![
+                    text("Change Password").size(18),
+                    text(
+                        "Your password signs you in to this server; it doesn't unlock your vaults."
+                    ),
+                    field("Current password", current, 0, true),
+                    field("New password", new, 1, true),
+                    field("Confirm the new password", confirm, 2, true),
+                    field("Code from your authenticator app", code, 3, false),
+                    row![
+                        button("Cancel")
+                            .style(button::secondary)
+                            .on_press(ServerMessage::Back),
+                        go("Change Password"),
+                    ]
+                    .spacing(12),
+                ]
+                .spacing(10),
+            ),
             Mode::ConfirmSignOut => body.push(
                 column![
                     text("Sign out of this server?"),
@@ -1146,7 +1472,8 @@ impl ServerPane {
                 .spacing(10),
             ),
         };
-        scrollable(body).into()
+        // Room for the scrollbar, which draws over the content.
+        scrollable(body.padding(iced::padding::right(16))).into()
     }
 
     fn account_view<'a>(
@@ -1179,21 +1506,57 @@ impl ServerPane {
                 .size(13),
             );
         }
+        let link = |label: &'static str, message: ServerMessage| {
+            button(text(label).size(14))
+                .style(button::secondary)
+                .on_press_maybe((!self.busy).then_some(message))
+        };
         c = c.push(
             row![
-                button(text("Sync Now").size(14))
-                    .style(button::secondary)
-                    .on_press(ServerMessage::SyncNow),
-                button(text("Change Passphrase").size(14))
-                    .style(button::secondary)
-                    .on_press(ServerMessage::ChangePassphrase),
-                button(text("Sign Out").size(14))
-                    .style(button::secondary)
-                    .on_press(ServerMessage::SignOut),
+                link("Sync Now", ServerMessage::SyncNow),
+                link(
+                    "Account Activity",
+                    ServerMessage::OpenRecovery(Section::Activity)
+                ),
+                link("Sign Out", ServerMessage::SignOut),
             ]
             .spacing(8)
             .wrap()
             .vertical_spacing(8),
+        );
+        let directory = self
+            .server
+            .as_ref()
+            .is_some_and(|(_, info, _)| info.source == AccountSource::Directory);
+        let recovery_admin = self
+            .server
+            .as_ref()
+            .is_some_and(|(_, info, _)| info.recovery_admin);
+        c = c.push(rule::horizontal(1)).push(text("Security").size(18));
+        if directory {
+            c = c.push(text("Signed in with your organisation's directory account.").size(13));
+        }
+        let mut security = row![
+            link("Change Halo Passphrase", ServerMessage::ChangePassphrase),
+            link("Set New Passphrase…", ServerMessage::SetNewPassphrase),
+            link("New Recovery Key…", ServerMessage::NewRecoveryKey),
+        ]
+        .spacing(8);
+        if !directory {
+            security = security.push(link("Change Password", ServerMessage::ChangePassword));
+        }
+        if recovery_admin {
+            security = security.push(link(
+                "Recovery Admin…",
+                ServerMessage::OpenRecovery(Section::Admin),
+            ));
+        }
+        c = c.push(security.wrap().vertical_spacing(8)).push(
+            text(
+                "A new passphrase doesn't need the old one. A new Recovery Key replaces the old \
+                 one, which stops working.",
+            )
+            .size(13),
         );
         c = c
             .push(rule::horizontal(1))

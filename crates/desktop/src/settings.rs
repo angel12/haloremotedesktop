@@ -10,8 +10,9 @@ const FILE: &str = "desktop-settings.json";
 #[serde(default)]
 pub struct Settings {
     /// Keep each vault's key in the system keyring and unlock with it at launch.
-    /// Off by default: the keyring opens with the login session, with no prompt of
-    /// its own, so this trades a passphrase for anyone at the account getting in.
+    /// On by default. The keyring opens with the login session, with no prompt of
+    /// its own, so anyone using the account gets in; turning it off asks for the
+    /// passphrase at each launch instead.
     pub remember_keys: bool,
     /// Lock every vault after this many minutes without using Halo; 0 never locks.
     /// Five by default, as on the Mac.
@@ -21,7 +22,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            remember_keys: false,
+            remember_keys: true,
             auto_lock_minutes: 5,
         }
     }
@@ -50,20 +51,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remembering_keys_is_off_until_turned_on_and_saved() {
+    fn remembering_keys_is_on_until_turned_off_and_saved() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!Settings::load(dir.path()).remember_keys);
+        assert!(Settings::load(dir.path()).remember_keys);
         Settings {
-            remember_keys: true,
+            remember_keys: false,
             auto_lock_minutes: 0,
         }
         .save(dir.path())
         .unwrap();
-        assert!(Settings::load(dir.path()).remember_keys);
+        assert!(!Settings::load(dir.path()).remember_keys);
         assert_eq!(Settings::load(dir.path()).auto_lock_minutes, 0);
-        // A file from before auto-lock gets its default.
-        std::fs::write(dir.path().join(FILE), br#"{"remember_keys":true}"#).unwrap();
+        // A file from before auto-lock gets its default, and keeps its choice.
+        std::fs::write(dir.path().join(FILE), br#"{"remember_keys":false}"#).unwrap();
         assert_eq!(Settings::load(dir.path()).auto_lock_minutes, 5);
+        assert!(!Settings::load(dir.path()).remember_keys);
     }
 
     #[test]

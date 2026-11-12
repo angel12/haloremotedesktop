@@ -28,6 +28,9 @@ pub struct Inspector {
     drafts: HashMap<String, String>,
     credentials: Vec<CredentialRow>,
     error: Option<String>,
+    /// A shared vault this member may only read (a Viewer): values show as
+    /// text and nothing can be changed.
+    read_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +150,30 @@ fn origin(field: &FieldModel) -> Option<String> {
     }
 }
 
+/// A field's value as text, for a member who can't change it.
+fn shown(field: &FieldModel) -> String {
+    match (&field.value, &field.kind) {
+        (FieldValue::Bool { value }, _) => if *value { "On" } else { "Off" }.into(),
+        (FieldValue::Choice { id }, FieldKind::Choice { options }) => options
+            .iter()
+            .find(|o| &o.id == id)
+            .map_or_else(|| id.clone(), |o| o.label.clone()),
+        (FieldValue::Credential { name, .. }, _) => name.clone().unwrap_or_else(|| "None".into()),
+        (
+            FieldValue::Resolution {
+                mode,
+                width,
+                height,
+            },
+            _,
+        ) => match ResolutionMode::from_id(mode) {
+            ResolutionMode::Fixed => format!("{width} × {height}"),
+            m => m.to_string(),
+        },
+        (value, _) => value_text(value),
+    }
+}
+
 fn value_text(value: &FieldValue) -> String {
     match value {
         FieldValue::Text { value } => value.clone(),
@@ -168,12 +195,20 @@ impl Inspector {
             drafts: HashMap::new(),
             credentials: Vec::new(),
             error: None,
+            read_only: false,
         };
         inspector.reload();
         inspector
     }
 
+    /// Whether this member may only look (a shared vault's Viewer).
+    #[cfg(test)]
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
     fn reload(&mut self) {
+        self.read_only = self.core.access().is_some_and(|a| !a.can_edit);
         match self.core.inspector(self.target.clone()) {
             Ok(model) => self.model = Some(model),
             Err(e) => self.error = Some(e.to_string()),
@@ -262,6 +297,13 @@ impl Inspector {
     }
 
     pub fn update(&mut self, message: InspectorMessage) -> (Task<InspectorMessage>, Outcome) {
+        let viewing = matches!(
+            message,
+            InspectorMessage::Open(_) | InspectorMessage::Back | InspectorMessage::Done
+        );
+        if self.read_only && !viewing {
+            return (Task::none(), Outcome::Stay);
+        }
         let outcome = match message {
             InspectorMessage::Draft(key, value) => {
                 self.drafts.insert(key, value);
@@ -551,7 +593,7 @@ impl Inspector {
         if let Some(from) = origin(field) {
             note = note.push(text(from).size(12));
         }
-        if field.overridden && field.inheritable {
+        if field.overridden && field.inheritable && !self.read_only {
             let reset = if matches!(field.kind, FieldKind::Credential) {
                 InspectorMessage::Credential(CredChoice::Inherit)
             } else {
@@ -564,9 +606,14 @@ impl Inspector {
                     .on_press(reset),
             );
         }
+        let control = if self.read_only {
+            text(shown(field)).into()
+        } else {
+            self.control(field)
+        };
         row![
             text(field.label.as_str()).width(150),
-            column![self.control(field), note].spacing(2).width(Fill),
+            column![control, note].spacing(2).width(Fill),
         ]
         .spacing(12)
         .align_y(iced::alignment::Vertical::Top)
@@ -592,6 +639,9 @@ impl Inspector {
         let mut body = column![header].spacing(14);
         if let Some(e) = &self.error {
             body = body.push(text(e.as_str()));
+        }
+        if self.read_only {
+            body = body.push(text("You can view this vault but not change it.").size(13));
         }
         for section in &model.sections {
             let mut fields = column![text(section.title.as_str()).size(15)].spacing(10);
@@ -623,7 +673,9 @@ impl Inspector {
                         text(guest).width(Fill),
                         button(text("Choose Guest…").size(13))
                             .style(button::secondary)
-                            .on_press(InspectorMessage::ChooseGuest),
+                            .on_press_maybe(
+                                (!self.read_only).then_some(InspectorMessage::ChooseGuest)
+                            ),
                     ]
                     .spacing(12)
                     .align_y(iced::Center),
@@ -663,7 +715,7 @@ impl Inspector {
                     .style(button::secondary)
                     .on_press(InspectorMessage::Open(link.target.clone())),
             );
-            if let Target::Endpoint { endpoint, .. } = &link.target {
+            if let (Target::Endpoint { endpoint, .. }, false) = (&link.target, self.read_only) {
                 let default = endpoints
                     .iter()
                     .flatten()
@@ -683,7 +735,7 @@ impl Inspector {
             }
             list = list.push(line);
         }
-        if is_host {
+        if is_host && !self.read_only {
             if model.links.is_empty() {
                 list = list.push(text("No connections yet."));
             }

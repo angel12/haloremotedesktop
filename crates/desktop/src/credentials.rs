@@ -536,31 +536,48 @@ impl CredentialsPane {
     }
 
     fn list(&self) -> Element<'_, CredentialsMessage> {
+        // A shared vault's member: a Viewer edits nothing, and only a member
+        // with every credential creates or deletes them.
+        let access = self.core.access();
+        let can_edit = access.as_ref().is_none_or(|a| a.can_edit);
+        let can_create = access.as_ref().is_none_or(|a| a.can_create_credentials);
         let mut list = column![row![
             text("Credentials").size(24).width(Fill),
             button("Done").on_press(CredentialsMessage::Close),
         ]
         .align_y(iced::Center)]
         .spacing(8);
-        list = list.push(
-            row![
-                button(text("New Password").size(13))
-                    .style(button::secondary)
-                    .on_press(CredentialsMessage::New(CredKindTag::Password)),
-                button(text("New SSH Key").size(13))
-                    .style(button::secondary)
-                    .on_press(CredentialsMessage::Generate),
-                button(text("Import SSH Key").size(13))
-                    .style(button::secondary)
-                    .on_press(CredentialsMessage::New(CredKindTag::SshKey)),
-                button(text("New API Token").size(13))
-                    .style(button::secondary)
-                    .on_press(CredentialsMessage::New(CredKindTag::ApiToken)),
-            ]
-            .spacing(8)
-            .wrap()
-            .vertical_spacing(8),
-        );
+        if !can_create {
+            list = list.push(
+                text(if can_edit {
+                    "You can change the credentials shared with you, but not add or delete them."
+                } else {
+                    "You can view these credentials but not change them."
+                })
+                .size(13),
+            );
+        }
+        if can_create {
+            list = list.push(
+                row![
+                    button(text("New Password").size(13))
+                        .style(button::secondary)
+                        .on_press(CredentialsMessage::New(CredKindTag::Password)),
+                    button(text("New SSH Key").size(13))
+                        .style(button::secondary)
+                        .on_press(CredentialsMessage::Generate),
+                    button(text("Import SSH Key").size(13))
+                        .style(button::secondary)
+                        .on_press(CredentialsMessage::New(CredKindTag::SshKey)),
+                    button(text("New API Token").size(13))
+                        .style(button::secondary)
+                        .on_press(CredentialsMessage::New(CredKindTag::ApiToken)),
+                ]
+                .spacing(8)
+                .wrap()
+                .vertical_spacing(8),
+            );
+        }
         list = list.push(rule::horizontal(1));
         if self.rows.is_empty() {
             list = list.push(text(
@@ -595,17 +612,20 @@ impl CredentialsPane {
                         .on_press(CredentialsMessage::ShowPublicKey(r.id.clone())),
                 );
             }
-            line = line
-                .push(
+            if can_edit {
+                line = line.push(
                     button(text("Edit").size(13))
                         .style(button::text)
                         .on_press(CredentialsMessage::Edit(r.id.clone())),
-                )
-                .push(
+                );
+            }
+            if can_create {
+                line = line.push(
                     button(text("Delete").size(13))
                         .style(button::text)
                         .on_press(CredentialsMessage::Delete(r.id.clone())),
                 );
+            }
             list = list.push(line);
         }
         list.into()

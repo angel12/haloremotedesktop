@@ -12,11 +12,15 @@
 mod app;
 mod audio;
 mod credentials;
+mod dates;
 mod display;
 mod guests;
 mod inspector;
 mod keys;
 mod library;
+mod members;
+mod qr;
+mod recovery;
 mod restore;
 mod screen;
 mod server;

@@ -98,7 +98,9 @@ impl TrashPane {
         let mut header = row![text("Trash").size(24).width(Fill)]
             .spacing(8)
             .align_y(iced::Center);
-        if !self.rows.is_empty() && !self.confirm_empty {
+        // A shared vault's Viewer can look but not restore or delete.
+        let can_edit = self.core.access().is_none_or(|a| a.can_edit);
+        if can_edit && !self.rows.is_empty() && !self.confirm_empty {
             header = header.push(
                 button("Empty Trash")
                     .style(button::danger)
@@ -149,7 +151,7 @@ impl TrashPane {
                         .width(Fill),
                     button(text("Restore").size(13))
                         .style(button::secondary)
-                        .on_press(TrashMessage::Restore(r.id.clone())),
+                        .on_press_maybe(can_edit.then(|| TrashMessage::Restore(r.id.clone()))),
                 ]
                 .align_y(iced::Center),
             );

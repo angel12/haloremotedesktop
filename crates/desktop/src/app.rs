@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use halo_ffi::{
     FieldInput, FieldValue, HaloCore, NodeKindTag, NodeRow, Position, ProtocolTag,
-    ProxmoxGuestRecord, Target, VaultEntry, VaultKind, VaultRegistry, VaultState,
+    ProxmoxGuestRecord, RecoveryRequestState, Target, VaultAccess, VaultEntry, VaultKind,
+    VaultRegistry, VaultState,
 };
 use iced::widget::{
     button, checkbox, column, container, pick_list, row, rule, scrollable, space, text, text_input,
@@ -21,6 +22,8 @@ use crate::guests::{self, GuestMessage, GuestPicker, Outcome};
 use crate::inspector::{self, Inspector, InspectorMessage};
 use crate::keys::KeyStore;
 use crate::library::{self, MoveMessage, MovePane, TrashMessage, TrashPane};
+use crate::members::{self, MembersMessage, MembersPane};
+use crate::recovery::{self, RecoveryMessage, RecoveryPane};
 use crate::restore::{self, SavedTab};
 use crate::server::{self, Events, Server, ServerMessage, ServerPane};
 use crate::settings::Settings;
@@ -102,6 +105,15 @@ struct Vault {
     rows: HashMap<Option<String>, Vec<NodeRow>>,
     favorites: Vec<NodeRow>,
     trash_count: usize,
+    /// A shared server vault's role and scope for this user (`None`: full
+    /// access, as for every vault that isn't shared).
+    access: Option<VaultAccess>,
+    /// A key rotation this device runs: (done, total).
+    rotation: Option<(u32, u32)>,
+    /// People this device is adding from directory groups.
+    adding: u32,
+    /// The server's changed recovery key, waiting for a Manager to trust it.
+    recovery_key: Option<String>,
 }
 
 impl Vault {
@@ -116,6 +128,10 @@ impl Vault {
             rows: HashMap::new(),
             favorites: Vec::new(),
             trash_count: 0,
+            access: None,
+            rotation: None,
+            adding: 0,
+            recovery_key: None,
         };
         if let Err(e) = vault.reload() {
             vault.error = Some(e);
@@ -125,6 +141,11 @@ impl Vault {
 
     fn is_server(&self) -> bool {
         matches!(self.entry.kind, VaultKind::Server { .. })
+    }
+
+    /// Whether this user may change the vault's computers and folders.
+    fn can_edit(&self) -> bool {
+        self.access.as_ref().is_none_or(|a| a.can_edit)
     }
 
     fn unlocked_core(&self) -> Option<&Arc<HaloCore>> {
@@ -142,6 +163,7 @@ impl Vault {
         self.rows.clear();
         self.favorites.clear();
         self.trash_count = 0;
+        self.access = self.unlocked_core().and_then(|core| core.access());
         let Some(core) = self.unlocked_core().cloned() else {
             self.expanded.clear();
             return Ok(());
@@ -221,6 +243,8 @@ enum Pane {
     Move(MovePane),
     Vault(VaultPane),
     Server(ServerPane),
+    Members(MembersPane),
+    Recovery(RecoveryPane),
     NewFolder {
         vault: String,
         parent: Option<String>,
@@ -251,7 +275,8 @@ impl Pane {
             Pane::Trash(p) => Some(&p.vault),
             Pane::Move(p) => Some(&p.vault),
             Pane::Vault(p) => Some(&p.vault),
-            Pane::Server(_) => None,
+            Pane::Members(p) => Some(&p.vault),
+            Pane::Server(_) | Pane::Recovery(_) => None,
         }
     }
 }
@@ -287,6 +312,17 @@ pub enum Message {
     SignInServer,
     OpenServer(String),
     Server(ServerMessage),
+    /// A shared server vault's Members page.
+    OpenMembers(String),
+    Members(MembersMessage),
+    Recovery(RecoveryMessage),
+    /// An approved recovery was adopted: a notice, if any.
+    RecoveryAdopted(Result<Option<String>, String>),
+    /// Members of a vault (its entry id) whose keys an admin reset, waiting
+    /// for a Manager to re-add or remove them.
+    PendingRecovers(String, usize),
+    /// Nothing to do (a background check found nothing).
+    Ignore,
     DismissNotice,
     // Creating a vault.
     NewVault,
@@ -514,8 +550,165 @@ impl App {
         self.servers.iter().find(|s| s.id() == account)
     }
 
+    /// What the core reported from one of its threads.
+    fn core_event(&mut self, event: server::Event) -> Task<Message> {
+        use server::Event as E;
+        // The open Members or Recovery page reloads what it shows.
+        let pane = match &mut self.pane {
+            Pane::Members(p) => p.event(&event).map(Message::Members),
+            Pane::Recovery(p) => p.event(&event).map(Message::Recovery),
+            _ => Task::none(),
+        };
+        let mut task = Task::none();
+        match event {
+            E::Status(account) => {
+                let Some(s) = self.servers.iter_mut().find(|s| s.id() == account) else {
+                    return pane;
+                };
+                let was_unlocked = s.info.key_pair_unlocked;
+                s.refresh();
+                // Keys adopted after an approved recovery are handed out once,
+                // in the first status read after the key pair unlocked.
+                if !was_unlocked
+                    && s.info.key_pair_unlocked
+                    && s.info.recovery_request == Some(RecoveryRequestState::Approved)
+                {
+                    task = self.adopt_recovery(&account);
+                }
+            }
+            E::VaultChanged(id) => {
+                self.adopt_pulled_name(&id);
+                self.refresh_keeping_pane(&id);
+            }
+            E::MembersChanged(id) => self.refresh_keeping_pane(&id),
+            E::Notice { vault, message } => {
+                let name = vault.and_then(|id| self.vault(&id).map(|v| v.entry.name.clone()));
+                self.notice = Some(match name {
+                    Some(name) => format!("{name}: {message}"),
+                    None => message,
+                });
+            }
+            E::VaultGone(id) => {
+                let name = self
+                    .vault(&id)
+                    .map(|v| v.entry.name.clone())
+                    .unwrap_or_default();
+                self.notice = Some(format!(
+                    "{name} was deleted on the server, or your access to it was removed. \
+                     Save a backup from its page if you need it, then remove it."
+                ));
+            }
+            E::Rotation { vault, done, total } => {
+                if let Some(v) = self.vault_mut(&vault) {
+                    // (total, total) comes just before the commit.
+                    v.rotation = (total == 0 || done < total).then_some((done, total));
+                }
+            }
+            E::GroupGrants { vault, adding } => {
+                if let Some(v) = self.vault_mut(&vault) {
+                    v.adding = adding;
+                }
+            }
+            E::PendingRecovers(vault) => task = self.count_pending_recovers(vault),
+            E::RecoveryKeyChanged { vault, fingerprint } => {
+                if let Some(v) = self.vault_mut(&vault) {
+                    v.recovery_key = Some(fingerprint);
+                    self.notice = Some(format!(
+                        "{}: the server's recovery key changed. Compare its fingerprint with a \
+                         Recovery admin in Members before you trust it; until then the vault \
+                         stays on its old key.",
+                        v.entry.name
+                    ));
+                }
+            }
+            E::RecoveryTurnedOn(vault) => {
+                if let Some(v) = self.vault(&vault) {
+                    self.notice = Some(format!(
+                        "{} is now recoverable by admins: if a member loses their passphrase and \
+                         Recovery Key, a Recovery admin can give them this vault back. You can \
+                         turn it off in Members.",
+                        v.entry.name
+                    ));
+                }
+            }
+            E::RecoveryRequests { account, count } => {
+                if let Some(s) = self.servers.iter_mut().find(|s| s.id() == account) {
+                    s.recovery_requests = count;
+                }
+            }
+            E::RecoveryHolders { account, count } => {
+                if let Some(s) = self.servers.iter_mut().find(|s| s.id() == account) {
+                    s.recovery_holders = count;
+                }
+            }
+            E::RecoveryRequest { account, state } => {
+                let message = match state {
+                    RecoveryRequestState::Open => None,
+                    RecoveryRequestState::Approved => {
+                        task = self.adopt_recovery(&account);
+                        Some("Your recovery request was approved.")
+                    }
+                    RecoveryRequestState::Denied => Some("Your recovery request was refused."),
+                    RecoveryRequestState::Cancelled => Some("Your recovery request was withdrawn."),
+                    RecoveryRequestState::Expired => Some("Your recovery request expired."),
+                };
+                if let Some(m) = message {
+                    self.notice = Some(m.into());
+                }
+            }
+            E::RecoveryProgress { .. } => {}
+        }
+        Task::batch([pane, task])
+    }
+
+    /// Adopts an approved recovery's keys in the background.
+    fn adopt_recovery(&self, account: &str) -> Task<Message> {
+        let (Some(registry), Some(server)) = (
+            self.registry.clone(),
+            self.servers.iter().find(|s| s.id() == account),
+        ) else {
+            return Task::none();
+        };
+        let (server, keys) = (server.account.clone(), self.keys());
+        Task::perform(
+            blocking(move || recovery::adopt_approved(&registry, &server, keys)),
+            Message::RecoveryAdopted,
+        )
+    }
+
+    /// Asks how many members wait to be re-added, for a Manager's notice.
+    fn count_pending_recovers(&self, vault: String) -> Task<Message> {
+        let Some(server) = self.server_of(&vault) else {
+            return Task::none();
+        };
+        let account = server.account.clone();
+        Task::perform(
+            blocking(move || {
+                let members = account.vault_members(vault.clone()).ok()?;
+                let count = members.pending_recovers().ok()?.len();
+                Some((vault, count))
+            }),
+            |found| match found {
+                Some((vault, count)) => Message::PendingRecovers(vault, count),
+                None => Message::Ignore,
+            },
+        )
+    }
+
     /// How a server vault's sync is going, for its sidebar header.
     fn sync_label(&self, vault: &Vault) -> String {
+        if let Some((done, total)) = vault.rotation {
+            return match total {
+                0 => "updating keys".into(),
+                _ => format!(
+                    "updating keys {}%",
+                    u64::from(done) * 100 / u64::from(total)
+                ),
+            };
+        }
+        if vault.adding > 0 {
+            return format!("adding {} from groups", vault.adding);
+        }
         self.server_of(&vault.entry.id)
             .and_then(|s| {
                 s.account
@@ -1285,34 +1478,96 @@ impl App {
                     Err(e) => self.notice = Some(e),
                 }
             }
-            Message::Core(event) => match event {
-                server::Event::Status(account) => {
-                    if let Some(s) = self.servers.iter_mut().find(|s| s.id() == account) {
-                        s.refresh();
+            Message::Core(event) => return self.core_event(event),
+            Message::OpenMembers(id) => {
+                let Some(v) = self.vault(&id) else {
+                    return Task::none();
+                };
+                let (Some(core), Some(server)) = (v.unlocked_core().cloned(), self.server_of(&id))
+                else {
+                    return Task::none();
+                };
+                let (pane, task) = MembersPane::open(
+                    id,
+                    v.entry.name.clone(),
+                    server.account.clone(),
+                    core,
+                    v.recovery_key.clone(),
+                );
+                self.show(Pane::Members(pane));
+                return task.map(Message::Members);
+            }
+            Message::Members(message) => {
+                let Pane::Members(pane) = &mut self.pane else {
+                    return Task::none();
+                };
+                let (task, outcome) = pane.update(message);
+                let vault = pane.vault.clone();
+                match outcome {
+                    members::Outcome::Stay => {}
+                    members::Outcome::Close => self.show(Pane::Empty),
+                    members::Outcome::AccessChanged => self.refresh_keeping_pane(&vault),
+                    members::Outcome::RecoveryKeyTrusted => {
+                        if let Some(v) = self.vault_mut(&vault) {
+                            v.recovery_key = None;
+                        }
+                    }
+                    members::Outcome::Left => {
+                        let name = self
+                            .vault(&vault)
+                            .map(|v| v.entry.name.clone())
+                            .unwrap_or_default();
+                        self.notice = Some(format!(
+                            "You left {name}. Its copy stays on this computer until you remove \
+                             it from its page."
+                        ));
+                        self.show(Pane::Empty);
+                        self.refresh_keeping_pane(&vault);
                     }
                 }
-                server::Event::VaultChanged(id) => {
-                    self.adopt_pulled_name(&id);
-                    self.refresh_keeping_pane(&id);
+                return task.map(Message::Members);
+            }
+            Message::Recovery(message) => {
+                let Pane::Recovery(pane) = &mut self.pane else {
+                    return Task::none();
+                };
+                let (task, outcome) = pane.update(message);
+                match outcome {
+                    recovery::Outcome::Stay => {}
+                    recovery::Outcome::Close => self.show(Pane::Settings),
+                    recovery::Outcome::Changed => {
+                        self.refresh_servers();
+                        self.reload_vaults();
+                    }
                 }
-                server::Event::Notice { vault, message } => {
-                    let name = vault.and_then(|id| self.vault(&id).map(|v| v.entry.name.clone()));
-                    self.notice = Some(match name {
-                        Some(name) => format!("{name}: {message}"),
-                        None => message,
-                    });
+                return task.map(Message::Recovery);
+            }
+            Message::Ignore => {}
+            Message::PendingRecovers(vault, count) => {
+                if count > 0 && !matches!(&self.pane, Pane::Members(p) if p.vault == vault) {
+                    if let Some(v) = self.vault(&vault) {
+                        let people = if count == 1 { "member" } else { "members" };
+                        self.notice = Some(format!(
+                            "{}: {count} {people} with reset keys waiting for you. An admin \
+                             approved a reset of their keys: re-add or remove them in Members. \
+                             Until then this vault's keys can't change.",
+                            v.entry.name
+                        ));
+                    }
                 }
-                server::Event::VaultGone(id) => {
-                    let name = self
-                        .vault(&id)
-                        .map(|v| v.entry.name.clone())
-                        .unwrap_or_default();
-                    self.notice = Some(format!(
-                        "{name} was deleted on the server, or your access to it was removed. \
-                         Save a backup from its page if you need it, then remove it."
-                    ));
+            }
+            Message::RecoveryAdopted(result) => {
+                match result {
+                    Ok(notice) => {
+                        if notice.is_some() {
+                            self.notice = notice;
+                        }
+                    }
+                    Err(e) => self.notice = Some(e),
                 }
-            },
+                self.refresh_servers();
+                self.reload_vaults();
+            }
             Message::SignInServer => {
                 if let Some(registry) = self.registry.clone() {
                     let pane = ServerPane::sign_in(registry, self.events.clone(), self.keys());
@@ -1362,6 +1617,25 @@ impl App {
                         self.show(Pane::Settings);
                     }
                     server::Outcome::Close => self.show(Pane::Settings),
+                    server::Outcome::OpenRecovery(account, section) => {
+                        let (Some(registry), Some(server)) = (
+                            self.registry.clone(),
+                            self.servers.iter().find(|s| s.id() == account),
+                        ) else {
+                            return task.map(Message::Server);
+                        };
+                        let (pane, open) = RecoveryPane::open(
+                            registry,
+                            server.account.clone(),
+                            self.keys(),
+                            section,
+                        );
+                        self.show(Pane::Recovery(pane));
+                        return Task::batch([
+                            task.map(Message::Server),
+                            open.map(Message::Recovery),
+                        ]);
+                    }
                 }
                 return task.map(Message::Server);
             }
@@ -1775,18 +2049,24 @@ impl App {
                     0 => "Trash".to_owned(),
                     n => format!("Trash ({n})"),
                 };
-                list = list.push(
-                    row![
-                        space().width(22),
-                        button(text("Credentials").size(12))
+                let mut links = row![
+                    space().width(22),
+                    button(text("Credentials").size(12))
+                        .style(button::text)
+                        .on_press(Message::OpenCredentials(id.clone())),
+                    button(text(trash).size(12))
+                        .style(button::text)
+                        .on_press(Message::OpenTrash(id.clone())),
+                ]
+                .spacing(4);
+                if vault.is_server() {
+                    links = links.push(
+                        button(text("Members").size(12))
                             .style(button::text)
-                            .on_press(Message::OpenCredentials(id.clone())),
-                        button(text(trash).size(12))
-                            .style(button::text)
-                            .on_press(Message::OpenTrash(id.clone())),
-                    ]
-                    .spacing(4),
-                );
+                            .on_press(Message::OpenMembers(id.clone())),
+                    );
+                }
+                list = list.push(links);
             }
         } else {
             for (vault, hit) in &self.hits {
@@ -1919,7 +2199,7 @@ impl App {
             .on_press(open),
         ]
         .align_y(iced::Center);
-        if unlocked {
+        if unlocked && vault.can_edit() {
             header = header
                 .push(
                     button(text("+ Folder").size(12))
@@ -2043,7 +2323,12 @@ impl App {
                 vault,
                 row,
                 endpoints,
-            } => node_view(vault, row, endpoints),
+            } => node_view(
+                vault,
+                row,
+                endpoints,
+                self.vault(vault).is_none_or(Vault::can_edit),
+            ),
             Pane::Guests(picker) => picker.view().map(Message::Guests),
             Pane::Inspector(p) => p.view().map(Message::Inspector),
             Pane::Credentials(p) => p.view().map(Message::Credentials),
@@ -2051,6 +2336,8 @@ impl App {
             Pane::Move(p) => p.view().map(Message::Move),
             Pane::Vault(p) => p.view().map(Message::VaultPane),
             Pane::Server(p) => p.view().map(Message::Server),
+            Pane::Members(p) => p.view().map(Message::Members),
+            Pane::Recovery(p) => p.view().map(Message::Recovery),
             Pane::NewFolder { name, .. } => form(
                 "New Folder",
                 column![text_input("Name", name)
@@ -2265,10 +2552,12 @@ fn endpoint_info(core: &HaloCore, row: &NodeRow) -> HashMap<String, EndpointInfo
         .collect()
 }
 
+/// `can_edit`: false for a shared vault's Viewer, who sees details only.
 fn node_view<'a>(
     vault: &'a str,
     row: &'a NodeRow,
     info: &'a HashMap<String, EndpointInfo>,
+    can_edit: bool,
 ) -> Element<'a, Message> {
     let mut details = column![text(row.name.as_str()).size(26)].spacing(10);
     match row.kind {
@@ -2336,40 +2625,46 @@ fn node_view<'a>(
         }
     }
     let (vault_id, id) = (vault.to_owned(), row.id.clone());
-    details = details.push(space().height(12)).push(
-        row![
-            button("Edit…").on_press(Message::EditNode {
-                vault: vault_id.clone(),
-                id: id.clone(),
-            }),
-            button(if row.favorite {
-                "★ Favorite"
-            } else {
-                "☆ Favorite"
-            })
-            .style(button::secondary)
-            .on_press(Message::Favorite {
-                vault: vault_id.clone(),
-                id: id.clone(),
-                on: !row.favorite,
-            }),
-            button("Move…")
-                .style(button::secondary)
-                .on_press(Message::MoveNode {
-                    vault: vault_id.clone(),
-                    id: id.clone(),
-                }),
-            button("Move to Trash")
-                .style(button::danger)
-                .on_press(Message::Trash {
-                    vault: vault_id,
-                    id
-                }),
-        ]
-        .spacing(8)
-        .wrap()
-        .vertical_spacing(8),
-    );
+    let mut actions = row![
+        button(if can_edit { "Edit…" } else { "Details…" }).on_press(Message::EditNode {
+            vault: vault_id.clone(),
+            id: id.clone(),
+        }),
+        button(if row.favorite {
+            "★ Favorite"
+        } else {
+            "☆ Favorite"
+        })
+        .style(button::secondary)
+        .on_press(Message::Favorite {
+            vault: vault_id.clone(),
+            id: id.clone(),
+            on: !row.favorite,
+        }),
+    ]
+    .spacing(8);
+    if can_edit {
+        actions = actions
+            .push(
+                button("Move…")
+                    .style(button::secondary)
+                    .on_press(Message::MoveNode {
+                        vault: vault_id.clone(),
+                        id: id.clone(),
+                    }),
+            )
+            .push(
+                button("Move to Trash")
+                    .style(button::danger)
+                    .on_press(Message::Trash {
+                        vault: vault_id,
+                        id,
+                    }),
+            );
+    }
+    details = details
+        .push(space().height(12))
+        .push(actions.wrap().vertical_spacing(8));
     scrollable(details.max_width(560)).into()
 }
 

@@ -156,12 +156,25 @@ SwiftUI app uses, linked as a Rust library.
   resolution and scaling settings.
 - Tabs come back, disconnected, on the next launch. Ctrl+Page Up and Page Down switch
   tabs, Ctrl+Shift+W closes one, and reconnects retry when the network changes.
-- Sync through a Halo server: sign in (with a one-time code), set up or unlock the key
-  pair with the Halo passphrase or Recovery Key, and create server vaults. iCloud is
-  Apple-only.
+- Sync through a Halo server: sign in (with a one-time code, or setting up an
+  authenticator for a directory account), set up or unlock the key pair with the Halo
+  passphrase or Recovery Key, and create server vaults. The account page changes the
+  password and passphrase, makes a new Recovery Key and shows the account's activity.
+  iCloud is Apple-only.
+- Shared vaults: a vault's Members page lists who has it and how, compares
+  fingerprints (digits and QR codes), and lets Managers add, change and remove people
+  and directory group rules, share single credentials, switch admin recovery and
+  re-add members whose keys were reset. It also has the vault's history, the sign-ins
+  saved for you ("Save for me" on the connect prompt), and Leave. Viewers see the
+  library read-only.
+- Recovery: Recovery admins set up or replace the server's Recovery Key, share it with
+  other admins and approve or deny requests; someone who lost both their passphrase and
+  Recovery Key asks for recovery from the unlock screen, and their vaults come back
+  once an admin approves.
 
-With Settings › Remember Vault Keys on, vault keys are kept in the system keyring
-(Secret Service on Linux, Credential Manager on Windows).
+Settings › Remember Vault Keys, on by default, keeps vault keys in the system keyring
+(Secret Service on Linux, Credential Manager on Windows), so vaults unlock by
+themselves at launch. Turn it off to type the passphrase each time instead.
 
 Building it on Linux needs ALSA's headers (`libasound2-dev` on Debian and Ubuntu,
 `alsa-lib` on Arch) and a C++ compiler for OpenH264.
