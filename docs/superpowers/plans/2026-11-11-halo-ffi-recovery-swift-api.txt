@@ -260,3 +260,20 @@
 #   save of privateKey, attach recovered vaults by entryId).
 # - Members screen: recovery on/off with the fingerprint, "Waiting for you" (Re-add / Remove Instead), History,
 #   "Keys reset <date>" trust caption, the recoveryKeyChanged comparison sheet.
+
+App changes made (R4):
+# - All eight listener methods are implemented (ServerBridge). recovery_regrant_refused reaches the user as a vault
+#   notice, or in Server Account's Recovery section when the vault is not on this device.
+# - RecoveryRequestInfo gained `fingerprint: Option<String>` (after `vaults`, before `private_key`): the six-group
+#   display of the requested keys while they wait on this device, or of the account's keys once Approved; None on a
+#   device that did not make the request. The waiting screen shows it while the request is open.
+# - The app calls recoveryRequestStatus on recoveryRequestChanged(Approved) and again when the key pair just unlocked.
+#   Every read goes through one function so privateKey, which arrives once, is saved to the Keychain wherever it lands.
+#   If the save fails the user is sent to unlock with the new passphrase (unlockKeyPair returns and saves the key).
+# - The waiting screen polls every 30 s while open or approved, plus Check Again.
+# - Recovered vaults whose entryId is nil are not attached automatically; the vault picker offers them.
+# - trustNewRecoveryKey(fingerprint:) is called with exactly the fingerprint the Manager was shown and confirmed.
+# - readd follows pendingRecovers() on the same VaultMembers; approve is bound to the ids of the last recoveryRequests().
+# - A "The request was approved, but" error is kept as Rust words it and shown as a warning.
+# - setRecovery(on: false) refused with "<name>'s keys were reset. Re-add or remove <name> first." is shown as is and
+#   reloads the waiting list; the app tells it apart from the never-turned-on .invalid by that text.

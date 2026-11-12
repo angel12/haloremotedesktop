@@ -452,3 +452,19 @@ Plan R3 (client):
 - **Known limit:** the first sight of a recovery key pins it on a non-Manager device before verification finishes (and an off vault counts as consistent), so such a device may keep a stale pin, with spurious warnings and refused `key_reset` pin moves; a Manager's open repairs it.
 - **Known limit:** a Manager-signed `recover` in any vault moves the user's pin account-wide (§4.1 and §4.3 allow it).
 - **Known limit:** the server may omit `key_reset`, so `readd` then relies on the fingerprint comparison alone.
+
+Plan R4 (app):
+
+- **Entry points:** "I lost my passphrase and Recovery Key…" sits on the sign-in key pair step, Server Account holds Recovery, Account Activity, New Recovery Key and Set New Passphrase, and Members holds the vault's Recovery, "Waiting for you" and History.
+- **The requester's waiting screen shows the new key's fingerprint,** so the admin can compare it (§5.3); this added `fingerprint` to the FFI's `RecoveryRequestInfo`, taken from the pending keys while open and from the account's keys once approved.
+- **The waiting screen polls every 30 seconds** while the request is open or approved, plus Check Again, because a later re-grant raises no per-vault event.
+- **A failed Keychain save of the recovered private key sends the user to unlock with the new passphrase,** since the key cannot be fetched from Rust again and unlocking returns and saves it.
+- **Recovered vaults not on this device are not attached automatically;** after approval the existing vault picker lists them for the user to add, and vaults already on the device open by `entry_id`.
+- **A request that is open or approved at sign-in goes straight to the waiting screen,** from the fresh `ServerAccountInfo.recovery_request`.
+- **Vault notices cover all eight listener methods:** `recovery_regrant_refused` shows as a vault notice, or in Server Account's Recovery section when the vault is not on this device.
+- **Trust New Key asks first** (in the notice and in Members), shows the fingerprint, and passes exactly the fingerprint shown.
+- **Turning recovery off asks first** ("Admins won't be able to recover this vault. Keys will rotate."), and a refusal that names a member to re-add shows Rust's text and reloads "Waiting for you" instead of a generic message.
+- **A "The request was approved, but…" error is shown as a warning,** not a failure, and approve and deny act only on the request ids in the list the admin is looking at.
+- **Set New Passphrase proceeds without a biometric prompt when no Keychain item exists,** as the key pair is already unlocked in memory.
+- **History is ordered by `seq`** (newest first), not by the signer-claimed time.
+- **The recovery UI test needs a freshly started `test-halo-server`** and restores bea's passphrase at its end so `SharedVaultFlowTests` can still unlock her.
