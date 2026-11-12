@@ -402,6 +402,32 @@ pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
+/// Opens the database for `halo-server audit verify` without writing:
+/// read-only, so no migration runs and a restore marker stays for the
+/// server to record. Refuses a schema older than the audit log
+/// ([`StoreError::TooOld`]) or newer than this build
+/// ([`StoreError::TooNew`]).
+pub fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let supported = u32::try_from(MIGRATIONS.len()).unwrap_or(u32::MAX);
+    if found > supported {
+        return Err(StoreError::TooNew { found, supported });
+    }
+    if found < AUDIT_SINCE {
+        return Err(StoreError::TooOld {
+            found,
+            needed: AUDIT_SINCE,
+        });
+    }
+    Ok(conn)
+}
+
 /// Applies the migrations `conn` hasn't seen. Returns the resulting version.
 ///
 /// Each step runs in a write (`IMMEDIATE`) transaction that re-reads

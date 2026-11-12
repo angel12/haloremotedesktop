@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::admin;
 use crate::serve::{self, ServeError};
 use crate::store::audit::Verification;
-use crate::{backup, Config, DataDir, Db};
+use crate::{backup, Config, DataDir, Db, StoreError};
 
 /// Where data lives when neither `--data` nor `HALO_DATA` says otherwise.
 pub const DEFAULT_DATA_DIR: &str = "/data";
@@ -162,8 +162,15 @@ pub async fn run(invocation: Invocation) -> Result<(), ServeError> {
             );
         }
         Command::AuditVerify => {
-            let db = Db::open(&data.db_path())?;
-            match db.run(|conn| crate::store::audit::verify(conn)).await? {
+            // Read-only: verifying neither migrates nor records a restore.
+            let path = data.db_path();
+            let verified = tokio::task::spawn_blocking(move || {
+                let conn = crate::db::open_read_only(&path)?;
+                crate::store::audit::verify(&conn)
+            })
+            .await
+            .map_err(|e| StoreError::Worker(e.to_string()))??;
+            match verified {
                 Verification::Intact { events } => println!("audit log intact: {events} events"),
                 Verification::Empty => println!("audit log empty"),
                 Verification::Broken { seq } => {

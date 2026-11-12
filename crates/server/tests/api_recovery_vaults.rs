@@ -233,6 +233,16 @@ async fn recover_keys(
     seed: &RecoverySeed,
     user: &Account,
 ) -> (UserKeyPair, Blob) {
+    recover_keys_from(holder, seed, user, log_keys(&user.keys)).await
+}
+
+/// [`recover_keys`] for a user whose keys on the server are now `old`.
+async fn recover_keys_from(
+    holder: &Account,
+    seed: &RecoverySeed,
+    user: &Account,
+    old: PublicKeys,
+) -> (UserKeyPair, Blob) {
     let keys = new_keys();
     let public = keys.public();
     let resp = user
@@ -248,13 +258,7 @@ async fn recover_keys(
         .await;
     assert_eq!(resp.status(), 201, "{:?}", resp.text().await);
     let made: MyRecoveryRequest = resp.json().await.unwrap();
-    let st = statement(
-        seed,
-        made.id,
-        user.id(),
-        log_keys(&user.keys),
-        log_keys(&keys),
-    );
+    let st = statement(seed, made.id, user.id(), old, log_keys(&keys));
     let resp = holder
         .post(
             &format!("/recovery/requests/{}/approve", made.id),
@@ -1191,6 +1195,120 @@ async fn holders_recover_members_of_recoverable_vaults() {
     assert_eq!(
         ada.state(on).await.member(bob.id()).unwrap().keys,
         log_keys(&keys)
+    );
+    assert_chain(&server).await;
+}
+
+/// After two approvals (A to B, then B to C), a recoverable vault not
+/// re-granted in between still logs A, which the latest statement (B to C)
+/// doesn't reset: its Managers re-add the member there, not holders.
+#[tokio::test]
+async fn a_vault_left_behind_by_a_second_recovery_goes_to_its_managers() {
+    let server = TestServer::start().await;
+    let seed = RecoverySeed::generate();
+    let rex = first_holder(&server, "rex", &seed).await;
+    let ada = Account::new(&server, "ada").await;
+    let bob = Account::new(&server, "bob").await;
+    let (behind, kept) = (Uuid::new_v4(), Uuid::new_v4());
+    for v in [behind, kept] {
+        ada.create_vault(&server, v).await;
+        turn_on(&ada, v, &seed).await;
+        ada.append_ok(
+            v,
+            ada.add_body(v, &bob, Role::Editor, Scope::All),
+            Some(grant_keys(bob.id(), true, &[])),
+        )
+        .await;
+    }
+
+    // First recovery (A to B): holders re-grant only `kept`.
+    let (first, _) = recover_keys(&rex, &seed, &bob).await;
+    let entry = recovery_signed(&ada, &seed, kept, recover_body(bob.id(), &first)).await;
+    let resp = holder_recover(&rex, kept, &entry, fresh_grant(bob.id(), true, &[])).await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    assert_eq!(
+        ada.state(behind).await.member(bob.id()).unwrap().keys,
+        log_keys(&bob.keys)
+    );
+
+    // Second recovery (B to C).
+    let mut ada_stream = open_stream(&server, &ada.session).await;
+    let (second, _) = recover_keys_from(&rex, &seed, &bob, log_keys(&first)).await;
+    let heard = drain(&mut ada_stream).await;
+    assert!(heard.contains(&json(StreamEvent::PendingRecovers {
+        pending_recovers: behind
+    })));
+    assert!(!heard.contains(&json(StreamEvent::PendingRecovers {
+        pending_recovers: kept
+    })));
+
+    // Holders see only `kept`, whose log holds B.
+    let listed: Vec<PendingRecover> = rex.get("/recovery/pending").await.json().await.unwrap();
+    let vaults: Vec<Uuid> = listed.iter().map(|p| p.vault_id).collect();
+    assert_eq!(vaults, vec![kept]);
+    expect_error(
+        rex.get(&format!(
+            "/recovery/vaults/{behind}/material?user={}",
+            bob.id()
+        ))
+        .await,
+        404,
+        ErrorCode::NoPendingRecover,
+    )
+    .await;
+    let entry = recovery_signed(&ada, &seed, behind, recover_body(bob.id(), &second)).await;
+    expect_error(
+        holder_recover(&rex, behind, &entry, fresh_grant(bob.id(), true, &[])).await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    let mine: MyRecoveryRequest = bob.get("/me/recovery-request").await.json().await.unwrap();
+    let state_of = |v: Uuid| {
+        mine.vaults
+            .iter()
+            .find(|x| x.vault_id == v)
+            .map(|x| x.state)
+    };
+    assert_eq!(state_of(behind), Some(RequestVaultState::WaitingForManager));
+    assert_eq!(state_of(kept), Some(RequestVaultState::WaitingForHolder));
+
+    // Managers see `behind` (with the current keys), not `kept`.
+    let waiting: Vec<ManagerPendingRecover> = ada
+        .get(&format!("/vaults/{behind}/pending-recovers"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].user_id, bob.id());
+    assert_eq!(
+        waiting[0].new_public_x25519.as_bytes(),
+        second.public().x25519
+    );
+    assert_eq!(
+        waiting[0].new_public_ed25519.as_bytes(),
+        second.public().ed25519
+    );
+    let waiting: Vec<ManagerPendingRecover> = ada
+        .get(&format!("/vaults/{kept}/pending-recovers"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(waiting.is_empty(), "holders handle it");
+
+    // A Manager's re-add with the current keys works.
+    ada.append_ok(
+        behind,
+        recover_body(bob.id(), &second),
+        Some(fresh_grant(bob.id(), true, &[])),
+    )
+    .await;
+    assert!(!pending(&server, behind, bob.id()).await);
+    assert_eq!(
+        ada.state(behind).await.member(bob.id()).unwrap().keys,
+        log_keys(&second)
     );
     assert_chain(&server).await;
 }

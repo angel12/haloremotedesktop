@@ -122,7 +122,7 @@ A verified `recover` is the one legitimate key change. A device that verifies it
 
 ### 4.5 Turning recovery on
 
-- **New vaults:** `POST /vaults` carries the genesis, then `recovery_on` and the escrow, when the server has a recovery key whose pin the app holds or just made. Otherwise the vault starts without recovery.
+- **New vaults:** right after `POST /vaults` (which carries only the genesis), the app posts `recovery_on` and the escrow through `POST /vaults/{v}/log`, when the server has a recovery key whose pin the app holds or just made. This is best effort: if it fails, or there is no such key, the vault starts without recovery and a Manager's next open turns it on (below).
 - **Existing vaults, and vaults created before the server had a key:** when a Manager's app opens the vault, the server has a recovery key, and the replayed log has `recovery_ever_set` false, the app appends `recovery_on` with the escrow and shows a one-time notice: "*vault* is now recoverable by admins" with **Turn off**. A vault that ever had `recovery_off` is never turned on automatically.
 - **Switching:** Members ▸ Recovery for Managers. Every member sees "Recoverable by admins" or "Not recoverable".
 
@@ -468,3 +468,12 @@ Plan R4 (app):
 - **Set New Passphrase proceeds without a biometric prompt when no Keychain item exists,** as the key pair is already unlocked in memory.
 - **History is ordered by `seq`** (newest first), not by the signer-claimed time.
 - **The recovery UI test needs a freshly started `test-halo-server`** and restores bea's passphrase at its end so `SharedVaultFlowTests` can still unlock her.
+
+Final review:
+
+- **Vault creation turns recovery on in a second request:** `POST /vaults` carries only the genesis; the app then posts `recovery_on` and the escrow through `POST /vaults/{v}/log`, best effort (`crates/ffi/src/server_recovery_vault.rs`, `on_at_creation`), so a failure leaves the vault without recovery until a Manager's open turns it on (§4.5).
+- **Holders re-grant a member in a vault only when the latest `key_reset` resets the keys that vault's log holds:** its `old` must equal the user's keys in the replayed log. After two recoveries (A to B, then B to C), a vault not re-granted in between still logs A, so its pending recover goes to the vault's Managers: `GET /vaults/{v}/pending-recovers` lists it, `GET /recovery/pending` and the material leave it out, the request shows it as waiting for a Manager, and the stream tells its Managers. Before this, holders refused it forever and Managers never saw it.
+- **`halo-server audit verify` opens the database read-only:** it runs no migration and leaves a restore marker for the server to record; it refuses a database older than v7 ("run the server once to upgrade the database first") or newer than the build supports.
+- **Expiring requests takes a write lock only when one is due:** a read finds whether any open request is past its time first, so polling `GET /me/recovery-request` doesn't serialise on writes.
+- **Known limit:** a lying server can fabricate a recovery key on a device that has no recovery pin yet (first sight from `GET /recovery/key`, typically before admins set one up), and later forge `key_reset` statements with it, turning a blocking "Key changed" into a non-blocking "Keys reset" for users this device sees outside vaults (search, holder lists, group-grant fulfilment). The extra harm is bounded, because slice 4 already trusts the server for group membership and for first-sight keys.
+- **Known limit (parked first-sight recovery pin cases):** `pin_recovery_key_first` pins before verification succeeds; a vault with recovery off is treated as consistent with any key; and other `server_key` callers pin on first sight on a device with no pin. A Manager's open repairs a stale pin through `PinTo`.

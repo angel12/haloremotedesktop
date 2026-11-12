@@ -11,7 +11,7 @@
 //! seed is sealed for the current key.
 
 use halo_server_api::RequestState;
-use halo_vault_log::{LogEntry, PublicKeys};
+use halo_vault_log::{LogEntry, PublicKeys, SignedKeyReset};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
@@ -651,6 +651,19 @@ pub fn close_request(
     )? == 1)
 }
 
+/// Whether any open request is past its `expires_at` at `now`: a read
+/// that lets [`expire_requests`] callers skip a write transaction.
+pub fn any_expired(conn: &Connection, now: i64) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM recovery_requests WHERE state = 'open' AND expires_at <= ?1 LIMIT 1",
+            [now],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
 /// Marks every open request whose `expires_at` has come `expired`, and
 /// returns them as they were.
 pub fn expire_requests(conn: &Connection, now: i64) -> Result<Vec<RequestRow>, StoreError> {
@@ -917,6 +930,17 @@ pub fn logged_vaults(conn: &Connection, user: Uuid) -> Result<Vec<LoggedVault>, 
     Ok(out)
 }
 
+/// Whether a signed `key_reset` resets the keys a vault's log holds for its
+/// user: it decodes and its `old` keys are `log_keys`. Holders re-grant a
+/// member only then; after a second recovery, a vault not re-granted in
+/// between still logs keys older than the latest statement's `old`, so its
+/// Managers re-add them there. The signature was checked at approval.
+pub fn statement_resets(statement: Option<&[u8]>, log_keys: &PublicKeys) -> bool {
+    statement
+        .and_then(|bytes| SignedKeyReset::from_bytes(bytes).ok())
+        .is_some_and(|signed| signed.statement.old == *log_keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,11 +1081,14 @@ mod tests {
         assert_eq!(latest_request(&conn, ada).unwrap().unwrap().id, second.id);
 
         // Only requests whose time has come expire.
+        assert!(!any_expired(&conn, 102 + REQUEST_TTL_SECS - 1).unwrap());
         assert!(expire_requests(&conn, 102 + REQUEST_TTL_SECS - 1)
             .unwrap()
             .is_empty());
+        assert!(any_expired(&conn, 102 + REQUEST_TTL_SECS).unwrap());
         let expired = expire_requests(&conn, 102 + REQUEST_TTL_SECS).unwrap();
         assert_eq!(expired.len(), 1);
+        assert!(!any_expired(&conn, 102 + REQUEST_TTL_SECS).unwrap());
         assert_eq!(expired[0].id, other.id);
         assert_eq!(
             get_request(&conn, other.id).unwrap().unwrap().state,

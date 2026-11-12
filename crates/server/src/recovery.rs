@@ -81,11 +81,16 @@ pub fn sweep_expired(conn: &Connection, now: i64) -> Result<usize, StoreError> {
 /// [`sweep_expired`] in a transaction of its own; when it expired any,
 /// tells the holders the new open count. Used before the request paths
 /// (with the `now` they then use, so they meet no open request past its
-/// time) and by the nightly job.
+/// time) and by the nightly job. A read finds whether any request is due
+/// first, so the common case (the app polling its request) takes no write
+/// lock.
 pub async fn sweep_and_announce(state: &AppState, now: i64) -> Result<usize, StoreError> {
     let (swept, notice) = state
         .db()
         .run(move |conn| -> Result<_, StoreError> {
+            if !recovery_store::any_expired(conn, now)? {
+                return Ok((0, None));
+            }
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let swept = sweep_expired(&tx, now)?;
             let notice = if swept > 0 {
@@ -141,8 +146,10 @@ pub fn request_vaults(
     let mut out = Vec::new();
     for vault in recovery_store::logged_vaults(conn, request.user_id)? {
         let state = if pending.contains(&vault.vault_id) {
-            // Holders act only on an approval with a signed key_reset.
-            if vault.recoverable && request.statement.is_some() {
+            // Holders act only on an approval with a signed key_reset of
+            // the keys this vault's log holds.
+            let statement = request.statement.as_deref();
+            if vault.recoverable && recovery_store::statement_resets(statement, &vault.keys) {
                 RequestVaultState::WaitingForHolder
             } else {
                 RequestVaultState::WaitingForManager
@@ -338,8 +345,11 @@ pub fn approve(
     let mut vaults = Vec::new();
     for vault in recovery_store::logged_vaults(conn, user)? {
         recovery_store::insert_pending_recover(conn, vault.vault_id, user, request.id, now)?;
-        // Holders act only with a signed key_reset; otherwise a Manager does.
-        let tell = if vault.recoverable && statement.is_some() {
+        // Holders act only with a signed key_reset of the keys this vault's
+        // log holds (a vault not re-granted since an earlier recovery logs
+        // older ones); otherwise a Manager does.
+        let tell = if vault.recoverable && recovery_store::statement_resets(statement, &vault.keys)
+        {
             confirmed.clone()
         } else {
             store::list_members(conn, vault.vault_id)?

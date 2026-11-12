@@ -387,30 +387,47 @@ impl PendingNotice {
 }
 
 /// Whether holders can complete `user`'s pending recover in a vault with
-/// `recovery`: the vault is recoverable and the approval came with a signed
-/// `key_reset` (a web admin's approval has none, so a Manager re-adds them).
+/// `recovery` whose log holds `log_keys` for them: the vault is
+/// recoverable, the approval came with a signed `key_reset` (a web admin's
+/// approval has none, so a Manager re-adds them), and that statement resets
+/// exactly `log_keys` ([`recovery_store::statement_resets`]). After a
+/// second recovery, a vault not re-granted in between still logs the keys
+/// before the first, so a Manager re-adds them there.
 pub(super) fn holders_can_act(
     conn: &Connection,
     recovery: VaultRecovery,
     user: Uuid,
+    log_keys: Option<&PublicKeys>,
 ) -> Result<bool, StoreError> {
-    Ok(recovery == VaultRecovery::On && store::key_reset_statement(conn, user)?.is_some())
+    let Some(log_keys) = log_keys else {
+        return Ok(false);
+    };
+    if recovery != VaultRecovery::On {
+        return Ok(false);
+    }
+    let statement = store::key_reset_statement(conn, user)?;
+    Ok(recovery_store::statement_resets(
+        statement.as_deref(),
+        log_keys,
+    ))
 }
 
 /// Whether holders can act on any of the vault's pending recovers once its
-/// recovery is `recovery`.
+/// recovery is `recovery`, by the keys `state` (the vault's replayed log)
+/// holds for each.
 fn holders_can_act_in(
     conn: &Connection,
-    vault_id: Uuid,
+    state: &LogState,
     recovery: VaultRecovery,
 ) -> Result<Option<bool>, StoreError> {
-    let rows = recovery_store::pending_recovers_in(conn, vault_id)?;
+    let rows = recovery_store::pending_recovers_in(conn, state.vault_id)?;
     if rows.is_empty() {
         return Ok(None);
     }
     let mut any = false;
     for row in rows {
-        any |= holders_can_act(conn, recovery, row.user_id)?;
+        let keys = state.member(row.user_id).map(|m| m.keys);
+        any |= holders_can_act(conn, recovery, row.user_id, keys.as_ref())?;
     }
     Ok(Some(any))
 }
@@ -565,6 +582,14 @@ fn append_entry(
         EntryBody::Change { user, .. } => state.member(*user).cloned(),
         _ => None,
     };
+    // The keys the log held for a removed or recovered member before this
+    // entry, for whether holders could act on their pending recover.
+    let keys_before = match entry.body() {
+        EntryBody::Remove { user } | EntryBody::Recover { user, .. } => {
+            state.member(*user).map(|m| m.keys)
+        }
+        _ => None,
+    };
     apply_entry(tx, &mut state, entry)?;
     if escrow.is_some() && !matches!(entry.body(), EntryBody::RecoveryOn { .. }) {
         return Err(Failure::new(
@@ -651,7 +676,8 @@ fn append_entry(
             store::delete_overlays(tx, vault_id, *user)?;
             store::set_rotation_due(tx, vault_id, now)?;
             if recovery_store::delete_pending_recover(tx, vault_id, *user)? {
-                pending = Some((holders_can_act(tx, vault.recovery, *user)?, Some(*user)));
+                let holders = holders_can_act(tx, vault.recovery, *user, keys_before.as_ref())?;
+                pending = Some((holders, Some(*user)));
             }
             gone = Some(*user);
         }
@@ -671,7 +697,7 @@ fn append_entry(
             recovery_store::put_escrow(tx, vault_id, &escrow)?;
             store::set_vault_recovery(tx, vault_id, VaultRecovery::On)?;
             if vault.recovery != VaultRecovery::On {
-                pending = holders_can_act_in(tx, vault_id, VaultRecovery::On)?
+                pending = holders_can_act_in(tx, &state, VaultRecovery::On)?
                     .map(|holders| (holders, None));
             }
         }
@@ -682,7 +708,7 @@ fn append_entry(
             store::set_rotation_due(tx, vault_id, now)?;
             // Holders who could act until now hear that they can't.
             pending =
-                holders_can_act_in(tx, vault_id, vault.recovery)?.map(|holders| (holders, None));
+                holders_can_act_in(tx, &state, vault.recovery)?.map(|holders| (holders, None));
         }
         EntryBody::Recover { user, keys } => {
             recovery_store::get_pending_recover(tx, vault_id, *user)?.ok_or_else(no_recovery)?;
@@ -693,8 +719,10 @@ fn append_entry(
             if !approved {
                 return Err(no_recovery());
             }
-            // Holders act only on an approval with a signed key_reset.
-            if entry.signer() == RECOVERY_SIGNER && !holders_can_act(tx, vault.recovery, *user)? {
+            // Holders act only on an approval with a signed key_reset of
+            // the keys this log holds.
+            let holders = holders_can_act(tx, vault.recovery, *user, keys_before.as_ref())?;
+            if entry.signer() == RECOVERY_SIGNER && !holders {
                 return Err(no_recovery());
             }
             if store::grant_for(tx, vault_id, *user)?.is_none() {
@@ -742,7 +770,7 @@ fn append_entry(
             store::replace_grant_keys(tx, vault_id, &new)?;
             recovery_store::delete_pending_recover(tx, vault_id, *user)?;
             store::set_rotation_due(tx, vault_id, now)?;
-            pending = Some((holders_can_act(tx, vault.recovery, *user)?, Some(*user)));
+            pending = Some((holders, Some(*user)));
         }
     }
     let pending = pending

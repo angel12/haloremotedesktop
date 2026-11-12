@@ -402,3 +402,60 @@ async fn cli_audit_verify_reports_empty_intact_and_broken() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn cli_audit_verify_writes_nothing_and_refuses_an_old_database() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), "");
+    let data = DataDir(dir.path().to_path_buf());
+    let verify = || {
+        cli::run(Invocation {
+            command: Command::AuditVerify,
+            data_dir: data.clone(),
+        })
+    };
+    // A current database with a restore marker the server hasn't recorded.
+    drop(serve::open_state(&data).unwrap());
+    let db_path = data.db_path();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO server_settings (key, value) VALUES ('restored_from', 'b.db')",
+        [],
+    )
+    .unwrap();
+    let version = |conn: &rusqlite::Connection| -> u32 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    };
+    let before = version(&conn);
+    let audit_rows = |conn: &rusqlite::Connection| -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0))
+            .unwrap()
+    };
+    let rows_before = audit_rows(&conn);
+    drop(conn);
+    verify().await.unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    assert_eq!(version(&conn), before);
+    assert_eq!(audit_rows(&conn), rows_before);
+    let marker: Option<String> = conn
+        .query_row(
+            "SELECT value FROM server_settings WHERE key = 'restored_from'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(marker.as_deref(), Some("b.db"));
+
+    // A database from before the audit log is refused, not upgraded.
+    conn.pragma_update(None, "user_version", 6).unwrap();
+    drop(conn);
+    let err = verify().await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("run the server once to upgrade the database first"),
+        "{err}"
+    );
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    assert_eq!(version(&conn), 6);
+}

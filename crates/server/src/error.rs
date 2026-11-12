@@ -9,6 +9,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("database schema v{found} is newer than this server supports (v{supported})")]
     TooNew { found: u32, supported: u32 },
+    #[error("database schema v{found} has no audit log yet (it starts at v{needed}); run the server once to upgrade the database first")]
+    TooOld { found: u32, needed: u32 },
     #[error("migration to v{version} failed: {source}")]
     Migration {
         version: u32,

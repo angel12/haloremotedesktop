@@ -739,7 +739,12 @@ pub async fn requests(
                 let device_name = Some(requests::request_device_label(conn, &request)?);
                 let old = store::stored_public_keys(conn, request.user_id)?;
                 let vaults = recovery_store::logged_vaults(conn, request.user_id)?;
-                let recoverable = vaults.iter().filter(|v| v.recoverable).count();
+                // An approval's statement resets `old`: a vault whose log
+                // still holds older keys goes to its Managers.
+                let recoverable = vaults
+                    .iter()
+                    .filter(|v| v.recoverable && Some(v.keys) == old)
+                    .count();
                 let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
                 out.push(OpenRequest {
                     id: request.id,
@@ -959,7 +964,9 @@ fn scope_summary(scope: &Scope) -> ScopeSummary {
 }
 
 /// `GET /recovery/pending` (holder): the pending recovers of recoverable
-/// vaults, oldest first, with the member's role and scope from the log.
+/// vaults whose signed `key_reset` resets the keys the vault's log holds
+/// for the member, oldest first, with the member's role and scope from the
+/// log.
 pub async fn pending(
     State(state): State<AppState>,
     auth: Authed,
@@ -978,6 +985,11 @@ pub async fn pending(
                 let Some(member) = log.member(row.user_id) else {
                     continue;
                 };
+                // A statement of other keys than this log's: Managers re-add.
+                let statement = store::key_reset_statement(&tx, row.user_id)?;
+                if !recovery_store::statement_resets(statement.as_deref(), &member.keys) {
+                    continue;
+                }
                 out.push(PendingRecover {
                     vault_id: row.vault_id,
                     user_id: row.user_id,
@@ -1005,8 +1017,8 @@ pub struct MaterialQuery {
 /// member takes — the log, the escrow, the user's new public keys and the
 /// signed `key_reset`, and for a Selected member the live credential
 /// records their scope names. Only while the vault is recoverable and the
-/// member's pending recover (approved with a statement) exists; 404
-/// `no_pending_recover` otherwise.
+/// member's pending recover (approved with a statement of the keys the
+/// vault's log holds for them) exists; 404 `no_pending_recover` otherwise.
 pub async fn material(
     State(state): State<AppState>,
     auth: Authed,
@@ -1036,6 +1048,9 @@ pub async fn material(
             let escrow = recovery_store::get_escrow(&tx, id)?.ok_or_else(no_pending_recover)?;
             let log = replay_stored(&tx, id)?.ok_or_else(no_pending_recover)?;
             let member = log.member(user).ok_or_else(no_pending_recover)?;
+            if !recovery_store::statement_resets(Some(&key_reset), &member.keys) {
+                return Err(no_pending_recover());
+            }
             let credentials = match &member.scope {
                 Scope::Selected(ids) => store::credential_records(&tx, id, ids)?,
                 Scope::All | Scope::None => Vec::new(),
@@ -1110,7 +1125,8 @@ pub async fn put_escrow(
 /// Manager to re-add them after an approved reset, with their new keys, the
 /// signed `key_reset` (none after a web admin's approval) and who approved
 /// it when. Leaves out those holders handle (a recoverable vault and a signed
-/// `key_reset`) and those whose keys an admin reset since. 404 for a
+/// `key_reset` of the keys its log holds for them) and those whose keys an
+/// admin reset since. 404 for a
 /// non-member, 403 below Manager.
 pub async fn manager_pending(
     State(state): State<AppState>,
@@ -1127,11 +1143,16 @@ pub async fn manager_pending(
                 return Err(forbidden("only a manager sees who waits to be re-added"));
             }
             let vault = store::get_vault(&tx, id)?.ok_or_else(no_vault)?;
+            let log = replay_stored(&tx, id)?;
             let mut out = Vec::new();
             for row in recovery_store::pending_recovers_in(&tx, id)? {
                 // Those holders handle, and those whose keys an admin reset
                 // since (nothing to re-add them with), are left out.
-                if holders_can_act(&tx, vault.recovery, row.user_id)?
+                let keys = log
+                    .as_ref()
+                    .and_then(|log| log.member(row.user_id))
+                    .map(|m| m.keys);
+                if holders_can_act(&tx, vault.recovery, row.user_id, keys.as_ref())?
                     || store::keys_reset_at(&tx, row.user_id)?.is_some()
                 {
                     continue;

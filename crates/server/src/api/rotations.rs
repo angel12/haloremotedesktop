@@ -18,7 +18,7 @@ use axum::Json;
 use halo_server_api as api;
 use halo_server_api::{ApiError, ErrorCode, MAX_BATCH_RECORDS, RTYPE_OVERLAY};
 use halo_vault_log as vlog;
-use halo_vault_log::{EntryBody, LogEntry};
+use halo_vault_log::{EntryBody, LogEntry, PublicKeys};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
@@ -187,7 +187,9 @@ pub async fn start(
             Ok(())
         })
         .await;
-    // A lazy abandonment sticks even when the start is refused.
+    // A refused start rolls its transaction back, a lazy abandonment with
+    // it, so only a started rotation has written audit rows; poking the
+    // tailer after a refusal finds nothing new.
     state.audit_written();
     started?;
     Ok((
@@ -264,7 +266,10 @@ pub async fn stage(
             Ok(())
         })
         .await;
-    // A lazy abandonment may have been audited even when staging is refused.
+    // A refused stage rolls its transaction back, a lazy abandonment with
+    // it, except when the rotation itself was found abandoned (that commits
+    // before refusing with `no_rotation`), so audit rows may be new either
+    // way.
     state.audit_written();
     staged?;
     Ok(StatusCode::NO_CONTENT)
@@ -430,6 +435,13 @@ fn commit_rotation(
         .collect();
     let departed = departed_members(conn, &state)?;
     before.extend(&departed);
+    // The keys the log held for each member before the rotation, for
+    // whether holders could act on a pending recover that ends.
+    let keys_before: Vec<(Uuid, PublicKeys)> = state
+        .members
+        .iter()
+        .map(|(user, member)| (*user, member.keys))
+        .collect();
     for entry in &entries {
         if entry.signer() != caller {
             return Err(forbidden("entries must be signed by you"));
@@ -498,7 +510,11 @@ fn commit_rotation(
     for user in &departed {
         store::delete_overlays(conn, vault_id, *user)?;
         if recovery_store::delete_pending_recover(conn, vault_id, *user)? {
-            let holders = holders_can_act(conn, vault.recovery, *user)?;
+            let keys = keys_before
+                .iter()
+                .find(|(u, _)| u == user)
+                .map(|(_, keys)| keys);
+            let holders = holders_can_act(conn, vault.recovery, *user, keys)?;
             ended_recovers = Some(ended_recovers.unwrap_or(false) || holders);
         }
         // A Manager removing a member with live access sticks (like `/log`);
