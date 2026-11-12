@@ -120,6 +120,9 @@ final class VaultStore: Identifiable {
     private(set) var changedRecoveryKey: String?
     /// Members an admin's approval reset who wait for a Manager's re-add (`pendingRecovers()`).
     private(set) var pendingRecoverCount = 0
+    /// Bumped by each `pendingRecoversChanged` for this vault, so an open Members sheet reads
+    /// its "Waiting for you" list again.
+    private(set) var pendingRecoversNotices = 0
     /// Refused background re-grants (`recoveryRegrantRefused`), oldest first, until dismissed.
     private(set) var regrantRefusals: [String] = []
 
@@ -314,6 +317,9 @@ final class VaultStore: Identifiable {
 
     /// `pendingRecovers()` was read again (`pendingRecoversChanged`, a Manager's open).
     func pendingRecovers(count: Int) { pendingRecoverCount = max(0, count) }
+
+    /// `pendingRecoversChanged` fired for this vault.
+    func notePendingRecoversChanged() { pendingRecoversNotices &+= 1 }
 
     /// `recoveryRegrantRefused` for this vault: a holder pass signed nothing for a member.
     func regrantRefused(message: String) {

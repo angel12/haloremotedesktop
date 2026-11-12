@@ -9,13 +9,15 @@ struct MembersSheet: View {
     let server: ServerStore
     @State private var model: MembersModel?
     @State private var groups: DirectoryGroupsModel?
+    @State private var recovery: VaultRecoveryModel?
     @State private var loadError: String?
 
     var body: some View {
         NavigationStack {
             Group {
-                if let model, let groups {
-                    MembersContent(vault: vault, model: model, groups: groups, dismissSheet: { dismiss() })
+                if let model, let groups, let recovery {
+                    MembersContent(vault: vault, model: model, groups: groups, recovery: recovery,
+                                   dismissSheet: { dismiss() })
                 } else if let loadError {
                     ContentUnavailableView("Members unavailable", systemImage: "person.2.slash",
                                            description: Text(loadError))
@@ -38,20 +40,45 @@ struct MembersSheet: View {
             do {
                 let members = try await server.vaultMembers(entryId: vault.id)
                 let created = MembersModel(members: members)
-                created.onError = { error in vault.noteOpenError(error) }
                 let createdGroups = DirectoryGroupsModel(members: members, host: server.host,
                                                          isManager: { [weak created] in created?.isManager ?? false })
                 createdGroups.onError = { error in vault.noteOpenError(error) }
+                let createdRecovery = Self.recoveryModel(members: members, vault: vault, membersModel: created)
+                created.onError = { [weak createdRecovery] error in
+                    vault.noteOpenError(error)
+                    // "Re-add or remove <name> first": bring the Waiting for you prompt up to date.
+                    if VaultRecoveryModel.isWaitingForReadd(error) {
+                        Task { await createdRecovery?.reloadPending() }
+                    }
+                }
                 model = created
                 groups = createdGroups
+                recovery = createdRecovery
                 async let loadMembers: Void = created.reload()
                 async let loadGroups: Void = createdGroups.reload()
-                _ = await (loadMembers, loadGroups)
+                // pendingRecovers is for Managers: wait for the role.
+                await loadMembers
+                await createdRecovery.reload()
+                await loadGroups
             } catch {
                 vault.noteOpenError(error)
                 loadError = presentableMessage(error)
             }
         }
+    }
+
+    /// Recovery and "Waiting for you", on the same `VaultMembers` as the list, reporting to the vault.
+    private static func recoveryModel(members: any VaultMembersProtocol, vault: VaultStore,
+                                      membersModel: MembersModel) -> VaultRecoveryModel {
+        let recovery = VaultRecoveryModel(members: members,
+                                          isManager: { [weak membersModel] in membersModel?.isManager ?? false },
+                                          changedKey: { vault.changedRecoveryKey })
+        recovery.onError = { error in vault.noteOpenError(error) }
+        recovery.onRecoveryChanged = { on in if !on { vault.recoveryTurnedOff() } }
+        recovery.onKeyTrusted = { vault.recoveryKeyTrusted() }
+        recovery.onPendingCount = { count in vault.pendingRecovers(count: count) }
+        recovery.onMembersChanged = { [weak membersModel] in await membersModel?.reload() }
+        return recovery
     }
 }
 
@@ -59,7 +86,10 @@ private struct MembersContent: View {
     let vault: VaultStore
     let model: MembersModel
     let groups: DirectoryGroupsModel
+    let recovery: VaultRecoveryModel
     let dismissSheet: () -> Void
+    @State private var removingInstead: PendingRecoverInfo?
+    @State private var trustingKey: String?
     @State private var adding = false
     @State private var addingGroupRule = false
     @State private var removingRule: GroupRuleInfo?
@@ -75,6 +105,20 @@ private struct MembersContent: View {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("membersError")
+            }
+            if recovery.showsWaiting {
+                Section {
+                    ForEach(recovery.waiting, id: \.userId) { info in
+                        WaitingForReaddRow(info: info, working: recovery.working,
+                                           readd: { Task { await recovery.readd(info) } },
+                                           notNow: { recovery.notNow(info) },
+                                           removeInstead: { removingInstead = info })
+                    }
+                } header: {
+                    Text("Waiting for you").accessibilityIdentifier("members.waiting")
+                } footer: {
+                    Text("An administrator reset these members' keys. Compare the fingerprint with them before you re-add them.")
+                }
             }
             Section {
                 if !model.loaded {
@@ -115,6 +159,15 @@ private struct MembersContent: View {
                     Text("Directory groups").accessibilityIdentifier("members.groups")
                 }
             }
+            RecoverySection(recovery: recovery, trust: { trustingKey = $0 })
+            Section {
+                NavigationLink {
+                    HistoryView(members: model.members)
+                } label: {
+                    Label("History", systemImage: "clock.arrow.circlepath")
+                }
+                .accessibilityIdentifier("vaultHistory")
+            }
             Section {
                 if savedSignIns.isEmpty {
                     Text("None. A sign-in saved for one computer appears here.")
@@ -143,6 +196,9 @@ private struct MembersContent: View {
         }
         .disabled(model.working && !model.loaded)
         .onAppear(perform: loadSavedSignIns)
+        .onChange(of: vault.pendingRecoversNotices) {
+            Task { await recovery.pendingRecoversChanged() }
+        }
         .sheet(isPresented: $adding) { AddMemberSheet(model: model) }
         .sheet(isPresented: $addingGroupRule) { AddGroupRuleSheet(model: model, groups: groups) }
         .sheet(item: $editing) { EditMemberSheet(model: model, member: $0) }
@@ -171,6 +227,41 @@ private struct MembersContent: View {
         } message: { rule in
             Text(GroupRulePresentation.removeMessage(rule))
         }
+        .confirmationDialog("Turn off recovery for \(vault.name)?", isPresented: Binding(
+            get: { recovery.confirmingTurnOff }, set: { recovery.confirmingTurnOff = $0 }),
+                            titleVisibility: .visible) {
+            Button("Turn Off", role: .destructive) {
+                Task { await recovery.confirmTurnOff() }
+            }
+            .accessibilityIdentifier("confirmTurnOffRecovery")
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(VaultRecoveryModel.turnOffMessage)
+        }
+        .confirmationDialog("Trust the server's new recovery key?", isPresented: Binding(
+            get: { trustingKey != nil }, set: { if !$0 { trustingKey = nil } }),
+                            titleVisibility: .visible, presenting: trustingKey) { fingerprint in
+            Button("Trust New Key") {
+                // Exactly the fingerprint shown, never one fetched again.
+                Task { await recovery.trustNewKey(fingerprint: fingerprint) }
+            }
+            .accessibilityIdentifier("confirmTrustRecoveryKey")
+            Button("Cancel", role: .cancel) {}
+        } message: { fingerprint in
+            Text("Only if a Recovery admin confirmed this fingerprint with you: \(fingerprint)")
+        }
+        .confirmationDialog(
+            "Remove \(removingInstead?.username ?? "") instead?", isPresented: Binding(
+                get: { removingInstead != nil }, set: { if !$0 { removingInstead = nil } }),
+            presenting: removingInstead
+        ) { info in
+            Button("Remove \(info.username)", role: .destructive) {
+                Task { await recovery.removeInstead(info) }
+            }
+            .accessibilityIdentifier("removeInsteadConfirm")
+        } message: { info in
+            Text("\(info.username) loses access instead of being re-added. Halo then rotates the vault's keys.")
+        }
         .confirmationDialog("Leave \(vault.name)?", isPresented: $leaving) {
             Button("Leave Vault", role: .destructive) {
                 Task {
@@ -198,6 +289,92 @@ private struct MembersContent: View {
             model.error = presentableMessage(error)
         }
         loadSavedSignIns()
+    }
+}
+
+/// The Recovery section, for every member: whether admins can recover the vault and with
+/// which key; Managers switch it and trust a changed server key.
+private struct RecoverySection: View {
+    let recovery: VaultRecoveryModel
+    let trust: (String) -> Void
+
+    var body: some View {
+        Section {
+            if let error = recovery.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+                    .accessibilityIdentifier("recoveryError")
+            }
+            if recovery.showsToggle {
+                Toggle(isOn: Binding(get: { recovery.isOn },
+                                     set: { on in Task { await recovery.toggle(to: on) } })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Admin recovery")
+                        Text(recovery.statusText).font(.caption).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("vaultRecoveryState")
+                    }
+                }
+                .disabled(!recovery.loaded || recovery.working)
+                .accessibilityIdentifier("vaultRecoveryToggle")
+            } else {
+                Text(recovery.loaded ? recovery.statusText : "Checking…")
+                    .accessibilityIdentifier("vaultRecoveryState")
+            }
+            if let fingerprint = recovery.fingerprint {
+                LabeledContent("Recovery key") {
+                    Text(fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                }
+                .accessibilityIdentifier("vaultRecoveryFingerprint")
+            }
+            if let changed = recovery.changedKey {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("The server's recovery key changed", systemImage: "key.slash")
+                        .foregroundStyle(.orange)
+                    Text("Compare this fingerprint with a Recovery admin before you trust it:")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(changed).font(.caption.monospaced()).textSelection(.enabled)
+                        .accessibilityIdentifier("changedRecoveryKey")
+                    Button("Trust New Key") { trust(changed) }
+                        .buttonStyle(.borderless)
+                        .disabled(recovery.working)
+                        .accessibilityIdentifier("trustRecoveryKey")
+                }
+            }
+        } header: {
+            Text("Recovery").accessibilityIdentifier("members.recovery")
+        }
+    }
+}
+
+/// "bob (keys reset)" in Waiting for you, with the new keys' fingerprint kept on screen until
+/// the re-add returns.
+private struct WaitingForReaddRow: View {
+    let info: PendingRecoverInfo
+    let working: Bool
+    let readd: () -> Void
+    let notNow: () -> Void
+    let removeInstead: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(VaultRecoveryModel.rowTitle(info))
+            Text("New key: \(info.fingerprint)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            Text(VaultRecoveryModel.approvedLine(info)).font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Re-add", action: readd)
+                    .accessibilityIdentifier("readd-\(info.username)")
+                Button("Not now", action: notNow)
+                    .accessibilityIdentifier("readdLater-\(info.username)")
+                Spacer()
+                Button("Remove Instead…", role: .destructive, action: removeInstead)
+                    .accessibilityIdentifier("removeInstead-\(info.username)")
+            }
+            .buttonStyle(.borderless)
+            .disabled(working)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("waiting-\(info.username)")
     }
 }
 

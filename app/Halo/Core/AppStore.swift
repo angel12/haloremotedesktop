@@ -1181,6 +1181,7 @@ final class AppStore {
         }
         server.onPendingRecoversChanged = { [weak self, weak server] entry in
             guard let self, let server, let vault = self.vault(entry) else { return }
+            vault.notePendingRecoversChanged()
             Task { await Self.refreshPendingRecovers(of: vault, on: server) }
         }
         server.onRegrantRefused = { [weak self, weak server] vaultId, message in
