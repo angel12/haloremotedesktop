@@ -119,6 +119,7 @@ pub(crate) fn settle_restored_server_state(
                 META_SERVER_CHECKPOINT,
                 META_SERVER_COVERAGE,
                 META_SERVER_MOVE,
+                crate::server_recovery_vault::META_RECOVERY_NOTICE,
                 META_ICLOUD_COPY,
             ] {
                 staged.meta_remove(key)?;

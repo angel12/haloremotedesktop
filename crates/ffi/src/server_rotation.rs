@@ -106,8 +106,8 @@ use halo_core_vault::{
     seal_vault_key, VaultKey, CAK_DERIVED_KEY_ID,
 };
 use halo_server_api::{
-    Blob, CommitRotationRequest, ErrorCode, GrantKeys, SealedCk, StageRequest, StagedRecord,
-    StartRotationRequest, MAX_BATCH_RECORDS,
+    Blob, CommitRotationRequest, ErrorCode, Escrow, GrantKeys, SealedCk, StageRequest,
+    StagedRecord, StartRotationRequest, MAX_BATCH_RECORDS,
 };
 use halo_sync_http::{version_to_seq, VaultEvent};
 use halo_vault_log::{
@@ -505,8 +505,10 @@ impl Exposure {
     }
 }
 
-/// True when the verified `log` removed a member or narrowed a scope after its
-/// last `rotate` (or genesis): the rotation that answers it hasn't happened,
+/// True when the verified `log` removed a member, narrowed a scope, gave a
+/// member new keys (`recover`: the lost ones may be in other hands) or turned
+/// recovery off (a holder may have kept the escrowed keys) after its last
+/// `rotate` (or genesis): the rotation that answers it hasn't happened,
 /// whatever the server's `rotation_due` says. A log that doesn't replay is
 /// left to the checks that refuse it.
 pub(crate) fn log_rotation_due(vault: Uuid, log: &[LogEntry]) -> bool {
@@ -523,7 +525,9 @@ pub(crate) fn log_rotation_due(vault: Uuid, log: &[LogEntry]) -> bool {
     };
     for entry in &log[epoch + 1..] {
         match entry.body() {
-            EntryBody::Remove { .. } => return true,
+            EntryBody::Remove { .. } | EntryBody::Recover { .. } | EntryBody::RecoveryOff => {
+                return true
+            }
             EntryBody::Change { user, scope, .. }
                 if state
                     .member(*user)
@@ -633,6 +637,9 @@ struct Plan {
     /// (pushed by another member meanwhile) gets one too.
     taint: Taint,
     grants: Vec<GrantKeys>,
+    /// The new keys sealed to the recovery key the log names, while recovery
+    /// is on (the server refuses the commit without, and with one otherwise).
+    escrow: Option<Escrow>,
 }
 
 fn log_failed(e: LogError) -> HaloError {
@@ -841,6 +848,17 @@ impl VaultMembers {
         after.apply(&rotate).map_err(log_failed)?;
         entries.push(rotate);
 
+        // A recoverable vault's escrow moves to the new keys in the commit,
+        // sealed to the key the log names (spec 2026-11-11 §4.4).
+        let escrow = after
+            .recovery
+            .map(|to| {
+                crate::server_recovery_vault::escrow_of(
+                    vault, &to, key_id, &new_vk, cak_id, &new_cak,
+                )
+            })
+            .transpose()?;
+
         // A fresh grant for each remaining member.
         let mut grants = Vec::new();
         for (user, member) in &after.members {
@@ -882,6 +900,7 @@ impl VaultMembers {
             cks,
             taint,
             grants,
+            escrow,
         })
     }
 
@@ -1000,7 +1019,7 @@ impl VaultMembers {
                 let key_lock = self.account.follow().key_lock(vault);
                 let _held = lock(&key_lock);
                 let request = CommitRotationRequest {
-                    escrow: None,
+                    escrow: plan.escrow.clone(),
                     entries: plan
                         .entries
                         .iter()
@@ -1715,5 +1734,58 @@ mod tests {
             .map(Vec::len)
             .collect();
         assert_eq!(sizes, [1, 1]);
+    }
+
+    /// A `recover` and a `recovery_off` each make a rotation due until the
+    /// next `rotate`; a `recovery_on` doesn't.
+    #[test]
+    fn recover_and_recovery_off_make_a_rotation_due() {
+        let (vault, ada, bob) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (log, ada_keys) = log_of(vault, ada, bob);
+        assert!(!log_rotation_due(vault, &log));
+        let (_, recovery) = key_pair();
+        let (_, bob_new) = key_pair();
+        let extend = |log: &[LogEntry], body: EntryBody| -> Vec<LogEntry> {
+            let state = replay(vault, log).unwrap();
+            let mut out = log.to_vec();
+            out.push(signed(&ada_keys, state.next_entry(ada, 0, body)));
+            out
+        };
+        let on = extend(&log, EntryBody::RecoveryOn { keys: recovery });
+        assert!(!log_rotation_due(vault, &on));
+        let off = extend(&on, EntryBody::RecoveryOff);
+        assert!(log_rotation_due(vault, &off));
+        let recovered = extend(
+            &on,
+            EntryBody::Recover {
+                user: bob,
+                keys: bob_new,
+            },
+        );
+        assert!(log_rotation_due(vault, &recovered));
+        // A rotation answers it.
+        let rotated = extend(
+            &recovered,
+            EntryBody::Rotate {
+                key_id: 2,
+                vk_commit: [3; 32],
+                cak_key_id: 3,
+                cak_commit: [4; 32],
+                members: vec![MemberCks {
+                    user: bob,
+                    ck_commits: vec![
+                        CkCommitment {
+                            credential_id: Uuid::from_u128(1),
+                            commitment: [1; 32],
+                        },
+                        CkCommitment {
+                            credential_id: Uuid::from_u128(2),
+                            commitment: [2; 32],
+                        },
+                    ],
+                }],
+            },
+        );
+        assert!(!log_rotation_due(vault, &rotated));
     }
 }

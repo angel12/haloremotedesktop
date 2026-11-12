@@ -47,9 +47,14 @@ fn public_of(seed: &RecoverySeed) -> PublicKeys {
 
 /// Turns recovery on for the vault as its Manager `account`: a signed
 /// `recovery_on` naming `recovery`, with the vault's keys escrowed to it.
+/// Nothing when it is on under `recovery` already (a vault made after the
+/// server's recovery key starts so).
 pub(crate) fn turn_recovery_on(account: &ServerAccount, entry_id: &str, recovery: &PublicKeys) {
     let members = account.vault_members(entry_id.to_owned()).unwrap();
     let fresh = members.refresh().unwrap();
+    if fresh.state.recovery == Some(*recovery) {
+        return;
+    }
     let to = UserPublicKeys {
         x25519: recovery.x25519,
         ed25519: recovery.ed25519,

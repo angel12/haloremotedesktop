@@ -506,10 +506,15 @@ pub trait ServerAccountListener: Send + Sync {
     fn pending_recovers_changed(&self, entry_id: String);
     /// The user's own recovery request reached `state`.
     fn recovery_request_changed(&self, state: RecoveryRequestState);
-    /// Recovery was turned on for the vault: its escrow was stored.
+    /// This device turned admin recovery on for the vault by itself (it had
+    /// never been switched, and the server has a recovery key): show "*vault*
+    /// is now recoverable by admins" with Turn off (`set_recovery(false)`).
+    /// Once per vault on this device.
     fn recovery_turned_on(&self, entry_id: String);
-    /// The server's Recovery Key changed: the vault's escrow was re-sealed
-    /// to the key with this `fingerprint`.
+    /// A Manager's open found the server's recovery key changed to one this
+    /// device can't confirm (no signed successor from the key it trusts):
+    /// the vault stays on its old key until a Manager compares this
+    /// `fingerprint` and calls `VaultMembers.trust_new_recovery_key`.
     fn recovery_key_changed(&self, entry_id: String, fingerprint: String);
     /// A recovery pass over the user's vaults finished `done` of `total`.
     fn recovery_progress(&self, done: u32, total: u32);
@@ -1716,16 +1721,24 @@ impl ServerAccount {
     /// Creates a server vault named `name` and registers it, unlocked and
     /// syncing. It starts with a random credentials-all key (generation 2),
     /// which the vault's own repository uses from the start, and a signed
-    /// genesis committing to both keys.
+    /// genesis committing to both keys. When the server has a recovery key
+    /// this device trusts, the vault starts recoverable by admins: a
+    /// `recovery_on` with both keys escrowed follows the genesis (if that
+    /// fails, the vault starts without, and is turned on at a later open).
     pub fn create_vault(&self, name: String) -> Result<VaultEntry, HaloError> {
         let (vault, user) = (Uuid::new_v4(), self.shared.user_id());
         let me = self.shared.keys_copy()?;
         let (vk, cak) = (VaultKey::generate(), VaultKey::generate());
-        let new = new_server_vault(&me, user, vault, &vk, &cak)?;
+        let mut new = new_server_vault(&me, user, vault, &vk, &cak)?;
         self.shared.call(|api, access| {
             let request = new.request.clone();
             async move { api.create_vault(&access, &request).await }
         })?;
+        if let Some(entry) =
+            crate::server_recovery_vault::on_at_creation(self, &me, &new.cache.log, &vk, &cak)
+        {
+            new.cache.log.push(entry);
+        }
         let keys = self.verified_keys_of(vault, &me, &new.cache)?;
         self.register(vault, keys, &new.cache, &name, true)
     }
@@ -1766,7 +1779,11 @@ impl ServerAccount {
     /// owner posts the vault's genesis. A vault that was re-keyed while it was
     /// locked opens and moves to the new keys (the returned key is the new
     /// one). A Manager's unlock starts a rotation in the background when one
-    /// is due (`rotation_progress`, `MembersInfo.rotating`).
+    /// is due (`rotation_progress`, `MembersInfo.rotating`), and looks at the
+    /// vault's admin recovery: a vault never switched is turned on when the
+    /// server has a recovery key (`recovery_turned_on`, once), one on an
+    /// earlier key moves to its trusted successor, and a key this device
+    /// can't trust is reported (`recovery_key_changed`).
     pub fn unlock_vault(&self, entry_id: String) -> Result<KeyHandoff, HaloError> {
         let core = self.shared.registry()?.core(entry_id.clone())?;
         // A copy, so no account lock is held while the core unlocks (its
@@ -1809,6 +1826,7 @@ impl ServerAccount {
         }
         crate::server_rotation::rotate_if_due(&self.handle(), &core, &entry_id);
         crate::server_rules::sign_admin_removed_in_background(&self.handle(), &entry_id);
+        crate::server_recovery_vault::check_in_background(&self.handle(), &entry_id);
         if let Some(vault) = vault {
             crate::server_grants::request(
                 &self.handle(),

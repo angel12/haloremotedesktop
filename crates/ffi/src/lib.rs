@@ -45,6 +45,9 @@ mod server_recovery_requests;
 mod server_recovery_requests_tests;
 #[cfg(test)]
 mod server_recovery_tests;
+mod server_recovery_vault;
+#[cfg(test)]
+mod server_recovery_vault_tests;
 mod server_rotation;
 #[cfg(test)]
 mod server_rotation_tests;
@@ -99,6 +102,7 @@ pub use server_recovery::{HolderInfo, RecoveryRole, RecoveryStatus};
 pub use server_recovery_requests::{
     RecoveryRequestInfo, RecoveryRequestView, RequestVaultInfo, RequestVaultState,
 };
+pub use server_recovery_vault::{VaultRecovery, VaultRecoveryState};
 pub use server_rotation::TrustProblem;
 pub use server_rules::{DirectoryGroupInfo, GroupRuleInfo};
 pub use session::{

@@ -255,7 +255,7 @@ pub(crate) fn fingerprint_of(keys: &PublicKeys) -> String {
     fingerprint(&to_user(keys)).display()
 }
 
-fn not_set_up() -> HaloError {
+pub(crate) fn not_set_up() -> HaloError {
     HaloError::new(
         ErrorKind::RecoveryNotSetUp,
         "This server has no recovery key yet. A Recovery admin sets it up first.",
@@ -263,7 +263,7 @@ fn not_set_up() -> HaloError {
     )
 }
 
-fn key_changed(server: &PublicKeys) -> HaloError {
+pub(crate) fn key_changed(server: &PublicKeys) -> HaloError {
     HaloError::new(
         ErrorKind::RecoveryKeyChanged,
         format!(

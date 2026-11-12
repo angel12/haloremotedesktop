@@ -44,7 +44,7 @@ use halo_core_vault::{
     UserKeyPair, UserPublicKeys, VaultKey, CAK_DERIVED_KEY_ID,
 };
 use halo_server_api::{
-    AppendLogRequest, Blob, ErrorCode, GrantKeys, LeaveRequest, SealedCk, UserOut,
+    AppendLogRequest, Blob, ErrorCode, GrantKeys, LeaveRequest, PutEscrow, SealedCk, UserOut,
 };
 use halo_vault_log::{
     CkCommitment, EntryBody, LogEntry, LogState, PublicKeys, Role, Scope, UnsignedEntry,
@@ -54,6 +54,7 @@ use uuid::Uuid;
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::HaloCore;
 use crate::server_account::{from_client, ServerAccount};
+use crate::server_recovery_vault::VaultRecovery;
 use crate::server_trust::{now_secs, Fetched, Pin, PinCheck, PinStore, SetVerified};
 
 // --- Swift-facing types ----------------------------------------------------------
@@ -273,6 +274,9 @@ pub(crate) enum RotationReason {
     Narrowed,
     /// A member was just removed (the server set `rotation_due`).
     Removed,
+    /// Recovery was just turned off (the server set `rotation_due`): keys a
+    /// holder may have kept must open nothing new.
+    RecoveryOff,
 }
 
 /// What to post for a change.
@@ -280,6 +284,8 @@ pub(crate) enum RotationReason {
 pub(crate) enum Posting {
     Append(AppendLogRequest),
     Leave(LeaveRequest),
+    /// `PUT /vaults/{v}/escrow`: a `recovery_on` while recovery is on.
+    Escrow(PutEscrow),
 }
 
 /// An `add` or `change` of one member to make ([`VaultMembers::grant_step`]).
@@ -444,6 +450,7 @@ impl VaultMembers {
                 match posting {
                     Posting::Append(r) => api.append_log(&access, vault, &r).await.map(|_| ()),
                     Posting::Leave(r) => api.leave(&access, vault, &r).await,
+                    Posting::Escrow(r) => api.put_escrow(&access, vault, &r).await.map(|_| ()),
                 }
             }
         })?;
@@ -996,6 +1003,31 @@ impl VaultMembers {
             return Ok(false);
         }
         Ok(pins.set_verified(user, true)? == SetVerified::Done)
+    }
+
+    /// Whether the vault is recoverable by the server's Recovery admins, as
+    /// its verified member list says, with the recovery key's fingerprint
+    /// while on. Every member may ask.
+    pub fn recovery(&self) -> Result<VaultRecovery, HaloError> {
+        self.recovery_view()
+    }
+
+    /// Turns admin recovery on or off (Managers only, `NotAllowed`
+    /// otherwise). On signs `recovery_on` naming the server's recovery key
+    /// with the vault's keys escrowed to it: `RecoveryNotSetUp` while the
+    /// server has none, `RecoveryKeyChanged` when this device can't trust
+    /// it. Off signs `recovery_off`; the server drops the escrow and a key
+    /// rotation follows. A vault turned off is never turned on by itself.
+    pub fn set_recovery(&self, on: bool) -> Result<(), HaloError> {
+        self.switch_recovery(on)
+    }
+
+    /// After `recovery_key_changed`: the Manager compared the server's new
+    /// recovery key's fingerprint and trusts it. The device's pin moves to
+    /// it and, unless recovery is off, the vault moves to it with a fresh
+    /// escrow. Managers only (`NotAllowed`).
+    pub fn trust_new_recovery_key(&self) -> Result<(), HaloError> {
+        self.trust_new_key()
     }
 
     /// The vault's credentials by name, for the scope picker.

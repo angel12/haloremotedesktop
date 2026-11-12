@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{now_ms, HaloCore, Phase, META_HEADER};
 use crate::server_move::META_ICLOUD_COPY;
+use crate::server_recovery_vault::META_RECOVERY_NOTICE;
 use crate::server_trust::{META_SERVER_CHECKPOINT, META_SERVER_LOG};
 use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
 use crate::sync::{META_MOVED_TO, META_SERVER_MOVE};
@@ -151,6 +152,7 @@ const SERVER_ONLY_META: &[&str] = &[
     META_SERVER_LOG,
     META_SERVER_CHECKPOINT,
     META_SERVER_MOVE,
+    META_RECOVERY_NOTICE,
     META_MOVED_TO,
     META_ICLOUD_COPY,
 ];

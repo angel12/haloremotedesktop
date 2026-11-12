@@ -72,7 +72,7 @@ use halo_server_api::{
 };
 use halo_vault_log::{
     check_checkpoint, genesis_entry, replay, Checkpoint, EntryBody, LogEntry, LogError, LogState,
-    PublicKeys, Role, Scope,
+    PublicKeys, Role, Scope, RECOVERY_SIGNER,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -543,12 +543,16 @@ fn log_error(e: LogError) -> HaloError {
     }
 }
 
-/// The newest keys each user has in the log, and everyone who signed.
+/// The newest keys each user has in the log, and every user who signed. The
+/// recovery signer ([`RECOVERY_SIGNER`]) is no user: replay checks its
+/// signatures against the logged recovery key, and it has no pin.
 fn keys_in_log(entries: &[LogEntry]) -> (BTreeMap<Uuid, PublicKeys>, BTreeSet<Uuid>) {
     let mut keys = BTreeMap::new();
     let mut signers = BTreeSet::new();
     for entry in entries {
-        signers.insert(entry.signer());
+        if entry.signer() != RECOVERY_SIGNER {
+            signers.insert(entry.signer());
+        }
         match entry.body() {
             EntryBody::Genesis {
                 creator, keys: k, ..
@@ -630,6 +634,12 @@ pub(crate) fn verify(
     // Everything checked out: only now are the log's members pinned (first
     // sight) or compared and flagged (a non-signer whose key changed).
     pins.observe_all(&seen, names)?;
+    // The recovery key a Manager signed in is pinned on first sight
+    // (spec 2026-11-11 §3.3). A member accepts another key than the pin:
+    // the Manager vouched for it, and Managers check it before writing.
+    if let Some(recovery) = &state.recovery {
+        pins.pin_recovery(recovery)?;
+    }
     Ok(Verified {
         role: member.role,
         scope: member.scope.clone(),
