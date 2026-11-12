@@ -18,12 +18,13 @@ use halo_ffi::{
 };
 use iced::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use iced::futures::{Stream, StreamExt};
-use iced::widget::{button, column, row, rule, scrollable, text, text_input};
+use iced::widget::{button, column, container, row, text};
 use iced::{Element, Fill, Font, Task};
 use zeroize::Zeroize;
 
 use crate::keys::{self, KeyStore};
 use crate::recovery::Section;
+use crate::ui::{self, Icon};
 use crate::worker::blocking;
 
 /// Something the core reported from one of its threads. Vaults are named by
@@ -1231,113 +1232,158 @@ impl ServerPane {
     }
 
     pub fn view(&self) -> Element<'_, ServerMessage> {
-        let title = match &self.server {
-            Some((_, info, _)) => format!("{} on {}", info.username, info.host),
-            None => "Sign In to a Halo Server".into(),
-        };
-        let mut body = column![row![
-            text(title).size(24).width(Fill),
-            button("Done").on_press(ServerMessage::Close),
-        ]
-        .align_y(iced::Center)]
-        .spacing(12)
-        .max_width(620);
-        if let Some(e) = &self.error {
-            body = body.push(text(e.as_str()));
-        }
         fn field<'a>(
             placeholder: &'static str,
             value: &'a str,
             i: usize,
             secure: bool,
         ) -> iced::widget::TextInput<'a, ServerMessage> {
-            text_input(placeholder, value)
+            ui::field(placeholder, value)
                 .secure(secure)
                 .on_input(move |s| ServerMessage::Field(i, s))
                 .on_submit(ServerMessage::Submit)
         }
-        let go = |label: &'static str| {
-            button(if self.busy { "Working…" } else { label })
-                .on_press_maybe((!self.busy).then_some(ServerMessage::Submit))
+        let go = |label: &'static str, danger: bool| {
+            let label = if self.busy { "Working…" } else { label };
+            let on_press = (!self.busy).then_some(ServerMessage::Submit);
+            if danger {
+                ui::primary_button(label, on_press).style(ui::destructive_prominent)
+            } else {
+                ui::primary_button(label, on_press)
+            }
         };
-        body = match &self.mode {
+        let note = |s: &'static str| Some(ui::footnote(s).into());
+        let account_title = match &self.server {
+            Some((_, info, _)) => format!("{} on {}", info.username, info.host),
+            None => "Sign In to a Halo Server".into(),
+        };
+        // Every screen is a title, its sections, and the dialog buttons.
+        let (heading, sections, buttons): (
+            String,
+            Vec<Element<'_, ServerMessage>>,
+            Option<Element<'_, ServerMessage>>,
+        ) = match &self.mode {
             Mode::SignIn {
                 url,
                 username,
                 password,
                 totp,
-            } => body.push(
-                column![
-                    text("Your server's address, and the account its admin made for you."),
-                    field("Server (halo.example.com)", url, 0, false),
-                    field("User name", username, 1, false),
-                    field("Password", password, 2, true),
-                    field("Code from your authenticator app", totp, 3, false),
-                    go("Sign In"),
-                ]
-                .spacing(10),
+            } => (
+                account_title,
+                vec![ui::section(
+                    None,
+                    vec![
+                        ui::form_row("Server", field("halo.example.com", url, 0, false)),
+                        ui::form_row("User name", field("User name", username, 1, false)),
+                        ui::form_row("Password", field("Password", password, 2, true)),
+                        ui::form_row("Code", field("From your authenticator app", totp, 3, false)),
+                    ],
+                    note("Your server's address, and the account its admin made for you."),
+                )],
+                Some(ui::dialog_buttons(
+                    Some(("Cancel", ServerMessage::Close)),
+                    go("Sign In", false),
+                )),
             ),
-            Mode::Enrol { info, qr, code, .. } => body.push(
-                column![
-                    text("Set Up an Authenticator").size(18),
-                    text(
-                        "Your organisation's accounts sign in with a code. Scan this with your \
-                         authenticator app, or add the key by hand, then enter the code it shows."
-                    ),
-                    match qr {
-                        Some(data) => Element::from(crate::qr::code(data, 5.0)),
-                        None => Element::from(text("")),
-                    },
-                    text(info.secret_base32.as_str())
-                        .font(Font::MONOSPACE)
-                        .size(18),
-                    row![
-                        button("Copy Key")
-                            .style(button::secondary)
-                            .on_press(ServerMessage::Copy(info.secret_base32.clone())),
-                        button("Copy Setup Link")
-                            .style(button::secondary)
-                            .on_press(ServerMessage::Copy(info.otpauth_uri.clone())),
-                    ]
-                    .spacing(12),
-                    field("Code from your authenticator app", code, 0, false),
-                    go("Sign In"),
-                ]
-                .spacing(10),
-            ),
+            Mode::Enrol { info, qr, code, .. } => {
+                let mut sections: Vec<Element<'_, ServerMessage>> = vec![ui::footnote(
+                    "Your organisation's accounts sign in with a code. Scan this with your \
+                     authenticator app, or add the key by hand, then enter the code it shows.",
+                )
+                .into()];
+                if let Some(data) = qr {
+                    sections.push(
+                        container(crate::qr::code(data, 5.0))
+                            .width(Fill)
+                            .align_x(iced::Center)
+                            .into(),
+                    );
+                }
+                sections.push(
+                    container(
+                        row![
+                            text(info.secret_base32.as_str())
+                                .font(Font::MONOSPACE)
+                                .size(ui::TITLE3)
+                                .width(Fill),
+                            ui::secondary_button(
+                                "Copy Key",
+                                Some(ServerMessage::Copy(info.secret_base32.clone()))
+                            ),
+                            ui::secondary_button(
+                                "Copy Setup Link",
+                                Some(ServerMessage::Copy(info.otpauth_uri.clone()))
+                            ),
+                        ]
+                        .spacing(ui::SPACE_S)
+                        .align_y(iced::Center),
+                    )
+                    .padding(ui::SPACE_M)
+                    .width(Fill)
+                    .style(ui::code_style)
+                    .into(),
+                );
+                sections.push(ui::section(
+                    None,
+                    vec![ui::form_row(
+                        "Code",
+                        field("From your authenticator app", code, 0, false),
+                    )],
+                    None,
+                ));
+                (
+                    "Set Up an Authenticator".into(),
+                    sections,
+                    Some(ui::dialog_buttons(
+                        Some(("Cancel", ServerMessage::Close)),
+                        go("Sign In", false),
+                    )),
+                )
+            }
             Mode::KeyPair {
                 setup,
                 passphrase,
                 confirm,
                 recovery,
             } => {
-                let mut c = column![text(if *setup {
-                    "Choose a Halo passphrase. It encrypts your vaults on this server, and opens \
-                     them on each device. The server never sees it."
-                } else {
-                    "Enter your Halo passphrase to open this server's vaults on this computer."
-                })]
-                .spacing(10);
-                c = c.push(field(
+                let mut rows = vec![ui::form_row(
                     if *recovery {
                         "Recovery Key"
                     } else {
-                        "Halo passphrase"
+                        "Passphrase"
                     },
-                    passphrase,
-                    0,
-                    !*recovery,
-                ));
+                    field(
+                        if *recovery {
+                            "Recovery Key"
+                        } else {
+                            "Halo passphrase"
+                        },
+                        passphrase,
+                        0,
+                        !*recovery,
+                    ),
+                )];
                 if *setup {
-                    c = c.push(field("Confirm the passphrase", confirm, 1, true));
+                    rows.push(ui::form_row(
+                        "Confirm",
+                        field("Confirm the passphrase", confirm, 1, true),
+                    ));
                 } else {
-                    c = c.push(
-                        iced::widget::checkbox(*recovery)
-                            .label("Use my Recovery Key instead")
-                            .on_toggle(ServerMessage::Recovery),
-                    );
+                    rows.push(ui::form_row(
+                        "Use my Recovery Key instead",
+                        ui::switch(*recovery).on_toggle(ServerMessage::Recovery),
+                    ));
                 }
-                c = c.push(go(if *setup { "Set Up" } else { "Unlock" }));
+                let mut sections = vec![ui::section(
+                    None,
+                    rows,
+                    note(if *setup {
+                        "Choose a Halo passphrase. It encrypts your vaults on this server, and \
+                         opens them on each device. The server never sees it."
+                    } else {
+                        "Enter your Halo passphrase to open this server's vaults on this computer."
+                    }),
+                )];
                 if !*setup && self.account.is_some() {
                     let info = self.server.as_ref().map(|(_, info, _)| info);
                     let reset = info.is_some_and(|i| i.keys_reset);
@@ -1361,169 +1407,221 @@ impl ServerPane {
                     } else {
                         (None, "Lost your passphrase and Recovery Key?")
                     };
-                    c = c.push(rule::horizontal(1));
+                    let mut lost = column![].spacing(ui::SPACE_S);
                     if let Some(line) = line {
-                        c = c.push(text(line).size(13));
+                        lost = lost.push(ui::footnote(line));
                     }
-                    c = c.push(
-                        button(text(label).size(13))
-                            .style(button::text)
-                            .on_press(ServerMessage::OpenRecovery(Section::LostKeys)),
+                    sections.push(
+                        lost.push(ui::link_button(
+                            label,
+                            Some(ServerMessage::OpenRecovery(Section::LostKeys)),
+                        ))
+                        .into(),
                     );
                 }
-                body.push(c)
+                (
+                    if *setup {
+                        "Set Up Your Halo Passphrase".into()
+                    } else {
+                        "Unlock Your Vaults".into()
+                    },
+                    sections,
+                    Some(ui::dialog_buttons(
+                        Some(("Cancel", ServerMessage::Close)),
+                        go(if *setup { "Set Up" } else { "Unlock" }, false),
+                    )),
+                )
             }
-            Mode::RecoveryKey(code) => body.push(
-                column![
-                    text("Your Recovery Key").size(18),
-                    text(
+            Mode::RecoveryKey(code) => (
+                "Your Recovery Key".into(),
+                vec![
+                    ui::footnote(
                         "If you forget your Halo passphrase, this key is the only way back into \
-                         this server's vaults. Write it down or save it in a password manager now."
-                    ),
-                    text(code.as_str()).font(Font::MONOSPACE).size(18),
-                    row![
-                        button("Copy")
-                            .style(button::secondary)
-                            .on_press(ServerMessage::Copy(code.clone())),
-                        button("I've Saved It").on_press(ServerMessage::Back),
-                    ]
-                    .spacing(12),
-                ]
-                .spacing(10),
+                         this server's vaults. Write it down or save it in a password manager now.",
+                    )
+                    .into(),
+                    container(
+                        row![
+                            text(code.as_str())
+                                .font(Font::MONOSPACE)
+                                .size(ui::TITLE3)
+                                .width(Fill),
+                            ui::secondary_button("Copy", Some(ServerMessage::Copy(code.clone()))),
+                        ]
+                        .spacing(ui::SPACE_S)
+                        .align_y(iced::Center),
+                    )
+                    .padding(ui::SPACE_M)
+                    .width(Fill)
+                    .style(ui::code_style)
+                    .into(),
+                ],
+                Some(ui::dialog_buttons(
+                    None,
+                    ui::primary_button("I've Saved It", Some(ServerMessage::Back)),
+                )),
             ),
-            Mode::Account { vaults, new_vault } => body.push(self.account_view(vaults, new_vault)),
-            Mode::ChangePassphrase { old, new, confirm } => body.push(
-                column![
-                    text("Change the Halo Passphrase").size(18),
-                    field("Current passphrase", old, 0, true),
-                    field("New passphrase", new, 1, true),
-                    field("Confirm the new passphrase", confirm, 2, true),
-                    row![
-                        button("Cancel")
-                            .style(button::secondary)
-                            .on_press(ServerMessage::Back),
-                        go("Change"),
-                    ]
-                    .spacing(12),
-                ]
-                .spacing(10),
+            Mode::Account { vaults, new_vault } => {
+                (account_title, self.account_sections(vaults, new_vault), {
+                    Some(ui::dialog_buttons(
+                        None,
+                        ui::primary_button("Done", Some(ServerMessage::Close)),
+                    ))
+                })
+            }
+            Mode::ChangePassphrase { old, new, confirm } => (
+                "Change Halo Passphrase".into(),
+                vec![ui::section(
+                    None,
+                    vec![
+                        ui::form_row("Current", field("Current passphrase", old, 0, true)),
+                        ui::form_row("New", field("New passphrase", new, 1, true)),
+                        ui::form_row(
+                            "Confirm",
+                            field("Confirm the new passphrase", confirm, 2, true),
+                        ),
+                    ],
+                    None,
+                )],
+                Some(ui::dialog_buttons(
+                    Some(("Cancel", ServerMessage::Back)),
+                    go("Change", false),
+                )),
             ),
-            Mode::SetNewPassphrase { new, confirm } => body.push(
-                column![
-                    text("Set a New Halo Passphrase").size(18),
-                    text(
-                        "A new passphrase doesn't need the old one. Every device signed in to this \
-                         server uses it; your Recovery Key still works."
+            Mode::SetNewPassphrase { new, confirm } => (
+                "Set a New Halo Passphrase".into(),
+                vec![ui::section(
+                    None,
+                    vec![
+                        ui::form_row("New", field("New passphrase", new, 0, true)),
+                        ui::form_row(
+                            "Confirm",
+                            field("Confirm the new passphrase", confirm, 1, true),
+                        ),
+                    ],
+                    note(
+                        "A new passphrase doesn't need the old one. Every device signed in to \
+                         this server uses it; your Recovery Key still works.",
                     ),
-                    field("New passphrase", new, 0, true),
-                    field("Confirm the new passphrase", confirm, 1, true),
-                    row![
-                        button("Cancel")
-                            .style(button::secondary)
-                            .on_press(ServerMessage::Back),
-                        go("Set Passphrase"),
-                    ]
-                    .spacing(12),
-                ]
-                .spacing(10),
+                )],
+                Some(ui::dialog_buttons(
+                    Some(("Cancel", ServerMessage::Back)),
+                    go("Set Passphrase", false),
+                )),
             ),
             Mode::ChangePassword {
                 current,
                 new,
                 confirm,
                 code,
-            } => body.push(
-                column![
-                    text("Change Password").size(18),
-                    text(
-                        "Your password signs you in to this server; it doesn't unlock your vaults."
+            } => (
+                "Change Password".into(),
+                vec![ui::section(
+                    None,
+                    vec![
+                        ui::form_row("Current", field("Current password", current, 0, true)),
+                        ui::form_row("New", field("New password", new, 1, true)),
+                        ui::form_row(
+                            "Confirm",
+                            field("Confirm the new password", confirm, 2, true),
+                        ),
+                        ui::form_row("Code", field("From your authenticator app", code, 3, false)),
+                    ],
+                    note(
+                        "Your password signs you in to this server; it doesn't unlock your vaults.",
                     ),
-                    field("Current password", current, 0, true),
-                    field("New password", new, 1, true),
-                    field("Confirm the new password", confirm, 2, true),
-                    field("Code from your authenticator app", code, 3, false),
-                    row![
-                        button("Cancel")
-                            .style(button::secondary)
-                            .on_press(ServerMessage::Back),
-                        go("Change Password"),
-                    ]
-                    .spacing(12),
-                ]
-                .spacing(10),
+                )],
+                Some(ui::dialog_buttons(
+                    Some(("Cancel", ServerMessage::Back)),
+                    go("Change Password", false),
+                )),
             ),
-            Mode::ConfirmSignOut => body.push(
-                column![
-                    text("Sign out of this server?"),
-                    text(
-                        "Its vaults stay on this computer, locked, and stop syncing until you sign \
-                         in again."
-                    ),
-                    row![
-                        button("Cancel")
-                            .style(button::secondary)
-                            .on_press(ServerMessage::Back),
-                        button("Sign Out")
-                            .style(button::danger)
-                            .on_press(ServerMessage::ConfirmSignOut),
-                    ]
-                    .spacing(12),
-                ]
-                .spacing(10),
+            Mode::ConfirmSignOut => (
+                "Sign out of this server?".into(),
+                vec![ui::footnote(
+                    "Its vaults stay on this computer, locked, and stop syncing until you sign \
+                     in again.",
+                )
+                .into()],
+                Some(ui::dialog_buttons(
+                    Some(("Cancel", ServerMessage::Back)),
+                    ui::primary_button("Sign Out", Some(ServerMessage::ConfirmSignOut))
+                        .style(ui::destructive_prominent),
+                )),
             ),
         };
-        // Room for the scrollbar, which draws over the content.
-        scrollable(body.padding(iced::padding::right(16))).into()
+        let mut body = column![ui::title(heading)].spacing(ui::SPACE_M);
+        if let Some(e) = &self.error {
+            body = body.push(ui::error(e.as_str()));
+        }
+        for s in sections {
+            body = body.push(s);
+        }
+        if let Some(b) = buttons {
+            body = body.push(b);
+        }
+        body.into()
     }
 
-    fn account_view<'a>(
+    /// An account page's sections: the account, security, vaults and removal.
+    fn account_sections<'a>(
         &'a self,
         vaults: &'a Option<Vec<ServerVaultInfo>>,
         new_vault: &'a str,
-    ) -> Element<'a, ServerMessage> {
-        let mut c = column![].spacing(10);
+    ) -> Vec<Element<'a, ServerMessage>> {
+        let nav = |label: &'static str, message: ServerMessage| {
+            button(
+                row![
+                    ui::body(label).width(Fill),
+                    ui::icon(Icon::ChevronRight, ui::CALLOUT).style(ui::secondary_text),
+                ]
+                .align_y(iced::Center),
+            )
+            .width(Fill)
+            .padding([2, 0])
+            .style(ui::list_row(false))
+            .on_press_maybe((!self.busy).then_some(message))
+            .into()
+        };
+        let mut out: Vec<Element<'a, ServerMessage>> = Vec::new();
+
+        let mut account_rows: Vec<Element<'a, ServerMessage>> = Vec::new();
+        let mut footer = column![].spacing(2);
         if let Some((_, info, status)) = &self.server {
             let label = status_label(status);
-            c = c.push(text(format!(
-                "{}{}",
-                info.url,
-                if label.is_empty() {
-                    " · in sync".to_owned()
+            account_rows.push(ui::form_row("Server", ui::body(info.url.as_str())));
+            account_rows.push(ui::form_row(
+                "Status",
+                ui::caption(if label.is_empty() {
+                    "In sync".to_owned()
                 } else {
-                    format!(" · {label}")
-                }
-            )));
+                    label.chars().next().map_or_else(String::new, |c| {
+                        c.to_uppercase().chain(label.chars().skip(1)).collect()
+                    })
+                }),
+            ));
             if info.plain_http {
-                c = c.push(text(
+                footer = footer.push(ui::footnote(
                     "This server uses plain HTTP: only use it on a network you trust.",
                 ));
             }
-            c = c.push(
-                text(format!(
-                    "This computer is \"{}\" in its device list.",
-                    device_name()
-                ))
-                .size(13),
-            );
+            footer = footer.push(ui::footnote(format!(
+                "This computer is \"{}\" in its device list.",
+                device_name()
+            )));
         }
-        let link = |label: &'static str, message: ServerMessage| {
-            button(text(label).size(14))
-                .style(button::secondary)
-                .on_press_maybe((!self.busy).then_some(message))
-        };
-        c = c.push(
-            row![
-                link("Sync Now", ServerMessage::SyncNow),
-                link(
-                    "Account Activity",
-                    ServerMessage::OpenRecovery(Section::Activity)
-                ),
-                link("Sign Out", ServerMessage::SignOut),
-            ]
-            .spacing(8)
-            .wrap()
-            .vertical_spacing(8),
-        );
+        account_rows.push(nav("Sync Now", ServerMessage::SyncNow));
+        account_rows.push(nav(
+            "Account Activity",
+            ServerMessage::OpenRecovery(Section::Activity),
+        ));
+        account_rows.push(nav("Sign Out", ServerMessage::SignOut));
+        out.push(ui::section(
+            Some("Account"),
+            account_rows,
+            Some(footer.into()),
+        ));
+
         let directory = self
             .server
             .as_ref()
@@ -1532,41 +1630,43 @@ impl ServerPane {
             .server
             .as_ref()
             .is_some_and(|(_, info, _)| info.recovery_admin);
-        c = c.push(rule::horizontal(1)).push(text("Security").size(18));
-        if directory {
-            c = c.push(text("Signed in with your organisation's directory account.").size(13));
-        }
-        let mut security = row![
-            link("Change Halo Passphrase", ServerMessage::ChangePassphrase),
-            link("Set New Passphrase…", ServerMessage::SetNewPassphrase),
-            link("New Recovery Key…", ServerMessage::NewRecoveryKey),
-        ]
-        .spacing(8);
+        let mut security = vec![
+            nav("Change Halo Passphrase", ServerMessage::ChangePassphrase),
+            nav("Set New Passphrase…", ServerMessage::SetNewPassphrase),
+            nav("New Recovery Key…", ServerMessage::NewRecoveryKey),
+        ];
         if !directory {
-            security = security.push(link("Change Password", ServerMessage::ChangePassword));
+            security.push(nav("Change Password", ServerMessage::ChangePassword));
         }
         if recovery_admin {
-            security = security.push(link(
+            security.push(nav(
                 "Recovery Admin…",
                 ServerMessage::OpenRecovery(Section::Admin),
             ));
         }
-        c = c.push(security.wrap().vertical_spacing(8)).push(
-            text(
-                "A new passphrase doesn't need the old one. A new Recovery Key replaces the old \
-                 one, which stops working.",
-            )
-            .size(13),
-        );
-        c = c
-            .push(rule::horizontal(1))
-            .push(text("Vaults on this server").size(18));
+        let mut security_note = column![].spacing(2);
+        if directory {
+            security_note = security_note.push(ui::footnote(
+                "Signed in with your organisation's directory account.",
+            ));
+        }
+        security_note = security_note.push(ui::footnote(
+            "A new passphrase doesn't need the old one. A new Recovery Key replaces the old \
+             one, which stops working.",
+        ));
+        out.push(ui::section(
+            Some("Security"),
+            security,
+            Some(security_note.into()),
+        ));
+
         let names = self.registry.vaults();
+        let mut vault_rows: Vec<Element<'a, ServerMessage>> = Vec::new();
         match vaults {
-            None => c = c.push(text("Asking the server…")),
+            None => vault_rows.push(ui::caption("Asking the server…").into()),
             Some(list) => {
                 if list.is_empty() {
-                    c = c.push(text("None yet."));
+                    vault_rows.push(ui::caption("None yet.").into());
                 }
                 for v in list {
                     let local = v
@@ -1576,41 +1676,46 @@ impl ServerPane {
                         .map(|e| e.name.clone());
                     let line = match local {
                         Some(name) => {
-                            row![text(name).width(Fill), text("on this computer").size(13)]
+                            row![ui::body(name).width(Fill), ui::caption("On this computer")]
                         }
                         None => row![
-                            text(format!("Vault {}", &v.vault_id[..8.min(v.vault_id.len())]))
+                            ui::body(format!("Vault {}", &v.vault_id[..8.min(v.vault_id.len())]))
                                 .width(Fill),
-                            button(text("Add to This Computer").size(13))
-                                .style(button::secondary)
-                                .on_press_maybe(
-                                    (!self.busy).then(|| ServerMessage::Attach(v.vault_id.clone())),
-                                ),
+                            ui::link_button(
+                                "Add to This Computer",
+                                (!self.busy).then(|| ServerMessage::Attach(v.vault_id.clone())),
+                            ),
                         ],
                     };
-                    c = c.push(line.spacing(8).align_y(iced::Center));
+                    vault_rows.push(line.spacing(ui::SPACE_S).align_y(iced::Center).into());
                 }
             }
         }
-        c = c.push(
+        vault_rows.push(
             row![
-                text_input("New vault name", new_vault)
+                ui::field("New vault name", new_vault)
                     .on_input(|s| ServerMessage::Field(0, s))
                     .on_submit(ServerMessage::CreateVault)
                     .width(Fill),
-                button("Create").on_press_maybe((!self.busy).then_some(ServerMessage::CreateVault)),
+                ui::secondary_button("Create", (!self.busy).then_some(ServerMessage::CreateVault)),
             ]
-            .spacing(8),
+            .spacing(ui::SPACE_S)
+            .align_y(iced::Center)
+            .into(),
         );
+        out.push(ui::section(Some("Vaults on This Server"), vault_rows, None));
+
         let remove_ok = entries_of(&names, self.account.as_deref().unwrap_or_default()).is_empty();
         if remove_ok {
-            c = c.push(rule::horizontal(1)).push(
-                button(text("Remove This Account").size(14))
-                    .style(button::danger)
-                    .on_press(ServerMessage::Remove),
+            out.push(
+                row![ui::destructive_button(
+                    "Remove This Account",
+                    Some(ServerMessage::Remove)
+                )]
+                .into(),
             );
         }
-        c.into()
+        out
     }
 }
 

@@ -4,11 +4,12 @@
 use std::sync::Arc;
 
 use halo_ffi::{HaloCore, SnapshotInfo, VaultKind, VaultRegistry, VaultState};
-use iced::widget::{button, checkbox, column, row, rule, scrollable, text, text_input};
+use iced::widget::{button, column, container, row, text, Column};
 use iced::{Element, Fill, Font, Task};
 use zeroize::Zeroize;
 
 use crate::keys::KeyStore;
+use crate::ui::{self, Icon};
 use crate::worker::blocking;
 
 enum Mode {
@@ -430,18 +431,12 @@ impl VaultPane {
     }
 
     pub fn view(&self) -> Element<'_, VaultMessage> {
-        let mut body = column![row![
-            text(self.name.as_str()).size(24).width(Fill),
-            button("Done").on_press(VaultMessage::Close),
-        ]
-        .align_y(iced::Center)]
-        .spacing(12)
-        .max_width(620);
+        let mut body = column![].spacing(ui::SPACE_M);
         if let Some(e) = &self.error {
-            body = body.push(text(e.as_str()));
+            body = body.push(ui::error(e.as_str()));
         }
         if let Some(d) = &self.done {
-            body = body.push(text(d.as_str()));
+            body = body.push(ui::footnote(d.as_str()));
         }
         fn field<'a>(
             placeholder: &'static str,
@@ -449,201 +444,277 @@ impl VaultPane {
             which: Which,
             secure: bool,
         ) -> iced::widget::TextInput<'a, VaultMessage> {
-            text_input(placeholder, value)
+            ui::field(placeholder, value)
                 .secure(secure)
                 .on_input(move |s| VaultMessage::Field(which, s))
                 .on_submit(VaultMessage::Submit)
         }
-        let actions = |label: &'static str, danger: bool| {
-            let go = button(if self.busy { "Working…" } else { label })
-                .on_press_maybe((!self.busy).then_some(VaultMessage::Submit));
-            row![
-                button("Cancel")
-                    .style(button::secondary)
-                    .on_press(VaultMessage::Cancel),
-                if danger { go.style(button::danger) } else { go },
-            ]
-            .spacing(12)
+        // A titled form: its sections, then Cancel and the default verb.
+        fn form_view<'a>(
+            busy: bool,
+            heading: String,
+            sections: Vec<Element<'a, VaultMessage>>,
+            verb: &'static str,
+            danger: bool,
+        ) -> Column<'a, VaultMessage> {
+            let label = if busy { "Working…" } else { verb };
+            let on_press = (!busy).then_some(VaultMessage::Submit);
+            let go = if danger {
+                ui::primary_button(label, on_press).style(ui::destructive_prominent)
+            } else {
+                ui::primary_button(label, on_press)
+            };
+            let mut c = column![ui::title(heading)].spacing(ui::SPACE_M);
+            for s in sections {
+                c = c.push(s);
+            }
+            c.push(ui::dialog_buttons(
+                Some(("Cancel", VaultMessage::Cancel)),
+                go,
+            ))
+        }
+        let form = |heading: String, sections, verb, danger| {
+            form_view(self.busy, heading, sections, verb, danger)
         };
+        let note = |s: &'static str| Some(ui::footnote(s).into());
         body = match &self.mode {
             Mode::Overview => body.push(self.overview()),
-            Mode::Rename(name) => body.push(
-                column![
-                    text("Rename").size(18),
-                    field("Name", name, Which::First, false),
-                    actions("Rename", false)
-                ]
-                .spacing(10),
-            ),
-            Mode::ChangePassphrase { old, new, confirm } => body.push(
-                column![
-                    text("Change the Passphrase").size(18),
-                    field("Current passphrase", old, Which::First, true),
-                    field("New passphrase", new, Which::Second, true),
-                    field("Confirm the new passphrase", confirm, Which::Third, true),
-                    actions("Change", false)
-                ]
-                .spacing(10),
-            ),
-            Mode::NewRecoveryKey { passphrase } => body.push(
-                column![
-                    text("New Recovery Key").size(18),
-                    text("The current Recovery Key stops working. Enter the passphrase to go on."),
-                    field("Passphrase", passphrase, Which::First, true),
-                    actions("Make a New Key", false)
-                ]
-                .spacing(10),
-            ),
-            Mode::ResetPassphrase { code, new, confirm } => body.push(
-                column![
-                    text("Reset the Passphrase").size(18),
-                    text("Forgot it? The Recovery Key sets a new one."),
-                    field("Recovery Key", code, Which::First, false),
-                    field("New passphrase", new, Which::Second, true),
-                    field("Confirm the new passphrase", confirm, Which::Third, true),
-                    actions("Reset", false)
-                ]
-                .spacing(10),
-            ),
+            Mode::Rename(name) => body.push(form(
+                "Rename".into(),
+                vec![ui::section(
+                    None,
+                    vec![ui::form_row(
+                        "Name",
+                        field("Name", name, Which::First, false),
+                    )],
+                    None,
+                )],
+                "Rename",
+                false,
+            )),
+            Mode::ChangePassphrase { old, new, confirm } => body.push(form(
+                "Change Passphrase".into(),
+                vec![ui::section(
+                    None,
+                    vec![
+                        ui::form_row(
+                            "Current",
+                            field("Current passphrase", old, Which::First, true),
+                        ),
+                        ui::form_row("New", field("New passphrase", new, Which::Second, true)),
+                        ui::form_row(
+                            "Confirm",
+                            field("Confirm the new passphrase", confirm, Which::Third, true),
+                        ),
+                    ],
+                    None,
+                )],
+                "Change",
+                false,
+            )),
+            Mode::NewRecoveryKey { passphrase } => body.push(form(
+                "New Recovery Key".into(),
+                vec![ui::section(
+                    None,
+                    vec![ui::form_row(
+                        "Passphrase",
+                        field("Passphrase", passphrase, Which::First, true),
+                    )],
+                    note("The current Recovery Key stops working. Enter the passphrase to go on."),
+                )],
+                "Make a New Key",
+                true,
+            )),
+            Mode::ResetPassphrase { code, new, confirm } => body.push(form(
+                "Reset Passphrase".into(),
+                vec![ui::section(
+                    None,
+                    vec![
+                        ui::form_row(
+                            "Recovery Key",
+                            field("Recovery Key", code, Which::First, false),
+                        ),
+                        ui::form_row("New", field("New passphrase", new, Which::Second, true)),
+                        ui::form_row(
+                            "Confirm",
+                            field("Confirm the new passphrase", confirm, Which::Third, true),
+                        ),
+                    ],
+                    note("Forgot it? The Recovery Key sets a new one."),
+                )],
+                "Reset",
+                true,
+            )),
             Mode::ShowRecoveryKey(code) => body.push(
                 column![
-                    text("Your New Recovery Key").size(18),
-                    text(
+                    ui::title("Your New Recovery Key"),
+                    ui::footnote(
                         "Write it down or save it in a password manager now. It won't be shown \
                          again."
                     ),
-                    text(code.as_str()).font(Font::MONOSPACE).size(18),
-                    row![
-                        button("Copy")
-                            .style(button::secondary)
-                            .on_press(VaultMessage::Copy(code.clone())),
-                        button("I've Saved It").on_press(VaultMessage::Cancel),
-                    ]
-                    .spacing(12),
+                    container(
+                        row![
+                            text(code.as_str())
+                                .font(Font::MONOSPACE)
+                                .size(ui::TITLE3)
+                                .width(Fill),
+                            ui::secondary_button("Copy", Some(VaultMessage::Copy(code.clone()))),
+                        ]
+                        .spacing(ui::SPACE_S)
+                        .align_y(iced::Center)
+                    )
+                    .padding(ui::SPACE_M)
+                    .width(Fill)
+                    .style(ui::code_style),
+                    ui::dialog_buttons(
+                        None,
+                        ui::primary_button("I've Saved It", Some(VaultMessage::Cancel))
+                    ),
                 ]
-                .spacing(10),
+                .spacing(ui::SPACE_M),
             ),
             Mode::Export { path, passphrase } => {
                 let needs = self.core.backup_needs_passphrase().unwrap_or(false);
-                let mut c = column![
-                    text("Save a Backup").size(18),
-                    text(
-                        "A backup is the whole vault, still encrypted. It opens with this vault's \
-                         passphrase or Recovery Key."
-                    ),
+                let mut rows = vec![ui::form_row(
+                    "File",
                     field("File", path, Which::First, false),
-                ]
-                .spacing(10);
+                )];
                 if needs {
-                    c = c.push(text(
-                        "This vault opens with your server account, so its backup gets a \
-                         passphrase and Recovery Key of its own.",
+                    rows.push(ui::form_row(
+                        "Backup passphrase",
+                        field("Backup passphrase", passphrase, Which::Second, true),
                     ));
-                    c = c.push(field("Backup passphrase", passphrase, Which::Second, true));
                 }
-                body.push(c.push(actions("Save", false)))
+                let footer = if needs {
+                    "A backup is the whole vault, still encrypted. This vault opens with your \
+                     server account, so its backup gets a passphrase and Recovery Key of its own."
+                } else {
+                    "A backup is the whole vault, still encrypted. It opens with this vault's \
+                     passphrase or Recovery Key."
+                };
+                body.push(form(
+                    "Save a Backup".into(),
+                    vec![ui::section(None, rows, note(footer))],
+                    "Save",
+                    false,
+                ))
             }
-            Mode::Restore { path } => body.push(
-                column![
-                    text("Restore from a Backup").size(18),
-                    text(
+            Mode::Restore { path } => body.push(form(
+                "Restore from a Backup".into(),
+                vec![ui::section(
+                    None,
+                    vec![ui::form_row(
+                        "Backup file",
+                        field("Backup file", path, Which::First, false),
+                    )],
+                    note(
                         "Replaces everything in this vault with the backup. A snapshot of it is \
-                         kept first. The vault then locks: unlock it with the backup's passphrase."
+                         kept first. The vault then locks: unlock it with the backup's passphrase.",
                     ),
-                    field("Backup file", path, Which::First, false),
-                    actions("Replace with Backup", true)
-                ]
-                .spacing(10),
-            ),
-            Mode::Remove { delete_data } => body.push(
-                column![
-                    text(format!("Remove {}?", self.name)).size(18),
-                    text("It leaves Halo's list. Open sessions to its computers end."),
-                    checkbox(*delete_data)
-                        .label("Also delete its data from this computer (it can't be undone)")
-                        .on_toggle(VaultMessage::DeleteData),
-                    actions("Remove", true)
-                ]
-                .spacing(10),
-            ),
+                )],
+                "Replace with Backup",
+                true,
+            )),
+            Mode::Remove { delete_data } => body.push(form(
+                format!("Remove {}?", self.name),
+                vec![ui::section(
+                    None,
+                    vec![ui::form_row(
+                        "Also delete its data from this computer",
+                        ui::switch(*delete_data).on_toggle(VaultMessage::DeleteData),
+                    )],
+                    note(
+                        "It leaves Halo's list. Open sessions to its computers end. Deleting its \
+                         data can't be undone.",
+                    ),
+                )],
+                "Remove",
+                true,
+            )),
         };
-        // Room for the scrollbar, which draws over the content.
-        scrollable(body.padding(iced::padding::right(16))).into()
+        body.into()
     }
 
     fn overview(&self) -> Element<'_, VaultMessage> {
-        let kind = match &self.kind {
-            VaultKind::Local => "Kept on this computer.".to_owned(),
-            VaultKind::Icloud => "An iCloud vault: it doesn't sync on Linux.".into(),
-            VaultKind::Server { url, .. } => format!("Synced with {url}."),
+        let (kind_icon, kind) = match &self.kind {
+            VaultKind::Local => (Icon::HardDrive, "Kept on this computer.".to_owned()),
+            VaultKind::Icloud => (
+                Icon::Cloud,
+                "An iCloud vault: it doesn't sync on Linux.".into(),
+            ),
+            VaultKind::Server { url, .. } => (Icon::Server, format!("Synced with {url}.")),
         };
         let unlocked = self.unlocked();
-        let link = |label: &'static str, section: Section, enabled: bool| {
-            button(text(label).size(14))
-                .style(button::secondary)
-                .on_press_maybe(enabled.then_some(VaultMessage::Show(section)))
-        };
-        let mut c = column![
-            text(kind),
-            row![
-                // A shared vault's settings are a Manager's to change.
-                link(
-                    "Rename",
-                    Section::Rename,
-                    unlocked && self.core.access().is_none_or(|a| a.can_manage),
-                ),
-                link("Change Passphrase", Section::ChangePassphrase, unlocked),
-                link("New Recovery Key", Section::NewRecoveryKey, unlocked),
-                link("Forgot Passphrase", Section::ResetPassphrase, unlocked),
-            ]
-            .spacing(8)
-            .wrap()
-            .vertical_spacing(8),
-        ]
-        .spacing(12);
-        if !unlocked {
-            c = c.push(text("Unlock the vault to change it or back it up.").size(13));
-        }
-        c = c
-            .push(rule::horizontal(1))
-            .push(text("Backups").size(18))
-            .push(
+        let nav = |label: &'static str, section: Section, enabled: bool| {
+            button(
                 row![
-                    link("Save a Backup…", Section::Export, unlocked),
-                    link("Restore from a Backup…", Section::Restore, true),
+                    ui::body(label).width(Fill),
+                    ui::icon(Icon::ChevronRight, ui::CALLOUT).style(ui::secondary_text),
                 ]
-                .spacing(8)
-                .wrap()
-                .vertical_spacing(8),
-            );
-        if !self.snapshots.is_empty() {
-            c = c.push(text("Snapshots Halo kept on this computer").size(13));
-            for s in &self.snapshots {
-                let label = if s.pre_restore {
-                    format!("{} (before a restore)", when(s.taken_at_ms))
-                } else {
-                    when(s.taken_at_ms)
-                };
-                c = c.push(
-                    row![
-                        text(label).width(Fill),
-                        button(text("Restore").size(13))
-                            .style(button::text)
-                            .on_press_maybe(
-                                (!self.busy).then(|| VaultMessage::RestoreSnapshot(s.path.clone()))
-                            ),
-                    ]
-                    .align_y(iced::Center),
-                );
-            }
-        }
-        c.push(rule::horizontal(1))
-            .push(
-                button("Remove Vault…")
-                    .style(button::danger)
-                    .on_press(VaultMessage::Show(Section::Remove)),
+                .align_y(iced::Center),
             )
+            .width(Fill)
+            .padding([2, 0])
+            .style(ui::list_row(false))
+            .on_press_maybe(enabled.then_some(VaultMessage::Show(section)))
             .into()
+        };
+        let can_rename = unlocked && self.core.access().is_none_or(|a| a.can_manage);
+        let mut c = column![row![
+            ui::tinted_icon(kind_icon, 22.0),
+            column![ui::title(self.name.as_str()), ui::caption(kind)].spacing(2),
+        ]
+        .spacing(ui::SPACE_M)
+        .align_y(iced::Center),]
+        .spacing(ui::SPACE_M);
+        if !unlocked {
+            c = c.push(ui::footnote("Unlock the vault to change it or back it up."));
+        }
+        c = c.push(ui::section(
+            Some("Vault"),
+            vec![
+                // A shared vault's settings are a Manager's to change.
+                nav("Rename", Section::Rename, can_rename),
+                nav("Change Passphrase", Section::ChangePassphrase, unlocked),
+                nav("New Recovery Key", Section::NewRecoveryKey, unlocked),
+                nav("Forgot Passphrase", Section::ResetPassphrase, unlocked),
+            ],
+            None,
+        ));
+        let mut backups = vec![
+            nav("Save a Backup…", Section::Export, unlocked),
+            nav("Restore from a Backup…", Section::Restore, true),
+        ];
+        for s in &self.snapshots {
+            let label = if s.pre_restore {
+                format!("{} (before a restore)", when(s.taken_at_ms))
+            } else {
+                when(s.taken_at_ms)
+            };
+            backups.push(
+                row![
+                    ui::body(label).width(Fill),
+                    ui::link_button(
+                        "Restore",
+                        (!self.busy).then(|| VaultMessage::RestoreSnapshot(s.path.clone())),
+                    ),
+                ]
+                .align_y(iced::Center)
+                .into(),
+            );
+        }
+        let footer = (!self.snapshots.is_empty())
+            .then(|| ui::footnote("Snapshots Halo kept on this computer are listed last.").into());
+        c = c.push(ui::section(Some("Backups"), backups, footer));
+        c.push(row![ui::destructive_button(
+            "Remove Vault…",
+            Some(VaultMessage::Show(Section::Remove))
+        )])
+        .push(ui::dialog_buttons(
+            None,
+            ui::primary_button("Done", Some(VaultMessage::Close)),
+        ))
+        .into()
     }
 }
 

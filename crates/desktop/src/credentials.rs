@@ -6,9 +6,11 @@ use halo_ffi::{
     CredKindTag, CredentialInput, CredentialRow, CredentialUpdate, HaloCore, SecretInput,
     SshPublicKeyInfo,
 };
-use iced::widget::{button, checkbox, column, row, rule, scrollable, text, text_input};
+use iced::widget::{button, column, container, row, text, Column};
 use iced::{Element, Fill, Font, Task};
 use zeroize::Zeroize;
+
+use crate::ui::{self, Icon};
 
 /// What the pane shows.
 enum Mode {
@@ -385,14 +387,42 @@ impl CredentialsPane {
     }
 
     pub fn view(&self) -> Element<'_, CredentialsMessage> {
-        let mut body = column![].spacing(14).max_width(620);
-        if let Some(e) = &self.error {
-            body = body.push(text(e.as_str()));
+        let mut body = column![].spacing(ui::SPACE_M);
+        let cancel = || Some(("Cancel", CredentialsMessage::Cancel));
+        // A titled screen: title, error, sections, then the dialog buttons.
+        fn screen_view<'a>(
+            error: Option<&'a str>,
+            heading: String,
+            sections: Vec<Element<'a, CredentialsMessage>>,
+            buttons: Element<'a, CredentialsMessage>,
+        ) -> Column<'a, CredentialsMessage> {
+            let mut c = column![ui::title(heading)].spacing(ui::SPACE_M);
+            if let Some(e) = error {
+                c = c.push(ui::error(e));
+            }
+            for s in sections {
+                c = c.push(s);
+            }
+            c.push(buttons)
         }
-        let cancel = || {
-            button("Cancel")
-                .style(button::secondary)
-                .on_press(CredentialsMessage::Cancel)
+        let screen = |heading: String, sections, buttons| {
+            screen_view(self.error.as_deref(), heading, sections, buttons)
+        };
+        let code_box = |code: &str, copy: CredentialsMessage| {
+            container(
+                row![
+                    text(code.to_owned())
+                        .font(Font::MONOSPACE)
+                        .size(ui::CALLOUT)
+                        .width(Fill),
+                    ui::secondary_button("Copy", Some(copy)),
+                ]
+                .spacing(ui::SPACE_S)
+                .align_y(iced::Center),
+            )
+            .padding(ui::SPACE_M)
+            .width(Fill)
+            .style(ui::code_style)
         };
         body = match &self.mode {
             Mode::List => body.push(self.list()),
@@ -411,128 +441,156 @@ impl CredentialsPane {
                     (None, kind) => format!("New {}", kind_name(*kind)),
                     (Some(_), _) => format!("Edit {name}"),
                 };
-                let mut form = column![
-                    text(title).size(22),
-                    text_input("Name", name).on_input(CredentialsMessage::Name),
-                    text_input(
+                let mut rows: Vec<Element<'_, CredentialsMessage>> = vec![
+                    ui::form_row(
+                        "Name",
+                        ui::field("Name", name).on_input(CredentialsMessage::Name),
+                    ),
+                    ui::form_row(
                         if *kind == CredKindTag::ApiToken {
-                            "Token ID (user@realm!name)"
+                            "Token ID"
                         } else {
                             "User name"
                         },
-                        username
-                    )
-                    .on_input(CredentialsMessage::Username),
-                ]
-                .spacing(10);
+                        ui::field(
+                            if *kind == CredKindTag::ApiToken {
+                                "user@realm!name"
+                            } else {
+                                "User name"
+                            },
+                            username,
+                        )
+                        .on_input(CredentialsMessage::Username),
+                    ),
+                ];
                 if *kind == CredKindTag::Password {
-                    form = form.push(
-                        text_input("Domain (optional)", domain)
-                            .on_input(CredentialsMessage::Domain),
-                    );
+                    rows.push(ui::form_row(
+                        "Domain",
+                        ui::field("Optional", domain).on_input(CredentialsMessage::Domain),
+                    ));
                 }
                 let replacing = id.is_some();
-                form = match kind {
+                let mut footer = None;
+                match kind {
                     CredKindTag::SshKey => {
-                        let mut f = form.push(
-                            text_input(
+                        rows.push(ui::form_row(
+                            "Private key file",
+                            ui::field(
                                 if replacing {
-                                    "Private key file to replace it with (optional)"
+                                    "Replace it with (optional)"
                                 } else {
-                                    "Private key file"
+                                    "Path to the key"
                                 },
                                 secret,
                             )
                             .on_input(CredentialsMessage::Secret),
-                        );
-                        f = f.push(
-                            text_input("Key passphrase, if it has one", passphrase)
+                        ));
+                        rows.push(ui::form_row(
+                            "Key passphrase",
+                            ui::field("If it has one", passphrase)
                                 .secure(true)
                                 .on_input(CredentialsMessage::Passphrase),
-                        );
+                        ));
                         if !replacing {
-                            f = f.push(
-                                checkbox(*save_passphrase)
-                                    .label("Save the passphrase in this vault")
+                            rows.push(ui::form_row(
+                                "Save the passphrase in this vault",
+                                ui::switch(*save_passphrase)
                                     .on_toggle(CredentialsMessage::SavePassphrase),
-                            );
+                            ));
                         }
-                        f
                     }
-                    kind => form.push(
-                        text_input(
-                            match (kind, replacing) {
-                                (CredKindTag::ApiToken, false) => "Secret",
-                                (CredKindTag::ApiToken, true) => "New secret (empty keeps it)",
-                                (_, false) => "Password",
-                                (_, true) => "New password (empty keeps it)",
+                    kind => {
+                        rows.push(ui::form_row(
+                            if *kind == CredKindTag::ApiToken {
+                                "Secret"
+                            } else {
+                                "Password"
                             },
-                            secret,
-                        )
-                        .secure(true)
-                        .on_input(CredentialsMessage::Secret)
-                        .on_submit(CredentialsMessage::Save),
+                            ui::field(
+                                match (kind, replacing) {
+                                    (CredKindTag::ApiToken, false) => "Secret",
+                                    (CredKindTag::ApiToken, true) => "New secret",
+                                    (_, false) => "Password",
+                                    (_, true) => "New password",
+                                },
+                                secret,
+                            )
+                            .secure(true)
+                            .on_input(CredentialsMessage::Secret)
+                            .on_submit(CredentialsMessage::Save),
+                        ));
+                        if replacing {
+                            footer =
+                                Some(ui::footnote("Leave it empty to keep the saved one.").into());
+                        }
+                    }
+                }
+                body.push(screen(
+                    title,
+                    vec![ui::section(None, rows, footer)],
+                    ui::dialog_buttons(
+                        cancel(),
+                        ui::primary_button("Save", Some(CredentialsMessage::Save)),
                     ),
-                };
-                body.push(form.push(
-                    row![cancel(), button("Save").on_press(CredentialsMessage::Save)].spacing(12),
                 ))
             }
-            Mode::Generate { name, username } => {
-                body.push(
-                    column![
-                    text("New SSH Key").size(22),
-                    text(
-                        "Halo makes an Ed25519 key pair and keeps the private key in this vault. \
-                         Add the public key it shows next to the server's authorized_keys."
-                    ),
-                    text_input("Name", name).on_input(CredentialsMessage::Name),
-                    text_input("User name", username)
-                        .on_input(CredentialsMessage::Username)
-                        .on_submit(CredentialsMessage::Save),
-                    row![cancel(), button("Create Key").on_press(CredentialsMessage::Save)]
-                        .spacing(12),
-                ]
-                    .spacing(10),
-                )
-            }
-            Mode::PublicKey { name, info } => body.push(
-                column![
-                    text(format!("{name}'s public key")).size(22),
-                    text(format!("{} {}", info.key_type, info.fingerprint)).size(13),
-                    text(info.line.as_str()).font(Font::MONOSPACE).size(13),
-                    row![
-                        button("Copy")
-                            .style(button::secondary)
-                            .on_press(CredentialsMessage::Copy(info.line.clone())),
-                        button("Done").on_press(CredentialsMessage::Cancel),
-                    ]
-                    .spacing(12),
-                ]
-                .spacing(10),
-            ),
-            Mode::ConfirmDelete { name, used_by, .. } => body.push(
-                column![
-                    text(format!("Delete {name}?")).size(22),
-                    text(match used_by {
-                        0 => "Nothing uses it.".to_owned(),
-                        1 => "One computer or folder uses it; it will ask when connecting.".into(),
-                        n => format!(
-                            "{n} computers or folders use it; they will ask when connecting."
+            Mode::Generate { name, username } => body.push(screen(
+                "New SSH Key".into(),
+                vec![ui::section(
+                    None,
+                    vec![
+                        ui::form_row(
+                            "Name",
+                            ui::field("Name", name).on_input(CredentialsMessage::Name),
                         ),
-                    }),
-                    row![
-                        cancel(),
-                        button("Delete")
-                            .style(button::danger)
-                            .on_press(CredentialsMessage::ConfirmDelete),
-                    ]
-                    .spacing(12),
-                ]
-                .spacing(10),
-            ),
+                        ui::form_row(
+                            "User name",
+                            ui::field("User name", username)
+                                .on_input(CredentialsMessage::Username)
+                                .on_submit(CredentialsMessage::Save),
+                        ),
+                    ],
+                    Some(
+                        ui::footnote(
+                            "Halo makes an Ed25519 key pair and keeps the private key in this \
+                             vault. Add the public key it shows next to the server's \
+                             authorized_keys.",
+                        )
+                        .into(),
+                    ),
+                )],
+                ui::dialog_buttons(
+                    cancel(),
+                    ui::primary_button("Create Key", Some(CredentialsMessage::Save)),
+                ),
+            )),
+            Mode::PublicKey { name, info } => body.push(screen(
+                format!("{name}'s Public Key"),
+                vec![
+                    ui::caption(format!("{} {}", info.key_type, info.fingerprint)).into(),
+                    code_box(&info.line, CredentialsMessage::Copy(info.line.clone())).into(),
+                ],
+                ui::dialog_buttons(
+                    None,
+                    ui::primary_button("Done", Some(CredentialsMessage::Cancel)),
+                ),
+            )),
+            Mode::ConfirmDelete { name, used_by, .. } => body.push(screen(
+                format!("Delete {name}?"),
+                vec![ui::footnote(match used_by {
+                    0 => "Nothing uses it.".to_owned(),
+                    1 => "One computer or folder uses it; it will ask when connecting.".into(),
+                    n => format!("{n} computers or folders use it; they will ask when connecting."),
+                })
+                .into()],
+                ui::dialog_buttons(
+                    cancel(),
+                    ui::primary_button("Delete", Some(CredentialsMessage::ConfirmDelete))
+                        .style(ui::destructive_prominent),
+                ),
+            )),
         };
-        scrollable(body).into()
+        body.into()
     }
 
     fn list(&self) -> Element<'_, CredentialsMessage> {
@@ -541,94 +599,117 @@ impl CredentialsPane {
         let access = self.core.access();
         let can_edit = access.as_ref().is_none_or(|a| a.can_edit);
         let can_create = access.as_ref().is_none_or(|a| a.can_create_credentials);
-        let mut list = column![row![
-            text("Credentials").size(24).width(Fill),
-            button("Done").on_press(CredentialsMessage::Close),
-        ]
-        .align_y(iced::Center)]
-        .spacing(8);
+        let mut list = column![ui::title("Credentials")].spacing(ui::SPACE_M);
+        if let Some(e) = &self.error {
+            list = list.push(ui::error(e.as_str()));
+        }
         if !can_create {
-            list = list.push(
-                text(if can_edit {
-                    "You can change the credentials shared with you, but not add or delete them."
-                } else {
-                    "You can view these credentials but not change them."
+            list = list.push(ui::footnote(if can_edit {
+                "You can change the credentials shared with you, but not add or delete them."
+            } else {
+                "You can view these credentials but not change them."
+            }));
+        }
+        if self.rows.is_empty() {
+            list = list
+                .push(
+                    container(ui::unavailable(
+                        Icon::Key,
+                        "No saved credentials",
+                        Some("Sign-in prompts can save them too."),
+                    ))
+                    .height(180)
+                    .width(Fill),
+                )
+                .push(ui::hr());
+        } else {
+            let rows = self
+                .rows
+                .iter()
+                .map(|r| {
+                    let kind_icon = match r.kind {
+                        CredKindTag::Password => Icon::UserRound,
+                        CredKindTag::SshKey => Icon::KeyRound,
+                        CredKindTag::ApiToken => Icon::Server,
+                    };
+                    let detail = match (r.username.is_empty(), &r.domain) {
+                        (false, Some(d)) => format!("{} @ {d}", r.username),
+                        (false, None) => r.username.clone(),
+                        (true, Some(d)) => format!("@ {d}"),
+                        (true, None) => kind_name(r.kind).to_owned(),
+                    };
+                    let mut line = row![
+                        ui::tinted_icon(kind_icon, 16.0),
+                        column![ui::body(r.name.as_str()), ui::caption(detail)]
+                            .spacing(2)
+                            .width(Fill),
+                    ]
+                    .spacing(ui::SPACE_M)
+                    .align_y(iced::Center);
+                    if r.used_by > 0 {
+                        line = line.push(ui::caption(format!("Used by {}", r.used_by)));
+                    }
+                    if r.kind == CredKindTag::SshKey {
+                        line = line.push(ui::link_button(
+                            "Public Key",
+                            Some(CredentialsMessage::ShowPublicKey(r.id.clone())),
+                        ));
+                    }
+                    if can_edit {
+                        line = line.push(ui::link_button(
+                            "Edit",
+                            Some(CredentialsMessage::Edit(r.id.clone())),
+                        ));
+                    }
+                    if can_create {
+                        line = line.push(
+                            button(ui::icon(Icon::Trash2, ui::BODY))
+                                .padding([2, 6])
+                                .style(ui::destructive)
+                                .on_press(CredentialsMessage::Delete(r.id.clone())),
+                        );
+                    }
+                    line.spacing(ui::SPACE_M).into()
                 })
-                .size(13),
-            );
+                .collect();
+            list = list.push(ui::section(None, rows, None));
         }
         if can_create {
+            let new = |i: Icon, label: &'static str, message: CredentialsMessage| {
+                button(ui::icon_label(i, label))
+                    .padding([3, 12])
+                    .style(ui::bordered)
+                    .on_press(message)
+            };
             list = list.push(
                 row![
-                    button(text("New Password").size(13))
-                        .style(button::secondary)
-                        .on_press(CredentialsMessage::New(CredKindTag::Password)),
-                    button(text("New SSH Key").size(13))
-                        .style(button::secondary)
-                        .on_press(CredentialsMessage::Generate),
-                    button(text("Import SSH Key").size(13))
-                        .style(button::secondary)
-                        .on_press(CredentialsMessage::New(CredKindTag::SshKey)),
-                    button(text("New API Token").size(13))
-                        .style(button::secondary)
-                        .on_press(CredentialsMessage::New(CredKindTag::ApiToken)),
+                    new(
+                        Icon::Plus,
+                        "New Password",
+                        CredentialsMessage::New(CredKindTag::Password)
+                    ),
+                    new(Icon::Plus, "New SSH Key", CredentialsMessage::Generate),
+                    new(
+                        Icon::Plus,
+                        "Import SSH Key",
+                        CredentialsMessage::New(CredKindTag::SshKey)
+                    ),
+                    new(
+                        Icon::Plus,
+                        "New API Token",
+                        CredentialsMessage::New(CredKindTag::ApiToken)
+                    ),
                 ]
-                .spacing(8)
+                .spacing(ui::SPACE_S)
                 .wrap()
-                .vertical_spacing(8),
+                .vertical_spacing(ui::SPACE_S),
             );
         }
-        list = list.push(rule::horizontal(1));
-        if self.rows.is_empty() {
-            list = list.push(text(
-                "No saved credentials yet. Sign-in prompts can save them too.",
-            ));
-        }
-        for r in &self.rows {
-            let mut detail = kind_name(r.kind).to_owned();
-            if !r.username.is_empty() {
-                detail = format!("{detail} · {}", r.username);
-            }
-            if let Some(d) = &r.domain {
-                detail = format!("{detail} · {d}");
-            }
-            detail = format!(
-                "{detail} · {}",
-                match r.used_by {
-                    0 => "unused".to_owned(),
-                    1 => "used once".into(),
-                    n => format!("used {n} times"),
-                }
-            );
-            let mut line = row![column![text(r.name.as_str()), text(detail).size(12)]
-                .spacing(2)
-                .width(Fill)]
-            .spacing(6)
-            .align_y(iced::Center);
-            if r.kind == CredKindTag::SshKey {
-                line = line.push(
-                    button(text("Public Key").size(13))
-                        .style(button::text)
-                        .on_press(CredentialsMessage::ShowPublicKey(r.id.clone())),
-                );
-            }
-            if can_edit {
-                line = line.push(
-                    button(text("Edit").size(13))
-                        .style(button::text)
-                        .on_press(CredentialsMessage::Edit(r.id.clone())),
-                );
-            }
-            if can_create {
-                line = line.push(
-                    button(text("Delete").size(13))
-                        .style(button::text)
-                        .on_press(CredentialsMessage::Delete(r.id.clone())),
-                );
-            }
-            list = list.push(line);
-        }
-        list.into()
+        list.push(ui::dialog_buttons(
+            None,
+            ui::primary_button("Done", Some(CredentialsMessage::Close)),
+        ))
+        .into()
     }
 }
 
