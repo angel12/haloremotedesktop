@@ -73,10 +73,11 @@ final class VaultRecoveryModel {
         return "Approved \(date)"
     }
 
-    /// A rotation (or a removal's) refused because a member waits for a re-add.
+    /// A rotation (or a removal's) refused because a member waits for a re-add: Rust's
+    /// `Invalid` "<name>'s keys were reset. Re-add or remove <name> first."
     static func isWaitingForReadd(_ error: Error) -> Bool {
         guard let halo = error as? HaloError, halo.kind == .invalid else { return false }
-        return halo.userMessage.hasPrefix("Re-add or remove ")
+        return halo.userMessage.contains("Re-add or remove ")
     }
 
     /// The state for everyone, then (Managers) who waits for a re-add.
@@ -131,11 +132,19 @@ final class VaultRecoveryModel {
     func confirmTurnOff() async -> Bool {
         confirmingTurnOff = false
         guard isManager, !working else { return false }
+        var blockedByReadd = false
         let done = await change({ try $0.setRecovery(on: false) }) { error in
-            // A vault never turned on has nothing to turn off.
-            (error as? HaloError)?.kind == .invalid ? Self.neverOnMessage : nil
+            // Off's rotation is refused while a member waits for a re-add: say who, in Rust's words.
+            if Self.isWaitingForReadd(error) {
+                blockedByReadd = true
+                return nil
+            }
+            // Any other Invalid: a vault never turned on has nothing to turn off.
+            return (error as? HaloError)?.kind == .invalid ? Self.neverOnMessage : nil
         }
         if done { onRecoveryChanged?(false) }
+        // Bring the Waiting for you prompt up to date: it is how the refusal is resolved.
+        if blockedByReadd { await reloadPending() }
         return done
     }
 

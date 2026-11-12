@@ -76,10 +76,36 @@ final class VaultRecoveryModelTests: XCTestCase {
         let fake = FakeMembers()
         let recovery = model(fake)
         await recovery.reload()
-        fake.failing = HaloError.Failed(kind: .invalid, message: "recovery was never on", retryable: false)
+        let before = fake.calls.count
+        // Rust's own text (server_recovery_vault.rs `never_turned_on`).
+        fake.failing = HaloError.Failed(kind: .invalid, message: "Recovery was never turned on for this vault.",
+                                        retryable: false)
         let done = await recovery.confirmTurnOff()
         XCTAssertFalse(done)
         XCTAssertEqual(recovery.error, "Recovery was never turned on for this vault.")
+        XCTAssertEqual(fake.calls.count, before + 1, "only setRecovery: nothing waits for a re-add")
+    }
+
+    func testATurnOffBlockedByAMemberWaitingForReaddSaysWhoAndShowsThePrompt() async {
+        let fake = FakeMembers()
+        fake.vaultRecovery = VaultRecovery(state: .on, fingerprint: "1")
+        // Rust's own text (server_members.rs): Off's rotation is refused while bob waits.
+        let blocked = HaloError.Failed(kind: .invalid, message: "bob's keys were reset. Re-add or remove bob first.",
+                                       retryable: false)
+        let members = RefusingSetRecovery(fake, error: blocked)
+        let recovery = VaultRecoveryModel(members: members, isManager: { true })
+        await recovery.reload()
+        XCTAssertFalse(recovery.showsWaiting)
+        await recovery.toggle(to: false)
+        XCTAssertTrue(recovery.confirmingTurnOff)
+        fake.pending = [bob()]
+        let done = await recovery.confirmTurnOff()
+        XCTAssertFalse(done)
+        XCTAssertEqual(recovery.error, "bob's keys were reset. Re-add or remove bob first.",
+                       "not masked as never turned on")
+        XCTAssertEqual(fake.calls.last, "pendingRecovers", "the Waiting for you list is read again")
+        XCTAssertTrue(recovery.showsWaiting)
+        XCTAssertEqual(recovery.waiting.map(\.username), ["bob"])
     }
 
     func testANonManagerCanNotTurnItOff() async {
@@ -188,10 +214,48 @@ final class VaultRecoveryModelTests: XCTestCase {
     }
 
     func testABlockedRotationNamesTheMemberToReadd() {
-        let error = HaloError.Failed(kind: .invalid, message: "Re-add or remove bob first", retryable: false)
-        XCTAssertEqual(presentableMessage(error), "Re-add or remove bob first")
+        let error = HaloError.Failed(kind: .invalid, message: "bob's keys were reset. Re-add or remove bob first.",
+                                     retryable: false)
+        XCTAssertEqual(presentableMessage(error), "bob's keys were reset. Re-add or remove bob first.")
         XCTAssertTrue(VaultRecoveryModel.isWaitingForReadd(error))
         XCTAssertFalse(VaultRecoveryModel.isWaitingForReadd(
             HaloError.Failed(kind: .invalid, message: "other", retryable: false)))
     }
+}
+
+/// Wraps `FakeMembers`, but `setRecovery` throws `error` (every other call goes through, recorded).
+private final class RefusingSetRecovery: VaultMembersProtocol, @unchecked Sendable {
+    let base: FakeMembers
+    let error: HaloError
+    init(_ base: FakeMembers, error: HaloError) {
+        self.base = base
+        self.error = error
+    }
+    func setRecovery(on: Bool) throws { throw error }
+    func add(userId: String, role: MemberRole, scope: CredentialScope) throws { try base.add(userId: userId, role: role, scope: scope) }
+    func change(userId: String, role: MemberRole, scope: CredentialScope) throws { try base.change(userId: userId, role: role, scope: scope) }
+    func credentialSharing(credentialId: String) throws -> [String] { try base.credentialSharing(credentialId: credentialId) }
+    func credentials() throws -> [CredentialChoice] { try base.credentials() }
+    func leave() throws { try base.leave() }
+    func list() throws -> MembersInfo { try base.list() }
+    func markVerified(userId: String) throws { try base.markVerified(userId: userId) }
+    func myFingerprint() -> FingerprintInfo { base.myFingerprint() }
+    func remove(userId: String) throws { try base.remove(userId: userId) }
+    func searchUsers(query: String) throws -> [UserCandidate] { try base.searchUsers(query: query) }
+    func setCredentialSharing(credentialId: String, userIds: [String]) throws {
+        try base.setCredentialSharing(credentialId: credentialId, userIds: userIds)
+    }
+    func rules() throws -> [GroupRuleInfo] { try base.rules() }
+    func searchGroups(query: String) throws -> [DirectoryGroupInfo] { try base.searchGroups(query: query) }
+    func addRule(groupDn: String, groupName: String, role: MemberRole, scope: CredentialScope) throws -> String {
+        try base.addRule(groupDn: groupDn, groupName: groupName, role: role, scope: scope)
+    }
+    func removeRule(ruleId: String) throws { try base.removeRule(ruleId: ruleId) }
+    func verifyQr(payload: String) throws -> Bool { try base.verifyQr(payload: payload) }
+    func history() throws -> [HistoryItem] { try base.history() }
+    func pendingRecovers() throws -> [PendingRecoverInfo] { try base.pendingRecovers() }
+    func readd(userId: String) throws { try base.readd(userId: userId) }
+    func recovery() throws -> VaultRecovery { try base.recovery() }
+    func removeInstead(userId: String) throws { try base.removeInstead(userId: userId) }
+    func trustNewRecoveryKey(fingerprint: String) throws { try base.trustNewRecoveryKey(fingerprint: fingerprint) }
 }
