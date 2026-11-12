@@ -15,6 +15,11 @@ struct ServerSignInSheet: View {
         case recoveryKey(String)
         case passphrase
         case vaults
+        /// Lost both the passphrase and the Recovery Key (recovery spec §5.2).
+        case lostKeys
+        case lostKeysPassphrase
+        case lostKeysRecoveryKey(String)
+        case waiting
     }
 
     @State private var step = Step.signIn
@@ -22,6 +27,8 @@ struct ServerSignInSheet: View {
     @State private var server: ServerStore?
     /// Shown above the passphrase step (another device set the key pair up first).
     @State private var notice: String?
+    /// The lost-keys flow, from the username check to the waiting screen.
+    @State private var lostKeys: LostKeysModel?
 
     var body: some View {
         NavigationStack {
@@ -30,11 +37,7 @@ struct ServerSignInSheet: View {
                 case .signIn:
                     ServerSignInForm(request: request, onCancel: { dismiss() }) { server, hasKeyPair in
                         self.server = server
-                        if server.keyPairUnlocked {
-                            finishKeyPair()
-                        } else {
-                            step = hasKeyPair ? .passphrase : .newPassphrase
-                        }
+                        start(server, hasKeyPair: hasKeyPair)
                     }
                 case .newPassphrase:
                     if let server {
@@ -63,11 +66,52 @@ struct ServerSignInSheet: View {
                                               // The account has none after all: set it up here.
                                               notice = nil
                                               step = .newPassphrase
-                                          }) { finishKeyPair() }
+                                          },
+                                          onLostKeys: { showLostKeys(.lostKeys) }) { finishKeyPair() }
                     }
                 case .vaults:
                     if let server {
                         ServerVaultPicker(server: server) { dismiss() }
+                    }
+                case .lostKeys:
+                    if let server, let model = lostKeys {
+                        LostKeysExplanationStep(model: model, host: server.host,
+                                                onCancel: { leaveLostKeys(server) }) { step = .lostKeysPassphrase }
+                    }
+                case .lostKeysPassphrase:
+                    if let server, let model = lostKeys {
+                        LostKeysPassphraseStep(model: model, host: server.host,
+                                               onCancel: { step = .lostKeys }) { outcome in
+                            switch outcome {
+                            case .code(let code): step = .lostKeysRecoveryKey(code)
+                            case .pending, .failed: step = .waiting
+                            }
+                        }
+                    }
+                case .lostKeysRecoveryKey(let code):
+                    ScrollView {
+                        RecoveryKeyConfirmation(
+                            code: code,
+                            intro: "Once your request is approved, this code is the only way back in if you forget your new Halo passphrase. Halo can't show it again.",
+                            notice: store.message
+                        ) { step = .waiting }
+                        .frame(maxWidth: .infinity)
+                    }
+                case .waiting:
+                    if let server, let model = lostKeys {
+                        RecoveryWaitingView(
+                            model: model, server: server,
+                            onContinue: { finishKeyPair() },
+                            onUnlock: {
+                                notice = "Unlock with the new passphrase you chose for your recovery request."
+                                step = .passphrase
+                            },
+                            onAskAgain: {
+                                lostKeys = nil
+                                showLostKeys(.lostKeys)
+                            },
+                            onCancelled: { leaveLostKeys(server) },
+                            onClose: { dismiss() })
                     }
                 }
             }
@@ -82,13 +126,18 @@ struct ServerSignInSheet: View {
             started = true
             if case .addVaultFrom(let accountId) = request.purpose, let account = store.server(accountId) {
                 server = account
-                step = account.keyPairUnlocked ? .vaults : .passphrase
+                switch KeyPairStart.of(account) {
+                case .unlocked: step = .vaults
+                case .lostKeys: showLostKeys(.lostKeys, of: account)
+                case .waiting: showLostKeys(.waiting, of: account)
+                case .passphrase, .newPassphrase: step = .passphrase
+                }
             }
             // A moved vault whose server is already signed in here: no new sign-in.
             if case .convertMoved = request.purpose, let account = store.serverAccount(forMovedTo: request.url),
                account.resumed {
                 server = account
-                if account.keyPairUnlocked { finishKeyPair() } else { step = .passphrase }
+                start(account, hasKeyPair: true)
             }
         }
         #if os(macOS)
@@ -103,7 +152,42 @@ struct ServerSignInSheet: View {
         case .recoveryKey: "Recovery Key"
         case .passphrase: "Unlock \(server?.host ?? "Server")"
         case .vaults: "Server Vaults"
+        case .lostKeys: "Lost Passphrase"
+        case .lostKeysPassphrase: "New Halo Passphrase"
+        case .lostKeysRecoveryKey: "New Recovery Key"
+        case .waiting: "Recovery Request"
         }
+    }
+
+    /// After a sign-in: an open recovery request shows the waiting screen, an account whose keys
+    /// an administrator reset goes straight to the lost-keys step.
+    private func start(_ server: ServerStore, hasKeyPair: Bool) {
+        switch KeyPairStart.of(server, hasKeyPair: hasKeyPair) {
+        case .unlocked: finishKeyPair()
+        case .newPassphrase: step = .newPassphrase
+        case .passphrase: step = .passphrase
+        case .lostKeys: showLostKeys(.lostKeys, of: server)
+        case .waiting: showLostKeys(.waiting, of: server)
+        }
+    }
+
+    /// One model for the whole flow; its status reads go through the app first, which saves the
+    /// private key an approval hands over and opens the recovered vaults.
+    private func showLostKeys(_ next: Step, of account: ServerStore? = nil) {
+        if lostKeys == nil, let server = account ?? server {
+            lostKeys = LostKeysModel(account: server.account, username: server.username) { [store] info in
+                await store.recoveryRequestReceived(info, on: server)
+            }
+        }
+        step = next
+    }
+
+    /// Backing out of the flow, or a cancelled request: the passphrase again, unless an
+    /// administrator reset the keys (then only a new request helps).
+    private func leaveLostKeys(_ server: ServerStore) {
+        lostKeys = nil
+        server.refresh()
+        if server.info.keysReset { dismiss() } else { step = .passphrase }
     }
 
     private func finishKeyPair() {
@@ -402,6 +486,8 @@ struct KeyPairUnlockStep: View {
     let onCancel: () -> Void
     /// `.noKeyPair`: nobody set one up yet, so this device is the first.
     var onNoKeyPair: (() -> Void)?
+    /// "I lost my passphrase and Recovery Key…" (recovery spec §5.2); hidden when nil.
+    var onLostKeys: (() -> Void)?
     let onDone: () -> Void
     @State private var secret = ""
     @State private var useRecovery = false
@@ -438,6 +524,11 @@ struct KeyPairUnlockStep: View {
                 error = nil
             }
             .accessibilityIdentifier("useRecoveryKeyInstead")
+            if let onLostKeys {
+                Button("I lost my passphrase and Recovery Key\u{2026}", action: onLostKeys)
+                    .disabled(working)
+                    .accessibilityIdentifier("lostKeys")
+            }
             if let error {
                 Text(error)
                     .foregroundStyle(.red)

@@ -238,6 +238,9 @@ final class ServerStore: Identifiable {
     @ObservationIgnored var onRecoveryKeyChanged: ((String, String) -> Void)?
     @ObservationIgnored var onRecoveryProgress: ((UInt32, UInt32) -> Void)?
     @ObservationIgnored var onRegrantRefused: ((String, String) -> Void)?
+    /// Called after `refresh` found the key pair newly unlocked (an approved recovery hands
+    /// over its private key on the next status read).
+    @ObservationIgnored var onKeyPairUnlocked: (() -> Void)?
 
     /// Sets the listener first, as `resume` and token rotation need it.
     init(account: ServerAccount, keyStore: VaultKeyStore, passphrases: PassphraseSchedule) {
@@ -328,6 +331,7 @@ final class ServerStore: Identifiable {
 
     /// Reads `info` and `status` again (cheap; safe on the main actor).
     func refresh() {
+        let wasUnlocked = info.keyPairUnlocked
         info = account.info()
         status = account.status()
         recovery.requestState = info.recoveryRequest
@@ -335,6 +339,7 @@ final class ServerStore: Identifiable {
         if resumed, status != .signedOut { passphrases.recordPeriod(id, everyDays: info.passphraseEveryDays) }
         for entry in Array(vaultStatuses.keys) { vaultStatuses[entry] = account.vaultStatus(entryId: entry) }
         onStatusChange?()
+        if !wasUnlocked, info.keyPairUnlocked { onKeyPairUnlocked?() }
     }
 
     // MARK: Recovery (slice 5)

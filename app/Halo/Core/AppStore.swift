@@ -808,6 +808,48 @@ final class AppStore {
         return try adopt(entry)
     }
 
+    // MARK: Lost keys (recovery spec §5.2)
+
+    /// Runs `body` with the busy overlay up (the new-passphrase screen while it asks for
+    /// recovery). Nil when Halo was busy already.
+    func whileBusy<T>(_ body: @MainActor () async -> T) async -> T? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        return await body()
+    }
+
+    /// Reads the user's own recovery request in the background (approved, or the key pair just
+    /// unlocked), so its private key reaches the Keychain with no screen open.
+    func readRecoveryRequest(of server: ServerStore) async {
+        let account = server.account
+        let read = Task.detached { try account.recoveryRequestStatus() }
+        guard let info = try? await read.value else { return }
+        await recoveryRequestReceived(info, on: server)
+    }
+
+    /// Every read of the user's request comes here first: the private key Rust hands out ONCE,
+    /// after adopting the new keys, goes into the Keychain; then the recovered vaults on this
+    /// device open from their new grants (Halo doesn't attach them by itself).
+    func recoveryRequestReceived(_ info: RecoveryRequestInfo, on server: ServerStore) async {
+        if let key = info.privateKey {
+            if !server.savePrivateKey(key) { message = Self.biometricsUnavailable }
+            passphrases.record(server.id)
+        }
+        guard info.state == .approved else { return }
+        server.refresh()
+        guard server.keyPairUnlocked else { return }
+        let recovered = Set(info.vaults.filter { $0.state == .recovered }.compactMap(\.entryId))
+        for vault in vaults where recovered.contains(vault.id) && vault.serverAccountId == server.id
+            && vault.phase == .locked {
+            do {
+                try await vault.unlock(fromGrantOf: server.account)
+                noteOpened(vault, on: server)
+            } catch { vault.message = presentableMessage(error) }
+        }
+        derivePhase()
+    }
+
     // MARK: Server Account sheet (server spec §5.2)
 
     /// The name the server's web admin shows for this device.
@@ -1111,6 +1153,15 @@ final class AppStore {
         server.onRegrantRefused = { [weak self, weak server] vaultId, message in
             guard let self, let server else { return }
             Task { await self.noteRegrantRefused(vaultId: vaultId, message: message, on: server) }
+        }
+        // Lost keys: the approved request's private key comes once, from the next status read.
+        server.onRecoveryRequestChanged = { [weak self, weak server] state in
+            guard let self, let server, state == .approved else { return }
+            Task { await self.readRecoveryRequest(of: server) }
+        }
+        server.onKeyPairUnlocked = { [weak self, weak server] in
+            guard let self, let server, server.recoveryRequestState != nil else { return }
+            Task { await self.readRecoveryRequest(of: server) }
         }
         return server
     }
