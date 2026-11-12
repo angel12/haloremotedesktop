@@ -14,13 +14,14 @@ use halo_ffi::{
 };
 use halo_framebuffer::Framebuffer;
 use iced::futures::Stream;
-use iced::widget::{button, checkbox, column, container, pick_list, row, shader, text, text_input};
+use iced::widget::{column, container, pick_list, row, shader, stack, text};
 use iced::{Element, Fill, Font, Size, Task};
 use zeroize::Zeroize;
 
 use crate::display::{self, DisplaySettings};
 use crate::screen::{self, FrameWatch, RemoteCursor, Screen};
 use crate::terminal::{self, Effect, Terminal, TerminalView};
+use crate::ui::{self, Icon};
 use crate::worker::blocking;
 
 /// `HALO_DEBUG_EVENTS` prints every session event and prompt answer to stderr.
@@ -1130,22 +1131,28 @@ impl Tab {
         }
     }
 
-    /// The menus above a remote screen.
+    /// The slim row of toolbar controls above a remote screen, right-aligned.
     fn toolbar<'a>(&'a self, s: &'a ScreenState, full_screen: bool) -> Element<'a, TabMessage> {
-        let menu = |items: Vec<MenuItem>, label: &str| {
-            pick_list(items, None::<MenuItem>, |i: MenuItem| {
-                TabMessage::Toolbar(i.action)
-            })
-            .placeholder(label.to_owned())
-            .text_size(13)
-            .padding([2, 8])
+        let menu = |i: Icon, items: Vec<MenuItem>, label: &str| {
+            row![
+                ui::icon(i, 14.0).style(ui::secondary_text),
+                pick_list(items, None::<MenuItem>, |i: MenuItem| {
+                    TabMessage::Toolbar(i.action)
+                })
+                .placeholder(label.to_owned())
+                .text_size(ui::CALLOUT)
+                .padding([2, 6])
+                .style(ui::toolbar_menu_style)
+            ]
+            .spacing(2)
+            .align_y(iced::Center)
         };
-        let mut bar = row![menu(
-            key_items(self.protocol == ProtocolTag::ScreenSharing),
-            "Send Keys"
-        )]
-        .spacing(8)
-        .align_y(iced::Center);
+        let mut bar = row![iced::widget::space::horizontal()]
+            .spacing(ui::SPACE_S)
+            .align_y(iced::Center);
+        if self.settings.view_only {
+            bar = bar.push(ui::icon(Icon::Lock, 13.0).style(ui::secondary_text));
+        }
         if self.protocol == ProtocolTag::Proxmox {
             let actions = [
                 PowerActionRecord::Start,
@@ -1155,6 +1162,7 @@ impl Tab {
                 PowerActionRecord::Stop,
             ];
             bar = bar.push(menu(
+                Icon::Power,
                 actions
                     .into_iter()
                     .map(|a| MenuItem {
@@ -1180,6 +1188,11 @@ impl Tab {
             },
         ];
         bar = bar.push(menu(
+            if s.actual_size {
+                Icon::Scaling
+            } else {
+                Icon::Shrink
+            },
             display,
             if s.actual_size {
                 "Display: Actual Size"
@@ -1187,31 +1200,40 @@ impl Tab {
                 "Display: Fit"
             },
         ));
+        bar = bar.push(menu(
+            Icon::Command,
+            key_items(self.protocol == ProtocolTag::ScreenSharing),
+            "Send Keys",
+        ));
         if s.capabilities.type_text {
             bar = bar.push(
-                button(text("Type Clipboard").size(13))
-                    .style(button::secondary)
-                    .padding([2, 8])
-                    .on_press(TabMessage::Toolbar(ToolbarAction::TypeClipboard)),
+                row![
+                    ui::icon_button(
+                        Icon::ClipboardType,
+                        Some(TabMessage::Toolbar(ToolbarAction::TypeClipboard)),
+                    ),
+                    ui::caption("Type Clipboard"),
+                ]
+                .spacing(0)
+                .align_y(iced::Center),
             );
         }
-        if self.settings.view_only {
-            bar = bar.push(text("View only").size(13));
-        }
-        bar = bar.push(iced::widget::space::horizontal()).push(
-            button(
-                text(if full_screen {
-                    "Exit Full Screen"
-                } else {
-                    "Full Screen"
-                })
-                .size(13),
-            )
-            .style(button::text)
-            .padding([2, 8])
-            .on_press(TabMessage::Toolbar(ToolbarAction::FullScreen)),
-        );
-        container(bar).padding([4, 8]).width(Fill).into()
+        bar = bar.push(ui::icon_button(
+            if full_screen {
+                Icon::Minimize
+            } else {
+                Icon::Maximize
+            },
+            Some(TabMessage::Toolbar(ToolbarAction::FullScreen)),
+        ));
+        column![
+            container(bar)
+                .padding([2, 8])
+                .style(ui::bar_style)
+                .width(Fill),
+            ui::hr()
+        ]
+        .into()
     }
 
     fn status(&self) -> Option<String> {
@@ -1225,9 +1247,9 @@ impl Tab {
                 attempt,
                 next_retry_secs,
             } => Some(format!(
-                "Connection lost. Reconnecting in {next_retry_secs}s (attempt {attempt})…"
+                "Reconnecting… (attempt {attempt}, next try in {next_retry_secs} s)"
             )),
-            SessionState::GuestOff => Some(format!("{} is off.", self.host_name)),
+            SessionState::GuestOff => Some(format!("{} is off", self.host_name)),
             SessionState::Connected => match &self.body {
                 Body::Screen(s) if !s.video => Some("No video from the computer.".into()),
                 _ => None,
@@ -1235,78 +1257,83 @@ impl Tab {
         }
     }
 
-    /// The tab's contents; `full_screen` is the window's mode, for the toolbar.
-    pub fn view(&self, full_screen: bool) -> Element<'_, TabMessage> {
-        let mut bar = row![].spacing(12).align_y(iced::Center);
-        // A prompt says what the session is waiting for; "Connecting…" above it adds nothing.
-        let status = if self.prompt.is_some() && self.closed.is_none() {
-            None
-        } else {
-            self.status()
-        };
-        if let Some(s) = &status {
-            bar = bar.push(text(s.clone()).width(Fill));
-        }
-        if let Some(n) = &self.notice {
-            bar = bar.push(text(n.as_str()).size(13).width(Fill));
-        }
-        let mut asking = false;
+    /// The card centred over the session: a pending confirmation, or the
+    /// connection's status with the actions that go with it.
+    fn overlay(&self) -> Option<Element<'_, TabMessage>> {
         if let Body::Screen(s) = &self.body {
             if let Some(action) = s.confirm_power {
-                asking = true;
-                bar = bar
-                    .push(text(format!("{} {}?", power_label(action), self.host_name)).width(Fill))
-                    .push(
-                        button("Cancel")
-                            .style(button::secondary)
-                            .on_press(TabMessage::ConfirmPower(false)),
-                    )
-                    .push(
-                        button(power_label(action))
-                            .style(button::danger)
-                            .on_press(TabMessage::ConfirmPower(true)),
-                    );
+                return Some(overlay_card(
+                    column![
+                        ui::headline(format!("{} {}?", power_label(action), self.host_name)),
+                        ui::dialog_buttons(
+                            Some(("Cancel", TabMessage::ConfirmPower(false))),
+                            ui::push(power_label(action))
+                                .style(ui::destructive_prominent)
+                                .on_press(TabMessage::ConfirmPower(true)),
+                        ),
+                    ]
+                    .spacing(ui::SPACE_M),
+                ));
             }
             if let Some((_, skipped)) = &s.pending_type {
-                asking = true;
-                bar = bar
-                    .push(
-                        text(format!(
+                return Some(overlay_card(
+                    column![
+                        ui::headline("Type the Clipboard?"),
+                        ui::footnote(format!(
                             "The KVM can't type {}; they'll be skipped.",
                             skipped.join(" ")
-                        ))
-                        .width(Fill),
-                    )
-                    .push(
-                        button("Cancel")
-                            .style(button::secondary)
-                            .on_press(TabMessage::ConfirmType(false)),
-                    )
-                    .push(button("Type the Rest").on_press(TabMessage::ConfirmType(true)));
+                        )),
+                        ui::dialog_buttons(
+                            Some(("Cancel", TabMessage::ConfirmType(false))),
+                            ui::primary_button(
+                                "Type the Rest",
+                                Some(TabMessage::ConfirmType(true))
+                            ),
+                        ),
+                    ]
+                    .spacing(ui::SPACE_M),
+                ));
             }
         }
-        if self.state == SessionState::GuestOff && self.closed.is_none() {
-            bar = bar.push(button("Start").on_press(TabMessage::StartGuest));
+        // A prompt says what the session is waiting for; "Connecting…" above it adds nothing.
+        if self.prompt.is_some() && self.closed.is_none() {
+            return None;
         }
-        let reconnecting = matches!(self.state, SessionState::Reconnecting { .. });
-        if self.closed.is_some() || reconnecting {
-            bar = bar.push(
-                button(if self.closed.is_some() {
-                    "Reconnect"
-                } else {
-                    "Retry Now"
-                })
-                .on_press(TabMessage::Reconnect),
-            );
+        let message = self.status()?;
+        let mut c = column![ui::body(message).align_x(iced::Center)]
+            .spacing(ui::SPACE_M)
+            .align_x(iced::Center);
+        if self.closed.is_some() {
+            c = c.push(ui::primary_button("Reconnect", Some(TabMessage::Reconnect)));
+        } else {
+            match self.state {
+                SessionState::Reconnecting { .. } => {
+                    c = c.push(ui::secondary_button(
+                        "Retry Now",
+                        Some(TabMessage::Reconnect),
+                    ));
+                }
+                SessionState::GuestOff => {
+                    c = c.push(ui::primary_button("Start", Some(TabMessage::StartGuest)));
+                }
+                _ => {}
+            }
         }
+        Some(overlay_card(c))
+    }
+
+    /// The tab's contents; `full_screen` is the window's mode, for the toolbar.
+    pub fn view(&self, full_screen: bool) -> Element<'_, TabMessage> {
         let body: Element<'_, TabMessage> = match (&self.prompt, &self.body) {
             (Some(prompt), _) => container(prompt_view(prompt))
                 .center(Fill)
                 .padding(24)
                 .into(),
-            (None, Body::Terminal(term)) => TerminalView::new(term, TabMessage::Terminal)
-                .ended(self.closed.is_some())
-                .into(),
+            (None, Body::Terminal(term)) => container(
+                TerminalView::new(term, TabMessage::Terminal).ended(self.closed.is_some()),
+            )
+            .padding(4)
+            .into(),
             (None, Body::Screen(s)) => {
                 let actual = s
                     .actual_size
@@ -1325,19 +1352,48 @@ impl Tab {
                 .into()
             }
         };
-        if status.is_none() && self.notice.is_none() && !asking {
-            body
-        } else {
-            column![
-                container(bar)
-                    .padding([8, 12])
-                    .style(container::bordered_box)
-                    .width(Fill),
-                body
-            ]
-            .into()
+        let overlay = self.overlay();
+        if overlay.is_none() && self.notice.is_none() {
+            return body;
         }
+        let mut layers = stack![body];
+        if let Some(card) = overlay {
+            layers = layers.push(container(card).center(Fill));
+        }
+        if let Some(n) = &self.notice {
+            layers = layers.push(
+                container(
+                    container(
+                        row![
+                            ui::icon(Icon::TriangleAlert, ui::BODY).style(|t: &iced::Theme| {
+                                text::Style {
+                                    color: Some(ui::tone_color(t, ui::Tone::Attention)),
+                                }
+                            }),
+                            text(n.as_str()).size(ui::CALLOUT),
+                        ]
+                        .spacing(ui::SPACE_S)
+                        .align_y(iced::Center),
+                    )
+                    .padding(10)
+                    .style(ui::card_style),
+                )
+                .center_x(Fill)
+                .align_y(iced::alignment::Vertical::Top)
+                .padding(8),
+            );
+        }
+        layers.into()
     }
+}
+
+/// A status or confirmation card, centred over the session.
+fn overlay_card<'a>(content: iced::widget::Column<'a, TabMessage>) -> Element<'a, TabMessage> {
+    container(content)
+        .padding(20)
+        .max_width(420)
+        .style(ui::card_style)
+        .into()
 }
 
 /// A colon-separated fingerprint (`3F:9D:…`, 32 bytes for SHA-256) on lines of
@@ -1354,19 +1410,38 @@ pub fn fingerprint_lines(hex: &str) -> String {
         .join("\n")
 }
 
-fn buttons<'a>(id: u64, cancel: &'a str, accept: &'a str) -> Element<'a, TabMessage> {
-    row![
-        button(cancel)
-            .style(button::secondary)
-            .on_press(TabMessage::Answer(id, false)),
-        button(accept).on_press(TabMessage::Answer(id, true)),
+/// The Cancel and accept buttons of a prompt; `risky` makes the accept
+/// button destructive, as for a changed key.
+fn buttons<'a>(id: u64, cancel: &'a str, accept: &'a str, risky: bool) -> Element<'a, TabMessage> {
+    let accept = if risky {
+        ui::push(accept)
+            .style(ui::destructive_prominent)
+            .on_press(TabMessage::Answer(id, true))
+    } else {
+        ui::primary_button(accept, Some(TabMessage::Answer(id, true)))
+    };
+    ui::dialog_buttons(Some((cancel, TabMessage::Answer(id, false))), accept)
+}
+
+/// A labelled monospaced box, for fingerprints, as a row of a section.
+fn code_row<'a>(label: &'a str, value: String) -> Element<'a, TabMessage> {
+    column![
+        ui::caption(label),
+        container(text(value).font(Font::MONOSPACE).size(ui::CALLOUT))
+            .padding([6, 8])
+            .width(Fill)
+            .style(ui::code_style),
     ]
-    .spacing(12)
+    .spacing(ui::SPACE_XS)
     .into()
 }
 
+/// A plain labelled value, as a row of a section.
+fn info_row<'a>(label: &'a str, value: &'a str) -> Element<'a, TabMessage> {
+    ui::form_row(label, ui::body(value))
+}
+
 fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
-    let mono = Font::MONOSPACE;
     let id = prompt.id();
     let content = match prompt {
         Prompt::Trust {
@@ -1377,29 +1452,32 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
             old,
             ..
         } => {
-            let mut c = column![].spacing(12);
+            let mut c = column![].spacing(ui::SPACE_M);
+            let mut rows = vec![];
             c = match old {
                 None => c
-                    .push(text(format!("First connection to {host}:{port}")).size(22))
-                    .push(text(
+                    .push(ui::title(format!("First connection to {host}:{port}")))
+                    .push(ui::footnote(
                         "Halo hasn't seen this server before. Check that the fingerprint \
                          matches the server's before you trust it.",
                     )),
-                Some(old) => c
-                    .push(text(format!("{host}:{port}'s host key changed")).size(22))
-                    .push(text(
-                        "This can mean the server was reinstalled, or that someone is \
-                         intercepting the connection. Only trust the new key if you know why \
-                         it changed.",
-                    ))
-                    .push(text(format!("Previous: {old}")).font(mono).size(13)),
+                Some(old) => {
+                    rows.push(code_row("Previous", old.clone()));
+                    c.push(ui::title(format!("{host}:{port}'s host key changed")))
+                        .push(ui::footnote(
+                            "This can mean the server was reinstalled, or that someone is \
+                             intercepting the connection. Only trust the new key if you know \
+                             why it changed.",
+                        ))
+                }
             };
-            c.push(
-                text(format!("{key_type} {fingerprint}"))
-                    .font(mono)
-                    .size(13),
-            )
-            .push(buttons(id, "Cancel", "Trust and Connect"))
+            rows.push(code_row("New", format!("{key_type} {fingerprint}")));
+            c.push(ui::section(None, rows, None)).push(buttons(
+                id,
+                "Cancel",
+                "Trust and Connect",
+                old.is_some(),
+            ))
         }
         Prompt::Certificate {
             host,
@@ -1412,40 +1490,39 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
             old,
             ..
         } => {
-            let mut c = column![].spacing(12);
+            let mut c = column![].spacing(ui::SPACE_M);
+            let mut rows = vec![];
             c = match old {
                 None => c
-                    .push(text(format!("Check {host}:{port}'s certificate")).size(22))
-                    .push(text(if *trusted_by_system && *name_matches {
+                    .push(ui::title(format!("Check {host}:{port}'s certificate")))
+                    .push(ui::footnote(if *trusted_by_system && *name_matches {
                         "This certificate is trusted by your system."
                     } else {
                         "This certificate isn't trusted by your system, which is usual for \
                          a computer's own self-signed certificate. Check its fingerprint \
                          before you trust it."
                     })),
-                Some(old) => c
-                    .push(text(format!("{host}:{port}'s certificate changed")).size(22))
-                    .push(text(
-                        "Certificates are renewed from time to time, but a change can also \
-                         mean someone is intercepting the connection.",
-                    ))
-                    .push(
-                        text(format!("Previous SHA-256:\n{}", fingerprint_lines(old)))
-                            .font(mono)
-                            .size(13),
-                    ),
+                Some(old) => {
+                    rows.push(code_row("Previous SHA-256", fingerprint_lines(old)));
+                    c.push(ui::title(format!("{host}:{port}'s certificate changed")))
+                        .push(ui::footnote(
+                            "Certificates are renewed from time to time, but a change can \
+                             also mean someone is intercepting the connection.",
+                        ))
+                }
             };
             if !name_matches {
-                c = c.push(text(format!("It wasn't issued for {host}.")));
+                c = c.push(ui::error(format!("It wasn't issued for {host}.")));
             }
-            c.push(text(format!("Subject: {subject}")).size(13))
-                .push(text(format!("Issuer: {issuer}")).size(13))
-                .push(
-                    text(format!("SHA-256:\n{}", fingerprint_lines(sha256)))
-                        .font(mono)
-                        .size(13),
-                )
-                .push(buttons(id, "Cancel", "Trust and Connect"))
+            rows.push(info_row("Subject", subject));
+            rows.push(info_row("Issuer", issuer));
+            rows.push(code_row("SHA-256", fingerprint_lines(sha256)));
+            c.push(ui::section(None, rows, None)).push(buttons(
+                id,
+                "Cancel",
+                "Trust and Connect",
+                old.is_some(),
+            ))
         }
         Prompt::Insecure {
             host, port, kind, ..
@@ -1462,18 +1539,18 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
                 ),
             };
             column![
-                text(title).size(22),
-                text(body),
-                buttons(id, "Cancel", "Connect Anyway")
+                ui::title(title),
+                ui::footnote(body),
+                buttons(id, "Cancel", "Connect Anyway", true)
             ]
-            .spacing(12)
+            .spacing(ui::SPACE_M)
         }
         Prompt::StartGuest { name, .. } => column![
-            text(format!("{name} is off")).size(22),
-            text("Start it and connect to its console?"),
-            buttons(id, "Cancel", "Start"),
+            ui::title(format!("{name} is off")),
+            ui::footnote("Start it and connect to its console?"),
+            buttons(id, "Cancel", "Start", false),
         ]
-        .spacing(12),
+        .spacing(ui::SPACE_M),
         Prompt::Credential {
             title,
             username,
@@ -1487,38 +1564,42 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
             message,
             ..
         } => {
-            let mut c = column![text(title.as_str()).size(22)].spacing(12);
+            let mut c = column![ui::title(title.as_str())].spacing(ui::SPACE_M);
             if *rejected {
-                c = c.push(text(
+                c = c.push(ui::error(
                     message
                         .clone()
                         .unwrap_or_else(|| "That didn't work. Try again.".into()),
                 ));
             }
+            let mut rows = vec![];
             if let Some(u) = username {
-                c = c.push(text_input(username_label, u).on_input(TabMessage::Username));
+                rows.push(ui::form_row(
+                    *username_label,
+                    ui::field("", u).on_input(TabMessage::Username),
+                ));
             }
-            c = c.push(
-                text_input(secret_label, secret)
+            rows.push(ui::form_row(
+                *secret_label,
+                ui::field("", secret)
                     .secure(true)
                     .on_input(TabMessage::Secret)
                     .on_submit(TabMessage::Answer(id, true)),
-            );
+            ));
             if *can_save {
-                c = c.push(
-                    checkbox(*save)
-                        .label("Save in this vault")
-                        .on_toggle(TabMessage::Save),
-                );
+                rows.push(ui::form_row(
+                    "Save in this vault",
+                    ui::switch(*save).on_toggle(TabMessage::Save),
+                ));
             }
             if let Some(on) = save_for_me {
-                c = c.push(
-                    checkbox(*on)
-                        .label("Save for me")
-                        .on_toggle(TabMessage::SaveForMe),
-                );
+                rows.push(ui::form_row(
+                    "Save for me",
+                    ui::switch(*on).on_toggle(TabMessage::SaveForMe),
+                ));
             }
-            c.push(buttons(id, "Cancel", "Sign In"))
+            c.push(ui::section(None, rows, None))
+                .push(buttons(id, "Cancel", "Sign In", false))
         }
         Prompt::Kbd {
             name,
@@ -1532,22 +1613,34 @@ fn prompt_view(prompt: &Prompt) -> Element<'_, TabMessage> {
             } else {
                 name.as_str()
             };
-            let mut c = column![text(title).size(22)].spacing(12);
+            let mut c = column![ui::title(title)].spacing(ui::SPACE_M);
             if !instructions.is_empty() {
-                c = c.push(text(instructions.as_str()));
+                c = c.push(ui::footnote(instructions.as_str()));
             }
-            for (i, (q, a)) in questions.iter().zip(answers).enumerate() {
-                c = c.push(text(q.text.as_str())).push(
-                    text_input("", a)
-                        .secure(!q.echo)
-                        .on_input(move |s| TabMessage::KbdAnswer(i, s))
-                        .on_submit(TabMessage::Answer(id, true)),
-                );
-            }
-            c.push(buttons(id, "Cancel", "Continue"))
+            let rows = questions
+                .iter()
+                .zip(answers)
+                .enumerate()
+                .map(|(i, (q, a))| {
+                    ui::form_row(
+                        q.text.as_str(),
+                        ui::field("", a)
+                            .secure(!q.echo)
+                            .on_input(move |s| TabMessage::KbdAnswer(i, s))
+                            .on_submit(TabMessage::Answer(id, true)),
+                    )
+                })
+                .collect();
+            c.push(ui::section(None, rows, None))
+                .push(buttons(id, "Cancel", "Continue", false))
         }
     };
-    content.max_width(480).into()
+    container(content)
+        .padding(20)
+        .width(Fill)
+        .max_width(480)
+        .style(ui::card_style)
+        .into()
 }
 
 #[cfg(test)]
