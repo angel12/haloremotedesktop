@@ -62,6 +62,17 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
         try record("verifyQr \(payload)")
         return qrMatches
     }
+    // Recovery (slice 5).
+    var historyItems: [HistoryItem] = []
+    var pending: [PendingRecoverInfo] = []
+    var vaultRecovery = VaultRecovery(state: .notSet, fingerprint: nil)
+    func history() throws -> [HistoryItem] { try record("history"); return historyItems }
+    func pendingRecovers() throws -> [PendingRecoverInfo] { try record("pendingRecovers"); return pending }
+    func readd(userId: String) throws { try record("readd \(userId)") }
+    func recovery() throws -> VaultRecovery { try record("recovery"); return vaultRecovery }
+    func removeInstead(userId: String) throws { try record("removeInstead \(userId)") }
+    func setRecovery(on: Bool) throws { try record("setRecovery \(on)") }
+    func trustNewRecoveryKey(fingerprint: String) throws { try record("trustNewRecoveryKey \(fingerprint)") }
 }
 
 @MainActor
@@ -92,6 +103,19 @@ final class MembersModelTests: XCTestCase {
                        "a departed member shows Removal pending whatever their key")
         XCTAssertEqual(MemberPresentation.displayName(member("ada", me: true)), "ada (you)")
         XCTAssertEqual(MemberPresentation.displayName(member("bea")), "bea")
+    }
+
+    /// Slice 5: a pin moved by an admin-approved reset is "Keys reset <date>", not a warning.
+    func testAResetKeyIsCaptionedWithItsDateAndIsNoWarning() {
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        let badge = MemberPresentation.badge(for: member("bob", trust: .keysReset(at: 1_800_000_000)))
+        XCTAssertEqual(badge, .keysReset(at))
+        XCTAssertEqual(badge.title, "Keys reset \(at.formatted(date: .abbreviated, time: .omitted))")
+        XCTAssertTrue(badge.title.hasPrefix("Keys reset "))
+        XCTAssertFalse(badge.isWarning)
+        XCTAssertEqual(MemberPresentation.badge(for: .keysReset(at: 0)), .keysReset(Date(timeIntervalSince1970: 0)))
+        XCTAssertEqual(MemberPresentation.badge(for: member("bob", trust: .keysReset(at: 5), departed: true)),
+                       .removalPending)
     }
 
     func testWhichActionsEachRoleSees() {

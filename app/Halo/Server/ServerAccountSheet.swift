@@ -116,6 +116,27 @@ struct ServerAccountView: View {
                     Text("Forgets \(server.host) on this device.")
                 }
             }
+            if !server.recovery.regrantRefusals.isEmpty {
+                // Refused re-grants of vaults that aren't on this device (recoveryRegrantRefused).
+                Section("Recovery") {
+                    ForEach(server.recovery.regrantRefusals, id: \.self) { refusal in
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label("Couldn't recover a member's access to vault \(ServerVaultRow.shortId(refusal.vaultId))",
+                                      systemImage: "exclamationmark.circle")
+                                    .foregroundStyle(.orange)
+                                Text(refusal.message).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Dismiss", systemImage: "xmark") { server.dismiss(refusal) }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("regrantRefused-\(ServerVaultRow.shortId(refusal.vaultId))")
+                    }
+                }
+            }
             if let notice {
                 Text(notice).accessibilityIdentifier("serverAccountNotice")
             }

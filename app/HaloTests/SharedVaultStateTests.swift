@@ -457,6 +457,98 @@ final class SharedVaultStateTests: XCTestCase {
         }
         XCTAssertNil(err(.invalid).title)
     }
+
+    // MARK: Admin recovery (slice 5)
+
+    func testATurnedOnVaultIsADismissibleNoticeWithTurnOff() async throws {
+        let vault = try await localVault()
+        vault.noteRecoveryTurnedOn()
+        let notice = try XCTUnwrap(vault.sharedNotices.first)
+        XCTAssertEqual(notice, .recoveryTurnedOn(vault: vault.name))
+        XCTAssertEqual(notice.title, "\(vault.name) is now recoverable by admins")
+        XCTAssertEqual(notice.identifier, "recoveryTurnedOn")
+        XCTAssertEqual(notice.actionTitle, "Turn Off…")
+        XCTAssertTrue(notice.isDismissible)
+        XCTAssertFalse(notice.isBlocking)
+        vault.dismiss(notice)
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+        vault.noteRecoveryTurnedOn()
+        vault.recoveryTurnedOff()
+        XCTAssertTrue(vault.sharedNotices.isEmpty, "turning it off ends the notice")
+    }
+
+    func testAChangedRecoveryKeyStaysUntilTrustedAndShowsItsFingerprint() async throws {
+        let vault = try await localVault()
+        vault.noteRecoveryKeyChanged(fingerprint: "11111 22222")
+        let notice = try XCTUnwrap(vault.sharedNotices.first)
+        XCTAssertEqual(notice, .recoveryKeyChanged(fingerprint: "11111 22222"))
+        XCTAssertEqual(notice.title, "The server's recovery key changed")
+        XCTAssertTrue(try XCTUnwrap(notice.detail).contains("11111 22222"))
+        XCTAssertEqual(notice.identifier, "recoveryKeyChanged")
+        XCTAssertEqual(notice.actionTitle, "Trust New Key…")
+        XCTAssertFalse(notice.isDismissible)
+        vault.dismiss(notice)
+        XCTAssertEqual(vault.sharedNotices.count, 1, "only trusting the key ends it")
+        vault.recoveryKeyTrusted()
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
+    func testMembersWaitingForAReaddAreCountedUntilNoneAreLeft() async throws {
+        let vault = try await localVault()
+        vault.pendingRecovers(count: 1)
+        XCTAssertEqual(vault.sharedNotices.map(\.title), ["Waiting for you: 1 member with reset keys"])
+        vault.pendingRecovers(count: 2)
+        let notice = try XCTUnwrap(vault.sharedNotices.first)
+        XCTAssertEqual(notice.title, "Waiting for you: 2 members with reset keys")
+        XCTAssertEqual(notice.identifier, "pendingRecovers")
+        XCTAssertFalse(notice.isDismissible)
+        XCTAssertNotNil(notice.actionTitle)
+        vault.pendingRecovers(count: 0)
+        XCTAssertTrue(vault.sharedNotices.isEmpty)
+    }
+
+    func testARefusedRegrantIsADismissibleNoticeKeptOnce() async throws {
+        let vault = try await localVault()
+        vault.regrantRefused(message: "Its recovery copy doesn't match.")
+        vault.regrantRefused(message: "Its recovery copy doesn't match.")
+        vault.regrantRefused(message: "Its member list doesn't check out.")
+        let notices = vault.sharedNotices
+        XCTAssertEqual(notices.count, 2)
+        XCTAssertEqual(notices[0].title, "Couldn't recover a member's access to this vault")
+        XCTAssertEqual(notices[0].detail, "Its recovery copy doesn't match.")
+        XCTAssertTrue(notices.allSatisfy(\.isDismissible))
+        XCTAssertNil(notices[0].actionTitle)
+        XCTAssertEqual(Set(notices.map(\.identifier)).count, 2)
+        vault.dismiss(notices[0])
+        XCTAssertEqual(vault.sharedNotices.map(\.detail), ["Its member list doesn't check out."])
+    }
+
+    func testRecoveryNoticeIdentifiersAreDistinct() {
+        let notices: [SharedVaultNotice] = [.recoveryTurnedOn(vault: "Work"), .recoveryKeyChanged(fingerprint: "1"),
+                                            .pendingRecovers(count: 1), .regrantRefused(message: "x")]
+        XCTAssertEqual(Set(notices.map(\.identifier)).count, notices.count)
+    }
+
+    func testRecoveryErrorsHaveTheirOwnWords() {
+        func err(_ kind: ErrorKind, _ text: String = "m") -> HaloError {
+            .Failed(kind: kind, message: text, retryable: false)
+        }
+        XCTAssertEqual(presentableMessage(err(.recoveryNotSetUp)), "No recovery key is set up on this server yet.")
+        XCTAssertEqual(presentableMessage(err(.notRecoveryAdmin)), "Only Recovery admins can do that.")
+        XCTAssertEqual(presentableMessage(err(.recoveryRequestPending)),
+                       "You already asked for recovery. Wait for a Recovery admin, or cancel the request.")
+        XCTAssertEqual(presentableMessage(err(.keysReset)),
+                       "An administrator reset your keys. Ask for recovery to set up new ones.")
+        XCTAssertEqual(presentableMessage(err(.recoveryKeyChanged)), "The server's recovery key changed.")
+        XCTAssertEqual(presentableMessage(err(.escrowMismatch)),
+                       "This vault's recovery copy doesn't match its signed member list.")
+        XCTAssertEqual(presentableMessage(err(.breakGlassMismatch)),
+                       "That code doesn't match this server's recovery key.")
+        // An approval that stood is not a failed approval: Rust's words are kept, whatever the kind.
+        let stood = "The request was approved, but Team's recovery copy doesn't match its signed member list."
+        XCTAssertEqual(presentableMessage(err(.escrowMismatch, stood)), stood)
+        XCTAssertEqual(presentableMessage(err(.memberLogMismatch, stood)), stood)
+    }
 }
 
 /// Collects values from any thread.

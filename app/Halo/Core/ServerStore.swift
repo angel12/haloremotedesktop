@@ -26,6 +26,14 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     private let onGroupGrantsProgress: @Sendable (String, UInt32, UInt64) -> Void
     private let onGroupGrantRefused: @Sendable (String, String, String) -> Void
     private let onLeftGroups: @Sendable (String, [String]) -> Void
+    private let onRecoveryRequests: @Sendable (UInt32) -> Void
+    private let onRecoveryHolders: @Sendable (UInt32) -> Void
+    private let onPendingRecovers: @Sendable (String) -> Void
+    private let onRecoveryRequestState: @Sendable (RecoveryRequestState) -> Void
+    private let onRecoveryTurnedOn: @Sendable (String) -> Void
+    private let onRecoveryKeyChanged: @Sendable (String, String) -> Void
+    private let onRecoveryProgress: @Sendable (UInt32, UInt32, UInt64) -> Void
+    private let onRegrantRefused: @Sendable (String, String) -> Void
 
     init(keyStore: VaultKeyStore, onStatus: @escaping @Sendable () -> Void,
          onVaultStatus: @escaping @Sendable (String) -> Void, onVaultGone: @escaping @Sendable (String) -> Void,
@@ -37,7 +45,15 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
          onGroupRulesRemoved: @escaping @Sendable (String, [String]) -> Void = { _, _ in },
          onGroupGrantsProgress: @escaping @Sendable (String, UInt32, UInt64) -> Void = { _, _, _ in },
          onGroupGrantRefused: @escaping @Sendable (String, String, String) -> Void = { _, _, _ in },
-         onLeftGroups: @escaping @Sendable (String, [String]) -> Void = { _, _ in }) {
+         onLeftGroups: @escaping @Sendable (String, [String]) -> Void = { _, _ in },
+         onRecoveryRequests: @escaping @Sendable (UInt32) -> Void = { _ in },
+         onRecoveryHolders: @escaping @Sendable (UInt32) -> Void = { _ in },
+         onPendingRecovers: @escaping @Sendable (String) -> Void = { _ in },
+         onRecoveryRequestState: @escaping @Sendable (RecoveryRequestState) -> Void = { _ in },
+         onRecoveryTurnedOn: @escaping @Sendable (String) -> Void = { _ in },
+         onRecoveryKeyChanged: @escaping @Sendable (String, String) -> Void = { _, _ in },
+         onRecoveryProgress: @escaping @Sendable (UInt32, UInt32, UInt64) -> Void = { _, _, _ in },
+         onRegrantRefused: @escaping @Sendable (String, String) -> Void = { _, _ in }) {
         self.keyStore = keyStore
         self.onStatus = onStatus
         self.onVaultStatus = onVaultStatus
@@ -51,6 +67,14 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
         self.onGroupGrantsProgress = onGroupGrantsProgress
         self.onGroupGrantRefused = onGroupGrantRefused
         self.onLeftGroups = onLeftGroups
+        self.onRecoveryRequests = onRecoveryRequests
+        self.onRecoveryHolders = onRecoveryHolders
+        self.onPendingRecovers = onPendingRecovers
+        self.onRecoveryRequestState = onRecoveryRequestState
+        self.onRecoveryTurnedOn = onRecoveryTurnedOn
+        self.onRecoveryKeyChanged = onRecoveryKeyChanged
+        self.onRecoveryProgress = onRecoveryProgress
+        self.onRegrantRefused = onRegrantRefused
     }
 
     /// True only once stored: Rust keeps the new token unused until then and asks again.
@@ -90,6 +114,72 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
         onGroupGrantRefused(entryId, username, reason)
     }
     func membersLeftGroups(entryId: String, usernames: [String]) { onLeftGroups(entryId, usernames) }
+
+    // Recovery (slice 5).
+    func recoveryRequestsChanged(count: UInt32) { onRecoveryRequests(count) }
+    func recoveryHoldersChanged(count: UInt32) { onRecoveryHolders(count) }
+    func pendingRecoversChanged(entryId: String) { onPendingRecovers(entryId) }
+    func recoveryRequestChanged(state: RecoveryRequestState) { onRecoveryRequestState(state) }
+    func recoveryTurnedOn(entryId: String) { onRecoveryTurnedOn(entryId) }
+    func recoveryKeyChanged(entryId: String, fingerprint: String) { onRecoveryKeyChanged(entryId, fingerprint) }
+    func recoveryProgress(done: UInt32, total: UInt32) {
+        // Numbered like `groupGrantsProgress`: the hops to the main actor may reorder.
+        let sequence = lock.withLock { () -> UInt64 in
+            progressSequence += 1
+            return progressSequence
+        }
+        onRecoveryProgress(done, total, sequence)
+    }
+    func recoveryRegrantRefused(vaultId: String, message: String) { onRegrantRefused(vaultId, message) }
+}
+
+/// A server account's recovery state from its listener (slice 5): the Recovery admin's badge
+/// counts, the user's own request, a pass's progress and the refused re-grants of vaults
+/// this device doesn't have. Plain state, so it is testable without an account.
+struct ServerRecoveryState: Equatable {
+    /// One refused background re-grant (`recoveryRegrantRefused`) of a server vault not on this device.
+    struct RegrantRefusal: Equatable, Hashable {
+        var vaultId: String
+        var message: String
+    }
+
+    /// Open recovery requests (holders and break-glass only); 0 clears the badge.
+    var requestCount: UInt32 = 0
+    /// Recovery admins waiting to be given the key; 0 clears the badge.
+    var waitingHolderCount: UInt32 = 0
+    /// The state of this user's own latest request; nil when they never asked.
+    var requestState: RecoveryRequestState?
+    /// The vaults of a recovery pass (an approval, a holder's re-grants); nil once done.
+    var progress: VaultStore.RotationProgress?
+    /// Refused re-grants of vaults that aren't on this device, oldest first, until dismissed.
+    var regrantRefusals: [RegrantRefusal] = []
+    private var lastProgressSequence: UInt64 = 0
+
+    /// The most refusals kept; the oldest are dropped.
+    static let refusalLimit = 10
+
+    /// `recoveryProgress`: `sequence` is the bridge's numbering; an older update is ignored
+    /// (returns false). The pass is over once every vault is done (or there was none).
+    @discardableResult
+    mutating func progress(done: UInt32, total: UInt32, sequence: UInt64? = nil) -> Bool {
+        if let sequence {
+            guard sequence > lastProgressSequence else { return false }
+            lastProgressSequence = sequence
+        }
+        progress = total == 0 || done >= total ? nil : VaultStore.RotationProgress(done: done, total: total)
+        return true
+    }
+
+    mutating func regrantRefused(vaultId: String, message: String) {
+        let refusal = RegrantRefusal(vaultId: vaultId, message: message)
+        guard !regrantRefusals.contains(refusal) else { return }
+        regrantRefusals.append(refusal)
+        if regrantRefusals.count > Self.refusalLimit {
+            regrantRefusals.removeFirst(regrantRefusals.count - Self.refusalLimit)
+        }
+    }
+
+    mutating func dismiss(_ refusal: RegrantRefusal) { regrantRefusals.removeAll { $0 == refusal } }
 }
 
 /// One server account (one per server): its sign-in state, its sync status and its
@@ -108,6 +198,8 @@ final class ServerStore: Identifiable {
     private(set) var resumed = false
     /// There was no refresh token, or this device signed out: "Sign in again".
     private(set) var needsSignIn = false
+    /// Recovery (slice 5), from the listener.
+    private(set) var recovery = ServerRecoveryState()
 
     @ObservationIgnored let account: ServerAccount
     @ObservationIgnored let keyStore: VaultKeyStore
@@ -133,6 +225,19 @@ final class ServerStore: Identifiable {
     @ObservationIgnored var onGroupGrantsProgress: ((String, UInt32, UInt64) -> Void)?
     @ObservationIgnored var onGroupGrantRefused: ((String, String, String) -> Void)?
     @ObservationIgnored var onMembersLeftGroups: ((String, [String]) -> Void)?
+    /// Recovery (slice 5), after `recovery` was updated: the admin's badge counts, the vaults a
+    /// Manager must re-add changed (entry), the user's own request moved on, a vault turned
+    /// recoverable by itself (entry), the server's recovery key changed to one this device can't
+    /// confirm (entry, fingerprint), a pass advanced (done, total), a background re-grant was
+    /// refused (SERVER vault id, message).
+    @ObservationIgnored var onRecoveryRequestsChanged: ((UInt32) -> Void)?
+    @ObservationIgnored var onRecoveryHoldersChanged: ((UInt32) -> Void)?
+    @ObservationIgnored var onPendingRecoversChanged: ((String) -> Void)?
+    @ObservationIgnored var onRecoveryRequestChanged: ((RecoveryRequestState) -> Void)?
+    @ObservationIgnored var onRecoveryTurnedOn: ((String) -> Void)?
+    @ObservationIgnored var onRecoveryKeyChanged: ((String, String) -> Void)?
+    @ObservationIgnored var onRecoveryProgress: ((UInt32, UInt32) -> Void)?
+    @ObservationIgnored var onRegrantRefused: ((String, String) -> Void)?
 
     /// Sets the listener first, as `resume` and token rotation need it.
     init(account: ServerAccount, keyStore: VaultKeyStore, passphrases: PassphraseSchedule) {
@@ -170,6 +275,22 @@ final class ServerStore: Identifiable {
             },
             onLeftGroups: { [weak self] entry, names in
                 Task { @MainActor in self?.onMembersLeftGroups?(entry, names) }
+            },
+            onRecoveryRequests: { [weak self] count in Task { @MainActor in self?.recoveryRequestsChanged(count) } },
+            onRecoveryHolders: { [weak self] count in Task { @MainActor in self?.recoveryHoldersChanged(count) } },
+            onPendingRecovers: { [weak self] entry in Task { @MainActor in self?.onPendingRecoversChanged?(entry) } },
+            onRecoveryRequestState: { [weak self] state in
+                Task { @MainActor in self?.recoveryRequestChanged(state) }
+            },
+            onRecoveryTurnedOn: { [weak self] entry in Task { @MainActor in self?.onRecoveryTurnedOn?(entry) } },
+            onRecoveryKeyChanged: { [weak self] entry, fingerprint in
+                Task { @MainActor in self?.onRecoveryKeyChanged?(entry, fingerprint) }
+            },
+            onRecoveryProgress: { [weak self] done, total, sequence in
+                Task { @MainActor in self?.recoveryProgress(done: done, total: total, sequence: sequence) }
+            },
+            onRegrantRefused: { [weak self] vaultId, message in
+                Task { @MainActor in self?.onRegrantRefused?(vaultId, message) }
             }
         )
         self.bridge = bridge
@@ -188,6 +309,14 @@ final class ServerStore: Identifiable {
     /// from the last live session (at launch nothing has been refreshed yet).
     var passphraseEveryDays: UInt32? { info.passphraseEveryDays ?? passphrases.period(id) }
     var passphraseDue: Bool { passphrases.isDue(id, everyDays: passphraseEveryDays) }
+    /// Open recovery requests for a Recovery admin's badge.
+    var recoveryRequestCount: UInt32 { recovery.requestCount }
+    /// Recovery admins waiting to be given the key, for the badge.
+    var waitingHolderCount: UInt32 { recovery.waitingHolderCount }
+    /// This user's own latest recovery request (nil: never asked).
+    var recoveryRequestState: RecoveryRequestState? { recovery.requestState }
+    /// A recovery pass's vaults done of the total; nil when none is running.
+    var recoveryProgress: VaultStore.RotationProgress? { recovery.progress }
 
     /// What a vault of this account shows: nil before the account was resumed (its
     /// vaults are locked anyway), signed out without a token, else its own status.
@@ -201,10 +330,68 @@ final class ServerStore: Identifiable {
     func refresh() {
         info = account.info()
         status = account.status()
+        recovery.requestState = info.recoveryRequest
         // While a session is live, `info` carries the server's setting (nil = off).
         if resumed, status != .signedOut { passphrases.recordPeriod(id, everyDays: info.passphraseEveryDays) }
         for entry in Array(vaultStatuses.keys) { vaultStatuses[entry] = account.vaultStatus(entryId: entry) }
         onStatusChange?()
+    }
+
+    // MARK: Recovery (slice 5)
+
+    func recoveryRequestsChanged(_ count: UInt32) {
+        recovery.requestCount = count
+        onRecoveryRequestsChanged?(count)
+    }
+
+    func recoveryHoldersChanged(_ count: UInt32) {
+        recovery.waitingHolderCount = count
+        onRecoveryHoldersChanged?(count)
+    }
+
+    func recoveryRequestChanged(_ state: RecoveryRequestState) {
+        recovery.requestState = state
+        onRecoveryRequestChanged?(state)
+    }
+
+    func recoveryProgress(done: UInt32, total: UInt32, sequence: UInt64? = nil) {
+        if recovery.progress(done: done, total: total, sequence: sequence) { onRecoveryProgress?(done, total) }
+    }
+
+    /// A refused re-grant of a server vault this device doesn't have: shown on the account.
+    func noteRegrantRefused(vaultId: String, message: String) {
+        recovery.regrantRefused(vaultId: vaultId, message: message)
+    }
+
+    func dismiss(_ refusal: ServerRecoveryState.RegrantRefusal) { recovery.dismiss(refusal) }
+
+    /// The entry on this device of a SERVER vault id (blocks on the network: runs detached);
+    /// nil when it isn't here or the list can't be read.
+    func entryId(ofServerVault vaultId: String) async -> String? {
+        let account = account
+        let listed = await Task.detached { try? account.listVaults() }.value
+        return listed?.first { $0.vaultId == vaultId }?.entryId
+    }
+
+    /// How many members of a vault wait for a Manager's re-add (Managers only; nil when the
+    /// list can't be read or isn't this member's to see). Blocks on the network: runs detached.
+    func pendingRecoverCount(entryId: String) async -> Int? {
+        let account = account
+        return await Task.detached { try? account.vaultMembers(entryId: entryId).pendingRecovers().count }.value
+    }
+
+    /// Turns a vault's admin recovery on or off (Managers; Off asks for a rotation).
+    func setRecovery(entryId: String, on: Bool) async throws {
+        let account = account
+        try await Task.detached { try account.vaultMembers(entryId: entryId).setRecovery(on: on) }.value
+    }
+
+    /// Trusts the server's new recovery key, by the fingerprint the Manager was SHOWN.
+    func trustNewRecoveryKey(entryId: String, fingerprint: String) async throws {
+        let account = account
+        try await Task.detached {
+            try account.vaultMembers(entryId: entryId).trustNewRecoveryKey(fingerprint: fingerprint)
+        }.value
     }
 
     func refreshVault(_ entryId: String) {

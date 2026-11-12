@@ -54,7 +54,10 @@ func signInMessage(_ error: Error, host: String) -> String {
 /// A user-presentable message for any error thrown while talking to the core or Keychain.
 func presentableMessage(_ error: Error) -> String {
     if let halo = error as? HaloError {
-        if let wording = SharedVaultWording.message(for: halo.kind, detail: halo.userMessage) { return wording }
+        // An approval that stood but left a vault needing attention: Rust's words say so.
+        if halo.userMessage.hasPrefix(RecoveryWording.approvedButPrefix) { return halo.userMessage }
+        if let wording = SharedVaultWording.message(for: halo.kind, detail: halo.userMessage)
+            ?? RecoveryWording.message(for: halo.kind) { return wording }
         return halo.userMessage
     }
     return "Something went wrong: \(error.localizedDescription)"
@@ -88,6 +91,25 @@ enum SharedVaultWording {
         case .keysMismatch:
             ("This vault's keys don't match its signed member list",
              "\(vault) stays as it was until the server's keys can be trusted.")
+        }
+    }
+}
+
+/// Admin recovery's wording (slice 5), for the errors Rust raises with its own text.
+enum RecoveryWording {
+    /// `approveRecoveryRequest` failed after the approval stood: not a failed approval.
+    static let approvedButPrefix = "The request was approved, but"
+
+    static func message(for kind: ErrorKind) -> String? {
+        switch kind {
+        case .recoveryNotSetUp: "No recovery key is set up on this server yet."
+        case .notRecoveryAdmin: "Only Recovery admins can do that."
+        case .recoveryRequestPending: "You already asked for recovery. Wait for a Recovery admin, or cancel the request."
+        case .keysReset: "An administrator reset your keys. Ask for recovery to set up new ones."
+        case .recoveryKeyChanged: "The server's recovery key changed."
+        case .escrowMismatch: "This vault's recovery copy doesn't match its signed member list."
+        case .breakGlassMismatch: "That code doesn't match this server's recovery key."
+        default: nil
         }
     }
 }

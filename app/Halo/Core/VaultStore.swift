@@ -112,6 +112,16 @@ final class VaultStore: Identifiable {
     /// Dismissible directory-group notices (refused grants, departures, rules removed by an
     /// administrator), oldest first; an identical notice is kept once.
     private(set) var groupNotices: [SharedVaultNotice] = []
+    /// Admin recovery (slice 5): this Manager device turned the vault recoverable by itself
+    /// (`recoveryTurnedOn`), until dismissed or turned off.
+    private(set) var recoveryTurnedOn = false
+    /// The server's recovery key changed to one this device can't confirm (`recoveryKeyChanged`):
+    /// the fingerprint to compare with a Recovery admin, until the Manager trusts it.
+    private(set) var changedRecoveryKey: String?
+    /// Members an admin's approval reset who wait for a Manager's re-add (`pendingRecovers()`).
+    private(set) var pendingRecoverCount = 0
+    /// Refused background re-grants (`recoveryRegrantRefused`), oldest first, until dismissed.
+    private(set) var regrantRefusals: [String] = []
 
     /// Nil when the database couldn't be opened (`phase` is `.failed`).
     @ObservationIgnored private(set) var core: HaloCore?
@@ -288,6 +298,32 @@ final class VaultStore: Identifiable {
         addGroupNotice(.rulesRemovedByAdmin(groupNames: groupNames))
     }
 
+    // MARK: Admin recovery (slice 5)
+
+    /// `recoveryTurnedOn`: "<vault> is now recoverable by admins", with Turn Off.
+    func noteRecoveryTurnedOn() { recoveryTurnedOn = true }
+
+    /// Recovery was turned off here: the one-time notice has served its purpose.
+    func recoveryTurnedOff() { recoveryTurnedOn = false }
+
+    /// `recoveryKeyChanged`: the Manager compares `fingerprint` and may trust it.
+    func noteRecoveryKeyChanged(fingerprint: String) { changedRecoveryKey = fingerprint }
+
+    /// `trustNewRecoveryKey` succeeded: the vault moved to the new key.
+    func recoveryKeyTrusted() { changedRecoveryKey = nil }
+
+    /// `pendingRecovers()` was read again (`pendingRecoversChanged`, a Manager's open).
+    func pendingRecovers(count: Int) { pendingRecoverCount = max(0, count) }
+
+    /// `recoveryRegrantRefused` for this vault: a holder pass signed nothing for a member.
+    func regrantRefused(message: String) {
+        guard !regrantRefusals.contains(message) else { return }
+        regrantRefusals.append(message)
+        if regrantRefusals.count > Self.groupNoticeLimit {
+            regrantRefusals.removeFirst(regrantRefusals.count - Self.groupNoticeLimit)
+        }
+    }
+
     private func addGroupNotice(_ notice: SharedVaultNotice) {
         guard !groupNotices.contains(notice) else { return }
         groupNotices.append(notice)
@@ -297,12 +333,14 @@ final class VaultStore: Identifiable {
     }
 
     /// Dismisses a banner the person may dismiss (a refused edit, a removal by the administrator,
-    /// a directory-group notice).
+    /// a directory-group notice, a recovery notice).
     func dismiss(_ notice: SharedVaultNotice) {
         switch notice {
         case .noPermission: permissionNotice = false
         case .removedByAdmin(let username): adminRemovals.removeAll { $0 == username }
         case .grantRefused, .leftGroups, .rulesRemovedByAdmin: groupNotices.removeAll { $0 == notice }
+        case .recoveryTurnedOn: recoveryTurnedOn = false
+        case .regrantRefused(let message): regrantRefusals.removeAll { $0 == message }
         default: break
         }
     }
@@ -313,10 +351,14 @@ final class VaultStore: Identifiable {
         if let rotation { notices.append(.updatingKeys(vault: name, progress: rotation)) }
         else if rotationDue { notices.append(.rotationPending) }
         if let trustProblem { notices.append(.trust(trustProblem, vault: name)) }
+        if let changedRecoveryKey { notices.append(.recoveryKeyChanged(fingerprint: changedRecoveryKey)) }
+        if pendingRecoverCount > 0 { notices.append(.pendingRecovers(count: pendingRecoverCount)) }
         if permissionNotice { notices.append(.noPermission) }
         notices += adminRemovals.map { .removedByAdmin(username: $0) }
         if groupGrantsAdding > 0 { notices.append(.addingFromGroups(count: groupGrantsAdding)) }
         notices += groupNotices
+        if recoveryTurnedOn { notices.append(.recoveryTurnedOn(vault: name)) }
+        notices += regrantRefusals.map { .regrantRefused(message: $0) }
         return notices
     }
 
@@ -585,6 +627,14 @@ enum SharedVaultNotice: Equatable {
     case leftGroups(usernames: [String])
     /// Rules the server's administrator deleted; this device signed their removal.
     case rulesRemovedByAdmin(groupNames: [String])
+    /// A Manager's device turned admin recovery on by itself (dismissible; Turn Off).
+    case recoveryTurnedOn(vault: String)
+    /// Managers: the server's recovery key changed to one this device can't confirm (Trust New Key).
+    case recoveryKeyChanged(fingerprint: String)
+    /// Managers: members whose keys an admin reset wait to be re-added or removed.
+    case pendingRecovers(count: Int)
+    /// A background holder pass refused to re-grant a recovered member here (dismissible).
+    case regrantRefused(message: String)
 
     var title: String {
         switch self {
@@ -599,6 +649,10 @@ enum SharedVaultNotice: Equatable {
             "\(usernames.joined(separator: ", ")) no longer \(usernames.count == 1 ? "has" : "have") access through their groups."
         case .rulesRemovedByAdmin(let groupNames):
             "An administrator removed the group rules for \(groupNames.joined(separator: ", "))."
+        case .recoveryTurnedOn(let vault): "\(vault) is now recoverable by admins"
+        case .recoveryKeyChanged: "The server's recovery key changed"
+        case .pendingRecovers(let count): "Waiting for you: \(count) \(count == 1 ? "member" : "members") with reset keys"
+        case .regrantRefused: "Couldn't recover a member's access to this vault"
         }
     }
 
@@ -612,6 +666,13 @@ enum SharedVaultNotice: Equatable {
         case .removedByAdmin:
             "Halo signed the removal for this vault and changed its keys. Ask your server's admin if this is unexpected."
         case .addingFromGroups, .grantRefused, .leftGroups, .rulesRemovedByAdmin: nil
+        case .recoveryTurnedOn:
+            "If a member loses their passphrase and Recovery Key, a Recovery admin can give them this vault back."
+        case .recoveryKeyChanged(let fingerprint):
+            "Compare this fingerprint with a Recovery admin before you trust it: \(fingerprint). Until then this vault stays on its old key."
+        case .pendingRecovers:
+            "An admin approved a reset of their keys. Re-add them or remove them in Members; until then this vault's keys can't change."
+        case .regrantRefused(let message): message
         }
     }
 
@@ -625,7 +686,18 @@ enum SharedVaultNotice: Equatable {
     var isDismissible: Bool {
         switch self {
         case .noPermission, .removedByAdmin, .grantRefused, .leftGroups, .rulesRemovedByAdmin: true
+        case .recoveryTurnedOn, .regrantRefused: true
         default: false
+        }
+    }
+
+    /// The notice's button, if it has one.
+    var actionTitle: String? {
+        switch self {
+        case .recoveryTurnedOn: "Turn Off…"
+        case .recoveryKeyChanged: "Trust New Key…"
+        case .pendingRecovers: "Members…"
+        default: nil
         }
     }
 
@@ -642,6 +714,10 @@ enum SharedVaultNotice: Equatable {
         case .grantRefused(let username, let reason): "grantRefused-\(username)-\(reason)"
         case .leftGroups(let usernames): "leftGroups-\(usernames.joined(separator: ","))"
         case .rulesRemovedByAdmin(let groupNames): "rulesRemovedByAdmin-\(groupNames.joined(separator: ","))"
+        case .recoveryTurnedOn: "recoveryTurnedOn"
+        case .recoveryKeyChanged: "recoveryKeyChanged"
+        case .pendingRecovers: "pendingRecovers"
+        case .regrantRefused(let message): "regrantRefused-\(message)"
         }
     }
 }

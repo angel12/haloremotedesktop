@@ -74,6 +74,85 @@ final class ServerStoreTests: XCTestCase {
         await fulfillment(of: [gone], timeout: 5)
     }
 
+    // MARK: Recovery (slice 5)
+
+    /// Each of the eight recovery callbacks reaches its handler, from Rust's thread, and hops
+    /// to the main actor the way `ServerStore` wires them.
+    func testTheBridgeForwardsTheEightRecoveryCallbacksToTheMainActor() async {
+        let seen = Seen()
+        let names = ["requests", "holders", "pending", "state", "turnedOn", "keyChanged", "progress", "refused"]
+        let arrived = names.map { expectation(description: $0) }
+        let hop: @Sendable (Int, String) -> Void = { index, value in
+            Task { @MainActor in
+                MainActor.assertIsolated()
+                seen.values.append("\(names[index]) \(value)")
+                arrived[index].fulfill()
+            }
+        }
+        let bridge = ServerBridge(
+            keyStore: EphemeralKeyStore(), onStatus: {}, onVaultStatus: { _ in }, onVaultGone: { _ in },
+            onRecoveryRequests: { hop(0, "\($0)") },
+            onRecoveryHolders: { hop(1, "\($0)") },
+            onPendingRecovers: { hop(2, $0) },
+            onRecoveryRequestState: { hop(3, "\($0)") },
+            onRecoveryTurnedOn: { hop(4, $0) },
+            onRecoveryKeyChanged: { hop(5, "\($0) \($1)") },
+            onRecoveryProgress: { hop(6, "\($0)/\($1) #\($2)") },
+            onRegrantRefused: { hop(7, "\($0) \($1)") })
+        DispatchQueue.global().async {
+            bridge.recoveryRequestsChanged(count: 2)
+            bridge.recoveryHoldersChanged(count: 1)
+            bridge.pendingRecoversChanged(entryId: "e1")
+            bridge.recoveryRequestChanged(state: .approved)
+            bridge.recoveryTurnedOn(entryId: "e2")
+            bridge.recoveryKeyChanged(entryId: "e3", fingerprint: "11111")
+            bridge.recoveryProgress(done: 1, total: 3)
+            bridge.recoveryRegrantRefused(vaultId: "v9", message: "No.")
+        }
+        await fulfillment(of: arrived, timeout: 5)
+        XCTAssertEqual(Set(seen.values), ["requests 2", "holders 1", "pending e1", "state approved", "turnedOn e2",
+                                          "keyChanged e3 11111", "progress 1/3 #1", "refused v9 No."])
+    }
+
+    func testTheBridgeNumbersRecoveryProgressInOrder() {
+        let lock = NSLock()
+        nonisolated(unsafe) var sequences: [UInt64] = []
+        let bridge = ServerBridge(keyStore: EphemeralKeyStore(), onStatus: {}, onVaultStatus: { _ in },
+                                  onVaultGone: { _ in },
+                                  onRecoveryProgress: { _, _, sequence in lock.withLock { sequences.append(sequence) } })
+        for n in 0..<3 { bridge.recoveryProgress(done: UInt32(n), total: 3) }
+        XCTAssertEqual(lock.withLock { sequences }, [1, 2, 3])
+    }
+
+    func testRecoveryCountsRequestStateAndProgress() {
+        var state = ServerRecoveryState()
+        state.requestCount = 3
+        state.waitingHolderCount = 1
+        state.requestState = .open
+        XCTAssertEqual([state.requestCount, state.waitingHolderCount], [3, 1])
+        XCTAssertTrue(state.progress(done: 1, total: 4, sequence: 2))
+        XCTAssertEqual(state.progress, VaultStore.RotationProgress(done: 1, total: 4))
+        XCTAssertFalse(state.progress(done: 0, total: 4, sequence: 1), "an older update is ignored")
+        XCTAssertEqual(state.progress?.done, 1)
+        XCTAssertTrue(state.progress(done: 4, total: 4, sequence: 3))
+        XCTAssertNil(state.progress, "a finished pass leaves no progress")
+        state.progress(done: 0, total: 0)
+        XCTAssertNil(state.progress, "a pass with no vaults shows nothing")
+    }
+
+    func testRefusedRegrantsOfVaultsNotHereAreKeptOnceUntilDismissed() {
+        var state = ServerRecoveryState()
+        state.regrantRefused(vaultId: "v1", message: "No.")
+        state.regrantRefused(vaultId: "v1", message: "No.")
+        state.regrantRefused(vaultId: "v2", message: "No.")
+        XCTAssertEqual(state.regrantRefusals.map(\.vaultId), ["v1", "v2"])
+        state.dismiss(state.regrantRefusals[0])
+        XCTAssertEqual(state.regrantRefusals.map(\.vaultId), ["v2"])
+        for n in 0..<(ServerRecoveryState.refusalLimit + 2) { state.regrantRefused(vaultId: "w\(n)", message: "No.") }
+        XCTAssertEqual(state.regrantRefusals.count, ServerRecoveryState.refusalLimit)
+        XCTAssertEqual(state.regrantRefusals.last?.vaultId, "w\(ServerRecoveryState.refusalLimit + 1)")
+    }
+
     // MARK: Passphrase every N days
 
     func testThePassphraseIsDueOnlyWhenTheServerAsksAndTheTimeIsUp() {
@@ -176,6 +255,12 @@ extension ServerStoreTests {
     static func freshDefaults() throws -> UserDefaults {
         try XCTUnwrap(UserDefaults(suiteName: "halo-test-\(UUID().uuidString)"))
     }
+}
+
+/// Values seen on the main actor.
+@MainActor
+private final class Seen: Sendable {
+    var values: [String] = []
 }
 
 /// Every save fails.

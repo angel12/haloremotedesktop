@@ -1099,7 +1099,38 @@ final class AppStore {
         server.onMembersLeftGroups = { [weak self] entry, names in
             self?.vault(entry)?.membersLeftGroups(names)
         }
+        // Admin recovery (slice 5): the counts, request state and progress live on the server.
+        server.onRecoveryTurnedOn = { [weak self] entry in self?.vault(entry)?.noteRecoveryTurnedOn() }
+        server.onRecoveryKeyChanged = { [weak self] entry, fingerprint in
+            self?.vault(entry)?.noteRecoveryKeyChanged(fingerprint: fingerprint)
+        }
+        server.onPendingRecoversChanged = { [weak self, weak server] entry in
+            guard let self, let server, let vault = self.vault(entry) else { return }
+            Task { await Self.refreshPendingRecovers(of: vault, on: server) }
+        }
+        server.onRegrantRefused = { [weak self, weak server] vaultId, message in
+            guard let self, let server else { return }
+            Task { await self.noteRegrantRefused(vaultId: vaultId, message: message, on: server) }
+        }
         return server
+    }
+
+    /// A Manager's count of members waiting for a re-add (none for anyone else).
+    static func refreshPendingRecovers(of vault: VaultStore, on server: ServerStore) async {
+        guard vault.access?.role == .manager else {
+            vault.pendingRecovers(count: 0)
+            return
+        }
+        if let count = await server.pendingRecoverCount(entryId: vault.id) { vault.pendingRecovers(count: count) }
+    }
+
+    /// A refused re-grant shows in the vault's section, or on the server when the vault isn't here.
+    func noteRegrantRefused(vaultId: String, message: String, on server: ServerStore) async {
+        if let entry = await server.entryId(ofServerVault: vaultId), let vault = vault(entry) {
+            vault.regrantRefused(message: message)
+        } else {
+            server.noteRegrantRefused(vaultId: vaultId, message: message)
+        }
     }
 
     /// A refused group grant: the notice, then the member list is read again.
@@ -1129,6 +1160,7 @@ final class AppStore {
     private func noteOpened(_ vault: VaultStore, on server: ServerStore) {
         guard vault.access?.role == .manager else { return }
         Task { await refreshMembers(of: vault) { await server.membersInfo(entryId: vault.id) } }
+        Task { await Self.refreshPendingRecovers(of: vault, on: server) }
     }
 
     /// The Keychain items the unlock prompt reads for server accounts: the refresh token
