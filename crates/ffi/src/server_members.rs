@@ -1007,7 +1007,8 @@ impl VaultMembers {
 
     /// Whether the vault is recoverable by the server's Recovery admins, as
     /// its verified member list says, with the recovery key's fingerprint
-    /// while on. Every member may ask.
+    /// while on. Every member may ask; offline it answers from the member
+    /// list this device verified last.
     pub fn recovery(&self) -> Result<VaultRecovery, HaloError> {
         self.recovery_view()
     }
@@ -1016,18 +1017,25 @@ impl VaultMembers {
     /// otherwise). On signs `recovery_on` naming the server's recovery key
     /// with the vault's keys escrowed to it: `RecoveryNotSetUp` while the
     /// server has none, `RecoveryKeyChanged` when this device can't trust
-    /// it. Off signs `recovery_off`; the server drops the escrow and a key
-    /// rotation follows. A vault turned off is never turned on by itself.
+    /// it (a vault already on is moved only along signed successors, never
+    /// back to an older key). Off signs `recovery_off`; the server drops the
+    /// escrow and a key rotation follows; `Invalid` for a vault that was
+    /// never turned on. A vault turned off is never turned on by itself.
     pub fn set_recovery(&self, on: bool) -> Result<(), HaloError> {
         self.switch_recovery(on)
     }
 
     /// After `recovery_key_changed`: the Manager compared the server's new
-    /// recovery key's fingerprint and trusts it. The device's pin moves to
-    /// it and, unless recovery is off, the vault moves to it with a fresh
-    /// escrow. Managers only (`NotAllowed`).
-    pub fn trust_new_recovery_key(&self) -> Result<(), HaloError> {
-        self.trust_new_key()
+    /// recovery key's `fingerprint` (the six groups of five digits that
+    /// event gave) with a Recovery admin and trusts that key. Only that key:
+    /// when the server's key no longer has this fingerprint, nothing is
+    /// pinned or sealed (`RecoveryKeyChanged`; show the new one and ask
+    /// again). Otherwise the device's pin moves to it and, unless recovery is
+    /// off, the vault moves to it with a fresh escrow; a vault already on a
+    /// newer key than this one is never moved back. Managers only
+    /// (`NotAllowed`); `RecoveryNotSetUp` when the server has no key.
+    pub fn trust_new_recovery_key(&self, fingerprint: String) -> Result<(), HaloError> {
+        self.trust_new_key(&fingerprint)
     }
 
     /// The vault's credentials by name, for the scope picker.

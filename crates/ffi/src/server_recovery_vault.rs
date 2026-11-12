@@ -27,11 +27,17 @@
 //! - **never set** (no `recovery_on` or `recovery_off` ever): recovery is
 //!   turned on with the escrow, and the listener hears `recovery_turned_on`
 //!   once per vault on this device (remembered in the vault's meta);
-//! - **on, under an earlier key the pin moved on from:** a `recovery_on`
-//!   naming the current key with a fresh escrow (`PUT /vaults/{v}/escrow`);
-//! - **a key this device can't trust** (no successor chain from the pin):
-//!   nothing is written and the listener hears `recovery_key_changed` until a
-//!   Manager confirms it ([`VaultMembers::trust_new_recovery_key`]);
+//! - **on, under a key signed successors lead from to the server's:** a
+//!   `recovery_on` naming the current key with a fresh escrow
+//!   (`PUT /vaults/{v}/escrow`). A vault never moves back: when the server
+//!   serves a key the vault's own doesn't lead to, nothing is written (and
+//!   when the vault's key is newer than this device's pin, the pin moves up
+//!   to it);
+//! - **a key this device can't trust** (no successor chain from the pin, or
+//!   from the vault's key): nothing is written and the listener hears
+//!   `recovery_key_changed` until a Manager compares its fingerprint and
+//!   confirms it ([`VaultMembers::trust_new_recovery_key`], bound to that
+//!   fingerprint);
 //! - **off:** never turned on again by itself.
 
 use std::collections::HashSet;
@@ -39,14 +45,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use halo_core_vault::{seal_escrow_cak, seal_escrow_vault_key, UserKeyPair, VaultKey};
 use halo_server_api::{AppendLogRequest, Blob, Escrow, PutEscrow};
-use halo_vault_log::{replay, EntryBody, LogEntry, PublicKeys};
+use halo_vault_log::{replay, EntryBody, LogEntry, PublicKeys, SignedSuccessor};
 use uuid::Uuid;
 
-use crate::error::HaloError;
+use crate::error::{ErrorKind, HaloError};
 use crate::server_account::ServerAccount;
 use crate::server_members::{sign, Fresh, Posting, RotationReason, Step, VaultMembers};
-use crate::server_recovery::{fingerprint_of, key_changed, not_set_up, server_key, to_user};
-use crate::server_trust::now_secs;
+use crate::server_recovery::{
+    fingerprint_of, key_changed, not_set_up, reaches, server_key, server_key_and_chain, to_user,
+};
+use crate::server_trust::{now_secs, refuses_vault};
 
 /// Meta key: present once this device told the listener the vault was
 /// turned recoverable by itself (`recovery_turned_on`).
@@ -109,7 +117,7 @@ fn escrow_now(fresh: &Fresh, to: &PublicKeys) -> Result<Escrow, HaloError> {
         .filter(|(id, _)| *id == state.cak_key_id)
         .ok_or_else(|| {
             HaloError::new(
-                crate::ErrorKind::Invalid,
+                ErrorKind::Invalid,
                 "The vault's keys changed meanwhile. Try again.",
                 true,
             )
@@ -191,6 +199,52 @@ enum Checked {
     KeyChanged(String),
 }
 
+/// What to do about a vault that is on under `logged` while the server
+/// serves `server`, another key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Move {
+    /// Signed successors lead from the vault's key to the server's: move.
+    Forward,
+    /// The vault's key is newer than this device's pin (successors lead from
+    /// the pin to it): the pin moves up to it, and nothing is written.
+    PinTo(PublicKeys),
+    /// Neither: nothing is written (never back to an older key), and the
+    /// Manager hears of the server's key.
+    Refuse,
+}
+
+/// Never back: a vault on `logged` moves to `server` only along the chain.
+fn move_from(
+    logged: &PublicKeys,
+    server: &PublicKeys,
+    chain: &[SignedSuccessor],
+    pin: Option<PublicKeys>,
+) -> Move {
+    if reaches(logged, chain, server) {
+        Move::Forward
+    } else if pin.is_some_and(|p| p != *logged && reaches(&p, chain, logged)) {
+        Move::PinTo(*logged)
+    } else {
+        Move::Refuse
+    }
+}
+
+fn never_turned_on() -> HaloError {
+    HaloError::invalid("Recovery was never turned on for this vault.")
+}
+
+fn fingerprint_differs(server: &PublicKeys) -> HaloError {
+    HaloError::new(
+        ErrorKind::RecoveryKeyChanged,
+        format!(
+            "The server's recovery key isn't the one you compared: it is now {}. \
+             Check it with a Recovery admin again.",
+            fingerprint_of(server)
+        ),
+        false,
+    )
+}
+
 impl VaultMembers {
     /// The step that makes the vault recoverable under `keys`: a
     /// `recovery_on` with the escrow of the current keys, through
@@ -222,10 +276,20 @@ impl VaultMembers {
         Ok(Step::Post(posting, None))
     }
 
-    /// [`VaultMembers::recovery`].
+    /// [`VaultMembers::recovery`]: from a fresh, verified log, or offline
+    /// from the log this device verified and cached last.
     pub(crate) fn recovery_view(&self) -> Result<VaultRecovery, HaloError> {
-        let fresh = self.refresh_unchecked()?;
-        let state = &fresh.state;
+        let state = match self.refresh_unchecked() {
+            Ok(fresh) => fresh.state,
+            Err(e) if refuses_vault(&e) => return Err(e),
+            Err(e) => {
+                let stored = self.core.stored_trust()?;
+                if stored.log.is_empty() {
+                    return Err(e);
+                }
+                replay(self.vault, &stored.log).map_err(|_| HaloError::log_mismatch())?
+            }
+        };
         Ok(match (&state.recovery, state.recovery_ever_set) {
             (Some(keys), _) => VaultRecovery {
                 state: VaultRecoveryState::On,
@@ -248,7 +312,11 @@ impl VaultMembers {
             self.require_manager(fresh)?;
             if !on {
                 if fresh.state.recovery.is_none() {
-                    return Ok(Step::Nothing);
+                    return if fresh.state.recovery_ever_set {
+                        Ok(Step::Nothing)
+                    } else {
+                        Err(never_turned_on())
+                    };
                 }
                 let entry = sign(
                     &fresh.me,
@@ -266,41 +334,72 @@ impl VaultMembers {
                     Some(RotationReason::RecoveryOff),
                 ));
             }
-            let server = server_key(&self.account)?.ok_or_else(not_set_up)?;
-            if !server.trusted {
-                return Err(key_changed(&server.keys));
+            let (server, chain) = server_key_and_chain(&self.account)?.ok_or_else(not_set_up)?;
+            match fresh.state.recovery {
+                Some(logged) if logged == server.keys => Ok(Step::Nothing),
+                Some(logged) => {
+                    match move_from(&logged, &server.keys, &chain, fresh.pins.recovery_pin()?) {
+                        Move::Forward => self.recovery_on_step(fresh, &server.keys),
+                        Move::PinTo(newer) => {
+                            fresh.pins.move_recovery_pin(&newer)?;
+                            Ok(Step::Nothing)
+                        }
+                        Move::Refuse => Err(key_changed(&server.keys)),
+                    }
+                }
+                None if server.trusted => self.recovery_on_step(fresh, &server.keys),
+                None => Err(key_changed(&server.keys)),
             }
-            self.recovery_on_step(fresh, &server.keys)
         })?;
+        self.cache_after_change();
         Ok(())
     }
 
-    /// [`VaultMembers::trust_new_recovery_key`].
-    pub(crate) fn trust_new_key(&self) -> Result<(), HaloError> {
+    /// [`VaultMembers::trust_new_recovery_key`]: only the key whose
+    /// `fingerprint` the Manager compared.
+    pub(crate) fn trust_new_key(&self, fingerprint: &str) -> Result<(), HaloError> {
         self.mutate(|fresh| {
             self.require_manager(fresh)?;
-            let server = server_key(&self.account)?.ok_or_else(not_set_up)?;
-            if !server.trusted {
-                // The Manager compared the fingerprint and vouches for it.
-                fresh.pins.move_recovery_pin(&server.keys)?;
+            let (server, chain) = server_key_and_chain(&self.account)?.ok_or_else(not_set_up)?;
+            if fingerprint_of(&server.keys) != fingerprint.trim() {
+                // The server changed its key since the Manager looked:
+                // nothing is pinned or sealed.
+                return Err(fingerprint_differs(&server.keys));
             }
+            if let Some(logged) = fresh.state.recovery {
+                if logged != server.keys && reaches(&server.keys, &chain, &logged) {
+                    // The vault is on a newer key than the one trusted:
+                    // never back; the pin moves up to the vault's.
+                    fresh.pins.move_recovery_pin(&logged)?;
+                    return Ok(Step::Nothing);
+                }
+            }
+            // The Manager compared the fingerprint and vouches for the key.
+            fresh.pins.move_recovery_pin(&server.keys)?;
             if fresh.state.recovery.is_none() && fresh.state.recovery_ever_set {
                 // Off: only the pin moves.
                 return Ok(Step::Nothing);
             }
             self.recovery_on_step(fresh, &server.keys)
         })?;
+        self.cache_after_change();
         Ok(())
+    }
+
+    /// After a switch: stores the log with the new entry, so the switch reads
+    /// the same offline. Best effort (the follow pass stores it anyway).
+    fn cache_after_change(&self) {
+        let _ = self.refresh_unchecked();
     }
 
     /// The open pass (module docs). Writes only as a Manager whose device
     /// holds the log's current keys.
     fn check_recovery(&self) -> Result<Checked, HaloError> {
-        let Some(server) = server_key(&self.account)? else {
+        let Some((server, chain)) = server_key_and_chain(&self.account)? else {
             return Ok(Checked::Nothing);
         };
         let me = self.my_id();
-        let untrusted = std::cell::Cell::new(false);
+        let refused = std::cell::Cell::new(false);
         let was_on = std::cell::Cell::new(false);
         let posted = self.mutate(|fresh| {
             let state = &fresh.state;
@@ -310,14 +409,31 @@ impl VaultMembers {
             {
                 return Ok(Step::Nothing);
             }
-            if !server.trusted {
-                untrusted.set(true);
-                return Ok(Step::Nothing);
+            match state.recovery {
+                None if !server.trusted => {
+                    refused.set(true);
+                    Ok(Step::Nothing)
+                }
+                None => self.recovery_on_step(fresh, &server.keys),
+                Some(logged) => {
+                    match move_from(&logged, &server.keys, &chain, fresh.pins.recovery_pin()?) {
+                        Move::Forward => {
+                            was_on.set(true);
+                            self.recovery_on_step(fresh, &server.keys)
+                        }
+                        Move::PinTo(newer) => {
+                            fresh.pins.move_recovery_pin(&newer)?;
+                            Ok(Step::Nothing)
+                        }
+                        Move::Refuse => {
+                            refused.set(true);
+                            Ok(Step::Nothing)
+                        }
+                    }
+                }
             }
-            was_on.set(state.recovery.is_some());
-            self.recovery_on_step(fresh, &server.keys)
         })?;
-        Ok(if untrusted.get() {
+        Ok(if refused.get() {
             Checked::KeyChanged(fingerprint_of(&server.keys))
         } else if !posted {
             Checked::Nothing

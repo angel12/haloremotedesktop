@@ -635,8 +635,10 @@ pub(crate) fn verify(
     // sight) or compared and flagged (a non-signer whose key changed).
     pins.observe_all(&seen, names)?;
     // The recovery key a Manager signed in is pinned on first sight
-    // (spec 2026-11-11 §3.3). A member accepts another key than the pin:
-    // the Manager vouched for it, and Managers check it before writing.
+    // (spec 2026-11-11 §3.3) when the server's own key couldn't be pinned
+    // first (`fetch_trust` asks for it online). A member accepts another key
+    // than the pin: the Manager vouched for it, and Managers check it before
+    // writing.
     if let Some(recovery) = &state.recovery {
         pins.pin_recovery(recovery)?;
     }
@@ -930,6 +932,25 @@ impl ServerAccount {
         }
     }
 
+    /// Before a log naming a recovery key is verified on a device with no
+    /// recovery pin: the pin comes from the server's own key
+    /// (`GET /recovery/key`), the one a Manager would check, rather than from
+    /// whatever key the log names; `verify` pins from the log only when this
+    /// couldn't be had (offline, or the server has no key). Best effort.
+    fn pin_recovery_key_first(
+        &self,
+        entries: &[LogEntry],
+        pins: &PinStore,
+    ) -> Result<(), HaloError> {
+        let names_one = entries
+            .iter()
+            .any(|e| matches!(e.body(), EntryBody::RecoveryOn { .. }));
+        if names_one && pins.recovery_pin()?.is_none() {
+            let _ = crate::server_recovery::server_key(self);
+        }
+        Ok(())
+    }
+
     /// Usernames for users the pins don't name yet (best effort).
     fn member_names(
         &self,
@@ -1055,6 +1076,7 @@ impl ServerAccount {
             if entries.is_empty() {
                 entries = self.start_log(vault, &summary, core, me)?;
             }
+            self.pin_recovery_key_first(&entries, &pins)?;
             let names = self.member_names(vault, &entries, &pins);
             let who = Who {
                 vault,

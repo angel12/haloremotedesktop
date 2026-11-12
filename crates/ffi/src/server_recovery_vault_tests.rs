@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::server_members_tests::{all, kind, trio, Trio};
 use crate::server_rotation_tests::wait_rotated;
 use crate::server_testing::eventually;
-use crate::server_trust_tests::tamper;
+use crate::server_trust_tests::{sql_err, tamper};
 use crate::{ErrorKind, HaloCore, MemberRole, VaultRecovery, VaultRecoveryState};
 
 fn public_of(seed: &RecoverySeed) -> PublicKeys {
@@ -281,9 +281,21 @@ fn a_key_without_a_successor_waits_for_a_manager_to_trust_it() {
     t.add(&t.cy, MemberRole::Viewer, all()).unwrap();
     let (cy_entry, _) = t.attach(&t.cy, &t.d_cy, &["db login", "root login"]);
     let cy_m = t.cy.vault_members(cy_entry.id).unwrap();
-    assert_eq!(kind(cy_m.trust_new_recovery_key()), ErrorKind::NotAllowed);
+    assert_eq!(
+        kind(cy_m.trust_new_recovery_key(digits(&c))),
+        ErrorKind::NotAllowed
+    );
+    // Only the key compared: another fingerprint is refused.
+    assert_eq!(
+        kind(t.m.trust_new_recovery_key(digits(&public_of(&old)))),
+        ErrorKind::RecoveryKeyChanged
+    );
+    assert_eq!(
+        t.ada.pins().unwrap().recovery_pin().unwrap(),
+        Some(public_of(&old))
+    );
 
-    t.m.trust_new_recovery_key().unwrap();
+    t.m.trust_new_recovery_key(digits(&c)).unwrap();
     assert_eq!(t.ada.pins().unwrap().recovery_pin().unwrap(), Some(c));
     assert_eq!(t.m.recovery().unwrap(), on(&c));
     assert_escrow_opens(&t, &t.ada_core, &c_seed);
@@ -309,4 +321,174 @@ fn only_a_manager_switches_recovery_and_only_with_a_key() {
         t.bob.pins().unwrap().recovery_pin().unwrap(),
         Some(public_of(&seed))
     );
+}
+
+/// The server swaps its key again between the notice and Trust New Key: the
+/// Manager compared the other one, so nothing is pinned or sealed.
+#[test]
+fn trusting_a_new_key_is_bound_to_the_fingerprint_compared() {
+    let t = trio();
+    let old = set_up(&t);
+    t.m.set_recovery(true).unwrap();
+    let by = t.h.user.id;
+    let c = public_of(&RecoverySeed::generate());
+    tamper(&t.h, move |conn| {
+        replace_key(conn, &c, b"not a statement", by, 1).map(|_| ())
+    });
+    reopen(&t);
+    eventually("the key change is reported", || {
+        *t.d_ada.listener.recovery_key_changed.lock().unwrap() == [(t.entry.id.clone(), digits(&c))]
+    });
+    let d = public_of(&RecoverySeed::generate());
+    tamper(&t.h, move |conn| {
+        replace_key(conn, &d, b"not a statement", by, 2).map(|_| ())
+    });
+    let vault = vault_of(&t.ada_core);
+    let before = escrow(&t, vault).unwrap().sealed_vk;
+
+    let refused = t.m.trust_new_recovery_key(digits(&c)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::RecoveryKeyChanged);
+    assert!(refused.to_string().contains(&digits(&d)), "{refused}");
+    assert_eq!(
+        t.ada.pins().unwrap().recovery_pin().unwrap(),
+        Some(public_of(&old))
+    );
+    assert_eq!(t.m.recovery().unwrap(), on(&public_of(&old)));
+    assert_eq!(kinds(&t.ada_core), ["genesis", "recovery_on"]);
+    assert_eq!(escrow(&t, vault).unwrap().sealed_vk, before);
+}
+
+/// A vault never moves back: bob's pin is the first key P, the vault moved on
+/// to its successor S2, and the server then serves P again with no chain.
+#[test]
+fn a_vault_is_never_moved_back_to_an_older_key() {
+    let t = trio();
+    let p = set_up(&t);
+    t.m.set_recovery(true).unwrap();
+    t.add(&t.bob, MemberRole::Manager, all()).unwrap();
+    let (bob_entry, bob_core) = t.attach(&t.bob, &t.d_bob, &["db login", "root login"]);
+    assert_eq!(
+        t.bob.pins().unwrap().recovery_pin().unwrap(),
+        Some(public_of(&p))
+    );
+    let code = t.ada.replace_recovery_key().unwrap();
+    t.ada.confirm_break_glass_code(code.clone()).unwrap();
+    let s2 = public_of(&RecoverySeed::parse_break_glass_code(&code).unwrap());
+    reopen(&t);
+    eventually("the vault moved to S2", || {
+        t.m.recovery().unwrap() == on(&s2)
+    });
+
+    // The server rolls back to P and drops the successor statement.
+    tamper(&t.h, |conn| {
+        conn.execute(
+            "UPDATE recovery_keys SET replaced_at = CASE
+               WHEN id = (SELECT MIN(id) FROM recovery_keys) THEN NULL ELSE 1 END,
+               successor_statement = NULL",
+            [],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    });
+    let before = kinds(&t.ada_core).len();
+    bob_core.lock();
+    t.bob.unlock_vault(bob_entry.id.clone()).unwrap();
+    eventually("the key change is reported", || {
+        *t.d_bob.listener.recovery_key_changed.lock().unwrap()
+            == [(bob_entry.id.clone(), digits(&public_of(&p)))]
+    });
+    let bob_m = t.bob.vault_members(bob_entry.id.clone()).unwrap();
+    assert_eq!(bob_m.recovery().unwrap(), on(&s2));
+    assert_eq!(kinds(&bob_core).len(), before);
+    assert_eq!(
+        kind(bob_m.set_recovery(true)),
+        ErrorKind::RecoveryKeyChanged
+    );
+    assert_eq!(bob_m.recovery().unwrap(), on(&s2));
+}
+
+#[test]
+fn turning_off_a_vault_that_was_never_on_is_refused() {
+    let t = trio();
+    set_up(&t);
+    let refused = t.m.set_recovery(false).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Invalid);
+    assert!(refused.to_string().contains("never turned on"), "{refused}");
+    t.m.set_recovery(true).unwrap();
+    t.m.set_recovery(false).unwrap();
+    // Off already: nothing to do.
+    t.m.set_recovery(false).unwrap();
+    assert_eq!(
+        kinds(&t.ada_core),
+        ["genesis", "recovery_on", "recovery_off"]
+    );
+}
+
+/// The `recovery_on` after `POST /vaults` fails: the vault is made and
+/// usable without recovery, and its Manager's next open turns it on.
+#[test]
+fn a_vault_whose_escrow_failed_at_creation_is_turned_on_at_its_next_open() {
+    let t = trio();
+    let seed = set_up(&t);
+    tamper(&t.h, |conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER no_escrow BEFORE INSERT ON vault_escrow
+             BEGIN SELECT RAISE(ABORT, 'no escrow today'); END",
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    });
+    let entry = t.ada.create_vault("Later".into()).unwrap();
+    let core = t.d_ada.registry.core(entry.id.clone()).unwrap();
+    assert_eq!(kinds(&core), ["genesis"]);
+    crate::server_members_tests::add_credential(&core, "made anyway");
+    let m = t.ada.vault_members(entry.id.clone()).unwrap();
+    assert_eq!(m.recovery().unwrap().state, VaultRecoveryState::NotSet);
+    assert!(escrow(&t, vault_of(&core)).is_none());
+
+    tamper(&t.h, |conn| {
+        conn.execute_batch("DROP TRIGGER no_escrow")
+            .map_err(sql_err)?;
+        Ok(())
+    });
+    core.lock();
+    t.ada.unlock_vault(entry.id.clone()).unwrap();
+    eventually("recovery turned on", || {
+        m.recovery().unwrap() == on(&public_of(&seed))
+    });
+    eventually("the notice", || {
+        *t.d_ada.listener.recovery_on.lock().unwrap() == [entry.id.clone()]
+    });
+    assert_escrow_opens(&t, &core, &seed);
+}
+
+/// A device with no recovery pin pins the server's key, not the (older) one
+/// a vault's log names.
+#[test]
+fn a_member_without_a_pin_pins_the_servers_key_before_the_logs() {
+    let t = trio();
+    let a = set_up(&t);
+    t.m.set_recovery(true).unwrap();
+    let code = t.ada.replace_recovery_key().unwrap();
+    t.ada.confirm_break_glass_code(code.clone()).unwrap();
+    let b = public_of(&RecoverySeed::parse_break_glass_code(&code).unwrap());
+    // The vault is still on A (no Manager opened it since).
+    assert_eq!(t.m.recovery().unwrap(), on(&public_of(&a)));
+
+    t.add(&t.cy, MemberRole::Viewer, all()).unwrap();
+    assert_eq!(t.cy.pins().unwrap().recovery_pin().unwrap(), None);
+    let (cy_entry, _) = t.attach(&t.cy, &t.d_cy, &["db login", "root login"]);
+    assert_eq!(t.cy.pins().unwrap().recovery_pin().unwrap(), Some(b));
+    let cy_m = t.cy.vault_members(cy_entry.id).unwrap();
+    assert_eq!(cy_m.recovery().unwrap(), on(&public_of(&a)));
+}
+
+#[test]
+fn the_recovery_switch_reads_offline_from_the_verified_log() {
+    let mut t = trio();
+    let seed = set_up(&t);
+    t.m.set_recovery(true).unwrap();
+    t.h.rt.block_on(t.h.server.pause());
+    assert_eq!(t.m.recovery().unwrap(), on(&public_of(&seed)));
+    t.h.rt.block_on(t.h.server.resume());
 }

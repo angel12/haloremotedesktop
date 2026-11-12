@@ -320,6 +320,14 @@ pub(crate) struct ServerRecoveryKey {
 
 /// `GET /recovery/key` with the pin check; `None` while the server has no key.
 pub(crate) fn server_key(account: &ServerAccount) -> Result<Option<ServerRecoveryKey>, HaloError> {
+    Ok(server_key_and_chain(account)?.map(|(key, _)| key))
+}
+
+/// [`server_key`], with the server's successor statements (empty when one
+/// of them doesn't decode: then only the pin itself counts).
+pub(crate) fn server_key_and_chain(
+    account: &ServerAccount,
+) -> Result<Option<(ServerRecoveryKey, Vec<SignedSuccessor>)>, HaloError> {
     let info =
         match account.call_raw(|api, access| async move { api.recovery_key(&access).await })? {
             Ok(info) => info,
@@ -337,7 +345,13 @@ pub(crate) fn server_key(account: &ServerAccount) -> Result<Option<ServerRecover
         .collect::<Result<_, _>>()
         .unwrap_or_default();
     let trusted = check_pin(&account.pins()?, &keys, &chain)?;
-    Ok(Some(ServerRecoveryKey { keys, trusted }))
+    Ok(Some((ServerRecoveryKey { keys, trusted }, chain)))
+}
+
+/// Whether `to` is `from`, or signed successors in `chain` lead from `from`
+/// to `to` (possibly before the chain's end).
+pub(crate) fn reaches(from: &PublicKeys, chain: &[SignedSuccessor], to: &PublicKeys) -> bool {
+    from == to || (0..chain.len()).any(|i| follow_successors(from, &chain[..=i]).ok() == Some(*to))
 }
 
 /// Pins `keys` on first sight, or moves the pin to them when `chain` leads
