@@ -3177,12 +3177,15 @@ fn node_view<'a>(
     details = details
         .push(space().height(ui::SPACE_L))
         .push(actions.wrap().vertical_spacing(ui::SPACE_S));
-    ui::scroll(
-        container(details.max_width(480))
-            .center_x(Fill)
-            .padding(ui::SPACE_XL),
+    // Centred like the Mac's placeholder, scrolling only when it doesn't fit.
+    iced::widget::center(
+        ui::scroll(
+            container(details.max_width(480))
+                .center_x(Fill)
+                .padding(ui::SPACE_XL),
+        )
+        .height(iced::Length::Shrink),
     )
-    .height(Fill)
     .into()
 }
 

@@ -185,10 +185,9 @@ pub fn bold() -> Font {
 
 /// A big screen title (welcome, lock).
 pub fn large_title<'a>(s: impl text::IntoFragment<'a>) -> Text<'a> {
-    text(s).size(LARGE_TITLE).font(Font {
-        weight: iced::font::Weight::Bold,
-        ..Font::DEFAULT
-    })
+    // Semibold, not Bold: some systems have no bold face for the default
+    // family and fall back to a monospaced one.
+    text(s).size(LARGE_TITLE).font(bold())
 }
 
 /// A sheet's or page's title.
