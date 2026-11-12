@@ -33,6 +33,9 @@ use crate::ui::{self, Icon};
 use crate::vault::{self, VaultMessage, VaultPane};
 use crate::worker::blocking;
 
+/// The unlock sheet's passphrase or Recovery Key field, focused when it opens.
+const UNLOCK_FIELD: &str = "unlock-secret";
+
 pub(crate) const PROTOCOLS: [ProtocolTag; 6] = [
     ProtocolTag::Ssh,
     ProtocolTag::Rdp,
@@ -1097,6 +1100,16 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let was_unlocking = matches!(self.pane, Pane::Unlock { .. });
+        let task = self.handle(message);
+        // Like a Mac sheet, the unlock form starts with its field focused.
+        if !was_unlocking && matches!(self.pane, Pane::Unlock { .. }) {
+            return Task::batch([task, iced::widget::operation::focus(UNLOCK_FIELD)]);
+        }
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Appearance(mode) => {
                 if mode != iced::theme::Mode::None {
@@ -2310,6 +2323,7 @@ impl App {
                 } else {
                     ui::field("Passphrase", secret).secure(true)
                 }
+                .id(UNLOCK_FIELD)
                 .on_input(Message::UnlockSecret)
                 .on_submit_maybe(submit.clone());
                 let mut body = column![ui::section(

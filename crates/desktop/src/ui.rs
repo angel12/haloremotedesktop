@@ -661,7 +661,7 @@ pub fn session_style(theme: &Theme) -> container::Style {
 /// `.regularMaterial` in a rounded rectangle).
 pub fn card_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(raised_color(theme).scale_alpha(0.97).into()),
+        background: Some(raised_color(theme).into()),
         text_color: Some(theme.palette().text),
         border: Border {
             color: ink(theme, 0.1),
