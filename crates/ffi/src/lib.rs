@@ -42,6 +42,10 @@ mod server_move;
 mod server_recovery;
 #[cfg(test)]
 mod server_recovery_admin_tests;
+#[cfg(test)]
+mod server_recovery_e2e_tests;
+#[cfg(test)]
+mod server_recovery_lying_tests;
 mod server_recovery_pass;
 mod server_recovery_requests;
 #[cfg(test)]
