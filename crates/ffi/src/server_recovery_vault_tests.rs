@@ -405,6 +405,13 @@ fn a_vault_is_never_moved_back_to_an_older_key() {
         ErrorKind::RecoveryKeyChanged
     );
     assert_eq!(bob_m.recovery().unwrap(), on(&s2));
+
+    // A device with no pin doesn't pin the older key the server serves: it
+    // pins the key the verified log names.
+    t.add(&t.cy, MemberRole::Viewer, all()).unwrap();
+    assert_eq!(t.cy.pins().unwrap().recovery_pin().unwrap(), None);
+    t.attach(&t.cy, &t.d_cy, &["db login", "root login"]);
+    assert_eq!(t.cy.pins().unwrap().recovery_pin().unwrap(), Some(s2));
 }
 
 #[test]
@@ -491,4 +498,106 @@ fn the_recovery_switch_reads_offline_from_the_verified_log() {
     t.h.rt.block_on(t.h.server.pause());
     assert_eq!(t.m.recovery().unwrap(), on(&public_of(&seed)));
     t.h.rt.block_on(t.h.server.resume());
+}
+
+/// Makes the `n`th key the server ever had (0-based) its current one again,
+/// keeping every successor statement.
+fn serve_key(t: &Trio, n: i64) {
+    tamper(&t.h, move |conn| {
+        conn.execute(
+            "UPDATE recovery_keys SET replaced_at = CASE
+               WHEN id = (SELECT id FROM recovery_keys ORDER BY id LIMIT 1 OFFSET ?1)
+               THEN NULL ELSE 1 END",
+            [n],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    });
+}
+
+/// Ada replaces the recovery key; returns the new one.
+fn replace(t: &Trio) -> PublicKeys {
+    let code = t.ada.replace_recovery_key().unwrap();
+    t.ada.confirm_break_glass_code(code.clone()).unwrap();
+    public_of(&RecoverySeed::parse_break_glass_code(&code).unwrap())
+}
+
+/// The chain goes L → S → T but the server serves S: S was replaced, so the
+/// vault on L doesn't move to it.
+#[test]
+fn a_vault_moves_only_to_the_end_of_the_successor_chain() {
+    let t = trio();
+    let l = public_of(&set_up(&t));
+    t.m.set_recovery(true).unwrap();
+    t.add(&t.bob, MemberRole::Manager, all()).unwrap();
+    let (bob_entry, bob_core) = t.attach(&t.bob, &t.d_bob, &["db login", "root login"]);
+    let s = replace(&t);
+    replace(&t);
+    serve_key(&t, 1);
+    let before = kinds(&bob_core).len();
+
+    bob_core.lock();
+    t.bob.unlock_vault(bob_entry.id.clone()).unwrap();
+    eventually("the key change is reported", || {
+        *t.d_bob.listener.recovery_key_changed.lock().unwrap()
+            == [(bob_entry.id.clone(), digits(&s))]
+    });
+    let bob_m = t.bob.vault_members(bob_entry.id.clone()).unwrap();
+    assert_eq!(bob_m.recovery().unwrap(), on(&l));
+    assert_eq!(kinds(&bob_core).len(), before);
+    assert_eq!(t.bob.pins().unwrap().recovery_pin().unwrap(), Some(l));
+    assert_eq!(
+        kind(bob_m.set_recovery(true)),
+        ErrorKind::RecoveryKeyChanged
+    );
+    assert_eq!(bob_m.recovery().unwrap(), on(&l));
+}
+
+/// The vault is on L (P → L → T), the server serves P again: no path moves
+/// the vault back; the pins that are behind the vault's key move up to it.
+#[test]
+fn a_vault_on_a_newer_key_than_the_servers_moves_only_the_pins() {
+    let t = trio();
+    let p = public_of(&set_up(&t));
+    t.m.set_recovery(true).unwrap();
+    t.add(&t.bob, MemberRole::Manager, all()).unwrap();
+    let (bob_entry, bob_core) = t.attach(&t.bob, &t.d_bob, &["db login", "root login"]);
+    assert_eq!(t.bob.pins().unwrap().recovery_pin().unwrap(), Some(p));
+    let l = replace(&t);
+    reopen(&t);
+    eventually("the vault moved to L", || t.m.recovery().unwrap() == on(&l));
+    replace(&t);
+    serve_key(&t, 0);
+    let before = kinds(&t.ada_core).len();
+
+    // Bob's open: his pin moves up to the vault's key, nothing is written.
+    bob_core.lock();
+    t.bob.unlock_vault(bob_entry.id.clone()).unwrap();
+    eventually("bob's pin moved up", || {
+        t.bob.pins().unwrap().recovery_pin().unwrap() == Some(l)
+    });
+    let bob_m = t.bob.vault_members(bob_entry.id.clone()).unwrap();
+    assert_eq!(bob_m.recovery().unwrap(), on(&l));
+    assert_eq!(kinds(&bob_core).len(), before);
+
+    // The switch does the same.
+    t.bob.pins().unwrap().move_recovery_pin(&p).unwrap();
+    bob_m.set_recovery(true).unwrap();
+    assert_eq!(t.bob.pins().unwrap().recovery_pin().unwrap(), Some(l));
+    assert_eq!(bob_m.recovery().unwrap(), on(&l));
+    assert_eq!(kinds(&bob_core).len(), before);
+
+    // Trusting P (whose fingerprint the server shows) doesn't move the
+    // vault back either: ada's pin goes to the vault's key.
+    t.m.trust_new_recovery_key(digits(&p)).unwrap();
+    assert_eq!(t.ada.pins().unwrap().recovery_pin().unwrap(), Some(l));
+    assert_eq!(t.m.recovery().unwrap(), on(&l));
+    assert_eq!(kinds(&t.ada_core).len(), before);
+    assert!(t
+        .d_bob
+        .listener
+        .recovery_key_changed
+        .lock()
+        .unwrap()
+        .is_empty());
 }

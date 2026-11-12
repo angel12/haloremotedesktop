@@ -45,14 +45,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use halo_core_vault::{seal_escrow_cak, seal_escrow_vault_key, UserKeyPair, VaultKey};
 use halo_server_api::{AppendLogRequest, Blob, Escrow, PutEscrow};
-use halo_vault_log::{replay, EntryBody, LogEntry, PublicKeys, SignedSuccessor};
+use halo_vault_log::{follow_successors, replay, EntryBody, LogEntry, PublicKeys, SignedSuccessor};
 use uuid::Uuid;
 
 use crate::error::{ErrorKind, HaloError};
 use crate::server_account::ServerAccount;
 use crate::server_members::{sign, Fresh, Posting, RotationReason, Step, VaultMembers};
 use crate::server_recovery::{
-    fingerprint_of, key_changed, not_set_up, reaches, server_key, server_key_and_chain, to_user,
+    check_pin, fetch_server_key, fingerprint_of, key_changed, not_set_up, reaches, server_key,
+    to_user,
 };
 use crate::server_trust::{now_secs, refuses_vault};
 
@@ -213,14 +214,22 @@ enum Move {
     Refuse,
 }
 
-/// Never back: a vault on `logged` moves to `server` only along the chain.
+/// The server's current key and whether this device trusts it.
+struct Served {
+    keys: PublicKeys,
+    trusted: bool,
+}
+
+/// Never back: a vault on `logged` moves to `server` only when the server's
+/// successor chain, followed from `logged`, ends at `server` (a key partway
+/// along a chain that goes on is a key that was replaced).
 fn move_from(
     logged: &PublicKeys,
     server: &PublicKeys,
     chain: &[SignedSuccessor],
     pin: Option<PublicKeys>,
 ) -> Move {
-    if reaches(logged, chain, server) {
+    if follow_successors(logged, chain).ok() == Some(*server) {
         Move::Forward
     } else if pin.is_some_and(|p| p != *logged && reaches(&p, chain, logged)) {
         Move::PinTo(*logged)
@@ -308,6 +317,11 @@ impl VaultMembers {
 
     /// [`VaultMembers::set_recovery`].
     pub(crate) fn switch_recovery(&self, on: bool) -> Result<(), HaloError> {
+        let served = if on {
+            fetch_server_key(&self.account)?
+        } else {
+            None
+        };
         self.mutate(|fresh| {
             self.require_manager(fresh)?;
             if !on {
@@ -334,11 +348,16 @@ impl VaultMembers {
                     Some(RotationReason::RecoveryOff),
                 ));
             }
-            let (server, chain) = server_key_and_chain(&self.account)?.ok_or_else(not_set_up)?;
+            let (keys, chain) = served.as_ref().ok_or_else(not_set_up)?;
+            // After the refresh: a log naming a recovery key pinned it already.
+            let server = Served {
+                keys: *keys,
+                trusted: check_pin(&fresh.pins, keys, chain)?,
+            };
             match fresh.state.recovery {
                 Some(logged) if logged == server.keys => Ok(Step::Nothing),
                 Some(logged) => {
-                    match move_from(&logged, &server.keys, &chain, fresh.pins.recovery_pin()?) {
+                    match move_from(&logged, &server.keys, chain, fresh.pins.recovery_pin()?) {
                         Move::Forward => self.recovery_on_step(fresh, &server.keys),
                         Move::PinTo(newer) => {
                             fresh.pins.move_recovery_pin(&newer)?;
@@ -358,16 +377,21 @@ impl VaultMembers {
     /// [`VaultMembers::trust_new_recovery_key`]: only the key whose
     /// `fingerprint` the Manager compared.
     pub(crate) fn trust_new_key(&self, fingerprint: &str) -> Result<(), HaloError> {
+        let served = fetch_server_key(&self.account)?;
         self.mutate(|fresh| {
             self.require_manager(fresh)?;
-            let (server, chain) = server_key_and_chain(&self.account)?.ok_or_else(not_set_up)?;
+            let (keys, chain) = served.as_ref().ok_or_else(not_set_up)?;
+            let server = Served {
+                keys: *keys,
+                trusted: true,
+            };
             if fingerprint_of(&server.keys) != fingerprint.trim() {
                 // The server changed its key since the Manager looked:
                 // nothing is pinned or sealed.
                 return Err(fingerprint_differs(&server.keys));
             }
             if let Some(logged) = fresh.state.recovery {
-                if logged != server.keys && reaches(&server.keys, &chain, &logged) {
+                if logged != server.keys && reaches(&server.keys, chain, &logged) {
                     // The vault is on a newer key than the one trusted:
                     // never back; the pin moves up to the vault's.
                     fresh.pins.move_recovery_pin(&logged)?;
@@ -395,7 +419,7 @@ impl VaultMembers {
     /// The open pass (module docs). Writes only as a Manager whose device
     /// holds the log's current keys.
     fn check_recovery(&self) -> Result<Checked, HaloError> {
-        let Some((server, chain)) = server_key_and_chain(&self.account)? else {
+        let Some((keys, chain)) = fetch_server_key(&self.account)? else {
             return Ok(Checked::Nothing);
         };
         let me = self.my_id();
@@ -405,10 +429,16 @@ impl VaultMembers {
             let state = &fresh.state;
             if !state.is_manager(me)
                 || (state.recovery.is_none() && state.recovery_ever_set)
-                || state.recovery == Some(server.keys)
+                || state.recovery == Some(keys)
             {
                 return Ok(Step::Nothing);
             }
+            // After the refresh, so a log naming a recovery key pinned that
+            // first; only a vault without one pins the server's on first sight.
+            let server = Served {
+                keys,
+                trusted: check_pin(&fresh.pins, &keys, &chain)?,
+            };
             match state.recovery {
                 None if !server.trusted => {
                     refused.set(true);
@@ -434,7 +464,7 @@ impl VaultMembers {
             }
         })?;
         Ok(if refused.get() {
-            Checked::KeyChanged(fingerprint_of(&server.keys))
+            Checked::KeyChanged(fingerprint_of(&keys))
         } else if !posted {
             Checked::Nothing
         } else if was_on.get() {

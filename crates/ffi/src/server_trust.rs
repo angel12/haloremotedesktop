@@ -71,8 +71,8 @@ use halo_server_api::{
     Scope as WireScope, VaultSummary,
 };
 use halo_vault_log::{
-    check_checkpoint, genesis_entry, replay, Checkpoint, EntryBody, LogEntry, LogError, LogState,
-    PublicKeys, Role, Scope, RECOVERY_SIGNER,
+    check_checkpoint, follow_successors, genesis_entry, replay, Checkpoint, EntryBody, LogEntry,
+    LogError, LogState, PublicKeys, Role, Scope, RECOVERY_SIGNER,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -935,8 +935,11 @@ impl ServerAccount {
     /// Before a log naming a recovery key is verified on a device with no
     /// recovery pin: the pin comes from the server's own key
     /// (`GET /recovery/key`), the one a Manager would check, rather than from
-    /// whatever key the log names; `verify` pins from the log only when this
-    /// couldn't be had (offline, or the server has no key). Best effort.
+    /// whatever key the log names, but only when the vault's key is that key
+    /// or the server's successor chain leads from it to that key. A server
+    /// serving a key the vault's doesn't lead to (an older one, say) pins
+    /// nothing here: `verify` then pins the key the verified log names, as it
+    /// does offline. Best effort.
     fn pin_recovery_key_first(
         &self,
         entries: &[LogEntry],
@@ -945,8 +948,27 @@ impl ServerAccount {
         let names_one = entries
             .iter()
             .any(|e| matches!(e.body(), EntryBody::RecoveryOn { .. }));
-        if names_one && pins.recovery_pin()?.is_none() {
-            let _ = crate::server_recovery::server_key(self);
+        if !names_one || pins.recovery_pin()?.is_some() {
+            return Ok(());
+        }
+        let Some(first) = entries.first() else {
+            return Ok(());
+        };
+        // Unverified yet: a log that doesn't replay is refused by `verify`.
+        let Ok(state) = replay(first.vault_id(), entries) else {
+            return Ok(());
+        };
+        let Ok(Some((served, chain))) = crate::server_recovery::fetch_server_key(self) else {
+            return Ok(());
+        };
+        let consistent = match state.recovery {
+            None => true,
+            Some(logged) => {
+                logged == served || follow_successors(&logged, &chain).ok() == Some(served)
+            }
+        };
+        if consistent {
+            crate::server_recovery::check_pin(pins, &served, &chain)?;
         }
         Ok(())
     }
