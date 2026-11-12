@@ -429,3 +429,26 @@ Plan R2 (server):
 - **Keep paused became a CSRF-protected POST form** on the web admin.
 - **A directory add writes `user.created` with source `directory`.**
 - **`test-halo-server` depends on `halo-vault-log`** (for `PublicKeys`; already in the lock).
+
+Plan R3 (client):
+
+- **A device whose recovery pin differs from the server's key refuses every use of the seed,** break-glass included, until `trust_new_recovery_key`, because the pin is the device's anchor.
+- **`request_recovery` returns only the Recovery Key code;** the private bytes reach Swift once, in `RecoveryRequestInfo.private_key`, after this device adopted the keys.
+- **The app must call `recovery_request_status` on `recovery_request_changed(Approved)` and again on `status_changed` when the key pair just unlocked,** or it can miss `private_key`.
+- **A refused vault in a background holder pass is reported through `recovery_regrant_refused(vault_id, message)`,** a new listener method (§8.1 "refused and reported"), so the listener has eight new required methods.
+- **Vaults are not auto-attached after an approval;** the app attaches a vault by `entry_id` when it shows Recovered, which keeps attaching in one place.
+- **Resume checks the Keychain keys against the server in the background,** so offline unlock keeps working, and keys the server no longer holds are forgotten when the check fails.
+- **`trust_new_recovery_key(fingerprint)` is bound to the fingerprint the Manager compared** and refuses when the server's key no longer matches it, the same race as approval.
+- **A vault's recovery key never moves backwards:** an automatic move follows only a signed successor chain from the logged key, and ends at the end of that chain; otherwise a Manager confirms.
+- **Replacement seals go only to holders already pinned as Match on this device;** new or changed holders wait for an explicit Share (§3.5 "already trusted").
+- **Approval is bound to the keys `recovery_requests` showed,** and `readd` is bound to the keys `pending_recovers` showed on that `VaultMembers`, so the app calls them in that order.
+- **An approve can return "The request was approved, but..."** when a vault was refused after the approval stood; that is not a failed approval.
+- **`open_grant` accepts a recover-built grant lacking credential keys for Selected ids whose credential no longer exists,** while live ids stay exact, matching what the server allows; otherwise recovered members stay locked out until a rotation.
+- **Members whose log keys differ from the device's pin are not sealable:** rotation and change refuse with "Re-add or remove <name> first", because the device holds signed proof the keys were replaced.
+- **A not-yet-re-added reset member blocks every rotation of the vault,** a removal's included, until a Manager re-adds or removes them; sealing to replaced keys is worse than waiting.
+- **`reset_from` keys are accepted only for entries up to the device's last verified checkpoint;** later entries by the reset Manager are refused (§4.3 "Key changed") until re-added.
+- **`KeyTrust` gains `KeysReset(at)`** and `ErrorKind` gains `RecoveryNotSetUp`, `NotRecoveryAdmin`, `RecoveryRequestPending`, `KeysReset`, `RecoveryKeyChanged`, `EscrowMismatch` and `BreakGlassMismatch`; `RecoveryStatus` has `key_changed` and `ServerAccountInfo` has `recovery_admin`, `keys_reset` and `recovery_request`.
+- **`trust_new_recovery_key` can move to a mid-chain key the Manager vouched for by fingerprint,** by design, and the pin may move ahead of a refused vault.
+- **Known limit:** the first sight of a recovery key pins it on a non-Manager device before verification finishes (and an off vault counts as consistent), so such a device may keep a stale pin, with spurious warnings and refused `key_reset` pin moves; a Manager's open repairs it.
+- **Known limit:** a Manager-signed `recover` in any vault moves the user's pin account-wide (§4.1 and §4.3 allow it).
+- **Known limit:** the server may omit `key_reset`, so `readd` then relies on the fingerprint comparison alone.
