@@ -18,18 +18,22 @@ use axum::Json;
 use halo_server_api as api;
 use halo_server_api::{ApiError, ErrorCode, MAX_BATCH_RECORDS, RTYPE_OVERLAY};
 use halo_vault_log as vlog;
-use halo_vault_log::{EntryBody, LogEntry};
+use halo_vault_log::{EntryBody, LogEntry, PublicKeys};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
-use super::extract::{ApiJson, Authed};
+use super::auth::user_actor;
+use super::extract::{ApiJson, Authed, ClientIp};
 use super::members::{
-    apply_entry, decode_entry, departed_members, forbidden, fresh_grant, log_conflict,
-    replay_stored,
+    apply_entry, decode_entry, departed_members, forbidden, fresh_grant, holders_can_act,
+    log_conflict, replay_stored, PendingNotice,
 };
+use super::recovery::checked_escrow;
 use super::vaults::{check_id_and_type, no_vault, vault_id};
 use super::Failure;
-use crate::store::{self, NewGrant, Rotation, StagedCommit, StoredHead, Vault};
+use crate::audit::{self, AuditActor, AuditEvent};
+use crate::store::recovery as recovery_store;
+use crate::store::{self, NewGrant, Rotation, StagedCommit, StoredHead, Vault, VaultRecovery};
 use crate::{AppState, StoreError};
 
 fn rotation_id(raw: &str) -> Result<Uuid, Failure> {
@@ -62,6 +66,42 @@ fn vault_for_manager(conn: &Connection, vault_id: Uuid, user: Uuid) -> Result<Va
     Ok(vault)
 }
 
+/// A rotation event (spec §6.2) for the vault, with the rotation's id and
+/// new key id.
+fn rotation_event(
+    actor: AuditActor,
+    event: &'static str,
+    vault_id: Uuid,
+    rotation: Uuid,
+    key_id: u32,
+) -> AuditEvent {
+    AuditEvent::new(actor, event)
+        .target_vault(vault_id)
+        .detail("rotation_id", rotation.to_string())
+        .detail("key_id", key_id)
+}
+
+/// Abandons the vault's rotation if it has idled too long, appending
+/// `rotation.abandoned` (actor `system`, `reason` `idle`) in the same
+/// transaction.
+fn abandon_stale(conn: &Connection, vault_id: Uuid, now: i64) -> Result<(), StoreError> {
+    let open = store::open_rotation(conn, vault_id)?;
+    if store::abandon_stale_rotation(conn, vault_id, now)? {
+        if let Some(rotation) = open {
+            let event = rotation_event(
+                AuditActor::system(),
+                audit::vault::ROTATION_ABANDONED,
+                vault_id,
+                rotation.id,
+                rotation.new_key_id,
+            )
+            .detail("reason", "idle");
+            store::audit::append(conn, &event, now)?;
+        }
+    }
+    Ok(())
+}
+
 /// The vault's open rotation `rotation_id`, abandoning it first if it has
 /// been idle too long. `None` when there is no such rotation; the caller then
 /// commits the transaction so the abandonment sticks.
@@ -71,7 +111,7 @@ fn live_rotation(
     rotation_id: Uuid,
     now: i64,
 ) -> Result<Option<Rotation>, Failure> {
-    store::abandon_stale_rotation(conn, vault_id, now)?;
+    abandon_stale(conn, vault_id, now)?;
     Ok(store::find_rotation(conn, vault_id, rotation_id)?)
 }
 
@@ -83,13 +123,14 @@ fn live_rotation(
 pub async fn start(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     Path(raw): Path<String>,
     ApiJson(req): ApiJson<api::StartRotationRequest>,
 ) -> Result<(StatusCode, Json<api::StartRotationResponse>), Failure> {
     let id = vault_id(&raw)?;
     let now = state.now();
     let rotation = Uuid::new_v4();
-    state
+    let started = state
         .db()
         .run(move |conn| -> Result<(), Failure> {
             let tx = immediate(conn)?;
@@ -100,7 +141,7 @@ pub async fn start(
                     "this vault has no membership log yet; post its genesis first",
                 )
             })?;
-            store::abandon_stale_rotation(&tx, id, now)?;
+            abandon_stale(&tx, id, now)?;
             if store::open_rotation(&tx, id)?.is_some() {
                 return Err(Failure::new(
                     ErrorCode::RotationOpen,
@@ -133,10 +174,24 @@ pub async fn start(
                     "another rotation of this vault is open",
                 ));
             }
+            let actor = user_actor(&tx, &auth, ip)?;
+            let event = rotation_event(
+                actor,
+                audit::vault::ROTATION_STARTED,
+                id,
+                rotation,
+                req.new_key_id,
+            );
+            store::audit::append(&tx, &event, now)?;
             tx.commit().map_err(StoreError::from)?;
             Ok(())
         })
-        .await?;
+        .await;
+    // A refused start rolls its transaction back, a lazy abandonment with
+    // it, so only a started rotation has written audit rows; poking the
+    // tailer after a refusal finds nothing new.
+    state.audit_written();
+    started?;
     Ok((
         StatusCode::CREATED,
         Json(api::StartRotationResponse {
@@ -180,7 +235,7 @@ pub async fn stage(
     }
     let now = state.now();
     let min_staged = state.min_staged_bytes();
-    state
+    let staged = state
         .db()
         .run(move |conn| -> Result<(), Failure> {
             let tx = immediate(conn)?;
@@ -210,7 +265,13 @@ pub async fn stage(
             tx.commit().map_err(StoreError::from)?;
             Ok(())
         })
-        .await?;
+        .await;
+    // A refused stage rolls its transaction back, a lazy abandonment with
+    // it, except when the rotation itself was found abandoned (that commits
+    // before refusing with `no_rotation`), so audit rows may be new either
+    // way.
+    state.audit_written();
+    staged?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -219,21 +280,37 @@ pub async fn stage(
 pub async fn abandon(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     Path((raw_vault, raw_rotation)): Path<(String, String)>,
 ) -> Result<StatusCode, Failure> {
     let (id, rotation_id) = (vault_id(&raw_vault)?, rotation_id(&raw_rotation)?);
     let now = state.now();
-    state
+    let done = state
         .db()
         .run(move |conn| -> Result<(), Failure> {
             let tx = immediate(conn)?;
             vault_for_manager(&tx, id, auth.user_id)?;
-            let found = live_rotation(&tx, id, rotation_id, now)?.is_some()
-                && store::abandon_rotation(&tx, id, rotation_id)?;
+            let open = live_rotation(&tx, id, rotation_id, now)?;
+            let found = match open {
+                Some(rotation) if store::abandon_rotation(&tx, id, rotation_id)? => {
+                    let event = rotation_event(
+                        user_actor(&tx, &auth, ip)?,
+                        audit::vault::ROTATION_ABANDONED,
+                        id,
+                        rotation_id,
+                        rotation.new_key_id,
+                    );
+                    store::audit::append(&tx, &event, now)?;
+                    true
+                }
+                _ => false,
+            };
             tx.commit().map_err(StoreError::from)?;
             found.then_some(()).ok_or_else(no_rotation)
         })
-        .await?;
+        .await;
+    state.audit_written();
+    done?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -248,6 +325,8 @@ struct Committed {
     departed: Vec<Uuid>,
     /// What recomputing the pending grants after the rotation changed.
     rules: crate::rules::RecomputeEffect,
+    /// Set when a removal ended pending recovers.
+    pending: Option<PendingNotice>,
 }
 
 /// The shape a commit's entries must have: any `remove` or `change` entries,
@@ -328,6 +407,7 @@ fn commit_rotation(
     vault: &Vault,
     rotation: &Rotation,
     caller: Uuid,
+    actor: &AuditActor,
     req: &api::CommitRotationRequest,
     now: i64,
 ) -> Result<Committed, Failure> {
@@ -355,6 +435,13 @@ fn commit_rotation(
         .collect();
     let departed = departed_members(conn, &state)?;
     before.extend(&departed);
+    // The keys the log held for each member before the rotation, for
+    // whether holders could act on a pending recover that ends.
+    let keys_before: Vec<(Uuid, PublicKeys)> = state
+        .members
+        .iter()
+        .map(|(user, member)| (*user, member.keys))
+        .collect();
     for entry in &entries {
         if entry.signer() != caller {
             return Err(forbidden("entries must be signed by you"));
@@ -377,6 +464,24 @@ fn commit_rotation(
         ));
     }
     let grants = grants_for(&state, &req.grants)?;
+    // A recoverable vault's escrow moves to the new keys in the same commit.
+    let escrow = match &state.recovery {
+        Some(recovery) if vault.recovery == VaultRecovery::On => Some(checked_escrow(
+            conn,
+            req.escrow.as_ref(),
+            recovery,
+            state.key_id,
+            state.cak_key_id,
+            now,
+        )?),
+        _ if req.escrow.is_some() => {
+            return Err(Failure::new(
+                ErrorCode::EscrowInvalid,
+                "this vault is not recoverable by admins: send no escrow",
+            ))
+        }
+        _ => None,
+    };
 
     match store::commit_staged_rotation(conn, rotation, now)? {
         StagedCommit::Committed { .. } => {}
@@ -390,15 +495,28 @@ fn commit_rotation(
             }))
         }
     }
-    let head = store::append_log(conn, vault_id, &entries, now)?;
+    let head = store::append_log(conn, vault_id, &entries, actor, now)?;
     store::replace_grants(conn, vault_id, &grants, now)?;
     store::clear_rotation_due(conn, vault_id)?;
+    if let Some(escrow) = &escrow {
+        recovery_store::put_escrow(conn, vault_id, escrow)?;
+    }
     let departed: Vec<Uuid> = before
         .into_iter()
         .filter(|user| !state.members.contains_key(user))
         .collect();
+    // Pending recovers that ended, and whether holders could act on one.
+    let mut ended_recovers: Option<bool> = None;
     for user in &departed {
         store::delete_overlays(conn, vault_id, *user)?;
+        if recovery_store::delete_pending_recover(conn, vault_id, *user)? {
+            let keys = keys_before
+                .iter()
+                .find(|(u, _)| u == user)
+                .map(|(_, keys)| keys);
+            let holders = holders_can_act(conn, vault.recovery, *user, keys)?;
+            ended_recovers = Some(ended_recovers.unwrap_or(false) || holders);
+        }
         // A Manager removing a member with live access sticks (like `/log`);
         // removing one the directory or an administrator already cut off
         // is only the log catching up.
@@ -406,9 +524,21 @@ fn commit_rotation(
             store::add_exclusion(conn, vault_id, *user, now)?;
         }
     }
+    let committed = rotation_event(
+        actor.clone(),
+        audit::vault::ROTATION_COMMITTED,
+        vault_id,
+        rotation.id,
+        state.key_id,
+    );
+    store::audit::append(conn, &committed, now)?;
     let rules = crate::rules::recompute(conn, vault_id, now)?;
+    let pending = ended_recovers
+        .map(|holders| PendingNotice::read(conn, vault_id, holders, None))
+        .transpose()?;
     Ok(Committed {
         rules,
+        pending,
         key_id: state.key_id,
         head,
         members: state.members.keys().copied().collect(),
@@ -424,8 +554,12 @@ fn commit_rotation(
 /// `changed_since_stage` (with `ids`) when a live record has no up-to-date
 /// staged copy, 400 `log_invalid` for entries that don't replay, don't end in
 /// the rotate or leave an administrator-removed member in, 400 `bad_request`
-/// for grants that aren't one per remaining member with the right keys. A
-/// failed commit changes nothing.
+/// for grants that aren't one per remaining member with the right keys. While
+/// the vault is recoverable by admins the commit carries `escrow` at the new
+/// `key_id` and `cak_key_id` (409 `escrow_required`, 400 `escrow_invalid`),
+/// which replaces the vault's; any other vault takes none (400
+/// `escrow_invalid`). A removed member's pending recover ends. A failed
+/// commit changes nothing.
 ///
 /// Afterwards every remaining member's stream gets `members_changed` and then
 /// `rekeyed` (a rotation re-keys everyone's grant, so the member list is worth
@@ -434,6 +568,7 @@ fn commit_rotation(
 pub async fn commit(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     Path((raw_vault, raw_rotation)): Path<(String, String)>,
     ApiJson(req): ApiJson<api::CommitRotationRequest>,
 ) -> Result<Json<api::CommitRotationResponse>, Failure> {
@@ -451,8 +586,10 @@ pub async fn commit(
             // The commit runs in a savepoint so a refusal undoes all of it
             // (a refused commit isn't activity on the rotation); a lazy
             // abandonment above still sticks.
+            let actor = user_actor(&tx, &auth, ip)?;
             let mut work = tx.savepoint().map_err(StoreError::from)?;
-            let outcome = commit_rotation(&work, &vault, &rotation, auth.user_id, &req, now);
+            let outcome =
+                commit_rotation(&work, &vault, &rotation, auth.user_id, &actor, &req, now);
             if outcome.is_ok() {
                 work.commit().map_err(StoreError::from)?;
             } else {
@@ -462,11 +599,16 @@ pub async fn commit(
             tx.commit().map_err(StoreError::from)?;
             outcome
         })
-        .await?;
+        .await;
+    state.audit_written();
+    let done = done?;
     done.rules.announce(&state, id, false);
     state.vault_gone(id, &done.departed);
     state.members_changed(id, &done.members);
     state.rekeyed(id, done.key_id, &done.members);
+    if let Some(pending) = &done.pending {
+        pending.announce(&state);
+    }
     Ok(Json(api::CommitRotationResponse {
         key_id: done.key_id,
         head: api::LogHead {

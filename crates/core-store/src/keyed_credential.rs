@@ -11,7 +11,8 @@
 //! `cak_key_id`. The inner envelope is the usual sealed payload, encrypted with
 //! the CK; its AAD is unchanged (record id, record type, schema).
 
-use halo_core_vault::VaultError;
+use halo_core_vault::{unwrap_credential_key, VaultError, VaultKey};
+use uuid::Uuid;
 
 const PREFIX_LEN: usize = 4 + 2;
 
@@ -39,6 +40,26 @@ impl<'a> KeyedFrame<'a> {
             inner,
         })
     }
+}
+
+/// The Credential Key in a keyed credential's stored bytes (as the server
+/// serves them), unwrapped with `cak`, the CAK of generation `cak_key_id`.
+/// Needs no repository: a recovery holder re-seals a member's credential
+/// keys with nothing but the vault's escrowed CAK and the server's records.
+/// [`VaultError::CredentialKeyUnavailable`] when the frame names another
+/// CAK generation, [`VaultError::Malformed`] when the bytes aren't a frame;
+/// a wrong CAK or credential id fails to decrypt.
+pub fn credential_key_from_envelope(
+    envelope: &[u8],
+    credential_id: Uuid,
+    cak_key_id: u32,
+    cak: &VaultKey,
+) -> Result<VaultKey, VaultError> {
+    let frame = KeyedFrame::parse(envelope)?;
+    if frame.cak_key_id != cak_key_id {
+        return Err(VaultError::CredentialKeyUnavailable(frame.cak_key_id));
+    }
+    unwrap_credential_key(cak, cak_key_id, credential_id, frame.wrapped_ck)
 }
 
 pub(crate) fn encode(

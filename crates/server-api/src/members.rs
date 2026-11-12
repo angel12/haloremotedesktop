@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Blob, LogHead, Role, Scope, SealedCk};
+use crate::{Blob, Escrow, LogHead, Role, Scope, SealedCk};
 
 /// The most entries a vault's membership log may hold. An append that would
 /// pass it is refused with `log_invalid` ("the member log is full").
@@ -111,6 +111,10 @@ pub struct AppendLogRequest {
     pub entry: Blob,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<GrantKeys>,
+    /// Re-escrowed keys, with a `change` entry that makes a Manager of a
+    /// recoverable vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow: Option<Escrow>,
 }
 
 /// The new head after an append, and whether a rotation is now due.
@@ -165,6 +169,9 @@ pub struct StageRequest {
 pub struct CommitRotationRequest {
     pub entries: Vec<Blob>,
     pub grants: Vec<GrantKeys>,
+    /// The new generation's escrow, for a recoverable vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow: Option<Escrow>,
 }
 
 /// `POST /vaults/{v}/rotations/{r}/commit` → 200.
@@ -273,11 +280,26 @@ mod tests {
         let wire = round_trip(&AppendLogRequest {
             entry: Blob(vec![9]),
             grant: Some(keys()),
+            escrow: None,
         });
+        assert!(wire.get("escrow").is_none());
         assert_eq!(wire["grant"]["wrapped_vk"], json!("AQ"));
         assert!(wire["grant"].get("wrapped_cak").is_none());
         let bare: AppendLogRequest = serde_json::from_value(json!({ "entry": "CQ" })).unwrap();
         assert_eq!(bare.grant, None);
+        assert_eq!(bare.escrow, None);
+        let escrow = Escrow {
+            key_id: 2,
+            cak_key_id: 1,
+            sealed_vk: Blob(vec![1]),
+            sealed_cak: Blob(vec![2]),
+        };
+        let wire = round_trip(&AppendLogRequest {
+            entry: Blob(vec![9]),
+            grant: None,
+            escrow: Some(escrow),
+        });
+        assert_eq!(wire["escrow"]["cak_key_id"], json!(1));
         let wire = round_trip(&AppendLogResponse {
             head: head(),
             rotation_due: false,
@@ -311,6 +333,7 @@ mod tests {
         let wire = round_trip(&CommitRotationRequest {
             entries: vec![Blob(vec![1])],
             grants: vec![keys()],
+            escrow: None,
         });
         assert_eq!(wire["grants"][0]["wrapped_cks"][0]["sealed"], json!("Ag"));
         let wire = round_trip(&CommitRotationResponse {

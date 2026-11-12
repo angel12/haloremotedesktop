@@ -599,6 +599,28 @@ pub fn set_admin(conn: &Connection, id: Uuid, is_admin: bool) -> Result<bool, St
     )? == 1)
 }
 
+/// Whether the user carries the Recovery admin flag (`users.recovery_admin`).
+/// False for an unknown user.
+pub fn is_recovery_admin(conn: &Connection, id: Uuid) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT recovery_admin FROM users WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Sets or clears the Recovery admin flag. The holder row is the caller's
+/// ([`super::recovery::flag_holder`]). Returns false if no such user.
+pub fn set_recovery_admin(conn: &Connection, id: Uuid, on: bool) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE users SET recovery_admin = ?2 WHERE id = ?1",
+        params![id, on],
+    )? == 1)
+}
+
 /// Admins, optionally only those not disabled.
 pub fn count_admins(conn: &Connection, enabled_only: bool) -> Result<u32, StoreError> {
     let sql = if enabled_only {
@@ -616,14 +638,15 @@ pub fn delete_user(conn: &Connection, id: Uuid) -> Result<bool, StoreError> {
     Ok(conn.execute("DELETE FROM users WHERE id = ?1", [id])? == 1)
 }
 
-/// Users with a key pair who aren't disabled and whose username starts with
-/// `prefix` (case-insensitive; every such user for an empty prefix), by
-/// username, at most [`MAX_USER_SEARCH`].
+/// Users with a usable key pair (not reset) who aren't disabled and whose
+/// username starts with `prefix` (case-insensitive; every such user for an
+/// empty prefix), by username, at most [`MAX_USER_SEARCH`].
 pub fn search_users(conn: &Connection, prefix: &str) -> Result<Vec<UserWithKeys>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT u.id, u.username, k.public_x25519, k.public_ed25519
          FROM users u JOIN user_keys k ON k.user_id = u.id
-         WHERE u.disabled = 0 AND substr(u.username, 1, ?2) = ?1 COLLATE NOCASE
+         WHERE u.disabled = 0 AND k.reset_at IS NULL
+           AND substr(u.username, 1, ?2) = ?1 COLLATE NOCASE
          ORDER BY u.username COLLATE NOCASE
          LIMIT ?3",
     )?;

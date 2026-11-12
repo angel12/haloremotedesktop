@@ -11,12 +11,14 @@
 //! Signed-in actions follow post/redirect/get: the POST stores a one-time
 //! flash for the session ([`Flashes`]) and redirects, so a refresh never repeats it.
 
+mod audit;
 mod devices;
 mod flash;
 mod format;
 mod invite;
 mod ldap;
 mod qr;
+mod recovery;
 mod rules;
 pub mod session;
 mod settings;
@@ -108,6 +110,23 @@ pub fn router() -> Router<AppState> {
         .route("/admin/users/{id}/remove-admin", post(users::remove_admin))
         .route("/admin/users/{id}/sign-out", post(users::sign_out))
         .route(
+            "/admin/users/{id}/make-recovery-admin",
+            post(users::make_recovery_admin),
+        )
+        .route(
+            "/admin/users/{id}/remove-recovery-admin",
+            post(users::remove_recovery_admin),
+        )
+        .route("/admin/users/{id}/reset-keys", post(users::reset_keys))
+        .route(
+            "/admin/users/{id}/requests/{request}/approve",
+            post(users::approve_request),
+        )
+        .route(
+            "/admin/users/{id}/requests/{request}/deny",
+            post(users::deny_request),
+        )
+        .route(
             "/admin/users/{id}/delete",
             get(users::confirm_delete).post(users::delete),
         )
@@ -128,9 +147,16 @@ pub fn router() -> Router<AppState> {
         .route("/admin/ldap/preset", post(ldap::preset))
         .route("/admin/ldap/sync", post(ldap::sync_now))
         .route("/admin/ldap/sync/apply", post(ldap::sync_apply))
+        .route("/admin/ldap/sync/keep", post(ldap::sync_keep))
         .route("/admin/settings", get(settings::page))
         .route("/admin/settings/sessions", post(settings::save_sessions))
+        .route("/admin/settings/audit", post(settings::save_audit))
         .route("/admin/settings/backup", post(settings::backup_now))
+        .route("/admin/settings/recovery", get(recovery::page))
+        .route("/admin/audit", get(audit::page))
+        .route("/admin/audit/export.csv", get(audit::export_csv))
+        .route("/admin/audit/export.jsonl", get(audit::export_jsonl))
+        .route("/admin/audit/verify", post(audit::verify))
         .route("/invite/{token}", get(invite::page).post(invite::complete))
         .route("/admin/static/{file}", get(static_file))
         .route("/admin/{*rest}", get(not_found).post(not_found))
@@ -291,6 +317,7 @@ pub(crate) fn message_page(
 pub(crate) fn error_status(err: &AdminError) -> StatusCode {
     match err {
         AdminError::NoSuchUser
+        | AdminError::NoSuchRequest
         | AdminError::NoSuchDevice
         | AdminError::NoSuchVault
         | AdminError::InvalidLink => StatusCode::NOT_FOUND,
@@ -301,7 +328,11 @@ pub(crate) fn error_status(err: &AdminError) -> StatusCode {
         | AdminError::AdminExists => StatusCode::CONFLICT,
         AdminError::Store(StoreError::UsernameTaken) => StatusCode::CONFLICT,
         AdminError::NotAdmin(_)
+        | AdminError::RecoveryKeyExists
+        | AdminError::RequesterSignedOut
+        | AdminError::ConfirmUsername
         | AdminError::NotDirectoryUser
+        | AdminError::NoKeyPair
         | AdminError::DirectoryAdmin
         | AdminError::Directory(_)
         | AdminError::WrongCode

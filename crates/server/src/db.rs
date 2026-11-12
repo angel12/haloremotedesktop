@@ -5,9 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use tokio::sync::Semaphore;
 
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::StoreError;
 
 /// Most connections open at once. Further callers wait for one to come back.
@@ -286,7 +287,105 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE totp_enrolments ADD COLUMN wrong_codes INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v7: recovery and audit (slice 5, spec §6.1, §7.1).
+    r#"
+    CREATE TABLE audit_log (
+        seq INTEGER PRIMARY KEY,
+        time INTEGER NOT NULL,
+        actor_kind TEXT NOT NULL,
+        actor_id BLOB,
+        actor_name TEXT,
+        ip TEXT,
+        device_id BLOB,
+        event TEXT NOT NULL,
+        target_kind TEXT,
+        target_id BLOB,
+        target_name TEXT,
+        vault_id BLOB,
+        details TEXT NOT NULL,
+        prev_hash BLOB NOT NULL,
+        hash BLOB NOT NULL
+    );
+    CREATE INDEX audit_log_time ON audit_log(time);
+    CREATE INDEX audit_log_actor ON audit_log(actor_id);
+    CREATE INDEX audit_log_target ON audit_log(target_id);
+    CREATE INDEX audit_log_vault ON audit_log(vault_id);
+    CREATE INDEX audit_log_event ON audit_log(event);
+    CREATE TABLE recovery_keys (
+        id INTEGER PRIMARY KEY,
+        public_x25519 BLOB NOT NULL,
+        public_ed25519 BLOB NOT NULL,
+        successor_statement BLOB,
+        created_by BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        replaced_at INTEGER
+    );
+    CREATE TABLE recovery_holders (
+        user_id BLOB PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        sealed_seed BLOB,
+        key_id INTEGER,
+        flagged_by BLOB,
+        flagged_at INTEGER NOT NULL,
+        confirmed_by BLOB,
+        confirmed_at INTEGER
+    );
+    CREATE TABLE recovery_requests (
+        id BLOB PRIMARY KEY,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        public_x25519 BLOB NOT NULL,
+        public_ed25519 BLOB NOT NULL,
+        wrapped_by_passphrase BLOB NOT NULL,
+        wrapped_by_recovery BLOB NOT NULL,
+        device_id BLOB,
+        ip TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        decided_by BLOB,
+        decided_at INTEGER,
+        statement BLOB
+    );
+    CREATE UNIQUE INDEX recovery_requests_open ON recovery_requests(user_id) WHERE state = 'open';
+    CREATE TABLE vault_escrow (
+        vault_id BLOB PRIMARY KEY,
+        key_id INTEGER NOT NULL,
+        cak_key_id INTEGER NOT NULL,
+        recovery_key_id INTEGER NOT NULL,
+        sealed_vk BLOB NOT NULL,
+        sealed_cak BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE pending_recovers (
+        vault_id BLOB NOT NULL,
+        user_id BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        request_id BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (vault_id, user_id)
+    );
+    CREATE TABLE recovery_proofs (
+        token_hash BLOB PRIMARY KEY,
+        recovery_key_id INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE recovery_challenges (
+        nonce BLOB PRIMARY KEY,
+        device_id BLOB NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    ALTER TABLE user_keys ADD COLUMN reset_at INTEGER;
+    ALTER TABLE user_keys ADD COLUMN key_reset_statement BLOB;
+    ALTER TABLE users ADD COLUMN recovery_admin INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE vaults ADD COLUMN recovery TEXT NOT NULL DEFAULT 'never';
+    "#,
 ];
+
+/// The schema version that created `audit_log`.
+pub(crate) const AUDIT_SINCE: u32 = 7;
+
+/// The `server_settings` key `halo-server restore` leaves in a restored
+/// database too old to hold audit rows; [`Db::open`] turns it into
+/// `server.restored`.
+pub(crate) const RESTORED_MARKER: &str = "restored_from";
 
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
 pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
@@ -303,13 +402,53 @@ pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
+/// Opens the database for `halo-server audit verify` without writing:
+/// read-only, so no migration runs and a restore marker stays for the
+/// server to record. Refuses a schema older than the audit log
+/// ([`StoreError::TooOld`]) or newer than this build
+/// ([`StoreError::TooNew`]).
+pub fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let supported = u32::try_from(MIGRATIONS.len()).unwrap_or(u32::MAX);
+    if found > supported {
+        return Err(StoreError::TooNew { found, supported });
+    }
+    if found < AUDIT_SINCE {
+        return Err(StoreError::TooOld {
+            found,
+            needed: AUDIT_SINCE,
+        });
+    }
+    Ok(conn)
+}
+
 /// Applies the migrations `conn` hasn't seen. Returns the resulting version.
 ///
 /// Each step runs in a write (`IMMEDIATE`) transaction that re-reads
 /// `user_version` first, so the CLI and a running server can't both apply
 /// the same migration.
+///
+/// Migrating an existing database (one past v0) appends `server.migrated`
+/// (`{ "from", "to" }`, actor `system`) in the same transaction as the last
+/// step, once the audit table exists (v7 creates it). A fresh database
+/// records nothing. The time is the system clock's: no server clock exists
+/// yet.
 pub fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
+    migrate_recording(conn).map(|(version, _)| version)
+}
+
+/// [`migrate`], also returning the `seq` of the `server.migrated` row it
+/// wrote, if it wrote one.
+fn migrate_recording(conn: &mut Connection) -> Result<(u32, Option<i64>), StoreError> {
+    let mut migrated = None;
     let supported = u32::try_from(MIGRATIONS.len()).unwrap_or(u32::MAX);
+    let mut from: Option<u32> = None;
     loop {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let found: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -317,18 +456,56 @@ pub fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
             return Err(StoreError::TooNew { found, supported });
         }
         let Some(sql) = MIGRATIONS.get(found as usize) else {
-            return Ok(supported);
+            return Ok((supported, migrated));
         };
         let version = found + 1;
+        let from = *from.get_or_insert(found);
         let step = || -> rusqlite::Result<()> {
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", version)?;
             Ok(())
         };
-        step()
-            .and_then(|()| tx.commit())
+        step().map_err(|source| StoreError::Migration { version, source })?;
+        if version == supported && from > 0 && version >= AUDIT_SINCE {
+            let event = AuditEvent::new(AuditActor::system(), audit::server::SERVER_MIGRATED)
+                .detail("from", from)
+                .detail("to", version);
+            migrated = Some(crate::store::audit::append(
+                &tx,
+                &event,
+                crate::Clock::now(&crate::SystemClock),
+            )?);
+        }
+        tx.commit()
             .map_err(|source| StoreError::Migration { version, source })?;
     }
+}
+
+/// Appends `server.restored` (actor `cli`, `backup` = the marker's value) if
+/// `halo-server restore` left a [`RESTORED_MARKER`], and deletes the marker
+/// in the same transaction. Returns the new row's `seq`. Runs after the
+/// migrations, so the audit table exists.
+fn record_restored(conn: &mut Connection) -> Result<Option<i64>, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let backup: Option<String> = tx
+        .query_row(
+            "SELECT value FROM server_settings WHERE key = ?1",
+            [RESTORED_MARKER],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(backup) = backup else {
+        return Ok(None);
+    };
+    tx.execute(
+        "DELETE FROM server_settings WHERE key = ?1",
+        [RESTORED_MARKER],
+    )?;
+    let event =
+        AuditEvent::new(AuditActor::cli(), audit::server::SERVER_RESTORED).detail("backup", backup);
+    let seq = crate::store::audit::append(&tx, &event, crate::Clock::now(&crate::SystemClock))?;
+    tx.commit()?;
+    Ok(Some(seq))
 }
 
 /// A cloneable handle to the database file and its connections.
@@ -343,6 +520,9 @@ struct DbInner {
     returned: Condvar,
     /// Slots for [`Db::run`]: waiting here holds no thread.
     slots: Semaphore,
+    /// The first `server.migrated` or `server.restored` row [`Db::open`]
+    /// wrote, if it wrote one.
+    migrated_seq: Option<i64>,
 }
 
 struct Pool {
@@ -363,7 +543,9 @@ impl Db {
     /// Opens (creating if needed) the database and runs migrations.
     pub fn open(path: &Path) -> Result<Db, StoreError> {
         let mut conn = open_connection(path)?;
-        migrate(&mut conn)?;
+        let (_, migrated) = migrate_recording(&mut conn)?;
+        let restored = record_restored(&mut conn)?;
+        let migrated_seq = migrated.or(restored);
         Ok(Db {
             inner: Arc::new(DbInner {
                 path: path.to_path_buf(),
@@ -373,12 +555,21 @@ impl Db {
                 }),
                 returned: Condvar::new(),
                 slots: Semaphore::new(MAX_CONNECTIONS),
+                migrated_seq,
             }),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// The `seq` of the first `server.migrated` or `server.restored` audit
+    /// row this handle's [`Db::open`] wrote, if opening migrated an existing
+    /// database or consumed a restore marker. The
+    /// [`crate::audit::Tailer`] starts just below it.
+    pub fn migrated_audit_seq(&self) -> Option<i64> {
+        self.inner.migrated_seq
     }
 
     fn pool(&self) -> MutexGuard<'_, Pool> {
@@ -485,6 +676,14 @@ mod tests {
         for table in [
             "access_tokens",
             "admin_sessions",
+            "audit_log",
+            "pending_recovers",
+            "recovery_challenges",
+            "recovery_holders",
+            "recovery_keys",
+            "recovery_proofs",
+            "recovery_requests",
+            "vault_escrow",
             "devices",
             "grant_cks",
             "grants",
@@ -693,6 +892,103 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_v6_database_migrates_to_v7_keeping_users_and_vaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        let (ada, vault) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        {
+            let conn = open_connection(&path).unwrap();
+            for sql in &MIGRATIONS[..6] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 6).unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, is_admin, disabled, created_at)
+                 VALUES (?1, 'ada', 1, 0, 1)",
+                rusqlite::params![ada],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vaults (id, owner_id, created_at) VALUES (?1, ?2, 2)",
+                rusqlite::params![vault, ada],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_keys (user_id, public_x25519, public_ed25519,
+                                        wrapped_by_passphrase, wrapped_by_recovery, updated_at)
+                 VALUES (?1, x'01', x'02', x'03', x'04', 3)",
+                rusqlite::params![ada],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.run_blocking(|conn| -> Result<(), StoreError> {
+            let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(version, MIGRATIONS.len() as u32);
+            assert_eq!(version, 7);
+            let (name, admin, recovery_admin): (String, i64, i64) = conn.query_row(
+                "SELECT username, is_admin, recovery_admin FROM users",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!((name.as_str(), admin, recovery_admin), ("ada", 1, 0));
+            let recovery: String =
+                conn.query_row("SELECT recovery FROM vaults", [], |r| r.get(0))?;
+            assert_eq!(recovery, "never");
+            let (x, reset_at, statement): (Vec<u8>, Option<i64>, Option<Vec<u8>>) = conn
+                .query_row(
+                    "SELECT public_x25519, reset_at, key_reset_statement FROM user_keys",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+            assert_eq!((x, reset_at, statement), (vec![1], None, None));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn migrating_an_existing_database_records_server_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        {
+            let conn = open_connection(&path).unwrap();
+            for sql in &MIGRATIONS[..6] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 6).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let rows = db
+            .run_blocking(|conn| crate::store::audit::rows_after(conn, 0, 100))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event, "server.migrated");
+        assert_eq!(rows[0].actor_kind, "system");
+        let details: serde_json::Value = serde_json::from_str(&rows[0].details).unwrap();
+        assert_eq!(details, serde_json::json!({ "from": 6, "to": 7 }));
+        assert_eq!(db.migrated_audit_seq(), Some(1));
+        drop(db);
+        // Reopening at the current version records nothing more.
+        let db = Db::open(&path).unwrap();
+        let count = db
+            .run_blocking(|conn| crate::store::audit::max_seq(conn))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(db.migrated_audit_seq(), None);
+    }
+
+    #[test]
+    fn a_fresh_database_records_no_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("halo.db")).unwrap();
+        let count = db
+            .run_blocking(|conn| crate::store::audit::max_seq(conn))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

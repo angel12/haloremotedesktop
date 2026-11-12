@@ -87,6 +87,7 @@ impl TestServer {
             min_staged_bytes,
         })
         .expect("state");
+        serve::record_start(&state).await.expect("server.started");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");

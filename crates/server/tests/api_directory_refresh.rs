@@ -137,6 +137,23 @@ async fn a_fresh_check_makes_no_directory_call_and_a_stale_one_does() {
     refreshed(&e.server, &next.refresh).await;
 }
 
+/// The audit events named `event`, oldest first, as (actor kind, target id).
+async fn audit_named(
+    server: &TestServer,
+    event: &'static str,
+) -> Vec<(String, Option<uuid::Uuid>)> {
+    server
+        .state
+        .db()
+        .run(move |conn| store::audit::rows_after(conn, 0, 10_000))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.event == event)
+        .map(|r| (r.actor_kind, r.target_id))
+        .collect()
+}
+
 #[tokio::test]
 async fn disabled_in_the_directory_refuses_the_refresh_and_signs_streams_out() {
     let e = env(|_, _| {}).await;
@@ -156,6 +173,10 @@ async fn disabled_in_the_directory_refuses_the_refresh_and_signs_streams_out() {
     assert!(dana.disabled);
     assert_eq!(dana.disabled_by, Some(store::DisabledBy::Directory));
     assert_eq!(dana.directory_state, Some(store::DirectoryState::Disabled));
+    assert_eq!(
+        audit_named(&e.server, "user.disabled_by_directory").await,
+        [("directory".to_string(), Some(dana.id))]
+    );
     // The device is gone for good.
     let resp = refresh(&e.server, &session.refresh).await;
     expect_error(resp, 401, ErrorCode::DeviceRevoked).await;
@@ -172,6 +193,10 @@ async fn gone_from_the_directory_is_disabled_and_marked_gone() {
     let dana = user_named(&e.server, "dana").await;
     assert!(dana.disabled);
     assert_eq!(dana.directory_state, Some(store::DirectoryState::Gone));
+    assert_eq!(
+        audit_named(&e.server, "user.gone_from_directory").await,
+        [("directory".to_string(), Some(dana.id))]
+    );
 }
 
 #[tokio::test]
@@ -200,6 +225,11 @@ async fn re_enabled_in_the_directory_works_after_a_new_sign_in() {
     e.dir.set_disabled("dana", false);
     let again = sign_in(&e.server, "dana", SEED_PASSWORD).await;
     assert!(!user_named(&e.server, "dana").await.disabled);
+    let dana = user_named(&e.server, "dana").await;
+    assert_eq!(
+        audit_named(&e.server, "user.enabled_by_directory").await,
+        [("directory".to_string(), Some(dana.id))]
+    );
     e.server.clock.advance(STALE);
     refreshed(&e.server, &again.refresh).await;
 }

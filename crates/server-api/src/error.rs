@@ -140,6 +140,28 @@ pub enum ErrorCode {
     PasswordManagedByDirectory,
     /// 404: the server has no directory configured (or it is switched off).
     NoDirectory,
+    /// 404: no Recovery Key is set up on this server.
+    RecoveryNotSetUp,
+    /// 409: a Recovery Key already exists.
+    RecoveryExists,
+    /// 403: the caller is not a recovery administrator.
+    NotRecoveryAdmin,
+    /// 409: the user already has an open recovery request.
+    RequestPending,
+    /// 404: the user has no (open) recovery request.
+    NoRequest,
+    /// 404 (there is no 410 arm): the recovery request has expired.
+    RequestExpired,
+    /// 400: a signed statement does not verify.
+    StatementInvalid,
+    /// 409: the change needs escrow material that was not sent.
+    EscrowRequired,
+    /// 400: the escrow material is malformed or does not match.
+    EscrowInvalid,
+    /// 409: the user's keys were reset by recovery; `PUT /me/keypair` is refused.
+    KeysReset,
+    /// 404: there is no pending recover for this vault and user.
+    NoPendingRecover,
     /// 500.
     Internal,
     /// 503: the database doesn't answer.
@@ -156,7 +178,9 @@ impl ErrorCode {
             ErrorCode::BadRequest
             | ErrorCode::WeakPassword
             | ErrorCode::TooManyRecords
-            | ErrorCode::LogInvalid => 400,
+            | ErrorCode::LogInvalid
+            | ErrorCode::StatementInvalid
+            | ErrorCode::EscrowInvalid => 400,
             ErrorCode::InvalidCredentials
             | ErrorCode::Unauthorized
             | ErrorCode::InvalidToken
@@ -167,11 +191,15 @@ impl ErrorCode {
             | ErrorCode::TotpEnrolmentRequired
             | ErrorCode::EnrolmentExpired
             | ErrorCode::DirectoryDisabled => 401,
-            ErrorCode::UserDisabled | ErrorCode::Forbidden => 403,
+            ErrorCode::UserDisabled | ErrorCode::Forbidden | ErrorCode::NotRecoveryAdmin => 403,
             ErrorCode::NotFound
             | ErrorCode::InviteInvalid
             | ErrorCode::NotAMember
-            | ErrorCode::NoDirectory => 404,
+            | ErrorCode::NoDirectory
+            | ErrorCode::RecoveryNotSetUp
+            | ErrorCode::NoRequest
+            | ErrorCode::RequestExpired
+            | ErrorCode::NoPendingRecover => 404,
             ErrorCode::Conflict
             | ErrorCode::VaultExists
             | ErrorCode::VaultIdUnavailable
@@ -183,7 +211,11 @@ impl ErrorCode {
             | ErrorCode::RotationRequired
             | ErrorCode::RotationOpen
             | ErrorCode::ChangedSinceStage
-            | ErrorCode::PasswordManagedByDirectory => 409,
+            | ErrorCode::PasswordManagedByDirectory
+            | ErrorCode::RecoveryExists
+            | ErrorCode::RequestPending
+            | ErrorCode::EscrowRequired
+            | ErrorCode::KeysReset => 409,
             ErrorCode::PayloadTooLarge => 413,
             ErrorCode::Throttled | ErrorCode::TotpLocked => 429,
             ErrorCode::Internal | ErrorCode::Unknown => 500,
@@ -276,6 +308,17 @@ mod tests {
                 409,
             ),
             (ErrorCode::NoDirectory, "no_directory", 404),
+            (ErrorCode::RecoveryNotSetUp, "recovery_not_set_up", 404),
+            (ErrorCode::RecoveryExists, "recovery_exists", 409),
+            (ErrorCode::NotRecoveryAdmin, "not_recovery_admin", 403),
+            (ErrorCode::RequestPending, "request_pending", 409),
+            (ErrorCode::NoRequest, "no_request", 404),
+            (ErrorCode::RequestExpired, "request_expired", 404),
+            (ErrorCode::StatementInvalid, "statement_invalid", 400),
+            (ErrorCode::EscrowRequired, "escrow_required", 409),
+            (ErrorCode::EscrowInvalid, "escrow_invalid", 400),
+            (ErrorCode::KeysReset, "keys_reset", 409),
+            (ErrorCode::NoPendingRecover, "no_pending_recover", 404),
             (ErrorCode::Internal, "internal", 500),
             (ErrorCode::Unavailable, "unavailable", 503),
         ];

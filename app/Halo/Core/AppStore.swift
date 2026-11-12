@@ -808,6 +808,57 @@ final class AppStore {
         return try adopt(entry)
     }
 
+    // MARK: Lost keys (recovery spec §5.2)
+
+    /// Runs `body` with the busy overlay up (the new-passphrase screen while it asks for
+    /// recovery). Nil when Halo was busy already.
+    func whileBusy<T>(_ body: @MainActor () async -> T) async -> T? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        return await body()
+    }
+
+    /// Reads the user's own recovery request in the background (approved, or the key pair just
+    /// unlocked), so its private key reaches the Keychain with no screen open.
+    func readRecoveryRequest(of server: ServerStore) async {
+        let account = server.account
+        do {
+            guard let info = try await Task.detached(operation: { try account.recoveryRequestStatus() }).value
+            else { return }
+            if !(await recoveryRequestReceived(info, on: server)) { message = LostKeysModel.keyNotSavedMessage }
+        } catch {
+            message = presentableMessage(error)
+        }
+    }
+
+    /// Every read of the user's request comes here first: the private key Rust hands out ONCE,
+    /// after adopting the new keys, goes into the Keychain; then the recovered vaults on this
+    /// device open from their new grants (Halo doesn't attach them by itself). False when the
+    /// key came but the Keychain refused it: it isn't handed out again, so the new passphrase
+    /// must unlock the key pair (which saves it the usual way).
+    @discardableResult
+    func recoveryRequestReceived(_ info: RecoveryRequestInfo, on server: ServerStore) async -> Bool {
+        var saved = true
+        if let key = info.privateKey {
+            saved = server.savePrivateKey(key)
+            if saved { passphrases.record(server.id) }
+        }
+        guard info.state == .approved else { return saved }
+        server.refresh()
+        guard server.keyPairUnlocked else { return saved }
+        let recovered = Set(info.vaults.filter { $0.state == .recovered }.compactMap(\.entryId))
+        for vault in vaults where recovered.contains(vault.id) && vault.serverAccountId == server.id
+            && vault.phase == .locked {
+            do {
+                try await vault.unlock(fromGrantOf: server.account)
+                noteOpened(vault, on: server)
+            } catch { vault.message = presentableMessage(error) }
+        }
+        derivePhase()
+        return saved
+    }
+
     // MARK: Server Account sheet (server spec §5.2)
 
     /// The name the server's web admin shows for this device.
@@ -821,6 +872,30 @@ final class AppStore {
     func changeServerPassword(_ server: ServerStore, current: String, new: String, totp: String) async throws {
         let account = server.account
         try await Task.detached { try account.changePassword(current: current, new: new, totp: totp) }.value
+    }
+
+    /// Face ID / Touch ID (or the device passcode) before a sensitive change, through the
+    /// Keychain helper that guards the key pair's item. False: cancelled or failed. An account
+    /// whose item isn't there (nothing to prompt with) goes ahead.
+    func confirmItsYou(_ server: ServerStore, reason: String) async -> Bool {
+        let account = server.privateKeyAccount
+        guard keyStore.contains(account: account) else { return true }
+        let keys = (try? await keyStore.load(accounts: [account], reason: reason)) ?? [:]
+        return keys[account] != nil
+    }
+
+    /// Set New Passphrase (key pair unlocked): wraps the key pair under a new Halo passphrase
+    /// without the old one. Every other device keeps the key; the Recovery Key still works.
+    func setNewPassphrase(_ server: ServerStore, passphrase: String) async throws {
+        let account = server.account
+        try await Task.detached { try account.setNewPassphrase(passphrase: passphrase) }.value
+        passphrases.record(server.id)
+    }
+
+    /// New Recovery Key (key pair unlocked): the old one stops working. Returns the code to show.
+    func newRecoveryKey(_ server: ServerStore) async throws -> String {
+        let account = server.account
+        return try await Task.detached { try account.newRecoveryKey() }.value
     }
 
     /// Re-wraps the key pair under a new Halo passphrase on the server. The private key, and
@@ -1099,7 +1174,50 @@ final class AppStore {
         server.onMembersLeftGroups = { [weak self] entry, names in
             self?.vault(entry)?.membersLeftGroups(names)
         }
+        // Admin recovery (slice 5): the counts, request state and progress live on the server.
+        server.onRecoveryTurnedOn = { [weak self] entry in self?.vault(entry)?.noteRecoveryTurnedOn() }
+        server.onRecoveryKeyChanged = { [weak self] entry, fingerprint in
+            self?.vault(entry)?.noteRecoveryKeyChanged(fingerprint: fingerprint)
+        }
+        server.onPendingRecoversChanged = { [weak self, weak server] entry in
+            guard let self, let server, let vault = self.vault(entry) else { return }
+            vault.notePendingRecoversChanged()
+            Task { await Self.refreshPendingRecovers(of: vault, on: server) }
+        }
+        server.onRegrantRefused = { [weak self, weak server] vaultId, message in
+            guard let self, let server else { return }
+            Task { await self.noteRegrantRefused(vaultId: vaultId, message: message, on: server) }
+        }
+        // Lost keys: the approved request's private key comes once, from the next status read.
+        server.onRecoveryRequestChanged = { [weak self, weak server] state in
+            guard let self, let server, state == .approved else { return }
+            Task { await self.readRecoveryRequest(of: server) }
+        }
+        server.onKeyPairUnlocked = { [weak self, weak server] in
+            // Only a request that may still hand over keys (a decided one has none to give).
+            guard let self, let server, let state = server.recoveryRequestState,
+                  state == .open || state == .approved else { return }
+            Task { await self.readRecoveryRequest(of: server) }
+        }
         return server
+    }
+
+    /// A Manager's count of members waiting for a re-add (none for anyone else).
+    static func refreshPendingRecovers(of vault: VaultStore, on server: ServerStore) async {
+        guard vault.access?.role == .manager else {
+            vault.pendingRecovers(count: 0)
+            return
+        }
+        if let count = await server.pendingRecoverCount(entryId: vault.id) { vault.pendingRecovers(count: count) }
+    }
+
+    /// A refused re-grant shows in the vault's section, or on the server when the vault isn't here.
+    func noteRegrantRefused(vaultId: String, message: String, on server: ServerStore) async {
+        if let entry = await server.entryId(ofServerVault: vaultId), let vault = vault(entry) {
+            vault.regrantRefused(message: message)
+        } else {
+            server.noteRegrantRefused(vaultId: vaultId, message: message)
+        }
     }
 
     /// A refused group grant: the notice, then the member list is read again.
@@ -1129,6 +1247,7 @@ final class AppStore {
     private func noteOpened(_ vault: VaultStore, on server: ServerStore) {
         guard vault.access?.role == .manager else { return }
         Task { await refreshMembers(of: vault) { await server.membersInfo(entryId: vault.id) } }
+        Task { await Self.refreshPendingRecovers(of: vault, on: server) }
     }
 
     /// The Keychain items the unlock prompt reads for server accounts: the refresh token

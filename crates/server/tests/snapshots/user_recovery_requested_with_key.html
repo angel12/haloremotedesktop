@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>bob · Halo admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css?v=440cf4734a43f1d9">
+<script src="/admin/static/admin.js?v=6fce5d9571c56906" defer></script>
+</head>
+<body>
+<header>
+<span class="brand">Halo admin</span>
+<nav>
+<a href="/admin/users" class="active">Users</a>
+<a href="/admin/devices">Devices</a>
+<a href="/admin/vaults">Vaults</a>
+<a href="/admin/rules">Group rules</a>
+<a href="/admin/ldap">Directory</a>
+<a href="/admin/audit">Audit</a>
+<a href="/admin/settings">Server settings</a>
+</nav>
+<span class="muted">root</span>
+<form method="post" action="/admin/signout">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<button class="secondary small" type="submit">Sign out</button>
+</form>
+</header>
+<main>
+
+
+
+<h1>bob <span class="badge">Recovery requested</span></h1>
+<p class="muted"><a href="/admin/users">All users</a> · <a href="/admin/audit?user=00000002-0000-4000-8000-000000000002">Activity</a></p>
+<section>
+<dl>
+<dt>Source</dt>
+<dd>Local</dd>
+<dt>Status</dt>
+<dd>Active</dd>
+<dt>Created</dt>
+<dd>2023-11-14 22:13 UTC</dd>
+</dl>
+</section>
+<section>
+<h2>Vaults</h2>
+
+<p class="muted">Not a member of any vault.</p>
+
+</section>
+
+<section id="recovery">
+<h2>Recovery admin</h2>
+<p class="muted">Recovery admins hold the server&#39;s recovery key in their Halo app and approve recovery requests. See <a href="/admin/settings/recovery">Recovery</a>.</p>
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/make-recovery-admin" data-confirm="Make bob a Recovery admin? A Recovery admin shares the recovery key with them in their Halo app."><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Make Recovery admin</button></form>
+
+</section>
+
+<section id="request">
+<h2>Recovery requested</h2>
+<dl>
+<dt>Asked</dt>
+<dd>2023-11-15 08:00 UTC from Bob&#39;s &#60;iPhone&#62;</dd>
+<dt>Expires</dt>
+<dd>2023-11-22 08:00 UTC</dd>
+<dt>New key fingerprint</dt>
+<dd><code>11111 22222 33333 44444 55555 66666</code></dd>
+</dl>
+<p class="muted">Check with bob in person or by phone, and compare this fingerprint with the one on their screen.</p>
+<div class="actions">
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/requests/00000009-0000-4000-8000-000000000009/deny" data-confirm="Deny bob&#39;s recovery request?"><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Deny</button></form>
+</div>
+
+<p class="muted">This server has a recovery key: a Recovery admin approves in the Halo app.</p>
+
+</section>
+
+<section id="keys">
+<h2>Key fingerprint</h2>
+
+<p><code>12345 67890 01234 56789 00042 99999</code></p>
+<p class="muted">For reference. Compare fingerprints in Halo, not here.</p>
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/reset-keys" data-confirm="Reset bob&#39;s keys? They are signed out everywhere and get new keys only through an approved recovery request.">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<label for="reset-username">For a lost or stolen device: type bob to confirm</label>
+<input id="reset-username" name="username" type="text" autocapitalize="none" autocomplete="off" required>
+<button class="small danger" type="submit">Reset keys…</button>
+</form>
+
+
+</section>
+
+</main>
+</body>
+</html>

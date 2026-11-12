@@ -280,9 +280,14 @@ async fn a_co_managed_vault_survives_its_manager_and_solo_vaults_follow_the_choi
     // A second solo vault, to keep.
     ada.create_vault(&server, kept).await;
 
-    admin::delete_user(&server.state, ada.id(), VaultDisposition::Keep)
-        .await
-        .unwrap();
+    admin::delete_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id(),
+        VaultDisposition::Keep,
+    )
+    .await
+    .unwrap();
     let live: Vec<Uuid> = admin::list_vaults(&server.state)
         .await
         .unwrap()
@@ -305,9 +310,14 @@ async fn a_co_managed_vault_survives_its_manager_and_solo_vaults_follow_the_choi
     // The service enforces the rule itself, not just the page.
     let cy = Account::new(&server, "cy").await;
     add(&bob, shared, &cy, Role::Viewer, Scope::None).await;
-    let err = admin::delete_user(&server.state, bob.id(), VaultDisposition::Delete)
-        .await
-        .unwrap_err();
+    let err = admin::delete_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        bob.id(),
+        VaultDisposition::Delete,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, admin::AdminError::LastManager));
 }
 
@@ -326,9 +336,14 @@ async fn a_vaults_only_member_cannot_be_removed_but_the_user_can_be_deleted() {
         .await
         .assert_status(200)
         .assert_contains("This is the vault&#39;s only member. Delete the vault instead.");
-    let err = admin::remove_member(&server.state, vault, ada.id())
-        .await
-        .unwrap_err();
+    let err = admin::remove_member(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        vault,
+        ada.id(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, admin::AdminError::OnlyMember), "{err:?}");
     let detail = admin::vault_detail(&server.state, vault).await.unwrap();
     assert!(detail.rotation_due.is_none());
@@ -337,19 +352,34 @@ async fn a_vaults_only_member_cannot_be_removed_but_the_user_can_be_deleted() {
     // Still so when everyone else was removed earlier: ada is the only live
     // member, whoever is waiting on the rotation.
     add(&ada, vault, &bob, Role::Editor, Scope::All).await;
-    admin::remove_member(&server.state, vault, bob.id())
-        .await
-        .unwrap();
-    let err = admin::remove_member(&server.state, vault, ada.id())
-        .await
-        .unwrap_err();
+    admin::remove_member(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        vault,
+        bob.id(),
+    )
+    .await
+    .unwrap();
+    let err = admin::remove_member(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        vault,
+        ada.id(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, admin::AdminError::OnlyMember), "{err:?}");
 
     // Deleting ada never goes through that rule: her solo vault follows the
     // keep-or-delete choice.
-    admin::delete_user(&server.state, ada.id(), VaultDisposition::Keep)
-        .await
-        .unwrap();
+    admin::delete_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id(),
+        VaultDisposition::Keep,
+    )
+    .await
+    .unwrap();
     assert_eq!(admin::list_vaults(&server.state).await.unwrap().len(), 1);
 }
 
@@ -362,9 +392,14 @@ async fn the_vault_page_shows_a_deleted_member_as_departed() {
     let vault = Uuid::new_v4();
     ada.create_vault(&server, vault).await;
     add(&ada, vault, &bob, Role::Editor, Scope::All).await;
-    admin::delete_user(&server.state, bob.id(), VaultDisposition::Keep)
-        .await
-        .unwrap();
+    admin::delete_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        bob.id(),
+        VaultDisposition::Keep,
+    )
+    .await
+    .unwrap();
 
     let page = browser.get(&format!("/admin/vaults/{vault}")).await;
     page.assert_status(200)

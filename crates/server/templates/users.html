@@ -9,7 +9,7 @@
 <tbody>
 {% for row in rows %}
 <tr id="user-{{ row.id }}">
-<td><a href="/admin/users/{{ row.id }}">{{ row.username }}</a>{% if row.is_admin %} <span class="badge">admin</span>{% endif %}{% if row.admin_from_directory %} <span class="badge">Admin from directory</span>{% endif %}{% if row.disabled_by_directory %} <span class="badge">Disabled by directory</span>{% endif %}{% if row.gone %} <span class="badge">Gone from directory</span>{% endif %}</td>
+<td><a href="/admin/users/{{ row.id }}">{{ row.username }}</a>{% if row.is_admin %} <span class="badge">admin</span>{% endif %}{% if row.admin_from_directory %} <span class="badge">Admin from directory</span>{% endif %}{% if row.disabled_by_directory %} <span class="badge">Disabled by directory</span>{% endif %}{% if row.gone %} <span class="badge">Gone from directory</span>{% endif %}{% if let Some(badge) = row.recovery_badge %} <span class="badge">{{ badge }}</span>{% endif %}{% if row.recovery_requested %} <span class="badge">Recovery requested</span>{% endif %}{% if row.keys_reset %} <span class="badge">Keys reset</span>{% endif %}</td>
 <td>{{ row.source }}</td>
 <td>{{ row.status }}</td>
 <td>{{ row.devices }}</td>

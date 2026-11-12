@@ -101,6 +101,15 @@ impl Account {
             .unwrap()
     }
 
+    pub async fn delete(&self, path: &str) -> Response {
+        client()
+            .delete(format!("{}{path}", self.api))
+            .bearer_auth(&self.session.access)
+            .send()
+            .await
+            .unwrap()
+    }
+
     /// Creates a server vault with a genesis (`cak_key_id` 2) and asserts it.
     pub async fn create_vault(&self, server: &TestServer, id: Uuid) -> VaultSummary {
         let resp = create_vault_response(server, &self.session, id).await;
@@ -165,6 +174,7 @@ impl Account {
         self.post(
             &format!("/vaults/{vault}/log"),
             &AppendLogRequest {
+                escrow: None,
                 entry: Blob(entry.to_bytes().to_vec()),
                 grant,
             },

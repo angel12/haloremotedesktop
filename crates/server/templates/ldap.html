@@ -85,7 +85,10 @@
 <form method="post" action="/admin/ldap/sync/apply" data-confirm="Apply the paused sync and mark these users gone?">
 <input type="hidden" name="csrf" value="{{ nav.csrf }}">
 <button class="danger" type="submit">Apply anyway</button>
-<a class="button secondary" href="/admin/ldap">Keep paused</a>
+</form>
+<form method="post" action="/admin/ldap/sync/keep">
+<input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<button class="secondary" type="submit">Keep paused</button>
 </form>
 {% endif %}
 {% else %}

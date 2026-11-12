@@ -17,6 +17,7 @@
 <a href="/admin/vaults">Vaults</a>
 <a href="/admin/rules">Group rules</a>
 <a href="/admin/ldap">Directory</a>
+<a href="/admin/audit">Audit</a>
 <a href="/admin/settings">Server settings</a>
 </nav>
 <span class="muted">root</span>
@@ -30,7 +31,7 @@
 
 
 <h1>dana</h1>
-<p class="muted"><a href="/admin/users">All users</a></p>
+<p class="muted"><a href="/admin/users">All users</a> · <a href="/admin/audit?user=00000004-0000-4000-8000-000000000004">Activity</a></p>
 <section>
 <dl>
 <dt>Source</dt>
@@ -65,7 +66,15 @@
 
 </section>
 
-<section>
+<section id="recovery">
+<h2>Recovery admin</h2>
+<p class="muted">Recovery admins hold the server&#39;s recovery key in their Halo app and approve recovery requests. See <a href="/admin/settings/recovery">Recovery</a>.</p>
+
+<p class="muted">A Recovery admin needs a key pair; dana sets one up when they first sign in to Halo.</p>
+
+</section>
+
+<section id="keys">
 <h2>Key fingerprint</h2>
 
 <p class="muted">No key pair yet</p>

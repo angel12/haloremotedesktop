@@ -1,11 +1,13 @@
 //! The HTTP app: `/api/v1`, `/healthz`, the `Halo-Api` header on every
 //! response and the 16 MiB body limit.
 
+mod activity;
 mod auth;
 mod directory;
 mod error;
 pub mod extract;
 mod members;
+pub(crate) mod recovery;
 mod rotations;
 pub mod stream;
 mod vaults;
@@ -30,9 +32,34 @@ fn api_routes() -> Router<AppState> {
         .route("/auth/signout", post(auth::signout))
         .route("/invite/{token}", get(auth::invite))
         .route("/me/password", post(auth::change_password))
+        .route("/me/activity", get(activity::activity))
         .route("/me/device", patch(auth::rename_device))
         .route("/me/keypair", get(auth::get_keypair).put(auth::put_keypair))
         .route("/me/keypair/passphrase", post(auth::update_passphrase))
+        .route("/me/keypair/recovery", post(auth::update_recovery_wrap))
+        .route(
+            "/me/recovery-request",
+            get(recovery::my_request)
+                .post(recovery::create_request)
+                .delete(recovery::cancel_request),
+        )
+        .route(
+            "/recovery/key",
+            get(recovery::get_key).put(recovery::put_key),
+        )
+        .route("/recovery/successor", post(recovery::successor))
+        .route("/recovery/holders", get(recovery::holders))
+        .route("/recovery/holders/{user}", put(recovery::share))
+        .route("/recovery/seed", get(recovery::seed))
+        .route("/recovery/challenge", post(recovery::challenge))
+        .route("/recovery/challenge/answer", post(recovery::answer))
+        .route("/recovery/requests", get(recovery::requests))
+        .route("/recovery/requests/{id}/approve", post(recovery::approve))
+        .route("/recovery/requests/{id}/deny", post(recovery::deny))
+        .route("/recovery/pending", get(recovery::pending))
+        .route("/recovery/vaults/{vault}/material", get(recovery::material))
+        .route("/recovery/vaults/{vault}/recover", post(recovery::recover))
+        .route("/users/{id}/key-reset", get(recovery::key_reset))
         .route("/stream", get(stream::stream))
         .route("/users", get(members::users))
         .route("/vaults", get(vaults::list).post(vaults::create))
@@ -44,6 +71,11 @@ fn api_routes() -> Router<AppState> {
             get(members::log).post(members::append),
         )
         .route("/vaults/{vault}/members", get(members::members))
+        .route(
+            "/vaults/{vault}/pending-recovers",
+            get(recovery::manager_pending),
+        )
+        .route("/vaults/{vault}/escrow", put(recovery::put_escrow))
         .route("/vaults/{vault}/rules", get(directory::rules))
         .route(
             "/vaults/{vault}/pending-grants",

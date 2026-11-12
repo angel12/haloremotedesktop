@@ -291,6 +291,7 @@ async fn the_three_directory_reads() {
             ada.access(),
             vault,
             &AppendLogRequest {
+                escrow: None,
                 entry: blob(&entry),
                 grant: None,
             },
@@ -370,6 +371,7 @@ async fn the_pending_grants_event_reaches_the_observer() {
             ada.access(),
             vault,
             &AppendLogRequest {
+                escrow: None,
                 entry: blob(&entry),
                 grant: None,
             },
@@ -487,7 +489,7 @@ async fn enrolment_required_without_a_body_is_an_api_error() {
             let _ = s.read(&mut buf).await;
             let body = r#"{"code":"totp_enrolment_required","message":"enrol"}"#;
             let reply = format!(
-                "HTTP/1.1 401 Unauthorized\r\nHalo-Api: 3.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 401 Unauthorized\r\nHalo-Api: 4.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = s.write_all(reply.as_bytes()).await;

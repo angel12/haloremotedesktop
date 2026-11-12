@@ -480,6 +480,7 @@ async fn entries_that_do_not_replay_are_invalid() {
         .post(
             &format!("/vaults/{vault}/log"),
             &halo_server_api::AppendLogRequest {
+                escrow: None,
                 entry: Blob(vec![1, 2, 3]),
                 grant: None,
             },
@@ -1094,4 +1095,18 @@ async fn the_server_keeps_no_personal_key() {
         "{}",
         resp.status()
     );
+}
+
+#[tokio::test]
+async fn user_search_leaves_out_users_whose_keys_were_reset() {
+    let (server, ada, bob, _) = setup().await;
+    assert_eq!(ada.search("bo").await.len(), 1);
+    halo_server::admin::reset_keys(
+        &server.state,
+        &halo_server::audit::AuditActor::cli(),
+        bob.id(),
+    )
+    .await
+    .unwrap();
+    assert!(ada.search("bo").await.is_empty());
 }

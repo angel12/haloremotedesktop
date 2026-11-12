@@ -3,7 +3,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use halo_server_api::{SignOutReason, StreamEvent};
+use halo_server_api::{RequestState, SignOutReason, StreamEvent};
 use halo_server_auth::{AuthError, Local, PasswordHasher, PasswordParams};
 use halo_server_ldap::Directory;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,6 +12,7 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use crate::signin::SignInGate;
 use uuid::Uuid;
 
+use crate::audit::ThrottleSummary;
 use crate::hub::Hub;
 use crate::{store, Clock, Config, DataDir, Db, StoreError};
 
@@ -58,6 +59,10 @@ struct Inner {
     sync_request: Notify,
     /// Set by a request that asks to apply a paused run anyway.
     sync_apply_anyway: AtomicBool,
+    /// Wakes the audit tailer after an audit transaction commits.
+    audit_written: Notify,
+    /// Sign-in refusals per throttle key, summarised hourly.
+    throttle_summary: ThrottleSummary,
 }
 
 impl AppState {
@@ -82,6 +87,8 @@ impl AppState {
                 sync_guard: Mutex::new(()),
                 sync_request: Notify::new(),
                 sync_apply_anyway: AtomicBool::new(false),
+                audit_written: Notify::new(),
+                throttle_summary: ThrottleSummary::default(),
             }),
         })
     }
@@ -213,6 +220,24 @@ impl AppState {
         &self.inner.sync_guard
     }
 
+    /// Call after committing a transaction that appended audit events: wakes
+    /// the [`crate::audit::Tailer`] to copy them to stdout. (It also polls
+    /// every second, so a missed call only delays the copy.)
+    pub fn audit_written(&self) {
+        self.inner.audit_written.notify_one();
+    }
+
+    /// Resolves after [`audit_written`](Self::audit_written) (or at once if
+    /// it was called since the last wait). Used by the tailer.
+    pub(crate) async fn audit_notified(&self) {
+        self.inner.audit_written.notified().await;
+    }
+
+    /// Sign-in refusals per throttle key, for the hourly `signin.throttled`.
+    pub fn throttle_summary(&self) -> &ThrottleSummary {
+        &self.inner.throttle_summary
+    }
+
     /// Sign-in attempts in flight (see [`crate::signin`]).
     pub fn sign_in_gate(&self) -> &Arc<SignInGate> {
         &self.inner.sign_in_gate
@@ -290,6 +315,50 @@ impl AppState {
             members,
             &StreamEvent::VaultGone {
                 vault_gone: vault_id,
+            },
+        );
+    }
+
+    /// Tells Recovery admins' streams the holders changed: `waiting` of them
+    /// wait for a holder to share the seed. `holders` are the flagged users
+    /// to tell (the caller leaves out whoever made the change).
+    pub fn recovery_holders_changed(&self, holders: &[Uuid], waiting: u32) {
+        self.inner.hub.notify_users(
+            holders,
+            &StreamEvent::RecoveryHolders {
+                recovery_holders: waiting,
+            },
+        );
+    }
+
+    /// Tells the confirmed holders' streams how many recovery requests are
+    /// open.
+    pub fn recovery_requests_changed(&self, holders: &[Uuid], open: u32) {
+        self.inner.hub.notify_users(
+            holders,
+            &StreamEvent::RecoveryRequests {
+                recovery_requests: open,
+            },
+        );
+    }
+
+    /// Tells the requester's streams their recovery request was decided.
+    pub fn recovery_request_decided(&self, user: Uuid, state: RequestState) {
+        self.inner.hub.notify_users(
+            &[user],
+            &StreamEvent::RecoveryRequest {
+                recovery_request: state,
+            },
+        );
+    }
+
+    /// Tells `users` (a vault's Managers, or the holders for a recoverable
+    /// vault) the vault's pending recovers changed.
+    pub fn pending_recovers_changed(&self, vault_id: Uuid, users: &[Uuid]) {
+        self.inner.hub.notify_users(
+            users,
+            &StreamEvent::PendingRecovers {
+                pending_recovers: vault_id,
             },
         );
     }

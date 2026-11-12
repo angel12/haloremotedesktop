@@ -61,6 +61,23 @@ pub enum ErrorKind {
     /// This member's role doesn't allow that (the server or the vault's
     /// access rules refused it).
     NotAllowed,
+    /// The server has no Recovery Key yet: a Recovery admin sets it up first.
+    RecoveryNotSetUp,
+    /// Only a Recovery admin may do that.
+    NotRecoveryAdmin,
+    /// This account already has an open recovery request.
+    RecoveryRequestPending,
+    /// An administrator reset this account's keys: set up a new key pair.
+    KeysReset,
+    /// The server's Recovery Key differs from the one this device pinned.
+    /// Blocking until the person has checked the new fingerprint.
+    RecoveryKeyChanged,
+    /// A vault's escrow doesn't match what this device expects (the sealed
+    /// keys don't open, or don't belong to this vault).
+    EscrowMismatch,
+    /// The server's break-glass record for a vault doesn't match the
+    /// Recovery Key's commitments.
+    BreakGlassMismatch,
 }
 
 /// The only error type that crosses into Swift. `message` is user-presentable.

@@ -12,6 +12,7 @@ mod sync;
 
 pub use apply::{DrainReport, Merged, TRASH_DAYS};
 pub use error::StoreError;
+pub use keyed_credential::credential_key_from_envelope;
 pub use keys::VaultKeys;
 pub use records::{QuarantinedRow, RecordRow};
 pub use repository::{

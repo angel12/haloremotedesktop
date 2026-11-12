@@ -2,10 +2,11 @@
 //! `halo-vault-log`) in `seq` order, and the head kept on the vault row.
 
 use halo_server_api::{MAX_LOG_BYTES, MAX_LOG_ENTRIES};
-use halo_vault_log::{Hash, LogEntry, GENESIS_PREV_HASH};
+use halo_vault_log::{EntryBody, Hash, LogEntry, GENESIS_PREV_HASH};
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::StoreError;
 
 /// The newest log entry: its `seq` and hash.
@@ -93,6 +94,85 @@ pub fn load_log_after(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The audit events for one appended entry (spec §6.2): `add` →
+/// `member.added`, `change` → `member.changed`, `remove` → `member.left` when
+/// the signer is the subject and `member.removed` otherwise, `rule_add` /
+/// `rule_remove` → `rule.added` / `rule.removed`, `recovery_on` / `recovery_off`
+/// → `recovery.enabled` / `recovery.disabled`, `recover` → `member.recovered`.
+/// A `genesis` (`vault.created` covers it) and a `rotate` (the commit writes
+/// `rotation.committed`) write none. An `add` or `change` with `via_rules`
+/// also writes `pending_grant.fulfilled`. Member events target the subject
+/// user and carry `seq`, and for add and change `role`, `scope` and the
+/// `via_rules` count.
+fn audit_entry(
+    conn: &Connection,
+    vault_id: Uuid,
+    entry: &LogEntry,
+    actor: &AuditActor,
+    now: i64,
+) -> Result<(), StoreError> {
+    let body = entry.body();
+    let (name, user) = match body {
+        EntryBody::Add { user, .. } => (audit::vault::MEMBER_ADDED, Some(*user)),
+        EntryBody::Change { user, .. } => (audit::vault::MEMBER_CHANGED, Some(*user)),
+        EntryBody::Remove { user } if *user == entry.signer() => {
+            (audit::vault::MEMBER_LEFT, Some(*user))
+        }
+        EntryBody::Remove { user } => (audit::vault::MEMBER_REMOVED, Some(*user)),
+        EntryBody::RuleAdd { .. } => (audit::vault::RULE_ADDED, None),
+        EntryBody::RuleRemove { .. } => (audit::vault::RULE_REMOVED, None),
+        EntryBody::RecoveryOn { .. } => (audit::vault::RECOVERY_ENABLED, None),
+        EntryBody::RecoveryOff => (audit::vault::RECOVERY_DISABLED, None),
+        EntryBody::Recover { user, .. } => (audit::vault::MEMBER_RECOVERED, Some(*user)),
+        EntryBody::Genesis { .. } | EntryBody::Rotate { .. } => return Ok(()),
+    };
+    let mut event = AuditEvent::new(actor.clone(), name)
+        .vault(vault_id)
+        .detail("seq", entry.seq());
+    if let Some(user) = user {
+        let username = super::get_user(conn, user)?.map(|u| u.username);
+        event = event.target("user", Some(user), username);
+    }
+    match body {
+        EntryBody::Add {
+            role,
+            scope,
+            via_rules,
+            ..
+        }
+        | EntryBody::Change {
+            role,
+            scope,
+            via_rules,
+            ..
+        } => {
+            event = event
+                .detail("role", audit::role_name(*role))
+                .detail("scope", audit::scope_summary(scope))
+                .detail("via_rules", via_rules.len());
+            super::audit::append(conn, &event, now)?;
+            if !via_rules.is_empty() {
+                let mut fulfilled = event.clone();
+                fulfilled.event = audit::directory::PENDING_GRANT_FULFILLED;
+                super::audit::append(conn, &fulfilled, now)?;
+            }
+            return Ok(());
+        }
+        EntryBody::RuleAdd { rule } => {
+            event = event
+                .target("rule", Some(rule.id), Some(rule.group_name.clone()))
+                .detail("role", audit::role_name(rule.role))
+                .detail("scope", audit::scope_summary(&rule.scope));
+        }
+        EntryBody::RuleRemove { rule_id } => {
+            event = event.target("rule", Some(*rule_id), None);
+        }
+        _ => {}
+    }
+    super::audit::append(conn, &event, now)?;
+    Ok(())
+}
+
 /// Appends entries, in order, and moves the head. Each must belong to the
 /// vault and extend the head: the next `seq` (0 for a genesis into an empty
 /// log) chained to the head's hash; otherwise [`StoreError::LogOutOfOrder`].
@@ -100,10 +180,15 @@ pub fn load_log_after(
 /// past [`MAX_LOG_ENTRIES`] entries or [`MAX_LOG_BYTES`] bytes.
 /// This is the storage invariant only: callers replay the entries first.
 /// Run inside the transaction that also changes the grants.
+///
+/// Appends one audit event per entry in the same transaction (spec §6.2,
+/// see `audit_entry`), by `actor`; the caller calls
+/// [`crate::AppState::audit_written`] after the commit.
 pub fn append_log(
     conn: &Connection,
     vault_id: Uuid,
     entries: &[LogEntry],
+    actor: &AuditActor,
     now: i64,
 ) -> Result<StoredHead, StoreError> {
     let mut head = log_head(conn, vault_id)?;
@@ -133,6 +218,7 @@ pub fn append_log(
                 now
             ],
         )?;
+        audit_entry(conn, vault_id, entry, actor, now)?;
         head = Some(StoredHead {
             seq: next_seq,
             hash: entry.hash(),
@@ -153,6 +239,7 @@ pub fn append_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::AuditActor;
     use crate::store::fixtures::{add, genesis};
     use crate::store::{create_user, create_vault, test_conn};
     use halo_vault_log::LogEntry;
@@ -178,9 +265,23 @@ mod tests {
         let (conn, vault, ada) = setup();
         let g = genesis(vault, ada);
         let a = add(&g, ada, Uuid::new_v4());
-        let head = append_log(&conn, vault, std::slice::from_ref(&g), 5).unwrap();
+        let head = append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&g),
+            &AuditActor::system(),
+            5,
+        )
+        .unwrap();
         assert_eq!((head.seq, head.hash), (0, g.hash()));
-        let head = append_log(&conn, vault, std::slice::from_ref(&a), 6).unwrap();
+        let head = append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&a),
+            &AuditActor::system(),
+            6,
+        )
+        .unwrap();
         assert_eq!((head.seq, head.hash), (1, a.hash()));
         assert_eq!(log_head(&conn, vault).unwrap(), Some(head));
 
@@ -223,12 +324,32 @@ mod tests {
         let a = add(&g, ada, Uuid::new_v4());
         // Room for the genesis and one more, then nothing.
         pad(&conn, vault, MAX_LOG_ENTRIES as u64 - 2, 1);
-        append_log(&conn, vault, std::slice::from_ref(&g), 1).unwrap();
+        append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&g),
+            &AuditActor::system(),
+            1,
+        )
+        .unwrap();
         assert_eq!(log_len(&conn, vault).unwrap(), MAX_LOG_ENTRIES as u64 - 1);
-        append_log(&conn, vault, std::slice::from_ref(&a), 1).unwrap();
+        append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&a),
+            &AuditActor::system(),
+            1,
+        )
+        .unwrap();
         assert_eq!(log_len(&conn, vault).unwrap(), MAX_LOG_ENTRIES as u64);
         let b = add(&a, ada, Uuid::new_v4());
-        let full = append_log(&conn, vault, std::slice::from_ref(&b), 1);
+        let full = append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&b),
+            &AuditActor::system(),
+            1,
+        );
         assert!(matches!(full, Err(StoreError::LogFull)), "{full:?}");
         assert_eq!(log_head(&conn, vault).unwrap().unwrap().seq, 1);
         assert_eq!(log_len(&conn, vault).unwrap(), MAX_LOG_ENTRIES as u64);
@@ -240,7 +361,7 @@ mod tests {
         let g = genesis(vault, ada);
         let a = add(&g, ada, Uuid::new_v4());
         pad(&conn, vault, MAX_LOG_ENTRIES as u64 - 1, 1);
-        let full = append_log(&conn, vault, &[g, a], 1);
+        let full = append_log(&conn, vault, &[g, a], &AuditActor::system(), 1);
         assert!(matches!(full, Err(StoreError::LogFull)), "{full:?}");
         assert_eq!(log_head(&conn, vault).unwrap(), None);
     }
@@ -253,11 +374,31 @@ mod tests {
         let size = g.to_bytes().len() + a.to_bytes().len();
         // Exactly full after both entries is fine; one byte more is not.
         pad(&conn, vault, 1, MAX_LOG_BYTES - size);
-        append_log(&conn, vault, std::slice::from_ref(&g), 1).unwrap();
-        append_log(&conn, vault, std::slice::from_ref(&a), 1).unwrap();
+        append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&g),
+            &AuditActor::system(),
+            1,
+        )
+        .unwrap();
+        append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&a),
+            &AuditActor::system(),
+            1,
+        )
+        .unwrap();
         assert_eq!(log_bytes(&conn, vault).unwrap(), MAX_LOG_BYTES as u64);
         let b = add(&a, ada, Uuid::new_v4());
-        let full = append_log(&conn, vault, std::slice::from_ref(&b), 1);
+        let full = append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&b),
+            &AuditActor::system(),
+            1,
+        );
         assert!(matches!(full, Err(StoreError::LogFull)), "{full:?}");
     }
 
@@ -266,7 +407,7 @@ mod tests {
         let (conn, vault, ada) = setup();
         let g = genesis(vault, ada);
         let a = add(&g, ada, Uuid::new_v4());
-        let head = append_log(&conn, vault, &[g, a.clone()], 5).unwrap();
+        let head = append_log(&conn, vault, &[g, a.clone()], &AuditActor::system(), 5).unwrap();
         assert_eq!((head.seq, head.hash), (1, a.hash()));
         assert_eq!(load_log(&conn, vault).unwrap().len(), 2);
     }
@@ -280,15 +421,46 @@ mod tests {
             assert!(matches!(r, Err(StoreError::LogOutOfOrder)), "{r:?}");
         };
         // Not a genesis into an empty log; nothing at all.
-        refused(append_log(&conn, vault, std::slice::from_ref(&a), 1));
-        refused(append_log(&conn, vault, &[], 1));
+        refused(append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&a),
+            &AuditActor::system(),
+            1,
+        ));
+        refused(append_log(&conn, vault, &[], &AuditActor::system(), 1));
         // Another vault's genesis.
-        refused(append_log(&conn, vault, &[genesis(Uuid::new_v4(), ada)], 1));
-        append_log(&conn, vault, std::slice::from_ref(&g), 1).unwrap();
+        refused(append_log(
+            &conn,
+            vault,
+            &[genesis(Uuid::new_v4(), ada)],
+            &AuditActor::system(),
+            1,
+        ));
+        append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&g),
+            &AuditActor::system(),
+            1,
+        )
+        .unwrap();
         // A second genesis, a repeat, and a wrong previous hash.
-        refused(append_log(&conn, vault, std::slice::from_ref(&g), 1));
+        refused(append_log(
+            &conn,
+            vault,
+            std::slice::from_ref(&g),
+            &AuditActor::system(),
+            1,
+        ));
         let forked = add(&genesis(vault, Uuid::new_v4()), ada, Uuid::new_v4());
-        refused(append_log(&conn, vault, &[forked], 1));
+        refused(append_log(
+            &conn,
+            vault,
+            &[forked],
+            &AuditActor::system(),
+            1,
+        ));
         assert_eq!(log_head(&conn, vault).unwrap().unwrap().seq, 0);
         assert_eq!(load_log(&conn, vault).unwrap().len(), 1);
     }

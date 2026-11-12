@@ -6,13 +6,13 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use halo_server_auth::{TotpSecret, SIGN_IN_BACKOFF};
 use serde::Deserialize;
-use uuid::Uuid;
 
 use super::qr::TotpView;
 use super::session::{self, AdminPost, NoFields, PublicPost};
 use super::{error_status, error_text, message_page, render};
 use crate::admin::{self, AdminError, SetupTarget};
 use crate::api::extract::ClientIp;
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::signin::{self, SignInCheck};
 use crate::store;
 use crate::{AppState, StoreError};
@@ -42,12 +42,32 @@ fn too_many(retry_after: u64) -> Response {
     )
 }
 
-/// Signs `user_id` in and goes to the admin home.
-async fn signed_in(state: &AppState, user_id: Uuid) -> Response {
-    match session::start_session(state, user_id).await {
+/// Signs the admin in (`admin.signin.ok` in the session's transaction) and
+/// goes to the admin home.
+async fn signed_in(state: &AppState, user: &store::User, ip: std::net::IpAddr) -> Response {
+    let actor = AuditActor::admin(user.id, user.username.clone(), Some(ip));
+    let event = AuditEvent::new(actor, audit::admin::ADMIN_SIGNIN_OK)
+        .target_user(user.id, user.username.clone());
+    match session::start_session(state, user.id, Some(event)).await {
         Ok(cookie) => see_other("/admin", Some(cookie)),
         Err(err) => server_error(&err),
     }
+}
+
+/// Records a right password and code from an account that is not an admin
+/// (`admin.signin.failed`, reason `not_admin`; actor the user), in its own
+/// transaction.
+async fn not_admin(
+    state: &AppState,
+    user: &store::User,
+    ip: std::net::IpAddr,
+) -> Result<(), StoreError> {
+    let actor = AuditActor::user(user.id, Some(user.username.clone()), Some(ip), None);
+    let event = AuditEvent::new(actor, audit::admin::ADMIN_SIGNIN_FAILED)
+        .target_user(user.id, user.username.clone())
+        .detail("reason", "not_admin");
+    audit::record(state, event).await?;
+    Ok(())
 }
 
 // ---- Sign-in ----
@@ -125,9 +145,14 @@ pub async fn signin(
             if let Err(err) = session::end_presented_session(&state, &headers).await {
                 return server_error(&err);
             }
-            signed_in(&state, secrets.user.id).await
+            signed_in(&state, &secrets.user, ip).await
         }
-        Ok(SignInCheck::Ok(_)) => error(StatusCode::FORBIDDEN, "This account is not an admin."),
+        Ok(SignInCheck::Ok(secrets)) => {
+            if let Err(err) = not_admin(&state, &secrets.user, ip).await {
+                return server_error(&err);
+            }
+            error(StatusCode::FORBIDDEN, "This account is not an admin.")
+        }
         Ok(SignInCheck::Disabled) => error(StatusCode::FORBIDDEN, "This account is disabled."),
         Ok(SignInCheck::WrongCredentials) => error(
             StatusCode::UNAUTHORIZED,
@@ -208,9 +233,12 @@ pub async fn signin_enrol(
             if let Err(err) = session::end_presented_session(&state, &headers).await {
                 return server_error(&err);
             }
-            signed_in(&state, secrets.user.id).await
+            signed_in(&state, &secrets.user, ip).await
         }
-        Ok(Some(SignInCheck::Ok(_))) => {
+        Ok(Some(SignInCheck::Ok(secrets))) => {
+            if let Err(err) = not_admin(&state, &secrets.user, ip).await {
+                return server_error(&err);
+            }
             again(StatusCode::FORBIDDEN, "This account is not an admin.")
         }
         Ok(Some(SignInCheck::Disabled)) => {

@@ -1019,3 +1019,148 @@ proptest! {
         let _ = LogEntry::from_bytes(&bytes);
     }
 }
+
+fn pin_kind2() -> LogEntry {
+    sign(
+        &key(1),
+        unsigned(EntryBody::Add {
+            user: id(5),
+            keys: keys(6),
+            role: Role::Editor,
+            scope: Scope::Selected(vec![id(1), id(2)]),
+            ck_commits: vec![commit(1, 10), commit(2, 11)],
+            via_rules: Vec::new(),
+        }),
+    )
+}
+
+fn pin_kind6() -> LogEntry {
+    sign(
+        &key(1),
+        unsigned(EntryBody::RuleAdd {
+            rule: Rule {
+                id: id(7),
+                group_dn: "cn=staff,dc=example".to_string(),
+                group_name: "Staff".to_string(),
+                role: Role::Viewer,
+                scope: Scope::All,
+            },
+        }),
+    )
+}
+
+fn hex(h: Hash) -> String {
+    h.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Hashes computed before kinds 10-12 existed; adding them must not move these.
+#[test]
+fn kinds_2_and_6_hashes_are_unchanged() {
+    assert_eq!(
+        hex(pin_kind2().hash()),
+        "4977673a32ffca55afe8f2827ae47e730bde6db804e6f2db2483154cd93294bc"
+    );
+    assert_eq!(
+        hex(pin_kind6().hash()),
+        "2d21409bcdcc1c1ae0628dcbeeb403ea7e51722698b31a4fd16bf60a29f19388"
+    );
+}
+
+fn recovery_bodies() -> Vec<EntryBody> {
+    vec![
+        EntryBody::RecoveryOn { keys: keys(3) },
+        EntryBody::RecoveryOff,
+        EntryBody::Recover {
+            user: id(5),
+            keys: keys(4),
+        },
+    ]
+}
+
+#[test]
+fn recovery_kinds_round_trip() {
+    for body in recovery_bodies() {
+        let entry = sign(&key(1), unsigned(body.clone()));
+        let back = LogEntry::from_bytes(entry.to_bytes()).unwrap();
+        assert_eq!(back, entry);
+        assert_eq!(back.body(), &body);
+        assert_eq!(back.hash(), entry.hash());
+    }
+}
+
+#[test]
+fn recovery_kind_names_and_wire_kinds() {
+    let names: Vec<_> = recovery_bodies().iter().map(|b| b.kind_name()).collect();
+    assert_eq!(names, ["recovery_on", "recovery_off", "recover"]);
+    let kinds: Vec<_> = recovery_bodies().iter().map(|b| b.kind()).collect();
+    assert_eq!(kinds, [10, 11, 12]);
+}
+
+#[test]
+fn recovery_body_layouts() {
+    let on = unsigned(EntryBody::RecoveryOn { keys: keys(3) })
+        .encode()
+        .unwrap();
+    assert_eq!(on.len(), HEADER_LEN + 64);
+    assert_eq!(&on[HEADER_LEN..HEADER_LEN + 32], &[3u8; 32]);
+    assert_eq!(&on[HEADER_LEN + 32..], &[4u8; 32]);
+    let off = unsigned(EntryBody::RecoveryOff).encode().unwrap();
+    assert_eq!(off.len(), HEADER_LEN);
+    let rec = unsigned(EntryBody::Recover {
+        user: id(5),
+        keys: keys(4),
+    })
+    .encode()
+    .unwrap();
+    assert_eq!(rec.len(), HEADER_LEN + 80);
+    assert_eq!(&rec[HEADER_LEN..HEADER_LEN + 16], &[5u8; 16]);
+}
+
+/// Re-encodes an entry with its body replaced by `body` and a matching body_len.
+fn with_raw_body(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut bytes = unsigned(EntryBody::RecoveryOff).encode().unwrap();
+    bytes.truncate(HEADER_LEN);
+    bytes[HEADER_LEN - 5] = kind;
+    let len = u32::try_from(body.len()).unwrap();
+    bytes[HEADER_LEN - 4..].copy_from_slice(&len.to_be_bytes());
+    bytes.extend_from_slice(body);
+    bytes.extend_from_slice(&[0u8; 64]);
+    bytes
+}
+
+#[test]
+fn recovery_bodies_of_the_wrong_length_are_malformed() {
+    assert!(LogEntry::from_bytes(&with_raw_body(11, &[])).is_ok());
+    assert_eq!(
+        LogEntry::from_bytes(&with_raw_body(11, &[0])).unwrap_err(),
+        LogError::Malformed
+    );
+    for (kind, len) in [(10u8, 64usize), (12, 80)] {
+        assert!(LogEntry::from_bytes(&with_raw_body(kind, &vec![1; len])).is_ok());
+        for bad in [0, len - 1, len + 1] {
+            assert_eq!(
+                LogEntry::from_bytes(&with_raw_body(kind, &vec![1; bad])).unwrap_err(),
+                LogError::Malformed,
+                "kind {kind} len {bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_kind_13_is_malformed() {
+    assert_eq!(
+        LogEntry::from_bytes(&with_raw_body(13, &[])).unwrap_err(),
+        LogError::Malformed
+    );
+}
+
+#[test]
+fn the_recovery_signer_encodes_and_decodes() {
+    let mut u = unsigned(EntryBody::RecoveryOff);
+    u.signer = crate::RECOVERY_SIGNER;
+    let entry = sign(&key(1), u);
+    let back = LogEntry::from_bytes(entry.to_bytes()).unwrap();
+    assert_eq!(back.signer(), Uuid::nil());
+    assert_eq!(back, entry);
+}

@@ -5,6 +5,7 @@
 //! Ids are UUID BLOBs, times Unix seconds, tokens SHA-256 hashes only.
 
 mod admin_sessions;
+pub mod audit;
 mod devices;
 mod directory;
 mod invites;
@@ -12,6 +13,7 @@ mod keys;
 mod log;
 mod members;
 mod records;
+pub mod recovery;
 mod rotations;
 mod settings;
 mod setup;
@@ -26,9 +28,9 @@ pub use admin_sessions::{
 pub use devices::{
     access_token_owner, create_access_token, create_device, device_by_refresh,
     device_by_retired_refresh, get_device, list_devices, purge_expired_access_tokens, purge_stale,
-    rename_device, replace_current_refresh, revoke_device, revoke_other_devices,
-    revoke_user_devices, rotate_refresh, set_passphrase_at, take_refresh_grace, Device, TokenOwner,
-    REFRESH_GRACE_SECS,
+    rename_device, replace_current_refresh, revoke_device, revoke_devices_except,
+    revoke_other_devices, revoke_user_devices, rotate_refresh, set_passphrase_at,
+    take_refresh_grace, Device, TokenOwner, REFRESH_GRACE_SECS,
 };
 pub use directory::{
     add_exclusion, admin_remove_rule, all_rules, count_active_users_in_group, create_enrolment,
@@ -39,23 +41,30 @@ pub use directory::{
     SyncOutcome, SyncStatus, ENROLMENT_MAX_WRONG_CODES, ENROLMENT_TTL_SECS,
 };
 pub use invites::{create_invite, delete_invites_for, find_invite, mark_invite_used, Invite};
-pub use keys::{get_key_pair, insert_key_pair, update_passphrase_wrap, StoredKeyPair};
+pub use keys::{
+    get_key_pair, insert_key_pair, key_reset_statement, keys_reset_at, replace_key_pair,
+    reset_key_pair, stored_public_keys, update_passphrase_wrap, update_recovery_wrap,
+    StoredKeyPair,
+};
 pub use log::{append_log, load_log, load_log_after, log_head, log_len, StoredHead};
 pub use members::{
     admin_removed_members, delete_grant, delete_overlays, insert_grant, list_members,
-    mark_admin_removed, mark_departed, replace_grants, set_grant_role, set_via_rules, update_grant,
-    GrantKeys, MemberRow, NewGrant,
+    mark_admin_removed, mark_departed, replace_grant_keys, replace_grants, set_grant_role,
+    set_via_rules, update_grant, GrantKeys, MemberRow, NewGrant,
 };
-pub use records::{apply_push, changes, live_credential_ids, vault_head, PushOutcome};
+pub use records::{
+    apply_push, changes, credential_records, live_credential_ids, vault_head, PushOutcome,
+};
 pub use rotations::{
     abandon_rotation, abandon_stale_rotation, commit_staged_rotation, create_rotation,
     find_rotation, open_rotation, stage_records, staged_bytes, staged_count, staging_cap,
     touch_rotation, unstageable_ids, Rotation, StagedCommit, MIN_STAGED_BYTES, ROTATION_IDLE_SECS,
 };
 pub use settings::{
-    get_ldap_settings, get_settings, new_store_epoch, put_ldap_settings, set_settings, store_epoch,
-    ServerSettings, ACCESS_TTL_RANGE_SECS, DEFAULT_ACCESS_TTL_SECS, DEFAULT_DIRECTORY_SYNC_SECS,
-    DEFAULT_IDLE_LIMIT_DAYS, DIRECTORY_SYNC_RANGE_SECS,
+    get_ldap_settings, get_settings, ldap_settings_changes, new_store_epoch, put_ldap_settings,
+    set_settings, settings_changes, store_epoch, ServerSettings, ACCESS_TTL_RANGE_SECS,
+    DEFAULT_ACCESS_TTL_SECS, DEFAULT_DIRECTORY_SYNC_SECS, DEFAULT_IDLE_LIMIT_DAYS,
+    DIRECTORY_SYNC_RANGE_SECS,
 };
 pub use setup::{
     create_setup_token, delete_first_admin_setup_tokens, find_setup_token, mark_setup_token_used,
@@ -65,15 +74,17 @@ pub use throttle::{clear_throttle, get_throttle, put_throttle};
 pub use users::{
     accept_totp_step, apply_directory_check, clear_totp, count_admins, create_directory_user,
     create_user, delete_user, directory_link, directory_users, find_user_by_name, get_user,
-    list_users, search_users, set_admin, set_credentials, set_disabled, set_password_hash,
-    set_totp_secret, set_user_disabled, user_by_directory_id, user_secrets, user_secrets_by_name,
-    validate_username, CheckEffect, DirectoryCheck, DirectoryLink, DirectoryState,
-    DirectoryUserRow, DisabledBy, FoundEntry, User, UserSecrets, UserWithKeys, MAX_USER_SEARCH,
+    is_recovery_admin, list_users, search_users, set_admin, set_credentials, set_disabled,
+    set_password_hash, set_recovery_admin, set_totp_secret, set_user_disabled,
+    user_by_directory_id, user_secrets, user_secrets_by_name, validate_username, CheckEffect,
+    DirectoryCheck, DirectoryLink, DirectoryState, DirectoryUserRow, DisabledBy, FoundEntry, User,
+    UserSecrets, UserWithKeys, MAX_USER_SEARCH,
 };
 pub use vaults::{
     clear_rotation_due, create_vault, create_vault_with_genesis, delete_vault, get_vault,
-    grant_for, is_manager_anywhere, set_rotation_due, set_vault_key_id, vault_members, vault_stats,
-    vaults_for_user, vaults_owned_by, CreateVault, GrantRow, Vault, VaultStats,
+    grant_for, is_manager_anywhere, set_rotation_due, set_vault_key_id, set_vault_recovery,
+    vault_members, vault_stats, vaults_for_user, vaults_owned_by, CreateVault, GrantRow, Vault,
+    VaultRecovery, VaultStats,
 };
 
 #[cfg(test)]

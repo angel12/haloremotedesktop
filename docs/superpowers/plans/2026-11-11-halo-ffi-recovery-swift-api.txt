@@ -1,0 +1,279 @@
+# Swift API added by the recovery client FFI (slice 5, plan R3, tasks 1-7), on the final slice 4 (LDAP) API
+#   (see 2026-11-10-halo-ffi-ldap-swift-api.txt for everything before it, then ...-shared-swift-api.txt and
+#   ...-server-swift-api.txt).
+# Generated: `cargo build --locked -p halo-ffi --lib` (debug host build), then
+#   `cargo run --locked -p halo-ffi --bin uniffi-bindgen -- generate --library target/debug/libhalo_ffi.dylib
+#   --language swift --out-dir <dir>` (the command scripts/build-xcframework.sh runs, on the release build),
+#   then grepped for the new declarations. Line numbers are those of that generated halo_ffi.swift (18267 lines).
+#   The set of additions was taken by generating the bindings of c080002 (the slice 4 merge) the same way and diffing
+#   the declarations (protocol methods, classes, records, enums and their cases) against the current ones, and checked
+#   against the Rust diff of crates/ffi.
+#
+# THE APP DOES NOT COMPILE until:
+#  1. app/Halo/Core/ServerStore.swift `ServerBridge` (a ServerAccountListener) gets the EIGHT new REQUIRED listener
+#     methods: recoveryRequestsChanged(count:), recoveryHoldersChanged(count:), pendingRecoversChanged(entryId:),
+#     recoveryRequestChanged(state:), recoveryTurnedOn(entryId:), recoveryKeyChanged(entryId:fingerprint:),
+#     recoveryProgress(done:total:), recoveryRegrantRefused(vaultId:message:) (the protocol has no default
+#     implementations; the slice 4 listener had THIRTEEN required methods, so it now has TWENTY-ONE).
+#  2. Every exhaustive `switch` over ErrorKind handles the SEVEN new cases recoveryNotSetUp, notRecoveryAdmin,
+#     recoveryRequestPending, keysReset, recoveryKeyChanged, escrowMismatch, breakGlassMismatch; every switch over
+#     KeyTrust handles the new case .keysReset(at:) (Int64, Unix seconds).
+#  3. Every ServerAccountInfo memberwise construction (tests, previews, fixtures) passes the THREE new last arguments
+#     recoveryAdmin, keysReset, recoveryRequest (in that order, after `source`).
+#  Nothing was removed or renamed: no call site of a slice 4 method changes signature.
+#
+# Not generated Swift: semantics the app relies on.
+# Threads and blocking
+# - Every new throwing ServerAccount / VaultMembers method below is SLOW: it talks to the server (and verifies the
+#   signed member log first where it is a VaultMembers method). Background task only, never the main thread.
+#   Not blocking: ServerAccount.info() (reads memory) and ServerAccount.lockKeyPair() (cheap, safe anywhere).
+#   VaultMembers.recovery() and history() fetch nothing beyond the member-log verification (offline they answer
+#   from the member list this device verified last); still call them off the main thread.
+# - approveRecoveryRequest(id:) does the whole re-grant before it returns (it signs the key reset, then re-grants the
+#   person's recoverable vaults, reporting recoveryProgress): it can take many seconds. readd(userId:) and
+#   removeInstead(userId:) each sign an entry and then a key rotation follows in the background (rotationProgress,
+#   as in slice 3). setRecovery(on:) signs one entry; Off also asks for a rotation.
+# - Background work (the recovery pass after an approval, the holder pass that re-grants recovered members, the
+#   Manager's open-time recovery check) runs on threads of Halo's own, never on the caller's thread and never inside a
+#   listener callback. The eight new listener methods arrive on Halo's own threads, with no lock held, like the
+#   existing ones: do not call blocking ServerAccount / VaultMembers / HaloCore methods inside them (hop to a Task).
+#   Callbacks for one account are not ordered against callbacks of another.
+# The recovery model in one paragraph
+# - The server holds a Recovery Key (a seed, held by "Recovery admins" who are ordinary admins). Vaults whose Managers
+#   turned admin recovery on carry an escrow of their keys to that key. A user who lost the passphrase and the user's
+#   own Recovery Key asks for recovery (requestRecovery); a Recovery admin checks the person and approves; the server
+#   resets the user's keys, the user gets a new key pair (adopted on their device), and each vault they belong to
+#   comes back through a re-grant: a holder device re-grants it from the escrow when the vault allows it, otherwise
+#   a Manager re-adds the person (readd). All of it is verified from the signed logs on the device, not from the
+#   server's word. Slow, human steps in between: nothing below is instant.
+# Recovery admin (the Server Account screen)
+# - recoveryStatus() -> RecoveryStatus: setUp (the server has a Recovery Key), fingerprint and qr (the six groups of
+#   five digits, and `halo-recovery-fp:<hex>` for a QR code), keyChanged (the server's key is not the one this device
+#   pinned and no signed successor leads to it: nothing that uses the key goes ahead; show a warning and offer the
+#   fingerprint comparison, see trustNewRecoveryKey), role (RecoveryRole: .none, .waiting, .holder, .breakGlass),
+#   waitingHolders and openRequests (counts; holders and break-glass only).
+# - setUpRecovery() -> String: the break-glass code to show ONCE. Nothing is uploaded until the person types it
+#   back: confirmBreakGlassCode(typed:) (.invalid when it doesn't match, or nothing is pending: let them retry).
+#   replaceRecoveryKey() -> String starts replacing the key the same way (same confirmation call), for holders and
+#   break-glass sessions only.
+# - useBreakGlassCode(code:): acts as a holder until Halo locks (lockKeyPair forgets it). .breakGlassMismatch when
+#   the code is not for the server's Recovery Key. makeMeAHolder() (in a break-glass session) asks to be given the
+#   key once an admin made the account a Recovery admin; shareRecoveryKey(userId:) seals it to a waiting admin's
+#   PINNED key (.keyChanged when their key changed). waitingHolders() -> [HolderInfo] (userId, username,
+#   fingerprint, trust: KeyTrust) lists who is waiting: compare fingerprints before sharing.
+# - recoveryRequests() -> [RecoveryRequestView]: id, username, createdAt, deviceName, ip, fingerprint (the new
+#   keys' fingerprint, to compare with the requester's own screen), recoverableVaults, managerVaults.
+#   approveRecoveryRequest(id:) and denyRecoveryRequest(id:) take an id FROM THIS LIST only (see App contract).
+# - Notices to the admin: recoveryRequestsChanged(count) and recoveryHoldersChanged(count) are the badge counts (0
+#   clears). recoveryProgress(done, total) counts the vaults of a pass. recoveryRegrantRefused(vaultId, message): a
+#   background holder pass REFUSED to re-grant a recovered member in that server vault (vaultId is a SERVER vault
+#   id; this device may not have the vault) and signed nothing; message says why (its recovery copy or member list
+#   doesn't check out); the member stays waiting. Show a dismissible notice.
+# - makeMeAHolder, shareRecoveryKey, useBreakGlassCode, confirmBreakGlassCode, newRecoveryKey and setNewPassphrase
+#   need the key pair unlocked where they use it (.locked otherwise); newRecoveryKey and setNewPassphrase also
+#   throw .wrongVaultKey when the server's key pair is another one now.
+# The user who lost their passphrase and Recovery Key
+# - requestRecovery(passphrase:) -> String: makes a NEW key pair wrapped by `passphrase` and a new Recovery Key,
+#   asks for approval, and RETURNS ONLY THE RECOVERY KEY CODE to show (the existing screens). The old key pair stays
+#   the account's until approval. .recoveryRequestPending when one is open already.
+#   (There is no private key in the return value: it reaches Swift once, below.)
+# - recoveryRequestStatus() -> RecoveryRequestInfo?: nil when they never asked. state (RecoveryRequestState .open,
+#   .approved, .denied, .cancelled, .expired), createdAt, expiresAt, vaults: [RequestVaultInfo] (vaultId, entryId?,
+#   state RequestVaultState .recovered, .waitingForHolder, .waitingForManager), fingerprint: String? (R4 Task 2 fix:
+#   the new keys' fingerprint, six groups of five digits like RecoveryRequestView.fingerprint, for the requester to
+#   compare with the admin; from the requested keys while they wait on this device, the account's keys once adopted;
+#   nil when this device doesn't know them), privateKey: KeyHandoff?. Once
+#   approved, THIS CALL ADOPTS the requested key pair on the device if that has not happened (.keyChanged when the
+#   server holds other keys: nothing is adopted or handed out), and the first call after the adoption carries the
+#   private bytes for the Keychain in `privateKey`, ONCE; every later call has nil.
+# - cancelRecoveryRequest(): withdraws an open request (the passphrase turned up); the old keys stay; .notFound when
+#   none is open.
+# - ServerAccountInfo gains recoveryAdmin (the user may act as a Recovery admin), keysReset (an administrator reset
+#   the account's keys: show "set up a new key pair" and the recovery request screen; also ErrorKind .keysReset),
+#   and recoveryRequest (RecoveryRequestState?, the latest request's state). They follow statusChanged.
+# - recoveryRequestChanged(state): the user's own request reached `state`.
+# - Account Activity: accountActivity(before: UInt64?) -> ActivityPage (items: [ActivityItem] time, text, deviceName?,
+#   ip?; next: UInt64? is the `before` for the page after). The IP is only present for the caller's own actions.
+# Vaults (VaultMembers)
+# - recovery() -> VaultRecovery: state (VaultRecoveryState .on, .off, .notSet), fingerprint? (the recovery key
+#   while on). Every member may ask. setRecovery(on:): Managers only (.notAllowed). On: .recoveryNotSetUp while the
+#   server has none; .recoveryKeyChanged when this device can't trust the server's key (a vault already on is
+#   moved only along signed successors, never back); Off signs recovery_off (.invalid for a vault never turned
+#   on) and a rotation follows. A vault a Manager turned off is never turned on by itself.
+# - Turned on by itself: a Manager device's unlock of a vault never switched turns it on when the server has a key
+#   this device trusts: recoveryTurnedOn(entryId), once per vault on this device ("<vault> is now recoverable by
+#   admins", with Turn off = setRecovery(on: false)). A new vault from createVault starts recoverable when the
+#   server's key is trusted (a recovery_on entry follows the genesis).
+# - recoveryKeyChanged(entryId, fingerprint): a Manager's open found the server's key changed to one this device
+#   can't confirm; the vault stays on its old key. The Manager compares `fingerprint` with a Recovery admin and the
+#   app calls trustNewRecoveryKey(fingerprint:) with THAT fingerprint. It pins and seals only a key with exactly
+#   that fingerprint: if the server's key moved again, nothing happens and .recoveryKeyChanged is thrown (show
+#   the new one, ask again). Otherwise the device's pin moves and, unless recovery is off, the vault moves with a
+#   fresh escrow; a vault already on a newer key is not moved back. Managers only; .recoveryNotSetUp when none.
+# - pendingRecovers() -> [PendingRecoverInfo] (userId, username, fingerprint of the NEW keys, approvedAt,
+#   approvedBy?): members an admin's approval reset and who wait for a Manager. Managers only (.notAllowed).
+#   pendingRecoversChanged(entryId) says when to ask again. readd(userId:) "Re-add" gives that member the vault's
+#   keys again with the same role and scope, sealed to the NEW keys that pendingRecovers showed, signs `recover`,
+#   and a rotation follows. removeInstead(userId:) is "Remove Instead" (as remove). readd: .notFound when they are
+#   not listed any more; .keyChanged when the server now has other keys than the ones shown; .keysMismatch when
+#   the signed reset doesn't check out against this device's recovery pin; .notAllowed for a non-Manager or yourself.
+# - history() -> [HistoryItem] (seq, time as the signer claimed, text in plain English, kind: HistoryKind .created,
+#   .added, .changed, .removed, .left, .keysRotated, .ruleAdded, .ruleRemoved, .recoveryOn, .recoveryOff,
+#   .keysReset), newest first, for every member.
+# - KeyTrust.keysReset(at:): the pin moved to the keys an admin-approved reset gave the person ("Keys reset <date>"),
+#   not compared in person since. Treat it like .new with a different caption; markVerified clears it.
+# - A member waiting for re-add (reset, not yet re-added or removed) BLOCKS every rotation of the vault, including
+#   a removal's: the error is .invalid with "Re-add or remove <name> first" (the Members screen's "Waiting for you"
+#   prompt resolves it). Sealing to keys the device has signed proof were replaced is refused.
+# Changed behaviour of existing calls (no signature changes)
+# - ServerAccount.resume(refreshToken:privateKey:): the Keychain private key is used at once and checked against
+#   the server's public keys IN THE BACKGROUND (offline unlock keeps working); keys the server no longer holds are
+#   forgotten: statusChanged with info().keyPairUnlocked false (unlock again, or run the recovery flow).
+# - ServerAccount.lockKeyPair(): also forgets any recovery seed (break-glass session, unconfirmed code).
+# - ServerAccount.createVault(name:): the vault starts recoverable by admins when the server has a Recovery Key the
+#   device trusts. unlockVault(entryId:): a Manager's unlock also looks at the vault's admin recovery (turn on,
+#   move to a trusted successor, report recoveryKeyChanged). Neither signature changed.
+# - A device whose recovery pin does not match the server's key refuses EVERY use of the seed, break-glass
+#   included, until trustNewRecoveryKey: the pin is the device's anchor.
+# - A recover-built grant is accepted without credential keys for ids of Selected scopes whose credential no longer
+#   exists (the server allows exactly that); live credentials are still checked exactly.
+# Errors (HaloError kinds), by call
+# - recoveryStatus / recoveryRequests / waitingHolders: .notRecoveryAdmin (not a Recovery admin), .serverUnreachable,
+#   .signedOut.
+# - setUpRecovery / confirmBreakGlassCode / replaceRecoveryKey: .notRecoveryAdmin, .invalid (wrong typed code,
+#   nothing pending), .recoveryKeyChanged.
+# - requestRecovery: .recoveryRequestPending; .keysReset is the state flag for the account, see above.
+# - approveRecoveryRequest: .notRecoveryAdmin, .notFound (not an open request id, or already decided),
+#   .keyChanged, .escrowMismatch / .recoveryKeyChanged / .memberLogMismatch ONLY AFTER the approval stood: see below.
+# - useBreakGlassCode: .breakGlassMismatch. shareRecoveryKey: .keyChanged.
+# - setRecovery / trustNewRecoveryKey: .notAllowed, .recoveryNotSetUp, .recoveryKeyChanged.
+# - readd / removeInstead / pendingRecovers: .notAllowed, .notFound, .keyChanged, .keysMismatch.
+# App contract notes (what the app MUST do to be correct; from the R3 controller ledger)
+# - private_key: call recoveryRequestStatus() when recoveryRequestChanged(.approved) arrives AND AGAIN when
+#   statusChanged arrives with info().keyPairUnlocked true (the key pair just unlocked). The adoption happens inside
+#   that call; the private bytes come ONCE, in the first call after adoption. Missing both means the Keychain never
+#   gets the new private key. Save it to the Keychain the moment you see it; it is not returned again.
+# - readd(userId:) only after pendingRecovers() on the SAME VaultMembers: readd acts on the keys that call showed
+#   last (the same rule as approval); a member who isn't listed there is .notFound.
+# - approveRecoveryRequest(id:) only for ids from recoveryRequests(): the approval is bound to the keys that list
+#   showed; keys swapped in between are refused (.keyChanged), never approved blindly.
+# - trustNewRecoveryKey(fingerprint:) with the fingerprint SHOWN to the Manager (the one recoveryKeyChanged or
+#   recoveryStatus gave), never one the app re-fetches: the call refuses unless the server's key still matches it.
+# - approveRecoveryRequest can fail AFTER the approval stood: an error whose message starts "The request was
+#   approved, but..." (a vault was refused: its recovery copy or member list doesn't check out) is NOT a failed
+#   approval. Tell the admin the person was approved and which part needs attention; do not offer to approve again.
+#   Refusals of vaults in a background holder pass arrive separately as recoveryRegrantRefused.
+# - Vaults recovered are attached by entryId: Halo does not auto-attach after an approval. When
+#   RequestVaultInfo.state is .recovered and entryId is non-nil, the app attaches it (ServerAccount.attachVault /
+#   unlockVault with that entry); a nil entryId is a vault this device does not have yet (list_vaults).
+# - A member waiting for re-add blocks the vault's rotations: show the "Waiting for you" prompt with Re-add and
+#   Remove Instead, and surface "Re-add or remove <name> first" as the reason a rotation or removal did not happen.
+# - A Manager's recover (or an approved reset) moves that person's pin ACCOUNT-WIDE on the device. The first sight
+#   of a recovery key on a non-Manager device pins it before verification completes (known limit: such a device may
+#   hold a stale pin; it shows warnings, and a Manager's open repairs it via trustNewRecoveryKey).
+# - The server may omit the signed key_reset statement, so readd relies on the fingerprint comparison the Manager
+#   made: keep the fingerprint on screen until readd returns.
+# - Notices: recoveryRequestsChanged / recoveryHoldersChanged drive the admin badge; pendingRecoversChanged ->
+#   reload pendingRecovers(); recoveryTurnedOn -> the "now recoverable by admins" notice with Turn off;
+#   recoveryKeyChanged -> the fingerprint comparison sheet; recoveryProgress(done,total) -> a progress line;
+#   recoveryRegrantRefused -> a dismissible notice (see above).
+#
+# ServerAccountListener (foreign protocol; implement in Swift; EIGHT new REQUIRED methods, after membersLeftGroups):
+3437: public protocol ServerAccountListener: AnyObject, Sendable {
+3538:     func recoveryRequestsChanged(count: UInt32)
+3544:     func recoveryHoldersChanged(count: UInt32)
+3550:     func pendingRecoversChanged(entryId: String)
+3555:     func recoveryRequestChanged(state: RecoveryRequestState)
+3563:     func recoveryTurnedOn(entryId: String)
+3571:     func recoveryKeyChanged(entryId: String, fingerprint: String)
+3576:     func recoveryProgress(done: UInt32, total: UInt32)
+3584:     func recoveryRegrantRefused(vaultId: String, message: String)
+# (ServerAccountListenerImpl, the Rust-side proxy class, gains the same eight at 3846, 3859, 3872, 3884, 3899, 3914, 3927, 3943.)
+#
+# ServerAccount (existing class; all new; protocol at 2418, class at the second line number):
+2425 / 2789: func accountActivity(before: UInt64?) throws -> ActivityPage
+2435 / 2807: func approveRecoveryRequest(id: String) throws
+2454 / 2841: func cancelRecoveryRequest() throws
+2473 / 2883: func confirmBreakGlassCode(typed: String) throws
+2490 / 2915: func denyRecoveryRequest(id: String) throws
+2514 / 2966: func makeMeAHolder() throws
+2523 / 2981: func newRecoveryKey() throws -> String
+2533 / 2998: func recoveryRequestStatus() throws -> RecoveryRequestInfo?
+2538 / 3010: func recoveryRequests() throws -> [RecoveryRequestView]
+2544 / 3023: func recoveryStatus() throws -> RecoveryStatus
+2557 / 3050: func replaceRecoveryKey() throws -> String
+2570 / 3070: func requestRecovery(passphrase: String) throws -> String
+2596 / 3119: func setNewPassphrase(passphrase: String) throws
+2603 / 3133: func setUpRecovery() throws -> String
+2616 / 3161: func shareRecoveryKey(userId: String) throws
+2671 / 3267: func useBreakGlassCode(code: String) throws
+2683 / 3294: func waitingHolders() throws -> [HolderInfo]
+#
+# VaultMembers (existing object; protocol at 5687, class second):
+5719 / 5982: func history() throws -> [HistoryItem]
+5749 / 6046: func pendingRecovers() throws -> [PendingRecoverInfo]
+5761 / 6065: func readd(userId: String) throws
+5769 / 6080: func recovery() throws -> VaultRecovery
+5780 / 6105: func removeInstead(userId: String) throws
+5807 / 6155: func setRecovery(on: Bool) throws
+5820 / 6175: func trustNewRecoveryKey(fingerprint: String) throws
+#
+# Records (new unless marked changed):
+6805: public struct ActivityItem: Equatable, Hashable { time: Int64; text: String; deviceName: String?; ip: String? }
+6894: public struct ActivityPage: Equatable, Hashable { items: [ActivityItem]; next: UInt64? }
+8202: public struct HistoryItem: Equatable, Hashable { seq: UInt64; time: Int64; text: String; kind: HistoryKind }
+8285: public struct HolderInfo: Equatable, Hashable { userId: String; username: String; fingerprint: String; trust: KeyTrust }
+9271: public struct PendingRecoverInfo: Equatable, Hashable { userId: String; username: String; fingerprint: String;
+          approvedAt: Int64; approvedBy: String? }
+9425: public struct RecoveryRequestInfo: Equatable, Hashable { state: RecoveryRequestState; createdAt: Int64;
+          expiresAt: Int64; vaults: [RequestVaultInfo]; fingerprint: String?; privateKey: KeyHandoff? }
+          (privateKey: once, see App contract; fingerprint added in R4 Task 2 fix round 1, memberwise init order as shown)
+9528: public struct RecoveryRequestView: Equatable, Hashable { id: String; username: String; createdAt: Int64;
+          deviceName: String?; ip: String?; fingerprint: String; recoverableVaults: UInt32; managerVaults: UInt32 }
+9659: public struct RecoveryStatus: Equatable, Hashable { setUp: Bool; fingerprint: String?; qr: String?;
+          keyChanged: Bool; role: RecoveryRole; waitingHolders: UInt32; openRequests: UInt32 }
+9852: public struct RequestVaultInfo: Equatable, Hashable { entryId: String?; vaultId: String; state: RequestVaultState }
+10060: public struct ServerAccountInfo: Equatable, Hashable { ...slice 4 fields (ends with source)...; recoveryAdmin: Bool;
+          keysReset: Bool; recoveryRequest: RecoveryRequestState? }   (CHANGED: three fields appended; the memberwise
+          init gains them last, in this order)
+11320: public struct VaultRecovery: Equatable, Hashable { state: VaultRecoveryState; fingerprint: String? }
+#
+# Enums:
+12180: public enum ErrorKind: Equatable, Hashable { ... ; case recoveryNotSetUp; case notRecoveryAdmin;
+          case recoveryRequestPending; case keysReset; case recoveryKeyChanged; case escrowMismatch;
+          case breakGlassMismatch }   (CHANGED: seven new cases at 12276-12303, after .notAllowed)
+13250: public enum HistoryKind: Equatable, Hashable { case created, added, changed, removed, left, keysRotated,
+          ruleAdded, ruleRemoved, recoveryOn, recoveryOff, keysReset }
+13602: public enum KeyTrust: Equatable, Hashable { case new, verified, keyChanged; case keysReset(at: Int64) }
+          (CHANGED: new case at 13621, after .keyChanged)
+14679: public enum RecoveryRequestState: Equatable, Hashable { case `open`, approved, denied, cancelled, expired }
+14784: public enum RecoveryRole: Equatable, Hashable { case none, waiting, holder, breakGlass }
+14879: public enum RequestVaultState: Equatable, Hashable { case recovered, waitingForHolder, waitingForManager }
+16069: public enum VaultRecoveryState: Equatable, Hashable { case on, off, notSet }
+#
+# What the app MUST change (summary)
+# - Implement the eight listener methods; handle the seven ErrorKind cases and KeyTrust.keysReset(at:); add the three
+#   fields to every ServerAccountInfo construction.
+# - Server Account screen (Recovery admin): status, set-up / replace with typed-back code, break-glass, waiting holders
+#   and Share, open requests with Approve / Deny, Account Activity, New Recovery Key, Set New Passphrase.
+# - Recovery request flow for a user who lost the passphrase and Recovery Key (request, status, cancel, the Keychain
+#   save of privateKey, attach recovered vaults by entryId).
+# - Members screen: recovery on/off with the fingerprint, "Waiting for you" (Re-add / Remove Instead), History,
+#   "Keys reset <date>" trust caption, the recoveryKeyChanged comparison sheet.
+
+App changes made (R4):
+# - All eight listener methods are implemented (ServerBridge). recovery_regrant_refused reaches the user as a vault
+#   notice, or in Server Account's Recovery section when the vault is not on this device.
+# - RecoveryRequestInfo gained `fingerprint: Option<String>` (after `vaults`, before `private_key`): the six-group
+#   display of the requested keys while they wait on this device, or of the account's keys once Approved; None on a
+#   device that did not make the request. The waiting screen shows it while the request is open.
+# - The app calls recoveryRequestStatus on recoveryRequestChanged(Approved) and again when the key pair just unlocked.
+#   Every read goes through one function so privateKey, which arrives once, is saved to the Keychain wherever it lands.
+#   If the save fails the user is sent to unlock with the new passphrase (unlockKeyPair returns and saves the key).
+# - The waiting screen polls every 30 s while open or approved, plus Check Again.
+# - Recovered vaults whose entryId is nil are not attached automatically; the vault picker offers them.
+# - trustNewRecoveryKey(fingerprint:) is called with exactly the fingerprint the Manager was shown and confirmed.
+# - readd follows pendingRecovers() on the same VaultMembers; approve is bound to the ids of the last recoveryRequests().
+# - A "The request was approved, but" error is kept as Rust words it and shown as a warning.
+# - setRecovery(on: false) refused with "<name>'s keys were reset. Re-add or remove <name> first." is shown as is and
+#   reloads the waiting list; the app tells it apart from the never-turned-on .invalid by that text.

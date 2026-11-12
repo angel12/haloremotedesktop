@@ -13,14 +13,17 @@ use halo_server_auth::TotpSecret;
 use super::qr::TotpView;
 use uuid::Uuid;
 
+use super::audit::{AuditPage, EventRow, GroupOption, EVENT_GROUPS};
 use super::devices::{DeviceRow, DevicesPage};
 use super::invite::{InviteDonePage, InvitePage};
 use super::ldap::{CertView, FormView, LdapPage, ReportView, StepView, SyncView, TestUserView};
+use super::recovery::RecoveryPage;
 use super::rules::{RuleRowView, RuleView, RulesPage};
 use super::settings::{BackupView, SettingsPage};
 use super::setup::{SetupPage, SignInEnrolPage, SignInPage, RESET_DONE, SETUP_DONE};
 use super::users::{
-    CandidateView, DeletePage, DirectoryAdd, LinkView, UserPage, UserRow, UserVaultRow, UsersPage,
+    CandidateView, DeletePage, DirectoryAdd, LinkView, RequestView, UserPage, UserRow,
+    UserVaultRow, UsersPage,
 };
 use super::vaults::{MemberView, VaultPage, VaultRow, VaultsPage};
 use super::{MessagePage, Nav};
@@ -210,6 +213,9 @@ fn user_rows() -> Vec<UserRow> {
             devices: 0,
             vaults: 0,
             created: "2023-11-14 22:13 UTC".into(),
+            recovery_badge: Some("Recovery admin (waiting)"),
+            recovery_requested: true,
+            keys_reset: false,
         },
         UserRow {
             id: id(2),
@@ -226,6 +232,9 @@ fn user_rows() -> Vec<UserRow> {
             devices: 2,
             vaults: 1,
             created: "2023-11-15 08:00 UTC".into(),
+            recovery_badge: None,
+            recovery_requested: false,
+            keys_reset: true,
         },
         UserRow {
             id: id(3),
@@ -242,6 +251,9 @@ fn user_rows() -> Vec<UserRow> {
             devices: 1,
             vaults: 3,
             created: "2023-11-14 22:00 UTC".into(),
+            recovery_badge: Some("Recovery admin"),
+            recovery_requested: false,
+            keys_reset: false,
         },
     ]
 }
@@ -306,6 +318,9 @@ fn directory_rows() -> Vec<UserRow> {
         devices: 1,
         vaults: 2,
         created: "2023-11-15 08:00 UTC".into(),
+        recovery_badge: None,
+        recovery_requested: false,
+        keys_reset: false,
     };
     let mut rows = user_rows();
     rows.push(row(4, "dana"));
@@ -379,6 +394,7 @@ fn user_delete() {
             id: id(2),
             username: "bob".into(),
             solo_vaults: 1,
+            last_holder: false,
         },
     );
     assert_snapshot(
@@ -388,6 +404,17 @@ fn user_delete() {
             id: id(1),
             username: "ada".into(),
             solo_vaults: 0,
+            last_holder: false,
+        },
+    );
+    assert_snapshot(
+        "user_delete_last_holder",
+        &DeletePage {
+            nav: nav("users"),
+            id: id(1),
+            username: "ada".into(),
+            solo_vaults: 0,
+            last_holder: true,
         },
     );
 }
@@ -479,6 +506,7 @@ fn vaults() {
             records: 42,
             size: "18.3 KiB".into(),
             last_change: "2023-11-15 09:30 UTC".into(),
+            recoverable: "On",
         },
         VaultRow {
             id: id(7),
@@ -488,6 +516,17 @@ fn vaults() {
             records: 0,
             size: "0 B".into(),
             last_change: "never".into(),
+            recoverable: "Not set",
+        },
+        VaultRow {
+            id: id(8),
+            owner: Some("bob".into()),
+            short_id: "00000008".into(),
+            members: 2,
+            records: 5,
+            size: "2.0 KiB".into(),
+            last_change: "2023-11-15 10:00 UTC".into(),
+            recoverable: "Off",
         },
     ];
     let mut error = nav("vaults");
@@ -526,6 +565,8 @@ fn vault() {
         log_entries: 4,
         members,
         rules: Vec::new(),
+        recoverable: "On",
+        no_manager: false,
     };
     assert_snapshot(
         "vault",
@@ -538,6 +579,16 @@ fn vault() {
             ],
         ),
     );
+    let mut stuck = page(
+        Some("2023-11-16 08:00 UTC"),
+        vec![
+            member(1, "ada", "Manager", "All", true),
+            member(2, "bob", "Editor", "All", false),
+        ],
+    );
+    stuck.recoverable = "Off";
+    stuck.no_manager = true;
+    assert_snapshot("vault_no_manager", &stuck);
     assert_snapshot(
         "vault_rotation_pending",
         &page(
@@ -584,6 +635,8 @@ fn vault_with_rules() {
             created: "2023-11-14 22:13 UTC".into(),
             rotation_due: None,
             log_entries: 6,
+            recoverable: "Not set",
+            no_manager: false,
             members: vec![member(1, "ada", "Manager", "All", false), dana, eli],
             rules: vec![
                 rule_view(1, "halo-ops", "Editor", "All", false),
@@ -649,6 +702,11 @@ fn user() {
         created: "2023-11-14 22:13 UTC".into(),
         vaults,
         fingerprint: fingerprint.map(str::to_string),
+        recovery_badge: None,
+        last_holder: false,
+        keys_reset: false,
+        request: None,
+        can_approve: true,
     };
     assert_snapshot(
         "user",
@@ -669,6 +727,58 @@ fn user() {
         ),
     );
     assert_snapshot("user_no_keys", &page(None, Vec::new()));
+    for (name, badge, last_holder) in [
+        ("user_recovery_admin", "Recovery admin", false),
+        ("user_recovery_admin_last_holder", "Recovery admin", true),
+        (
+            "user_recovery_admin_waiting",
+            "Recovery admin (waiting)",
+            false,
+        ),
+    ] {
+        assert_snapshot(
+            name,
+            &UserPage {
+                recovery_badge: Some(badge),
+                last_holder,
+                ..page(Some("12345 67890 01234 56789 00042 99999"), Vec::new())
+            },
+        );
+    }
+
+    let request = RequestView {
+        id: id(9),
+        created: "2023-11-15 08:00 UTC".into(),
+        expires: "2023-11-22 08:00 UTC".into(),
+        device: "Bob's <iPhone>".into(),
+        ip: Some("192.0.2.7".into()),
+        fingerprint: "11111 22222 33333 44444 55555 66666".into(),
+    };
+    assert_snapshot(
+        "user_recovery_requested",
+        &UserPage {
+            request: Some(request.clone()),
+            ..page(Some("12345 67890 01234 56789 00042 99999"), Vec::new())
+        },
+    );
+    assert_snapshot(
+        "user_recovery_requested_with_key",
+        &UserPage {
+            request: Some(RequestView {
+                ip: None,
+                ..request
+            }),
+            can_approve: false,
+            ..page(Some("12345 67890 01234 56789 00042 99999"), Vec::new())
+        },
+    );
+    assert_snapshot(
+        "user_keys_reset",
+        &UserPage {
+            keys_reset: true,
+            ..page(None, Vec::new())
+        },
+    );
 
     let directory = |is_self, disabled, admin: bool| UserPage {
         nav: nav("users"),
@@ -687,6 +797,11 @@ fn user() {
         created: "2023-11-14 22:13 UTC".into(),
         vaults: Vec::new(),
         fingerprint: None,
+        recovery_badge: None,
+        last_holder: false,
+        keys_reset: false,
+        request: None,
+        can_approve: true,
     };
     assert_snapshot("user_directory", &directory(false, false, false));
     assert_snapshot(
@@ -694,6 +809,67 @@ fn user() {
         &directory(false, true, true),
     );
     assert_snapshot("user_directory_self", &directory(true, false, true));
+}
+
+#[test]
+fn recovery() {
+    use crate::admin::{RecoveryKeySummary, RecoveryStatus};
+    use crate::store::recovery::{HolderRow, HolderState};
+
+    let holder = |n: u8, name: &str, state| HolderRow {
+        user_id: id(n),
+        username: name.into(),
+        state,
+        public: None,
+        key_id: None,
+    };
+    assert_snapshot(
+        "recovery_not_set_up",
+        &RecoveryPage::new(
+            nav("settings"),
+            RecoveryStatus {
+                key: None,
+                holders: vec![holder(1, "ada", HolderState::Waiting)],
+                consider_replacing: false,
+                previous_key_vaults: 0,
+            },
+        ),
+    );
+    let key = RecoveryKeySummary {
+        fingerprint: "12345 67890 01234 56789 00042 99999".into(),
+        created_by: Some("ada".into()),
+        created_at: 1_700_000_000,
+    };
+    assert_snapshot(
+        "recovery_with_holders",
+        &RecoveryPage::new(
+            nav("settings"),
+            RecoveryStatus {
+                key: Some(key.clone()),
+                holders: vec![
+                    holder(1, "ada", HolderState::Confirmed),
+                    holder(2, "bob<script>", HolderState::Waiting),
+                ],
+                consider_replacing: true,
+                previous_key_vaults: 2,
+            },
+        ),
+    );
+    assert_snapshot(
+        "recovery_only_break_glass",
+        &RecoveryPage::new(
+            nav("settings"),
+            RecoveryStatus {
+                key: Some(RecoveryKeySummary {
+                    created_by: None,
+                    ..key
+                }),
+                holders: Vec::new(),
+                consider_replacing: false,
+                previous_key_vaults: 1,
+            },
+        ),
+    );
 }
 
 #[test]
@@ -706,6 +882,7 @@ fn settings() {
             idle_limit_days: "30".into(),
             passphrase_every_days: String::new(),
             directory_sync_minutes: "60".into(),
+            audit_retention_days: "365".into(),
             backup: Some(BackupView {
                 name: "halo-20231115-030000.db".into(),
                 size: "96.0 KiB".into(),
@@ -725,6 +902,7 @@ fn settings() {
             idle_limit_days: String::new(),
             passphrase_every_days: "14".into(),
             directory_sync_minutes: "3".into(),
+            audit_retention_days: String::new(),
             backup: None,
             backup_hour: "03".into(),
             backup_keep: 7,
@@ -936,4 +1114,98 @@ fn ldap_sync_paused() {
     assert_snapshot("ldap_sync_paused", &page);
     page.sync = Some(sync_view("Failed", Some("directory unreachable"), false));
     assert_snapshot("ldap_sync_failed", &page);
+}
+
+fn audit_rows() -> Vec<EventRow> {
+    vec![
+        EventRow {
+            seq: 12,
+            time: "2023-11-16 22:13 UTC".into(),
+            event: "vault.created".into(),
+            actor: "user ada".into(),
+            target: "vault".into(),
+            vault: "00000001".into(),
+            ip: String::new(),
+            details: "{}".into(),
+            hash: "ab".repeat(32),
+        },
+        EventRow {
+            seq: 11,
+            time: "2023-11-15 09:00 UTC".into(),
+            event: "user.created".into(),
+            actor: "admin root".into(),
+            target: "user Zed, \"the\" <Great>".into(),
+            vault: String::new(),
+            ip: "10.0.0.7".into(),
+            details: "{\n  \"is_admin\": false\n}".into(),
+            hash: "cd".repeat(32),
+        },
+        EventRow {
+            seq: 10,
+            time: "2023-11-14 22:13 UTC".into(),
+            event: "signin.ok".into(),
+            actor: "user ada".into(),
+            target: "–".into(),
+            vault: String::new(),
+            ip: "10.0.0.8".into(),
+            details: "{}".into(),
+            hash: "ef".repeat(32),
+        },
+    ]
+}
+
+fn groups(selected: &str) -> Vec<GroupOption> {
+    EVENT_GROUPS
+        .iter()
+        .map(|value| GroupOption {
+            value,
+            selected: *value == selected,
+        })
+        .collect()
+}
+
+#[test]
+fn audit() {
+    assert_snapshot(
+        "audit",
+        &AuditPage {
+            nav: nav("audit"),
+            from: String::new(),
+            to: String::new(),
+            groups: groups(""),
+            user: String::new(),
+            vault: String::new(),
+            rows: audit_rows(),
+            older: Some("?before=10".into()),
+            export_query: String::new(),
+        },
+    );
+    assert_snapshot(
+        "audit_filtered",
+        &AuditPage {
+            nav: nav("audit"),
+            from: "2023-11-14".into(),
+            to: "2023-11-16".into(),
+            groups: groups("user."),
+            user: id(1).to_string(),
+            vault: String::new(),
+            rows: audit_rows()[1..2].to_vec(),
+            older: None,
+            export_query: "?from=2023-11-14&to=2023-11-16&event=user.".into(),
+        },
+    );
+    assert_snapshot(
+        "audit_empty",
+        &AuditPage {
+            nav: nav("audit"),
+            from: String::new(),
+            to: String::new(),
+            groups: groups(""),
+            user: String::new(),
+            vault: String::new(),
+            rows: Vec::new(),
+            older: None,
+            export_query: String::new(),
+        },
+    );
 }

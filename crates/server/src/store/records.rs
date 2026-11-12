@@ -91,6 +91,30 @@ pub fn live_credential_ids(conn: &Connection, vault_id: Uuid) -> Result<Vec<Stri
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The vault's live credential records whose ids are among `ids`, in the
+/// `/changes` wire shape, by `seq`: what a holder needs to re-seal a
+/// Selected member's credential keys.
+pub fn credential_records(
+    conn: &Connection,
+    vault_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<RecordOut>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RECORD_COLUMNS} FROM records
+         WHERE vault_id = ?1 AND rtype = 'credential' AND deleted = 0
+         ORDER BY seq"
+    ))?;
+    let rows = stmt.query_map([vault_id], record_from_row)?;
+    let mut out = Vec::new();
+    for record in rows {
+        let record = record?;
+        if Uuid::parse_str(&record.id).is_ok_and(|id| ids.contains(&id)) {
+            out.push(record);
+        }
+    }
+    Ok(out)
+}
+
 fn changes_within(
     conn: &Connection,
     vault_id: Uuid,

@@ -128,6 +128,7 @@ async fn a_stale_log_entry_is_a_conflict_with_the_servers_head() {
     let second = ada.entry(vault, body(&cy)).await;
     let request =
         |entry: &halo_vault_log::LogEntry, user: &Member| halo_server_api::AppendLogRequest {
+            escrow: None,
             entry: common::blob(entry),
             grant: Some(halo_server_api::GrantKeys {
                 user_id: user.id(),

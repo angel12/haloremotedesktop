@@ -30,12 +30,31 @@ mod server_grants;
 mod server_grants_lying_tests;
 #[cfg(test)]
 mod server_grants_tests;
+mod server_history;
+#[cfg(test)]
+mod server_history_tests;
 #[cfg(test)]
 mod server_lying_tests;
 mod server_members;
 #[cfg(test)]
 mod server_members_tests;
 mod server_move;
+mod server_recovery;
+#[cfg(test)]
+mod server_recovery_admin_tests;
+#[cfg(test)]
+mod server_recovery_e2e_tests;
+#[cfg(test)]
+mod server_recovery_lying_tests;
+mod server_recovery_pass;
+mod server_recovery_requests;
+#[cfg(test)]
+mod server_recovery_requests_tests;
+#[cfg(test)]
+mod server_recovery_tests;
+mod server_recovery_vault;
+#[cfg(test)]
+mod server_recovery_vault_tests;
 mod server_rotation;
 #[cfg(test)]
 mod server_rotation_tests;
@@ -77,15 +96,21 @@ pub use proxmox::{GuestSummaryRecord, PowerActionRecord, ProxmoxListError, Serve
 pub use registry::{BackupAdd, VaultEntry, VaultKind, VaultRegistry};
 pub use server_access::{SavedSignIn, VaultAccess};
 pub use server_account::{
-    server_invite_info, AccountSource, KeyPairSetup, ServerAccount, ServerAccountInfo,
-    ServerAccountListener, ServerInvite, ServerSignIn, ServerSignInOutcome, ServerSignedIn,
-    ServerStatus, ServerTotpEnrolment, ServerVaultInfo, TotpEnrolmentInfo,
+    server_invite_info, AccountSource, KeyPairSetup, RecoveryRequestState, ServerAccount,
+    ServerAccountInfo, ServerAccountListener, ServerInvite, ServerSignIn, ServerSignInOutcome,
+    ServerSignedIn, ServerStatus, ServerTotpEnrolment, ServerVaultInfo, TotpEnrolmentInfo,
 };
+pub use server_history::{ActivityItem, ActivityPage, HistoryItem, HistoryKind};
 pub use server_members::{
     CredentialChoice, CredentialScope, FingerprintInfo, KeyTrust, MemberInfo, MemberRole,
-    MembersInfo, UserCandidate, VaultMembers,
+    MembersInfo, PendingRecoverInfo, UserCandidate, VaultMembers,
 };
 pub use server_move::ServerMoveProgress;
+pub use server_recovery::{HolderInfo, RecoveryRole, RecoveryStatus};
+pub use server_recovery_requests::{
+    RecoveryRequestInfo, RecoveryRequestView, RequestVaultInfo, RequestVaultState,
+};
+pub use server_recovery_vault::{VaultRecovery, VaultRecoveryState};
 pub use server_rotation::TrustProblem;
 pub use server_rules::{DirectoryGroupInfo, GroupRuleInfo};
 pub use session::{

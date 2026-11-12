@@ -13,15 +13,19 @@ use axum::Json;
 use halo_server_api as api;
 use halo_server_api::{ApiError, ErrorCode};
 use halo_vault_log as vlog;
-use halo_vault_log::{EntryBody, LogEntry, LogError, LogState, PublicKeys};
+use halo_vault_log::{EntryBody, LogEntry, LogError, LogState, PublicKeys, RECOVERY_SIGNER};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
-use super::auth::MAX_WRAPPED_KEY;
-use super::extract::{ApiJson, Authed};
+use super::auth::{user_actor, MAX_WRAPPED_KEY};
+use super::extract::{ApiJson, Authed, ClientIp};
+use super::recovery::{checked_escrow, require_holder};
 use super::vaults::{no_vault, vault_id};
 use super::Failure;
-use crate::store::{self, GrantRow, NewGrant, StoredHead};
+use crate::audit::AuditActor;
+use crate::recovery::RequestsNotice;
+use crate::store::recovery as recovery_store;
+use crate::store::{self, GrantRow, NewGrant, StoredHead, VaultRecovery};
 use crate::{rules, AppState, StoreError};
 
 /// The API role for a log role. The one place the two enums are converted.
@@ -273,6 +277,11 @@ fn check_derived_cak(cak_key_id: u32, scope: &vlog::Scope) -> Result<(), Failure
 /// manager unless they are leaving (403), an `add` carries the server's keys
 /// for that user (409 `key_mismatch`), and it replays (400 `log_invalid`,
 /// 409 `last_manager`). On success `state` includes the entry.
+///
+/// The recovery signer passes the manager check: replay holds it to a
+/// `recover` verified by the logged recovery key, and the callers accept its
+/// entries only from a holder's `/recovery/vaults/{v}/recover` (every other
+/// path requires the entries to be signed by the caller, never the nil id).
 pub(super) fn apply_entry(
     conn: &Connection,
     state: &mut LogState,
@@ -286,7 +295,7 @@ pub(super) fn apply_entry(
     }
     let signer = entry.signer();
     let leaving = matches!(entry.body(), EntryBody::Remove { user } if *user == signer);
-    if !state.is_manager(signer) && !leaving {
+    if !state.is_manager(signer) && !leaving && signer != RECOVERY_SIGNER {
         return Err(forbidden("only a manager can change the members"));
     }
     if let EntryBody::Add { user, keys, .. } = entry.body() {
@@ -326,6 +335,115 @@ struct Appended {
     gone: Option<Uuid>,
     /// What recomputing the vault's pending grants changed (spec §5.4).
     rules: rules::RecomputeEffect,
+    /// Set when the vault's pending recovers changed.
+    pending: Option<PendingNotice>,
+}
+
+/// Who hears that a vault's pending recovers changed: its Managers
+/// (`pending_recovers`), except the member being recovered, and, when
+/// holders can act on one of them ([`holders_can_act`]), the confirmed
+/// holders (`recovery_requests`).
+#[derive(Debug, Clone, Default)]
+pub(super) struct PendingNotice {
+    vault_id: Uuid,
+    managers: Vec<Uuid>,
+    holders: Option<RequestsNotice>,
+}
+
+impl PendingNotice {
+    /// Reads the vault's live Managers other than `except` and, when
+    /// `holders` is set, the holders' notice.
+    pub(super) fn read(
+        conn: &Connection,
+        vault_id: Uuid,
+        holders: bool,
+        except: Option<Uuid>,
+    ) -> Result<PendingNotice, StoreError> {
+        let managers = store::list_members(conn, vault_id)?
+            .into_iter()
+            .filter(|m| {
+                !m.admin_removed && m.role == api::Role::Manager && Some(m.user_id) != except
+            })
+            .map(|m| m.user_id)
+            .collect();
+        Ok(PendingNotice {
+            vault_id,
+            managers,
+            holders: if holders {
+                Some(RequestsNotice::read(conn)?)
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Sends it.
+    pub(super) fn announce(&self, state: &AppState) {
+        state.pending_recovers_changed(self.vault_id, &self.managers);
+        if let Some(holders) = &self.holders {
+            holders.announce(state);
+        }
+    }
+}
+
+/// Whether holders can complete `user`'s pending recover in a vault with
+/// `recovery` whose log holds `log_keys` for them: the vault is
+/// recoverable, the approval came with a signed `key_reset` (a web admin's
+/// approval has none, so a Manager re-adds them), and that statement resets
+/// exactly `log_keys` ([`recovery_store::statement_resets`]). After a
+/// second recovery, a vault not re-granted in between still logs the keys
+/// before the first, so a Manager re-adds them there.
+pub(super) fn holders_can_act(
+    conn: &Connection,
+    recovery: VaultRecovery,
+    user: Uuid,
+    log_keys: Option<&PublicKeys>,
+) -> Result<bool, StoreError> {
+    let Some(log_keys) = log_keys else {
+        return Ok(false);
+    };
+    if recovery != VaultRecovery::On {
+        return Ok(false);
+    }
+    let statement = store::key_reset_statement(conn, user)?;
+    Ok(recovery_store::statement_resets(
+        statement.as_deref(),
+        log_keys,
+    ))
+}
+
+/// Whether holders can act on any of the vault's pending recovers once its
+/// recovery is `recovery`, by the keys `state` (the vault's replayed log)
+/// holds for each.
+fn holders_can_act_in(
+    conn: &Connection,
+    state: &LogState,
+    recovery: VaultRecovery,
+) -> Result<Option<bool>, StoreError> {
+    let rows = recovery_store::pending_recovers_in(conn, state.vault_id)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut any = false;
+    for row in rows {
+        let keys = state.member(row.user_id).map(|m| m.keys);
+        any |= holders_can_act(conn, recovery, row.user_id, keys.as_ref())?;
+    }
+    Ok(Some(any))
+}
+
+/// Who appends an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Appender {
+    /// A member through `/log` or `/leave`: they must hold a grant and have
+    /// signed the entry.
+    Member(Uuid),
+    /// A Manager through `PUT /vaults/{v}/escrow`: as [`Appender::Member`],
+    /// for a `recovery_on` while recovery is already on.
+    Reseal(Uuid),
+    /// A holder through `/recovery/vaults/{v}/recover`: only a `recover`
+    /// signed by the recovery key.
+    Recovery(Uuid),
 }
 
 fn finish(
@@ -333,9 +451,11 @@ fn finish(
     vault_id: Uuid,
     entry: &LogEntry,
     gone: Option<Uuid>,
+    pending: Option<PendingNotice>,
+    actor: &AuditActor,
     now: i64,
 ) -> Result<Appended, Failure> {
-    let head = store::append_log(tx, vault_id, std::slice::from_ref(entry), now)?;
+    let head = store::append_log(tx, vault_id, std::slice::from_ref(entry), actor, now)?;
     // After any append: pending grants follow the log, and members who no
     // longer match a rule are cut off (which can set `rotation_due`).
     let rules = rules::recompute(tx, vault_id, now)?;
@@ -346,6 +466,7 @@ fn finish(
         members: store::vault_members(tx, vault_id)?,
         gone,
         rules,
+        pending,
     })
 }
 
@@ -357,6 +478,7 @@ fn append_genesis(
     owner: Uuid,
     caller: Uuid,
     entry: &LogEntry,
+    actor: &AuditActor,
     now: i64,
 ) -> Result<Appended, Failure> {
     if !matches!(entry.body(), EntryBody::Genesis { .. }) {
@@ -369,29 +491,67 @@ fn append_genesis(
         return Err(forbidden("only the owner can start this vault's log"));
     }
     check_genesis(tx, vault_id, caller, entry, 1)?;
-    finish(tx, vault_id, entry, None, now)
+    finish(tx, vault_id, entry, None, None, actor, now)
 }
 
-/// Appends `entry` for `caller` and applies it to the grants.
+fn no_recovery() -> Failure {
+    forbidden("no approved recovery for that member")
+}
+
+/// Appends `entry` for `appender` and applies it to the grants. `escrow`
+/// goes only with a `recovery_on`.
+#[allow(clippy::too_many_arguments)]
 fn append_entry(
     tx: &Transaction<'_>,
     vault_id: Uuid,
-    caller: Uuid,
+    appender: Appender,
     entry: &LogEntry,
     grant: Option<&api::GrantKeys>,
+    escrow: Option<&api::Escrow>,
+    actor: &AuditActor,
     now: i64,
 ) -> Result<Appended, Failure> {
     let vault = store::get_vault(tx, vault_id)?
         .filter(|v| v.deleted_at.is_none())
         .ok_or_else(no_vault)?;
-    if store::grant_for(tx, vault_id, caller)?.is_none() {
-        return Err(no_vault());
-    }
-    if entry.signer() != caller {
-        return Err(forbidden("entries must be signed by you"));
+    let caller = match appender {
+        Appender::Member(caller) | Appender::Reseal(caller) => {
+            if store::grant_for(tx, vault_id, caller)?.is_none() {
+                return Err(no_vault());
+            }
+            if entry.signer() != caller {
+                return Err(forbidden("entries must be signed by you"));
+            }
+            Some(caller)
+        }
+        Appender::Recovery(_) => {
+            if entry.signer() != RECOVERY_SIGNER
+                || !matches!(entry.body(), EntryBody::Recover { .. })
+            {
+                return Err(Failure::bad_request(
+                    "only a recover signed by the recovery key comes here",
+                ));
+            }
+            None
+        }
+    };
+    if let Appender::Reseal(_) = appender {
+        if !matches!(entry.body(), EntryBody::RecoveryOn { .. }) {
+            return Err(Failure::bad_request(
+                "a new escrow goes with a recovery_on entry",
+            ));
+        }
+        if vault.recovery != VaultRecovery::On {
+            return Err(Failure::bad_request(
+                "recovery is not on; turn it on through the log",
+            ));
+        }
     }
     let Some(mut state) = replay_stored(tx, vault_id)? else {
-        return append_genesis(tx, vault_id, vault.owner_id, caller, entry, now);
+        return match caller {
+            Some(caller) => append_genesis(tx, vault_id, vault.owner_id, caller, entry, actor, now),
+            None => Err(no_vault()),
+        };
     };
     // A fulfilment must be what the server's own rules computation gives
     // that user (403), before anything is written.
@@ -422,9 +582,26 @@ fn append_entry(
         EntryBody::Change { user, .. } => state.member(*user).cloned(),
         _ => None,
     };
+    // The keys the log held for a removed or recovered member before this
+    // entry, for whether holders could act on their pending recover.
+    let keys_before = match entry.body() {
+        EntryBody::Remove { user } | EntryBody::Recover { user, .. } => {
+            state.member(*user).map(|m| m.keys)
+        }
+        _ => None,
+    };
     apply_entry(tx, &mut state, entry)?;
+    if escrow.is_some() && !matches!(entry.body(), EntryBody::RecoveryOn { .. }) {
+        return Err(Failure::new(
+            ErrorCode::EscrowInvalid,
+            "an escrow goes only with a recovery_on entry",
+        ));
+    }
 
     let mut gone = None;
+    // Whether the vault's pending recovers changed: whether holders should
+    // hear of it, and the member recovered (not told).
+    let mut pending: Option<(bool, Option<Uuid>)> = None;
     match entry.body() {
         EntryBody::Add {
             user,
@@ -498,6 +675,10 @@ fn append_entry(
             store::delete_grant(tx, vault_id, *user)?;
             store::delete_overlays(tx, vault_id, *user)?;
             store::set_rotation_due(tx, vault_id, now)?;
+            if recovery_store::delete_pending_recover(tx, vault_id, *user)? {
+                let holders = holders_can_act(tx, vault.recovery, *user, keys_before.as_ref())?;
+                pending = Some((holders, Some(*user)));
+            }
             gone = Some(*user);
         }
         EntryBody::Genesis { .. } | EntryBody::Rotate { .. } => {
@@ -511,16 +692,106 @@ fn append_entry(
         EntryBody::RuleRemove { rule_id } => {
             store::remove_rule(tx, vault_id, *rule_id)?;
         }
+        EntryBody::RecoveryOn { keys } => {
+            let escrow = checked_escrow(tx, escrow, keys, state.key_id, state.cak_key_id, now)?;
+            recovery_store::put_escrow(tx, vault_id, &escrow)?;
+            store::set_vault_recovery(tx, vault_id, VaultRecovery::On)?;
+            if vault.recovery != VaultRecovery::On {
+                pending = holders_can_act_in(tx, &state, VaultRecovery::On)?
+                    .map(|holders| (holders, None));
+            }
+        }
+        EntryBody::RecoveryOff => {
+            // Keys a holder may have cached open nothing after the rotation.
+            recovery_store::delete_escrow(tx, vault_id)?;
+            store::set_vault_recovery(tx, vault_id, VaultRecovery::Off)?;
+            store::set_rotation_due(tx, vault_id, now)?;
+            // Holders who could act until now hear that they can't.
+            pending =
+                holders_can_act_in(tx, &state, vault.recovery)?.map(|holders| (holders, None));
+        }
+        EntryBody::Recover { user, keys } => {
+            recovery_store::get_pending_recover(tx, vault_id, *user)?.ok_or_else(no_recovery)?;
+            // The approved keys, not reset since.
+            let approved = store::get_key_pair(tx, *user)?.is_some_and(|pair| {
+                pair.public_x25519 == keys.x25519 && pair.public_ed25519 == keys.ed25519
+            });
+            if !approved {
+                return Err(no_recovery());
+            }
+            // Holders act only on an approval with a signed key_reset of
+            // the keys this log holds.
+            let holders = holders_can_act(tx, vault.recovery, *user, keys_before.as_ref())?;
+            if entry.signer() == RECOVERY_SIGNER && !holders {
+                return Err(no_recovery());
+            }
+            if store::grant_for(tx, vault_id, *user)?.is_none() {
+                return Err(Failure::new(
+                    ErrorCode::NotAMember,
+                    "that member has no access to recover",
+                ));
+            }
+            // Replay has checked the user is a member.
+            let member = state.member(*user).ok_or_else(Failure::internal)?;
+            let grant = grant
+                .filter(|g| g.user_id == *user)
+                .ok_or_else(|| Failure::bad_request("a recover needs that member's sealed keys"))?;
+            // Same role and scope, every key sealed afresh: the old ones were
+            // sealed to the lost key pair. A Selected scope may name deleted
+            // credentials; their keys can't be re-sealed (holders are served
+            // only live records), so only live ids, and those the grant
+            // brings anyway, need one.
+            let keyed_scope = match &member.scope {
+                vlog::Scope::Selected(ids) => {
+                    let live: Vec<Uuid> = store::live_credential_ids(tx, vault_id)?
+                        .iter()
+                        .filter_map(|id| Uuid::parse_str(id).ok())
+                        .collect();
+                    vlog::Scope::Selected(
+                        ids.iter()
+                            .filter(|id| {
+                                live.contains(id)
+                                    || grant.wrapped_cks.iter().any(|c| c.credential_id == **id)
+                            })
+                            .copied()
+                            .collect(),
+                    )
+                }
+                other => other.clone(),
+            };
+            let new = fresh_grant(
+                *user,
+                member.role,
+                &keyed_scope,
+                state.key_id,
+                state.cak_key_id,
+                grant,
+            )?;
+            store::replace_grant_keys(tx, vault_id, &new)?;
+            recovery_store::delete_pending_recover(tx, vault_id, *user)?;
+            store::set_rotation_due(tx, vault_id, now)?;
+            pending = Some((holders, Some(*user)));
+        }
     }
-    finish(tx, vault_id, entry, gone, now)
+    let pending = pending
+        .map(|(holders, except)| PendingNotice::read(tx, vault_id, holders, except))
+        .transpose()?;
+    finish(tx, vault_id, entry, gone, pending, actor, now)
 }
 
-async fn run_append(
+/// Appends `entry` for `appender` in one transaction, then pokes the
+/// streams. A holder ([`Appender::Recovery`]) is checked with
+/// [`require_holder`] and recorded as acting through the recovery key.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_append(
     state: &AppState,
     auth: Authed,
+    ip: std::net::IpAddr,
     vault_id: Uuid,
+    appender: Appender,
     entry: LogEntry,
     grant: Option<api::GrantKeys>,
+    escrow: Option<api::Escrow>,
 ) -> Result<StoredHeadAndDue, Failure> {
     let now = state.now();
     let appended = state
@@ -529,31 +800,80 @@ async fn run_append(
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
-            let appended = append_entry(&tx, vault_id, auth.user_id, &entry, grant.as_ref(), now)?;
+            let actor = match appender {
+                Appender::Recovery(_) => {
+                    require_holder(&tx, &auth, &auth.token_hash, now)?;
+                    let name = store::get_user(&tx, auth.user_id)?.map(|u| u.username);
+                    AuditActor::recovery(auth.user_id, name, Some(ip), Some(auth.device_id))
+                }
+                Appender::Member(_) | Appender::Reseal(_) => user_actor(&tx, &auth, ip)?,
+            };
+            let appended = append_entry(
+                &tx,
+                vault_id,
+                appender,
+                &entry,
+                grant.as_ref(),
+                escrow.as_ref(),
+                &actor,
+                now,
+            )?;
             tx.commit().map_err(StoreError::from)?;
             Ok(appended)
         })
         .await?;
+    state.audit_written();
     state.members_changed(vault_id, &appended.members);
     if let Some(user) = appended.gone {
         state.vault_gone(vault_id, &[user]);
     }
     appended.rules.announce(state, vault_id, false);
+    if let Some(pending) = &appended.pending {
+        pending.announce(state);
+    }
     Ok(StoredHeadAndDue {
         head: appended.head,
         rotation_due: appended.rotation_due,
     })
 }
 
-struct StoredHeadAndDue {
+/// The new head after an append, and whether a rotation is due.
+pub(super) struct StoredHeadAndDue {
     head: StoredHead,
     rotation_due: bool,
 }
 
+impl StoredHeadAndDue {
+    /// The response of an append.
+    pub(super) fn response(&self) -> api::AppendLogResponse {
+        api::AppendLogResponse {
+            head: api::LogHead {
+                seq: self.head.seq,
+                hash: self.head.hash.to_vec().into(),
+            },
+            rotation_due: self.rotation_due,
+        }
+    }
+}
+
 /// `POST /vaults/{v}/log`: a `genesis` (legacy vaults), `add`, `change`,
-/// `rule_add`, `rule_remove` or `remove` signed by the caller, with the
-/// subject's sealed keys for an add or a widening change. An `add` or
-/// `change` with `via_rules` is accepted like any other (the log checks the
+/// `rule_add`, `rule_remove`, `remove`, `recovery_on`, `recovery_off` or
+/// `recover` signed by the caller, with the subject's sealed keys for an add,
+/// a widening change or a recover.
+///
+/// - `recovery_on` needs `escrow` (409 `escrow_required`) at the vault's
+///   current `key_id` and `cak_key_id`, for a key the server has had (400
+///   `escrow_invalid`); it replaces the vault's escrow and marks it
+///   recoverable. An escrow with any other entry is 400 `escrow_invalid`.
+/// - `recovery_off` drops the escrow and makes a rotation due.
+/// - `recover` needs an approved pending recover for that member whose keys
+///   are the entry's (403 `forbidden` otherwise) and their new sealed keys;
+///   it replaces their grant's keys, ends the pending recover and makes a
+///   rotation due. A Selected member needs keys only for the credentials
+///   that still exist. A recover signed by the recovery key comes only through
+///   `/recovery/vaults/{v}/recover`.
+///
+/// An `add` or `change` with `via_rules` is accepted like any other (the log checks the
 /// rules); a rule entry is mirrored into `vault_rules`; afterwards the
 /// vault's pending grants are recomputed (spec §5.4) and members matching no
 /// rule are cut off (§5.5). 409 `log_conflict` (with `log_head`) when it doesn't
@@ -563,25 +883,22 @@ struct StoredHeadAndDue {
 pub async fn append(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     Path(raw): Path<String>,
     ApiJson(req): ApiJson<api::AppendLogRequest>,
 ) -> Result<Json<api::AppendLogResponse>, Failure> {
     let id = vault_id(&raw)?;
     let entry = decode_entry(&req.entry)?;
-    let done = run_append(&state, auth, id, entry, req.grant).await?;
-    Ok(Json(api::AppendLogResponse {
-        head: api::LogHead {
-            seq: done.head.seq,
-            hash: done.head.hash.to_vec().into(),
-        },
-        rotation_due: done.rotation_due,
-    }))
+    let appender = Appender::Member(auth.user_id);
+    let done = run_append(&state, auth, ip, id, appender, entry, req.grant, req.escrow).await?;
+    Ok(Json(done.response()))
 }
 
 /// `POST /vaults/{v}/leave`: the caller's own signed `remove`.
 pub async fn leave(
     State(state): State<AppState>,
     auth: Authed,
+    ClientIp(ip): ClientIp,
     Path(raw): Path<String>,
     ApiJson(req): ApiJson<api::LeaveRequest>,
 ) -> Result<StatusCode, Failure> {
@@ -590,7 +907,8 @@ pub async fn leave(
     if !matches!(entry.body(), EntryBody::Remove { user } if *user == auth.user_id) {
         return Err(Failure::bad_request("a leave entry must remove yourself"));
     }
-    run_append(&state, auth, id, entry, None).await?;
+    let appender = Appender::Member(auth.user_id);
+    run_append(&state, auth, ip, id, appender, entry, None, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

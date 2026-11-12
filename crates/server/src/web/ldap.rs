@@ -23,7 +23,9 @@ use super::flash::Flash;
 use super::format::when_opt;
 use super::session::{same_secret, AdminAuth, AdminPost, NoFields};
 use super::{error_text, redirect_with, render, Flashes, Nav};
-use crate::admin::AdminError;
+use crate::admin::{self, AdminError};
+use crate::api::extract::ClientIp;
+use crate::audit::{self, AuditEvent};
 use crate::store::{self, SyncOutcome, SyncStatus};
 use crate::AppState;
 
@@ -552,6 +554,7 @@ fn rerender(
 /// values. Nothing is saved.
 pub async fn test(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<LdapForm>,
 ) -> Response {
     let stored = match load(&state).await {
@@ -588,7 +591,13 @@ pub async fn test(
         bind_password: password,
         ..shown.clone()
     };
-    match run_test(&settings, form.test_user().as_deref()).await {
+    let outcome = run_test(&settings, form.test_user().as_deref()).await;
+    let passed = outcome.as_ref().is_ok_and(|report| report.passed());
+    let event = AuditEvent::new(auth.actor(ip), audit::admin::LDAP_TESTED).detail("passed", passed);
+    if let Err(err) = audit::record(&state, event).await {
+        tracing::error!("writing the audit event failed: {err}");
+    }
+    match outcome {
         Ok(report) => {
             let view = ReportView::new(&report, &settings.bind_password);
             let (notice, error) = if view.passed {
@@ -658,6 +667,7 @@ pub async fn preset(
 pub async fn save(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<LdapForm>,
 ) -> Response {
     let stored = match load(&state).await {
@@ -744,10 +754,7 @@ pub async fn save(
         }
     }
     let to_store = settings.clone();
-    let saved = state
-        .db()
-        .run(move |conn| Ok::<_, AdminError>(store::put_ldap_settings(conn, &to_store)?))
-        .await;
+    let saved = admin::put_ldap_settings(&state, &auth.actor(ip), to_store).await;
     if let Err(err) = saved {
         return rerender(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -785,8 +792,10 @@ pub async fn save(
 pub async fn sync_now(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
+    record(&state, &auth, ip, audit::admin::LDAP_SYNC_REQUESTED).await;
     state.request_directory_sync(false);
     redirect_with(
         &state,
@@ -801,8 +810,10 @@ pub async fn sync_now(
 pub async fn sync_apply(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
+    record(&state, &auth, ip, audit::admin::LDAP_BRAKE_APPLIED).await;
     state.request_directory_sync(true);
     tracing::info!(admin = %auth.user.username, "paused directory sync applied anyway");
     redirect_with(
@@ -812,6 +823,31 @@ pub async fn sync_apply(
         LDAP,
         Flash::notice("Applying the paused sync. Reload this page in a moment to see the result."),
     )
+}
+
+/// `POST /admin/ldap/sync/keep`: "Keep paused": nothing changes, but the
+/// decision is recorded.
+pub async fn sync_keep(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, .. }: AdminPost<NoFields>,
+) -> Response {
+    record(&state, &auth, ip, audit::admin::LDAP_BRAKE_KEPT).await;
+    redirect_with(
+        &state,
+        &flashes,
+        &auth,
+        LDAP,
+        Flash::notice("The sync stays paused. Nothing was changed."),
+    )
+}
+
+/// Appends an event with no target; a failed write is logged, not shown.
+async fn record(state: &AppState, auth: &AdminAuth, ip: std::net::IpAddr, event: &'static str) {
+    if let Err(err) = audit::record(state, AuditEvent::new(auth.actor(ip), event)).await {
+        tracing::error!("writing the audit event failed: {err}");
+    }
 }
 
 fn capitalise(text: &str) -> String {

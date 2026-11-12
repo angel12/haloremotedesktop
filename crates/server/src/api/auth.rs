@@ -5,8 +5,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use halo_server_api::{
     AccountSource, ApiError, ChangePasswordRequest, DeviceInfo, DeviceRename, EnrolTotpRequest,
-    EnrolmentInfo, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate, RefreshRequest,
-    RefreshResponse, SignInRequest, SignInResponse,
+    EnrolmentInfo, ErrorCode, InviteInfo, KeyPair, PassphraseUpdate, RecoveryKeyUpdate,
+    RefreshRequest, RefreshResponse, SignInRequest, SignInResponse,
 };
 use halo_server_auth::{
     check_password_strength, hash_token, invite_is_usable, new_token, otpauth_uri, AuthError,
@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::extract::{ApiJson, Authed, ClientIp};
 use super::Failure;
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::directory_check::{self, CheckError};
 use crate::signin::{self, SignInCheck};
 use crate::store::{self, ServerSettings, StoredKeyPair};
@@ -51,6 +52,22 @@ fn clip(text: &str, max: usize, fallback: &str) -> String {
 
 fn immediate(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>, StoreError> {
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+/// The authenticated user acting from their device (looked up for the name
+/// they have now).
+pub(super) fn user_actor(
+    conn: &Connection,
+    auth: &Authed,
+    ip: std::net::IpAddr,
+) -> Result<AuditActor, StoreError> {
+    let name = store::get_user(conn, auth.user_id)?.map(|u| u.username);
+    Ok(AuditActor::user(
+        auth.user_id,
+        name,
+        Some(ip),
+        Some(auth.device_id),
+    ))
 }
 
 fn check_failure(check: SignInCheck) -> Result<Box<store::UserSecrets>, Failure> {
@@ -104,6 +121,19 @@ fn check_failure(check: SignInCheck) -> Result<Box<store::UserSecrets>, Failure>
     }
 }
 
+/// Expires overdue recovery requests in the caller's transaction (sign-in
+/// and refresh report the user's request state); the holders' notice to
+/// send after the commit when any expired.
+fn expiry_notice(
+    conn: &Connection,
+    now: i64,
+) -> Result<Option<crate::recovery::RequestsNotice>, StoreError> {
+    if crate::recovery::sweep_expired(conn, now)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(crate::recovery::RequestsNotice::read(conn)?))
+}
+
 /// The `retry_after` of a `directory_unavailable` answer.
 pub(crate) const DIRECTORY_RETRY_SECS: u64 = 60;
 
@@ -115,9 +145,9 @@ async fn start_device(
     ip: std::net::IpAddr,
 ) -> Result<SignInResponse, Failure> {
     let now = state.now();
-    state
+    let (response, notice) = state
         .db()
-        .run(move |conn| -> Result<SignInResponse, Failure> {
+        .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
             let settings = store::get_settings(&tx)?;
             let refresh = new_token();
@@ -132,9 +162,22 @@ async fn start_device(
             )?;
             let (access, expires_at) = issue_access(&tx, device.id, &settings, now)?;
             let has_keypair = store::get_key_pair(&tx, user.id)?.is_some();
+            let keys_reset = store::keys_reset_at(&tx, user.id)?.is_some();
+            let recovery_admin = store::is_recovery_admin(&tx, user.id)?;
+            let notice = expiry_notice(&tx, now)?;
+            let recovery_request = crate::recovery::response_state(&tx, user.id, now)?;
+            let actor = AuditActor::user(
+                user.id,
+                Some(user.username.clone()),
+                Some(ip),
+                Some(device.id),
+            );
+            let event = AuditEvent::new(actor, audit::auth::SIGNIN_OK)
+                .target_user(user.id, user.username.clone());
+            store::audit::append(&tx, &event, now)?;
             tx.commit().map_err(StoreError::from)?;
             tracing::info!(user = %user.username, device = %device.id, "device signed in");
-            Ok(SignInResponse {
+            let response = SignInResponse {
                 device_id: device.id,
                 user_id: user.id,
                 refresh: refresh.token,
@@ -143,9 +186,18 @@ async fn start_device(
                 settings: settings.to_api(),
                 has_keypair,
                 source: user.source,
-            })
+                keys_reset,
+                recovery_admin,
+                recovery_request,
+            };
+            Ok((response, notice))
         })
-        .await
+        .await?;
+    state.audit_written();
+    if let Some(notice) = notice {
+        notice.announce(state);
+    }
+    Ok(response)
 }
 
 /// `POST /auth/signin`.
@@ -201,15 +253,20 @@ pub async fn refresh(
     let presented = hash_token(&req.refresh);
     recheck_directory(&state, &presented).await?;
     let now = state.now();
-    let (outcome, revoked) = state
+    let ((outcome, revoked), notice) = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
-            let result = refresh_in(&tx, &presented, &ip.to_string(), now)?;
+            let notice = expiry_notice(&tx, now)?;
+            let result = refresh_in(&tx, &presented, ip, now)?;
             tx.commit().map_err(StoreError::from)?;
-            Ok(result)
+            Ok((result, notice))
         })
         .await?;
+    state.audit_written();
+    if let Some(notice) = notice {
+        notice.announce(&state);
+    }
     if let Some(device) = revoked {
         state.device_signed_out(device, halo_server_api::SignOutReason::Revoked);
     }
@@ -373,9 +430,23 @@ fn refused(code: ErrorCode, message: &str) -> RefreshOutcome {
 fn refresh_in(
     conn: &Connection,
     presented: &halo_server_auth::TokenHash,
-    ip: &str,
+    client_ip: std::net::IpAddr,
     now: i64,
 ) -> Result<RefreshOutcome, StoreError> {
+    let ip = client_ip.to_string();
+    let ip = ip.as_str();
+    // The device's owner, on the device, for the events a refresh can write.
+    let revoked_event = |device: &store::Device, user: &store::User, event: &'static str| {
+        let actor = AuditActor::user(
+            user.id,
+            Some(user.username.clone()),
+            Some(client_ip),
+            Some(device.id),
+        );
+        AuditEvent::new(actor, event)
+            .target_device(device.id, Some(device.name.clone()))
+            .detail("last_seen_at", device.last_seen_at)
+    };
     let (device, current) = match store::device_by_refresh(conn, presented)? {
         Some(device) => (device, true),
         None => match store::device_by_retired_refresh(conn, presented)? {
@@ -402,6 +473,8 @@ fn refresh_in(
     if let Some(limit) = settings.idle_limit_secs() {
         if now - device.last_seen_at > limit {
             store::revoke_device(conn, device.id, now)?;
+            let event = revoked_event(&device, &user, audit::auth::DEVICE_IDLE_EXPIRED);
+            store::audit::append(conn, &event, now)?;
             return Ok((
                 Err(Failure::new(
                     ErrorCode::IdleExpired,
@@ -420,6 +493,8 @@ fn refresh_in(
     } else {
         store::revoke_device(conn, device.id, now)?;
         tracing::warn!(device = %device.id, "refresh token reused; device revoked");
+        let event = revoked_event(&device, &user, audit::auth::REFRESH_REUSE);
+        store::audit::append(conn, &event, now)?;
         return Ok((
             Err(Failure::new(
                 ErrorCode::RefreshReused,
@@ -444,18 +519,35 @@ fn refresh_in(
             expires_at,
             settings: settings.to_api(),
             source: user.source,
+            keys_reset: store::keys_reset_at(conn, user.id)?.is_some(),
+            recovery_admin: store::is_recovery_admin(conn, user.id)?,
+            recovery_request: crate::recovery::response_state(conn, user.id, now)?,
         }),
         None,
     ))
 }
 
 /// `POST /auth/signout`: revokes the calling device.
-pub async fn signout(State(state): State<AppState>, auth: Authed) -> Result<StatusCode, Failure> {
+pub async fn signout(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    auth: Authed,
+) -> Result<StatusCode, Failure> {
     let now = state.now();
     state
         .db()
-        .run(move |conn| store::revoke_device(conn, auth.device_id, now))
+        .run(move |conn| -> Result<(), StoreError> {
+            let tx = immediate(conn)?;
+            if store::revoke_device(&tx, auth.device_id, now)? {
+                let event = AuditEvent::new(user_actor(&tx, &auth, ip)?, audit::auth::SIGNOUT)
+                    .target_device(auth.device_id, None);
+                store::audit::append(&tx, &event, now)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
+    state.audit_written();
     state.device_signed_out(auth.device_id, halo_server_api::SignOutReason::Revoked);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -566,10 +658,21 @@ pub async fn change_password(
             store::set_password_hash(&tx, auth.user_id, &hash)?;
             let revoked = store::revoke_other_devices(&tx, auth.user_id, auth.device_id, now)?;
             store::delete_admin_sessions_for(&tx, auth.user_id)?;
+            let actor = user_actor(&tx, &auth, ip)?;
+            let changed = AuditEvent::new(actor.clone(), audit::auth::PASSWORD_CHANGED)
+                .target_user(auth.user_id, actor.name.clone().unwrap_or_default());
+            store::audit::append(&tx, &changed, now)?;
+            for device in &revoked {
+                let event = AuditEvent::new(actor.clone(), audit::auth::DEVICE_REVOKED)
+                    .target_device(*device, None)
+                    .detail("reason", "password_changed");
+                store::audit::append(&tx, &event, now)?;
+            }
             tx.commit()?;
             Ok::<_, StoreError>(revoked)
         })
         .await?;
+    state.audit_written();
     for device in &revoked {
         state.device_signed_out(*device, halo_server_api::SignOutReason::Revoked);
     }
@@ -577,7 +680,8 @@ pub async fn change_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /me/keypair`: 404 until the first upload.
+/// `GET /me/keypair`: 404 until the first upload, and while an admin's
+/// **Reset keys…** stands.
 pub async fn get_keypair(
     State(state): State<AppState>,
     auth: Authed,
@@ -595,7 +699,8 @@ pub async fn get_keypair(
     }))
 }
 
-fn check_wrapped(blob: &[u8], what: &str) -> Result<(), Failure> {
+/// A wrapped private key of 1–[`MAX_WRAPPED_KEY`] bytes, else 400.
+pub(super) fn check_wrapped(blob: &[u8], what: &str) -> Result<(), Failure> {
     if blob.is_empty() || blob.len() > MAX_WRAPPED_KEY {
         return Err(Failure::bad_request(format!(
             "{what} must be 1-{MAX_WRAPPED_KEY} bytes"
@@ -604,9 +709,12 @@ fn check_wrapped(blob: &[u8], what: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `PUT /me/keypair`: the first upload; 409 if one exists.
+/// `PUT /me/keypair`: the first upload; 409 `conflict` if one exists, 409
+/// `keys_reset` after an admin's **Reset keys…** (a new key pair then comes
+/// only through an approved recovery request).
 pub async fn put_keypair(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     auth: Authed,
     ApiJson(pair): ApiJson<KeyPair>,
 ) -> Result<StatusCode, Failure> {
@@ -628,11 +736,20 @@ pub async fn put_keypair(
     };
     let (inserted, rules) = state
         .db()
-        .run(move |conn| -> Result<_, StoreError> {
+        .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
+            if store::keys_reset_at(&tx, auth.user_id)?.is_some() {
+                return Err(Failure::new(
+                    ErrorCode::KeysReset,
+                    "your keys were reset; ask for a recovery to set up new ones",
+                ));
+            }
             let inserted = store::insert_key_pair(&tx, auth.user_id, &stored, now)?;
             let mut rules = crate::rules::SyncRulesEffect::default();
             if inserted {
+                let event =
+                    AuditEvent::new(user_actor(&tx, &auth, ip)?, audit::auth::KEYPAIR_CREATED);
+                store::audit::append(&tx, &event, now)?;
                 store::set_passphrase_at(&tx, auth.device_id, now)?;
                 // A directory user with a key pair can now get pending grants.
                 // Only a user in some directory group can be affected.
@@ -640,11 +757,12 @@ pub async fn put_keypair(
                     rules = crate::rules::recompute_all(&tx, now)?;
                 }
             }
-            tx.commit()?;
+            tx.commit().map_err(StoreError::from)?;
             Ok((inserted, rules))
         })
         .await?;
     rules.announce(&state);
+    state.audit_written();
     if inserted {
         Ok(StatusCode::CREATED)
     } else {
@@ -658,6 +776,7 @@ pub async fn put_keypair(
 /// `POST /me/keypair/passphrase`: replaces only the passphrase wrap.
 pub async fn update_passphrase(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     auth: Authed,
     ApiJson(update): ApiJson<PassphraseUpdate>,
 ) -> Result<StatusCode, Failure> {
@@ -678,11 +797,55 @@ pub async fn update_passphrase(
             )?;
             if updated {
                 store::set_passphrase_at(&tx, auth.device_id, now)?;
+                let event =
+                    AuditEvent::new(user_actor(&tx, &auth, ip)?, audit::auth::PASSPHRASE_CHANGED);
+                store::audit::append(&tx, &event, now)?;
             }
             tx.commit()?;
             Ok(updated)
         })
         .await?;
+    state.audit_written();
+    if updated {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(Failure::new(ErrorCode::NotFound, "no key pair yet"))
+    }
+}
+
+/// `POST /me/keypair/recovery`: replaces only the Recovery Key wrap (a new
+/// Recovery Key, spec §5.1); `recovery_key.changed`. 404 without a usable
+/// key pair.
+pub async fn update_recovery_wrap(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    auth: Authed,
+    ApiJson(update): ApiJson<RecoveryKeyUpdate>,
+) -> Result<StatusCode, Failure> {
+    check_wrapped(update.wrapped_by_recovery.as_bytes(), "wrapped_by_recovery")?;
+    let now = state.now();
+    let updated = state
+        .db()
+        .run(move |conn| -> Result<bool, StoreError> {
+            let tx = immediate(conn)?;
+            let updated = store::update_recovery_wrap(
+                &tx,
+                auth.user_id,
+                update.wrapped_by_recovery.as_bytes(),
+                now,
+            )?;
+            if updated {
+                let event = AuditEvent::new(
+                    user_actor(&tx, &auth, ip)?,
+                    audit::auth::RECOVERY_KEY_CHANGED,
+                );
+                store::audit::append(&tx, &event, now)?;
+            }
+            tx.commit()?;
+            Ok(updated)
+        })
+        .await?;
+    state.audit_written();
     if updated {
         Ok(StatusCode::NO_CONTENT)
     } else {

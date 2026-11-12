@@ -419,6 +419,7 @@ fn a_departed_members_rotation_is_signed_by_a_manager_and_the_member_is_removed(
     let vault = vault_of(&t);
     t.h.admin(halo_server::admin::remove_member(
         &t.h.server.state,
+        &halo_server::audit::AuditActor::system(),
         vault,
         t.bob.user_id(),
     ))
@@ -466,6 +467,7 @@ fn a_departure_that_arrives_during_a_rotation_check_is_rotated_after_it() {
 
     t.h.admin(halo_server::admin::remove_member(
         &t.h.server.state,
+        &halo_server::audit::AuditActor::system(),
         vault,
         t.bob.user_id(),
     ))
@@ -506,6 +508,7 @@ fn a_departure_while_the_stream_is_down_is_rotated_when_it_reconnects() {
     t.ada.stop_sync_for_tests();
     t.h.admin(halo_server::admin::remove_member(
         &t.h.server.state,
+        &halo_server::audit::AuditActor::system(),
         vault,
         t.bob.user_id(),
     ))

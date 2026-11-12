@@ -54,7 +54,13 @@ impl Liar<'_> {
     fn inject(&self, entries: Vec<LogEntry>) {
         let vault = self.vault;
         tamper(self.h, move |conn| {
-            halo_server::store::append_log(conn, vault, &entries, 1_700_000_100)?;
+            halo_server::store::append_log(
+                conn,
+                vault,
+                &entries,
+                &halo_server::audit::AuditActor::system(),
+                1_700_000_100,
+            )?;
             Ok(())
         });
     }
@@ -91,7 +97,13 @@ impl Liar<'_> {
                 rusqlite::params![vault],
             )
             .map_err(sql_err)?;
-            halo_server::store::append_log(conn, vault, &entries, 1_700_000_100)?;
+            halo_server::store::append_log(
+                conn,
+                vault,
+                &entries,
+                &halo_server::audit::AuditActor::system(),
+                1_700_000_100,
+            )?;
             Ok(())
         });
     }

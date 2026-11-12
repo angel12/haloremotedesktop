@@ -70,6 +70,13 @@ private final class NoMembers: VaultMembersProtocol, @unchecked Sendable {
         throw Self.refused
     }
     func removeRule(ruleId: String) throws { throw Self.refused }
+    func history() throws -> [HistoryItem] { throw Self.refused }
+    func pendingRecovers() throws -> [PendingRecoverInfo] { throw Self.refused }
+    func readd(userId: String) throws { throw Self.refused }
+    func recovery() throws -> VaultRecovery { throw Self.refused }
+    func removeInstead(userId: String) throws { throw Self.refused }
+    func setRecovery(on: Bool) throws { throw Self.refused }
+    func trustNewRecoveryKey(fingerprint: String) throws { throw Self.refused }
 }
 
 private struct CredentialSharingSheet: View {

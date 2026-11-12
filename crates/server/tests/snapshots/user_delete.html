@@ -17,6 +17,7 @@
 <a href="/admin/vaults">Vaults</a>
 <a href="/admin/rules">Group rules</a>
 <a href="/admin/ldap">Directory</a>
+<a href="/admin/audit">Audit</a>
 <a href="/admin/settings">Server settings</a>
 </nav>
 <span class="muted">root</span>
@@ -34,6 +35,7 @@
 <form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/delete">
 <input type="hidden" name="csrf" value="csrf-token-for-snapshots">
 <p>bob is signed out everywhere and can no longer sign in. This can't be undone. In vaults shared with others, bob is removed as by an admin and a key rotation becomes due.</p>
+
 
 <p>bob is the only member of 1 vault. What should happen to it?</p>
 <label class="inline"><input type="radio" name="vaults" value="delete" required> Delete their vaults</label><br>

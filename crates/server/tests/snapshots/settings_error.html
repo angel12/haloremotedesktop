@@ -17,6 +17,7 @@
 <a href="/admin/vaults">Vaults</a>
 <a href="/admin/rules">Group rules</a>
 <a href="/admin/ldap">Directory</a>
+<a href="/admin/audit">Audit</a>
 <a href="/admin/settings" class="active">Server settings</a>
 </nav>
 <span class="muted">root</span>
@@ -30,6 +31,7 @@
 <div class="error" role="alert">The re-check interval must be between 5 minutes and 24 hours.</div>
 
 <h1>Server settings</h1>
+<p class="muted"><a href="/admin/settings">Server settings</a> · <a href="/admin/settings/recovery">Recovery</a></p>
 <section>
 <h2>Sessions</h2>
 <form method="post" action="/admin/settings/sessions">
@@ -46,6 +48,16 @@
 <label for="directory_sync_minutes">Directory sync interval (minutes)</label>
 <input class="short" id="directory_sync_minutes" name="directory_sync_minutes" type="number" min="5" max="1440" value="3" required>
 <p class="muted">How often the server re-reads the LDAP / Active Directory: 5 minutes to 24 hours. Default 60.</p>
+<button type="submit">Save</button>
+</form>
+</section>
+<section>
+<h2>Audit</h2>
+<form method="post" action="/admin/settings/audit">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<label for="audit_retention_days">Keep events for (days)</label>
+<input class="short" id="audit_retention_days" name="audit_retention_days" type="number" min="30" max="36500" value="">
+<p class="muted">30 to 36500 days; leave empty for Forever. Default 365. The nightly job deletes older events after the backup and records that it did.</p>
 <button type="submit">Save</button>
 </form>
 </section>

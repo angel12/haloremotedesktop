@@ -32,6 +32,8 @@ struct ServerAccountView: View {
     @State private var notice: String?
     @State private var confirmingSignOut = false
     @State private var confirmingRemoveCopies = false
+    @State private var settingNewPassphrase = false
+    @State private var newRecoveryCode: String?
 
     private var localVaults: [VaultStore] { store.vaults.filter { $0.serverAccountId == server.id } }
 
@@ -39,6 +41,17 @@ struct ServerAccountView: View {
     private var unsentToServer: Int? {
         let counts = localVaults.map(\.unsentToServer)
         return counts.contains(nil) ? nil : counts.compactMap { $0 }.reduce(0, +)
+    }
+
+    /// Open recovery requests plus Recovery admins waiting for the key.
+    private var recoveryBadge: UInt32 { server.recoveryRequestCount + server.recovery.waitingHolderCount }
+
+    /// Biometrics first, then the passphrase sheet.
+    private func askForNewPassphrase() {
+        Task {
+            guard await store.confirmItsYou(server, reason: "Set a new Halo passphrase") else { return }
+            settingNewPassphrase = true
+        }
     }
 
     var body: some View {
@@ -79,7 +92,7 @@ struct ServerAccountView: View {
                 } footer: {
                     Text("How this device appears in the server's web admin.")
                 }
-                Section("Security") {
+                Section {
                     if server.info.source == .directory {
                         Text("Signed in with your organisation\u{2019}s directory account.")
                             .accessibilityIdentifier("server.account.directoryNote")
@@ -90,6 +103,41 @@ struct ServerAccountView: View {
                     NavigationLink("Change Halo Passphrase") { ChangeHaloPassphraseView(server: server) }
                         .disabled(!server.keyPairUnlocked)
                         .accessibilityIdentifier("changeHaloPassphrase")
+                    if server.keyPairUnlocked {
+                        Button("Set New Passphrase\u{2026}") { askForNewPassphrase() }
+                            .accessibilityIdentifier("setNewPassphrase")
+                        AsyncActionButton(title: "New Recovery Key\u{2026}", identifier: "newRecoveryKey",
+                                          error: $error) {
+                            newRecoveryCode = try await store.newRecoveryKey(server)
+                        }
+                    }
+                } header: {
+                    Text("Security")
+                } footer: {
+                    if server.keyPairUnlocked {
+                        Text("A new passphrase doesn't need the old one. A new Recovery Key replaces the old one, which stops working.")
+                    }
+                }
+                Section {
+                    NavigationLink("Account Activity") { AccountActivityView(server: server) }
+                        .accessibilityIdentifier("accountActivity")
+                    NavigationLink {
+                        RecoveryView(server: server)
+                    } label: {
+                        HStack {
+                            Text("Recovery")
+                            Spacer()
+                            if recoveryBadge > 0 {
+                                Text("\(recoveryBadge)")
+                                    .font(.caption.bold()).foregroundStyle(.white)
+                                    .padding(.horizontal, 7).padding(.vertical, 2)
+                                    .background(.red, in: Capsule())
+                                    .accessibilityLabel("\(recoveryBadge) waiting")
+                                    .accessibilityIdentifier("serverRecoveryBadge")
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("serverRecovery")
                 }
                 Section {
                     Button("Sign Out of This Device…", role: .destructive) { confirmingSignOut = true }
@@ -116,6 +164,27 @@ struct ServerAccountView: View {
                     Text("Forgets \(server.host) on this device.")
                 }
             }
+            if !server.recovery.regrantRefusals.isEmpty {
+                // Refused re-grants of vaults that aren't on this device (recoveryRegrantRefused).
+                Section("Recovery") {
+                    ForEach(server.recovery.regrantRefusals, id: \.self) { refusal in
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label("Couldn't recover a member's access to vault \(ServerVaultRow.shortId(refusal.vaultId))",
+                                      systemImage: "exclamationmark.circle")
+                                    .foregroundStyle(.orange)
+                                Text(refusal.message).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Dismiss", systemImage: "xmark") { server.dismiss(refusal) }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("regrantRefused-\(ServerVaultRow.shortId(refusal.vaultId))")
+                    }
+                }
+            }
             if let notice {
                 Text(notice).accessibilityIdentifier("serverAccountNotice")
             }
@@ -125,6 +194,28 @@ struct ServerAccountView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(server.host)
+        .sheet(isPresented: $settingNewPassphrase) {
+            NavigationStack { SetNewPassphraseView(server: server) { notice = $0 } }
+                #if os(macOS)
+                .frame(minWidth: 420, minHeight: 320)
+                #endif
+        }
+        .sheet(isPresented: Binding(get: { newRecoveryCode != nil }, set: { if !$0 { newRecoveryCode = nil } })) {
+            if let code = newRecoveryCode {
+                ScrollView {
+                    RecoveryKeyConfirmation(
+                        code: code,
+                        intro: "Your old Recovery Key no longer works. Save this one now: Halo can't show it again.",
+                        codeIdentifier: "newRecoveryCode"
+                    ) { newRecoveryCode = nil }
+                    .frame(maxWidth: .infinity)
+                }
+                .interactiveDismissDisabled(true)
+                #if os(macOS)
+                .frame(minWidth: 460, minHeight: 420)
+                #endif
+            }
+        }
         .confirmationDialog("Sign out of \(server.host)?", isPresented: $confirmingSignOut,
                             titleVisibility: .visible) {
             Button("Sign Out", role: .destructive) {
@@ -234,5 +325,46 @@ struct ChangeHaloPassphraseView: View {
         }
         .formStyle(.grouped)
         .navigationTitle("Change Halo Passphrase")
+    }
+}
+
+/// Set New Passphrase: the new one twice (the old one isn't needed; the key pair is unlocked).
+struct SetNewPassphraseView: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let server: ServerStore
+    let done: (String) -> Void
+    @State private var new = ""
+    @State private var confirmation = ""
+    @State private var error: String?
+
+    var body: some View {
+        Form {
+            Section {
+                SecureField("New Halo passphrase", text: $new).accessibilityIdentifier("setNewPassphraseField")
+                SecureField("Confirm new Halo passphrase", text: $confirmation)
+                    .accessibilityIdentifier("setNewPassphraseConfirm")
+            } footer: {
+                if !new.isEmpty && new.count < 12 {
+                    Text("Longer is stronger: use at least 12 characters or a few unrelated words.")
+                } else if !confirmation.isEmpty && new != confirmation {
+                    Text("The passphrases don't match.")
+                } else {
+                    Text("Every device signed in to \(server.host) uses the new passphrase. Your Recovery Key still works.")
+                }
+            }
+            AsyncActionButton(title: "Set Passphrase", identifier: "submitSetNewPassphrase",
+                              disabled: new.isEmpty || new != confirmation, error: $error) {
+                try await store.setNewPassphrase(server, passphrase: new)
+                done("Your Halo passphrase is changed.")
+                dismiss()
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("New Passphrase")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        }
     }
 }

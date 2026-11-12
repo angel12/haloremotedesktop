@@ -1,0 +1,49 @@
+{% extends "admin.html" %}
+{% block title %}Recovery{% endblock %}
+{% block content %}
+<h1>Recovery</h1>
+<p class="muted"><a href="/admin/settings">Server settings</a> · <a href="/admin/settings/recovery">Recovery</a></p>
+<section>
+<h2>Recovery key</h2>
+{% if let Some(key) = key %}
+<dl>
+<dt>Fingerprint</dt>
+<dd><code>{{ key.fingerprint }}</code></dd>
+<dt>Set up by</dt>
+<dd>{{ key.creator }}</dd>
+<dt>Since</dt>
+<dd>{{ key.created }}</dd>
+</dl>
+<p class="muted">For reference. Compare fingerprints in Halo, not here.</p>
+{% if consider_replacing %}
+<div class="error" role="alert">Consider replacing the recovery key. A Recovery admin was removed, and their device may still have a copy. Any Recovery admin can replace it in the Halo app.</div>
+{% endif %}
+{% if only_break_glass %}
+<div class="error" role="alert">Only the break-glass code remains. No Recovery admin holds the recovery key; make someone a Recovery admin and share it with them using the break-glass code in the Halo app.</div>
+{% endif %}
+{% if !previous_key_vaults.is_empty() %}
+<p>{{ previous_key_vaults }} the previous recovery key; they move when a Manager opens them.</p>
+{% endif %}
+{% else %}
+<p>This server has no recovery key yet. A Recovery admin sets this up in the Halo app.</p>
+{% endif %}
+</section>
+<section>
+<h2>Recovery admins</h2>
+{% if holders.is_empty() %}
+<p class="muted">No Recovery admins. Make one on a user&#39;s page.</p>
+{% else %}
+<table>
+<thead><tr><th>User</th><th>State</th></tr></thead>
+<tbody>
+{% for holder in holders %}
+<tr>
+<td><a href="/admin/users/{{ holder.id }}">{{ holder.username }}</a></td>
+<td>{{ holder.state }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+{% endblock %}

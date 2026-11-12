@@ -216,3 +216,73 @@ async fn dana_enrols_with_a_code_from_the_code_port_and_signs_in_again() {
     // The no-name protocol still answers for the local users.
     assert_eq!(read_code(&server).await.len(), 6);
 }
+
+#[tokio::test]
+async fn cy_holds_the_recovery_seed() {
+    use halo_core_vault::{open_recovery_seed, RecoverySeed};
+    use halo_server_testserver::{break_glass_code, CY, RECOVERY_SEED};
+    let server = TestHaloServer::start(0).await.unwrap();
+    let seed = RecoverySeed::from_bytes(&RECOVERY_SEED).unwrap();
+    assert_eq!(break_glass_code(), seed.break_glass_code().to_string());
+    // Sign in as cy through the app's client.
+    let api = ApiClient::new(ServerUrl::parse(&server.url()).unwrap());
+    let totp = halo_server_testserver::next_code_for(&server.state, CY)
+        .await
+        .unwrap();
+    let signed = api
+        .sign_in(&SignInRequest {
+            username: CY.into(),
+            password: PASSWORD.into(),
+            totp,
+            device: DeviceInfo {
+                name: "UI test".into(),
+                platform: "test".into(),
+            },
+        })
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+    let get = |path: &str| {
+        http.get(format!("{}/api/v1{path}", server.url()))
+            .bearer_auth(&signed.access)
+            .header(
+                halo_server_api::API_VERSION_HEADER,
+                halo_server_api::API_VERSION.to_string(),
+            )
+    };
+    let body = get("/recovery/key")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let key: halo_server_api::RecoveryKeyInfo =
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    let public = seed.key_pair().public();
+    assert_eq!(key.public_x25519.as_bytes(), &public.x25519[..]);
+    assert_eq!(key.public_ed25519.as_bytes(), &public.ed25519[..]);
+    let mine: halo_server_api::MySeed = get("/recovery/seed")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Open it with cy's key pair.
+    let pair = api.key_pair(&signed.access).await.unwrap().unwrap();
+    let cy_public = UserPublicKeys::from_slices(
+        pair.public_x25519.as_bytes(),
+        pair.public_ed25519.as_bytes(),
+    )
+    .unwrap();
+    let cy_keys = UserKeyPair::unwrap_with_passphrase(
+        pair.wrapped_by_passphrase.as_bytes(),
+        PASSPHRASE,
+        &cy_public,
+    )
+    .unwrap();
+    let cy_id = signed.user_id;
+    let opened = open_recovery_seed(&cy_keys, cy_id, mine.sealed_seed.as_bytes()).unwrap();
+    assert_eq!(opened.as_bytes(), seed.as_bytes());
+}

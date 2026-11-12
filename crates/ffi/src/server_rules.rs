@@ -182,6 +182,7 @@ impl VaultMembers {
             )?;
             Ok(Step::Post(
                 Posting::Append(AppendLogRequest {
+                    escrow: None,
                     entry: Blob(entry.to_bytes().to_vec()),
                     grant: None,
                 }),
@@ -400,6 +401,7 @@ impl VaultMembers {
             )?;
             Ok(Step::Post(
                 Posting::Append(AppendLogRequest {
+                    escrow: None,
                     entry: Blob(entry.to_bytes().to_vec()),
                     grant: None,
                 }),

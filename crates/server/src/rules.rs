@@ -46,6 +46,7 @@ use halo_vault_log::{self as vlog, rule_result, LogEntry, LogState, Rule};
 use rusqlite::Connection;
 use uuid::Uuid;
 
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::store::{self, MemberRow, PendingGrantRow};
 use crate::{AppState, StoreError};
 
@@ -138,10 +139,11 @@ pub fn recompute_all(conn: &Connection, now: i64) -> Result<SyncRulesEffect, Sto
 /// Returns false if the vault has no such live rule.
 pub async fn admin_delete_rule(
     state: &AppState,
+    actor: &AuditActor,
     vault_id: Uuid,
     rule_id: Uuid,
 ) -> Result<bool, StoreError> {
-    let now = state.now();
+    let (now, actor) = (state.now(), actor.clone());
     let done = state
         .db()
         .run(move |conn| -> Result<_, StoreError> {
@@ -150,12 +152,17 @@ pub async fn admin_delete_rule(
                 return Ok(None);
             }
             let effect = recompute(&tx, vault_id, now)?;
+            let event = AuditEvent::new(actor, audit::admin::RULE_DELETED_BY_ADMIN)
+                .target_vault(vault_id)
+                .detail("rule_id", rule_id.to_string());
+            store::audit::append(&tx, &event, now)?;
             tx.commit()?;
             Ok(Some(effect))
         })
         .await?;
     match done {
         Some(effect) => {
+            state.audit_written();
             effect.announce(state, vault_id, true);
             Ok(true)
         }
@@ -237,7 +244,9 @@ pub fn fulfilment_allowed(
 
 /// Recomputes the vault's pending grants and applies §5.5 (see the module
 /// docs), in the caller's write transaction. Replaces the vault's pending
-/// set. A vault without a log (or deleted) is left alone.
+/// set and appends `pending_grant.created` (actor `system`) for each new
+/// one; the caller calls `state.audit_written()` after its commit. A vault
+/// without a log (or deleted) is left alone.
 pub fn recompute(
     conn: &Connection,
     vault_id: Uuid,
@@ -382,6 +391,24 @@ pub fn recompute(
     effect.pending_changed =
         before.len() != pending.len() || !pending.iter().all(|p| before.iter().any(|o| same(o, p)));
     if effect.pending_changed {
+        // A pending grant that differs from every earlier one is new (spec
+        // §6.2); the ones that carried over keep their rows and say nothing.
+        for row in pending
+            .iter()
+            .filter(|p| !before.iter().any(|o| same(o, p)))
+        {
+            let name = store::get_user(conn, row.user_id)?.map(|u| u.username);
+            let event = AuditEvent::new(
+                AuditActor::system(),
+                audit::directory::PENDING_GRANT_CREATED,
+            )
+            .target("user", Some(row.user_id), name)
+            .vault(vault_id)
+            .detail("role", audit::role_name(row.role))
+            .detail("scope", audit::scope_summary(&row.scope))
+            .detail("via_rules", row.rule_ids.len());
+            store::audit::append(conn, &event, now)?;
+        }
         store::replace_pending_grants(conn, vault_id, &pending)?;
     }
     effect.pending = pending.len();

@@ -30,7 +30,16 @@
 //! 7 RuleRemove  rule_id 16
 //! 8 Add via rules     the kind 2 body ‖ count u32 ‖ rule_ids 16*
 //! 9 Change via rules  the kind 3 body ‖ count u32 ‖ rule_ids 16*
+//! 10 RecoveryOn   x25519 32 ‖ ed25519 32
+//! 11 RecoveryOff  (empty)
+//! 12 Recover      user 16 ‖ x25519 32 ‖ ed25519 32
 //! ```
+//!
+//! Kinds 10 to 12 are the admin-recovery entries. Kind 10 turns recovery on
+//! (or replaces the recovery key), kind 11 turns it off, and kind 12 gives an
+//! existing member new keys. A recovery entry may be signed by
+//! [`RECOVERY_SIGNER`] (the nil id), which stands for the vault's recovery key;
+//! the codec does not judge signers, replay does.
 //!
 //! An `Add` or `Change` with no `via_rules` is kind 2 or 3, byte-identical to
 //! the format before group rules; with `via_rules` it is kind 8 or 9. The
@@ -62,17 +71,52 @@
 //! for the next entry (chain, signer, membership, managers, rotation) and
 //! leaves the state unchanged when one fails. A [`Checkpoint`] is a remembered
 //! head; [`check_checkpoint`] detects a log that was rolled back or forked.
+//!
+//! Admin recovery adds to the state the recovery key while recovery is on
+//! ([`LogState::recovery`]) and whether the log ever turned it on or off
+//! ([`LogState::recovery_ever_set`]). The rules:
+//!
+//! - `recovery_on` and `recovery_off` are signed by a Manager. `recovery_on`
+//!   while on must name a different key (a replacement); `recovery_off` needs
+//!   recovery on.
+//! - [`RECOVERY_SIGNER`] may sign only `recover`, only while recovery is on,
+//!   and its signature verifies against the current recovery key. The nil id
+//!   is never a member: a genesis creator or an `add` naming it is refused.
+//! - `recover` (signed by a Manager or the recovery signer) names a current
+//!   member other than its signer, with keys different from theirs. It
+//!   replaces only the member's keys; role, scope, key commitments and rules
+//!   stay. Later entries the member signs verify against the new keys.
+//!
+//! # Statements
+//!
+//! Two standalone signed statements live beside the log, for recovery. All
+//! integers are big-endian and a key pair is `x25519 32 ‖ ed25519 32`.
+//!
+//! ```text
+//! successor  SUCCESSOR_CONTEXT ‖ old 64 ‖ new 64 ‖ time u64 ‖ signature 64
+//! key reset  KEY_RESET_CONTEXT ‖ request_id 16 ‖ user_id 16 ‖ old 64 ‖ new 64
+//!              ‖ time u64 ‖ signature 64
+//! ```
+//!
+//! The signature covers everything before it. A [`SignedSuccessor`] is signed
+//! by the old recovery key; a [`SignedKeyReset`] by the recovery key.
+//! [`follow_successors`] walks a chain of successors from a pinned key.
 
 #![forbid(unsafe_code)]
 
 mod entry;
 mod error;
 mod replay;
+mod statement;
 mod types;
 
-pub use entry::{EntryBody, LogEntry, UnsignedEntry};
+pub use entry::{EntryBody, LogEntry, UnsignedEntry, RECOVERY_SIGNER};
 pub use error::LogError;
 pub use replay::{check_checkpoint, genesis_entry, replay, Checkpoint, LogState, Member};
+pub use statement::{
+    follow_successors, KeyResetStatement, SignedKeyReset, SignedSuccessor, SuccessorStatement,
+    KEY_RESET_CONTEXT, SUCCESSOR_CONTEXT,
+};
 pub use types::{
     rule_result, CkCommitment, Commitment, MemberCks, PublicKeys, Role, Rule, Scope,
     MAX_GROUP_DN_LEN, MAX_GROUP_NAME_LEN,

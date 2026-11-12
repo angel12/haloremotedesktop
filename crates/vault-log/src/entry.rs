@@ -11,6 +11,9 @@ use crate::types::{
 };
 use crate::{Hash, LogError, LOG_VERSION, MAX_ENTRY_LEN, SIGNING_CONTEXT};
 
+/// The signer id of entries signed by the vault's recovery key (spec 2026-11-11 §4.1).
+pub const RECOVERY_SIGNER: Uuid = Uuid::nil();
+
 const SIGNATURE_LEN: usize = 64;
 /// version ‖ vault_id ‖ seq ‖ prev_hash ‖ time ‖ signer ‖ kind ‖ body_len.
 const HEADER_LEN: usize = 1 + 16 + 8 + 32 + 8 + 16 + 1 + 4;
@@ -25,6 +28,9 @@ const KIND_RULE_ADD: u8 = 6;
 const KIND_RULE_REMOVE: u8 = 7;
 const KIND_ADD_VIA: u8 = 8;
 const KIND_CHANGE_VIA: u8 = 9;
+const KIND_RECOVERY_ON: u8 = 10;
+const KIND_RECOVERY_OFF: u8 = 11;
+const KIND_RECOVER: u8 = 12;
 
 const SCOPE_ALL: u8 = 0;
 const SCOPE_NONE: u8 = 1;
@@ -110,11 +116,26 @@ pub enum EntryBody {
         /// The rule's id.
         rule_id: Uuid,
     },
+    /// Kind 10: turns admin recovery on, or replaces the recovery key while on.
+    RecoveryOn {
+        /// The recovery key's public keys.
+        keys: PublicKeys,
+    },
+    /// Kind 11: turns admin recovery off.
+    RecoveryOff,
+    /// Kind 12: gives an existing member new keys (same role and scope). Signed by a
+    /// Manager, or by the recovery signer while recovery is on.
+    Recover {
+        /// The member who gets new keys.
+        user: Uuid,
+        /// Their new public keys.
+        keys: PublicKeys,
+    },
 }
 
 impl EntryBody {
     /// A short lowercase name: "genesis", "add", "change", "remove", "rotate",
-    /// "rule_add" or "rule_remove".
+    /// "rule_add", "rule_remove", "recovery_on", "recovery_off" or "recover".
     pub fn kind_name(&self) -> &'static str {
         match self {
             EntryBody::Genesis { .. } => "genesis",
@@ -124,6 +145,9 @@ impl EntryBody {
             EntryBody::Rotate { .. } => "rotate",
             EntryBody::RuleAdd { .. } => "rule_add",
             EntryBody::RuleRemove { .. } => "rule_remove",
+            EntryBody::RecoveryOn { .. } => "recovery_on",
+            EntryBody::RecoveryOff => "recovery_off",
+            EntryBody::Recover { .. } => "recover",
         }
     }
 
@@ -138,6 +162,9 @@ impl EntryBody {
             EntryBody::Rotate { .. } => KIND_ROTATE,
             EntryBody::RuleAdd { .. } => KIND_RULE_ADD,
             EntryBody::RuleRemove { .. } => KIND_RULE_REMOVE,
+            EntryBody::RecoveryOn { .. } => KIND_RECOVERY_ON,
+            EntryBody::RecoveryOff => KIND_RECOVERY_OFF,
+            EntryBody::Recover { .. } => KIND_RECOVER,
         }
     }
 
@@ -168,9 +195,12 @@ impl EntryBody {
                     .iter()
                     .try_for_each(|m| check_sorted_commits(&m.ck_commits))
             }
-            EntryBody::Genesis { .. } | EntryBody::Remove { .. } | EntryBody::RuleRemove { .. } => {
-                Ok(())
-            }
+            EntryBody::Genesis { .. }
+            | EntryBody::Remove { .. }
+            | EntryBody::RuleRemove { .. }
+            | EntryBody::RecoveryOn { .. }
+            | EntryBody::RecoveryOff
+            | EntryBody::Recover { .. } => Ok(()),
         }
     }
 
@@ -229,6 +259,12 @@ impl EntryBody {
             }
             EntryBody::RuleRemove { rule_id } => w.extend_from_slice(rule_id.as_bytes()),
             EntryBody::Remove { user } => w.extend_from_slice(user.as_bytes()),
+            EntryBody::RecoveryOn { keys } => put_keys(&mut w, keys),
+            EntryBody::RecoveryOff => {}
+            EntryBody::Recover { user, keys } => {
+                w.extend_from_slice(user.as_bytes());
+                put_keys(&mut w, keys);
+            }
             EntryBody::Rotate {
                 key_id,
                 vk_commit,
@@ -302,6 +338,12 @@ impl EntryBody {
                 },
             },
             KIND_RULE_REMOVE => EntryBody::RuleRemove { rule_id: r.uuid()? },
+            KIND_RECOVERY_ON => EntryBody::RecoveryOn { keys: r.keys()? },
+            KIND_RECOVERY_OFF => EntryBody::RecoveryOff,
+            KIND_RECOVER => EntryBody::Recover {
+                user: r.uuid()?,
+                keys: r.keys()?,
+            },
             KIND_ROTATE => {
                 let key_id = r.u32()?;
                 let vk_commit = r.array()?;

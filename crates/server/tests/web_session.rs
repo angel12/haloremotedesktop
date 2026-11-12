@@ -433,9 +433,13 @@ async fn reset_admin_link_replaces_password_and_totp() {
     let mut old_session = Browser::new(&server);
     old_session.sign_in(&server, &root).await;
 
-    let link = admin::reset_admin_link(&server.state, "root")
-        .await
-        .unwrap();
+    let link = admin::reset_admin_link(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        "root",
+    )
+    .await
+    .unwrap();
     let mut browser = Browser::new(&server);
     let page = browser.get(&path_of(&link.url)).await;
     page.assert_status(200)
@@ -550,7 +554,7 @@ async fn static_assets_and_page_headers() {
         .to_str()
         .unwrap()
         .contains("img-src 'self';"));
-    assert_eq!(page.headers["halo-api"], "3.0");
+    assert_eq!(page.headers["halo-api"], "4.0");
     assert!(field(&page.body, "csrf").is_some());
 
     browser

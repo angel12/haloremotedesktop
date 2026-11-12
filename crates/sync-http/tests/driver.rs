@@ -126,9 +126,13 @@ async fn a_revoked_device_stops_with_signed_out() {
     let sa = start(mac.clone(), &oa);
     sa.add_vault(vault, a.clone());
     eventually("ready", || sa.state() == SyncState::Synced).await;
-    halo_server::admin::revoke_device(&server.state, resp.device_id)
-        .await
-        .unwrap();
+    halo_server::admin::revoke_device(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        resp.device_id,
+    )
+    .await
+    .unwrap();
     eventually("signed out", || sa.state() == SyncState::SignedOut).await;
     assert_eq!(sa.halted(), Some(SyncState::SignedOut));
     assert!(mac.is_signed_out().await);
@@ -169,9 +173,13 @@ async fn a_deleted_vault_is_reported_gone_once() {
     let engine: Arc<dyn Engine> = Arc::new(FakeEngine::default());
     sa.add_vault(vault, engine);
     eventually("ready", || sa.state() == SyncState::Synced).await;
-    halo_server::admin::delete_vault(&server.state, vault)
-        .await
-        .unwrap();
+    halo_server::admin::delete_vault(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        vault,
+    )
+    .await
+    .unwrap();
     eventually("gone", || !oa.gone.lock().unwrap().is_empty()).await;
     sa.sync_now(Some(vault));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -192,7 +200,7 @@ async fn a_newer_server_pauses_with_update_required() {
                 let _ = s.read(&mut buf).await;
                 let _ = s
                     .write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nHalo-Api: 4.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        b"HTTP/1.1 400 Bad Request\r\nHalo-Api: 5.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await;
             });
@@ -208,7 +216,7 @@ async fn a_newer_server_pauses_with_update_required() {
     .await;
     assert!(matches!(
         s.halted(),
-        Some(SyncState::UpdateRequired { server }) if server.major == 4
+        Some(SyncState::UpdateRequired { server }) if server.major == 5
     ));
 }
 
@@ -239,6 +247,9 @@ async fn a_silent_stream_is_dropped_and_reopened() {
     });
     let api = ApiClient::new(ServerUrl::parse(&format!("http://{addr}")).unwrap());
     let resp = halo_server_api::SignInResponse {
+        keys_reset: false,
+        recovery_admin: false,
+        recovery_request: None,
         device_id: uuid::Uuid::new_v4(),
         user_id: uuid::Uuid::new_v4(),
         refresh: "r".into(),

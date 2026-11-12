@@ -153,9 +153,13 @@ async fn a_revoked_device_is_signed_out() {
     let ada = server.add_user("ada", "password-1").await;
     let resp = sign_in(&server, &ada).await;
     let session = Session::signed_in(client(&server), &resp, Arc::new(Sink::default()));
-    halo_server::admin::revoke_device(&server.state, resp.device_id)
-        .await
-        .unwrap();
+    halo_server::admin::revoke_device(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        resp.device_id,
+    )
+    .await
+    .unwrap();
     let err = session
         .call(|access| {
             let api = client(&server);
@@ -226,15 +230,15 @@ async fn fake_server(reply: &'static str) -> String {
 #[tokio::test]
 async fn a_newer_major_version_pauses() {
     let url = fake_server(
-        "HTTP/1.1 200 OK\r\nHalo-Api: 4.0\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"vaults\": []}\n",
+        "HTTP/1.1 200 OK\r\nHalo-Api: 5.0\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"vaults\": []}\n",
     )
     .await;
     let api = ApiClient::new(ServerUrl::parse(&url).unwrap());
     let err = api.vaults("t").await.unwrap_err();
-    assert!(matches!(err, ClientError::UpdateRequired(v) if v.major == 4));
+    assert!(matches!(err, ClientError::UpdateRequired(v) if v.major == 5));
     // A newer minor is fine.
     let url = fake_server(
-        "HTTP/1.1 200 OK\r\nHalo-Api: 3.9\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"vaults\": []}\n",
+        "HTTP/1.1 200 OK\r\nHalo-Api: 4.9\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"vaults\": []}\n",
     )
     .await;
     let api = ApiClient::new(ServerUrl::parse(&url).unwrap());

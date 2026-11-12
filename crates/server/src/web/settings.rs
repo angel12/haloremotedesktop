@@ -1,5 +1,6 @@
 //! Server settings: Sessions (re-check interval, idle limit, passphrase
-//! interval) and Backups (the last one, and "Back up now").
+//! interval), Audit (how long events are kept) and Backups (the last one,
+//! and "Back up now").
 
 use askama::Template;
 use axum::extract::State;
@@ -13,6 +14,7 @@ use super::format::{size, when};
 use super::session::{AdminAuth, AdminPost, NoFields};
 use super::{error_text, redirect_with, render, Flashes, Nav};
 use crate::admin;
+use crate::api::extract::ClientIp;
 use crate::backup::BackupInfo;
 use crate::store::ServerSettings;
 use crate::AppState;
@@ -48,6 +50,8 @@ pub(crate) struct SettingsPage {
     /// Empty for off.
     pub passphrase_every_days: String,
     pub directory_sync_minutes: String,
+    /// Empty for Forever.
+    pub audit_retention_days: String,
     pub backup: Option<BackupView>,
     /// `03`.
     pub backup_hour: String,
@@ -138,6 +142,33 @@ impl SessionsForm {
             idle_limit_days: days(&self.idle_limit_days, "idle limit")?,
             passphrase_every_days: days(&self.passphrase_every_days, "passphrase interval")?,
             directory_sync_secs,
+            ..*current
+        })
+    }
+}
+
+/// The Audit form's field as typed.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuditForm {
+    #[serde(default)]
+    audit_retention_days: String,
+}
+
+impl AuditForm {
+    /// Empty is Forever; anything else must be a whole number of days (the
+    /// range is checked by `ServerSettings::validate`).
+    fn parse(&self, current: &ServerSettings) -> Result<ServerSettings, String> {
+        let text = self.audit_retention_days.trim();
+        let audit_retention_days = if text.is_empty() {
+            None
+        } else {
+            Some(text.parse().map_err(|_| {
+                "Keep events for must be a whole number of days, or empty for Forever.".to_string()
+            })?)
+        };
+        Ok(ServerSettings {
+            audit_retention_days,
+            ..*current
         })
     }
 }
@@ -159,6 +190,16 @@ pub async fn page(
             Err(err) => return super::service_error_page(&err),
         },
     };
+    let audit_retention_days = match flash.field("audit_retention_days") {
+        Some(typed) => typed.to_string(),
+        None => match admin::get_settings(&state).await {
+            Ok(settings) => settings
+                .audit_retention_days
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+            Err(err) => return super::service_error_page(&err),
+        },
+    };
     let backup = match admin::last_backup(&state).await {
         Ok(backup) => backup.as_ref().map(BackupView::new),
         Err(err) => {
@@ -175,6 +216,7 @@ pub async fn page(
             idle_limit_days: form.idle_limit_days,
             passphrase_every_days: form.passphrase_every_days,
             directory_sync_minutes: form.directory_sync_minutes,
+            audit_retention_days,
             backup,
             backup_hour: format!("{:02}", config.backup_hour),
             backup_keep: config.backup_keep,
@@ -188,11 +230,12 @@ pub async fn page(
 pub async fn save_sessions(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<SessionsForm>,
 ) -> Response {
     let saved = match admin::get_settings(&state).await {
         Ok(current) => match form.parse(&current) {
-            Ok(settings) => admin::set_settings(&state, settings)
+            Ok(settings) => admin::set_settings(&state, &auth.actor(ip), settings)
                 .await
                 .map_err(|err| error_text(&err)),
             Err(error) => Err(error),
@@ -213,13 +256,46 @@ pub async fn save_sessions(
     redirect_with(&state, &flashes, &auth, SETTINGS, flash)
 }
 
+/// `POST /admin/settings/audit`: validates and saves how long audit events
+/// are kept, then back to the settings page; a rejected value comes back as
+/// typed.
+pub async fn save_audit(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, form }: AdminPost<AuditForm>,
+) -> Response {
+    let saved = match admin::get_settings(&state).await {
+        Ok(current) => match form.parse(&current) {
+            Ok(settings) => admin::set_settings(&state, &auth.actor(ip), settings)
+                .await
+                .map_err(|err| error_text(&err)),
+            Err(error) => Err(error),
+        },
+        Err(err) => Err(error_text(&err)),
+    };
+    let flash = match saved {
+        Ok(()) => {
+            tracing::info!(admin = %auth.user.username, "audit retention changed");
+            Flash::notice("Saved.")
+        }
+        Err(error) => Flash {
+            error: Some(error),
+            form: vec![("audit_retention_days".into(), form.audit_retention_days)],
+            ..Flash::default()
+        },
+    };
+    redirect_with(&state, &flashes, &auth, SETTINGS, flash)
+}
+
 /// `POST /admin/settings/backup`: "Back up now", then back to the settings page.
 pub async fn backup_now(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
-    let flash = match admin::backup_now(&state).await {
+    let flash = match admin::backup_now(&state, &auth.actor(ip)).await {
         Ok(info) => Flash::notice(format!("Backed up {}.", size(info.size))),
         Err(err) => Flash::error(error_text(&err)),
     };

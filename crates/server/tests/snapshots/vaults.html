@@ -17,6 +17,7 @@
 <a href="/admin/vaults" class="active">Vaults</a>
 <a href="/admin/rules">Group rules</a>
 <a href="/admin/ldap">Directory</a>
+<a href="/admin/audit">Audit</a>
 <a href="/admin/settings">Server settings</a>
 </nav>
 <span class="muted">root</span>
@@ -34,7 +35,7 @@
 <section>
 
 <table>
-<thead><tr><th>Owner</th><th>Id</th><th>Members</th><th>Records</th><th>Size</th><th>Last change</th><th>Delete</th></tr></thead>
+<thead><tr><th>Owner</th><th>Id</th><th>Members</th><th>Records</th><th>Size</th><th>Last change</th><th>Recoverable</th><th>Delete</th></tr></thead>
 <tbody>
 
 <tr id="vault-00000006-0000-4000-8000-000000000006">
@@ -44,6 +45,7 @@
 <td>42</td>
 <td>18.3 KiB</td>
 <td>2023-11-15 09:30 UTC</td>
+<td>On</td>
 <td class="actions">
 <form method="post" action="/admin/vaults/00000006-0000-4000-8000-000000000006/delete">
 <input type="hidden" name="csrf" value="csrf-token-for-snapshots">
@@ -60,10 +62,28 @@
 <td>0</td>
 <td>0 B</td>
 <td>never</td>
+<td>Not set</td>
 <td class="actions">
 <form method="post" action="/admin/vaults/00000007-0000-4000-8000-000000000007/delete">
 <input type="hidden" name="csrf" value="csrf-token-for-snapshots">
 <input class="short" type="text" name="confirm" placeholder="00000007" aria-label="Type 00000007 to delete" autocomplete="off" required>
+<button class="small danger" type="submit">Delete</button>
+</form>
+</td>
+</tr>
+
+<tr id="vault-00000008-0000-4000-8000-000000000008">
+<td>bob</td>
+<td><a href="/admin/vaults/00000008-0000-4000-8000-000000000008"><code>00000008</code></a></td>
+<td>2</td>
+<td>5</td>
+<td>2.0 KiB</td>
+<td>2023-11-15 10:00 UTC</td>
+<td>Off</td>
+<td class="actions">
+<form method="post" action="/admin/vaults/00000008-0000-4000-8000-000000000008/delete">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<input class="short" type="text" name="confirm" placeholder="00000008" aria-label="Type 00000008 to delete" autocomplete="off" required>
 <button class="small danger" type="submit">Delete</button>
 </form>
 </td>

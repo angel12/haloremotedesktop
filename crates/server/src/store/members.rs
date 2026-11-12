@@ -148,6 +148,38 @@ pub fn update_grant(
     Ok(true)
 }
 
+/// A recovered member's keys (a `recover`): `grant`'s vault key, key ids,
+/// CAK and credential keys replace theirs, which were sealed to the lost key
+/// pair. Role, scope, `via_rules` and `created_at` stay as they are. Returns
+/// false if the member has no live grant.
+pub fn replace_grant_keys(
+    conn: &Connection,
+    vault_id: Uuid,
+    grant: &NewGrant,
+) -> Result<bool, StoreError> {
+    let changed = conn.execute(
+        "UPDATE grants SET wrapped_vk = ?3, key_id = ?4, cak_key_id = ?5, wrapped_cak = ?6
+         WHERE vault_id = ?1 AND user_id = ?2 AND admin_removed_at IS NULL",
+        params![
+            vault_id,
+            grant.user_id,
+            grant.wrapped_vk,
+            grant.key_id,
+            grant.cak_key_id,
+            grant.keys.wrapped_cak
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "DELETE FROM grant_cks WHERE vault_id = ?1 AND user_id = ?2",
+        params![vault_id, grant.user_id],
+    )?;
+    put_cks(conn, vault_id, grant.user_id, &grant.keys.wrapped_cks)?;
+    Ok(true)
+}
+
 /// Records the rules named by the member's latest `add` or `change` (empty:
 /// manual). `grants.via_rules` is the mirror of the replayed log's
 /// "rule-managed" state, kept in step where the entry is appended:

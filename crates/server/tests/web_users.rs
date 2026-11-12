@@ -235,9 +235,14 @@ async fn bad_input_is_shown_on_the_page() {
 async fn user_actions_need_a_session_and_the_csrf_token() {
     let server = TestServer::start().await;
     let (_, mut browser, csrf) = signed_in_admin(&server).await;
-    let (ada, _) = admin::create_user(&server.state, "ada", false)
-        .await
-        .unwrap();
+    let (ada, _) = admin::create_user(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        "ada",
+        false,
+    )
+    .await
+    .unwrap();
     let path = format!("/admin/users/{}/make-admin", ada.id);
     let paths = [
         "/admin/users".to_string(),
@@ -335,25 +340,57 @@ async fn reissuing_the_last_enabled_admins_invite_is_refused() {
     let server = TestServer::start().await;
     let root = server.add_admin("root", "password-1").await;
     assert!(matches!(
-        admin::reissue_invite(&server.state, root.id).await,
+        admin::reissue_invite(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            root.id
+        )
+        .await,
         Err(admin::AdminError::LastAdmin)
     ));
     // A disabled second admin doesn't count.
     let ada = server.add_admin("ada", "password-2").await;
-    admin::set_disabled(&server.state, ada.id, true)
-        .await
-        .unwrap();
+    admin::set_disabled(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        true,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
-        admin::reissue_invite(&server.state, root.id).await,
+        admin::reissue_invite(
+            &server.state,
+            &halo_server::audit::AuditActor::system(),
+            root.id
+        )
+        .await,
         Err(admin::AdminError::LastAdmin)
     ));
-    admin::set_disabled(&server.state, ada.id, false)
-        .await
-        .unwrap();
-    admin::reissue_invite(&server.state, root.id).await.unwrap();
+    admin::set_disabled(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        ada.id,
+        false,
+    )
+    .await
+    .unwrap();
+    admin::reissue_invite(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        root.id,
+    )
+    .await
+    .unwrap();
     // ada, now the only admin with a password, can still re-issue others'.
     let bob = server.add_user("bob", "password-3").await;
-    admin::reissue_invite(&server.state, bob.id).await.unwrap();
+    admin::reissue_invite(
+        &server.state,
+        &halo_server::audit::AuditActor::system(),
+        bob.id,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

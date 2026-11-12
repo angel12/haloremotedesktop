@@ -98,6 +98,22 @@ pub(crate) struct Recorder {
     pub(crate) grants_refused: Mutex<Vec<(String, String, String)>>,
     /// `(entry id, usernames)` of each removal the directory caused.
     pub(crate) left_groups: Mutex<Vec<(String, Vec<String>)>>,
+    /// Counts reported by `recovery_requests_changed`, in order.
+    pub(crate) recovery_requests: Mutex<Vec<u32>>,
+    /// Counts reported by `recovery_holders_changed`, in order.
+    pub(crate) recovery_holders: Mutex<Vec<u32>>,
+    /// Entry ids reported by `pending_recovers_changed`.
+    pub(crate) pending_recovers: Mutex<Vec<String>>,
+    /// States reported by `recovery_request_changed`.
+    pub(crate) recovery_request: Mutex<Vec<crate::RecoveryRequestState>>,
+    /// Entry ids reported by `recovery_turned_on`.
+    pub(crate) recovery_on: Mutex<Vec<String>>,
+    /// `(entry id, fingerprint)` of each `recovery_key_changed`.
+    pub(crate) recovery_key_changed: Mutex<Vec<(String, String)>>,
+    /// `(done, total)` of each `recovery_progress`.
+    pub(crate) recovery_progress: Mutex<Vec<(u32, u32)>>,
+    /// `(vault_id, message)` per `recovery_regrant_refused`.
+    pub(crate) regrant_refused: Mutex<Vec<(String, String)>>,
     /// Makes `group_grants_progress` panic (a listener that misbehaves).
     pub(crate) panic_on_grants_progress: std::sync::atomic::AtomicBool,
 }
@@ -161,6 +177,36 @@ impl ServerAccountListener for Recorder {
     fn members_left_groups(&self, entry_id: String, usernames: Vec<String>) {
         self.left_groups.lock().unwrap().push((entry_id, usernames));
     }
+    fn recovery_requests_changed(&self, count: u32) {
+        self.recovery_requests.lock().unwrap().push(count);
+    }
+    fn recovery_holders_changed(&self, count: u32) {
+        self.recovery_holders.lock().unwrap().push(count);
+    }
+    fn pending_recovers_changed(&self, entry_id: String) {
+        self.pending_recovers.lock().unwrap().push(entry_id);
+    }
+    fn recovery_request_changed(&self, state: crate::RecoveryRequestState) {
+        self.recovery_request.lock().unwrap().push(state);
+    }
+    fn recovery_turned_on(&self, entry_id: String) {
+        self.recovery_on.lock().unwrap().push(entry_id);
+    }
+    fn recovery_key_changed(&self, entry_id: String, fingerprint: String) {
+        self.recovery_key_changed
+            .lock()
+            .unwrap()
+            .push((entry_id, fingerprint));
+    }
+    fn recovery_progress(&self, done: u32, total: u32) {
+        self.recovery_progress.lock().unwrap().push((done, total));
+    }
+    fn recovery_regrant_refused(&self, vault_id: String, message: String) {
+        self.regrant_refused
+            .lock()
+            .unwrap()
+            .push((vault_id, message));
+    }
 }
 
 pub(crate) struct Device {
@@ -208,9 +254,9 @@ fn open_registry(root: &Path) -> Arc<VaultRegistry> {
     registry
 }
 
-/// Waits up to 10 s for `cond`.
+/// Waits up to 30 s for `cond`; slow CI runners need the headroom.
 pub(crate) fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));

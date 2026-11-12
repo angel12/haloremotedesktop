@@ -1,0 +1,59 @@
+{% extends "admin.html" %}
+{% block title %}Audit{% endblock %}
+{% block content %}
+<h1>Audit</h1>
+<section>
+<form method="get" action="/admin/audit">
+<label for="from">From (UTC date)</label>
+<input class="short" id="from" name="from" type="date" value="{{ from }}">
+<label for="to">To (UTC date, inclusive)</label>
+<input class="short" id="to" name="to" type="date" value="{{ to }}">
+<label for="event">Event</label>
+<select id="event" name="event">
+<option value="">All events</option>
+{% for group in groups %}
+<option value="{{ group.value }}"{% if group.selected %} selected{% endif %}>{{ group.value }}*</option>
+{% endfor %}
+</select>
+<label for="user">User id (actor or target)</label>
+<input id="user" name="user" type="text" value="{{ user }}">
+<label for="vault">Vault id</label>
+<input id="vault" name="vault" type="text" value="{{ vault }}">
+<button type="submit">Filter</button>
+</form>
+</section>
+<section>
+<div class="actions">
+<form method="post" action="/admin/audit/verify"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="secondary" type="submit">Verify chain</button></form>
+<a href="/admin/audit/export.csv{{ export_query }}">Download CSV</a>
+<a href="/admin/audit/export.jsonl{{ export_query }}">Download JSON Lines</a>
+</div>
+</section>
+<section>
+{% if rows.is_empty() %}
+<p class="muted">No events match.</p>
+{% else %}
+<table>
+<thead><tr><th>Time (UTC)</th><th>Event</th><th>Actor</th><th>Target</th><th>Vault</th><th>IP</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td>{{ row.time }}</td>
+<td><details><summary>{{ row.event }}</summary>
+<pre>{{ row.details }}</pre>
+<p class="muted">seq {{ row.seq }}<br>hash <code>{{ row.hash }}</code></p>
+</details></td>
+<td>{{ row.actor }}</td>
+<td>{{ row.target }}</td>
+<td>{% if !row.vault.is_empty() %}<code>{{ row.vault }}</code>{% endif %}</td>
+<td>{{ row.ip }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% if let Some(older) = older %}
+<p><a href="/admin/audit{{ older }}">Older</a></p>
+{% endif %}
+{% endif %}
+</section>
+{% endblock %}

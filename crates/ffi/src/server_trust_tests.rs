@@ -566,7 +566,13 @@ fn the_trust_cache_never_moves_back() {
     let first = signed_add(&me, ada, &old.log, vault, 11);
     let appended = first.clone();
     tamper(&t.h, move |conn| {
-        halo_server::store::append_log(conn, vault, &[appended], 1_700_000_100)?;
+        halo_server::store::append_log(
+            conn,
+            vault,
+            &[appended],
+            &halo_server::audit::AuditActor::system(),
+            1_700_000_100,
+        )?;
         Ok(())
     });
     t.a.unlock_vault(entry.id.clone()).unwrap();
@@ -764,7 +770,13 @@ fn a_longer_log_extends_the_cache_and_a_shorter_or_forked_one_is_refused() {
     let first = signed_add(&me, ada, &genesis, vault, 11);
     let appended = first.clone();
     tamper(&t.h, move |conn| {
-        halo_server::store::append_log(conn, vault, &[appended], 1_700_000_100)?;
+        halo_server::store::append_log(
+            conn,
+            vault,
+            &[appended],
+            &halo_server::audit::AuditActor::system(),
+            1_700_000_100,
+        )?;
         Ok(())
     });
     t.a.unlock_vault(entry.id.clone()).unwrap();
@@ -808,7 +820,13 @@ fn a_longer_log_extends_the_cache_and_a_shorter_or_forked_one_is_refused() {
     // Entry 1 comes back as a different entry: a fork.
     let forked = signed_add(&me, ada, &genesis, vault, 12);
     tamper(&t.h, move |conn| {
-        halo_server::store::append_log(conn, vault, &[forked], 1_700_000_100)?;
+        halo_server::store::append_log(
+            conn,
+            vault,
+            &[forked],
+            &halo_server::audit::AuditActor::system(),
+            1_700_000_100,
+        )?;
         Ok(())
     });
     assert_eq!(

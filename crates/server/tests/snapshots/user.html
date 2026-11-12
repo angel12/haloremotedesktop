@@ -17,6 +17,7 @@
 <a href="/admin/vaults">Vaults</a>
 <a href="/admin/rules">Group rules</a>
 <a href="/admin/ldap">Directory</a>
+<a href="/admin/audit">Audit</a>
 <a href="/admin/settings">Server settings</a>
 </nav>
 <span class="muted">root</span>
@@ -30,7 +31,7 @@
 
 
 <h1>bob</h1>
-<p class="muted"><a href="/admin/users">All users</a></p>
+<p class="muted"><a href="/admin/users">All users</a> · <a href="/admin/audit?user=00000002-0000-4000-8000-000000000002">Activity</a></p>
 <section>
 <dl>
 <dt>Source</dt>
@@ -63,11 +64,27 @@
 
 </section>
 
-<section>
+<section id="recovery">
+<h2>Recovery admin</h2>
+<p class="muted">Recovery admins hold the server&#39;s recovery key in their Halo app and approve recovery requests. See <a href="/admin/settings/recovery">Recovery</a>.</p>
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/make-recovery-admin" data-confirm="Make bob a Recovery admin? A Recovery admin shares the recovery key with them in their Halo app."><input type="hidden" name="csrf" value="csrf-token-for-snapshots"><button class="small secondary" type="submit">Make Recovery admin</button></form>
+
+</section>
+
+<section id="keys">
 <h2>Key fingerprint</h2>
 
 <p><code>12345 67890 01234 56789 00042 99999</code></p>
 <p class="muted">For reference. Compare fingerprints in Halo, not here.</p>
+
+<form method="post" action="/admin/users/00000002-0000-4000-8000-000000000002/reset-keys" data-confirm="Reset bob&#39;s keys? They are signed out everywhere and get new keys only through an approved recovery request.">
+<input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<label for="reset-username">For a lost or stolen device: type bob to confirm</label>
+<input id="reset-username" name="username" type="text" autocapitalize="none" autocomplete="off" required>
+<button class="small danger" type="submit">Reset keys…</button>
+</form>
+
 
 </section>
 

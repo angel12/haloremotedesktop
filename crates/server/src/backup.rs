@@ -12,6 +12,7 @@ use chrono::{Local, NaiveDateTime, TimeZone};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::{AppState, DataDir, Db, StoreError};
 
 const PREFIX: &str = "halo-";
@@ -139,7 +140,46 @@ pub fn restore(source: &Path, data: &DataDir) -> Result<String, StoreError> {
     std::fs::rename(&staged, &live)?;
     sidecars(&staged)?;
     drop(held);
+    // The restore is done: a failure to say so in the audit log is reported,
+    // not an error (the database is already the backup).
+    if let Err(e) = note_restored(&live, source) {
+        eprintln!("Restored, but could not record server.restored in the audit log: {e}");
+    }
     Ok(epoch)
+}
+
+/// Records the restore in the restored database at `live` (spec §6.2): a
+/// `server.restored` event (actor `cli`, `backup` = the backup's file name)
+/// if the database is at schema v7 or later. An older backup has no audit
+/// table yet (the server migrates it when it starts), so it gets the
+/// [`crate::db::RESTORED_MARKER`] setting instead, which [`Db::open`] turns
+/// into the event, and a line says so.
+fn note_restored(live: &Path, source: &Path) -> Result<(), StoreError> {
+    let backup = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut conn = crate::db::open_connection(live)?;
+    let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if version >= crate::db::AUDIT_SINCE {
+        let event = AuditEvent::new(AuditActor::cli(), audit::server::SERVER_RESTORED)
+            .detail("backup", backup);
+        crate::store::audit::append(&tx, &event, crate::Clock::now(&crate::SystemClock))?;
+        tx.commit()?;
+    } else {
+        tx.execute(
+            "INSERT INTO server_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![crate::db::RESTORED_MARKER, backup],
+        )?;
+        tx.commit()?;
+        println!(
+            "The backup is from an older schema (v{version}): server.restored will be recorded at the next start."
+        );
+    }
+    conn.close().map_err(|(_, e)| e)?;
+    Ok(())
 }
 
 /// Opens the live database (if there is one) and holds it exclusively: fails
@@ -315,33 +355,87 @@ fn until_next(hour: u8) -> Duration {
     (at - now).to_std().unwrap_or(Duration::from_secs(60))
 }
 
-/// Runs forever: every night at `backup_hour`, removes expired admin
-/// sessions and writes a backup, keeping `backup_keep`.
-pub async fn nightly(state: AppState) {
-    let (hour, keep) = (
-        state.config().backup_hour,
-        state.config().backup_keep as usize,
+/// Appends `backup.made` (actor `system`; `file` is the file's name, `bytes`
+/// its size) for a backup that was written, and wakes the audit tailer. The
+/// event is not in the backup itself: it was taken first.
+pub async fn record_backup(state: &AppState, info: &BackupInfo) -> Result<i64, StoreError> {
+    let file = info
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let event = AuditEvent::new(AuditActor::system(), audit::server::BACKUP_MADE)
+        .detail("file", file)
+        .detail("bytes", info.size);
+    audit::record(state, event).await
+}
+
+/// Deletes audit events older than the retention setting (spec §6.5) and
+/// returns how many went. Forever (the setting is `None`) deletes nothing.
+/// [`crate::store::audit::prune`] runs its own transactions and appends
+/// `audit.pruned`, so the audit tailer is woken when anything was written.
+pub async fn prune_audit(state: &AppState) -> Result<u64, StoreError> {
+    let now = state.now();
+    let deleted = state
+        .db()
+        .run(move |conn| -> Result<u64, StoreError> {
+            let Some(days) = crate::store::get_settings(conn)?.audit_retention_days else {
+                return Ok(0);
+            };
+            crate::store::audit::prune(conn, now - i64::from(days) * 86_400, now)
+        })
+        .await?;
+    // `prune` writes its checkpoint only when it deletes, but a resumed cut
+    // can write nothing: waking the tailer is cheap either way.
+    state.audit_written();
+    Ok(deleted)
+}
+
+/// One night's work: removes expired admin sessions, marks overdue recovery
+/// requests expired, and writes a backup into `<data>/backups`, keeping
+/// `backup_keep`, records `backup.made`, then prunes old audit events.
+/// Failures are logged, not returned.
+pub async fn nightly_run(state: &AppState) {
+    let keep = state.config().backup_keep as usize;
+    match crate::web::session::sweep_expired_sessions(state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(sessions = n, "expired admin sessions removed"),
+        Err(e) => tracing::error!("removing expired admin sessions failed: {e}"),
+    }
+    match crate::recovery::sweep_and_announce(state, state.now()).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(requests = n, "overdue recovery requests expired"),
+        Err(e) => tracing::error!("expiring recovery requests failed: {e}"),
+    }
+    let (db, dir, now) = (
+        state.db().clone(),
+        state.data_dir().backups_dir(),
+        state.now(),
     );
+    let result = tokio::task::spawn_blocking(move || backup_into(&db, &dir, now, keep)).await;
+    match result {
+        Ok(Ok(info)) => {
+            tracing::info!(path = %info.path.display(), size = info.size, "nightly backup written");
+            if let Err(e) = record_backup(state, &info).await {
+                tracing::error!("recording the nightly backup failed: {e}");
+            }
+        }
+        Ok(Err(e)) => tracing::error!("nightly backup failed: {e}"),
+        Err(e) => tracing::error!("nightly backup task failed: {e}"),
+    }
+    match prune_audit(state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(events = n, "old audit events deleted"),
+        Err(e) => tracing::error!("pruning the audit log failed: {e}"),
+    }
+}
+
+/// Runs forever: every night at `backup_hour`, [`nightly_run`].
+pub async fn nightly(state: AppState) {
+    let hour = state.config().backup_hour;
     loop {
         tokio::time::sleep(until_next(hour)).await;
-        match crate::web::session::sweep_expired_sessions(&state).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(sessions = n, "expired admin sessions removed"),
-            Err(e) => tracing::error!("removing expired admin sessions failed: {e}"),
-        }
-        let (db, dir, now) = (
-            state.db().clone(),
-            state.data_dir().backups_dir(),
-            state.now(),
-        );
-        let result = tokio::task::spawn_blocking(move || backup_into(&db, &dir, now, keep)).await;
-        match result {
-            Ok(Ok(info)) => {
-                tracing::info!(path = %info.path.display(), size = info.size, "nightly backup written")
-            }
-            Ok(Err(e)) => tracing::error!("nightly backup failed: {e}"),
-            Err(e) => tracing::error!("nightly backup task failed: {e}"),
-        }
+        nightly_run(&state).await;
     }
 }
 

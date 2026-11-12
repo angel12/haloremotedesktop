@@ -255,7 +255,9 @@ pub fn revoke_other_devices(
     revoke_devices_except(conn, user_id, Some(keep), now)
 }
 
-fn revoke_devices_except(
+/// Revokes all of a user's live devices but `keep`, if given; returns the
+/// ones revoked.
+pub fn revoke_devices_except(
     conn: &Connection,
     user_id: Uuid,
     keep: Option<Uuid>,

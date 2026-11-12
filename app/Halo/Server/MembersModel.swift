@@ -30,6 +30,8 @@ enum MemberPresentation {
         case new
         case keyChanged
         case removalPending
+        /// The pin moved to keys an admin-approved reset gave the person, not compared since.
+        case keysReset(Date)
 
         var title: String {
             switch self {
@@ -37,10 +39,11 @@ enum MemberPresentation {
             case .new: "New"
             case .keyChanged: "Key changed"
             case .removalPending: "Removal pending"
+            case .keysReset(let date): "Keys reset \(date.formatted(date: .abbreviated, time: .omitted))"
             }
         }
 
-        /// Only a changed key is shown in red.
+        /// Only a changed key is shown in red (a reset key is new, with its own caption).
         var isWarning: Bool { self == .keyChanged }
     }
 
@@ -55,6 +58,7 @@ enum MemberPresentation {
         case .verified: .verified
         case .new: .new
         case .keyChanged: .keyChanged
+        case .keysReset(let at): .keysReset(Date(timeIntervalSince1970: TimeInterval(at)))
         }
     }
 

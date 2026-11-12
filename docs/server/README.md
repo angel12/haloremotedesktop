@@ -114,6 +114,10 @@ The nightly backup runs at `backup_hour` in the container's local time, which is
   docker compose exec halo halo-server backup /data/backups/manual.db
   ```
 
+Backups include the audit log and the recovery tables (the recovery key, Recovery admins' sealed
+copies of the seed, recovery requests, escrow and pending recovers), so a restore brings them back
+too.
+
 **Keep backups private.** They contain users' password hashes and authenticator (TOTP) secrets as
 well as the encrypted vaults. **They also contain the directory service account's bind password**
 unless you supply it with `HALO_LDAP_BIND_PASSWORD`, in which case it is not in the database or its
@@ -145,6 +149,88 @@ on one Docker host but not over every network file system. Still, always stop th
 first, as above: the checks are a safety net, not the procedure. To restore a backup kept outside the volume, mount it into the container for the run, e.g.
 `docker compose run --rm -v "$PWD/halo-20261108-030000.db:/restore.db:ro" halo restore /restore.db`;
 the file must be readable by uid 10001.
+
+## The audit log
+
+The server records who did what: sign-ins (and failed ones), device sign-outs, admin actions on
+users, vaults and settings, membership and role changes, rotations, recovery, directory sync, and
+backups. Each event is written in the same database transaction as the change it describes. It
+never holds a password, a code, a key or a vault's contents.
+
+- **Audit page** (`/admin/audit`): newest first, with filters for time, event, user and vault; a row
+  expands to its details. **Download CSV** and **Download JSON Lines** export the current filters
+  (each export is itself an event).
+- **Verify chain** on that page, or `halo-server audit verify` on the command line (the server may be
+  running or not), recomputes every event's hash. It prints `audit log intact: <n> events` or `audit log empty` and exits 0, or
+  `audit log broken at event <seq>` and exits 1:
+
+  ```sh
+  docker compose exec halo halo-server audit verify
+  ```
+
+- **Retention:** **Server settings → Audit → Keep events for** (365 days by default; 30 days to
+  Forever). The nightly job deletes older events and records the cut as `audit.pruned`, so the
+  chain still verifies from the remaining events.
+- Users see their own recent activity in the app (Account Activity).
+
+### Collecting the audit log outside the database
+
+Every committed event is also written to the server's standard output as one JSON line, whatever
+the log level:
+
+```
+{"halo_audit":{"seq":1234,"time":1789000000,"event":"signin.ok", ... "hash":"…"}}
+```
+
+Collect these lines with Docker's log driver, for example `json-file` with rotation you size
+yourself, or `syslog`, `fluentd`, `gelf` or `journald` to ship them off the host. Filter on the
+`halo_audit` key. A crash between a commit and its line can lose that line: on start the writer begins at the
+newest row (only this boot's migration or restore events are echoed), so a lost line is not
+reprinted. The table (Verify chain, `audit verify`, the exports) is the complete record; the stdout
+copy is the independent check on it.
+
+### What the audit log can and cannot prove
+
+- The chain is **unkeyed** (SHA-256 only). Someone who can write to the database can alter events
+  and recompute the chain, and `audit verify` will pass. The stdout copy, kept somewhere that person
+  cannot reach, is the check.
+- Cutting off the **newest** rows is invisible to `audit verify` and shows only against the stdout
+  copy. Deleting older rows, or changing any row, breaks the chain.
+- **A restore leaves a gap.** Restoring a backup removes the events after the backup; the server
+  records `server.restored` in the restored database, and the stdout copy still has the lost events.
+  Keep the stdout copy at least as long as your backups.
+- Event times come from the server's clock.
+
+## Recovery
+
+Recovery lets an organisation get a person's or a vault's data back when keys are lost. It is off
+until you set it up, and what an admin can do is limited by design.
+
+- **Recovery admins** are people (admins who have signed in to the app at least once, so they have a
+  key pair) who hold the recovery key. Make one with **Users → Make Recovery admin**; you may make
+  yourself one. Having at least two is advisable: the app warns when only one is left.
+- **Setting up:** the first Recovery admin opens the app, which creates the recovery key and shows
+  the **break-glass code** (11 groups of 5 characters). The server stores only the public half. Every
+  later Recovery admin is shown as "waiting" until an existing one confirms them in the app, which
+  seals the recovery seed to them.
+- **The break-glass code** is the whole recovery key. Print it and keep it where a second person
+  can reach it if the Recovery admins can't, for example in a safe. Anyone holding it, together with
+  a signed-in device, can recover vaults, and using it is recorded as `recovery.break_glass_used`.
+  It is never sent to the server.
+- **Replacing the key:** after you remove a Recovery admin (or the code may have leaked), a Recovery
+  admin chooses **Replace the recovery key** in the app. Vaults that use the old key are moved to
+  the new one as their Managers or holders next sign in; remaining holders must confirm again.
+  Removing a holder only prompts you to consider replacing: the removed person's old copy of the
+  seed still opens whatever was escrowed to the old key.
+- **Reset keys** (Users → Reset keys…, type the username): for a stolen device or an account with
+  lost keys. It signs the person's devices out, denies their open recovery requests, marks their
+  keys replaced, and lets them recover their access with a recovery request from a new device.
+  Approval is refused for a signed-out device or a disabled user.
+- **What admins can do:** make or remove Recovery admins, reset a user's keys, deny a request, and
+  (only while the server has no recovery key) approve one. **What they cannot do:** read a vault,
+  open the recovery seed, or recover a vault without a holder or the break-glass code. A holder
+  cannot approve their own request. A recovery that no holder signed (approved by an admin) goes to
+  the vault's Managers.
 
 ## Lost admin access: `reset-admin`
 

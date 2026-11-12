@@ -14,6 +14,7 @@ use halo_server_ldap::{DirectoryError, DirectoryUser, LdapSettings};
 use rusqlite::{Connection, TransactionBehavior};
 use uuid::Uuid;
 
+use crate::audit::{self, AuditActor, AuditEvent};
 use crate::store::{self, CheckEffect, DirectoryCheck, FoundEntry};
 use crate::{AppState, StoreError};
 
@@ -61,11 +62,34 @@ fn entry_for(found: &DirectoryUser, settings: &LdapSettings) -> FoundEntry {
     }
 }
 
+/// The audit event for what a directory check did to the account's enabled
+/// state (spec §6.2), if anything: `user.disabled_by_directory`,
+/// `user.gone_from_directory` (disabled because the directory no longer has
+/// the user; `found` is false) or `user.enabled_by_directory`.
+pub fn directory_event(found: bool, effect: &CheckEffect) -> Option<&'static str> {
+    if effect.disabled_now {
+        Some(if found {
+            audit::directory::USER_DISABLED_BY_DIRECTORY
+        } else {
+            audit::directory::USER_GONE_FROM_DIRECTORY
+        })
+    } else if effect.enabled_now {
+        Some(audit::directory::USER_ENABLED_BY_DIRECTORY)
+    } else {
+        None
+    }
+}
+
 /// Applies the directory's answer for `user_id` (`None` = not found) in the
 /// caller's transaction: state, group cache, admin flag, and when the
 /// account was just disabled its devices are revoked and its admin sessions
-/// ended. Returns the effect; if `disabled_now` the caller must call
-/// `state.user_signed_out(user_id, SignOutReason::Disabled)` after commit.
+/// ended. Appends the [`directory_event`] (actor `directory`) in the same
+/// transaction, so callers (sign-in, refresh re-check, the sync) never write
+/// it themselves, and likewise `user.admin_from_directory` /
+/// `user.admin_lost_directory` when the directory moved the admin flag.
+/// Returns the effect; if `disabled_now` the caller must call
+/// `state.user_signed_out(user_id, SignOutReason::Disabled)` after commit,
+/// and `state.audit_written()` once it committed.
 pub fn apply_found(
     conn: &Connection,
     user_id: Uuid,
@@ -87,6 +111,26 @@ pub fn apply_found(
     if effect.disabled_now {
         store::revoke_user_devices(conn, user_id, now)?;
         store::delete_admin_sessions_for(conn, user_id)?;
+    }
+    if let Some(event) = directory_event(found.is_some(), &effect) {
+        let name = store::get_user(conn, user_id)?.map(|u| u.username);
+        let mut event = AuditEvent::new(AuditActor::directory(), event);
+        event = event.target("user", Some(user_id), name);
+        store::audit::append(conn, &event, now)?;
+    }
+    if effect.admin_changed {
+        // `admin_changed` is set only when the directory moved the flag, so
+        // the user's flag now says which way.
+        if let Some(user) = store::get_user(conn, user_id)? {
+            let name = if user.is_admin {
+                audit::directory::USER_ADMIN_FROM_DIRECTORY
+            } else {
+                audit::directory::USER_ADMIN_LOST_DIRECTORY
+            };
+            let event =
+                AuditEvent::new(AuditActor::directory(), name).target_user(user_id, user.username);
+            store::audit::append(conn, &event, now)?;
+        }
     }
     Ok(effect)
 }
@@ -132,6 +176,7 @@ pub async fn check_user(state: &AppState, user_id: Uuid) -> Result<CheckEffect, 
         .await?;
     let (effect, rules) = effect;
     rules.announce(state);
+    state.audit_written();
     if effect.disabled_now {
         state.user_signed_out(user_id, SignOutReason::Disabled);
     }

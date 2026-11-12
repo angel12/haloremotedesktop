@@ -7,6 +7,7 @@
 pub mod access;
 pub mod admin;
 pub mod api;
+pub mod audit;
 pub mod backup;
 pub mod cli;
 pub mod clock;
@@ -16,6 +17,7 @@ pub mod directory_check;
 pub mod directory_sync;
 mod error;
 pub mod hub;
+pub mod recovery;
 pub mod rules;
 pub mod serve;
 pub mod signin;

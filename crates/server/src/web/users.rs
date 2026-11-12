@@ -1,5 +1,7 @@
 //! Users: list, add (with an invite link), re-issue invite, disable and
-//! enable, make and remove admin, sign out all devices, delete.
+//! enable, make and remove admin, sign out all devices, delete; on the user
+//! page, Recovery admin, **Reset keys…** and an open recovery request's
+//! **Deny** (and **Approve** while the server has no recovery key).
 //!
 //! Every POST redirects (post/redirect/get) with a one-time flash: a notice,
 //! an error, or a new invite link, shown once by the next page.
@@ -18,6 +20,9 @@ use super::session::{AdminAuth, AdminPost, NoFields};
 use super::vaults::role_label;
 use super::{error_text, redirect_with, render, service_error_page, Flashes, Nav};
 use crate::admin::{self, AdminError, DirectoryCandidate, Link, UserSummary, VaultDisposition};
+use crate::api::extract::ClientIp;
+use crate::audit::AuditActor;
+use crate::store::recovery::HolderState;
 use crate::store::{DirectoryState, DisabledBy, User};
 use crate::AppState;
 use halo_server_api::AccountSource;
@@ -128,6 +133,20 @@ pub(crate) struct UserRow {
     pub devices: u32,
     pub vaults: u32,
     pub created: String,
+    /// "Recovery admin" or "Recovery admin (waiting)"; `None` when not one.
+    pub recovery_badge: Option<&'static str>,
+    /// An open recovery request: the "Recovery requested" badge.
+    pub recovery_requested: bool,
+    /// An admin reset the user's keys: the "Keys reset" badge.
+    pub keys_reset: bool,
+}
+
+/// The badge for a Recovery admin in this holder state.
+pub(crate) fn recovery_badge(state: Option<HolderState>) -> Option<&'static str> {
+    state.map(|state| match state {
+        HolderState::Confirmed => "Recovery admin",
+        HolderState::Waiting => "Recovery admin (waiting)",
+    })
 }
 
 impl UserRow {
@@ -160,6 +179,9 @@ impl UserRow {
             devices: summary.live_devices,
             vaults: summary.owned_vaults,
             created: when(user.created_at),
+            recovery_badge: recovery_badge(summary.recovery),
+            recovery_requested: summary.recovery_requested,
+            keys_reset: summary.keys_reset,
         }
     }
 }
@@ -260,24 +282,26 @@ pub struct AddUser {
 pub async fn add(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<AddUser>,
 ) -> Response {
     let is_admin = form.admin.is_some_and(|v| !v.is_empty());
-    let flash = match admin::create_user(&state, form.username.trim(), is_admin).await {
-        Ok((user, link)) => Flash {
-            link: Some(LinkView::new(
-                &format!("Added {}.", user.username),
-                &user.username,
-                &link,
-            )),
-            ..Flash::default()
-        },
-        Err(err) => Flash {
-            error: Some(error_text(&err)),
-            form: vec![("username".into(), form.username)],
-            ..Flash::default()
-        },
-    };
+    let flash =
+        match admin::create_user(&state, &auth.actor(ip), form.username.trim(), is_admin).await {
+            Ok((user, link)) => Flash {
+                link: Some(LinkView::new(
+                    &format!("Added {}.", user.username),
+                    &user.username,
+                    &link,
+                )),
+                ..Flash::default()
+            },
+            Err(err) => Flash {
+                error: Some(error_text(&err)),
+                form: vec![("username".into(), form.username)],
+                ..Flash::default()
+            },
+        };
     redirect_with(&state, &flashes, &auth, USERS, flash)
 }
 
@@ -293,9 +317,11 @@ pub struct AddDirectoryUser {
 pub async fn add_directory(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<AddDirectoryUser>,
 ) -> Response {
-    let flash = match admin::add_directory_user(&state, form.username.trim()).await {
+    let flash = match admin::add_directory_user(&state, &auth.actor(ip), form.username.trim()).await
+    {
         Ok(user) => Flash::notice(format!(
             "Added {}. They sign in with their directory password.",
             user.username
@@ -329,6 +355,7 @@ pub async fn reissue(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
     Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, .. }: AdminPost<NoFields>,
 ) -> Response {
     let result = async {
@@ -337,7 +364,7 @@ pub async fn reissue(
             return Ok(Flash::error(NOT_YOURSELF));
         }
         let name = summary(&state, id).await?.user.username;
-        let link = admin::reissue_invite(&state, id).await?;
+        let link = admin::reissue_invite(&state, &auth.actor(ip), id).await?;
         Ok(Flash {
             link: Some(LinkView::new(
                 &format!("New invite for {name}."),
@@ -362,9 +389,14 @@ enum Action {
     ResetTotp,
 }
 
-async fn act(state: &AppState, me: Uuid, id: &str, action: Action) -> Result<Flash, AdminError> {
+async fn act(
+    state: &AppState,
+    actor: &AuditActor,
+    id: &str,
+    action: Action,
+) -> Result<Flash, AdminError> {
     let id = user_id(id)?;
-    if id == me
+    if Some(id) == actor.id
         && matches!(
             action,
             Action::Disable | Action::RemoveAdmin | Action::ResetTotp
@@ -375,27 +407,27 @@ async fn act(state: &AppState, me: Uuid, id: &str, action: Action) -> Result<Fla
     let name = summary(state, id).await?.user.username;
     let text = match action {
         Action::Disable => {
-            admin::set_disabled(state, id, true).await?;
+            admin::set_disabled(state, actor, id, true).await?;
             format!("Disabled {name}.")
         }
         Action::Enable => {
-            admin::set_disabled(state, id, false).await?;
+            admin::set_disabled(state, actor, id, false).await?;
             format!("Enabled {name}.")
         }
         Action::MakeAdmin => {
-            admin::set_admin(state, id, true).await?;
+            admin::set_admin(state, actor, id, true).await?;
             format!("{name} is now an admin.")
         }
         Action::RemoveAdmin => {
-            admin::set_admin(state, id, false).await?;
+            admin::set_admin(state, actor, id, false).await?;
             format!("{name} is no longer an admin.")
         }
         Action::ResetTotp => {
-            admin::reset_totp(state, id).await?;
+            admin::reset_totp(state, actor, id).await?;
             format!("Reset {name}'s authenticator. They set up a new one at their next sign-in.")
         }
         Action::SignOut => {
-            let n = admin::sign_out_all(state, id).await?;
+            let n = admin::sign_out_all(state, actor, id).await?;
             let devices = if n == 1 { "device" } else { "devices" };
             format!("Signed {name} out of {n} {devices}.")
         }
@@ -410,9 +442,10 @@ macro_rules! action_handler {
             State(state): State<AppState>,
             Extension(flashes): Extension<Flashes>,
             Path(id): Path<String>,
+            ClientIp(ip): ClientIp,
             AdminPost { auth, .. }: AdminPost<NoFields>,
         ) -> Response {
-            let result = act(&state, auth.user.id, &id, $action).await;
+            let result = act(&state, &auth.actor(ip), &id, $action).await;
             done(&state, &flashes, &auth, result)
         }
     };
@@ -446,6 +479,163 @@ action_handler!(
     "`POST /admin/users/{id}/reset-totp`: forgets a directory user's authenticator and signs them out."
 );
 
+/// `POST /admin/users/{id}/make-recovery-admin` (`on`) and
+/// `.../remove-recovery-admin`: making one needs a key pair. An admin may
+/// do either to themselves. Back to the user page.
+async fn recovery_admin(
+    state: &AppState,
+    flashes: &Flashes,
+    auth: &AdminAuth,
+    ip: std::net::IpAddr,
+    id: &str,
+    on: bool,
+) -> Response {
+    let result = async {
+        let id = user_id(id)?;
+        let name = summary(state, id).await?.user.username;
+        admin::change_recovery_admin(state, &auth.actor(ip), id, on).await?;
+        Ok(Flash::notice(if on {
+            format!("{name} is now a Recovery admin.")
+        } else {
+            format!("{name} is no longer a Recovery admin.")
+        }))
+    }
+    .await;
+    let flash = result.unwrap_or_else(|err| Flash::error(error_text(&err)));
+    redirect_with(state, flashes, auth, &user_page_path(id), flash)
+}
+
+/// `POST /admin/users/{id}/make-recovery-admin`.
+pub async fn make_recovery_admin(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, .. }: AdminPost<NoFields>,
+) -> Response {
+    recovery_admin(&state, &flashes, &auth, ip, &id, true).await
+}
+
+/// `POST /admin/users/{id}/remove-recovery-admin`: deletes their holder row
+/// and sealed seed.
+pub async fn remove_recovery_admin(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, .. }: AdminPost<NoFields>,
+) -> Response {
+    recovery_admin(&state, &flashes, &auth, ip, &id, false).await
+}
+
+/// The user page of `id` (as typed in the path), or the Users page.
+fn user_page_path(id: &str) -> String {
+    match Uuid::parse_str(id) {
+        Ok(id) => format!("{USERS}/{id}"),
+        Err(_) => USERS.to_string(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ResetKeysForm {
+    /// The username, typed to confirm.
+    #[serde(default)]
+    username: String,
+}
+
+/// `POST /admin/users/{id}/reset-keys`: **Reset keys…** once the typed
+/// username matches (never one's own). Back to the user page.
+pub async fn reset_keys(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, form }: AdminPost<ResetKeysForm>,
+) -> Response {
+    let result = async {
+        let uid = user_id(&id)?;
+        if uid == auth.user.id {
+            return Ok(Flash::error(NOT_YOURSELF));
+        }
+        let name = summary(&state, uid).await?.user.username;
+        if form.username.trim() != name {
+            return Err(AdminError::ConfirmUsername);
+        }
+        admin::reset_keys(&state, &auth.actor(ip), uid).await?;
+        Ok(Flash::notice(format!(
+            "Reset {name}'s keys and signed them out. They ask for a recovery when they next sign in to Halo."
+        )))
+    }
+    .await;
+    let flash = result.unwrap_or_else(|err| Flash::error(error_text(&err)));
+    redirect_with(&state, &flashes, &auth, &user_page_path(&id), flash)
+}
+
+/// `POST /admin/users/{id}/requests/{request}/approve` (`approve`) and
+/// `.../deny`. Back to the user page.
+async fn decide(
+    state: &AppState,
+    flashes: &Flashes,
+    auth: &AdminAuth,
+    ip: std::net::IpAddr,
+    (id, request): (String, String),
+    approve: bool,
+) -> Response {
+    let result = async {
+        let user = user_id(&id)?;
+        let request = Uuid::parse_str(&request).map_err(|_| AdminError::NoSuchRequest)?;
+        let actor = auth.actor(ip);
+        Ok::<_, AdminError>(Flash::notice(if approve {
+            let name = admin::approve_request_without_key(state, &actor, user, request).await?;
+            format!(
+                "Approved {name}'s recovery request. A Manager of each shared vault re-adds them."
+            )
+        } else {
+            let name = admin::deny_request(state, &actor, user, request).await?;
+            format!("Denied {name}'s recovery request.")
+        }))
+    }
+    .await;
+    let flash = result.unwrap_or_else(|err| Flash::error(error_text(&err)));
+    redirect_with(state, flashes, auth, &user_page_path(&id), flash)
+}
+
+/// `POST /admin/users/{id}/requests/{request}/approve`: only while the
+/// server has no recovery key.
+pub async fn approve_request(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(path): Path<(String, String)>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, .. }: AdminPost<NoFields>,
+) -> Response {
+    decide(&state, &flashes, &auth, ip, path, true).await
+}
+
+/// `POST /admin/users/{id}/requests/{request}/deny`.
+pub async fn deny_request(
+    State(state): State<AppState>,
+    Extension(flashes): Extension<Flashes>,
+    Path(path): Path<(String, String)>,
+    ClientIp(ip): ClientIp,
+    AdminPost { auth, .. }: AdminPost<NoFields>,
+) -> Response {
+    decide(&state, &flashes, &auth, ip, path, false).await
+}
+
+/// An open recovery request on the user page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestView {
+    pub id: Uuid,
+    pub created: String,
+    pub expires: String,
+    /// The asking device's name, or "a device since removed".
+    pub device: String,
+    pub ip: Option<String>,
+    /// The new keys' fingerprint, to compare with the user's screen.
+    pub fingerprint: String,
+}
+
 /// A vault on the user page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UserVaultRow {
@@ -474,6 +664,17 @@ pub(crate) struct UserPage {
     pub vaults: Vec<UserVaultRow>,
     /// Six groups of five digits, or `None` without a key pair.
     pub fingerprint: Option<String>,
+    /// "Recovery admin" or "Recovery admin (waiting)"; `None` when not one.
+    pub recovery_badge: Option<&'static str>,
+    /// The only confirmed Recovery admin: removing them leaves only the
+    /// break-glass code.
+    pub last_holder: bool,
+    /// An admin reset the user's keys.
+    pub keys_reset: bool,
+    /// The user's open recovery request.
+    pub request: Option<RequestView>,
+    /// **Approve** is offered: the server has no recovery key.
+    pub can_approve: bool,
 }
 
 /// `GET /admin/users/{id}`: the user's vaults and roles and their key
@@ -522,6 +723,20 @@ pub async fn detail(
                     })
                     .collect(),
                 fingerprint: detail.fingerprint,
+                recovery_badge: recovery_badge(detail.recovery),
+                last_holder: detail.last_holder,
+                keys_reset: detail.keys_reset,
+                can_approve: !detail.recovery_key,
+                request: detail.request.map(|r| RequestView {
+                    id: r.id,
+                    created: when(r.created_at),
+                    expires: when(r.expires_at),
+                    device: r
+                        .device_name
+                        .unwrap_or_else(|| "a device since removed".to_string()),
+                    ip: r.ip,
+                    fingerprint: r.fingerprint,
+                }),
             },
         ),
         Err(err) => service_error_page(&err),
@@ -536,6 +751,9 @@ pub(crate) struct DeletePage {
     pub username: String,
     /// Vaults in which they are the only member.
     pub solo_vaults: u32,
+    /// The only confirmed Recovery admin: deleting them leaves only the
+    /// break-glass code.
+    pub last_holder: bool,
 }
 
 /// `GET /admin/users/{id}/delete`: asks for confirmation, and what to do
@@ -555,6 +773,10 @@ pub async fn confirm_delete(
             done(&state, &flashes, &auth, Ok(Flash::error(NOT_YOURSELF)))
         }
         Ok(summary) => {
+            let last_holder = match admin::user_detail(&state, summary.user.id).await {
+                Ok(detail) => detail.last_holder,
+                Err(err) => return done(&state, &flashes, &auth, Err(err)),
+            };
             let (nav, _) = Nav::with_flash(&state, &flashes, &auth, "users");
             render(
                 StatusCode::OK,
@@ -563,6 +785,7 @@ pub async fn confirm_delete(
                     id: summary.user.id,
                     username: summary.user.username,
                     solo_vaults: summary.solo_vaults,
+                    last_holder,
                 },
             )
         }
@@ -584,6 +807,7 @@ pub async fn delete(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
     Path(id): Path<String>,
+    ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<DeleteForm>,
 ) -> Response {
     let disposition = match form.vaults.as_deref() {
@@ -602,7 +826,7 @@ pub async fn delete(
             (None, 0) => VaultDisposition::Keep,
             (None, _) => return Ok(None),
         };
-        admin::delete_user(&state, uid, disposition).await?;
+        admin::delete_user(&state, &auth.actor(ip), uid, disposition).await?;
         Ok::<_, AdminError>(Some(Flash::notice(format!(
             "Deleted {}.",
             summary.user.username

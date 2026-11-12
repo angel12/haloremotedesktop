@@ -66,7 +66,14 @@ struct RecoveryKeyConfirmation: View {
         .frame(maxWidth: 560)
     }
 
-    private func copy() {
+    private func copy() { SecretPasteboard.copy(code) }
+}
+
+/// Copies a secret (a Recovery Key, a break-glass code) so it doesn't spread: local to this
+/// device and short-lived on iOS, marked concealed for clipboard managers on macOS.
+enum SecretPasteboard {
+    @MainActor
+    static func copy(_ code: String) {
         #if canImport(UIKit)
         // Not synced to other devices via Universal Clipboard, and gone after two minutes.
         UIPasteboard.general.setItems(

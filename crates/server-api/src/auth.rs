@@ -3,7 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::Blob;
+use crate::{Blob, RequestState};
 
 const REDACTED: &str = "<redacted>";
 
@@ -64,6 +64,15 @@ pub struct SignInResponse {
     /// Where the account lives; `Local` when a server omits it.
     #[serde(default)]
     pub source: AccountSource,
+    /// The user's keys were reset by recovery and need a new key pair flow.
+    #[serde(default)]
+    pub keys_reset: bool,
+    /// The user may act as a recovery administrator.
+    #[serde(default)]
+    pub recovery_admin: bool,
+    /// The state of the user's latest recovery request, if any.
+    #[serde(default)]
+    pub recovery_request: Option<RequestState>,
 }
 
 impl fmt::Debug for SignInResponse {
@@ -77,6 +86,9 @@ impl fmt::Debug for SignInResponse {
             .field("settings", &self.settings)
             .field("has_keypair", &self.has_keypair)
             .field("source", &self.source)
+            .field("keys_reset", &self.keys_reset)
+            .field("recovery_admin", &self.recovery_admin)
+            .field("recovery_request", &self.recovery_request)
             .finish()
     }
 }
@@ -106,6 +118,15 @@ pub struct RefreshResponse {
     /// Where the account lives; `Local` when a server omits it.
     #[serde(default)]
     pub source: AccountSource,
+    /// The user's keys were reset by recovery and need a new key pair flow.
+    #[serde(default)]
+    pub keys_reset: bool,
+    /// The user may act as a recovery administrator.
+    #[serde(default)]
+    pub recovery_admin: bool,
+    /// The state of the user's latest recovery request, if any.
+    #[serde(default)]
+    pub recovery_request: Option<RequestState>,
 }
 
 impl fmt::Debug for RefreshResponse {
@@ -116,6 +137,9 @@ impl fmt::Debug for RefreshResponse {
             .field("expires_at", &self.expires_at)
             .field("settings", &self.settings)
             .field("source", &self.source)
+            .field("keys_reset", &self.keys_reset)
+            .field("recovery_admin", &self.recovery_admin)
+            .field("recovery_request", &self.recovery_request)
             .finish()
     }
 }
@@ -253,12 +277,18 @@ mod tests {
             settings: settings(),
             has_keypair: false,
             source: AccountSource::Ldap,
+            keys_reset: true,
+            recovery_admin: true,
+            recovery_request: Some(RequestState::Open),
         };
         let value = serde_json::to_value(&resp).unwrap();
         assert_eq!(value["settings"]["passphrase_every_days"], json!(null));
         assert_eq!(value["settings"]["idle_limit_days"], json!(30));
         assert_eq!(value["has_keypair"], json!(false));
         assert_eq!(value["source"], json!("ldap"));
+        assert_eq!(value["keys_reset"], json!(true));
+        assert_eq!(value["recovery_admin"], json!(true));
+        assert_eq!(value["recovery_request"], json!("open"));
         assert_eq!(
             serde_json::from_value::<SignInResponse>(value).unwrap(),
             resp
@@ -283,6 +313,9 @@ mod tests {
             expires_at: 5,
             settings: settings(),
             source: AccountSource::Local,
+            keys_reset: false,
+            recovery_admin: false,
+            recovery_request: None,
         };
         assert_eq!(
             serde_json::to_value(&resp).unwrap()["source"],
