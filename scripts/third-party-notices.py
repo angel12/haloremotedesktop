@@ -32,12 +32,14 @@ licenses = root / "scripts/licenses"
 fallbacks = ["Apache-2.0", "MPL-2.0", "BSL-1.0", "CC0-1.0"]
 # Crates that ship no license file but whose license needs its copyright line, with
 # texts from upstream: iced's subcrates (the iced crate's LICENSE), and the OpenH264
-# wrapper (BSD-2-Clause, Ralf Biedert, per its README) and the Cisco source it builds.
+# wrapper (BSD-2-Clause, Ralf Biedert, per its README) and the Cisco source it builds,
+# and lucide-icons (the wrapper's MIT license and the Lucide font's ISC/MIT one).
 # A name ending in "*" is a prefix.
 crate_texts = {
     "iced_*": ["iced.txt"],
     "openh264": ["openh264-rs.txt"],
     "openh264-sys2": ["openh264-rs.txt", "openh264-cisco.txt"],
+    "lucide-icons": ["lucide-icons-rs.txt", "lucide.txt"],
 }
 # Swift packages: name, the exact version app/project.yml pins, SPDX id, vendored text.
 swift = [("SwiftTerm", "MIT", "SwiftTerm.txt")]
