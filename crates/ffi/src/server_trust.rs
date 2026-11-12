@@ -641,6 +641,28 @@ fn log_error(e: LogError) -> HaloError {
     }
 }
 
+/// When a served `key_reset` statement moves `user`'s pin from `pinned` to
+/// `new`: it decodes, is signed by `recovery`, and names `user`, `pinned` as
+/// old and `new` as new. Returns its claimed time; `None` otherwise.
+fn key_reset_moves(
+    statement: &[u8],
+    recovery: &PublicKeys,
+    user: Uuid,
+    pinned: &PublicKeys,
+    new: &PublicKeys,
+) -> Option<i64> {
+    let reset = SignedKeyReset::from_bytes(statement).ok()?;
+    let st = &reset.statement;
+    if reset.verify(&recovery.ed25519).is_err()
+        || st.user_id != user
+        || st.old != *pinned
+        || st.new != *new
+    {
+        return None;
+    }
+    Some(i64::try_from(st.time).unwrap_or(i64::MAX))
+}
+
 /// What a log says of its users' keys.
 #[derive(Debug, Default)]
 struct LogKeys {
@@ -712,14 +734,35 @@ pub(crate) struct Who<'a> {
     pub pins: &'a PinStore,
 }
 
+/// Tells whether none of the credentials with these ids exists any more
+/// (each was deleted, or never was): their keys may be missing from a grant.
+pub(crate) type GoneCheck<'a> = &'a dyn Fn(&[Uuid]) -> Result<bool, HaloError>;
+
 /// Every check of an open, offline: replay, checkpoint, pins, grant.
-/// `names` are usernames to store with new pins.
+/// `names` are usernames to store with new pins. A grant missing the keys of
+/// some Selected credentials is taken as it is (it was checked online when
+/// it was cached); see [`verify_with`].
 pub(crate) fn verify(
     who: &Who<'_>,
     entries: &[LogEntry],
     checkpoint: Option<Checkpoint>,
     grant: &Grant,
     names: &HashMap<Uuid, String>,
+) -> Result<Verified, HaloError> {
+    verify_with(who, entries, checkpoint, grant, names, &|_| Ok(true))
+}
+
+/// [`verify`], where a grant may lack the keys of Selected credentials only
+/// when `gone` says none of them exists any more (a recovered member's grant
+/// carries only live credentials' keys, spec 2026-11-11 §13 R2);
+/// `KeysMismatch` otherwise.
+pub(crate) fn verify_with(
+    who: &Who<'_>,
+    entries: &[LogEntry],
+    checkpoint: Option<Checkpoint>,
+    grant: &Grant,
+    names: &HashMap<Uuid, String>,
+    gone: GoneCheck<'_>,
 ) -> Result<Verified, HaloError> {
     let Who {
         vault,
@@ -736,13 +779,21 @@ pub(crate) fn verify(
     let moves = pin_moves(pins, &log_keys)?;
     let checks = pins.peek(&log_keys.keys)?;
     // Keys that differ from a pin: not those a verified `recover` moves the
-    // pin past, nor those the pin was moved from by a reset (the log hasn't
-    // caught up with it yet).
+    // pin past, nor those the pin was moved from by a reset when the log
+    // hasn't caught up with it yet. Those old keys vouch only for entries
+    // this device had verified before (up to its checkpoint): a newer entry
+    // signed with them is a key change.
+    let verified_up_to = checkpoint.map(|cp| cp.seq);
+    let signed_since = |u: Uuid| {
+        entries
+            .iter()
+            .any(|e| e.signer() == u && verified_up_to.is_none_or(|seq| e.seq() > seq))
+    };
     let mut changed = BTreeMap::new();
     for (u, c) in &checks {
         if *c == PinCheck::Changed
             && !moves.contains_key(u)
-            && !pins.moved_from(*u, &log_keys.keys[u])?
+            && !(pins.moved_from(*u, &log_keys.keys[u])? && !signed_since(*u))
         {
             changed.insert(*u, log_keys.keys[u]);
         }
@@ -773,7 +824,10 @@ pub(crate) fn verify(
             false,
         ));
     }
-    let keys = open_grant(vault, user, me, &state, member, grant)?;
+    let (keys, missing) = open_grant(vault, user, me, &state, member, grant)?;
+    if !missing.is_empty() && !gone(&missing)? {
+        return Err(HaloError::keys_mismatch());
+    }
     // Everything checked out: only now do pins move along the log's
     // `recover`s, and are the log's members pinned (first sight) or
     // compared and flagged (a non-signer whose key changed). Keys a pin was
@@ -804,7 +858,10 @@ pub(crate) fn verify(
     })
 }
 
-/// Opens `grant` and accepts each key only if it matches the log's commitment.
+/// Opens `grant` and accepts each key only if it matches the log's
+/// commitment. For a Selected scope, every sealed credential key must be one
+/// of the scope's, at most once; the scope's ids without one are returned
+/// (the caller decides whether those credentials are gone).
 fn open_grant(
     vault: Uuid,
     user: Uuid,
@@ -812,7 +869,8 @@ fn open_grant(
     state: &LogState,
     member: &halo_vault_log::Member,
     grant: &Grant,
-) -> Result<VaultKeys, HaloError> {
+) -> Result<(VaultKeys, Vec<Uuid>), HaloError> {
+    let mut missing = Vec::new();
     if grant.key_id != state.key_id {
         return Err(HaloError::keys_mismatch());
     }
@@ -849,17 +907,20 @@ fn open_grant(
             keys = keys.with_cak(state.cak_key_id, cak);
         }
         Scope::Selected(ids) => {
-            // Exactly the chosen credentials' keys, each as committed.
-            if grant.wrapped_cks.len() != ids.len() {
-                return Err(HaloError::keys_mismatch());
+            // Only the chosen credentials' keys, each once and as committed.
+            let mut sealed_ids = BTreeSet::new();
+            for sealed in &grant.wrapped_cks {
+                if !ids.contains(&sealed.credential_id) || !sealed_ids.insert(sealed.credential_id)
+                {
+                    return Err(HaloError::keys_mismatch());
+                }
             }
             let mut cks = HashMap::new();
             for id in ids {
-                let sealed = grant
-                    .wrapped_cks
-                    .iter()
-                    .find(|s| s.credential_id == *id)
-                    .ok_or_else(HaloError::keys_mismatch)?;
+                let Some(sealed) = grant.wrapped_cks.iter().find(|s| s.credential_id == *id) else {
+                    missing.push(*id);
+                    continue;
+                };
                 let ck = open_credential_key(me, vault, user, *id, sealed.sealed.as_bytes())
                     .map_err(|_| HaloError::keys_mismatch())?;
                 let committed = member
@@ -878,7 +939,7 @@ fn open_grant(
     }
 
     // The Personal Key is derived here, from this member's own key pair.
-    Ok(keys.with_pk(me.personal_key(vault, user)))
+    Ok((keys.with_pk(me.personal_key(vault, user)), missing))
 }
 
 /// True for the failures that must refuse a vault rather than fall back to
@@ -1110,18 +1171,10 @@ impl ServerAccount {
         else {
             return Ok(false);
         };
-        let Ok(reset) = SignedKeyReset::from_bytes(served.statement.as_bytes()) else {
+        let Some(at) = key_reset_moves(served.statement.as_bytes(), recovery, user, &pinned, new)
+        else {
             return Ok(false);
         };
-        let statement = &reset.statement;
-        if reset.verify(&recovery.ed25519).is_err()
-            || statement.user_id != user
-            || statement.old != pinned
-            || statement.new != *new
-        {
-            return Ok(false);
-        }
-        let at = i64::try_from(statement.time).unwrap_or(i64::MAX);
         pins.move_pin(user, new, at)?;
         Ok(true)
     }
@@ -1194,6 +1247,30 @@ impl ServerAccount {
             crate::server_recovery::check_pin(pins, &served, &chain)?;
         }
         Ok(())
+    }
+
+    /// Whether none of the credentials `ids` has a live record on the server
+    /// (each deleted, or never there): reads the vault's records from the
+    /// start. Only a grant that lacks some credential keys asks.
+    fn credentials_gone(&self, vault: Uuid, ids: &[Uuid]) -> Result<bool, HaloError> {
+        let mut cursor = 0;
+        loop {
+            let page =
+                self.call(
+                    |api, access| async move { api.changes(&access, vault, cursor, 500).await },
+                )?;
+            let live = page
+                .records
+                .iter()
+                .any(|r| !r.deleted && Uuid::parse_str(&r.id).is_ok_and(|id| ids.contains(&id)));
+            if live {
+                return Ok(false);
+            }
+            if !page.more || page.next_cursor <= cursor {
+                return Ok(true);
+            }
+            cursor = page.next_cursor;
+        }
     }
 
     /// Usernames for users the pins don't name yet (best effort).
@@ -1328,7 +1405,15 @@ impl ServerAccount {
                 me,
                 pins: &pins,
             };
-            match verify(&who, &entries, stored.checkpoint, &summary.grant, &names) {
+            let gone = |ids: &[Uuid]| self.credentials_gone(vault, ids);
+            match verify_with(
+                &who,
+                &entries,
+                stored.checkpoint,
+                &summary.grant,
+                &names,
+                &gone,
+            ) {
                 Ok(verified) => {
                     return Ok(Fetched {
                         verified,
@@ -1826,9 +1911,10 @@ mod tests {
     }
 
     /// A pin moved by a signed reset outside the vault accepts the keys it
-    /// moved from in a log that hasn't re-granted the user yet.
+    /// moved from in a log that hasn't re-granted the user yet, for the
+    /// entries this device had verified (up to its checkpoint) only.
     #[test]
-    fn a_log_behind_a_reset_is_not_a_key_change() {
+    fn a_log_behind_a_reset_is_not_a_key_change_up_to_the_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let pins = PinStore::new(dir.path(), "acct");
         let (ada, bob_old, bob_new) = (
@@ -1837,29 +1923,195 @@ mod tests {
             UserKeyPair::generate(),
         );
         let (ada_id, bob) = (Uuid::new_v4(), Uuid::new_v4());
-        let (vault, new, log) = with_bob(&ada, ada_id, bob, &bob_old, &[(&bob_old, bob, add_cy())]);
-        pins.observe_all(&BTreeMap::from([(bob, public(&bob_old))]), &HashMap::new())
-            .unwrap();
-        pins.move_pin(bob, &public(&bob_new), 77).unwrap();
+        let (vault, new, log) = with_bob(
+            &ada,
+            ada_id,
+            bob,
+            &bob_old,
+            &[(&bob_old, bob, add_cy()), (&bob_old, bob, add_cy())],
+        );
         let who = Who {
             vault,
             user: ada_id,
             me: &ada,
             pins: &pins,
         };
-        verify(&who, &log, None, &new.cache.grant, &HashMap::new()).unwrap();
+        // This device verified the log up to bob's first entry...
+        let seen = &log[..3];
+        verify(&who, seen, None, &new.cache.grant, &HashMap::new()).unwrap();
+        let checkpoint = head_of(seen);
+        // ...then a signed reset moved its pin for bob.
+        pins.move_pin(bob, &public(&bob_new), 77).unwrap();
+        verify(&who, seen, checkpoint, &new.cache.grant, &HashMap::new()).unwrap();
         let pin = pins.get(bob).unwrap().unwrap();
         assert_eq!(pin.x25519.as_bytes(), public(&bob_new).x25519);
         assert_eq!(pin.changed, None);
         assert_eq!(pin.keys_reset_at, Some(77));
-        // Keys from before that are still a change.
-        pins.move_pin(bob, &keys(9), 78).unwrap();
+        // A newer entry signed with the replaced keys is a key change.
         assert_eq!(
-            verify(&who, &log, None, &new.cache.grant, &HashMap::new())
+            verify(&who, &log, checkpoint, &new.cache.grant, &HashMap::new())
                 .err()
                 .unwrap()
                 .kind(),
             ErrorKind::KeyChanged
+        );
+        // So is the whole log on a device that never verified it before.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_pins = PinStore::new(fresh_dir.path(), "acct");
+        fresh_pins
+            .observe_all(&BTreeMap::from([(bob, public(&bob_old))]), &HashMap::new())
+            .unwrap();
+        fresh_pins.move_pin(bob, &public(&bob_new), 77).unwrap();
+        let fresh_who = Who {
+            pins: &fresh_pins,
+            ..who
+        };
+        assert_eq!(
+            verify(&fresh_who, seen, None, &new.cache.grant, &HashMap::new())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::KeyChanged
+        );
+        // Keys from before that are a change too.
+        pins.move_pin(bob, &keys(9), 78).unwrap();
+        assert_eq!(
+            verify(&who, seen, checkpoint, &new.cache.grant, &HashMap::new())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::KeyChanged
+        );
+    }
+
+    /// Each way a served `key_reset` can fail to move a pin.
+    #[test]
+    fn a_key_reset_moves_a_pin_only_when_every_part_checks_out() {
+        use halo_core_vault::RecoverySeed;
+        use halo_vault_log::KeyResetStatement;
+        let seed = RecoverySeed::generate();
+        let recovery = {
+            let p = seed.key_pair().public();
+            PublicKeys {
+                x25519: p.x25519,
+                ed25519: p.ed25519,
+            }
+        };
+        let user = Uuid::new_v4();
+        let (old, new) = (keys(1), keys(3));
+        let statement = |signer: &UserKeyPair, user: Uuid, old: PublicKeys, new: PublicKeys| {
+            let st = KeyResetStatement {
+                request_id: Uuid::new_v4(),
+                user_id: user,
+                old,
+                new,
+                time: 1_700_000_000,
+            };
+            let signature = signer.sign(&st.signing_message());
+            st.into_signed(signature).to_bytes()
+        };
+        let good = statement(&seed.key_pair(), user, old, new);
+        assert_eq!(
+            key_reset_moves(&good, &recovery, user, &old, &new),
+            Some(1_700_000_000)
+        );
+        let other = RecoverySeed::generate().key_pair();
+        let refused = [
+            statement(&other, user, old, new),
+            statement(&seed.key_pair(), Uuid::new_v4(), old, new),
+            statement(&seed.key_pair(), user, keys(5), new),
+            statement(&seed.key_pair(), user, old, keys(7)),
+            b"not a statement".to_vec(),
+        ];
+        for bytes in refused {
+            assert_eq!(key_reset_moves(&bytes, &recovery, user, &old, &new), None);
+        }
+    }
+
+    /// A grant may lack Selected credential keys only for credentials that
+    /// are gone; a key outside the scope, or twice, is refused.
+    #[test]
+    fn a_selected_grant_may_miss_only_gone_credentials() {
+        use halo_core_vault::{commit_credential_key, seal_credential_key};
+        use halo_server_api::SealedCk;
+        let dir = tempfile::tempdir().unwrap();
+        let pins = PinStore::new(dir.path(), "acct");
+        let (ada, bob_keys) = (UserKeyPair::generate(), UserKeyPair::generate());
+        let (ada_id, bob) = (Uuid::new_v4(), Uuid::new_v4());
+        let (vault, vk, cak) = (Uuid::new_v4(), VaultKey::generate(), VaultKey::generate());
+        let new = new_server_vault(&ada, ada_id, vault, &vk, &cak).unwrap();
+        let (c1, c2, c3) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let (k1, k2) = (VaultKey::generate(), VaultKey::generate());
+        let mut log = new.cache.log.clone();
+        let state = replay(vault, &log).unwrap();
+        let unsigned = state.next_entry(
+            ada_id,
+            1,
+            EntryBody::Add {
+                user: bob,
+                keys: public(&bob_keys),
+                role: Role::Viewer,
+                scope: Scope::Selected(vec![c1, c2]),
+                ck_commits: vec![
+                    halo_vault_log::CkCommitment {
+                        credential_id: c1,
+                        commitment: commit_credential_key(&k1, vault, c1),
+                    },
+                    halo_vault_log::CkCommitment {
+                        credential_id: c2,
+                        commitment: commit_credential_key(&k2, vault, c2),
+                    },
+                ],
+                via_rules: Vec::new(),
+            },
+        );
+        let message = unsigned.signing_message().unwrap();
+        log.push(unsigned.into_signed(ada.sign(&message)).unwrap());
+        let sealed = |id: Uuid, key: &VaultKey| SealedCk {
+            credential_id: id,
+            sealed: Blob(seal_credential_key(&bob_keys.public(), vault, bob, id, key).unwrap()),
+        };
+        let grant = |cks: Vec<SealedCk>| Grant {
+            role: WireRole::Viewer,
+            scope: WireScope::All,
+            key_id: FIRST_KEY_ID,
+            cak_key_id: NEW_CAK_KEY_ID,
+            wrapped_vk: Blob(seal_vault_key(&bob_keys.public(), vault, bob, &vk).unwrap()),
+            wrapped_cak: None,
+            wrapped_cks: cks,
+        };
+        let who = Who {
+            vault,
+            user: bob,
+            me: &bob_keys,
+            pins: &pins,
+        };
+        let names = HashMap::new();
+        let gone_c2 = |ids: &[Uuid]| Ok(ids == [c2]);
+        let run = |g: &Grant| verify_with(&who, &log, None, g, &names, &gone_c2);
+        // Whole, or missing only the gone one.
+        assert!(run(&grant(vec![sealed(c1, &k1), sealed(c2, &k2)])).is_ok());
+        let partial = run(&grant(vec![sealed(c1, &k1)])).unwrap();
+        assert!(partial.keys.cks.contains_key(&c1) && !partial.keys.cks.contains_key(&c2));
+        // Missing a live one.
+        let kind = |r: Result<Verified, HaloError>| r.err().unwrap().kind();
+        assert_eq!(
+            kind(run(&grant(vec![sealed(c2, &k2)]))),
+            ErrorKind::KeysMismatch
+        );
+        // A key outside the scope, or one twice.
+        assert_eq!(
+            kind(run(&grant(vec![sealed(c1, &k1), sealed(c3, &k2)]))),
+            ErrorKind::KeysMismatch
+        );
+        assert_eq!(
+            kind(run(&grant(vec![sealed(c1, &k1), sealed(c1, &k1)]))),
+            ErrorKind::KeysMismatch
+        );
+        // A key that misses its commitment.
+        assert_eq!(
+            kind(run(&grant(vec![sealed(c1, &k2)]))),
+            ErrorKind::KeysMismatch
         );
     }
 

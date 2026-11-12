@@ -366,6 +366,29 @@ pub(crate) fn sign(me: &UserKeyPair, unsigned: UnsignedEntry) -> Result<LogEntry
     unsigned.into_signed(me.sign(&message)).map_err(failed)
 }
 
+/// Nothing is sealed to a member under other keys than the ones this
+/// device pins for them: after a reset the vault's log may still name the
+/// replaced keys until a Manager re-adds them (spec 2026-11-11 §5.5), and
+/// those open nothing new. `Invalid` "Re-add or remove … first" then (a
+/// rotation stays due until that is done). A user with no pin yet passes:
+/// verifying the log pins them on first sight.
+pub(crate) fn require_sealable(
+    pins: &PinStore,
+    user: Uuid,
+    keys: &PublicKeys,
+) -> Result<(), HaloError> {
+    let Some(pin) = pins.get(user)? else {
+        return Ok(());
+    };
+    if pin.x25519.as_bytes() == keys.x25519 && pin.ed25519.as_bytes() == keys.ed25519 {
+        return Ok(());
+    }
+    let name = pin.username.as_deref().unwrap_or("this member");
+    Err(HaloError::invalid(&format!(
+        "{name}'s keys were reset. Re-add or remove {name} first."
+    )))
+}
+
 fn only_manager(state: &LogState, user: Uuid) -> bool {
     state.is_manager(user)
         && state
@@ -723,6 +746,9 @@ impl VaultMembers {
             Some(Scope::Selected(ids)) if !adding => ids.clone(),
             _ => Vec::new(),
         };
+        if user != self.my_id() {
+            require_sealable(&fresh.pins, user, &keys)?;
+        }
         let (grant, ck_commits) = self.seal_for(fresh, user, &keys, &scope, &kept)?;
         let body = if adding {
             EntryBody::Add {
@@ -837,12 +863,13 @@ impl VaultMembers {
     }
 
     /// A served `key_reset` for `user`, when this device has a recovery
-    /// pin: signed by that key, naming `user`, their keys in the log as old
-    /// and `new` as new. `KeysMismatch` otherwise.
+    /// pin: signed by that key, naming `user`, one of `old` (their keys in
+    /// the log, or the ones this device pins for them) as old and `new` as
+    /// new. `KeysMismatch` otherwise.
     fn check_key_reset(
         fresh: &Fresh,
         user: Uuid,
-        old: &PublicKeys,
+        old: &[Option<PublicKeys>],
         new: &PublicKeys,
         statement: &[u8],
     ) -> Result<(), HaloError> {
@@ -854,7 +881,7 @@ impl VaultMembers {
         let st = &reset.statement;
         if reset.verify(&recovery.ed25519).is_err()
             || st.user_id != user
-            || st.old != *old
+            || !old.contains(&Some(st.old))
             || st.new != *new
         {
             return Err(HaloError::keys_mismatch());
@@ -909,26 +936,40 @@ impl VaultMembers {
         if new != shown {
             return Err(HaloError::key_changed(&name));
         }
-        // The keys the server holds for them now. Not found (disabled, or
-        // beyond the first results): the server checks its own on append.
-        if !pending.username.is_empty() {
-            let found = self
-                .account
-                .call(|api, access| {
-                    let name = pending.username.clone();
-                    async move { api.users(&access, &name).await }
-                })?
-                .users
-                .into_iter()
-                .find(|u| u.id == user);
-            if let Some(u) = found {
-                if wire_keys(&u.public_x25519, &u.public_ed25519) != Some(new) {
-                    return Err(HaloError::key_changed(&name));
-                }
-            }
+        // The keys the server holds for them now; a re-add that can't be
+        // checked against them isn't made.
+        let unchecked = || {
+            HaloError::new(
+                ErrorKind::KeysMismatch,
+                format!("Halo couldn't check {name}'s new keys with the server. Try again later."),
+                true,
+            )
+        };
+        if pending.username.is_empty() {
+            return Err(unchecked());
+        }
+        let found = self
+            .account
+            .call(|api, access| {
+                let name = pending.username.clone();
+                async move { api.users(&access, &name).await }
+            })?
+            .users
+            .into_iter()
+            .find(|u| u.id == user)
+            .ok_or_else(unchecked)?;
+        if wire_keys(&found.public_x25519, &found.public_ed25519) != Some(new) {
+            return Err(HaloError::key_changed(&name));
         }
         if let Some(statement) = &pending.key_reset {
-            Self::check_key_reset(fresh, user, &member.keys, &new, statement.as_bytes())?;
+            let pinned = fresh.pins.pinned_keys(user)?;
+            Self::check_key_reset(
+                fresh,
+                user,
+                &[Some(member.keys), pinned],
+                &new,
+                statement.as_bytes(),
+            )?;
         }
         let grant = self.seal_recovered(fresh, user, &new, member)?;
         let entry = sign(
@@ -993,6 +1034,13 @@ impl VaultMembers {
                 scope: scope_out(&member.scope),
                 trust: if *id == me {
                     KeyTrust::Verified
+                } else if pin.as_ref().is_some_and(|p| {
+                    p.x25519.as_bytes() != member.keys.x25519
+                        || p.ed25519.as_bytes() != member.keys.ed25519
+                }) {
+                    // The pin moved past the keys this vault still names
+                    // (a reset not re-added here yet).
+                    KeyTrust::KeyChanged
                 } else {
                     trust_of(pin.as_ref())
                 },

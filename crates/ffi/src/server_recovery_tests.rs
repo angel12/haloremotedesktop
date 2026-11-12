@@ -274,7 +274,7 @@ mod readd {
     use halo_server::audit::AuditActor;
     use halo_vault_log::{EntryBody, PublicKeys, SignedKeyReset};
 
-    use crate::server_members_tests::{all, kind, trio, Trio};
+    use crate::server_members_tests::{all, kind, selected, trio, Trio};
     use crate::server_testing::{eventually, Device};
     use crate::server_trust_tests::{sql_err, tamper};
     use crate::{ErrorKind, KeyTrust, MemberRole, ServerAccount};
@@ -582,5 +582,118 @@ mod readd {
         assert_eq!(t.m.history().unwrap()[0].text, "ada gave bob new keys");
         assert_eq!(t.log_len(), before + 1);
         t.attach(&bob_new, &d_new, &["db login", "root login"]);
+    }
+    #[test]
+    fn a_readd_that_cannot_check_the_servers_keys_is_refused() {
+        let (t, _) = members();
+        let d_new = Device::new("Bob's new Mac");
+        let bob_new = bob_asks(&t, &d_new);
+        admin_approves(&t, &bob_new);
+        assert_eq!(t.m.pending_recovers().unwrap().len(), 1);
+        let before = t.log_len();
+        // The user search no longer finds bob.
+        let bob_id = t.bob_user.id;
+        tamper(&t.h, move |conn| {
+            conn.execute(
+                "UPDATE users SET disabled = 1 WHERE id = ?1",
+                rusqlite::params![bob_id],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        });
+        assert_eq!(kind(t.m.readd(Trio::id(&t.bob))), ErrorKind::KeysMismatch);
+        assert_eq!(t.log_len(), before);
+    }
+
+    /// bob holds root and db (Selected); db is deleted before his reset.
+    fn selected_with_a_deleted_credential(t: &Trio) {
+        t.add(&t.bob, MemberRole::Editor, selected(&[&t.root, &t.db]))
+            .unwrap();
+        t.ada_core.delete_credential(t.db.clone()).unwrap();
+        eventually("the deletion reached the server", || {
+            t.ada_core.clone().sync().status().unwrap().pending == 0
+        });
+    }
+
+    #[test]
+    fn a_selected_member_with_a_deleted_credential_is_re_added_and_opens_the_vault() {
+        let t = trio();
+        selected_with_a_deleted_credential(&t);
+        let d_new = Device::new("Bob's new Mac");
+        let bob_new = bob_asks(&t, &d_new);
+        admin_approves(&t, &bob_new);
+        t.m.pending_recovers().unwrap();
+        t.m.readd(Trio::id(&t.bob)).unwrap();
+        t.attach(&bob_new, &d_new, &["root login"]);
+    }
+
+    #[test]
+    fn a_selected_member_with_a_deleted_credential_is_re_granted_by_a_holder() {
+        let t = trio();
+        t.h.admin(admin::change_recovery_admin(
+            &t.h.server.state,
+            &AuditActor::cli(),
+            t.h.user.id,
+            true,
+        ))
+        .unwrap();
+        let code = t.ada.set_up_recovery().unwrap();
+        t.ada.confirm_break_glass_code(code).unwrap();
+        t.m.set_recovery(true).unwrap();
+        selected_with_a_deleted_credential(&t);
+        let d_new = Device::new("Bob's new Mac");
+        let bob_new = bob_asks(&t, &d_new);
+        holder_approves(&t, &bob_new);
+        // The holder's pass re-granted him: nothing waits for a Manager.
+        assert!(t.m.pending_recovers().unwrap().is_empty());
+        let log = t.ada_core.stored_trust().unwrap().log;
+        assert_eq!(
+            log.last().unwrap().signer(),
+            halo_vault_log::RECOVERY_SIGNER
+        );
+        t.attach(&bob_new, &d_new, &["root login"]);
+    }
+
+    #[test]
+    fn nothing_is_sealed_to_replaced_keys_before_the_re_add() {
+        let (t, _, _) = with_recovery_key();
+        let d_new = Device::new("Bob's new Mac");
+        let bob_new = bob_asks(&t, &d_new);
+        holder_approves(&t, &bob_new);
+        // A search moves ada's pin through the signed reset...
+        let found = t.m.search_users("bob".into()).unwrap();
+        assert!(matches!(found[0].trust, KeyTrust::KeysReset { .. }));
+        // ...but this vault still names bob's old keys: shown as changed,
+        // and nothing is sealed to them.
+        assert_eq!(t.member(&t.bob).unwrap().trust, KeyTrust::KeyChanged);
+        let before = t.log_len();
+        let refused =
+            t.m.rotate_vault(crate::server_members::RotationReason::Removed)
+                .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Invalid, "{refused}");
+        assert!(
+            refused.to_string().contains("Re-add or remove bob"),
+            "{refused}"
+        );
+        let changed =
+            t.m.change(Trio::id(&t.bob), MemberRole::Viewer, all())
+                .unwrap_err();
+        assert!(
+            changed.to_string().contains("Re-add or remove bob"),
+            "{changed}"
+        );
+        assert_eq!(t.log_len(), before);
+        assert!(t.info().rotation_due);
+
+        // The re-add goes through, and then the rotation does.
+        t.m.pending_recovers().unwrap();
+        t.m.readd(Trio::id(&t.bob)).unwrap();
+        assert!(matches!(
+            t.member(&t.bob).unwrap().trust,
+            KeyTrust::KeysReset { .. }
+        ));
+        t.m.rotate_vault(crate::server_members::RotationReason::Recovered)
+            .unwrap();
+        assert!(!t.info().rotation_due);
     }
 }

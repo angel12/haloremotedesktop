@@ -770,7 +770,7 @@ impl VaultMembers {
         }
 
         // Nobody may be sealed to under a key that isn't the one pinned.
-        for user in after.members.keys().filter(|u| **u != me_id) {
+        for (user, member) in after.members.iter().filter(|(u, _)| **u != me_id) {
             if let Some(pin) = fresh.pins.get(*user)? {
                 if pin.changed.is_some() {
                     return Err(HaloError::key_changed(
@@ -778,6 +778,7 @@ impl VaultMembers {
                     ));
                 }
             }
+            crate::server_members::require_sealable(&fresh.pins, *user, &member.keys)?;
         }
 
         // Which credentials need a new key.
