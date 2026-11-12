@@ -94,9 +94,23 @@ mod tests {
     #[test]
     fn tab_moves_focus_but_stays_out_of_widget_shortcuts() {
         let tab = Key::Named(Named::Tab);
-        assert_eq!(shortcut(&tab, Modifiers::empty()), None, "Tab is the remote's");
-        assert_eq!(focus_move(&tab, Modifiers::empty()), Some(Shortcut::FocusNext));
-        assert_eq!(focus_move(&tab, Modifiers::SHIFT), Some(Shortcut::FocusPrevious));
-        assert_eq!(focus_move(&tab, Modifiers::CTRL), None, "Ctrl+Tab is not ours");
+        assert_eq!(
+            shortcut(&tab, Modifiers::empty()),
+            None,
+            "Tab is the remote's"
+        );
+        assert_eq!(
+            focus_move(&tab, Modifiers::empty()),
+            Some(Shortcut::FocusNext)
+        );
+        assert_eq!(
+            focus_move(&tab, Modifiers::SHIFT),
+            Some(Shortcut::FocusPrevious)
+        );
+        assert_eq!(
+            focus_move(&tab, Modifiers::CTRL),
+            None,
+            "Ctrl+Tab is not ours"
+        );
     }
 }
