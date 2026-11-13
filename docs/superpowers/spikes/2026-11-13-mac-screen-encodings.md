@@ -149,15 +149,20 @@ second connection (`screen_probe --capture`).
     half and `11110000` in the right; 1-pixel stripes, `01010101` in the left
     half and the same mask again for the right (`0001`). (Round 6 read these
     as 128-bit masks; that was a miscount.)
-  - **Masks in other colours** (red on black, white on red, red on green):
-    part A gives the half the new-colour code, and its part B entry is `10`,
-    the two colours as 20-bit values (background first: black, red, green),
-    then a mask that is **not** a plain 64 bits: a single red pixel on black
-    is just 16 bits (`0111 1111 0111 1111`), red in the left 4 columns much
-    more. How it's compressed isn't known.
-  - **`1 000` is not one thing.** After white or the icon's left half it
-    repeats that half (no part B entry); after a coloured half (red | black,
-    or white | red then black) it is a new colour with a literal in part B.
+  - **Two-colour halves in other colours** (red on black, red on green,
+    blue on black, white on red): part A gives the half the new-colour code,
+    and its part B entry is `10`, the background colour (20 bits), the
+    foreground colour (20 bits), **a byte with a bit per row** (`0` if the row
+    has foreground pixels, `1` if not), then **8 bits for each such row**
+    (`0` for foreground). A red pixel at (3,4) on black is `11110111` then
+    `11101111`; red in column 0 is `00000000` then `01111111` eight times.
+    Checked over 24 halves (`patterns.html#cmask`: single pixels, pairs,
+    rows, columns, stripes, four colour pairs). Black-and-white masks use the
+    raw 64-bit form instead, with `1` for white.
+  - **`1 000` depends on what came before.** After white or the icon's left
+    half it repeats that half (no part B entry); after anything else it is a
+    new colour (from part B), except straight after a run of 2–8, where the
+    bit before every code is `1` and `1 000` is plain white.
   - **Three colours** (red, green, blue thirds) and **photographic** halves (a
     ramp, noise) aren't worked out.
 - **A flat 16×16 square on the grid adds one colour entry:** its top cell
@@ -171,12 +176,12 @@ second connection (`screen_probe --capture`).
   sweeps, primaries) to within one step of rounding.
 - **A prototype decoder** (`tools/decode1011.py`) parses part A as 8×8
   halves with these rules, checks every half against the ZRLE screen, then
-  reads part B's entries in order (colours, black-and-white masks, the icon)
-  and checks those. Over all six toolbar-free captures (194 frames): part A
-  parsed in 166, the halves matched the screen in 139, and part B read
-  cleanly in 131. The mixed-cell captures (`#mixed`, `#mixed2`) account for
-  most of the rest: coloured masks, three colours, photographic halves and
-  `1 000` after a coloured half. On the four flat captures that's 105 frames
+  reads part B's entries in order (colours, both kinds of mask, the icon) and
+  checks those. Over all seven toolbar-free captures (224 frames): part A
+  parsed in 190, the halves matched the screen in 173, and part B read
+  cleanly in 163; every frame of the `#cmask` capture that parsed was
+  correct throughout. The misses in the mixed-cell captures are mostly three
+  colours in one half and photographic halves. On the four flat captures that's 105 frames
   read cleanly end to end (95 before halves); the misses there are frames from
   a capture's first moments, a version of the icon the decoder hasn't
   learned, and the two frames with a block on the bottom rows (row 66), which
@@ -192,9 +197,9 @@ second connection (`screen_probe --capture`).
    `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
    up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - in `tools/decode1011.py`: `1 000` after a coloured half, and the
-     coloured masks' compressed bits (a page of single coloured pixels at
-     known places, and of masks that differ by one pixel, would show how);
+   - three colours in one half (the `#mixed` capture's red, green and blue
+     thirds) and photographic halves (its ramp and noise), and the code
+     `111` seen on busier screens;
    - two-colour masks in colours other than black and white (which colour a
      `1` means, and the part B entry), three-colour halves, and white's and
      the icon's codes read as halves;

@@ -68,23 +68,27 @@ def parse_a(data):
     m - 9; 1111 11, a 6-bit r, a half bit x and an 8-bit q for
     m = 64q + r + 9. A count of m covers 2m - 1 halves (+ x)."""
     b = Bits(data)
-    runs, total, flag_next, prev = [], 0, True, None
+    runs, total, flag_next, prev, forced = [], 0, True, None, False
     while total < HALVES:
         flag = b.take(1) if flag_next else None
+        if forced:
+            flag, forced = None, False  # always 1 after a run of 2-8
         at = b.i
         code = b.take(3)
-        if code == H_WHITE and flag == 1 and prev in (H_WHITE, H_DETAIL):
-            # White's and the icon's right halves come as 1 000: taken here
-            # as "same as the half before", once (a guess).
-            runs.append((H_SAME, 1))
-            total, flag_next = total + 1, True
-            continue
+        if code == H_WHITE and flag == 1:
+            # 1 000: after white or the icon's left half, the same again
+            # (once); after anything else, a new colour from part B.
+            if prev in (H_WHITE, H_DETAIL):
+                runs.append((H_SAME, 1))
+                total, flag_next = total + 1, True
+                continue
+            code = H_NEW
         if code == H_SAME:
             if b.peek() == "1":
                 b.take(1)
                 k = b.take(3)
                 if k != 7:
-                    halves, flag_next = 2 * (k + 2) - 1, True
+                    halves, flag_next, forced = 2 * (k + 2) - 1, True, True
                 else:
                     if b.take(1) != 1:
                         raise Unknown(f"run escape 1111 0 at bit {b.i - 1}")
@@ -134,8 +138,8 @@ def check(runs, halves):
             cols = colours(halves[h])
             if code == H_WHITE and cols != {(255, 255, 255)}:
                 problems.append(f"half {h}: white but {sorted(cols)[:2]}")
-            elif code == H_NEW and len(cols) != 1:
-                problems.append(f"half {h}: flat but {len(cols)} colours")
+            elif code == H_NEW and len(cols) > 2:
+                problems.append(f"half {h}: flat or two colours but {len(cols)} colours")
             elif code == H_ABOVE and (h < HCOLS or halves[h] != halves[h - HCOLS]):
                 problems.append(f"half {h}: as above but differs")
             elif code == H_MASK and len(cols) != 2:
@@ -154,10 +158,10 @@ def ycc(r, g, b):
 
 def colours_in_b(data, runs, halves, blobs):
     """Reads part B's entries in scan order and checks them: a new colour is
-    00 and a 20-bit colour, or 01 for the most recent flat colour; a mask is
-    00, six 0 bits and 64 bits (1 for white; black-and-white masks only); a
-    detail block's entry (one per cell) is skipped when it matches one
-    already seen."""
+    00 and a 20-bit colour, or 01 for the most recent flat colour, or 10 and a
+    two-colour half (two colours and a row-compressed mask); a black-and-white
+    mask is 00, six 0 bits and 64 bits (1 for white); a detail block's entry
+    (one per cell) is skipped when it matches one already seen."""
     b = Bits(data)
     lines, at, recent, last_flat = [], 0, [], None
     for code, count in runs:
@@ -168,6 +172,25 @@ def colours_in_b(data, runs, halves, blobs):
                     lines.append(f"  half {at}: detail block, not one seen before; part B reading stops")
                     return lines, False
                 b.i += len(blob)
+        elif code == H_NEW and b.peek(2) == "10":
+            # A two-colour half: background, foreground, a byte with a 0 for
+            # each row holding foreground, then 8 bits for each such row
+            # (0 for foreground).
+            b.take(2)
+            bg, fg = (b.take(8), b.take(6), b.take(6)), (b.take(8), b.take(6), b.take(6))
+            rows = f"{b.take(8):08b}"
+            got = "".join(f"{b.take(8):08b}" if r == "0" else "11111111" for r in rows)
+            px = [c for row in halves[at] for c in row]
+            fg_px = {c for c, bit in zip(px, got) if bit == "0"}
+            bg_px = {c for c, bit in zip(px, got) if bit == "1"}
+            near = lambda c, v: (abs(v[0] - 1 - ycc(*c)[0]) <= 2 and abs(v[1] * 4 - ycc(*c)[1]) <= 6
+                                 and abs(v[2] * 4 - ycc(*c)[2]) <= 6)
+            ok = (len(fg_px) == 1 and len(bg_px) == 1 and near(next(iter(fg_px)), fg)
+                  and near(next(iter(bg_px)), bg))
+            lines.append(f"  half {at}: two colours, rows {rows} {'ok' if ok else 'MISMATCH'}")
+            if not ok:
+                return lines, False
+            last_flat = None
         elif code == H_NEW:
             prefix = b.take(2)
             if prefix == 0b00:
@@ -200,7 +223,7 @@ def colours_in_b(data, runs, halves, blobs):
         elif code == H_ABOVE:
             cols = colours(halves[at - HCOLS]) if at >= HCOLS else set()
             last_flat = None
-        if code in (H_NEW,) and last_flat is not None:
+        if code == H_NEW and last_flat is not None:
             if last_flat in recent:
                 recent.remove(last_flat)
             recent.insert(0, last_flat)

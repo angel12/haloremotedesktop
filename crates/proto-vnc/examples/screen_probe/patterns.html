@@ -18,7 +18,8 @@
   the screen's top left. #sweep does the same with one white block stepping
   through grid positions; #refs shows flat-colour rectangles in combinations;
   #prefix shows single cells of colour in set orders; #mixed, single cells
-  holding more than one colour; #mixed2, the same varying one thing at a time.
+  holding more than one colour; #mixed2, the same varying one thing at a time;
+  #cmask, coloured masks in one 8x8 half, a pixel at a time.
 -->
 <html>
 <head>
@@ -125,7 +126,7 @@ const cells = location.hash === "#cells";
 // #layout: a black screen with 16x16 blocks at known places on the screen's
 // grid (hide the browser's toolbar first, so page and screen line up). Each
 // step is a list of [x, y, f], f as for CELLS.
-const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed", "#mixed2"].includes(location.hash);
+const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed", "#mixed2", "#cmask"].includes(location.hash);
 const WHITE = () => W, GREY = () => [128, 128, 128], RED = () => [255, 0, 0];
 const at00 = (f) => [[0, 0, f]];
 let seed = 1;
@@ -265,6 +266,32 @@ const MIXED2 = [
   ["white pixel at 15,0 (right column not black)", [one(0, 0, (x, y) => (x === 15 && y === 0 ? W : K))]],
   ["white pixel at 0,0, then red at column 1", [one(0, 0, (x, y) => (x === 0 && y === 0 ? W : K)), [16, 0, () => R, 16, 8]]],
 ];
+// #cmask: the left 8x8 half of one cell, red on black unless named, varying
+// a pixel at a time, to see how masks in colours other than black and white
+// are compressed.
+const px = (pts, fg = R, bg = K) => [one(0, 0, (x, y) => (pts.some(([a, b]) => a === x && b === y) ? fg : (x < 8 ? bg : K)))];
+const area = (f, fg = R, bg = K) => [one(0, 0, (x, y) => (x < 8 && f(x, y) ? fg : (x < 8 ? bg : K)))];
+const CMASK = [
+  ...[[0, 0], [1, 0], [2, 0], [7, 0], [0, 1], [0, 7], [7, 7], [3, 4]].map(([x, y]) => [`red pixel at ${x},${y}`, px([[x, y]])]),
+  ["red pixels at 0,0 and 1,0", px([[0, 0], [1, 0]])],
+  ["red pixels at 0,0 and 0,1", px([[0, 0], [0, 1]])],
+  ["red pixels at 0,0 and 7,7", px([[0, 0], [7, 7]])],
+  ["red row 0", area((x, y) => y === 0)],
+  ["red rows 0-1", area((x, y) => y < 2)],
+  ["red rows 0-3", area((x, y) => y < 4)],
+  ["red column 0", area((x) => x === 0)],
+  ["red columns 0-1", area((x) => x < 2)],
+  ["red columns 0-3", area((x) => x < 4)],
+  ["red pixel at 0,0 on green", px([[0, 0]], R, G)],
+  ["blue pixel at 0,0 on black", px([[0, 0]], B, K)],
+  ["white pixel at 0,0 on red", px([[0, 0]], W, R)],
+  ["red stripes", area((x) => x & 1)],
+];
+if (location.hash === "#cmask") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of CMASK) LAYOUT.push([name, rects]);
+}
 if (location.hash === "#mixed2") {
   LAYOUT.length = 0;
   LAYOUT.push(["all black", []]);
