@@ -176,8 +176,8 @@ second connection (`screen_probe --capture`).
   parsed in 166, the halves matched the screen in 139, and part B read
   cleanly in 131. The mixed-cell captures (`#mixed`, `#mixed2`) account for
   most of the rest: coloured masks, three colours, photographic halves and
-  `1 000` after a coloured half. On the four flat captures that's 95 frames
-  read cleanly end to end, as before halves; the misses there are frames from
+  `1 000` after a coloured half. On the four flat captures that's 105 frames
+  read cleanly end to end (95 before halves); the misses there are frames from
   a capture's first moments, a version of the icon the decoder hasn't
   learned, and the two frames with a block on the bottom rows (row 66), which
   overrun the screen by two halves, so something about the last rows isn't
