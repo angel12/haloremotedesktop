@@ -17,6 +17,10 @@ pub enum Shortcut {
     FullScreen,
     /// Ctrl+Alt+I, the Mac's ⌥⌘I.
     ToggleInspector,
+    /// Tab, to the next field.
+    FocusNext,
+    /// Shift+Tab, to the previous field.
+    FocusPrevious,
 }
 
 pub fn shortcut(key: &Key, m: Modifiers) -> Option<Shortcut> {
@@ -38,6 +42,17 @@ pub fn shortcut(key: &Key, m: Modifiers) -> Option<Shortcut> {
         {
             Some(Shortcut::CloseTab)
         }
+        _ => None,
+    }
+}
+
+/// Tab and Shift+Tab, between fields. Kept out of [`shortcut`]: terminals and
+/// remote screens send Tab to the remote computer, so this only applies when no
+/// widget used the key.
+pub fn focus_move(key: &Key, m: Modifiers) -> Option<Shortcut> {
+    match key {
+        Key::Named(Named::Tab) if m.is_empty() => Some(Shortcut::FocusNext),
+        Key::Named(Named::Tab) if m == Modifiers::SHIFT => Some(Shortcut::FocusPrevious),
         _ => None,
     }
 }
@@ -73,6 +88,29 @@ mod tests {
         assert_eq!(
             shortcut(&Key::Named(Named::F11), Modifiers::empty()),
             Some(Shortcut::FullScreen)
+        );
+    }
+
+    #[test]
+    fn tab_moves_focus_but_stays_out_of_widget_shortcuts() {
+        let tab = Key::Named(Named::Tab);
+        assert_eq!(
+            shortcut(&tab, Modifiers::empty()),
+            None,
+            "Tab is the remote's"
+        );
+        assert_eq!(
+            focus_move(&tab, Modifiers::empty()),
+            Some(Shortcut::FocusNext)
+        );
+        assert_eq!(
+            focus_move(&tab, Modifiers::SHIFT),
+            Some(Shortcut::FocusPrevious)
+        );
+        assert_eq!(
+            focus_move(&tab, Modifiers::CTRL),
+            None,
+            "Ctrl+Tab is not ours"
         );
     }
 }

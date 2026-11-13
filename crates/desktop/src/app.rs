@@ -546,7 +546,9 @@ impl App {
             (
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }),
                 iced::event::Status::Ignored,
-            ) => crate::shortcuts::shortcut(&key, modifiers).map(Message::Shortcut),
+            ) => crate::shortcuts::shortcut(&key, modifiers)
+                .or_else(|| crate::shortcuts::focus_move(&key, modifiers))
+                .map(Message::Shortcut),
             _ => None,
         });
         let network = Subscription::run(network).map(Message::Network);
@@ -897,6 +899,8 @@ impl App {
                 }
             }
             Shortcut::ToggleInspector => return self.update(Message::ToggleInspector),
+            Shortcut::FocusNext => return iced::widget::operation::focus_next(),
+            Shortcut::FocusPrevious => return iced::widget::operation::focus_previous(),
             Shortcut::FullScreen => {
                 if self.full_screen || self.active.is_some() {
                     return self.set_full_screen(!self.full_screen);
