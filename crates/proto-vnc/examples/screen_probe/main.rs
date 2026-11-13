@@ -34,7 +34,7 @@
 //!   another records the screen in ZRLE in `zrle/`, to compare against.
 //!   Both stamp what they save with milliseconds since the start.
 //!   `patterns.html`, beside this file, puts known pictures on the screen;
-//!   `tools/timeline.py` and `tools/cells.py` line the two up.
+//!   `tools/timeline.py`, `tools/cells.py` and `tools/layout.py` line the two up.
 //!
 //! The `.env` holds `HALO_VNC_HOST`, optionally `HALO_VNC_PORT` (5900),
 //! `HALO_VNC_USER` and `HALO_VNC_PASSWORD`, as for `clipboard_probe`. No

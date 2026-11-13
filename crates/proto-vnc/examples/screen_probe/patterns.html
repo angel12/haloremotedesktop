@@ -11,6 +11,12 @@
   and only one 16x16 cell near the top left changes, every 2.5 seconds, so
   each change arrives as a small update whose pixels are known exactly. The
   cell sits on the screen's 16-pixel grid.
+
+  With #layout, the screen is black but for 16x16 blocks at set places on the
+  screen's grid, changing every 2.5 seconds. Hide the toolbar first (Safari:
+  View > Always Show Toolbar in Full Screen, unticked) so the page starts at
+  the screen's top left. #sweep does the same with one white block stepping
+  through grid positions.
 -->
 <html>
 <head>
@@ -114,6 +120,52 @@ const CELL_Y = (() => {
 const CELL_SECONDS = 2.5;
 const cells = location.hash === "#cells";
 
+// #layout: a black screen with 16x16 blocks at known places on the screen's
+// grid (hide the browser's toolbar first, so page and screen line up). Each
+// step is a list of [x, y, f], f as for CELLS.
+const layout = location.hash === "#layout" || location.hash === "#sweep";
+const WHITE = () => W, GREY = () => [128, 128, 128], RED = () => [255, 0, 0];
+const at00 = (f) => [[0, 0, f]];
+let seed = 1;
+const noise = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; const v = seed >> 23; return [v, v, v]; };
+const LAYOUT = [
+  ["all black", []],
+  ...[[0, 0], [16, 0], [32, 0], [48, 0], [64, 0], [128, 0], [1904, 0], [0, 16], [0, 32], [16, 16],
+      [0, 1056]].map(([x, y]) => [`white block at ${x},${y}`, [[x, y, WHITE]]]),
+  ["white at 0,0 and 16,0", [[0, 0, WHITE], [16, 0, WHITE]]],
+  ["white at 0,0, grey at 16,0", [[0, 0, WHITE], [16, 0, GREY]]],
+  ["white at 0,0 and 32,0", [[0, 0, WHITE], [32, 0, WHITE]]],
+  ["white at 0,0 and 0,16", [[0, 0, WHITE], [0, 16, WHITE]]],
+  ["grey block at 0,0", at00(GREY)],
+  ["0,0: left half white", at00((x) => (x < 8 ? W : K))],
+  ["0,0: top half white", at00((x, y) => (y < 8 ? W : K))],
+  ["0,0: top-left 8x8 white", at00((x, y) => (x < 8 && y < 8 ? W : K))],
+  ["0,0: white pixel at 0,0", at00((x, y) => (x === 0 && y === 0 ? W : K))],
+  ["0,0: white pixel at 15,15", at00((x, y) => (x === 15 && y === 15 ? W : K))],
+  ["0,0: white pixel at 1,0", at00((x, y) => (x === 1 && y === 0 ? W : K))],
+  ["0,0: 8x8 checks", at00((x, y) => (((x >> 3) ^ (y >> 3)) & 1 ? W : K))],
+  ["0,0: left white, right red", at00((x) => (x < 8 ? W : [255, 0, 0]))],
+  ["0,0: left grey, right white", at00((x) => (x < 8 ? [128, 128, 128] : W))],
+  ["0,0: white, red, blue", at00((x, y) => (x < 8 ? W : y < 8 ? [255, 0, 0] : [0, 0, 255]))],
+  ["0,0: horizontal ramp", at00((x) => { const v = x * 16; return [v, v, v]; })],
+  ["0,0: noise", at00(() => noise())],
+  ["red block at 0,0", at00(RED)],
+];
+// #sweep: like #layout, one white block stepping through grid positions
+// (in blocks), to map how a position is coded.
+const SWEEP_AT = [
+  ...Array.from({ length: 16 }, (_, c) => [c, 0]),
+  [16, 0], [17, 0], [31, 0], [32, 0], [33, 0], [63, 0], [64, 0], [100, 0], [118, 0],
+  [0, 1], [0, 2], [0, 3], [0, 4], [0, 8], [0, 16], [0, 32], [0, 66],
+  [1, 1], [2, 3], [5, 7], [119, 1],
+];
+if (location.hash === "#sweep") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [c, r] of SWEEP_AT) LAYOUT.push([`white block at column ${c}, row ${r}`, [[c * 16, r * 16, WHITE]]]);
+}
+const LAYOUT_SECONDS = 2.5;
+
 let at = -1;
 let timer = 0;
 function showCell(n) {
@@ -130,7 +182,29 @@ function showCell(n) {
   clearTimeout(timer);
   timer = setTimeout(() => showCell(at + 1), CELL_SECONDS * 1000);
 }
+function showLayout(n) {
+  at = n % LAYOUT.length;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  seed = 1;
+  for (const [bx, by, f] of LAYOUT[at][1]) {
+    const img = ctx.createImageData(16, 16);
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+      const [r, g, b] = f(x, y);
+      const i = (y * 16 + x) * 4;
+      img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = 255;
+    }
+    ctx.putImageData(img, bx, by);
+  }
+  document.title = `layout ${at}: ${LAYOUT[at][0]}`;
+  clearTimeout(timer);
+  timer = setTimeout(() => showLayout(at + 1), LAYOUT_SECONDS * 1000);
+}
 function show(n) {
+  if (layout) {
+    showLayout(n);
+    return;
+  }
   if (cells) {
     // Black once, then only the cell changes.
     ctx.fillStyle = "#000";
@@ -157,7 +231,7 @@ function size() {
   show(Math.max(at, 0));
 }
 window.addEventListener("resize", size);
-const next = () => (cells ? showCell(at + 1) : show(at + 1));
+const next = () => (layout ? showLayout(at + 1) : cells ? showCell(at + 1) : show(at + 1));
 window.addEventListener("click", next);
 window.addEventListener("keydown", (e) => { if (e.key === " ") next(); });
 window.addEventListener("hashchange", () => location.reload());

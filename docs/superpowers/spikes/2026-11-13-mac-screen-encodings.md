@@ -60,10 +60,27 @@ second connection (`screen_probe --capture`).
 - **First rectangle, 0×0:** 129 bytes: a count (2), then two 8×8
   quantisation tables, natural order (luma; chroma, symmetric, capped at 75).
   Sent once, before any pixels. Presumably for photographic blocks.
-- **Every pixel rectangle:** `00 0f 19 00`, a u16, then a bit stream, MSB
-  first, ending with `0000001101101` and zero padding to a byte. Not baseline
-  or arithmetic JPEG: cjpeg's output for the same block with these tables
-  shares nothing with it.
+- **Every pixel rectangle:** `00 0f 19 00`, a u16, then two bit streams,
+  MSB first. The u16 is the byte offset, from the rectangle's start, of the
+  second: part A runs from byte 6 to it, part B from it to the end (in every
+  capture so far, length − u16 was the same whenever only the layout moved).
+  Part B ends with `0000001101101` and zero padding to a byte. Neither is
+  baseline or arithmetic JPEG: cjpeg's output for the same block with these
+  tables shares nothing with them.
+- **Part A is the layout; part B the values.** Moving a block changes part A
+  (a few bytes per block) and leaves part B alone; recolouring one changes only
+  part B.
+- **Part A repeats.** Its first section appears twice, almost exactly, then a
+  third, different one: perhaps one per plane, or per 8-pixel row of the
+  16-pixel block row. Not settled.
+- **Runs of empty 16×16 blocks** (counted along a block row, left to right)
+  are coded as: run 1, `0`; runs 2–8, `1` and the run − 2 in 3 bits (`111` is
+  kept back as an escape); runs 9–136, `1111 1` and the run − 9 in 7 bits.
+  Longer runs, as when skipping down whole rows, use a further escape
+  (`1111 0…`), not yet decoded. Each section starts with `0100 0001` or
+  `0010 0001`, and a flat white block shows as `0000 1000` (with a bit before
+  it whose meaning isn't clear). Checked with one white block at columns 0–17,
+  31–33, 63, 64, 100 and 118 of the top row (`patterns.html#sweep`).
 - **Structure first, values last.** Changing only a cell's colour changes only
   the last ~10–20 bytes of a 3 KB full-screen stream, wherever the cell is,
   and leaves the u16 alone. Changing its shape changes the u16 and bytes all
@@ -90,8 +107,9 @@ second connection (`screen_probe --capture`).
 
 1. Keep decoding 1011, with `patterns.html#cells` up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - the layout section: block types (skip, flat, two-colour, DCT), the order
-     blocks are visited in, how runs are coded, and what the u16 counts;
+   - the layout section: long runs (row skips), the section starts, block
+     types (flat, two-colour, DCT) and what the repeated sections are; the
+     `#sweep` capture's rows 1–66 are the data for the row skips;
    - two-colour blocks: the mask's coding, and which colours go where;
    - photographic blocks: how DCT coefficients are coded with the tables;
    - the second pass.
