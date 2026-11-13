@@ -16,7 +16,7 @@
   screen's grid, changing every 2.5 seconds. Hide the toolbar first (Safari:
   View > Always Show Toolbar in Full Screen, unticked) so the page starts at
   the screen's top left. #sweep does the same with one white block stepping
-  through grid positions.
+  through grid positions; #refs shows flat-colour rectangles in combinations.
 -->
 <html>
 <head>
@@ -123,7 +123,7 @@ const cells = location.hash === "#cells";
 // #layout: a black screen with 16x16 blocks at known places on the screen's
 // grid (hide the browser's toolbar first, so page and screen line up). Each
 // step is a list of [x, y, f], f as for CELLS.
-const layout = location.hash === "#layout" || location.hash === "#sweep";
+const layout = ["#layout", "#sweep", "#refs"].includes(location.hash);
 const WHITE = () => W, GREY = () => [128, 128, 128], RED = () => [255, 0, 0];
 const at00 = (f) => [[0, 0, f]];
 let seed = 1;
@@ -164,6 +164,41 @@ if (location.hash === "#sweep") {
   LAYOUT.push(["all black", []]);
   for (const [c, r] of SWEEP_AT) LAYOUT.push([`white block at column ${c}, row ${r}`, [[c * 16, r * 16, WHITE]]]);
 }
+// #refs: like #layout, rectangles of flat colour (x, y, w, h in pixels), to
+// see how a run says what it is of: new colours, repeats, neighbours above.
+const R = [255, 0, 0], G = [0, 255, 0], B = [0, 0, 255], Y = [255, 255, 0];
+const sq = (c, r, colour) => [c * 16, r * 16, 16, 16, colour];
+const REFS = [
+  ["white at column 0", [sq(0, 0, W)]],
+  ["red at column 0", [sq(0, 0, R)]],
+  ["red at columns 0 and 2", [sq(0, 0, R), sq(2, 0, R)]],
+  ["red at 0, green at 2", [sq(0, 0, R), sq(2, 0, G)]],
+  ["red 0, green 2, red 4", [sq(0, 0, R), sq(2, 0, G), sq(4, 0, R)]],
+  ["red green blue red green blue, every other column",
+   [R, G, B, R, G, B].map((c, i) => sq(2 * i, 0, c))],
+  ["red yellow green blue twice, every other column",
+   [R, Y, G, B, R, Y, G, B].map((c, i) => sq(2 * i, 0, c))],
+  ["red at columns 0 and 1", [sq(0, 0, R), sq(1, 0, R)]],
+  ["red at 0, green at 1", [sq(0, 0, R), sq(1, 0, G)]],
+  ["red at rows 0 and 1", [sq(0, 0, R), sq(0, 1, R)]],
+  ["red at row 0, green at row 1", [sq(0, 0, R), sq(0, 1, G)]],
+  ["red at rows 0 and 2", [sq(0, 0, R), sq(0, 2, R)]],
+  ["white at columns 0, 2 and 4", [sq(0, 0, W), sq(2, 0, W), sq(4, 0, W)]],
+  ["grey at column 0", [sq(0, 0, [128, 128, 128])]],
+  ["red at column 5", [sq(5, 0, R)]],
+  ["white top half (one cell) at 0,0", [[0, 0, 16, 8, W]]],
+  ["white bottom half (one cell) at 0,8", [[0, 8, 16, 8, W]]],
+  ["white top half, red bottom half", [[0, 0, 16, 8, W], [0, 8, 16, 8, R]]],
+  ["white 32x8 (two cells) at 0,0", [[0, 0, 32, 8, W]]],
+  ["red 16x8 at 0,0 and 32,0", [[0, 0, 16, 8, R], [32, 0, 16, 8, R]]],
+];
+if (location.hash === "#refs") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of REFS) {
+    LAYOUT.push([name, rects.map(([x, y, w, h, colour]) => [x, y, () => colour, w, h])]);
+  }
+}
 const LAYOUT_SECONDS = 2.5;
 
 let at = -1;
@@ -187,11 +222,11 @@ function showLayout(n) {
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   seed = 1;
-  for (const [bx, by, f] of LAYOUT[at][1]) {
-    const img = ctx.createImageData(16, 16);
-    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+  for (const [bx, by, f, bw = 16, bh = 16] of LAYOUT[at][1]) {
+    const img = ctx.createImageData(bw, bh);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
       const [r, g, b] = f(x, y);
-      const i = (y * 16 + x) * 4;
+      const i = (y * bw + x) * 4;
       img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = 255;
     }
     ctx.putImageData(img, bx, by);

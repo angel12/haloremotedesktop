@@ -76,28 +76,36 @@ second connection (`screen_probe --capture`).
   other, so it shows up twice, a row of cells apart. (What looked like a
   repeated section was the two cell rows of the 16-pixel-tall icon a Mac
   shows at the top right while shared.)
-- **Run lengths** (in cells) are coded as:
-  - 1: `0`;
-  - 2–8: `1` and the length − 2 in 3 bits (`111` is the escape);
-  - 9–72: `1111 1 0` and the length − 9 in 6 bits;
-  - longer: `1111 1 1`, the length's remainder in 6 bits (r), then 9 bits
-    (q); the length is 64 × q + r + 9.
-  Checked with one white block at columns 0–17, 31–33, 63, 64, 100 and 118
-  of the top row and at rows 2, 3, 4, 8, 16, 32 and 66 of the first column
-  (`patterns.html#sweep`): for example, the run of black from the end of the
-  icon to a block on row 66 is 15,600 cells, coded with r = 39 and q = 243.
-- **What a run is of** comes before its length. On a black screen: white
-  cells show as `000 100` or `0000 100`, the icon's cells as `101 100`, and
-  black as `0100 0001` or `0010 0001`. Which form appears depends on what came
-  before (and perhaps on the cell above), so these look like references to
-  recent colours or to the row above, not fixed codes. After a short or medium
-  run there is one more bit (`1` after 2–8, `0` after 9–72) that isn't
-  explained. Part A ends with `…1000 0000 1011 0110 1000`.
-- **The block is 16×16.** A flat 16×16 cell on the 16-pixel grid adds one
-  colour value. The same cell 4 pixels off the grid adds two, one per 16×16
-  block it touches, though neither block is flat (cell and black). Their layout
-  bits did not change with the colour, so a partly covered block looks like
-  two colours plus a mask.
+- **Part A is a list of runs:** what the run is of, then how many cells.
+  - **What:** a 7-bit code, with one bit before it: `1` right after a run of
+    2–8, `0` after a run of 1 or 9–72, at the very start, and none after a
+    longer run. Codes seen so far:
+    - `100 0001`: a new flat colour, the next entry in part B;
+    - `010 0001`: the colour of the cell directly above (no entry in part B);
+    - `000 1000`: white (no entry in part B);
+    - `101 1000`: a detailed block (the shared-screen icon), the next entry
+      in part B.
+    Busier screens show more codes (`0101 1001`, `1010 1101` and others),
+    presumably two-colour and photographic blocks. Not yet worked out.
+  - **How many** (cells): 1, nothing; 2–8, `1` and the count − 2 in 3 bits
+    (`111` is the escape); 9–72, `1111 1 0` and the count − 9 in 6 bits;
+    more, `1111 1 1`, a 6-bit remainder r and a 9-bit q, for 64 × q + r + 9.
+  Checked with blocks at columns 0–17, 31–33, 63, 64, 100 and 118 of the top
+  row and rows 2, 3, 4, 8, 16, 32 and 66 (`patterns.html#sweep`), and with
+  runs of red, green, blue, yellow and white side by side, stacked and
+  repeated (`patterns.html#refs`). For example, the run of black from the
+  icon to a block on row 66 is 15,600 cells: r = 39, q = 243.
+  Part A ends with `…1000 0000 1011 0110 1000`.
+- **Part B is a list of entries in scan order,** one for each run that
+  needs data, each starting `00`. A flat colour is 20 bits: Y 8, Cb 6, Cr 6
+  (below). A detailed block carries its own data (the icon's is about 30
+  bytes); how it is coded isn't known. In a frame with red, green, then black
+  across the top, part B held exactly red, green, black and the icon.
+- **A flat 16×16 square on the grid adds one colour entry:** its top cell
+  is a new colour and its bottom cell copies the cell above. The same square
+  4 pixels off the grid added two entries, and those cells (part square, part
+  black) kept the same layout bits whatever the colour, so a mixed cell looks
+  like colours plus a mask (one of the codes not yet worked out).
 - **A flat colour is 20 bits, Y 8, Cb 6, Cr 6,** in JPEG's (BT.601
   full-range) YCbCr: Y is stored as floor(Y) + 1, Cb and Cr as about a
   quarter of their value. Checked against 27 colours (greys 1–255, Cb and Cr
@@ -105,16 +113,17 @@ second connection (`screen_probe --capture`).
 - **Two passes.** After a change the Mac sends the rectangle once, then
   again about 1.5 seconds later. In these captures the two were identical;
   over busier content they differ (perhaps a refinement pass).
-- **Flat areas cost under a bit per 8×8.** A full screen of one colour plus
-  Safari's toolbar is about 3.5 KB, with long runs of all-1 or all-0 bits,
-  so the layout part is run-length or similar coded.
 
 ## Next steps
 
-1. Keep decoding 1011, with `patterns.html#cells` up on the Mac and
+1. Keep decoding 1011, with one of `patterns.html`'s modes (`#cells`,
+   `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
+   up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - what the runs are of: the colour or block codes before each run, the
-     extra bit after short runs, and block types (two-colour, DCT);
+   - the other run codes (two-colour and photographic blocks) and how their
+     part B entries are coded, using `patterns.html#layout`'s shapes inside a
+     block; then write a decoder for what is known and check it against the
+     captures, which will show what is still missing;
    - two-colour blocks: the mask's coding, and which colours go where;
    - photographic blocks: how DCT coefficients are coded with the tables;
    - the second pass.
