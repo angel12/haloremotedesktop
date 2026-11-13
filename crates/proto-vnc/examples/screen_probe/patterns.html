@@ -18,7 +18,7 @@
   the screen's top left. #sweep does the same with one white block stepping
   through grid positions; #refs shows flat-colour rectangles in combinations;
   #prefix shows single cells of colour in set orders; #mixed, single cells
-  holding more than one colour.
+  holding more than one colour; #mixed2, the same varying one thing at a time.
 -->
 <html>
 <head>
@@ -125,7 +125,7 @@ const cells = location.hash === "#cells";
 // #layout: a black screen with 16x16 blocks at known places on the screen's
 // grid (hide the browser's toolbar first, so page and screen line up). Each
 // step is a list of [x, y, f], f as for CELLS.
-const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed"].includes(location.hash);
+const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed", "#mixed2"].includes(location.hash);
 const WHITE = () => W, GREY = () => [128, 128, 128], RED = () => [255, 0, 0];
 const at00 = (f) => [[0, 0, f]];
 let seed = 1;
@@ -245,6 +245,31 @@ const MIXED = [
   ["grey ramp", [one(0, 0, (x) => [x * 16, x * 16, x * 16])]],
   ["noise", [one(0, 0, () => noise())]],
 ];
+// #mixed2: the same single cell, varying one thing at a time.
+const leftCols = (n, a = W, b = K) => (x) => (x < n ? a : b);
+const topRows = (n, a = W, b = K) => (x, y) => (y < n ? a : b);
+const MIXED2 = [
+  ...[1, 2, 4, 8, 12, 15].map((n) => [`left ${n} columns white`, [one(0, 0, leftCols(n))]]),
+  ...[1, 2, 4, 7].map((n) => [`top ${n} rows white`, [one(0, 0, topRows(n))]]),
+  ["left 8 columns black on white", [one(0, 0, leftCols(8, K, W))]],
+  ["black pixel at 0,0 on white", [one(0, 0, (x, y) => (x === 0 && y === 0 ? K : W))]],
+  ["white pixel at 8,4", [one(0, 0, (x, y) => (x === 8 && y === 4 ? W : K))]],
+  ["stripes starting white", [one(0, 0, (x) => (x & 1 ? K : W))]],
+  ["left 4 columns red on black", [one(0, 0, leftCols(4, R, K))]],
+  ["left 4 columns white on red", [one(0, 0, leftCols(4, W, R))]],
+  ["left 4 columns red on green", [one(0, 0, leftCols(4, R, G))]],
+  ["red pixel at 0,0 on black", [one(0, 0, (x, y) => (x === 0 && y === 0 ? R : K))]],
+  ["red pixel at 0,0 on green", [one(0, 0, (x, y) => (x === 0 && y === 0 ? R : G))]],
+  ["red stripes on black", [one(0, 0, (x) => (x & 1 ? R : K))]],
+  ["white pixel at 0,0, cell at column 3", [one(3, 0, (x, y) => (x === 0 && y === 0 ? W : K))]],
+  ["white pixel at 15,0 (right column not black)", [one(0, 0, (x, y) => (x === 15 && y === 0 ? W : K))]],
+  ["white pixel at 0,0, then red at column 1", [one(0, 0, (x, y) => (x === 0 && y === 0 ? W : K)), [16, 0, () => R, 16, 8]]],
+];
+if (location.hash === "#mixed2") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of MIXED2) LAYOUT.push([name, rects]);
+}
 if (location.hash === "#mixed") {
   LAYOUT.length = 0;
   LAYOUT.push(["all black", []]);
