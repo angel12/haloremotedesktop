@@ -64,10 +64,15 @@ EOF
 linked="libasound2 | libasound2t64, libc6, libgcc-s1, libstdc++6, zlib1g"
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
     mkdir -p "$work/shlibs/debian"
-    printf 'Source: halo-desktop\n\nPackage: halo-desktop\n' > "$work/shlibs/debian/control"
-    linked=$(cd "$work/shlibs" && dpkg-shlibdeps -O "$stage/usr/bin/halo" \
+    # dpkg-shlibdeps reads the binary package's stanza, which needs an Architecture.
+    printf 'Source: halo-desktop\n\nPackage: halo-desktop\nArchitecture: any\n' \
+        > "$work/shlibs/debian/control"
+    # Not in a pipeline, so a failure stops the build instead of leaving Depends empty.
+    shlibs=$(cd "$work/shlibs" && dpkg-shlibdeps -O "$stage/usr/bin/halo")
+    linked=$(printf '%s\n' "$shlibs" \
         | sed -n 's/^shlibs:Depends=//p' \
         | sed -E 's/libasound2t64( \([^)]*\))?/libasound2t64\1 | libasound2\1/')
+    [ -n "$linked" ] || { echo "dpkg-shlibdeps found no libraries" >&2; exit 1; }
 fi
 size=$(du -sk "$stage/usr" | cut -f1)
 
