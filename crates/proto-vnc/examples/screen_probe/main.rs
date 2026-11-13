@@ -193,6 +193,20 @@ fn sweep() -> Vec<Setup> {
         }),
         with("Hextile", &|s| s.prefer = vec![ENC_HEXTILE]),
         with("Zlib", &|s| s.prefer = vec![ENC_ZLIB]),
+        with("Apple 1011", &|s| {
+            s.prefer = vec![APPLE_1011, m::ENC_ZRLE];
+            s.prefer.extend(APPLE_META);
+        }),
+        with("Apple 1011, early request", &|s| {
+            s.prefer = vec![APPLE_1011, m::ENC_ZRLE];
+            s.prefer.extend(APPLE_META);
+            s.early = true;
+        }),
+        with("Apple 1002", &|s| {
+            s.prefer = vec![APPLE_1002, m::ENC_ZRLE];
+            s.prefer.extend(APPLE_META);
+        }),
+        // Kept last: the capture test and --capture's default look for it.
         with("Apple encodings first", &|s| {
             s.prefer = APPLE_PIXEL.to_vec();
             s.prefer.push(m::ENC_ZRLE);

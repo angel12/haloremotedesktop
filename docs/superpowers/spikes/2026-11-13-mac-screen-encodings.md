@@ -5,42 +5,50 @@
 app and Devolutions Remote Desktop Manager. Where does the time go, and what
 can Halo do about it?
 
-Measured against a Mac mini on macOS 26 (1920×1080) **over a VPN** (the
-viewer was off-site; not the LAN, as first written here), with a video playing
-full-screen, using `screen_probe` (`crates/proto-vnc/examples/screen_probe`).
-Each setup ran once for 10 seconds, so differences of about one update a
-second may be noise. The verdict below is from that VPN link; on the LAN the
-network may matter less and the rates may differ, so rerun the sweep there
-before relying on the numbers. Captures from round 5 of the 1011 work on are
-from the LAN.
+Measured against a Mac mini on macOS 26 (1920×1080) with a video playing
+full-screen, using `screen_probe` (`crates/proto-vnc/examples/screen_probe`),
+twice: first **over a VPN** (the viewer off-site; first written up here as the
+LAN, which it wasn't), then on the **LAN**. Each setup ran once for 10
+seconds over whatever the video showed, so the share of the screen each update
+covered varied (30–70%) and differences of a few updates a second may be
+noise. Captures from round 5 of the 1011 work on are from the LAN.
 
 ## Verdict
 
-- **The Mac's ZRLE encoder is the bottleneck** (over the VPN), not the
-  network and not Halo.
-  ZRLE peaks at 8–10 updates a second. 16-bit colour halves the bytes but
-  doesn't raise the rate; Raw moved 20–23 MB/s on the same link while ZRLE used
-  about 9; each update takes ~35 ms to read but arrives 100–130 ms after the
-  last one. Halo's ZRLE decoder takes 8–11 ms per update.
-- **Asking for the next update early helps about 20%** (6.7 → 8.8 a second
-  plain, 8.2 → 9.9 on Apple's 003.889). Halo now sends the next request as soon
-  as an update's header arrives. More than one outstanding request does nothing:
-  the Mac answers one at a time.
+- **Apple's encoding 1011 is far faster than anything else,** on either
+  link: about 55 updates a second on the LAN (an update every 18 ms) at
+  1.5 MB/s, against 16–25 for ZRLE at 15 MB/s; over the VPN, 15.6 against
+  8–10. It is a proprietary codec; most of this note is about decoding it.
+- **The VPN was holding ZRLE back,** not only the Mac's encoder: on the LAN
+  the same ZRLE setups ran 2–3 times as fast (16–25 updates a second, gaps of
+  37–64 ms against 120–136 ms). With one request outstanding, every update
+  waits a round trip, which a VPN makes long. (The first write-up blamed the
+  encoder alone.) On the LAN, the encoder looks like the limit again: ZRLE
+  tops out near 15 MB/s while Raw moved 34 MB/s on the same link.
+- **Asking for the next update early helps on both links,** about 20–25%
+  (LAN: 15.8 → 19.6 plain, 24.6 → 29.5 on Apple's 003.889; VPN: 6.7 → 8.8 and
+  8.2 → 9.9). Halo now does this. More than one outstanding request doesn't
+  help, and sometimes hurts: the Mac answers one at a time.
+- **16-bit colour halves the bytes** on both links and raised the rate on
+  the LAN in one of the two runs (15.8 → 29.1 plain; 24.6 → 26.8 on 003.889).
+  Worth offering as a setting, mainly for slow links.
 - **The Mac ignores Tight and Hextile** (it answers with ZRLE and Raw), and
-  Zlib is no better than ZRLE.
-- **Apple's encoding 1011 is the fast path:** 15.6 updates a second at about
-  0.6 MB/s, with a full screen in ~80 KB (ZRLE: ~1 MB for half the screen). It
-  is a proprietary DCT codec. Supporting it means reverse-engineering its
-  entropy coding; see below.
+  Zlib is no better than ZRLE. Apple's 1000 and 1002 run at about 27 updates
+  a second on the LAN (an update every 35 ms): 1000 is black and white, 1002
+  is 16-bit colour in zlib and only a little faster than ZRLE.
 
-| Setup (003.889) | Updates/s | MB/s | KB/update |
-|---|---|---|---|
-| ZRLE, as Halo did | 8.2 | 8.84 | 1074 |
-| ZRLE, early request (Halo now) | 9.9 | 10.34 | 1040 |
-| ZRLE, 16-bit | 9.8 | 4.99 | 511 |
-| Apple 1002 | 8.6 | 4.73 | 549 |
-| Apple 1000 | 9.5 | 0.29 | 31 |
-| Apple 1011 | 15.6 | 0.60 | 38 |
+| Setup (003.889) | LAN updates/s | LAN MB/s | LAN KB/update | VPN updates/s | VPN MB/s |
+|---|---|---|---|---|---|
+| ZRLE, as Halo did | 24.6 | 15.3 | 623 | 8.2 | 8.8 |
+| ZRLE, early request (Halo now) | 29.5 | 19.1 | 649 | 9.9 | 10.3 |
+| ZRLE, 16-bit | 26.8 | 6.8 | 252 | 9.8 | 5.0 |
+| Apple 1002 | 26.4 | 8.5 | 322 | 8.6 | 4.7 |
+| Apple 1000 | 27.0 | 0.5 | 19 | 9.5 | 0.3 |
+| Apple 1011 | 55.6 | 1.7 | 30 | 15.6 | 0.6 |
+| Apple 1011, early request | 55.9 | 1.4 | 25 | – | – |
+
+Halo's own ZRLE decoder took 5–11 ms per update in every run, so Halo's
+decoding is not the limit at these rates.
 
 ## Apple's encodings
 
