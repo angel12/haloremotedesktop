@@ -1,0 +1,43 @@
+[package]
+name = "halo-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Halo for Linux and Windows: an iced front end over halo-ffi"
+
+[[bin]]
+name = "halo"
+path = "src/main.rs"
+
+[dependencies]
+halo-ffi = { path = "../ffi" }
+halo-framebuffer.workspace = true
+iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "crisp", "thread-pool", "linux-theme-detection", "x11", "wayland", "qr_code"] }
+# Vault keys between unlocks: Secret Service on Linux, Credential Manager on Windows.
+keyring = "4"
+# The terminal emulator behind SSH tabs (the same one Alacritty uses).
+alacritty_terminal = "0.26"
+serde.workspace = true
+serde_json.workspace = true
+directories = "6"
+chrono.workspace = true
+# RDP sound: ALSA (and PipeWire through it) on Linux, WASAPI on Windows.
+cpal = "0.18"
+zeroize.workspace = true
+# SF-Symbol-like icons: the Lucide icon font (ISC).
+lucide-icons = "1.72"
+
+[dev-dependencies]
+halo-ssh-testserver.workspace = true
+russh.workspace = true
+halo-vnc-testserver.workspace = true
+halo-rdp-testserver.workspace = true
+halo-proxmox-testserver.workspace = true
+halo-pikvm-testserver.workspace = true
+halo-server-testserver.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

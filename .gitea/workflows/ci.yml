@@ -13,6 +13,12 @@ jobs:
         with:
           toolchain: 1.94.0
       - uses: Swatinem/rust-cache@v2
+      # The desktop app's sound (cpal) builds against ALSA's headers.
+      - name: ALSA headers
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends libasound2-dev pkg-config
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -30,6 +36,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The desktop app's sound (cpal) builds against ALSA's headers, and halo-h264's
+      # FFmpeg decoder is tested against the system's libavcodec (loaded at run time).
+      - name: ALSA headers and FFmpeg
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends libasound2-dev pkg-config libavcodec-dev
       - name: Temp dir on tmpfs
         # The store tests commit to SQLite row by row; on the container's disk every fsync is
         # slow, which made halo-core-store and halo-ffi take minutes instead of seconds.
@@ -53,6 +66,50 @@ jobs:
       # The same for the GL.iNet / PiKVM capture feature (raw frames, redaction, recording).
       - run: cargo test -p halo-proto-pikvm --features capture --locked
       - run: cargo clippy -p halo-proto-pikvm --all-targets --features capture --locked -- -D warnings
+
+  desktop:
+    # The Linux desktop app's release build, on pushes to main once the Rust jobs pass:
+    # a .deb for Debian and Ubuntu (scripts/package-deb.sh), and a tarball of bin/ and
+    # share/ (`tar -xf … -C ~/.local` installs it for one user). packaging/linux/arch
+    # has the Arch package.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [msrv, rust]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-release
+      - name: ALSA headers, desktop-file-utils and dpkg-dev
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends libasound2-dev pkg-config \
+            desktop-file-utils dpkg-dev
+      - run: desktop-file-validate packaging/linux/com.spencermcguire.halord.desktop
+      - run: cargo build --release --locked -p halo-desktop
+      - name: Package
+        # Versions count up with the run number, so apt sees each build as newer.
+        env:
+          RUN: ${{ github.run_number }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          name=halo-$version-${GITHUB_SHA::7}-linux-$(uname -m)
+          mkdir -p dist
+          scripts/install-linux.sh --binary target/release/halo --destdir "build/$name" --prefix /
+          strip --strip-unneeded "build/$name/bin/halo"
+          tar -czf "dist/$name.tar.gz" -C "build/$name" .
+          deb=$(scripts/package-deb.sh --binary target/release/halo \
+            --version "$version+r$RUN.g${GITHUB_SHA::7}" --out dist)
+          dpkg-deb --info "$deb"
+          echo "NAME=halo-$version-${GITHUB_SHA::7}-linux" >> "$GITHUB_ENV"
+          ls -l dist
+      - uses: actions/upload-artifact@v3
+        # Keep v3 pending deployment-specific validation; see docs/rust-ci.md.
+        with:
+          name: ${{ env.NAME }}
+          path: dist/*
 
   docker:
     # The server image (spec §3.1): linux/amd64, pushed to Gitea's registry on pushes to

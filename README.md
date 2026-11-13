@@ -34,6 +34,7 @@ crates/            Rust workspace (see Cargo.toml for the member list)
   bounded-queue    Nonblocking admission queue for duplex protocols
   *-testserver     Test-only servers for each protocol (never shipped)
   ffi              UniFFI bindings (halo-ffi) and the uniffi-bindgen binary
+  desktop          The Linux and Windows app (iced), linking halo-ffi directly
 app/               SwiftUI app for macOS, iOS and iPadOS
   project.yml      XcodeGen spec (targets Halo, HaloTests, HaloUITests)
   Halo/            App sources
@@ -134,6 +135,111 @@ download (`xcodebuild -downloadComponent MetalToolchain`).
 
 Signed builds for daily use and TestFlight go through `scripts/archive.sh`; see
 [docs/beta-release.md](docs/beta-release.md).
+
+## Desktop app (Linux, Windows): build and run
+
+`crates/desktop` is an [iced](https://iced.rs) app over the same `halo-ffi` API the
+SwiftUI app uses, linked as a Rust library.
+
+- Vaults: create, unlock, rename, change the passphrase or Recovery Key, backups and
+  snapshots, remove, and auto-lock after a few minutes without use.
+- Library: folders, computers and their connections, edited through the core's
+  inspector model; saved credentials and SSH keys; search, favorites, a Trash, and
+  moving or copying between vaults.
+- Connections, each in a tab: SSH (a terminal built on `alacritty_terminal`), RDP (with
+  sound, through cpal), VNC, Screen Sharing, Proxmox VE consoles (with a guest picker)
+  and GL.iNet / PiKVM (H.264, see below). A remote screen is drawn with wgpu from the
+  session's framebuffer, with the remote pointer, and redrawn only when a frame arrives.
+- Remote screens have a toolbar: Send Keys (Ctrl+Alt+Del, the Windows key and others
+  the desktop would keep), fit or actual size, full screen (F11), Proxmox power
+  controls, and typing the clipboard into a KVM. RDP follows the connection's
+  resolution and scaling settings.
+- Tabs come back, disconnected, on the next launch. Ctrl+Page Up and Page Down switch
+  tabs, Ctrl+Shift+W closes one, and reconnects retry when the network changes.
+- Sync through a Halo server: sign in (with a one-time code, or setting up an
+  authenticator for a directory account), set up or unlock the key pair with the Halo
+  passphrase or Recovery Key, and create server vaults. The account page changes the
+  password and passphrase, makes a new Recovery Key and shows the account's activity.
+  iCloud is Apple-only.
+- Shared vaults: a vault's Members page lists who has it and how, compares
+  fingerprints (digits and QR codes), and lets Managers add, change and remove people
+  and directory group rules, share single credentials, switch admin recovery and
+  re-add members whose keys were reset. It also has the vault's history, the sign-ins
+  saved for you ("Save for me" on the connect prompt), and Leave. Viewers see the
+  library read-only.
+- Recovery: Recovery admins set up or replace the server's Recovery Key, share it with
+  other admins and approve or deny requests; someone who lost both their passphrase and
+  Recovery Key asks for recovery from the unlock screen, and their vaults come back
+  once an admin approves.
+
+Settings › Remember Vault Keys, on by default, keeps vault keys in the system keyring
+(Secret Service on Linux, Credential Manager on Windows), so vaults unlock by
+themselves at launch. Turn it off to type the passphrase each time instead.
+
+Building it on Linux needs ALSA's headers (`libasound2-dev` on Debian and Ubuntu,
+`alsa-lib` on Arch) and a C++ compiler for OpenH264.
+
+```bash
+cargo run -p halo-desktop
+```
+
+Its data lives in `~/.local/share/halo` on Linux. For a throwaway run, point it at
+another folder and leave the keyring alone:
+
+```bash
+HALO_DATA_DIR=/tmp/halo-try HALO_NO_KEYRING=1 cargo run -p halo-desktop
+```
+
+`HALO_MUTE=1` keeps RDP sound off (`test-rdpd` plays a test tone), and
+`HALO_DEBUG_EVENTS=1` prints each session event to stderr.
+
+H.264 (GL.iNet / PiKVM) is decoded by the first of these that works:
+
+1. Cisco's prebuilt OpenH264, if `HALO_OPENH264_LIB` names one (such as
+   `libopenh264-2.7.0-linux64.8.so` from `ciscobinary.openh264.org`). It loads only if
+   its SHA-256 is one of Cisco's published 2.6.0 or 2.7.0 builds.
+2. On Linux, the system's FFmpeg (`libavcodec` 58–63, FFmpeg 4–9), loaded at run time:
+   Halo doesn't link or ship it. A distribution whose FFmpeg has no H.264 (Fedora's
+   default) falls through to the next. `HALO_H264_DECODER=openh264` skips it.
+3. OpenH264 compiled into the app.
+
+H.264 is covered by patents, whatever the code's license: Cisco's patent license
+applies only to its own binaries, and a distribution's FFmpeg is the distribution's
+call. The `halo-h264` tests check FFmpeg and Cisco's library decode exactly as the
+built-in code does; the FFmpeg tests skip without FFmpeg, and Cisco's run when
+`HALO_OPENH264_LIB` is set:
+
+```bash
+HALO_OPENH264_LIB=/path/to/libopenh264-2.7.0-linux64.8.so cargo test -p halo-h264
+```
+
+### Installing on Linux
+
+`scripts/install-linux.sh` installs the release binary with its `.desktop` entry
+(app ID `com.spencermcguire.halord`), icons, AppStream metadata and third-party
+notices (`crates/desktop/ThirdPartyNotices.txt`, written by
+`scripts/third-party-notices.py` with the Apple app's). For one user:
+
+```bash
+cargo build --release --locked -p halo-desktop
+scripts/install-linux.sh --prefix ~/.local
+```
+
+On Arch, `packaging/linux/arch/PKGBUILD` builds the main branch as `halo-desktop-git`
+(`makepkg -si` in that folder). `scripts/package-deb.sh` builds a `.deb` for Debian and
+Ubuntu (it needs `dpkg-deb`, and `dpkg-dev` for versioned dependencies). On pushes to
+main, CI's `desktop` job uploads both a `.deb` and a tarball of `bin/` and `share/`
+(`tar -xf halo-….tar.gz -C ~/.local`). The icons in
+`packaging/linux/icons` and the window icon `crates/desktop/assets/icon-64.rgba`
+(raw 64×64 RGBA) are the Mac app icon resized:
+
+```bash
+src=app/Halo/Resources/Assets.xcassets/AppIcon.appiconset/mac-512@2x.png
+for s in 16 24 32 48 64 128 256 512; do
+  magick $src -filter Lanczos -resize ${s}x$s -strip PNG32:packaging/linux/icons/halo-$s.png
+done
+magick $src -filter Lanczos -resize 64x64 -depth 8 RGBA:crates/desktop/assets/icon-64.rgba
+```
 
 ## Local test servers
 

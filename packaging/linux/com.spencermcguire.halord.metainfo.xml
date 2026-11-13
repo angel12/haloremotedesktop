@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.spencermcguire.halord</id>
+  <name>Halo</name>
+  <summary>Connect to your computers over SSH, RDP, VNC, Proxmox and KVM</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <developer id="com.spencermcguire">
+    <name>Spencer McGuire</name>
+  </developer>
+  <description>
+    <p>
+      Halo keeps your computers and their sign-ins in an encrypted vault, and opens
+      them in tabs: terminals over SSH, and remote screens over RDP, VNC, Proxmox VE
+      consoles and GL.iNet or PiKVM devices.
+    </p>
+    <p>
+      Vaults sync between your devices through your own Halo server.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.spencermcguire.halord.desktop</launchable>
+  <url type="homepage">https://github.com/angel12/haloremotedesktop</url>
+  <provides>
+    <binary>halo</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>RemoteAccess</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>
