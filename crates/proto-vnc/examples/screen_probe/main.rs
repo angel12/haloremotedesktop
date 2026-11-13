@@ -27,12 +27,14 @@
 //! - `--seconds N`: how long each run lasts (default 10).
 //! - `--env PATH`: where the sign-in comes from (default
 //!   `~/.config/halo-spikes/.env`).
-//! - `--capture DIR`: study Apple's encodings. First builds the screen from
-//!   two seconds of ZRLE updates as `truth_WxH.bgrx` (a Mac's first update
-//!   can be black), then offers `--encodings` (default: Apple's, 1000
-//!   first) for `--seconds` and saves every piece in encoding 1000, 1002 or
-//!   1011 (zlib ones inflated) with an `index.tsv`, and every byte the
-//!   server sent after sign-in as `raw.bin`.
+//! - `--capture DIR`: study Apple's encodings. For `--seconds`, one
+//!   connection offers `--encodings` (default: Apple's, 1000 first) and saves
+//!   every piece in encoding 1000, 1002 or 1011 (zlib ones inflated) with an
+//!   `index.tsv`, and every byte the server sent after sign-in as `raw.bin`;
+//!   another records the screen in ZRLE in `zrle/`, to compare against.
+//!   Both stamp what they save with milliseconds since the start.
+//!   `patterns.html`, beside this file, puts known pictures on the screen;
+//!   `tools/timeline.py` and `tools/cells.py` line the two up.
 //!
 //! The `.env` holds `HALO_VNC_HOST`, optionally `HALO_VNC_PORT` (5900),
 //! `HALO_VNC_USER` and `HALO_VNC_PASSWORD`, as for `clipboard_probe`. No
@@ -344,19 +346,20 @@ async fn main() {
     println!("\n{}", table(&results));
 }
 
-/// `--capture`: a ZRLE frame of the still screen, then `setup`, or with
-/// ZRLE preferred (no `--encodings`), Apple's encodings.
+/// Milliseconds since the first call: the clock both `--capture`
+/// connections stamp their pieces with.
+fn capture_ms() -> u128 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis()
+}
+
+/// `--capture`: records the screen in ZRLE on one connection while another
+/// takes `setup` (or, with ZRLE preferred, Apple's encodings), both stamped
+/// with [`capture_ms`].
 async fn capture(target: &Target, dir: &Path, setup: &Setup, length: Duration) {
-    std::fs::create_dir_all(dir).expect("create the capture folder");
-    let (stream, size, _) = sign_in(target, true).await;
-    match grab_truth(stream, size).await {
-        Ok(frame) => {
-            let file = dir.join(format!("truth_{}x{}.bgrx", size.0, size.1));
-            std::fs::write(&file, frame).expect("write the ZRLE frame");
-            println!("saved the screen in ZRLE as {}", file.display());
-        }
-        Err(e) => println!("couldn't grab the screen in ZRLE: {e}"),
-    }
+    let zrle_dir = dir.join("zrle");
+    std::fs::create_dir_all(&zrle_dir).expect("create the capture folder");
+    capture_ms();
     let setup = if setup.prefer == [m::ENC_ZRLE] {
         sweep()
             .into_iter()
@@ -365,29 +368,48 @@ async fn capture(target: &Target, dir: &Path, setup: &Setup, length: Duration) {
     } else {
         setup.clone()
     };
-    let (stream, size, apple) = sign_in(target, false).await;
+    let (truth, size, truth_apple) = sign_in(target, true).await;
+    let (stream, _, apple) = sign_in(target, false).await;
     println!(
-        "\ncapturing {}: encodings {:?}",
+        "\ncapturing {}: encodings {:?}, with ZRLE alongside",
         setup.name,
         setup.encodings()
     );
-    let stats = run(stream, size, &setup, apple, length, Some(dir)).await;
+    let (recorded, stats) = tokio::join!(
+        record_zrle(truth, size, truth_apple, &zrle_dir, length),
+        run(stream, size, &setup, apple, length, Some(dir)),
+    );
+    match recorded {
+        Ok(n) => println!("  saved {n} ZRLE updates in {}", zrle_dir.display()),
+        Err(e) => println!("  the ZRLE recording stopped: {e}"),
+    }
     println!("{}", stats.detail());
 }
 
-/// The screen in ZRLE, as BGRX rows: two seconds of updates drawn on black.
-async fn grab_truth(stream: Box<dyn VncStream>, (w, h): (u16, u16)) -> Result<Vec<u8>, String> {
+/// Records every ZRLE update for `length`: each rectangle as BGRX rows in
+/// `MS_X_Y_WxH.bgrx`, listed in `index.tsv`. How many updates it saved.
+async fn record_zrle(
+    stream: Box<dyn VncStream>,
+    (w, h): (u16, u16),
+    apple: Option<AppleFeatures>,
+    dir: &Path,
+    length: Duration,
+) -> Result<u64, String> {
     let (rd, mut wr) = tokio::io::split(stream);
-    let mut rd = BufReader::new(rd);
-    let mut msg = m::set_pixel_format(&m::PixelFormat::BGRX);
+    let mut rd = BufReader::with_capacity(256 * 1024, rd);
+    // As Halo does: a Mac may not show the screen to a viewer without it.
+    let mut msg = match apple {
+        Some(a) if a.clipboard => apple::prelude(),
+        _ => Vec::new(),
+    };
+    msg.extend(m::set_pixel_format(&m::PixelFormat::BGRX));
     msg.extend(m::set_encodings(&[m::ENC_ZRLE, m::ENC_RAW]));
     msg.extend(m::update_request(false, 0, 0, w, h));
     wr.write_all(&msg)
         .await
         .map_err(|e| format!("write failed: {e}"))?;
-    let stride = usize::from(w) * 4;
-    let mut frame = vec![0u8; stride * usize::from(h)];
     let mut decoder = ZrleDecoder::default();
+    let mut index = String::from("ms\tx\ty\tw\th\n");
     let mut updates = 0;
     let reading = async {
         loop {
@@ -400,38 +422,50 @@ async fn grab_truth(stream: Box<dyn VncStream>, (w, h): (u16, u16)) -> Result<Ve
                     skip(&mut rd, u64::from(len.unsigned_abs())).await?;
                     continue;
                 }
-                other => return Err::<(), _>(format!("message type {other} in the ZRLE grab")),
+                apple::MISC_STATUS => {
+                    rd.read_u8().await.map_err(rerr)?;
+                    let len = rd.read_u16().await.map_err(rerr)?;
+                    skip(&mut rd, u64::from(len)).await?;
+                    continue;
+                }
+                apple::PASTEBOARD => {
+                    let mut head = [0u8; 15];
+                    rd.read_exact(&mut head).await.map_err(rerr)?;
+                    let clen = u32::from_be_bytes([head[11], head[12], head[13], head[14]]);
+                    skip(&mut rd, u64::from(clen)).await?;
+                    continue;
+                }
+                other => {
+                    return Err::<(), _>(format!("message type {other} in the ZRLE recording"))
+                }
             }
+            let ms = capture_ms();
             rd.read_u8().await.map_err(rerr)?;
             let rects = rd.read_u16().await.map_err(rerr)?;
             for _ in 0..rects {
                 let mut head = [0u8; 12];
                 rd.read_exact(&mut head).await.map_err(rerr)?;
-                let be = |i: usize| usize::from(u16::from_be_bytes([head[i], head[i + 1]]));
+                let be = |i: usize| u16::from_be_bytes([head[i], head[i + 1]]);
                 let (x, y, rw, rh) = (be(0), be(2), be(4), be(6));
                 let enc = i32::from_be_bytes([head[8], head[9], head[10], head[11]]);
-                if x + rw > usize::from(w) || y + rh > usize::from(h) {
-                    return Err(format!("rectangle {x},{y} {rw}x{rh} outside the screen"));
-                }
+                let (uw, uh) = (usize::from(rw), usize::from(rh));
                 let pixels = match enc {
                     m::ENC_ZRLE => {
                         let len = rd.read_u32().await.map_err(rerr)? as usize;
                         let mut body = vec![0u8; len];
                         rd.read_exact(&mut body).await.map_err(rerr)?;
-                        decoder.decode(rw, rh, &body).map_err(|e| e.to_string())?
+                        decoder.decode(uw, uh, &body).map_err(|e| e.to_string())?
                     }
                     m::ENC_RAW => {
-                        let mut body = vec![0u8; rw * rh * 4];
+                        let mut body = vec![0u8; uw * uh * 4];
                         rd.read_exact(&mut body).await.map_err(rerr)?;
                         body
                     }
-                    other => return Err(format!("encoding {other} in the ZRLE grab")),
+                    other => return Err(format!("encoding {other} in the ZRLE recording")),
                 };
-                for row in 0..rh {
-                    let at = (y + row) * stride + x * 4;
-                    frame[at..at + rw * 4]
-                        .copy_from_slice(&pixels[row * rw * 4..(row + 1) * rw * 4]);
-                }
+                let file = format!("{ms:07}_{x}_{y}_{rw}x{rh}.bgrx");
+                std::fs::write(dir.join(&file), &pixels).map_err(|e| format!("{file}: {e}"))?;
+                let _ = writeln!(index, "{ms}\t{x}\t{y}\t{rw}\t{rh}");
             }
             updates += 1;
             wr.write_all(&m::update_request(true, 0, 0, w, h))
@@ -439,10 +473,11 @@ async fn grab_truth(stream: Box<dyn VncStream>, (w, h): (u16, u16)) -> Result<Ve
                 .map_err(|e| format!("write failed: {e}"))?;
         }
     };
-    match tokio::time::timeout(Duration::from_secs(2), reading).await {
+    let result = tokio::time::timeout(length, reading).await;
+    std::fs::write(dir.join("index.tsv"), &index).map_err(|e| format!("index.tsv: {e}"))?;
+    match result {
         Ok(Err(e)) => Err(e),
-        _ if updates == 0 => Err("no update in two seconds".into()),
-        _ => Ok(frame),
+        _ => Ok(updates),
     }
 }
 
@@ -771,7 +806,7 @@ async fn run(
             dir: dir.to_owned(),
             inflaters: BTreeMap::new(),
             pieces: 0,
-            index: "piece\tupdate\tencoding\tx\ty\tw\th\tcompressed\tinflated\tstart\n".into(),
+            index: "piece\tms\tupdate\tencoding\tx\ty\tw\th\tcompressed\tinflated\tstart\n".into(),
         }),
         update_no: 0,
     };
@@ -995,8 +1030,9 @@ impl RunCtx<'_> {
             .collect();
         let _ = writeln!(
             c.index,
-            "{}\t{}\t{enc}\t{x}\t{y}\t{w}\t{h}\t{}\t{}\t{start}",
+            "{}\t{}\t{}\t{enc}\t{x}\t{y}\t{w}\t{h}\t{}\t{}\t{start}",
             c.pieces,
+            capture_ms(),
             self.update_no,
             body.len(),
             inflated.len(),

@@ -1,0 +1,167 @@
+<!doctype html>
+<!--
+  Test patterns for screen_probe --capture: open this on the remote Mac in a
+  browser, go full screen (Safari: View > Enter Full Screen, or Control-Command-F)
+  and keep the pointer still. It cycles through simple, known pictures, one every
+  three seconds, drawn pixel for pixel, so captures of Apple's encodings can be
+  compared with exactly what was on the screen. Click or press Space to go on
+  sooner. Nothing is sent anywhere.
+
+  With #cells after the address (patterns.html#cells), the screen stays black
+  and only one 16x16 cell near the top left changes, every 2.5 seconds, so
+  each change arrives as a small update whose pixels are known exactly. The
+  cell sits on the screen's 16-pixel grid.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Screen probe patterns</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  canvas { display: block; image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d", { alpha: false });
+const SECONDS = 3;
+
+function solid(r, g, b) {
+  return (img) => {
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) { d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = 255; }
+  };
+}
+function square(x0, y0, size, v) {
+  return (img) => {
+    solid(0, 0, 0)(img);
+    for (let y = y0; y < y0 + size; y++) for (let x = x0; x < x0 + size; x++) {
+      const i = (y * img.width + x) * 4;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+    }
+  };
+}
+function each(f) {
+  return (img) => {
+    for (let y = 0; y < img.height; y++) for (let x = 0; x < img.width; x++) {
+      const [r, g, b] = f(x, y, img.width, img.height);
+      const i = (y * img.width + x) * 4;
+      img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = 255;
+    }
+  };
+}
+
+// In this order; keep the list and its order in step with the capture notes.
+const PATTERNS = [
+  ["black", solid(0, 0, 0)],
+  ["white", solid(255, 255, 255)],
+  ["grey 128", solid(128, 128, 128)],
+  ["grey 64", solid(64, 64, 64)],
+  ["red", solid(255, 0, 0)],
+  ["green", solid(0, 255, 0)],
+  ["blue", solid(0, 0, 255)],
+  ["white 16x16 at 64,64", square(64, 64, 16, 255)],
+  ["white 8x8 at 64,64", square(64, 64, 8, 255)],
+  ["white 8x8 at 72,64", square(72, 64, 8, 255)],
+  ["white pixel at 64,64", square(64, 64, 1, 255)],
+  ["horizontal ramp", each((x, y, w) => { const v = Math.floor(x * 256 / w); return [v, v, v]; })],
+  ["vertical ramp", each((x, y, w, h) => { const v = Math.floor(y * 256 / h); return [v, v, v]; })],
+  ["1-pixel stripes", each((x) => (x & 1 ? [255, 255, 255] : [0, 0, 0]))],
+  ["8x8 checks", each((x, y) => (((x >> 3) ^ (y >> 3)) & 1 ? [255, 255, 255] : [0, 0, 0]))],
+];
+
+// #cells: what the 16x16 cell shows, in order. Each is f(x, y) for x, y in
+// 0..16, giving [r, g, b].
+const flat = (r, g, b) => () => [r, g, b];
+const grey = (v) => [`grey ${v}`, flat(v, v, v)];
+// JPEG's YCbCr to RGB, so a sweep can hold Y and one chroma still.
+function rgb(y, cb, cr) {
+  const c = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  return [c(y + 1.402 * (cr - 128)), c(y - 0.344136 * (cb - 128) - 0.714136 * (cr - 128)),
+          c(y + 1.772 * (cb - 128))];
+}
+const ycc = (y, cb, cr) => [`ycc ${y} ${cb} ${cr}`, () => rgb(y, cb, cr)];
+const W = [255, 255, 255], K = [0, 0, 0];
+const CELLS = [
+  ["black", flat(0, 0, 0)],
+  ...[1, 2, 3, 7, 8, 9, 127, 128, 129, 254, 255].map(grey),
+  ...[0, 32, 64, 96, 160, 192, 224, 255].map((cb) => ycc(128, cb, 128)),
+  ...[0, 32, 64, 96, 160, 192, 224, 255].map((cr) => ycc(128, 128, cr)),
+  ["red", flat(255, 0, 0)],
+  ["green", flat(0, 255, 0)],
+  ["blue", flat(0, 0, 255)],
+  ["top-left 8x8 white", (x, y) => (x < 8 && y < 8 ? W : K)],
+  ["top-right 8x8 white", (x, y) => (x >= 8 && y < 8 ? W : K)],
+  ["bottom-left 8x8 white", (x, y) => (x < 8 && y >= 8 ? W : K)],
+  ["bottom-right 8x8 white", (x, y) => (x >= 8 && y >= 8 ? W : K)],
+  ["left half white", (x) => (x < 8 ? W : K)],
+  ["left 64, right 192", (x) => (x < 8 ? [64, 64, 64] : [192, 192, 192])],
+  ["one white pixel at 0,0", (x, y) => (x === 0 && y === 0 ? W : K)],
+  ["one white pixel at 3,5", (x, y) => (x === 3 && y === 5 ? W : K)],
+  ["1-pixel stripes", (x) => (x & 1 ? W : K)],
+  ["horizontal ramp", (x) => { const v = x * 16; return [v, v, v]; }],
+];
+// The cell's top left, chosen so that on the screen it sits on the 16-pixel
+// grid, below whatever (a toolbar) sits above the page.
+const CELL_X = 64;
+const CELL_Y = (() => {
+  const above = Math.max(0, screen.height - window.innerHeight);
+  return 64 + ((16 - ((above + 64) % 16)) % 16);
+})();
+const CELL_SECONDS = 2.5;
+const cells = location.hash === "#cells";
+
+let at = -1;
+let timer = 0;
+function showCell(n) {
+  at = n % CELLS.length;
+  const img = ctx.createImageData(16, 16);
+  const f = CELLS[at][1];
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const [r, g, b] = f(x, y);
+    const i = (y * 16 + x) * 4;
+    img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = 255;
+  }
+  ctx.putImageData(img, CELL_X, CELL_Y);
+  document.title = `cell ${at}: ${CELLS[at][0]}`;
+  clearTimeout(timer);
+  timer = setTimeout(() => showCell(at + 1), CELL_SECONDS * 1000);
+}
+function show(n) {
+  if (cells) {
+    // Black once, then only the cell changes.
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    showCell(n);
+    return;
+  }
+  at = n % PATTERNS.length;
+  const w = canvas.width, h = canvas.height;
+  const img = ctx.createImageData(w, h);
+  PATTERNS[at][1](img);
+  ctx.putImageData(img, 0, 0);
+  document.title = `${at}: ${PATTERNS[at][0]}`;
+  clearTimeout(timer);
+  timer = setTimeout(() => show(at + 1), SECONDS * 1000);
+}
+function size() {
+  // One canvas pixel per screen pixel.
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(window.innerWidth * ratio);
+  canvas.height = Math.round(window.innerHeight * ratio);
+  canvas.style.width = window.innerWidth + "px";
+  canvas.style.height = window.innerHeight + "px";
+  show(Math.max(at, 0));
+}
+window.addEventListener("resize", size);
+const next = () => (cells ? showCell(at + 1) : show(at + 1));
+window.addEventListener("click", next);
+window.addEventListener("keydown", (e) => { if (e.key === " ") next(); });
+window.addEventListener("hashchange", () => location.reload());
+size();
+</script>
+</body>
+</html>
