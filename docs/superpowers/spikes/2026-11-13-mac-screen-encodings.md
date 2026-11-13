@@ -149,10 +149,15 @@ second connection (`screen_probe --capture`).
     half and `11110000` in the right; 1-pixel stripes, `01010101` in the left
     half and the same mask again for the right (`0001`). (Round 6 read these
     as 128-bit masks; that was a miscount.)
-  - **Masks in other colours** (red on black, white on red, red on green)
-    carry their two colours in part B as well, apparently as a `10` entry
-    with one colour and the other colour without a prefix, then the mask's
-    header and bits. Not settled.
+  - **Masks in other colours** (red on black, white on red, red on green):
+    part A gives the half the new-colour code, and its part B entry is `10`,
+    the two colours as 20-bit values (background first: black, red, green),
+    then a mask that is **not** a plain 64 bits: a single red pixel on black
+    is just 16 bits (`0111 1111 0111 1111`), red in the left 4 columns much
+    more. How it's compressed isn't known.
+  - **`1 000` is not one thing.** After white or the icon's left half it
+    repeats that half (no part B entry); after a coloured half (red | black,
+    or white | red then black) it is a new colour with a literal in part B.
   - **Three colours** (red, green, blue thirds) and **photographic** halves (a
     ramp, noise) aren't worked out.
 - **A flat 16×16 square on the grid adds one colour entry:** its top cell
@@ -164,9 +169,14 @@ second connection (`screen_probe --capture`).
   full-range) YCbCr: Y is stored as floor(Y) + 1, Cb and Cr as about a
   quarter of their value. Checked against 27 colours (greys 1–255, Cb and Cr
   sweeps, primaries) to within one step of rounding.
-- **A prototype decoder** (`tools/decode1011.py`) parses part A with these
-  rules, checks every run against the ZRLE screen, then reads part B's
-  colours in order and checks those. Over the `#layout`, `#sweep`, `#refs`
+- **A prototype decoder** (`tools/decode1011.py`) parses part A as 8×8
+  halves with these rules, checks every half against the ZRLE screen, then
+  reads part B's entries in order (colours, black-and-white masks, the icon)
+  and checks those. Over all six toolbar-free captures (194 frames): part A
+  parsed in 166, the halves matched the screen in 139, and part B read
+  cleanly in 131. The mixed-cell captures (`#mixed`, `#mixed2`) account for
+  most of the rest: coloured masks, three colours, photographic halves and
+  `1 000` after a coloured half. Before halves, on the four flat captures: Over the `#layout`, `#sweep`, `#refs`
   and `#prefix` captures, part A parsed in 101 of 128 frames and the runs
   matched the screen in 98 of those. Of the 27 that didn't parse, most have
   two-colour or photographic cells or come from the moment a capture starts;
@@ -184,8 +194,9 @@ second connection (`screen_probe --capture`).
    `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
    up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - teach `tools/decode1011.py` the half codes and half-cell runs, and check
-     them against the `#mixed` and `#mixed2` captures;
+   - in `tools/decode1011.py`: `1 000` after a coloured half, and the
+     coloured masks' compressed bits (a page of single coloured pixels at
+     known places, and of masks that differ by one pixel, would show how);
    - two-colour masks in colours other than black and white (which colour a
      `1` means, and the part B entry), three-colour halves, and white's and
      the icon's codes read as halves;

@@ -6,9 +6,10 @@ checked against the ZRLE recording of the same screen.
 Run it inside a `screen_probe --capture` folder: `python3 -I decode1011.py`.
 
 For every distinct full-screen 1011 rectangle it parses part A (the layout)
-into runs of 16x8 cells, then checks each run against the cells ZRLE showed:
-a white run must be white, a run "as above" must repeat the row above, a
-flat run must be one colour, and so on. It then reads flat colours from part
+into runs of 8x8 halves (two to each 16x8 cell), then checks each against the
+halves ZRLE showed: a white half must be white, an "above" half must repeat
+the half above, a mask must have two colours, a "same" run must repeat the
+half before it, and so on. It then reads flat colours from part
 B in order and compares them. It learns the shared-screen icon's part B
 entries first, from frames with nothing else on the screen. It stops a frame
 at the first code it doesn't know and says where.
@@ -24,8 +25,13 @@ CW, CH = 16, 8
 COLS, ROWS = W // CW, (H + CH - 1) // CH
 CELLS = COLS * ROWS
 
-NEW, ABOVE, WHITE, DETAIL = 0b1000001, 0b0100001, 0b0001000, 0b1011000
-NAMES = {NEW: "new", ABOVE: "above", WHITE: "white", DETAIL: "detail"}
+HCOLS = W // 8          # 8x8 halves to a row
+HALVES = HCOLS * ROWS   # in scan order: row of halves by row of halves
+
+# Half codes: the 3 bits after the bit before each code.
+H_WHITE, H_SAME, H_ABOVE, H_MASK, H_NEW, H_DETAIL = 0b000, 0b001, 0b010, 0b011, 0b100, 0b101
+NAMES = {H_WHITE: "white", H_SAME: "same", H_ABOVE: "above", H_MASK: "mask",
+         H_NEW: "new", H_DETAIL: "detail"}
 # Bits in the shared-screen icon's top cell's part B entry (with its 00),
 # from the captures of macOS 26 (see the spike note); the bottom cell's
 # entry is the rest, 124 bits.
@@ -55,63 +61,87 @@ class Unknown(Exception):
 
 
 def parse_a(data):
-    """Part A as [(code, cells)], using the run code from the spike note."""
+    """Part A as [(half code, halves)]. Each 16x8 cell is two 8x8 halves in
+    scan order; each half has a code (a bit, then 3 bits; see the spike
+    note). "same" repeats the half before it, for a count of halves coded with
+    the run code: nothing for 1; 1kkk for m = k + 2; 1111 10 and 6 bits for
+    m - 9; 1111 11, a 6-bit r, a half bit x and an 8-bit q for
+    m = 64q + r + 9. A count of m covers 2m - 1 halves (+ x)."""
     b = Bits(data)
-    runs, total, flag_next = [], 0, True
-    while total < CELLS:
-        if flag_next:
-            b.take(1)  # the bit before each code; its meaning isn't settled
+    runs, total, flag_next, prev = [], 0, True, None
+    while total < HALVES:
+        flag = b.take(1) if flag_next else None
         at = b.i
-        code = b.take(7)
-        if code not in NAMES:
-            raise Unknown(f"code {code:07b} at bit {at}, after {total} cells")
-        if b.peek() == "1":
-            b.take(1)
-            k = b.take(3)
-            if k != 7:
-                count, flag_next = k + 2, True
-            else:
-                if b.take(1) != 1:
-                    raise Unknown(f"run escape 1111 0 at bit {b.i - 1}")
-                if b.take(1) == 0:
-                    count, flag_next = b.take(6) + 9, True
+        code = b.take(3)
+        if code == H_WHITE and flag == 1 and prev in (H_WHITE, H_DETAIL):
+            # White's and the icon's right halves come as 1 000: taken here
+            # as "same as the half before", once (a guess).
+            runs.append((H_SAME, 1))
+            total, flag_next = total + 1, True
+            continue
+        if code == H_SAME:
+            if b.peek() == "1":
+                b.take(1)
+                k = b.take(3)
+                if k != 7:
+                    halves, flag_next = 2 * (k + 2) - 1, True
                 else:
-                    r = b.take(6)
-                    count, flag_next = 64 * b.take(9) + r + 9, False
-        else:
-            count, flag_next = 1, True  # the 0 is the next code's bit
-        runs.append((code, count))
-        total += count
+                    if b.take(1) != 1:
+                        raise Unknown(f"run escape 1111 0 at bit {b.i - 1}")
+                    if b.take(1) == 0:
+                        halves, flag_next = 2 * (b.take(6) + 9) - 1, True
+                    else:
+                        r = b.take(6)
+                        x = b.take(1)
+                        halves, flag_next = 2 * (64 * b.take(8) + r + 9) - 1 + x, False
+            else:
+                halves, flag_next = 1, True
+            if flag == 1:
+                halves += 2  # white twice came as 1 001 (a guess)
+            runs.append((H_SAME, halves))
+            total += halves
+            continue
+        if code not in NAMES:
+            raise Unknown(f"half code {code:03b} at bit {at}, after {total} halves")
+        runs.append((code, 1))
+        total, flag_next, prev = total + 1, True, code
+        prev = code
     return runs, total, b.i
 
 
-def screen_cells(frame):
-    """Each 16x8 cell's distinct colours, as a frozenset of (r, g, b)."""
+def screen_halves(frame):
+    """Each 8x8 half's pixels, as a tuple of (r, g, b) rows."""
     out = []
-    for cy in range(ROWS):
-        for cx in range(COLS):
-            colours = set()
-            for y in range(cy * CH, min(cy * CH + CH, H)):
-                row = frame[(y * W + cx * CW) * 4:(y * W + cx * CW + CW) * 4]
-                colours.update((row[i + 2], row[i + 1], row[i]) for i in range(0, CW * 4, 4))
-            out.append(frozenset(colours))
+    for hy in range(ROWS):
+        for hx in range(HCOLS):
+            px = []
+            for y in range(hy * 8, min(hy * 8 + 8, H)):
+                row = frame[(y * W + hx * 8) * 4:(y * W + hx * 8 + 8) * 4]
+                px.append(tuple((row[i + 2], row[i + 1], row[i]) for i in range(0, 32, 4)))
+            out.append(tuple(px))
     return out
 
 
-def check(runs, cells):
-    """Problems with the runs against the screen's cells. A run "as above"
-    takes the colour of the cell above its first cell, for all its cells."""
+def colours(half):
+    return {c for row in half for c in row}
+
+
+def check(runs, halves):
+    """Problems with the runs against the screen's halves."""
     problems, at = [], 0
     for code, count in runs:
-        if code == ABOVE and (at < COLS or len(cells[at - COLS]) != 1):
-            problems.append(f"cell {at}: as above, but the cell above isn't flat")
-        want = cells[at - COLS] if code == ABOVE and at >= COLS else cells[at]
-        for c in range(at, min(at + count, CELLS)):
-            col = cells[c]
-            if code == WHITE and col != {(255, 255, 255)}:
-                problems.append(f"cell {c} white but {sorted(col)[:3]}")
-            elif code in (NEW, ABOVE) and col != want:
-                problems.append(f"cell {c} should be {sorted(want)[:1]} but is {sorted(col)[:3]}")
+        for h in range(at, min(at + count, HALVES)):
+            cols = colours(halves[h])
+            if code == H_WHITE and cols != {(255, 255, 255)}:
+                problems.append(f"half {h}: white but {sorted(cols)[:2]}")
+            elif code == H_NEW and len(cols) != 1:
+                problems.append(f"half {h}: flat but {len(cols)} colours")
+            elif code == H_ABOVE and (h < HCOLS or halves[h] != halves[h - HCOLS]):
+                problems.append(f"half {h}: as above but differs")
+            elif code == H_MASK and len(cols) != 2:
+                problems.append(f"half {h}: mask but {len(cols)} colours")
+            elif code == H_SAME and at > 0 and colours(halves[h]) != colours(halves[at - 1]):
+                problems.append(f"half {h}: same as half {at - 1} but differs")
         at += count
     return problems
 
@@ -122,61 +152,61 @@ def ycc(r, g, b):
             128 + 0.5 * r - 0.418688 * g - 0.081312 * b)
 
 
-def colours_in_b(data, runs, cells, blobs):
-    """Reads part B's entries for NEW and DETAIL runs, in order, and compares
-    each colour with the run's cell. A NEW entry is 00 and a 20-bit colour,
-    or 01 for the colour of the most recent flat run (NEW or ABOVE; white and
-    detail blocks don't count). Only 01 has been seen; the decoder keeps a
-    move-to-front list so 10 and 11 would read as the second and third, if
-    they turn up. A DETAIL entry is skipped when it
-    matches one already seen (the shared-screen icon's two cells); otherwise
-    reading stops."""
+def colours_in_b(data, runs, halves, blobs):
+    """Reads part B's entries in scan order and checks them: a new colour is
+    00 and a 20-bit colour, or 01 for the most recent flat colour; a mask is
+    00, six 0 bits and 64 bits (1 for white; black-and-white masks only); a
+    detail block's entry (one per cell) is skipped when it matches one
+    already seen."""
     b = Bits(data)
-    lines, at = [], 0
-    grid = [None] * CELLS  # decoded (y, cb, cr) per cell, "white" or "detail"
-    recent = []  # move-to-front: flat colours of NEW and ABOVE runs
+    lines, at, recent, last_flat = [], 0, [], None
     for code, count in runs:
-        colour = None
-        if code == DETAIL:
-            blob = next((x for x in blobs if b.s.startswith(x, b.i)), None)
-            if blob is None:
-                lines.append(f"  cell {at}: detail block, not one seen before; part B reading stops")
-                return lines, False
-            b.i += len(blob)
-            colour = "detail"
-        elif code == WHITE:
-            colour = "white"
-        elif code == ABOVE:
-            colour = grid[at - COLS] if at >= COLS else None
-        elif code == NEW:
+        if code == H_DETAIL:
+            if at % 2 == 0:
+                blob = next((x for x in blobs if b.s.startswith(x, b.i)), None)
+                if blob is None:
+                    lines.append(f"  half {at}: detail block, not one seen before; part B reading stops")
+                    return lines, False
+                b.i += len(blob)
+        elif code == H_NEW:
             prefix = b.take(2)
             if prefix == 0b00:
                 colour = (b.take(8), b.take(6), b.take(6))
-            elif prefix - 1 < len(recent):
-                colour = recent[prefix - 1]
+            elif prefix == 0b01 and recent:
+                colour = recent[0]
             else:
-                lines.append(f"  cell {at}: {prefix:02b} but only {len(recent)} recent")
-                return lines, False
-            if not isinstance(colour, tuple):
-                lines.append(f"  cell {at}: {prefix:02b} gives {colour}, not a colour")
+                lines.append(f"  half {at}: part B prefix {prefix:02b} for a new colour, not known; stops")
                 return lines, False
             y, cb, cr = colour
-            want = ycc(*next(iter(cells[at])))
+            want = ycc(*next(iter(colours(halves[at]))))
             ok = abs(y - 1 - want[0]) <= 2 and abs(cb * 4 - want[1]) <= 6 and abs(cr * 4 - want[2]) <= 6
-            lines.append(f"  cell {at}: {prefix:02b} Y {y - 1} Cb {cb * 4} Cr {cr * 4}"
+            lines.append(f"  half {at}: {prefix:02b} Y {y - 1} Cb {cb * 4} Cr {cr * 4}"
                          f" vs {want[0]:.0f} {want[1]:.0f} {want[2]:.0f} {'ok' if ok else 'MISMATCH'}")
             if not ok:
                 return lines, False
-        if isinstance(colour, tuple):
-            if colour in recent:
-                recent.remove(colour)
-            recent.insert(0, colour)
-        for c in range(at, min(at + count, CELLS)):
-            grid[c] = colour
+            last_flat = colour
+        elif code == H_MASK:
+            prefix, header = b.take(2), b.take(6)
+            if prefix != 0 or header != 0:
+                lines.append(f"  half {at}: mask entry {prefix:02b} {header:06b}, not known; stops")
+                return lines, False
+            bits = f"{b.take(64):064b}"
+            want = "".join("1" if c == (255, 255, 255) else "0" for row in halves[at] for c in row)
+            ok = bits == want
+            lines.append(f"  half {at}: mask {bits[:16]}... {'ok' if ok else 'MISMATCH vs ' + want[:16]}")
+            if not ok:
+                return lines, False
+            last_flat = None
+        elif code == H_ABOVE:
+            cols = colours(halves[at - HCOLS]) if at >= HCOLS else set()
+            last_flat = None
+        if code in (H_NEW,) and last_flat is not None:
+            if last_flat in recent:
+                recent.remove(last_flat)
+            recent.insert(0, last_flat)
         at += count
     rest = b.s[b.i:]
-    end = rest.rstrip("0")
-    if end != END:
+    if rest.rstrip("0") != END:
         lines.append(f"  part B: {len(rest)} bits left after the entries: {rest[:48]}")
         return lines, False
     return lines, True
@@ -186,9 +216,8 @@ def icon_blob(data, runs):
     """From a frame whose only part B entries are one colour and the icon,
     the icon's bits (with its 00): everything between the colour and the
     terminator."""
-    if [c for c, _ in runs if c in (NEW, DETAIL)][:2] != [NEW, DETAIL]:
-        return None
-    if sum(1 for c, _ in runs if c == NEW) != 1 or [c for c, _ in runs].count(DETAIL) < 1:
+    kinds = [c for c, _ in runs if c in (H_NEW, H_MASK, H_DETAIL)]
+    if kinds[:2] != [H_NEW, H_DETAIL] or kinds.count(H_NEW) != 1 or H_MASK in kinds:
         return None
     s = "".join(f"{x:08b}" for x in data)
     end = s.rstrip("0")
@@ -255,7 +284,7 @@ def main():
         # ZRLE trails 1011 slightly: take its latest update within 300 ms
         # after, which may be the next screen if it changes that fast.
         i = max(0, bisect.bisect_right(times, int(r["ms"]) + 300) - 1)
-        cells = screen_cells(history[i][1])
+        halves = screen_halves(history[i][1])
         try:
             runs, total, used = parse_a(data[6:offset])
         except (Unknown, EOFError) as e:
@@ -263,18 +292,18 @@ def main():
             print(f"{r['ms']:>6} {name}: stopped: {e}")
             continue
         tally["parsed"] += 1
-        problems = check(runs, cells)
+        problems = check(runs, halves)
         left = (offset - 6) * 8 - used
         status = "layout ok" if not problems else f"{len(problems)} problems, first: {problems[0]}"
         if not problems:
             tally["layout ok"] += 1
-        print(f"{r['ms']:>6} {name}: {len(runs)} runs, {total} cells, {left} bits left in part A; {status}")
+        print(f"{r['ms']:>6} {name}: {len(runs)} runs, {total} halves, {left} bits left in part A; {status}")
         if verbose:
             at = 0
             for code, count in runs:
-                print(f"     {at:>5}+{count:<5} {NAMES[code]}")
+                print(f"     half {at:>5}+{count:<5} {NAMES[code]}")
                 at += count
-        lines, ok = colours_in_b(data[offset:], runs, cells, blobs)
+        lines, ok = colours_in_b(data[offset:], runs, halves, blobs)
         if ok:
             tally["values ok"] += 1
         if verbose or not ok:
