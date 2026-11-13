@@ -81,12 +81,15 @@ second connection (`screen_probe --capture`).
     2–8, `0` after a run of 1 or 9–72, at the very start, and none after a
     longer run. Codes seen so far:
     - `100 0001`: a new flat colour, the next entry in part B;
-    - `010 0001`: the colour of the cell directly above (no entry in part B);
+    - `010 0001`: the colour of the cell above the run's first cell, for the
+      whole run (no entry in part B);
     - `000 1000`: white (no entry in part B);
     - `101 1000`: a detailed block (the shared-screen icon), the next entry
       in part B.
     Busier screens show more codes (`0101 1001`, `1010 1101` and others),
-    presumably two-colour and photographic blocks. Not yet worked out.
+    presumably two-colour and photographic blocks, and two white cells in a
+    row came as `000 1001` with no count, so white may carry its own short
+    count. Not yet worked out.
   - **How many** (cells): 1, nothing; 2–8, `1` and the count − 2 in 3 bits
     (`111` is the escape); 9–72, `1111 1 0` and the count − 9 in 6 bits;
     more, `1111 1 1`, a 6-bit remainder r and a 9-bit q, for 64 × q + r + 9.
@@ -97,10 +100,20 @@ second connection (`screen_probe --capture`).
   icon to a block on row 66 is 15,600 cells: r = 39, q = 243.
   Part A ends with `…1000 0000 1011 0110 1000`.
 - **Part B is a list of entries in scan order,** one for each run that
-  needs data, each starting `00`. A flat colour is 20 bits: Y 8, Cb 6, Cr 6
-  (below). A detailed block carries its own data (the icon's is about 30
-  bytes); how it is coded isn't known. In a frame with red, green, then black
-  across the top, part B held exactly red, green, black and the icon.
+  needs data. Mostly:
+  - `00` and a 20-bit flat colour: Y 8, Cb 6, Cr 6 (below);
+  - `01` or `10`: a colour used recently. A move-to-front list of the
+    colours of flat runs (new and "as above", not white) plus detail blocks
+    once both their cells are done, with `01` the first entry and `10` the
+    second, fits all but one frame;
+  - a detail block's data, one entry per cell: the icon's top cell is 148
+    bits (with its `00`) and its bottom cell 125, and another run's entry can
+    sit between them. How that data is coded isn't known.
+  In a frame with red, green, then black across the top, part B held exactly
+  red, green, black and the icon. Two frames break this: a new colour after
+  the icon with a one-bit `0` before it, and black referred to as `01` where
+  the list says `10`. So the entry prefixes are probably not fixed at two
+  bits.
 - **A flat 16×16 square on the grid adds one colour entry:** its top cell
   is a new colour and its bottom cell copies the cell above. The same square
   4 pixels off the grid added two entries, and those cells (part square, part
@@ -110,6 +123,15 @@ second connection (`screen_probe --capture`).
   full-range) YCbCr: Y is stored as floor(Y) + 1, Cb and Cr as about a
   quarter of their value. Checked against 27 colours (greys 1–255, Cb and Cr
   sweeps, primaries) to within one step of rounding.
+- **A prototype decoder** (`tools/decode1011.py`) parses part A with these
+  rules and checks every run against the ZRLE screen. Over the `#layout`,
+  `#sweep` and `#refs` captures, part A parsed in 82 of 102 frames, and the
+  runs matched the screen in 79 of those 82. Of the 20 that didn't parse,
+  most have two-colour or photographic cells; the two with a block on the
+  bottom rows (row 66) stop just after it, so something about the screen's
+  last rows isn't known yet. It read part B's colours correctly to the end
+  in 68 frames; most of the rest stop at a version of the icon it hasn't
+  learned.
 - **Two passes.** After a change the Mac sends the rectangle once, then
   again about 1.5 seconds later. In these captures the two were identical;
   over busier content they differ (perhaps a refinement pass).
@@ -120,10 +142,12 @@ second connection (`screen_probe --capture`).
    `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
    up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
+   - part B's entry prefixes and the recent-colours list exactly: a page
+     that repeats three or four colours in set orders, and puts new colours
+     after a detail block, would settle both;
    - the other run codes (two-colour and photographic blocks) and how their
      part B entries are coded, using `patterns.html#layout`'s shapes inside a
-     block; then write a decoder for what is known and check it against the
-     captures, which will show what is still missing;
+     block; `tools/decode1011.py` shows where each frame stops;
    - two-colour blocks: the mask's coding, and which colours go where;
    - photographic blocks: how DCT coefficients are coded with the tables;
    - the second pass.
