@@ -70,23 +70,29 @@ second connection (`screen_probe --capture`).
 - **Part A is the layout; part B the values.** Moving a block changes part A
   (a few bytes per block) and leaves part B alone; recolouring one changes only
   part B.
-- **Part A repeats.** Its first section appears twice, almost exactly, then a
-  third, different one: perhaps one per plane, or per 8-pixel row of the
-  16-pixel block row. Not settled.
-- **Runs of empty 16×16 blocks** (counted along a block row, left to right)
-  are coded as: run 1, `0`; runs 2–8, `1` and the run − 2 in 3 bits (`111` is
-  kept back as an escape); runs 9–136, `1111 1` and the run − 9 in 7 bits.
-  Longer runs, as when skipping down whole rows, use a further escape
-  (`1111 0…`), not yet decoded. Each section starts with `0100 0001` or
-  `0010 0001`, and a flat white block shows as `0000 1000` (with a bit before
-  it whose meaning isn't clear). Checked with one white block at columns 0–17,
-  31–33, 63, 64, 100 and 118 of the top row (`patterns.html#sweep`).
-- **Structure first, values last.** Changing only a cell's colour changes only
-  the last ~10–20 bytes of a 3 KB full-screen stream, wherever the cell is,
-  and leaves the u16 alone. Changing its shape changes the u16 and bytes all
-  through. So the stream codes the layout (block types, masks, maybe
-  coefficient positions) first and colour values after. The u16 tracks the
-  layout; what it counts is not known yet.
+- **Part A is a run-length scan** over cells 16 pixels wide and 8 tall, 120
+  to a row at 1920 pixels, left to right and top to bottom, with runs carrying
+  on from one row into the next. A 16×16 block is two cells, one above the
+  other, so it shows up twice, a row of cells apart. (What looked like a
+  repeated section was the two cell rows of the 16-pixel-tall icon a Mac
+  shows at the top right while shared.)
+- **Run lengths** (in cells) are coded as:
+  - 1: `0`;
+  - 2–8: `1` and the length − 2 in 3 bits (`111` is the escape);
+  - 9–72: `1111 1 0` and the length − 9 in 6 bits;
+  - longer: `1111 1 1`, the length's remainder in 6 bits (r), then 9 bits
+    (q); the length is 64 × q + r + 9.
+  Checked with one white block at columns 0–17, 31–33, 63, 64, 100 and 118
+  of the top row and at rows 2, 3, 4, 8, 16, 32 and 66 of the first column
+  (`patterns.html#sweep`): for example, the run of black from the end of the
+  icon to a block on row 66 is 15,600 cells, coded with r = 39 and q = 243.
+- **What a run is of** comes before its length. On a black screen: white
+  cells show as `000 100` or `0000 100`, the icon's cells as `101 100`, and
+  black as `0100 0001` or `0010 0001`. Which form appears depends on what came
+  before (and perhaps on the cell above), so these look like references to
+  recent colours or to the row above, not fixed codes. After a short or medium
+  run there is one more bit (`1` after 2–8, `0` after 9–72) that isn't
+  explained. Part A ends with `…1000 0000 1011 0110 1000`.
 - **The block is 16×16.** A flat 16×16 cell on the 16-pixel grid adds one
   colour value. The same cell 4 pixels off the grid adds two, one per 16×16
   block it touches, though neither block is flat (cell and black). Their layout
@@ -107,9 +113,8 @@ second connection (`screen_probe --capture`).
 
 1. Keep decoding 1011, with `patterns.html#cells` up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - the layout section: long runs (row skips), the section starts, block
-     types (flat, two-colour, DCT) and what the repeated sections are; the
-     `#sweep` capture's rows 1–66 are the data for the row skips;
+   - what the runs are of: the colour or block codes before each run, the
+     extra bit after short runs, and block types (two-colour, DCT);
    - two-colour blocks: the mask's coding, and which colours go where;
    - photographic blocks: how DCT coefficients are coded with the tables;
    - the second pass.
