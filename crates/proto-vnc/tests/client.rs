@@ -759,6 +759,64 @@ async fn the_next_request_goes_out_while_an_update_is_drawn_and_a_bad_one_still_
     assert_eq!(asked, Ok(Ok(true)), "the next request went out");
 }
 
+#[tokio::test]
+async fn the_next_request_goes_out_before_an_updates_pixels_arrive() {
+    let (asked, asked_rx) = tokio::sync::oneshot::channel();
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut setup = vec![0u8; 20 + 4 + 4 * m::CLIENT_ENCODINGS.len() + 10];
+        s.read_exact(&mut setup).await.unwrap();
+        // Only the update's header: its one rectangle hasn't been sent.
+        s.write_all(&[m::S_UPDATE, 0, 0, 1]).await.unwrap();
+        let mut next = [0u8; 10];
+        let got = tokio::time::timeout(Duration::from_secs(2), s.read_exact(&mut next)).await;
+        let _ =
+            asked.send(matches!(got, Ok(Ok(_))) && next == *m::update_request(true, 0, 0, 8, 8));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (_reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let asked = tokio::time::timeout(Duration::from_secs(3), asked_rx).await;
+    assert_eq!(
+        asked,
+        Ok(Ok(true)),
+        "an incremental request for the whole desktop"
+    );
+}
+
+#[tokio::test]
+async fn a_resize_asks_for_the_whole_new_desktop() {
+    let (asked, asked_rx) = tokio::sync::oneshot::channel();
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut setup = vec![0u8; 20 + 4 + 4 * m::CLIENT_ENCODINGS.len() + 10];
+        s.read_exact(&mut setup).await.unwrap();
+        let mut u = m::update_header(1);
+        u.extend(m::rect_header(0, 0, 16, 12, m::ENC_DESKTOP_SIZE));
+        s.write_all(&u).await.unwrap();
+        let mut early = [0u8; 10];
+        s.read_exact(&mut early).await.unwrap();
+        let mut full = [0u8; 10];
+        s.read_exact(&mut full).await.unwrap();
+        let _ = asked.send((early.to_vec(), full.to_vec()));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (_reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (early, full) = tokio::time::timeout(Duration::from_secs(3), asked_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(early, m::update_request(true, 0, 0, 8, 8));
+    assert_eq!(full, m::update_request(false, 0, 0, 16, 12));
+}
+
 /// The server side of a VNC-password sign-in, written by hand over a stream.
 async fn serve_vnc_auth(mut s: tokio::io::DuplexStream, password: &str) -> tokio::io::DuplexStream {
     s.write_all(b"RFB 003.008\n").await.unwrap();

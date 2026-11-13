@@ -668,14 +668,15 @@ async fn read_loop(mut cx: ReadCtx) {
             Err(e) => break e.into(),
         };
         match read_message(&mut cx, ty).await {
-            Ok(Some(resized)) => {
-                // One request outstanding at a time: ask again after each update.
+            Ok(Some(true)) => {
+                // The early request covered the old size: ask for the whole
+                // new desktop.
                 let (w, h) = cx.size;
                 let _ = cx
                     .out
-                    .send(m::update_request(!resized, 0, 0, w as u16, h as u16));
+                    .send(m::update_request(false, 0, 0, w as u16, h as u16));
             }
-            Ok(None) => {}
+            Ok(Some(false) | None) => {}
             Err(e) => break e,
         }
     };
@@ -689,6 +690,15 @@ async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError
         m::S_UPDATE => {
             rd.read_u8().await?;
             let n = rd.read_u16().await?;
+            // Ask for the next update now, before reading this one's pixels:
+            // the server encodes it while this one crosses the network. A Mac
+            // measured ~20% more updates a second this way than asking after
+            // the update (`screen_probe`). A server answers one request at a
+            // time, so this keeps one outstanding, as before.
+            let (w, h) = cx.size;
+            let _ = cx
+                .out
+                .send(m::update_request(true, 0, 0, w as u16, h as u16));
             let mut resized = None;
             for _ in 0..n {
                 if let Some(size) = read_rect(cx).await? {
