@@ -17,7 +17,8 @@
   View > Always Show Toolbar in Full Screen, unticked) so the page starts at
   the screen's top left. #sweep does the same with one white block stepping
   through grid positions; #refs shows flat-colour rectangles in combinations;
-  #prefix shows single cells of colour in set orders.
+  #prefix shows single cells of colour in set orders; #mixed, single cells
+  holding more than one colour.
 -->
 <html>
 <head>
@@ -124,7 +125,7 @@ const cells = location.hash === "#cells";
 // #layout: a black screen with 16x16 blocks at known places on the screen's
 // grid (hide the browser's toolbar first, so page and screen line up). Each
 // step is a list of [x, y, f], f as for CELLS.
-const layout = ["#layout", "#sweep", "#refs", "#prefix"].includes(location.hash);
+const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed"].includes(location.hash);
 const WHITE = () => W, GREY = () => [128, 128, 128], RED = () => [255, 0, 0];
 const at00 = (f) => [[0, 0, f]];
 let seed = 1;
@@ -217,6 +218,38 @@ const PREFIX = [
   ["three new colours on row 2", [cell(0, 2, R), cell(2, 2, G), cell(4, 2, B)]],
   ["A B C D E F then F E D C B A", row0(R, G, B, Y, M, C, C, M, Y, B, G, R)],
 ];
+// #mixed: one 16x8 cell (column, cell row) holding more than one colour,
+// f(x, y) for x in 0..16, y in 0..8, to see how mixed cells are coded.
+const GR = [128, 128, 128];
+const one = (c, r, f) => [c * 16, r * 8, f, 16, 8];
+const MIXED = [
+  ["left half white", [one(0, 0, (x) => (x < 8 ? W : K))]],
+  ["right half white", [one(0, 0, (x) => (x >= 8 ? W : K))]],
+  ["top half white", [one(0, 0, (x, y) => (y < 4 ? W : K))]],
+  ["left quarter white", [one(0, 0, (x) => (x < 4 ? W : K))]],
+  ["white pixel at 0,0", [one(0, 0, (x, y) => (x === 0 && y === 0 ? W : K))]],
+  ["white pixel at 1,0", [one(0, 0, (x, y) => (x === 1 && y === 0 ? W : K))]],
+  ["white pixel at 0,1", [one(0, 0, (x, y) => (x === 0 && y === 1 ? W : K))]],
+  ["white pixel at 15,7", [one(0, 0, (x, y) => (x === 15 && y === 7 ? W : K))]],
+  ["white pixels at 0,0 and 1,0", [one(0, 0, (x, y) => (y === 0 && x < 2 ? W : K))]],
+  ["left half red", [one(0, 0, (x) => (x < 8 ? R : K))]],
+  ["left half grey", [one(0, 0, (x) => (x < 8 ? GR : K))]],
+  ["left red, right green", [one(0, 0, (x) => (x < 8 ? R : G))]],
+  ["left white, right red", [one(0, 0, (x) => (x < 8 ? W : R))]],
+  ["red, green, blue thirds", [one(0, 0, (x) => (x < 5 ? R : x < 10 ? G : B))]],
+  ["1-pixel stripes", [one(0, 0, (x) => (x & 1 ? W : K))]],
+  ["1-pixel checks", [one(0, 0, (x, y) => ((x ^ y) & 1 ? W : K))]],
+  ["left half white at column 2", [one(2, 0, (x) => (x < 8 ? W : K))]],
+  ["left half white at columns 0 and 2", [one(0, 0, (x) => (x < 8 ? W : K)), one(2, 0, (x) => (x < 8 ? W : K))]],
+  ["left half white, then right half white", [one(0, 0, (x) => (x < 8 ? W : K)), one(2, 0, (x) => (x >= 8 ? W : K))]],
+  ["grey ramp", [one(0, 0, (x) => [x * 16, x * 16, x * 16])]],
+  ["noise", [one(0, 0, () => noise())]],
+];
+if (location.hash === "#mixed") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of MIXED) LAYOUT.push([name, rects]);
+}
 if (location.hash === "#prefix") {
   LAYOUT.length = 0;
   LAYOUT.push(["all black", []]);

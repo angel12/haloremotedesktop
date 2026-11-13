@@ -126,6 +126,27 @@ second connection (`screen_probe --capture`).
   (Earlier rounds read the icon's bottom entry one bit long, which made the
   end marker look like `1101101` and invented a `10` reference and a one-bit
   prefix. Round 5's sequences, `patterns.html#prefix`, sorted that out.)
+- **Cells of more than one colour** (round 6, `patterns.html#mixed`, one
+  16×8 cell at the top left):
+  - **Two-colour masks** (1-pixel stripes or checks, single pixels, a
+    quarter-width block, white on black): part B carries `00`, six `0` bits,
+    then a **128-bit mask**, 16 bits per row, top row first, leftmost pixel
+    first, `1` for white. A white pixel at (0,0), (1,0) or (0,1) sets exactly
+    the first bit, the second, or the 17th. How the two colours are chosen
+    when neither is black or white isn't known yet.
+  - **Two flat halves side by side** (left red, right black, and so on) have
+    no mask: part A has a code for them (`100 1000` with its leading bit), and
+    part B gives the halves' colours as ordinary entries, left then right
+    (`00` and a colour, or `01`); a white half needs no entry.
+  - **Three colours** (red, green, blue thirds): part B holds what looks like
+    a small palette followed by per-pixel indices. Not worked out.
+  - **Photographic cells** (a ramp, noise): not looked at yet.
+  - **Part A around these cells doesn't fit yet.** The black run after a
+    mask cell carries a `1` where the long-run code has always had `0`
+    (between the 6-bit remainder and the 9-bit count, so that count may really
+    be a flag and 8 bits), and stripes and checks show 4 more bits after the
+    cell's code than single pixels do. The mask cells' own code looks like
+    `0011` with its leading bit.
 - **A flat 16×16 square on the grid adds one colour entry:** its top cell
   is a new colour and its bottom cell copies the cell above. The same square
   4 pixels off the grid added two entries, and those cells (part square, part
@@ -155,10 +176,11 @@ second connection (`screen_probe --capture`).
    `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
    up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - the other run codes (two-colour and photographic blocks) and how their
-     part B entries are coded, using `patterns.html#layout`'s shapes inside a
-     block; `tools/decode1011.py` shows where each frame stops;
-   - two-colour blocks: the mask's coding, and which colours go where;
+   - part A around mixed cells (`patterns.html#mixed`): the cells' codes, the
+     extra bit in the long-run code after them, and the 4 extra bits after
+     stripes and checks; `tools/decode1011.py` shows where each frame stops;
+   - two-colour masks in colours other than black and white, three-colour
+     cells, and which colour a mask bit of `1` means;
    - photographic blocks: how DCT coefficients are coded with the tables;
    - the second pass.
    Compare small changes against each other, as the colour fields were found.
