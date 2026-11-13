@@ -176,14 +176,12 @@ second connection (`screen_probe --capture`).
   parsed in 166, the halves matched the screen in 139, and part B read
   cleanly in 131. The mixed-cell captures (`#mixed`, `#mixed2`) account for
   most of the rest: coloured masks, three colours, photographic halves and
-  `1 000` after a coloured half. Before halves, on the four flat captures: Over the `#layout`, `#sweep`, `#refs`
-  and `#prefix` captures, part A parsed in 101 of 128 frames and the runs
-  matched the screen in 98 of those. Of the 27 that didn't parse, most have
-  two-colour or photographic cells or come from the moment a capture starts;
-  the two with a block on the bottom rows (row 66) stop just after it, so
-  something about the screen's last rows isn't known yet. Part B read
-  correctly to the end in 95 frames; the rest are from a capture's first
-  moments or show a version of the icon the decoder hasn't learned.
+  `1 000` after a coloured half. On the four flat captures that's 95 frames
+  read cleanly end to end, as before halves; the misses there are frames from
+  a capture's first moments, a version of the icon the decoder hasn't
+  learned, and the two frames with a block on the bottom rows (row 66), which
+  overrun the screen by two halves, so something about the last rows isn't
+  known yet.
 - **Two passes.** After a change the Mac sends the rectangle once, then
   again about 1.5 seconds later. In these captures the two were identical;
   over busier content they differ (perhaps a refinement pass).
