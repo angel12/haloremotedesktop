@@ -53,13 +53,15 @@ struct KeychainError: LocalizedError, CustomStringConvertible {
 struct KeychainVault: VaultKeyStore {
     static let service = "com.spencermcguire.halord.vault"
 
-    private static func query(_ account: String) -> [String: Any] {
-        [
+    /// Halo's items: one account's, or every one (nil).
+    private static func query(_ account: String?) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
             kSecUseDataProtectionKeychain as String: true,
         ]
+        if let account { query[kSecAttrAccount as String] = account }
+        return query
     }
 
     func save(key: Data, account: String) throws {
@@ -77,36 +79,32 @@ struct KeychainVault: VaultKeyStore {
         guard status == errSecSuccess else { throw KeychainError(status: status) }
     }
 
-    /// One prompt for every vault: the policy is evaluated once on a context that every
-    /// item read then reuses (`kSecUseAuthenticationContext`). Only items that exist are
-    /// read, so a device with none never prompts.
+    /// One prompt for every item: a single query reads all of Halo's items, and only the
+    /// listed accounts are kept. Only listed items that exist count, so a device with none
+    /// never prompts (`exists` itself never prompts).
     func load(accounts: [String], reason: String) async throws -> [String: Data] {
         try await Task.detached {
-            let present = accounts.filter(Self.exists)
-            guard !present.isEmpty else { return [:] }
+            guard accounts.contains(where: Self.exists) else { return [:] }
             let context = LAContext()
             context.localizedReason = reason
-            do {
-                try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
-            } catch let error as LAError {
-                switch error.code {
-                case .userCancel, .appCancel, .systemCancel, .userFallback, .authenticationFailed: return [:]
-                default: throw error
-                }
+            var query = Self.query(nil)
+            query[kSecReturnData as String] = true
+            query[kSecReturnAttributes as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitAll
+            query[kSecUseAuthenticationContext as String] = context
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            switch status {
+            case errSecSuccess: break
+            case errSecItemNotFound, errSecUserCanceled, errSecAuthFailed: return [:]
+            default: throw KeychainError(status: status)
             }
+            let wanted = Set(accounts)
             var keys: [String: Data] = [:]
-            for account in present {
-                var query = Self.query(account)
-                query[kSecReturnData as String] = true
-                query[kSecMatchLimit as String] = kSecMatchLimitOne
-                query[kSecUseAuthenticationContext as String] = context
-                var result: CFTypeRef?
-                let status = SecItemCopyMatching(query as CFDictionary, &result)
-                switch status {
-                case errSecSuccess: keys[account] = result as? Data
-                case errSecItemNotFound, errSecUserCanceled, errSecAuthFailed: continue
-                default: throw KeychainError(status: status)
-                }
+            for item in result as? [[String: Any]] ?? [] {
+                guard let account = item[kSecAttrAccount as String] as? String, wanted.contains(account),
+                      let data = item[kSecValueData as String] as? Data else { continue }
+                keys[account] = data
             }
             return keys
         }.value
@@ -127,13 +125,19 @@ struct KeychainVault: VaultKeyStore {
             : kSecAttrAccessibleWhenUnlockedThisDeviceOnly
     }
 
-    /// Whether an item exists. Asks for attributes only, which needs no authentication.
+    /// Whether an item exists, never prompting. Asking for attributes alone can still show
+    /// Face ID / Touch ID for a `.userPresence` item (one extra prompt per unlock), so the
+    /// query runs on a context that refuses interaction: an item that would need it exists.
     private static func exists(_ account: String) -> Bool {
+        let context = LAContext()
+        context.interactionNotAllowed = true
         var query = query(account)
         query[kSecReturnAttributes as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecUseAuthenticationContext as String] = context
         var result: CFTypeRef?
-        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return status == errSecSuccess || status == errSecInteractionNotAllowed
     }
 }
 
