@@ -389,6 +389,8 @@ impl Reader for RdpSessionReader {
                     rgba,
                 }),
                 RdpEvent::Clipboard(text) => ReadEvent::Event(SessionEvent::Clipboard { text }),
+                // RemoteApp sessions aren't opened from the app yet.
+                RdpEvent::Windows(_) | RdpEvent::RemoteApp(_) => continue,
                 RdpEvent::ReconnectCookie => {
                     if let Some(c) = self.inner.reconnect_cookie() {
                         *self.cookie.lock().unwrap_or_else(|e| e.into_inner()) =

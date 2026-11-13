@@ -18,12 +18,15 @@ use ironrdp_connector::{
 };
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
-use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp_pdu::gcc::{
+    ClientClusterData, ConnectionType, KeyboardType, RedirectionFlags, RedirectionVersion,
+};
 use ironrdp_pdu::nego::FailureCode;
 use ironrdp_pdu::rdp::capability_sets::{
     client_codecs_capabilities, MajorPlatformType, RailSupportLevel,
 };
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags};
+use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr};
 use ironrdp_rdpsnd::client::Rdpsnd;
 use ironrdp_tokio::{NetworkClient, TokioFramed};
@@ -36,6 +39,7 @@ use zeroize::Zeroizing;
 use crate::clipboard::{ClipBackend, ClipEvent};
 use crate::display::DisplayRequest;
 use crate::error::RdpError;
+use crate::rail::{RailClient, RailEvent, RemoteApp};
 use crate::session::ReconnectCookie;
 use crate::sound::{AudioQueue, Speaker};
 use halo_tls::{system_trust, within, CertInfo, Presented, TlsStream, SYSTEM_TRUST_LIMIT};
@@ -112,6 +116,85 @@ pub struct ConnectParams {
     pub extra_roots: Vec<CertificateDer<'static>>,
     /// From the last connection to this server, so Windows resumes the session.
     pub reconnect_cookie: Option<ReconnectCookie>,
+    /// Launch this program as a RemoteApp instead of showing the desktop.
+    pub remote_app: Option<RemoteApp>,
+    /// The Connection Broker's routing string (`loadbalanceinfo` in a `.rdp`
+    /// file), sent in place of the user-name cookie.
+    pub load_balance_info: Option<String>,
+    /// Set when following a broker's redirection to the session host.
+    pub redirected: Option<RedirectTicket>,
+}
+
+/// What a redirected connection sends to the server it was sent to.
+#[derive(Clone)]
+pub struct RedirectTicket {
+    pub session_id: u32,
+    /// Replaces the password in the Client Info PDU when the broker sent one.
+    pub password_cookie: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for RedirectTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedirectTicket")
+            .field("session_id", &self.session_id)
+            .field(
+                "password_cookie",
+                &self.password_cookie.as_ref().map(|_| "***"),
+            )
+            .finish()
+    }
+}
+
+/// A Connection Broker's answer: connect again, to `target`.
+#[derive(Clone)]
+pub struct Redirect {
+    /// The session host's name or address, when the broker gave one.
+    pub target: Option<String>,
+    /// The routing token to send to the target, without its CRLF.
+    pub load_balance_info: Option<String>,
+    pub ticket: RedirectTicket,
+}
+
+impl fmt::Debug for Redirect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Redirect")
+            .field("target", &self.target)
+            .field("load_balance_info", &self.load_balance_info)
+            .field("ticket", &self.ticket)
+            .finish()
+    }
+}
+
+impl Redirect {
+    fn from_pdu(pdu: &ServerRedirectionPdu) -> Self {
+        let target = pdu
+            .target_fqdn
+            .clone()
+            .or_else(|| pdu.target_net_address.clone())
+            .or_else(|| pdu.target_net_addresses.as_ref()?.first().cloned())
+            .map(|t| t.trim_end_matches('\0').to_owned())
+            .filter(|t| !t.is_empty());
+        let load_balance_info = pdu.load_balance_info.as_ref().map(|lb| {
+            String::from_utf8_lossy(lb)
+                .trim_end_matches(['\r', '\n', '\0'])
+                .to_owned()
+        });
+        Self {
+            target,
+            load_balance_info,
+            ticket: RedirectTicket {
+                session_id: pdu.session_id,
+                password_cookie: pdu.password.clone(),
+            },
+        }
+    }
+}
+
+/// How signing in ended.
+pub enum SignedIn {
+    Connected(Box<Connected>),
+    /// A Connection Broker sent the client elsewhere.
+    Redirected(Redirect),
 }
 
 impl ConnectParams {
@@ -129,6 +212,9 @@ impl ConnectParams {
             timeout: Duration::from_secs(15),
             extra_roots: Vec::new(),
             reconnect_cookie: None,
+            remote_app: None,
+            load_balance_info: None,
+            redirected: None,
         }
     }
 }
@@ -147,6 +233,7 @@ pub struct Handshake {
     params: ConnectParams,
     clip_events: Option<halo_bounded_queue::Receiver<ClipEvent>>,
     audio: Option<Arc<AudioQueue>>,
+    rail_events: Option<halo_bounded_queue::Receiver<RailEvent>>,
 }
 
 /// Signed in: the session can start.
@@ -155,6 +242,7 @@ pub struct Connected {
     pub(crate) result: ConnectionResult,
     pub(crate) clip_events: Option<halo_bounded_queue::Receiver<ClipEvent>>,
     pub(crate) audio: Option<Arc<AudioQueue>>,
+    pub(crate) rail_events: Option<halo_bounded_queue::Receiver<RailEvent>>,
 }
 
 impl Connected {
@@ -217,8 +305,12 @@ fn config(params: &ConnectParams) -> Result<ironrdp_connector::Config, RdpError>
         client_dir: String::new(),
         alternate_shell: String::new(),
         work_dir: String::new(),
-        remote_application_mode: false,
-        rail_support_level: RailSupportLevel::empty(),
+        remote_application_mode: params.remote_app.is_some(),
+        rail_support_level: if params.remote_app.is_some() {
+            RailSupportLevel::SUPPORTED | RailSupportLevel::HANDSHAKE_EX_SUPPORTED
+        } else {
+            RailSupportLevel::empty()
+        },
         platform: if cfg!(target_os = "ios") {
             MajorPlatformType::IOS
         } else {
@@ -240,12 +332,13 @@ fn config(params: &ConnectParams) -> Result<ironrdp_connector::Config, RdpError>
     })
 }
 
-/// A connector, with what its clipboard and sound channels hand back.
-type Channels = (
-    ClientConnector,
-    Option<halo_bounded_queue::Receiver<ClipEvent>>,
-    Option<Arc<AudioQueue>>,
-);
+/// A connector, with what its clipboard, sound and RemoteApp channels hand back.
+struct Channels {
+    connector: ClientConnector,
+    clip_events: Option<halo_bounded_queue::Receiver<ClipEvent>>,
+    audio: Option<Arc<AudioQueue>>,
+    rail_events: Option<halo_bounded_queue::Receiver<RailEvent>>,
+}
 
 /// The connector with this connection's channels: Display Control always,
 /// the clipboard and sound when they're on.
@@ -275,7 +368,45 @@ fn connector(params: &ConnectParams, client_addr: SocketAddr) -> Result<Channels
         ));
         audio = Some(queue);
     }
-    Ok((connector, clip_events, audio))
+    let mut rail_events = None;
+    if let Some(app) = &params.remote_app {
+        let (tx, rx) = halo_bounded_queue::channel(crate::rail::cost);
+        let size = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
+        let rail = RailClient::new(
+            app,
+            size(params.desktop.width),
+            size(params.desktop.height),
+            tx,
+        )
+        .map_err(RdpError::Unsupported)?;
+        connector = connector.with_static_channel(rail);
+        rail_events = Some(rx);
+    }
+    if let Some(info) = &params.load_balance_info {
+        connector = connector.with_load_balance_info(info.clone());
+    }
+    if params.remote_app.is_some() || params.redirected.is_some() {
+        let mut flags = RedirectionFlags::REDIRECTION_SUPPORTED;
+        let mut redirected_session_id = 0;
+        if let Some(ticket) = &params.redirected {
+            flags |= RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID;
+            redirected_session_id = ticket.session_id;
+            if let Some(cookie) = &ticket.password_cookie {
+                connector = connector.with_redirection_password_cookie(cookie.clone());
+            }
+        }
+        connector = connector.with_cluster_data(ClientClusterData {
+            flags,
+            redirection_version: RedirectionVersion::V4,
+            redirected_session_id,
+        });
+    }
+    Ok(Channels {
+        connector,
+        clip_events,
+        audio,
+        rail_events,
+    })
 }
 
 /// Opens TCP, negotiates security and upgrades to TLS. Nothing but the
@@ -317,7 +448,12 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
     let _ = SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
     let client_addr = tcp.local_addr()?;
 
-    let (mut connector, clip_events, audio) = connector(params, client_addr)?;
+    let Channels {
+        mut connector,
+        clip_events,
+        audio,
+        rail_events,
+    } = connector(params, client_addr)?;
     if let Some(cookie) = &params.reconnect_cookie {
         connector = connector.with_auto_reconnect_cookie(cookie.0.clone());
     }
@@ -345,6 +481,7 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
         params: params.clone(),
         clip_events,
         audio,
+        rail_events,
     })
 }
 
@@ -389,10 +526,21 @@ impl Handshake {
 
     /// Signs in and finishes the connection sequence. With NLA a credential
     /// is required; without it, a credential is sent for automatic sign-in.
-    pub async fn sign_in(
+    pub async fn sign_in(self, credential: Option<&RdpCredential>) -> Result<Connected, RdpError> {
+        match self.sign_in_or_redirect(credential).await? {
+            SignedIn::Connected(c) => Ok(*c),
+            SignedIn::Redirected(_) => Err(RdpError::Unsupported(
+                "This computer redirects to another server, which Halo doesn't support yet.".into(),
+            )),
+        }
+    }
+
+    /// As [`Self::sign_in`], but hands back a Connection Broker's redirection
+    /// for the caller to follow.
+    pub async fn sign_in_or_redirect(
         mut self,
         credential: Option<&RdpCredential>,
-    ) -> Result<Connected, RdpError> {
+    ) -> Result<SignedIn, RdpError> {
         if self.params.nla && !self.uses_nla() {
             return Err(RdpError::Unsupported(
                 "This computer did not offer Network Level Authentication.".into(),
@@ -434,15 +582,16 @@ impl Handshake {
             {
                 Err(RdpError::Protocol("the desktop is too big".into()))
             }
-            ConnectionOutcome::Connected(result) => Ok(Connected {
+            ConnectionOutcome::Connected(result) => Ok(SignedIn::Connected(Box::new(Connected {
                 framed: self.framed,
                 result,
                 clip_events: self.clip_events,
                 audio: self.audio,
-            }),
-            ConnectionOutcome::Redirected(_) => Err(RdpError::Unsupported(
-                "This computer redirects to another server, which Halo doesn't support yet.".into(),
-            )),
+                rail_events: self.rail_events,
+            }))),
+            ConnectionOutcome::Redirected(redirection) => {
+                Ok(SignedIn::Redirected(Redirect::from_pdu(&redirection)))
+            }
         }
     }
 }
@@ -514,16 +663,77 @@ mod tests {
     fn sound_brings_an_empty_device_redirection_channel() {
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let mut params = ConnectParams::new("pc01", 3389);
-        let (c, _, audio) = connector(&params, addr).unwrap();
+        let Channels {
+            connector: c,
+            audio,
+            ..
+        } = connector(&params, addr).unwrap();
         assert!(audio.is_some());
         assert!(c.static_channels.get_by_type::<Rdpsnd>().is_some());
         assert!(c.static_channels.get_by_type::<Rdpdr>().is_some());
 
         params.audio = Audio::Off;
-        let (c, _, audio) = connector(&params, addr).unwrap();
+        let Channels {
+            connector: c,
+            audio,
+            ..
+        } = connector(&params, addr).unwrap();
         assert!(audio.is_none());
         assert!(c.static_channels.get_by_type::<Rdpsnd>().is_none());
         assert!(c.static_channels.get_by_type::<Rdpdr>().is_none());
+    }
+
+    #[test]
+    fn a_remote_app_brings_the_rail_channel_and_remoteapp_mode() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut params = ConnectParams::new("pc01", 3389);
+        let Channels {
+            connector: c,
+            rail_events,
+            ..
+        } = connector(&params, addr).unwrap();
+        assert!(rail_events.is_none());
+        assert!(c.static_channels.get_by_type::<RailClient>().is_none());
+        assert!(!c.config.remote_application_mode);
+
+        params.remote_app = Some(RemoteApp {
+            program: "||Notepad".into(),
+            arguments: String::new(),
+            working_dir: String::new(),
+        });
+        let Channels {
+            connector: c,
+            rail_events,
+            ..
+        } = connector(&params, addr).unwrap();
+        assert!(rail_events.is_some());
+        assert!(c.static_channels.get_by_type::<RailClient>().is_some());
+        assert!(c.config.remote_application_mode);
+        assert!(c
+            .config
+            .rail_support_level
+            .contains(RailSupportLevel::SUPPORTED));
+    }
+
+    #[test]
+    fn redirections_keep_the_target_and_routing_token() {
+        let mut pdu = ServerRedirectionPdu {
+            session_id: 7,
+            target_net_address: Some("192.0.2.1\0".into()),
+            load_balance_info: Some(b"Cookie: msts=1.2.0000\r\n".to_vec()),
+            ..Default::default()
+        };
+        let r = Redirect::from_pdu(&pdu);
+        assert_eq!(r.target.as_deref(), Some("192.0.2.1"));
+        assert_eq!(
+            r.load_balance_info.as_deref(),
+            Some("Cookie: msts=1.2.0000")
+        );
+        assert_eq!(r.ticket.session_id, 7);
+        assert!(r.ticket.password_cookie.is_none());
+        pdu.password = Some(b"secret".to_vec());
+        let r = Redirect::from_pdu(&pdu);
+        assert!(format!("{r:?}").contains("***"));
     }
 
     #[test]

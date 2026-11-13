@@ -18,6 +18,7 @@ use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
+use ironrdp_pdu::window::WindowingOrder;
 use ironrdp_pdu::Action;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{
@@ -31,7 +32,11 @@ use crate::connect::Connected;
 use crate::display::DisplayRequest;
 use crate::error::RdpError;
 use crate::input::{FastPathInputEvent, MAX_BATCH};
+use crate::rail::RailEvent;
 use crate::sound::AudioQueue;
+
+/// A windowing order's rough cost in the event queue (icons make some big).
+const WINDOW_ORDER_COST: usize = 1024;
 
 /// The biggest pointer shape shown; Windows sends up to 384×384 at high scales.
 pub const MAX_CURSOR: u16 = 384;
@@ -64,6 +69,10 @@ pub enum RdpEvent {
         rgba: Vec<u8>,
     },
     Clipboard(String),
+    /// RemoteApp windows were created, changed or deleted (in wire order).
+    Windows(Vec<WindowingOrder>),
+    /// The server said something on the RemoteApp channel.
+    RemoteApp(RailEvent),
     /// A new auto-reconnect cookie (compared by presence only).
     ReconnectCookie,
     /// Windows ended the session on purpose; don't reconnect. With a message
@@ -273,6 +282,7 @@ impl Connected {
             result,
             clip_events,
             audio,
+            rail_events,
             ..
         } = self;
         let (mut read, mut write) = split_tokio_framed(framed);
@@ -281,6 +291,8 @@ impl Connected {
         let (events, event_rx) = halo_bounded_queue::channel(|event| match event {
             RdpEvent::Cursor { rgba, .. } => rgba.capacity(),
             RdpEvent::Clipboard(text) => text.capacity(),
+            RdpEvent::Windows(orders) => orders.len() * WINDOW_ORDER_COST,
+            RdpEvent::RemoteApp(event) => crate::rail::cost(event),
             _ => 0,
         });
         let cookie = Arc::new(std::sync::Mutex::new(None));
@@ -341,7 +353,8 @@ impl Connected {
             width: u32::from(width),
             height: u32::from(height),
         });
-        let stage = ActiveStageBuilder {
+        let window_support_level = result.window_support_level;
+        let mut stage = ActiveStageBuilder {
             static_channels: result.static_channels,
             user_channel_id: result.user_channel_id,
             io_channel_id: result.io_channel_id,
@@ -352,6 +365,7 @@ impl Connected {
             pointer_software_rendering: result.pointer_software_rendering,
         }
         .build();
+        stage.set_window_support_level(window_support_level);
         #[cfg(feature = "capture")]
         let recorder = crate::capture::Recorder::start(crate::capture::Header {
             width,
@@ -372,6 +386,7 @@ impl Connected {
             local_text: None,
             clip_ready: false,
             clip_events,
+            rail_events,
             out,
             events: events.clone(),
             cookie: cookie.clone(),
@@ -431,6 +446,7 @@ struct Worker {
     /// The server sent Monitor Ready, so the client's format lists may go out.
     clip_ready: bool,
     clip_events: Option<halo_bounded_queue::Receiver<ClipEvent>>,
+    rail_events: Option<halo_bounded_queue::Receiver<RailEvent>>,
     out: halo_bounded_queue::Sender<Vec<u8>>,
     events: halo_bounded_queue::Sender<RdpEvent>,
     cookie: Arc<std::sync::Mutex<Option<ReconnectCookie>>>,
@@ -559,6 +575,9 @@ impl Worker {
                     self.emit(RdpEvent::Ended(ending(&reason)));
                     return Ok(false);
                 }
+                ActiveStageOutput::WindowingOrders(orders) => {
+                    self.emit(RdpEvent::Windows(orders));
+                }
                 ActiveStageOutput::DeactivateAll => {
                     self.reactivating = Some(self.activation.create());
                     self.drive_reactivation()?;
@@ -568,6 +587,7 @@ impl Worker {
             }
         }
         self.clipboard_events();
+        self.rail_events();
         self.try_resize();
         Ok(true)
     }
@@ -686,6 +706,20 @@ impl Worker {
             if let Ok(bytes) = self.stage.process_svc_processor_messages(messages) {
                 self.write(bytes);
             }
+        }
+    }
+
+    /// Passes on what the RemoteApp channel heard.
+    fn rail_events(&mut self) {
+        let Some(rx) = &mut self.rail_events else {
+            return;
+        };
+        let mut heard = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            heard.push(event);
+        }
+        for event in heard {
+            self.emit(RdpEvent::RemoteApp(event));
         }
     }
 
