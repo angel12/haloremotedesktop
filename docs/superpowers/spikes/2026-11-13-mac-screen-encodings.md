@@ -5,14 +5,19 @@
 app and Devolutions Remote Desktop Manager. Where does the time go, and what
 can Halo do about it?
 
-Measured against a Mac mini on macOS 26 (1920×1080) over the LAN, with a video
-playing full-screen, using `screen_probe`
-(`crates/proto-vnc/examples/screen_probe`). Each setup ran once for 10 seconds,
-so differences of about one update a second may be noise.
+Measured against a Mac mini on macOS 26 (1920×1080) **over a VPN** (the
+viewer was off-site; not the LAN, as first written here), with a video playing
+full-screen, using `screen_probe` (`crates/proto-vnc/examples/screen_probe`).
+Each setup ran once for 10 seconds, so differences of about one update a
+second may be noise. The verdict below is from that VPN link; on the LAN the
+network may matter less and the rates may differ, so rerun the sweep there
+before relying on the numbers. Captures from round 5 of the 1011 work on are
+from the LAN.
 
 ## Verdict
 
-- **The Mac's ZRLE encoder is the bottleneck,** not the network and not Halo.
+- **The Mac's ZRLE encoder is the bottleneck** (over the VPN), not the
+  network and not Halo.
   ZRLE peaks at 8–10 updates a second. 16-bit colour halves the bytes but
   doesn't raise the rate; Raw moved 20–23 MB/s on the same link while ZRLE used
   about 9; each update takes ~35 ms to read but arrives 100–130 ms after the
@@ -100,20 +105,19 @@ second connection (`screen_probe --capture`).
   icon to a block on row 66 is 15,600 cells: r = 39, q = 243.
   Part A ends with `…1000 0000 1011 0110 1000`.
 - **Part B is a list of entries in scan order,** one for each run that
-  needs data. Mostly:
+  needs data, then `0110 1101` and zeros to a byte. The entries:
   - `00` and a 20-bit flat colour: Y 8, Cb 6, Cr 6 (below);
-  - `01` or `10`: a colour used recently. A move-to-front list of the
-    colours of flat runs (new and "as above", not white) plus detail blocks
-    once both their cells are done, with `01` the first entry and `10` the
-    second, fits all but one frame;
+  - `01`: the colour of the most recent flat run (new or "as above"; white
+    and detail blocks don't count). It appears only where white, a detail
+    block or a row break separates two runs of one colour; a colour from
+    further back is written out again as `00`, even black repeated across a
+    row. `10` and `11` never appeared in 355 entries over four captures;
   - a detail block's data, one entry per cell: the icon's top cell is 148
-    bits (with its `00`) and its bottom cell 125, and another run's entry can
+    bits (with its `00`) and its bottom cell 124, and another run's entry can
     sit between them. How that data is coded isn't known.
-  In a frame with red, green, then black across the top, part B held exactly
-  red, green, black and the icon. Two frames break this: a new colour after
-  the icon with a one-bit `0` before it, and black referred to as `01` where
-  the list says `10`. So the entry prefixes are probably not fixed at two
-  bits.
+  (Earlier rounds read the icon's bottom entry one bit long, which made the
+  end marker look like `1101101` and invented a `10` reference and a one-bit
+  prefix. Round 5's sequences, `patterns.html#prefix`, sorted that out.)
 - **A flat 16×16 square on the grid adds one colour entry:** its top cell
   is a new colour and its bottom cell copies the cell above. The same square
   4 pixels off the grid added two entries, and those cells (part square, part
@@ -124,14 +128,15 @@ second connection (`screen_probe --capture`).
   quarter of their value. Checked against 27 colours (greys 1–255, Cb and Cr
   sweeps, primaries) to within one step of rounding.
 - **A prototype decoder** (`tools/decode1011.py`) parses part A with these
-  rules and checks every run against the ZRLE screen. Over the `#layout`,
-  `#sweep` and `#refs` captures, part A parsed in 82 of 102 frames, and the
-  runs matched the screen in 79 of those 82. Of the 20 that didn't parse,
-  most have two-colour or photographic cells; the two with a block on the
-  bottom rows (row 66) stop just after it, so something about the screen's
-  last rows isn't known yet. It read part B's colours correctly to the end
-  in 68 frames; most of the rest stop at a version of the icon it hasn't
-  learned.
+  rules, checks every run against the ZRLE screen, then reads part B's
+  colours in order and checks those. Over the `#layout`, `#sweep`, `#refs`
+  and `#prefix` captures, part A parsed in 101 of 128 frames and the runs
+  matched the screen in 98 of those. Of the 27 that didn't parse, most have
+  two-colour or photographic cells or come from the moment a capture starts;
+  the two with a block on the bottom rows (row 66) stop just after it, so
+  something about the screen's last rows isn't known yet. Part B read
+  correctly to the end in 95 frames; the rest are from a capture's first
+  moments or show a version of the icon the decoder hasn't learned.
 - **Two passes.** After a change the Mac sends the rectangle once, then
   again about 1.5 seconds later. In these captures the two were identical;
   over busier content they differ (perhaps a refinement pass).
@@ -142,9 +147,6 @@ second connection (`screen_probe --capture`).
    `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
    up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - part B's entry prefixes and the recent-colours list exactly: a page
-     that repeats three or four colours in set orders, and puts new colours
-     after a detail block, would settle both;
    - the other run codes (two-colour and photographic blocks) and how their
      part B entries are coded, using `patterns.html#layout`'s shapes inside a
      block; `tools/decode1011.py` shows where each frame stops;

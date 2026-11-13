@@ -9,8 +9,9 @@ For every distinct full-screen 1011 rectangle it parses part A (the layout)
 into runs of 16x8 cells, then checks each run against the cells ZRLE showed:
 a white run must be white, a run "as above" must repeat the row above, a
 flat run must be one colour, and so on. It then reads flat colours from part
-B in order and compares them. It stops a frame at the first code it doesn't
-know and says where.
+B in order and compares them. It learns the shared-screen icon's part B
+entries first, from frames with nothing else on the screen. It stops a frame
+at the first code it doesn't know and says where.
 
 Pass -v to print each frame's runs.
 """
@@ -25,9 +26,12 @@ CELLS = COLS * ROWS
 
 NEW, ABOVE, WHITE, DETAIL = 0b1000001, 0b0100001, 0b0001000, 0b1011000
 NAMES = {NEW: "new", ABOVE: "above", WHITE: "white", DETAIL: "detail"}
-# Bits in the shared-screen icon's first cell's part B entry (with its 00),
-# from the captures of macOS 26 (see the spike note).
+# Bits in the shared-screen icon's top cell's part B entry (with its 00),
+# from the captures of macOS 26 (see the spike note); the bottom cell's
+# entry is the rest, 124 bits.
 ICON_SPLIT = 148
+# What ends part B: 0110 1101, then zeros to a byte.
+END = "01101101"
 
 
 class Bits:
@@ -121,15 +125,16 @@ def ycc(r, g, b):
 def colours_in_b(data, runs, cells, blobs):
     """Reads part B's entries for NEW and DETAIL runs, in order, and compares
     each colour with the run's cell. A NEW entry is 00 and a 20-bit colour,
-    or 01, 10 or 11 for the first, second or third entry of a move-to-front
-    list of recently used flat colours (from NEW and ABOVE runs, not white)
-    and finished detail blocks (11 not yet seen). A DETAIL entry is skipped when it
+    or 01 for the colour of the most recent flat run (NEW or ABOVE; white and
+    detail blocks don't count). Only 01 has been seen; the decoder keeps a
+    move-to-front list so 10 and 11 would read as the second and third, if
+    they turn up. A DETAIL entry is skipped when it
     matches one already seen (the shared-screen icon's two cells); otherwise
     reading stops."""
     b = Bits(data)
     lines, at = [], 0
     grid = [None] * CELLS  # decoded (y, cb, cr) per cell, "white" or "detail"
-    recent = []  # move-to-front: flat colours and finished detail blocks
+    recent = []  # move-to-front: flat colours of NEW and ABOVE runs
     for code, count in runs:
         colour = None
         if code == DETAIL:
@@ -162,8 +167,7 @@ def colours_in_b(data, runs, cells, blobs):
                          f" vs {want[0]:.0f} {want[1]:.0f} {want[2]:.0f} {'ok' if ok else 'MISMATCH'}")
             if not ok:
                 return lines, False
-        # A detail block joins the list once both its cells are done.
-        if isinstance(colour, tuple) or (colour == "detail" and at >= COLS and grid[at - COLS] == "detail"):
+        if isinstance(colour, tuple):
             if colour in recent:
                 recent.remove(colour)
             recent.insert(0, colour)
@@ -172,7 +176,7 @@ def colours_in_b(data, runs, cells, blobs):
         at += count
     rest = b.s[b.i:]
     end = rest.rstrip("0")
-    if not end.endswith("1101101") or len(end) != 7:
+    if end != END:
         lines.append(f"  part B: {len(rest)} bits left after the entries: {rest[:48]}")
         return lines, False
     return lines, True
@@ -188,9 +192,40 @@ def icon_blob(data, runs):
         return None
     s = "".join(f"{x:08b}" for x in data)
     end = s.rstrip("0")
-    if not end.endswith("1101101"):
+    if not end.endswith(END):
         return None
-    return s[22:len(end) - 7]
+    return s[22:len(end) - len(END)]
+
+
+def full_screen_pieces():
+    """(row, name, data) for each distinct full-screen 1011 rectangle."""
+    previous = None
+    for r in csv.DictReader(open("index.tsv"), delimiter="\t"):
+        if r["encoding"] != "1011" or r["w"] != "1920" or r["h"] != "1080":
+            continue
+        name = "%05d_1011_0_0_1920x1080.bin" % int(r["piece"])
+        data = open(name, "rb").read()
+        if data != previous:
+            yield r, name, data
+        previous = data
+
+
+def learn_icons():
+    """The icon's two part B entries, from every frame whose only entries are
+    one colour and the icon. Each cell has its own entry; the split was found
+    where another frame put an entry between them (ICON_SPLIT)."""
+    blobs = []
+    for _, name, data in full_screen_pieces():
+        offset = int.from_bytes(data[4:6], "big")
+        try:
+            runs, _, _ = parse_a(data[6:offset])
+        except (Unknown, EOFError):
+            continue
+        blob = icon_blob(data[offset:], runs)
+        if blob and blob[:ICON_SPLIT] not in blobs:
+            blobs.extend([blob[:ICON_SPLIT], blob[ICON_SPLIT:]])
+            print(f"learned an icon ({len(blob)} bits) from {name}")
+    return blobs
 
 
 def main():
@@ -207,7 +242,7 @@ def main():
     times = [t for t, _ in history]
 
     previous, tally = None, {"parsed": 0, "layout ok": 0, "values ok": 0, "unknown": 0}
-    blobs = []
+    blobs = learn_icons()
     for r in csv.DictReader(open("index.tsv"), delimiter="\t"):
         if r["encoding"] != "1011" or r["w"] != "1920" or r["h"] != "1080":
             continue
@@ -233,11 +268,6 @@ def main():
         status = "layout ok" if not problems else f"{len(problems)} problems, first: {problems[0]}"
         if not problems:
             tally["layout ok"] += 1
-        blob = icon_blob(data[offset:], runs)
-        if blob and blob[:ICON_SPLIT] not in blobs:
-            # Each of the icon's two cells has its own entry; the split was
-            # found where another frame put an entry between them.
-            blobs.extend([blob[:ICON_SPLIT], blob[ICON_SPLIT:]])
         print(f"{r['ms']:>6} {name}: {len(runs)} runs, {total} cells, {left} bits left in part A; {status}")
         if verbose:
             at = 0
