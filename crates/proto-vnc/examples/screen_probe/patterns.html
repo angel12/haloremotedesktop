@@ -19,7 +19,8 @@
   through grid positions; #refs shows flat-colour rectangles in combinations;
   #prefix shows single cells of colour in set orders; #mixed, single cells
   holding more than one colour; #mixed2, the same varying one thing at a time;
-  #cmask, coloured masks in one 8x8 half, a pixel at a time.
+  #cmask, coloured masks in one 8x8 half, a pixel at a time; #photo, halves
+  with three or more colours or smooth content.
 -->
 <html>
 <head>
@@ -126,7 +127,7 @@ const cells = location.hash === "#cells";
 // #layout: a black screen with 16x16 blocks at known places on the screen's
 // grid (hide the browser's toolbar first, so page and screen line up). Each
 // step is a list of [x, y, f], f as for CELLS.
-const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed", "#mixed2", "#cmask"].includes(location.hash);
+const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed", "#mixed2", "#cmask", "#photo"].includes(location.hash);
 const WHITE = () => W, GREY = () => [128, 128, 128], RED = () => [255, 0, 0];
 const at00 = (f) => [[0, 0, f]];
 let seed = 1;
@@ -287,6 +288,30 @@ const CMASK = [
   ["white pixel at 0,0 on red", px([[0, 0]], W, R)],
   ["red stripes", area((x) => x & 1)],
 ];
+// #photo: the left 8x8 half of one cell (the right half black), with three
+// or more colours or smooth content, to see how those halves are coded.
+const half = (f) => [one(0, 0, (x, y) => (x < 8 ? f(x, y) : K))];
+const g = (v) => [v, v, v];
+const PHOTO = [
+  ["red, green, blue thirds", half((x) => (x < 3 ? R : x < 6 ? G : B))],
+  ["red and green pixels on black", half((x, y) => (y === 0 && x === 0 ? R : y === 0 && x === 1 ? G : K))],
+  ["red at 0,0, green at 7,7, on black", half((x, y) => (x === 0 && y === 0 ? R : x === 7 && y === 7 ? G : K))],
+  ["red, green, blue, yellow quarters", half((x, y) => (y < 4 ? (x < 4 ? R : G) : (x < 4 ? B : Y)))],
+  ["red, green, blue pixels on black", half((x, y) => (y === 0 ? [R, G, B][x] || K : K))],
+  ["grey ramp across", half((x) => g(x * 32))],
+  ["grey ramp down", half((x, y) => g(y * 32))],
+  ["grey 128, one pixel 129", half((x, y) => g(x === 0 && y === 0 ? 129 : 128))],
+  ["grey 128, one pixel 140", half((x, y) => g(x === 0 && y === 0 ? 140 : 128))],
+  ["horizontal cosine", half((x) => g(Math.round(128 + 100 * Math.cos(Math.PI * (2 * x + 1) / 16))))],
+  ["two-step grey 96 | 160", half((x) => g(x < 4 ? 96 : 160))],
+  ["noise", half(() => noise())],
+  ["colour ramp red to blue", half((x) => [255 - x * 32, 0, x * 32])],
+];
+if (location.hash === "#photo") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of PHOTO) LAYOUT.push([name, rects]);
+}
 if (location.hash === "#cmask") {
   LAYOUT.length = 0;
   LAYOUT.push(["all black", []]);

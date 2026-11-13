@@ -157,14 +157,25 @@ second connection (`screen_probe --capture`).
     (`0` for foreground). A red pixel at (3,4) on black is `11110111` then
     `11101111`; red in column 0 is `00000000` then `01111111` eight times.
     Checked over 24 halves (`patterns.html#cmask`: single pixels, pairs,
-    rows, columns, stripes, four colour pairs). Black-and-white masks use the
-    raw 64-bit form instead, with `1` for white.
+    rows, columns, stripes, four colour pairs). A mask bit of `1` means the
+    first colour listed, `0` the second (confirmed with grey 96 | 160, where
+    the colours aren't black and red). Halves that are nearly flat, such as
+    grey 128 with one pixel at 129 or 140, are coded this way, exactly, not
+    lossily. Black-and-white masks use the raw 64-bit form instead, with `1`
+    for white.
   - **`1 000` depends on what came before.** After white or the icon's left
     half it repeats that half (no part B entry); after anything else it is a
     new colour (from part B), except straight after a run of 2–8, where the
     bit before every code is `1` and `1 000` is plain white.
-  - **Three colours** (red, green, blue thirds) and **photographic** halves (a
-    ramp, noise) aren't worked out.
+  - **Three or more colours, and smooth or photographic content, are detail
+    halves:** part A gives them the code `101` (the same as the
+    shared-screen icon, which is just such a half), and part B a lossy entry
+    starting with `0` that holds no colour literals: noise in an 8×8 half is
+    78 bits, a grey ramp 36, a single cosine 21; two or three coloured pixels
+    on black about 90. Almost certainly DCT-coded with the quantisation
+    tables sent first. Round 9 (`patterns.html#photo`) captured thirds,
+    quarters, scattered pixels, ramps, a cosine, two-step grey, noise and a
+    colour ramp; the entropy coding isn't worked out.
 - **A flat 16×16 square on the grid adds one colour entry:** its top cell
   is a new colour and its bottom cell copies the cell above. The same square
   4 pixels off the grid added two entries, and those cells (part square, part
@@ -197,9 +208,10 @@ second connection (`screen_probe --capture`).
    `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
    up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - three colours in one half (the `#mixed` capture's red, green and blue
-     thirds) and photographic halves (its ramp and noise), and the code
-     `111` seen on busier screens;
+   - detail halves' part B entries (the DCT coding): start from the `#photo`
+     capture's single cosine (21 bits) and ramps, and from cjpeg's output for
+     the same 8×8 blocks with the quantisation tables; then the code `111`
+     seen on busier screens;
    - two-colour masks in colours other than black and white (which colour a
      `1` means, and the part B entry), three-colour halves, and white's and
      the icon's codes read as halves;
