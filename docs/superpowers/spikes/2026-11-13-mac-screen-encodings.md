@@ -239,19 +239,55 @@ second connection (`screen_probe --capture`).
   again about 1.5 seconds later. In these captures the two were identical;
   over busier content they differ (perhaps a refinement pass).
 
+## Prior art: zdesk, and Apple's pushed updates
+
+After round 11, a search turned up zdesk (github.com/andrewtheguy/zdesk, MIT
+licence, Rust and TypeScript, formerly "remotex"), a browser gateway for
+Screen Sharing whose `docs/apple-vnc-889.md` documents 003.889 and
+encoding 1011 (`0x3f3`, "Adaptive quality"), and whose
+`frontend/wasm/apple-adaptive/src/decoder.rs` decodes it. Everything found
+here agrees with it, and it fills the gaps:
+
+- **The rectangle header** is a type byte (0 full update, 1 partial, 2
+  tables), two precision bytes (3 and 5 for a session's first picture, then
+  15 and 25: our `0f 19`) and a 24-bit offset to part B (not 16-bit).
+- **The detail header's third bit** picks the precision n: AC levels shift
+  left 1 below place n and 3 from it (3 and 4 when n < 15), then multiply by
+  the table. That is the "twice the table up to 14" and the coarse step
+  past it.
+- **Codes `110` and `111`** are cached tiles (by 16-bit index, or the one
+  after the last used): why part A stops on real desktops.
+- **Partial updates (type 1)** refine tiles: more luma coefficients and
+  the chroma AC (14 Cr, 19 Cb) a full update leaves out, coded with JPEG's
+  standard luminance AC Huffman table; refined tiles enter that cache.
+- **Apple's viewer sends no update requests.** It arms
+  `AutoFrameBufferUpdate` (client message 9: `09 00`, version 1, a 32-bit
+  interval in microseconds, x, y, w, h; 16 bytes) at interval 0 and the Mac
+  pushes changes as fast as it captures them, pacing itself by the link. A
+  display layout (1105, which the Mac sends first) clears the arming, so
+  it is sent again after each. Armed, the Mac also sends cursor shapes
+  (1104: a 32-bit id, a 32-bit length, zlib bytes).
+
+`screen_probe --auto US` arms it. Against `#photo`, armed at 0: 246 full
+updates and 193 partial updates in 40 seconds, where every earlier capture
+(requests, never armed) had no partial update at all. So the washed-out
+colour of a rebuilt frame (`tools/reconstruct1011.py`, full updates only:
+each detail half's colour is its average) is what a viewer that asks for
+updates gets; refinement needs the arming.
+
 ## Next steps
 
 1. Keep decoding 1011, with one of `patterns.html`'s modes (`#cells`,
    `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
    up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - the code `111` (and `110`) seen on busier screens, which stops part A
-     on real desktops;
-   - detail blocks: the header's third bit, the reconstruction step past
-     zigzag place 14, and whether the DC predictor resets (per row or
-     rectangle); a first reconstruction against real screens would show
-     both;
-   - the bottom rows' overrun and the second pass.
+   - decide between porting zdesk's MIT decoder (with its notice) and
+     finishing our own from its notes: partial updates and the tile cache
+     are what remain;
+   - measure pushed updates (`--sweep` now has "Apple 1011, pushed" and
+     "ZRLE, pushed") with something moving on the Mac: they drop the round
+     trip per update that held ZRLE back over the VPN;
+   - the bottom rows' overrun.
    Compare small changes against each other, as the colour fields were found.
 2. Meanwhile, consider a "Reduced colour" setting (16-bit ZRLE). It halves the
    bandwidth over VPN or slow links. It needs a 16-bit path in Halo's ZRLE

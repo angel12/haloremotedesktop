@@ -22,6 +22,10 @@
 //! - `--pipeline N`: keep N update requests outstanding instead of Halo's one.
 //! - `--early`: ask for the next update as soon as an update's header
 //!   arrives, before reading its pixels.
+//! - `--auto US`: as Apple's viewer does, arm the Mac's server-driven
+//!   updates (`AutoFrameBufferUpdate`, at most one every US microseconds; 0
+//!   for as fast as it captures) after the first request, and send no more
+//!   requests. Apple's 1011 refinements (partial updates) need it.
 //! - `--apple889`: speak Apple's RFB 003.889 and send Apple's viewer prelude,
 //!   as Halo does when the Mac takes the pasteboard. Needs `HALO_VNC_USER`.
 //! - `--seconds N`: how long each run lasts (default 10).
@@ -94,6 +98,8 @@ const APPLE_PIXEL: [i32; 4] = [1000, 1001, 1002, 1011];
 const APPLE_META: [i32; 6] = [1100, 1101, 1102, 1103, 1104, 1105];
 const APPLE_USER: i32 = 1102;
 const APPLE_DISPLAYS: i32 = 1105;
+/// Apple's cursor shapes, sent once pushed updates are armed.
+const APPLE_CURSOR_IMAGE: i32 = 1104;
 const APPLE_COUNTED: [i32; 3] = [0x453, 0x455, 0x456];
 const APPLE_CURSOR_POS: i32 = 0x44c;
 /// What every setup offers after its preferred encodings, as Halo does.
@@ -132,6 +138,8 @@ struct Setup {
     depth: u8,
     pipeline: usize,
     early: bool,
+    /// Arm Apple's pushed updates at this interval (µs) instead of asking.
+    auto: Option<u32>,
 }
 
 impl Setup {
@@ -142,6 +150,7 @@ impl Setup {
             depth: 24,
             pipeline: 1,
             early: false,
+            auto: None,
         }
     }
 
@@ -162,6 +171,21 @@ impl Setup {
             m::PixelFormat::BGRX
         }
     }
+}
+
+/// Apple's `AutoFrameBufferUpdate` (client message 9): the Mac pushes the
+/// screen's changes over `size` without being asked, at most one update every
+/// `interval_us` (0: as fast as it captures; all ones: stop). Sixteen bytes:
+/// type, pad, version 1, the interval, then x, y, w, h. Layout from zdesk's
+/// `src/vnc_apple.rs` (MIT); see the spike note.
+fn auto_framebuffer_update(interval_us: u32, (w, h): (u16, u16)) -> Vec<u8> {
+    let mut msg = vec![9, 0];
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg.extend_from_slice(&interval_us.to_be_bytes());
+    for v in [0, 0, w, h] {
+        msg.extend_from_slice(&v.to_be_bytes());
+    }
+    msg
 }
 
 /// The setups `--sweep` runs, in order.
@@ -202,6 +226,12 @@ fn sweep() -> Vec<Setup> {
             s.prefer.extend(APPLE_META);
             s.early = true;
         }),
+        with("Apple 1011, pushed", &|s| {
+            s.prefer = vec![APPLE_1011, m::ENC_ZRLE];
+            s.prefer.extend(APPLE_META);
+            s.auto = Some(0);
+        }),
+        with("ZRLE, pushed", &|s| s.auto = Some(0)),
         with("Apple 1002", &|s| {
             s.prefer = vec![APPLE_1002, m::ENC_ZRLE];
             s.prefer.extend(APPLE_META);
@@ -260,6 +290,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Opts {
                     .expect("--pipeline needs a number from 1");
             }
             "--early" => opts.setup.early = true,
+            "--auto" => {
+                opts.setup.auto = Some(
+                    value("microseconds")
+                        .parse()
+                        .expect("--auto needs microseconds"),
+                );
+            }
             "--apple889" => opts.apple889 = true,
             "--seconds" => {
                 opts.seconds = value("a number").parse().expect("--seconds needs a number");
@@ -342,7 +379,11 @@ async fn main() {
             setup.encodings(),
             setup.depth,
             setup.pipeline,
-            if setup.early { ", early" } else { "" }
+            match (setup.early, setup.auto) {
+                (_, Some(us)) => format!(", pushed every {us} µs"),
+                (true, None) => ", early".into(),
+                _ => String::new(),
+            }
         );
         let stats = run(
             stream,
@@ -804,6 +845,9 @@ async fn run(
     msg.extend(m::set_pixel_format(&setup.format()));
     msg.extend(m::set_encodings(&setup.encodings()));
     msg.extend(m::update_request(false, 0, 0, size.0, size.1));
+    if let Some(us) = setup.auto {
+        msg.extend(auto_framebuffer_update(us, size));
+    }
     let started = Instant::now();
     let mut cx = RunCtx {
         rd: &mut rd,
@@ -823,6 +867,7 @@ async fn run(
             index: "piece\tms\tupdate\tencoding\tx\ty\tw\th\tcompressed\tinflated\tstart\n".into(),
         }),
         update_no: 0,
+        layout: false,
     };
     let end = match cx.wr.write_all(&msg).await {
         Err(e) => format!("write failed: {e}"),
@@ -870,6 +915,9 @@ struct RunCtx<'a> {
     capture: Option<Capture>,
     /// Updates read so far, the first included.
     update_no: u64,
+    /// A display layout (1105) came in the current update; it clears Apple's
+    /// pushed-update arming.
+    layout: bool,
 }
 
 /// Where `--capture` keeps encoding-1000 pieces.
@@ -970,7 +1018,8 @@ impl RunCtx<'_> {
         self.update_no += 1;
         self.rd.read_u8().await.map_err(rerr)?;
         let rects = self.rd.read_u16().await.map_err(rerr)?;
-        let early = self.setup.early && !first;
+        let pushed = self.setup.auto.is_some();
+        let early = self.setup.early && !first && !pushed;
         if early {
             self.request(true, 1).await?;
         }
@@ -985,21 +1034,42 @@ impl RunCtx<'_> {
                 resized = true;
             }
         }
+        if std::mem::take(&mut self.layout) && !resized {
+            if let Some(us) = self.setup.auto {
+                // A layout clears the arming; the Mac sends one first thing.
+                let msg = auto_framebuffer_update(us, self.size);
+                self.wr
+                    .write_all(&msg)
+                    .await
+                    .map_err(|e| format!("write failed: {e}"))?;
+            }
+        }
         let done = Instant::now();
         if first {
             self.first_done = Some(done);
             self.stats.first = Some(done - self.started);
             self.stats.first_bytes = self.read.load(Ordering::Relaxed);
             // One request per update, plus the extra ones kept outstanding.
-            self.request(true, self.setup.pipeline).await?;
+            if !pushed {
+                self.request(true, self.setup.pipeline).await?;
+            }
             return Ok(());
         }
         self.stats.updates += 1;
         self.stats.pixels += pixels;
         self.stats.reads.push(done - header);
         if resized {
-            self.request(false, 1).await
-        } else if early {
+            self.request(false, 1).await?;
+            if let Some(us) = self.setup.auto {
+                // A new layout clears the arming.
+                let msg = auto_framebuffer_update(us, self.size);
+                self.wr
+                    .write_all(&msg)
+                    .await
+                    .map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(())
+        } else if early || pushed {
             Ok(())
         } else {
             self.request(true, 1).await
@@ -1161,7 +1231,17 @@ impl RunCtx<'_> {
                 Ok((0, None))
             }
             APPLE_1000 | APPLE_1002 | APPLE_1011 => self.apple_piece(enc, [x, y, w, h]).await,
+            APPLE_CURSOR_IMAGE => {
+                // A cursor shape for the Mac's cache: an id, a length and that
+                // many bytes (zlib), or a length of 0 to pick a stored one.
+                rd.read_u32().await.map_err(rerr)?;
+                let len = rd.read_u32().await.map_err(rerr)?;
+                skip(rd, u64::from(len)).await?;
+                self.count(name(enc));
+                Ok((0, None))
+            }
             e if e == APPLE_DISPLAYS || APPLE_COUNTED.contains(&e) => {
+                self.layout |= e == APPLE_DISPLAYS;
                 let n = rd.read_u16().await.map_err(rerr)?;
                 skip(rd, u64::from(n)).await?;
                 self.count(name(enc));
@@ -1359,6 +1439,17 @@ mod tests {
         );
         assert!(!opts.sweep);
         assert_eq!(Setup::halo("x").encodings(), m::CLIENT_ENCODINGS);
+    }
+
+    #[test]
+    fn pushed_updates_are_armed_with_sixteen_bytes() {
+        let msg = auto_framebuffer_update(33_333, (1920, 1080));
+        assert_eq!(
+            msg,
+            [9, 0, 0, 1, 0, 0, 0x82, 0x35, 0, 0, 0, 0, 0x07, 0x80, 0x04, 0x38]
+        );
+        let opts = parse_args(["--auto", "0"].iter().map(|s| s.to_string()));
+        assert_eq!(opts.setup.auto, Some(0));
     }
 
     #[test]
