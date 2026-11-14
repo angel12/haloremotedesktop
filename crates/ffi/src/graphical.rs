@@ -5,6 +5,7 @@ use halo_core_model::{
     Protocol, Tree,
 };
 use halo_framebuffer::Framebuffer;
+use halo_proto_rdp::rdpfile::{RdpFile, RemoteAppFile};
 use halo_proto_ssh::Typed;
 use halo_session as hs;
 use halo_session::{EnvError, SaveOffer, VncCredential, VncEnvironment, VncTarget};
@@ -15,7 +16,7 @@ use crate::error::HaloError;
 use crate::halo_core::{ChangeSet, Creds, HaloCore};
 use crate::pikvm::{resolve_pikvm, PiKvmEnv};
 use crate::proxmox::{resolve_proxmox, PowerActionRecord, ProxmoxEnv};
-use crate::rdp::{resolve_rdp, RdpEnv};
+use crate::rdp::{resolve_rdp, RdpEnv, RemoteAppEnv};
 use crate::session::{
     env_error, host_of, is_password, openable, own_credential, save_typed, CredentialAnswer,
     SessionEvent,
@@ -78,6 +79,70 @@ impl From<InputEvent> for hs::InputEvent {
             InputEvent::Scroll { dx, dy } => Self::Scroll { dx, dy },
         }
     }
+}
+
+/// What the app can ask of a RemoteApp window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RemoteAppCommand {
+    /// The window's Mac counterpart gained or lost focus.
+    Activate {
+        window_id: u32,
+        active: bool,
+    },
+    Close {
+        window_id: u32,
+    },
+    Minimize {
+        window_id: u32,
+    },
+    Maximize {
+        window_id: u32,
+    },
+    Restore {
+        window_id: u32,
+    },
+}
+
+impl From<RemoteAppCommand> for hs::RemoteAppCommand {
+    fn from(c: RemoteAppCommand) -> Self {
+        match c {
+            RemoteAppCommand::Activate { window_id, active } => {
+                Self::Activate { window_id, active }
+            }
+            RemoteAppCommand::Close { window_id } => Self::Close { window_id },
+            RemoteAppCommand::Minimize { window_id } => Self::Minimize { window_id },
+            RemoteAppCommand::Maximize { window_id } => Self::Maximize { window_id },
+            RemoteAppCommand::Restore { window_id } => Self::Restore { window_id },
+        }
+    }
+}
+
+/// What an RD Web `.rdp` file opens, for the app to show before connecting.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RemoteAppInfo {
+    /// The program's name for people, or the program itself.
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub program: String,
+}
+
+fn remote_app_file(rdp_file: &[u8]) -> Result<RemoteAppFile, HaloError> {
+    RdpFile::parse(rdp_file)
+        .remote_app()
+        .map_err(|why| HaloError::invalid(&format!("This isn't a RemoteApp file: {why}.")))
+}
+
+/// Reads an RD Web `.rdp` file without connecting.
+#[uniffi::export]
+pub fn remote_app_info(rdp_file: Vec<u8>) -> Result<RemoteAppInfo, HaloError> {
+    let file = remote_app_file(&rdp_file)?;
+    Ok(RemoteAppInfo {
+        name: file.name.clone().unwrap_or_else(|| file.program.clone()),
+        host: file.host,
+        port: file.port,
+        program: file.program,
+    })
 }
 
 /// How the app opens a graphical session: the view's size in pixels and the
@@ -220,6 +285,11 @@ impl GraphicalSession {
 
     pub fn input(&self, event: InputEvent) {
         self.handle.input(event.into());
+    }
+
+    /// Asks something of a RemoteApp window; other sessions ignore it.
+    pub fn remote_app(&self, command: RemoteAppCommand) {
+        self.handle.input(hs::InputEvent::RemoteApp(command.into()));
     }
 
     pub fn send_clipboard(&self, text: String) -> bool {
@@ -416,6 +486,51 @@ impl HaloCore {
         view: GraphicalOpen,
     ) -> Result<Arc<GraphicalSession>, HaloError> {
         self.open_graphical_with(endpoint_id, view, halo_h264::platform_decoder)
+    }
+
+    /// Opens the RemoteApp program in an RD Web `.rdp` file. The remote
+    /// desktop takes `view`'s size and scale: the screen the app's windows
+    /// go on. Events are as for RDP, plus `RemoteWindows`. Signs in with
+    /// `username` and `password` when given (a workspace's), otherwise or
+    /// when they're refused at a credential prompt; nothing is saved.
+    pub fn open_remote_app(
+        self: Arc<Self>,
+        rdp_file: Vec<u8>,
+        view: GraphicalOpen,
+        username: Option<String>,
+        password: Option<String>,
+    ) -> Result<Arc<GraphicalSession>, HaloError> {
+        let file = remote_app_file(&rdp_file)?;
+        let mut target = RemoteAppEnv::target(&file, view.keyboard_layout.clone());
+        if let (Some(username), Some(password)) = (username, password) {
+            target.credential = Some(hs::RdpCredential::new(
+                &username,
+                "",
+                Zeroizing::new(password),
+            ));
+        }
+        let env = Arc::new(RemoteAppEnv {
+            core: Arc::downgrade(&self),
+            target,
+        });
+        let fb = Arc::new(Framebuffer::new(1, 1));
+        let audio = Arc::new(hs::AudioQueue::default());
+        let open = hs::RdpOpen {
+            size: hs::RemoteSize {
+                width: view.width,
+                height: view.height,
+                scale_percent: view.scale_percent,
+            },
+            keyboard: view.keyboard_layout,
+        };
+        let driver = hs::RdpDriver::new(env, fb.clone(), audio.clone(), open);
+        let handle = self.session_manager()?.open(driver, hs::TermSize::DEFAULT);
+        Ok(Arc::new(GraphicalSession {
+            handle,
+            fb,
+            capabilities: GraphicalCapabilities::DESKTOP,
+            audio: Some(audio),
+        }))
     }
 }
 

@@ -1133,6 +1133,8 @@ impl Writer for PiKvmWriter {
                     self.shared.send(control::wheel(sx, sy)).await;
                 }
             }
+            // RemoteApp windows exist only over RDP.
+            InputEvent::RemoteApp(_) => {}
         }
     }
 

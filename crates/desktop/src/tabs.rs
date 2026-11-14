@@ -969,6 +969,8 @@ impl Tab {
                     s.video = online;
                 }
             }
+            // Only RemoteApp sessions send these, and this app doesn't open them.
+            SessionEvent::RemoteWindows { .. } => {}
             SessionEvent::Cursor {
                 width,
                 height,

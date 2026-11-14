@@ -73,6 +73,38 @@ pub enum RailEvent {
     },
 }
 
+/// Something the client asks of a RemoteApp window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailCommand {
+    /// The local window gained (`true`) or lost focus (Client Activate PDU).
+    Activate { window_id: u32, active: bool },
+    /// A window-menu command (Client System Command PDU).
+    System {
+        window_id: u32,
+        command: SystemCommand,
+    },
+}
+
+/// The `SC_*` commands a client may send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemCommand {
+    Close,
+    Minimize,
+    Maximize,
+    Restore,
+}
+
+impl SystemCommand {
+    fn wire(self) -> u16 {
+        match self {
+            Self::Minimize => 0xF020,
+            Self::Maximize => 0xF030,
+            Self::Close => 0xF060,
+            Self::Restore => 0xF120,
+        }
+    }
+}
+
 /// `ExecResult` of the Server Execute Result PDU (2.2.2.8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecResult {
@@ -103,6 +135,8 @@ impl From<u16> for ExecResult {
 
 mod order {
     pub const EXEC: u16 = 0x0001;
+    pub const ACTIVATE: u16 = 0x0002;
+    pub const SYSCOMMAND: u16 = 0x0004;
     pub const SYSPARAM: u16 = 0x0003;
     pub const HANDSHAKE: u16 = 0x0005;
     pub const LOCALMOVESIZE: u16 = 0x0009;
@@ -116,7 +150,8 @@ mod order {
 
 /// The build number this client reports, as FreeRDP does (Windows 7's).
 const CLIENT_BUILD: u32 = 0x1DB0;
-const STATUS_ALLOW_LOCAL_MOVE_SIZE: u32 = 0x0001;
+// Not STATUS_ALLOW_LOCAL_MOVE_SIZE (0x1): the server moves and resizes
+// windows itself, and the client follows the windowing orders.
 const STATUS_ZORDER_SYNC: u32 = 0x0004;
 const EXEC_FLAG_EXPAND_ARGUMENTS: u16 = 0x0008;
 /// `ExeOrFile`, `WorkingDir` and `Arguments` are at most this many bytes.
@@ -169,10 +204,7 @@ impl RailClient {
     fn startup(&mut self) -> Vec<SvcMessage> {
         let mut pdus = vec![
             pdu(order::HANDSHAKE, &CLIENT_BUILD.to_le_bytes()),
-            pdu(
-                order::CLIENTSTATUS,
-                &(STATUS_ALLOW_LOCAL_MOVE_SIZE | STATUS_ZORDER_SYNC).to_le_bytes(),
-            ),
+            pdu(order::CLIENTSTATUS, &STATUS_ZORDER_SYNC.to_le_bytes()),
         ];
         let desktop = rect16(0, 0, self.width, self.height);
         pdus.push(sysparam(SPI_SETMOUSEBUTTONSWAP, &[0]));
@@ -186,6 +218,32 @@ impl RailClient {
             self.launched = true;
         }
         pdus.into_iter().map(SvcMessage::from).collect()
+    }
+}
+
+impl RailClient {
+    /// The PDU for `command`, once the channel is up; nothing before the
+    /// server's handshake.
+    pub fn command(&self, command: RailCommand) -> Vec<SvcMessage> {
+        if !self.launched {
+            return Vec::new();
+        }
+        vec![SvcMessage::from(encode_command(command))]
+    }
+}
+
+fn encode_command(command: RailCommand) -> Vec<u8> {
+    match command {
+        RailCommand::Activate { window_id, active } => {
+            let mut b = window_id.to_le_bytes().to_vec();
+            b.push(u8::from(active));
+            pdu(order::ACTIVATE, &b)
+        }
+        RailCommand::System { window_id, command } => {
+            let mut b = window_id.to_le_bytes().to_vec();
+            b.extend_from_slice(&command.wire().to_le_bytes());
+            pdu(order::SYSCOMMAND, &b)
+        }
     }
 }
 
@@ -430,6 +488,31 @@ mod tests {
         assert!(again
             .iter()
             .all(|p| u16::from_le_bytes([p[0], p[1]]) != order::EXEC));
+    }
+
+    #[test]
+    fn commands_wait_for_the_handshake() {
+        let (mut rail, _rx) = client();
+        let close = RailCommand::System {
+            window_id: 0x200b2,
+            command: SystemCommand::Close,
+        };
+        assert!(rail.command(close).is_empty());
+        rail.process(&pdu(order::HANDSHAKE, &1u32.to_le_bytes()))
+            .unwrap();
+        assert_eq!(
+            encoded(rail.command(close)),
+            [vec![
+                0x04, 0x00, 10, 0x00, 0xb2, 0x00, 0x02, 0x00, 0x60, 0xF0
+            ]]
+        );
+        assert_eq!(
+            encoded(rail.command(RailCommand::Activate {
+                window_id: 7,
+                active: true
+            })),
+            [vec![0x02, 0x00, 9, 0x00, 7, 0, 0, 0, 1]]
+        );
     }
 
     #[test]

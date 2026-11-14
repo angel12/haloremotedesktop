@@ -7,6 +7,7 @@ use halo_core_model::{
     AudioMode, ColorDepth, CredRef, Credential, CredentialSecret, EffectiveSettings, PinnedCert,
     Protocol, Resolution, Tree,
 };
+use halo_proto_rdp::rdpfile::RemoteAppFile;
 use halo_proto_ssh::Typed;
 use halo_session as hs;
 use halo_session::{EnvError, SaveOffer};
@@ -83,6 +84,7 @@ pub(crate) fn resolve_rdp(
         },
         clipboard: r.clipboard.value,
         keyboard_layout: r.keyboard_layout.value.clone(),
+        remote_app: None,
     })
 }
 
@@ -129,6 +131,65 @@ pub(crate) fn store_pin(
             .map(|_| ())
             .map_err(HaloError::from_repo)
     })
+}
+
+/// A RemoteApp opened from an RD Web `.rdp` file: the file says where and
+/// what, the user signs in each time (nothing is saved), and certificates are
+/// pinned in the vault like any RDP server's.
+pub(crate) struct RemoteAppEnv {
+    pub(crate) core: Weak<HaloCore>,
+    pub(crate) target: hs::RdpTarget,
+}
+
+impl RemoteAppEnv {
+    /// The session target for `file`, with sound and clipboard on.
+    pub(crate) fn target(file: &RemoteAppFile, keyboard_layout: String) -> hs::RdpTarget {
+        hs::RdpTarget {
+            host: file.host.clone(),
+            port: file.port,
+            nla: true,
+            credential: None,
+            save: SaveOffer {
+                can_save: false,
+                replaces: false,
+            },
+            color_depth: 32,
+            fixed_size: None,
+            follow_window: false,
+            audio: hs::Audio::Local,
+            clipboard: true,
+            keyboard_layout,
+            remote_app: Some(hs::RemoteAppTarget {
+                program: file.program.clone(),
+                arguments: file.arguments.clone(),
+                load_balance_info: file.load_balance_info.clone(),
+            }),
+        }
+    }
+
+    fn core(&self) -> Result<Arc<HaloCore>, EnvError> {
+        self.core
+            .upgrade()
+            .ok_or_else(|| EnvError::Other("Halo has closed.".into()))
+    }
+}
+
+impl hs::RdpEnvironment for RemoteAppEnv {
+    fn resolve(&self) -> Result<hs::RdpTarget, EnvError> {
+        Ok(self.target.clone())
+    }
+
+    fn pinned_cert(&self, host: &str, port: u16) -> Result<Option<hs::PinnedCertInfo>, EnvError> {
+        find_pin(&*self.core()?, host, port, Protocol::Rdp).map_err(env_error)
+    }
+
+    fn pin_cert(&self, host: &str, port: u16, cert: &hs::CertInfo) -> Result<(), EnvError> {
+        store_pin(&*self.core()?, Protocol::Rdp, host, port, cert).map_err(env_error)
+    }
+
+    fn save_typed(&self, _typed: &hs::RdpCredential) -> Result<(), EnvError> {
+        Ok(())
+    }
 }
 
 pub(crate) struct RdpEnv {

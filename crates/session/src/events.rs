@@ -172,6 +172,48 @@ pub enum InputEvent {
         dx: f32,
         dy: f32,
     },
+    /// Something asked of a RemoteApp window (RDP RemoteApp only).
+    RemoteApp(RemoteAppCommand),
+}
+
+/// What the app can ask of a RemoteApp window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAppCommand {
+    /// The window's local counterpart gained or lost focus.
+    Activate {
+        window_id: u32,
+        active: bool,
+    },
+    Close {
+        window_id: u32,
+    },
+    Minimize {
+        window_id: u32,
+    },
+    Maximize {
+        window_id: u32,
+    },
+    Restore {
+        window_id: u32,
+    },
+}
+
+/// One RemoteApp window to draw, in remote desktop pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWindow {
+    pub id: u32,
+    /// The window it belongs to, `0` for none (dialogs and menus have one).
+    pub owner: u32,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Stays above other windows (`WS_EX_TOPMOST`).
+    pub topmost: bool,
+    /// A menu, tooltip or other captionless popup.
+    pub transient: bool,
+    pub minimized: bool,
 }
 
 pub use halo_proto_ssh::PromptReason;
@@ -275,6 +317,12 @@ pub enum SessionEvent {
     /// A non-fatal message for the user, shown as a banner. Never contains secrets.
     Notice {
         message: String,
+    },
+    /// RemoteApp: the windows to draw now, bottom of the Z order first, and
+    /// the one with focus. Replaces the previous list.
+    RemoteWindows {
+        windows: Vec<RemoteWindow>,
+        active: Option<u32>,
     },
 }
 

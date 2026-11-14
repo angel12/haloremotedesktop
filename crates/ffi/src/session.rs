@@ -123,6 +123,42 @@ pub struct KbdQuestion {
     pub echo: bool,
 }
 
+/// One RemoteApp window, in remote desktop pixels.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RemoteWindow {
+    pub id: u32,
+    /// The window it belongs to, `0` for none (dialogs and menus have one).
+    pub owner: u32,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Stays above other windows.
+    pub topmost: bool,
+    /// A menu, tooltip or other captionless popup.
+    pub transient: bool,
+    /// Minimized on the server; restore it with `RemoteAppCommand::Restore`.
+    pub minimized: bool,
+}
+
+impl From<hs::RemoteWindow> for RemoteWindow {
+    fn from(w: hs::RemoteWindow) -> Self {
+        Self {
+            id: w.id,
+            owner: w.owner,
+            title: w.title,
+            x: w.x,
+            y: w.y,
+            width: w.width,
+            height: w.height,
+            topmost: w.topmost,
+            transient: w.transient,
+            minimized: w.minimized,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SessionEvent {
     State {
@@ -219,6 +255,12 @@ pub enum SessionEvent {
     /// "No video from the computer" while `online` is false.
     VideoSignal {
         online: bool,
+    },
+    /// RemoteApp: the windows to draw now, bottom of the Z order first, and
+    /// the one with focus. Replaces the previous list.
+    RemoteWindows {
+        windows: Vec<RemoteWindow>,
+        active: Option<u32>,
     },
 }
 
@@ -456,6 +498,10 @@ impl From<hs::SessionEvent> for SessionEvent {
             hs::SessionEvent::Clipboard { text } => Self::Clipboard { text },
             hs::SessionEvent::Bell => Self::Bell,
             hs::SessionEvent::VideoSignal { online } => Self::VideoSignal { online },
+            hs::SessionEvent::RemoteWindows { windows, active } => Self::RemoteWindows {
+                windows: windows.into_iter().map(RemoteWindow::from).collect(),
+                active,
+            },
         }
     }
 }

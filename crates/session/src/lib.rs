@@ -19,8 +19,8 @@ mod vnc;
 pub use driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 pub use events::{
     CertificateKind, CloseReason, CredentialAnswer, CredentialPromptKind, GuestPower, InputEvent,
-    InsecureKind, KbdQuestion, MouseButton, NetworkKind, PowerAction, PromptReason, RemoteSize,
-    SessionEvent, SessionState, TermSize, TrustKind,
+    InsecureKind, KbdQuestion, MouseButton, NetworkKind, PowerAction, PromptReason,
+    RemoteAppCommand, RemoteSize, RemoteWindow, SessionEvent, SessionState, TermSize, TrustKind,
 };
 pub use machine::{BACKOFF_SECS, FIRST_CONNECT_RETRY_MS, GIVE_UP_AFTER};
 pub use manager::{SessionHandle, SessionManager};
@@ -36,7 +36,7 @@ pub use proxmox::{
 pub use queue::{EventQueue, MAX_BACKLOG, OUTPUT_CHUNK};
 pub use rdp::{
     Audio, PinnedCertInfo, RdpDriver, RdpEnvironment, RdpOpen, RdpSessionReader, RdpSessionWriter,
-    RdpTarget,
+    RdpTarget, RemoteAppTarget,
 };
 pub use ssh::{EnvError, SaveOffer, SshDriver, SshEnvironment, SshReader, SshTarget, SshWriter};
 pub use vnc::{

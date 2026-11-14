@@ -30,6 +30,7 @@ members = [
     "crates/server-testserver",
     "crates/ldap-testserver",
     "crates/desktop",
+    "crates/rdweb",
 ]
 
 [workspace.package]
@@ -66,6 +67,7 @@ halo-vault-log = { path = "crates/vault-log" }
 halo-server-testserver = { path = "crates/server-testserver" }
 halo-ldap-testserver = { path = "crates/ldap-testserver" }
 halo-server-ldap = { path = "crates/server-ldap" }
+halo-rdweb = { path = "crates/rdweb" }
 uniffi = { version = "0.32", features = ["cli"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

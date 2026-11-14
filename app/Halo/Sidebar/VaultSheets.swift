@@ -9,6 +9,9 @@ struct AddVaultMenu: View {
     @State private var picking = false
     @State private var clash: (url: URL, existing: VaultStore)?
     @State private var error: String?
+    #if os(macOS)
+    @State private var addingWorkspace = false
+    #endif
 
     var body: some View {
         Menu {
@@ -31,11 +34,22 @@ struct AddVaultMenu: View {
                 .accessibilityIdentifier("addServerVault")
             Button("Restore Backup…", systemImage: "clock.arrow.circlepath") { picking = true }
                 .accessibilityIdentifier("restoreBackupAsVault")
+            #if os(macOS)
+            Divider()
+            Button("RemoteApp Workspace…", systemImage: "square.grid.2x2") { addingWorkspace = true }
+                .disabled(store.library == nil)
+                .accessibilityIdentifier("addRemoteAppWorkspace")
+            #endif
         } label: {
             Label("Add Vault", systemImage: "plus.rectangle.on.folder")
         }
         .accessibilityIdentifier("addVaultMenu")
         .sheet(isPresented: $creating) { NewVaultSheet() }
+        #if os(macOS)
+        .sheet(isPresented: $addingWorkspace) {
+            if let core = store.library?.core { AddWorkspaceSheet(core: core) }
+        }
+        #endif
         .sheet(item: $joining) { JoinICloudVaultSheet(vault: $0) }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
             switch result {

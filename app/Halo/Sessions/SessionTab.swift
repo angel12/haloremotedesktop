@@ -313,6 +313,9 @@ final class SessionTab: Identifiable {
             onBell?()
         case .videoSignal(let online):
             videoSignal = online
+        case .remoteWindows:
+            // Only RemoteApp sessions send these, and they aren't tabs.
+            break
         case .closed(let reason):
             sessionLog.notice("\(self.hostId, privacy: .public): closed, \(String(describing: reason), privacy: .public)")
             prompt = nil

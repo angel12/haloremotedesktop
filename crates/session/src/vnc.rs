@@ -496,6 +496,8 @@ impl Writer for VncSessionWriter {
             InputEvent::Scroll { dx, dy } => {
                 w.scroll(self.buttons, self.at.0, self.at.1, dx, dy);
             }
+            // RemoteApp windows exist only over RDP.
+            InputEvent::RemoteApp(_) => {}
         }
     }
 

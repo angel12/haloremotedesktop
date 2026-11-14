@@ -13,6 +13,7 @@ pub mod rail;
 pub mod rdpfile;
 pub mod session;
 pub mod sound;
+pub mod windows;
 
 pub use connect::{
     connect, Audio, ConnectParams, Connected, Handshake, RdpCredential, Redirect, RedirectTicket,

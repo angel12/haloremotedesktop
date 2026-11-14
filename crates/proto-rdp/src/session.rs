@@ -24,6 +24,7 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
 };
+use ironrdp_svc::SvcProcessorMessages;
 use ironrdp_tokio::{split_tokio_framed, FramedWrite as _};
 use tokio::task::AbortHandle;
 
@@ -32,7 +33,7 @@ use crate::connect::Connected;
 use crate::display::DisplayRequest;
 use crate::error::RdpError;
 use crate::input::{FastPathInputEvent, MAX_BATCH};
-use crate::rail::RailEvent;
+use crate::rail::{RailClient, RailCommand, RailEvent};
 use crate::sound::AudioQueue;
 
 /// A windowing order's rough cost in the event queue (icons make some big).
@@ -193,6 +194,7 @@ enum Msg {
     Input(Vec<FastPathInputEvent>),
     Clipboard(String),
     Resize(DisplayRequest),
+    Rail(RailCommand),
     Close,
 }
 
@@ -260,6 +262,11 @@ impl RdpWriter {
     /// Asks for a new desktop size and scale, once Display Control is ready.
     pub async fn resize(&self, request: DisplayRequest) {
         let _ = self.inbox.send(Msg::Resize(request));
+    }
+
+    /// Asks something of a RemoteApp window; ignored outside RemoteApp.
+    pub async fn rail(&self, command: RailCommand) {
+        let _ = self.inbox.send(Msg::Rail(command));
     }
 
     /// Ends the session politely.
@@ -476,6 +483,10 @@ impl Worker {
                     }
                 }
                 Ok(false)
+            }
+            Msg::Rail(command) => {
+                self.rail_command(command);
+                Ok(true)
             }
             Msg::Resize(request) => {
                 self.pending_resize = Some(request);
@@ -706,6 +717,25 @@ impl Worker {
             if let Ok(bytes) = self.stage.process_svc_processor_messages(messages) {
                 self.write(bytes);
             }
+        }
+    }
+
+    fn rail_command(&mut self, command: RailCommand) {
+        if self.reactivating.is_some() {
+            return;
+        }
+        let Some(rail) = self.stage.get_svc_processor_mut::<RailClient>() else {
+            return;
+        };
+        let messages = rail.command(command);
+        if messages.is_empty() {
+            return;
+        }
+        if let Ok(bytes) = self
+            .stage
+            .process_svc_processor_messages(SvcProcessorMessages::<RailClient>::new(messages))
+        {
+            self.write(bytes);
         }
     }
 
