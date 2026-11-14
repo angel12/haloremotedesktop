@@ -9,10 +9,10 @@ For every distinct full-screen 1011 rectangle it parses part A (the layout)
 into runs of 8x8 halves (two to each 16x8 cell), then checks each against the
 halves ZRLE showed: a white half must be white, an "above" half must repeat
 the half above, a mask must have two colours, a "same" run must repeat the
-half before it, and so on. It then reads flat colours from part
-B in order and compares them. It learns the shared-screen icon's part B
-entries first, from frames with nothing else on the screen. It stops a frame
-at the first code it doesn't know and says where.
+half before it, and so on. It then reads part B's entries in order (flat
+colours, masks and detail halves' DCT blocks) and compares them with the
+screen; for a detail block it checks the DC. It stops a frame at the first
+code it doesn't know and says where.
 
 Pass -v to print each frame's runs.
 """
@@ -32,10 +32,6 @@ HALVES = HCOLS * ROWS   # in scan order: row of halves by row of halves
 H_WHITE, H_SAME, H_ABOVE, H_MASK, H_NEW, H_DETAIL = 0b000, 0b001, 0b010, 0b011, 0b100, 0b101
 NAMES = {H_WHITE: "white", H_SAME: "same", H_ABOVE: "above", H_MASK: "mask",
          H_NEW: "new", H_DETAIL: "detail"}
-# Bits in the shared-screen icon's top cell's part B entry (with its 00),
-# from the captures of macOS 26 (see the spike note); the bottom cell's
-# entry is the rest, 124 bits.
-ICON_SPLIT = 148
 # What ends part B: 0110 1101, then zeros to a byte.
 END = "01101101"
 
@@ -156,22 +152,134 @@ def ycc(r, g, b):
             128 + 0.5 * r - 0.418688 * g - 0.081312 * b)
 
 
-def colours_in_b(data, runs, halves, blobs):
+# Detail halves (see the spike note): JPEG-like 8x8 blocks with Apple's own
+# variable-length codes. The luma table is the first 64 bytes of the 0x0
+# rectangle sent first (natural order); the encoder divides AC by twice it.
+QY = [12, 9, 9, 11, 18, 17, 18, 25, 9, 9, 9, 9, 20, 14, 15, 18, 10, 10, 11, 18, 15, 16, 17, 21,
+      10, 13, 11, 16, 18, 19, 26, 26, 13, 17, 14, 19, 24, 24, 26, 33, 18, 15, 13, 21, 27, 30, 33, 41,
+      23, 27, 21, 23, 26, 33, 41, 48, 27, 23, 25, 29, 34, 42, 49, 57]
+ZIGZAG = sorted(((y, x) for y in range(8) for x in range(8)),
+                key=lambda p: (p[0] + p[1], -p[0] if (p[0] + p[1]) % 2 == 0 else p[0]))
+
+
+def unary(b):
+    q = 0
+    while b.take(1):
+        q += 1
+    return q
+
+
+def dc_value(b):
+    """A DC difference: q ones and a 0, then a suffix of min(q, 3) bits
+    (q = 0: one bit, 0 for zero), then a sign bit, 1 for positive."""
+    q = unary(b)
+    if q == 0:
+        if not b.take(1):
+            return 0
+        m = 1
+    elif q == 1:
+        m = 2 + b.take(1)
+    elif q == 2:
+        m = 4 + b.take(2)
+    else:
+        m = 8 * (q - 2) + b.take(3)
+    return m if b.take(1) else -m
+
+
+def ac_level(b, q, place):
+    """An AC level after its prefix (q = 0 for 01, else 1 + the ones after the
+    leading 1); the codes differ before and after zigzag place 6. The sign
+    bit is 1 for negative."""
+    if q == 0:
+        m = 1
+    elif place < 6:
+        m = 2 + 4 * (q - 1) + b.take(2) if q <= 4 else 18 + 8 * (q - 5) + b.take(3)
+    else:
+        m = 2 + b.take(1) if q == 1 else 4 + b.take(2) if q == 2 else 8 * (q - 2) + b.take(3)
+    return -m if b.take(1) else m
+
+
+def luma_block(b):
+    """The DC difference and the 63 AC levels in zigzag order: 1... a level of
+    2 or more; 01 a level of 1; 000 one zero; 0010 the end; 0011 xx 3 + xx
+    zeros (xx < 3), else 6 plus 3-bit groups, carrying on while a group is 7."""
+    out = [dc_value(b)]
+    while len(out) < 64:
+        if b.take(1):
+            q = 1 + unary(b)
+        elif b.take(1):
+            q = 0
+        elif not b.take(1):
+            out.append(0)
+            continue
+        elif not b.take(1):
+            break
+        else:
+            r = b.take(2)
+            n = 3 + r
+            if r == 3:
+                n = 6
+                while True:
+                    g = b.take(3)
+                    n += g
+                    if g < 7:
+                        break
+            out += [0] * n
+            continue
+        out.append(ac_level(b, q, len(out)))
+    if len(out) > 64:
+        raise Unknown(f"block ran past 64 coefficients at bit {b.i}")
+    return out + [0] * (64 - len(out))
+
+
+def detail_entry(b):
+    """One detail half: 0, then a bit that is 1 when the chroma DCs are
+    unchanged, then a bit of unknown meaning; the Cb and Cr DC differences
+    unless unchanged; then the luma block. Returns (flag, dCb, dCr, block)."""
+    h = b.take(3)
+    if h & 4:
+        raise Unknown(f"detail entry header {h:03b} at bit {b.i - 3}")
+    dcb = dcr = 0
+    if not h & 2:
+        dcb, dcr = dc_value(b), dc_value(b)
+    return h & 1, dcb, dcr, luma_block(b)
+
+
+def luma_dc(half):
+    """The half's luma DC as the encoder sees it, from the screen's pixels:
+    the mean of Y - 128, times 8, over 12 (Apple's comes out about 1 more)."""
+    ys = [0.299 * r + 0.587 * g + 0.114 * b_ for row in half for r, g, b_ in row]
+    return (sum(ys) / len(ys) - 128) * 8 / 12
+
+
+def colours_in_b(data, runs, halves):
     """Reads part B's entries in scan order and checks them: a new colour is
     00 and a 20-bit colour, or 01 for the most recent flat colour, or 10 and a
     two-colour half (two colours and a row-compressed mask); a black-and-white
-    mask is 00, six 0 bits and 64 bits (1 for white); a detail block's entry
-    (one per cell) is skipped when it matches one already seen."""
+    mask is 00, six 0 bits and 64 bits (1 for white); a detail half (and each
+    half of a "same" run after one) is a block, its DC checked against the
+    screen."""
     b = Bits(data)
-    lines, at, recent, last_flat = [], 0, [], None
+    lines, at, recent, last_flat, kind = [], 0, [], None, None
+    pred = 0
     for code, count in runs:
-        if code == H_DETAIL:
-            if at % 2 == 0:
-                blob = next((x for x in blobs if b.s.startswith(x, b.i)), None)
-                if blob is None:
-                    lines.append(f"  half {at}: detail block, not one seen before; part B reading stops")
+        if code != H_SAME:
+            kind = code
+        if kind == H_DETAIL and code in (H_DETAIL, H_SAME):
+            for h in range(at, at + count):
+                start = b.i
+                try:
+                    flag, dcb, dcr, blk = detail_entry(b)
+                except (Unknown, EOFError) as e:
+                    lines.append(f"  half {h}: detail entry from bit {start} unreadable: {e}")
                     return lines, False
-                b.i += len(blob)
+                pred += blk[0]
+                want = luma_dc(halves[h]) + 1 if h < len(halves) else pred
+                ok = abs(pred - want) <= 2.5
+                lines.append(f"  half {h}: detail, {b.i - start} bits, DC {pred} vs {want:.1f}"
+                             f" {'ok' if ok else 'MISMATCH'}")
+                if not ok:
+                    return lines, False
         elif code == H_NEW and b.peek(2) == "10":
             # A two-colour half: background, foreground, a byte with a 0 for
             # each row holding foreground, then 8 bits for each such row
@@ -221,7 +329,6 @@ def colours_in_b(data, runs, halves, blobs):
                 return lines, False
             last_flat = None
         elif code == H_ABOVE:
-            cols = colours(halves[at - HCOLS]) if at >= HCOLS else set()
             last_flat = None
         if code == H_NEW and last_flat is not None:
             if last_flat in recent:
@@ -235,20 +342,6 @@ def colours_in_b(data, runs, halves, blobs):
     return lines, True
 
 
-def icon_blob(data, runs):
-    """From a frame whose only part B entries are one colour and the icon,
-    the icon's bits (with its 00): everything between the colour and the
-    terminator."""
-    kinds = [c for c, _ in runs if c in (H_NEW, H_MASK, H_DETAIL)]
-    if kinds[:2] != [H_NEW, H_DETAIL] or kinds.count(H_NEW) != 1 or H_MASK in kinds:
-        return None
-    s = "".join(f"{x:08b}" for x in data)
-    end = s.rstrip("0")
-    if not end.endswith(END):
-        return None
-    return s[22:len(end) - len(END)]
-
-
 def full_screen_pieces():
     """(row, name, data) for each distinct full-screen 1011 rectangle."""
     previous = None
@@ -260,24 +353,6 @@ def full_screen_pieces():
         if data != previous:
             yield r, name, data
         previous = data
-
-
-def learn_icons():
-    """The icon's two part B entries, from every frame whose only entries are
-    one colour and the icon. Each cell has its own entry; the split was found
-    where another frame put an entry between them (ICON_SPLIT)."""
-    blobs = []
-    for _, name, data in full_screen_pieces():
-        offset = int.from_bytes(data[4:6], "big")
-        try:
-            runs, _, _ = parse_a(data[6:offset])
-        except (Unknown, EOFError):
-            continue
-        blob = icon_blob(data[offset:], runs)
-        if blob and blob[:ICON_SPLIT] not in blobs:
-            blobs.extend([blob[:ICON_SPLIT], blob[ICON_SPLIT:]])
-            print(f"learned an icon ({len(blob)} bits) from {name}")
-    return blobs
 
 
 def main():
@@ -294,7 +369,6 @@ def main():
     times = [t for t, _ in history]
 
     previous, tally = None, {"parsed": 0, "layout ok": 0, "values ok": 0, "unknown": 0}
-    blobs = learn_icons()
     for r in csv.DictReader(open("index.tsv"), delimiter="\t"):
         if r["encoding"] != "1011" or r["w"] != "1920" or r["h"] != "1080":
             continue
@@ -326,7 +400,7 @@ def main():
             for code, count in runs:
                 print(f"     half {at:>5}+{count:<5} {NAMES[code]}")
                 at += count
-        lines, ok = colours_in_b(data[offset:], runs, halves, blobs)
+        lines, ok = colours_in_b(data[offset:], runs, halves)
         if ok:
             tally["values ok"] += 1
         if verbose or not ok:

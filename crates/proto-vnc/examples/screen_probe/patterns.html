@@ -20,7 +20,10 @@
   #prefix shows single cells of colour in set orders; #mixed, single cells
   holding more than one colour; #mixed2, the same varying one thing at a time;
   #cmask, coloured masks in one 8x8 half, a pixel at a time; #photo, halves
-  with three or more colours or smooth content.
+  with three or more colours or smooth content; #dct, grey halves made of
+  one or two JPEG-style DCT patterns, varying the average, the strength and
+  the place in the zigzag order, every 2 seconds; #dct2, the same with colour,
+  longer zero runs, both halves of a cell, and very dark or bright averages.
 -->
 <html>
 <head>
@@ -127,7 +130,7 @@ const cells = location.hash === "#cells";
 // #layout: a black screen with 16x16 blocks at known places on the screen's
 // grid (hide the browser's toolbar first, so page and screen line up). Each
 // step is a list of [x, y, f], f as for CELLS.
-const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed", "#mixed2", "#cmask", "#photo"].includes(location.hash);
+const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed", "#mixed2", "#cmask", "#photo", "#dct", "#dct2"].includes(location.hash);
 const WHITE = () => W, GREY = () => [128, 128, 128], RED = () => [255, 0, 0];
 const at00 = (f) => [[0, 0, f]];
 let seed = 1;
@@ -307,6 +310,100 @@ const PHOTO = [
   ["noise", half(() => noise())],
   ["colour ramp red to blue", half((x) => [255 - x * 32, 0, x * 32])],
 ];
+// #dct: grey left halves made of DCT patterns, sized so that, divided by the
+// luma table Apple sends first (QY below, from the 0x0 rectangle), each comes
+// out at a known whole number: mean grey m plus value v of the pattern at
+// zigzag place k (1 to 63), optionally plus a second one.
+const QY = [12, 9, 9, 11, 18, 17, 18, 25, 9, 9, 9, 9, 20, 14, 15, 18, 10, 10, 11, 18, 15, 16, 17, 21,
+  10, 13, 11, 16, 18, 19, 26, 26, 13, 17, 14, 19, 24, 24, 26, 33, 18, 15, 13, 21, 27, 30, 33, 41,
+  23, 27, 21, 23, 26, 33, 41, 48, 27, 23, 25, 29, 34, 42, 49, 57];
+const ZIGZAG = [];
+for (let s = 0; s < 15; s++) {
+  for (let i = 0; i <= s; i++) {
+    const r = s % 2 ? i : s - i, c = s - r;
+    if (r < 8 && c < 8) ZIGZAG.push([r, c]);
+  }
+}
+// The pixel offset that pattern k adds at x, y for a quantised value v.
+function pattern(k, v) {
+  const [r, c] = ZIGZAG[k];
+  const cr = r ? 1 : Math.SQRT1_2, cc = c ? 1 : Math.SQRT1_2;
+  // Inverse DCT of one coefficient F = v * q: f = F/4 * C(u) C(v) cos cos.
+  const amp = v * QY[r * 8 + c] / 4 * cr * cc;
+  return (x, y) => amp * Math.cos(Math.PI * (2 * x + 1) * c / 16) * Math.cos(Math.PI * (2 * y + 1) * r / 16);
+}
+const dctHalf = (m, parts) => half((x, y) => {
+  const v = Math.round(m + parts.reduce((t, [k, val]) => t + pattern(k, val)(x, y), 0));
+  return g(Math.max(0, Math.min(255, v)));
+});
+const DCT = [];
+for (const d of [-70, -50, -40, -30, -20, -16, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0,
+                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 20, 30, 40, 50, 70]) {
+  DCT.push([`mean step ${d}, value 8 at place 1`, dctHalf(128 + 1.5 * d, [[1, 8]])]);
+}
+for (const v of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 31, 32, 33, 48, 63, 64, 65, 80,
+                 -1, -2, -3, -4, -8, -16, -32, -64]) {
+  DCT.push([`value ${v} at place 1`, dctHalf(128, [[1, v]])]);
+}
+for (let k = 1; k < 64; k++) DCT.push([`value 4 at place ${k}`, dctHalf(128, [[k, 4]])]);
+for (let k = 2; k < 12; k++) DCT.push([`value 4 at places 1 and ${k}`, dctHalf(128, [[1, 4], [k, 4]])]);
+for (const k of [3, 6, 10, 20]) DCT.push([`value 4 at places 2 and ${k}`, dctHalf(128, [[2, 4], [k, 4]])]);
+// #dct2: as #dct, with colour: the luma, Cb and Cr planes each a mean plus
+// patterns quantised by their table (QC for colour), turned into RGB.
+const QC = [15, 15, 18, 36, 57, 75, 75, 75, 15, 16, 20, 50, 75, 75, 75, 75, 18, 20, 42, 75, 75, 75, 75, 75,
+  36, 50, 75, 75, 75, 75, 75, 75, 57, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75,
+  75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75];
+function patternQ(q, k, v) {
+  const [r, c] = ZIGZAG[k];
+  const amp = v * q[r * 8 + c] / 4 * (r ? 1 : Math.SQRT1_2) * (c ? 1 : Math.SQRT1_2);
+  return (x, y) => amp * Math.cos(Math.PI * (2 * x + 1) * c / 16) * Math.cos(Math.PI * (2 * y + 1) * r / 16);
+}
+const plane = (q, m, parts) => (x, y) => m + parts.reduce((t, [k, v]) => t + patternQ(q, k, v)(x, y), 0);
+const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+// One 8x8 block's pixels from Y, Cb and Cr planes (BT.601 full range).
+const ycbcr = (py, pb, pr) => (x, y) => {
+  const Yv = py(x, y), cb = pb(x, y) - 128, cr = pr(x, y) - 128;
+  return [clamp(Yv + 1.402 * cr), clamp(Yv - 0.344136 * cb - 0.714136 * cr), clamp(Yv + 1.772 * cb)];
+};
+const colourHalf = (ym, yp, cbm, cbp, crm, crp) =>
+  half(ycbcr(plane(QY, ym, yp), plane(QC, cbm, cbp), plane(QC, crm, crp)));
+const Y8 = [[1, 8]];
+const DCT2 = [];
+for (const s of [-8, -4, -2, -1, 1, 2, 4, 8, 16]) {
+  DCT2.push([`Cb mean step ${s}`, colourHalf(128, Y8, 128 + s * QC[0] / 8, [], 128, [])]);
+}
+for (const s of [-8, -4, -2, -1, 1, 2, 4, 8, 16]) {
+  DCT2.push([`Cr mean step ${s}`, colourHalf(128, Y8, 128, [], 128 + s * QC[0] / 8, [])]);
+}
+for (const v of [4, 8, 16]) DCT2.push([`Cb value ${v} at place 1`, colourHalf(128, Y8, 128, [[1, v]], 128, [])]);
+for (const v of [4, 8, 16]) DCT2.push([`Cr value ${v} at place 1`, colourHalf(128, Y8, 128, [], 128, [[1, v]])]);
+DCT2.push(["flat luma, Cb value 8 at place 1", colourHalf(128, [], 128, [[1, 8]], 128, [])]);
+DCT2.push(["flat luma, Cb and Cr value 8 at place 1", colourHalf(128, [], 128, [[1, 8]], 128, [[1, 8]])]);
+// Both halves of the cell, then two cells: the right half's mean varies.
+const cellOf = (fl, fr) => (x, y) => (x < 8 ? fl(x, y) : fr(x - 8, y));
+const greyQ = (m, parts) => (x, y) => g(clamp(plane(QY, m, parts)(x, y)));
+for (const dd of [0, 4, -4, 16]) {
+  DCT2.push([`both halves, right mean step ${dd}`, [one(0, 0, cellOf(greyQ(128, Y8), greyQ(128 + 1.5 * dd, Y8)))]]);
+  DCT2.push([`two cells, second's right mean step ${dd}`,
+    [one(0, 0, cellOf(greyQ(128, Y8), greyQ(128, Y8))), one(1, 0, cellOf(greyQ(128, Y8), greyQ(128 + 1.5 * dd, Y8)))]]);
+}
+for (const v of [2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48]) {
+  DCT2.push([`value ${v} at place 7`, dctHalf(128, [[7, v]])]);
+}
+for (let k = 14; k <= 40; k++) DCT2.push([`value 8 at place 1, 12 at place ${k}`, dctHalf(128, [[1, 8], [k, 12]])]);
+for (const d of [-56, -60, -64, -68, -72, -76, -80, 56, 60, 64, 68, 72, 76, 78]) {
+  DCT2.push([`mean step ${d}, value 4 at place 1`, dctHalf(128 + 1.5 * d, [[1, 4]])]);
+}
+if (location.hash === "#dct2") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of DCT2) LAYOUT.push([name, rects]);
+}
+if (location.hash === "#dct") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of DCT) LAYOUT.push([name, rects]);
+}
 if (location.hash === "#photo") {
   LAYOUT.length = 0;
   LAYOUT.push(["all black", []]);
@@ -341,7 +438,7 @@ if (location.hash === "#refs") {
     LAYOUT.push([name, rects.map(([x, y, w, h, colour]) => [x, y, () => colour, w, h])]);
   }
 }
-const LAYOUT_SECONDS = 2.5;
+const LAYOUT_SECONDS = location.hash.startsWith("#dct") ? 2 : 2.5;
 
 let at = -1;
 let timer = 0;

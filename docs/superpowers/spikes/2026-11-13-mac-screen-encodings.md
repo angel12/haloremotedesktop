@@ -120,9 +120,9 @@ second connection (`screen_probe --capture`).
     block or a row break separates two runs of one colour; a colour from
     further back is written out again as `00`, even black repeated across a
     row. `10` and `11` never appeared in 355 entries over four captures;
-  - a detail block's data, one entry per cell: the icon's top cell is 148
-    bits (with its `00`) and its bottom cell 124, and another run's entry can
-    sit between them. How that data is coded isn't known.
+  - a detail half's block, one entry per half (below): the icon's top cell
+    is two of them, 83 and 63 bits, and another run's entry can sit between
+    its cells.
   (Earlier rounds read the icon's bottom entry one bit long, which made the
   end marker look like `1101101` and invented a `10` reference and a one-bit
   prefix. Round 5's sequences, `patterns.html#prefix`, sorted that out.)
@@ -172,10 +172,42 @@ second connection (`screen_probe --capture`).
     shared-screen icon, which is just such a half), and part B a lossy entry
     starting with `0` that holds no colour literals: noise in an 8×8 half is
     78 bits, a grey ramp 36, a single cosine 21; two or three coloured pixels
-    on black about 90. Almost certainly DCT-coded with the quantisation
-    tables sent first. Round 9 (`patterns.html#photo`) captured thirds,
+    on black about 90. Round 9 (`patterns.html#photo`) captured thirds,
     quarters, scattered pixels, ramps, a cosine, two-step grey, noise and a
-    colour ramp; the entropy coding isn't worked out.
+    colour ramp; rounds 10 and 11 (`#dct` and `#dct2`: grey and coloured
+    halves built from single DCT patterns of known size, place and average)
+    worked out the coding, below.
+- **A detail half is a JPEG-style 8×8 DCT block with Apple's own codes.**
+  Each detail half has its own part B entry (a "same" run after a detail
+  half is that many more detail halves, each with an entry):
+  - **Header, 3 bits:** `0`; then `1` when the chroma DCs are unchanged
+    (left out), `0` when they follow; then a bit whose meaning isn't known
+    (`1` on the ramps, the near-black halves and the icon, `0` on the
+    cosines, noise and mid-grey halves; perhaps "holds black").
+  - **Chroma is DC only:** a Cb then a Cr DC difference, at twice the
+    second table's first step (30); chroma patterns are dropped entirely.
+  - **Luma, in JPEG's zigzag order:** the DC difference, then the AC levels.
+    Every DC (luma and chroma) is a difference from the previous detail
+    block's, across flat halves in between; the first is from 0. Apple's
+    luma DC comes out about 1 more than (mean Y − 128) × 8 / 12.
+  - **DC code:** q ones and a `0`, then a suffix of min(q, 3) bits, then a
+    sign bit (`1` positive). q = 0: suffix `0` is zero (no sign), `1` is ±1;
+    q = 1: 2–3; q = 2: 4–7; q ≥ 3: 8(q − 2) to 8(q − 2) + 7.
+  - **AC codes:** `1…` a level of 2 or more; `01` a level of 1; `000` one
+    zero; `0010` the end of the block; `0011 xx` 3 + xx zeros (xx < 3), and
+    `0011 11` 6 zeros plus 3-bit groups, carrying on while a group is 7. A
+    level's sign bit comes last, `1` for negative. Levels of 2 or more: q =
+    1 + the ones after the leading `1`, then a `0`; at zigzag places 1–5 a
+    2-bit suffix for q ≤ 4 (2 + 4(q − 1) + s) and 3 bits after (18 + 8(q − 5)
+    + s); from place 6, the DC's suffixes (q = 1: 2–3, q = 2: 4–7, then
+    8(q − 2) + s).
+  - **Quantisation:** AC levels are the coefficient over twice the first
+    table (natural order) up to place 14. Past that the encoder sends only
+    ±1 (a pattern sized 6 at place 15 to 40 came out 1) and drops small ones,
+    so the step a decoder should use there isn't known; the screen can't
+    tell us what Apple's viewer reconstructs.
+  - Checked: every grey and coloured entry of rounds 9–11 reads to its last
+    bit, and the decoder's DCs match the screen (below).
 - **A flat 16×16 square on the grid adds one colour entry:** its top cell
   is a new colour and its bottom cell copies the cell above. The same square
   4 pixels off the grid added two entries, and those cells (part square, part
@@ -187,8 +219,13 @@ second connection (`screen_probe --capture`).
   sweeps, primaries) to within one step of rounding.
 - **A prototype decoder** (`tools/decode1011.py`) parses part A as 8×8
   halves with these rules, checks every half against the ZRLE screen, then
-  reads part B's entries in order (colours, both kinds of mask, the icon) and
-  checks those. Over all seven toolbar-free captures (224 frames): part A
+  reads part B's entries in order (colours, both kinds of mask, detail
+  blocks, checking each block's DC against the screen) and checks those.
+  With detail blocks read (round 11), part B reads cleanly in 14 of the
+  15 `#photo` frames that parse, 103 of 105 `#dct` and 80 of 85 `#dct2`;
+  the misses are frames from before the page filled the screen or where
+  the ZRLE screen lagged a step. Before that (round 9), over all seven
+  toolbar-free captures (224 frames): part A
   parsed in 190, the halves matched the screen in 173, and part B read
   cleanly in 163; every frame of the `#cmask` capture that parsed was
   correct throughout. The misses in the mixed-cell captures are mostly three
@@ -208,15 +245,13 @@ second connection (`screen_probe --capture`).
    `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
    up on the Mac and
    `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - detail halves' part B entries (the DCT coding): start from the `#photo`
-     capture's single cosine (21 bits) and ramps, and from cjpeg's output for
-     the same 8×8 blocks with the quantisation tables; then the code `111`
-     seen on busier screens;
-   - two-colour masks in colours other than black and white (which colour a
-     `1` means, and the part B entry), three-colour halves, and white's and
-     the icon's codes read as halves;
-   - photographic blocks: how DCT coefficients are coded with the tables;
-   - the second pass.
+   - the code `111` (and `110`) seen on busier screens, which stops part A
+     on real desktops;
+   - detail blocks: the header's third bit, the reconstruction step past
+     zigzag place 14, and whether the DC predictor resets (per row or
+     rectangle); a first reconstruction against real screens would show
+     both;
+   - the bottom rows' overrun and the second pass.
    Compare small changes against each other, as the colour fields were found.
 2. Meanwhile, consider a "Reduced colour" setting (16-bit ZRLE). It halves the
    bandwidth over VPN or slow links. It needs a 16-bit path in Halo's ZRLE
