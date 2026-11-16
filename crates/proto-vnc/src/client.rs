@@ -108,6 +108,8 @@ pub struct AppleFeatures {
     pub clipboard: bool,
     /// It accepts Apple's scroll-wheel event.
     pub scroll: bool,
+    /// It accepts AutoFrameBufferUpdate: it can push updates.
+    pub pushed: bool,
 }
 
 impl AppleFeatures {
@@ -124,6 +126,7 @@ impl AppleFeatures {
             .into_iter()
             .all(takes),
             scroll: takes(apple::SCROLL_WHEEL),
+            pushed: takes(apple::AUTO_FRAMEBUFFER_UPDATE),
         }
     }
 }
@@ -458,6 +461,11 @@ impl Authed {
         };
         setup.extend_from_slice(&m::set_encodings(encodings));
         setup.extend_from_slice(&m::update_request(false, 0, 0, w, h));
+        // Like Apple's viewer: arm pushed updates once, ask no more.
+        let pushed = adaptive && self.apple.is_some_and(|a| a.pushed);
+        if pushed {
+            setup.extend_from_slice(&apple::auto_framebuffer_update(0, w, h));
+        }
         // This fixed-size setup fits the new, empty queue. Failure cancels it.
         if out_tx.send(setup).is_err() {
             out_tx.cancel();
@@ -486,6 +494,7 @@ impl Authed {
             apple: self.apple,
             pasteboard: pasteboard.clone(),
             adaptive,
+            pushed,
             tiles_seen: false,
         };
         let mut cancel = out_tx.cancellation();
@@ -667,6 +676,8 @@ struct ReadCtx {
     pasteboard: Arc<Mutex<Pasteboard>>,
     /// The Mac was asked for Adaptive tiles.
     adaptive: bool,
+    /// Updates are pushed: no requests go out.
+    pushed: bool,
     /// An Adaptive rectangle has arrived. Lossless pixels after that would
     /// leave the decoder's copy of the desktop behind Halo's, so they end
     /// the session.
@@ -709,6 +720,11 @@ async fn read_loop(mut cx: ReadCtx) {
                 let _ = cx
                     .out
                     .send(m::update_request(false, 0, 0, w as u16, h as u16));
+                if cx.pushed {
+                    let _ = cx
+                        .out
+                        .send(apple::auto_framebuffer_update(0, w as u16, h as u16).to_vec());
+                }
             }
             Ok(Some(false) | None) => {}
             Err(e) => break e,
@@ -728,11 +744,14 @@ async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError
             // the server encodes it while this one crosses the network. A Mac
             // measured ~20% more updates a second this way than asking after
             // the update (`screen_probe`). A server answers one request at a
-            // time, so this keeps one outstanding, as before.
-            let (w, h) = cx.size;
-            let _ = cx
-                .out
-                .send(m::update_request(true, 0, 0, w as u16, h as u16));
+            // time, so this keeps one outstanding, as before. Pushed updates
+            // need no request.
+            if !cx.pushed {
+                let (w, h) = cx.size;
+                let _ = cx
+                    .out
+                    .send(m::update_request(true, 0, 0, w as u16, h as u16));
+            }
             let mut resized = None;
             for _ in 0..n {
                 if let Some(size) = read_rect(cx).await? {
@@ -968,6 +987,16 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
                 _permit: permit,
             };
             queue(&cx.pixels, work).await?;
+        }
+        m::ENC_APPLE_LAYOUT if cx.adaptive => {
+            let len = rd.read_u16().await?;
+            skip(rd, u64::from(len)).await?;
+            if cx.pushed {
+                let (w, h) = cx.size;
+                let _ = cx
+                    .out
+                    .send(apple::auto_framebuffer_update(0, w as u16, h as u16).to_vec());
+            }
         }
         m::ENC_CURSOR => {
             if w > MAX_CURSOR || h > MAX_CURSOR {

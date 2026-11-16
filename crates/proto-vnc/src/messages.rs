@@ -21,16 +21,21 @@ pub const CLIENT_ENCODINGS: [i32; 6] = [
     ENC_EXTENDED_DESKTOP_SIZE,
 ];
 
+/// Apple's display layout: a u16 length and that many bytes. It clears
+/// pushed updates' arming.
+pub const ENC_APPLE_LAYOUT: i32 = 1105;
+
 /// What a Mac is asked for in Adaptive quality. Like Apple's viewer, this
 /// puts the tiles first, then ZRLE (the lossless codec the Mac remembers),
 /// and leaves out CopyRect. A Mac sends only the first codec it knows.
-pub const ADAPTIVE_ENCODINGS: [i32; 6] = [
+pub const ADAPTIVE_ENCODINGS: [i32; 7] = [
     ENC_APPLE_ADAPTIVE,
     ENC_ZRLE,
     ENC_RAW,
     ENC_CURSOR,
     ENC_DESKTOP_SIZE,
     ENC_EXTENDED_DESKTOP_SIZE,
+    ENC_APPLE_LAYOUT,
 ];
 
 pub const SEC_NONE: u8 = 1;

@@ -149,7 +149,8 @@ async fn apples_version_is_answered_only_when_asked_for_and_announced() {
         authed.apple(),
         Some(AppleFeatures {
             clipboard: true,
-            scroll: true
+            scroll: true,
+            pushed: false
         })
     );
     // The name comes out of Apple's extended name field.
@@ -371,6 +372,60 @@ async fn a_mac_is_asked_for_adaptive_tiles_and_they_are_drawn() {
     })
     .await;
     assert_eq!(fb.write(|px| px.pixel(7, 7)), [255, 255, 255, 255]);
+}
+
+/// A display-layout (1105) rectangle with an empty body.
+fn layout_rect() -> Vec<u8> {
+    let mut r = m::rect_header(0, 0, 0, 0, m::ENC_APPLE_LAYOUT);
+    r.extend_from_slice(&0u16.to_be_bytes());
+    r
+}
+
+#[tokio::test]
+async fn adaptive_sessions_arm_pushed_updates_and_stop_asking() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut sent = read_for(&mut s, 200).await;
+        let tables = adaptive_rect(0, 0, 0, 0, &adaptive_tables());
+        let mut pushed = Vec::new();
+        for _ in 0..3 {
+            pushed.extend(update(std::slice::from_ref(&tables)));
+        }
+        // A layout clears the arming, so the client arms again.
+        pushed.extend(update(&[layout_rect()]));
+        s.write_all(&pushed).await.unwrap();
+        sent.extend(read_for(&mut s, 300).await);
+        let _ = sent_tx.send(sent);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    assert!(authed.apple().is_some_and(|a| a.pushed));
+    let (_reader, _writer) = authed.start(fb);
+    let sent = sent_rx.await.unwrap();
+    let arm = apple::auto_framebuffer_update(0, 8, 8);
+    assert_eq!(
+        count(&sent, &arm),
+        2,
+        "armed at the start and after the layout"
+    );
+    assert_eq!(count(&sent, &m::update_request(false, 0, 0, 8, 8)), 1);
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 8, 8)), 0);
+}
+
+#[tokio::test]
+async fn a_mac_that_does_not_take_pushed_updates_is_asked_as_before() {
+    // TestVncServer's Mac doesn't list message 9 as accepted.
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, _writer) = open_apple(&mac, &fb).await;
+    until("the first frame", || shows(&fb, &mac)).await;
+    mac.fill(0, 0, 10, 10, [1, 2, 3]);
+    until("the change", || shows(&fb, &mac)).await;
+    assert!(!mac.log().received.contains(&apple::AUTO_FRAMEBUFFER_UPDATE));
 }
 
 #[tokio::test]
