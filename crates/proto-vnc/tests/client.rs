@@ -14,7 +14,7 @@ use halo_proto_vnc::apple;
 use halo_proto_vnc::client::{MAX_BODY, MAX_CUT_TEXT};
 use halo_proto_vnc::messages::{self as m, PixelFormat};
 use halo_proto_vnc::{
-    connect, AppleFeatures, ConnectParams, VncError, VncEvent, VncReader, VncWriter,
+    connect, AppleFeatures, AppleQuality, ConnectParams, VncError, VncEvent, VncReader, VncWriter,
 };
 use halo_vnc_testserver::{TestVncConfig, TestVncServer};
 
@@ -149,7 +149,8 @@ async fn apples_version_is_answered_only_when_asked_for_and_announced() {
         authed.apple(),
         Some(AppleFeatures {
             clipboard: true,
-            scroll: true
+            scroll: true,
+            pushed: false
         })
     );
     // The name comes out of Apple's extended name field.
@@ -291,6 +292,348 @@ where
         after(s).await;
     });
     port
+}
+
+/// One FramebufferUpdate of `rects` (each a header and its body).
+fn update(rects: &[Vec<u8>]) -> Vec<u8> {
+    let mut msg = m::update_header(rects.len() as u16);
+    for r in rects {
+        msg.extend_from_slice(r);
+    }
+    msg
+}
+
+/// An Adaptive (1011) rectangle: header, u32 length, body.
+fn adaptive_rect(x: u16, y: u16, w: u16, h: u16, body: &[u8]) -> Vec<u8> {
+    let mut r = m::rect_header(x, y, w, h, m::ENC_APPLE_ADAPTIVE);
+    r.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    r.extend_from_slice(body);
+    r
+}
+
+/// The quantisation tables, all ones.
+fn adaptive_tables() -> Vec<u8> {
+    let mut body = vec![2];
+    body.extend([1; 128]);
+    body
+}
+
+/// A full update coding one white 8×8 tile (see pixels.rs).
+const WHITE_TILE: [u8; 9] = [0, 3, 5, 0, 0, 8, 0x03, 0x68, 0x6d];
+
+/// Everything the client sends in the first `ms` milliseconds after sign-in.
+async fn read_for(s: &mut tokio::net::TcpStream, ms: u64) -> Vec<u8> {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_millis(ms), async {
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await;
+    got
+}
+
+fn count(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+#[tokio::test]
+async fn a_mac_is_asked_for_adaptive_tiles_and_they_are_drawn() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut setup = read_for(&mut s, 200).await;
+        s.write_all(&update(&[
+            adaptive_rect(0, 0, 0, 0, &adaptive_tables()),
+            adaptive_rect(0, 0, 8, 8, &WHITE_TILE),
+        ]))
+        .await
+        .unwrap();
+        setup.extend(read_for(&mut s, 200).await);
+        let _ = sent_tx.send(setup);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.start(fb.clone());
+    let sent = sent_rx.await.unwrap();
+    assert_eq!(count(&sent, &m::set_encodings(&m::ADAPTIVE_ENCODINGS)), 1);
+    until("the white tile", || {
+        fb.write(|px| px.pixel(0, 0)) == [255, 255, 255, 255]
+    })
+    .await;
+    assert_eq!(fb.write(|px| px.pixel(7, 7)), [255, 255, 255, 255]);
+}
+
+/// A display-layout (1105) rectangle with an empty body.
+fn layout_rect() -> Vec<u8> {
+    let mut r = m::rect_header(0, 0, 0, 0, m::ENC_APPLE_LAYOUT);
+    r.extend_from_slice(&0u16.to_be_bytes());
+    r
+}
+
+#[tokio::test]
+async fn adaptive_sessions_arm_pushed_updates_and_stop_asking() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut sent = read_for(&mut s, 200).await;
+        let tables = adaptive_rect(0, 0, 0, 0, &adaptive_tables());
+        let mut pushed = Vec::new();
+        for _ in 0..3 {
+            pushed.extend(update(std::slice::from_ref(&tables)));
+        }
+        // A layout clears the arming, so the client arms again.
+        pushed.extend(update(&[layout_rect()]));
+        s.write_all(&pushed).await.unwrap();
+        sent.extend(read_for(&mut s, 300).await);
+        let _ = sent_tx.send(sent);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    assert!(authed.apple().is_some_and(|a| a.pushed));
+    let (_reader, _writer) = authed.start(fb);
+    let sent = sent_rx.await.unwrap();
+    let arm = apple::auto_framebuffer_update(0, 8, 8);
+    assert_eq!(
+        count(&sent, &arm),
+        2,
+        "armed at the start and after the layout"
+    );
+    assert_eq!(count(&sent, &m::update_request(false, 0, 0, 8, 8)), 1);
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 8, 8)), 0);
+}
+
+/// A cursor-shape (1104) rectangle: hotspot, size, cache id, zlib bytes.
+fn cursor_rect(hotspot: (u16, u16), size: (u16, u16), id: u32, deflated: &[u8]) -> Vec<u8> {
+    let mut r = m::rect_header(hotspot.0, hotspot.1, size.0, size.1, m::ENC_APPLE_CURSOR);
+    r.extend_from_slice(&id.to_be_bytes());
+    r.extend_from_slice(&(deflated.len() as u32).to_be_bytes());
+    r.extend_from_slice(deflated);
+    r
+}
+
+#[tokio::test]
+async fn apple_cursor_shapes_are_shown_and_selected_again_by_id() {
+    use std::io::Write;
+    let port = fake_mac(|mut s| async move {
+        let _ = read_for(&mut s, 200).await;
+        // 1x1 white, opaque.
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[255, 255, 255, 0, 255]).unwrap();
+        let shape = z.finish().unwrap();
+        let mut msg = update(&[
+            cursor_rect((0, 0), (1, 1), 7, &shape),
+            cursor_rect((0, 0), (0, 0), 7, &[]),
+            cursor_rect((0, 0), (0, 0), 99, &[]),
+        ]);
+        // A Bell after them tells `stays_up` the session is still going.
+        msg.push(2);
+        s.write_all(&msg).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (mut reader, _writer) = authed.start(fb);
+    let want = VncEvent::Cursor {
+        width: 1,
+        height: 1,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        rgba: vec![255, 255, 255, 255],
+    };
+    let is_cursor = |e: &VncEvent| matches!(e, VncEvent::Cursor { .. });
+    assert_eq!(next_matching(&mut reader, is_cursor).await, want);
+    assert_eq!(next_matching(&mut reader, is_cursor).await, want);
+    // An unknown id leaves the pointer alone, and the session goes on.
+    let rest = stays_up(&mut reader).await;
+    assert!(!rest.iter().any(is_cursor), "{rest:?}");
+}
+
+#[tokio::test]
+async fn apple_cursor_shapes_that_do_not_decode_are_forgotten() {
+    use std::io::Write;
+    let port = fake_mac(|mut s| async move {
+        let _ = read_for(&mut s, 200).await;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[255, 255, 255, 0, 255]).unwrap();
+        let shape = z.finish().unwrap();
+        let mut msg = update(&[
+            // Each id is stored, replaced by a shape that doesn't decode (not
+            // zlib; too wide), then selected again.
+            cursor_rect((0, 0), (1, 1), 7, &shape),
+            cursor_rect((0, 0), (1, 1), 7, &[1, 2, 3, 4]),
+            cursor_rect((0, 0), (0, 0), 7, &[]),
+            cursor_rect((0, 0), (1, 1), 8, &shape),
+            cursor_rect((0, 0), (u16::MAX, 1), 8, &[0; 4]),
+            cursor_rect((0, 0), (0, 0), 8, &[]),
+        ]);
+        msg.push(2);
+        s.write_all(&msg).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (mut reader, _writer) = authed.start(fb);
+    let is_cursor = |e: &VncEvent| matches!(e, VncEvent::Cursor { .. });
+    // The two good shapes show; the replays of 7 and 8 must not.
+    next_matching(&mut reader, is_cursor).await;
+    next_matching(&mut reader, is_cursor).await;
+    let rest = stays_up(&mut reader).await;
+    assert!(!rest.iter().any(is_cursor), "{rest:?}");
+}
+
+#[tokio::test]
+async fn a_resize_arms_pushed_updates_again_without_asking() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut sent = read_for(&mut s, 200).await;
+        let size = m::rect_header(0, 0, 16, 8, m::ENC_DESKTOP_SIZE);
+        s.write_all(&update(&[size])).await.unwrap();
+        sent.extend(read_for(&mut s, 300).await);
+        let _ = sent_tx.send(sent);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.start(fb);
+    let sent = sent_rx.await.unwrap();
+    assert_eq!(count(&sent, &apple::auto_framebuffer_update(0, 8, 8)), 1);
+    assert_eq!(
+        count(&sent, &apple::auto_framebuffer_update(0, 16, 8)),
+        1,
+        "armed again for the new size"
+    );
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 8, 8)), 0);
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 16, 8)), 0);
+}
+
+#[tokio::test]
+async fn an_unchanged_size_arms_pushed_updates_again() {
+    // A real Mac's first update is its size, unchanged, and it pushes nothing
+    // more until armed again.
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut sent = read_for(&mut s, 200).await;
+        let size = m::rect_header(0, 0, 8, 8, m::ENC_DESKTOP_SIZE);
+        s.write_all(&update(&[size])).await.unwrap();
+        sent.extend(read_for(&mut s, 300).await);
+        let _ = sent_tx.send(sent);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.start(fb);
+    let sent = sent_rx.await.unwrap();
+    let arm = apple::auto_framebuffer_update(0, 8, 8);
+    assert_eq!(
+        count(&sent, &arm),
+        2,
+        "armed at the start and after the size"
+    );
+    assert_eq!(count(&sent, &m::update_request(false, 0, 0, 8, 8)), 2);
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 8, 8)), 0);
+}
+
+#[tokio::test]
+async fn a_mac_that_does_not_take_pushed_updates_is_asked_as_before() {
+    // TestVncServer's Mac doesn't list message 9 as accepted.
+    let mac = TestVncServer::start(apple_server_config()).await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let (_reader, _writer) = open_apple(&mac, &fb).await;
+    until("the first frame", || shows(&fb, &mac)).await;
+    mac.fill(0, 0, 10, 10, [1, 2, 3]);
+    until("the change", || shows(&fb, &mac)).await;
+    assert!(!mac.log().received.contains(&apple::AUTO_FRAMEBUFFER_UPDATE));
+}
+
+#[tokio::test]
+async fn full_quality_keeps_zrle() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let _ = sent_tx.send(read_for(&mut s, 200).await);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.with_apple_quality(AppleQuality::Full).start(fb);
+    let sent = sent_rx.await.unwrap();
+    assert_eq!(count(&sent, &m::set_encodings(&m::CLIENT_ENCODINGS)), 1);
+}
+
+#[tokio::test]
+async fn full_quality_arms_pushed_updates_too() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut sent = read_for(&mut s, 200).await;
+        s.write_all(&update(&[])).await.unwrap();
+        sent.extend(read_for(&mut s, 300).await);
+        let _ = sent_tx.send(sent);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.with_apple_quality(AppleQuality::Full).start(fb);
+    let sent = sent_rx.await.unwrap();
+    assert_eq!(count(&sent, &apple::auto_framebuffer_update(0, 8, 8)), 1);
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 8, 8)), 0);
+}
+
+#[tokio::test]
+async fn lossless_pixels_after_adaptive_tiles_end_the_session() {
+    let port = fake_mac(|mut s| async move {
+        let _ = read_for(&mut s, 200).await;
+        let mut raw = m::rect_header(0, 0, 1, 1, m::ENC_RAW);
+        raw.extend_from_slice(&[0; 4]);
+        s.write_all(&update(&[
+            adaptive_rect(0, 0, 0, 0, &adaptive_tables()),
+            raw,
+        ]))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (mut reader, _writer) = authed.start(fb);
+    let lost = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert!(
+        matches!(lost, VncEvent::Lost(VncError::Protocol(_))),
+        "{lost:?}"
+    );
 }
 
 /// A pasteboard message with a hand-made header and body.
@@ -757,6 +1100,64 @@ async fn the_next_request_goes_out_while_an_update_is_drawn_and_a_bad_one_still_
     );
     let asked = tokio::time::timeout(Duration::from_secs(2), asked_rx).await;
     assert_eq!(asked, Ok(Ok(true)), "the next request went out");
+}
+
+#[tokio::test]
+async fn the_next_request_goes_out_before_an_updates_pixels_arrive() {
+    let (asked, asked_rx) = tokio::sync::oneshot::channel();
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut setup = vec![0u8; 20 + 4 + 4 * m::CLIENT_ENCODINGS.len() + 10];
+        s.read_exact(&mut setup).await.unwrap();
+        // Only the update's header: its one rectangle hasn't been sent.
+        s.write_all(&[m::S_UPDATE, 0, 0, 1]).await.unwrap();
+        let mut next = [0u8; 10];
+        let got = tokio::time::timeout(Duration::from_secs(2), s.read_exact(&mut next)).await;
+        let _ =
+            asked.send(matches!(got, Ok(Ok(_))) && next == *m::update_request(true, 0, 0, 8, 8));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (_reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let asked = tokio::time::timeout(Duration::from_secs(3), asked_rx).await;
+    assert_eq!(
+        asked,
+        Ok(Ok(true)),
+        "an incremental request for the whole desktop"
+    );
+}
+
+#[tokio::test]
+async fn a_resize_asks_for_the_whole_new_desktop() {
+    let (asked, asked_rx) = tokio::sync::oneshot::channel();
+    let port = fake_server(8, 8, |mut s| async move {
+        let mut setup = vec![0u8; 20 + 4 + 4 * m::CLIENT_ENCODINGS.len() + 10];
+        s.read_exact(&mut setup).await.unwrap();
+        let mut u = m::update_header(1);
+        u.extend(m::rect_header(0, 0, 16, 12, m::ENC_DESKTOP_SIZE));
+        s.write_all(&u).await.unwrap();
+        let mut early = [0u8; 10];
+        s.read_exact(&mut early).await.unwrap();
+        let mut full = [0u8; 10];
+        s.read_exact(&mut full).await.unwrap();
+        let _ = asked.send((early.to_vec(), full.to_vec()));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(1, 1));
+    let hs = connect(&ConnectParams::new("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (_reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (early, full) = tokio::time::timeout(Duration::from_secs(3), asked_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(early, m::update_request(true, 0, 0, 8, 8));
+    assert_eq!(full, m::update_request(false, 0, 0, 16, 12));
 }
 
 /// The server side of a VNC-password sign-in, written by hand over a stream.

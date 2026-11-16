@@ -3,6 +3,7 @@
 //! runtime), and a writer task that owns the socket's write half, so reading
 //! never waits on writing.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -79,6 +80,17 @@ pub struct Handshake {
     apple: bool,
 }
 
+/// How a Mac sends its picture, as Apple's viewer offers it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AppleQuality {
+    /// Apple's 8×8 tiles (encoding 1011). They are lossy at first and
+    /// refined as the screen settles, and much smaller than ZRLE.
+    #[default]
+    Adaptive,
+    /// ZRLE: lossless, as on any other server.
+    Full,
+}
+
 /// Signed in and initialised: the server's desktop size and name.
 pub struct Authed {
     stream: Box<dyn VncStream>,
@@ -86,6 +98,7 @@ pub struct Authed {
     pub height: u16,
     pub name: String,
     apple: Option<AppleFeatures>,
+    quality: AppleQuality,
 }
 
 /// What a Mac on Apple's revision takes, from its extended ServerInit.
@@ -96,6 +109,8 @@ pub struct AppleFeatures {
     pub clipboard: bool,
     /// It accepts Apple's scroll-wheel event.
     pub scroll: bool,
+    /// It accepts AutoFrameBufferUpdate: it can push updates.
+    pub pushed: bool,
 }
 
 impl AppleFeatures {
@@ -112,6 +127,7 @@ impl AppleFeatures {
             .into_iter()
             .all(takes),
             scroll: takes(apple::SCROLL_WHEEL),
+            pushed: takes(apple::AUTO_FRAMEBUFFER_UPDATE),
         }
     }
 }
@@ -368,6 +384,7 @@ impl Handshake {
             height: h,
             name,
             apple,
+            quality: AppleQuality::default(),
         })
     }
 }
@@ -396,6 +413,13 @@ struct Layout {
 }
 
 impl Authed {
+    /// The picture quality a Mac is asked for (Adaptive unless set). Ignored
+    /// on anything but Apple's revision.
+    pub fn with_apple_quality(mut self, quality: AppleQuality) -> Self {
+        self.quality = quality;
+        self
+    }
+
     /// The signed-in stream, for tools that speak RFB themselves (the
     /// `clipboard_probe` example). Nothing has been sent after ClientInit.
     pub fn into_stream(self) -> Box<dyn VncStream> {
@@ -430,8 +454,20 @@ impl Authed {
             _ => Vec::new(),
         };
         setup.extend_from_slice(&m::set_pixel_format(&m::PixelFormat::BGRX));
-        setup.extend_from_slice(&m::set_encodings(&m::CLIENT_ENCODINGS));
+        let adaptive = self.apple.is_some() && self.quality == AppleQuality::Adaptive;
+        let encodings: &[i32] = if adaptive {
+            &m::ADAPTIVE_ENCODINGS
+        } else {
+            &m::CLIENT_ENCODINGS
+        };
+        setup.extend_from_slice(&m::set_encodings(encodings));
         setup.extend_from_slice(&m::update_request(false, 0, 0, w, h));
+        // Like Apple's viewer: arm pushed updates once, ask no more. ZRLE
+        // gains as much as 1011 does (about 4 times the updates).
+        let pushed = self.apple.is_some_and(|a| a.pushed);
+        if pushed {
+            setup.extend_from_slice(&apple::auto_framebuffer_update(0, w, h));
+        }
         // This fixed-size setup fits the new, empty queue. Failure cancels it.
         if out_tx.send(setup).is_err() {
             out_tx.cancel();
@@ -459,6 +495,10 @@ impl Authed {
             drawing: None,
             apple: self.apple,
             pasteboard: pasteboard.clone(),
+            adaptive,
+            pushed,
+            tiles_seen: false,
+            cursors: HashMap::new(),
         };
         let mut cancel = out_tx.cancellation();
         let mut events_cancel = cx.events.cancellation();
@@ -637,6 +677,16 @@ struct ReadCtx {
     /// Speaking Apple's 003.889, and what the Mac takes.
     apple: Option<AppleFeatures>,
     pasteboard: Arc<Mutex<Pasteboard>>,
+    /// The Mac was asked for Adaptive tiles.
+    adaptive: bool,
+    /// Updates are pushed: no requests go out.
+    pushed: bool,
+    /// An Adaptive rectangle has arrived. Lossless pixels after that would
+    /// leave the decoder's copy of the desktop behind Halo's, so they end
+    /// the session.
+    tiles_seen: bool,
+    /// Apple's cursor shapes by cache id, as Cursor events to send again.
+    cursors: HashMap<u32, VncEvent>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -668,14 +718,20 @@ async fn read_loop(mut cx: ReadCtx) {
             Err(e) => break e.into(),
         };
         match read_message(&mut cx, ty).await {
-            Ok(Some(resized)) => {
-                // One request outstanding at a time: ask again after each update.
+            Ok(Some(true)) => {
+                // The early request covered the old size: ask for the whole
+                // new desktop.
                 let (w, h) = cx.size;
                 let _ = cx
                     .out
-                    .send(m::update_request(!resized, 0, 0, w as u16, h as u16));
+                    .send(m::update_request(false, 0, 0, w as u16, h as u16));
+                if cx.pushed {
+                    let _ = cx
+                        .out
+                        .send(apple::auto_framebuffer_update(0, w as u16, h as u16).to_vec());
+                }
             }
-            Ok(None) => {}
+            Ok(Some(false) | None) => {}
             Err(e) => break e,
         }
     };
@@ -689,6 +745,18 @@ async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError
         m::S_UPDATE => {
             rd.read_u8().await?;
             let n = rd.read_u16().await?;
+            // Ask for the next update now, before reading this one's pixels:
+            // the server encodes it while this one crosses the network. A Mac
+            // measured ~20% more updates a second this way than asking after
+            // the update (`screen_probe`). A server answers one request at a
+            // time, so this keeps one outstanding, as before. Pushed updates
+            // need no request.
+            if !cx.pushed {
+                let (w, h) = cx.size;
+                let _ = cx
+                    .out
+                    .send(m::update_request(true, 0, 0, w as u16, h as u16));
+            }
             let mut resized = None;
             for _ in 0..n {
                 if let Some(size) = read_rect(cx).await? {
@@ -860,6 +928,11 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
         }
     };
     match encoding {
+        m::ENC_RAW | m::ENC_COPYRECT | m::ENC_ZRLE if cx.tiles_seen => {
+            return Err(VncError::Protocol(format!(
+                "encoding {encoding} after Apple's Adaptive tiles"
+            )));
+        }
         m::ENC_RAW => {
             inside()?;
             let len = raw_len(w as usize, h as usize);
@@ -902,6 +975,72 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
                 _permit: permit,
             };
             queue(&cx.pixels, work).await?;
+        }
+        m::ENC_APPLE_ADAPTIVE if cx.adaptive => {
+            inside()?;
+            let len = read_body_len(rd).await?;
+            // The body, and the BGRX copy of what it drew.
+            let cost = len
+                .checked_add(raw_len(w as usize, h as usize))
+                .ok_or_else(|| VncError::Protocol("pixel working set too large".into()))?;
+            let permit = pixels::acquire(&cx.budget, cost).await?;
+            let body = read_body(rd, len).await?;
+            cx.tiles_seen = true;
+            let work = Work::Adaptive {
+                rect,
+                body,
+                _permit: permit,
+            };
+            queue(&cx.pixels, work).await?;
+        }
+        m::ENC_APPLE_CURSOR if cx.adaptive => {
+            let id = rd.read_u32().await?;
+            let len = rd.read_u32().await?;
+            if len == 0 {
+                // A shape stored earlier. An unknown id leaves the pointer
+                // as it is, which is closer to the truth than hiding it.
+                if let Some(event) = cx.cursors.get(&id) {
+                    let _ = cx.events.send(event.clone());
+                }
+                return Ok(None);
+            }
+            if w == 0 || h == 0 || w > MAX_CURSOR || h > MAX_CURSOR || len as usize > MAX_CUT_TEXT {
+                skip(rd, u64::from(len)).await?;
+                // The id now names a shape we don't have: forget the old one.
+                cx.cursors.remove(&id);
+                return Ok(None);
+            }
+            let deflated = read_body(rd, len as usize).await?;
+            // A shape that doesn't inflate is dropped, and so is what the id held.
+            let decoded = apple::cursor_rgba(w as usize, h as usize, &deflated);
+            if decoded.is_err() {
+                cx.cursors.remove(&id);
+            }
+            if let Ok(rgba) = decoded {
+                let event = VncEvent::Cursor {
+                    width: w,
+                    height: h,
+                    hotspot_x: x,
+                    hotspot_y: y,
+                    rgba,
+                };
+                // A Mac reuses a handful of ids; bound the map all the same.
+                if cx.cursors.len() >= 64 {
+                    cx.cursors.clear();
+                }
+                cx.cursors.insert(id, event.clone());
+                let _ = cx.events.send(event);
+            }
+        }
+        m::ENC_APPLE_LAYOUT if cx.adaptive => {
+            let len = rd.read_u16().await?;
+            skip(rd, u64::from(len)).await?;
+            if cx.pushed {
+                let (w, h) = cx.size;
+                let _ = cx
+                    .out
+                    .send(apple::auto_framebuffer_update(0, w as u16, h as u16).to_vec());
+            }
         }
         m::ENC_CURSOR => {
             if w > MAX_CURSOR || h > MAX_CURSOR {
@@ -958,6 +1097,16 @@ async fn resize(cx: &mut ReadCtx, w: u32, h: u32) -> Result<Option<(u32, u32)>, 
         return Err(VncError::Protocol("desktop too large".into()));
     }
     if cx.size == (w, h) || w == 0 || h == 0 {
+        // A Mac sends its size at the start, unchanged, and that clears
+        // pushed updates' arming as a new size does: arm them again.
+        if cx.pushed && (w, h) == cx.size {
+            let _ = cx
+                .out
+                .send(m::update_request(false, 0, 0, w as u16, h as u16));
+            let _ = cx
+                .out
+                .send(apple::auto_framebuffer_update(0, w as u16, h as u16).to_vec());
+        }
         return Ok(None);
     }
     cx.size = (w, h);

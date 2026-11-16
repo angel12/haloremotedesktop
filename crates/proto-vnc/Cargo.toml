@@ -27,5 +27,10 @@ name = "clipboard_probe"
 # Its tests run with the crate's, against the test server.
 test = true
 
+[[example]]
+name = "screen_probe"
+# Its tests run with the crate's, against the test server.
+test = true
+
 [lints]
 workspace = true

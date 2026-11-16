@@ -24,6 +24,8 @@ pub const FETCH: u8 = 0x0b;
 pub const AUTO_PASTEBOARD: u8 = 0x15;
 pub const SCROLL_WHEEL: u8 = 0x17;
 pub const VIEWER_INFO: u8 = 0x21;
+/// AutoFrameBufferUpdate: the Mac pushes updates without being asked.
+pub const AUTO_FRAMEBUFFER_UPDATE: u8 = 0x09;
 // Both ways: a pasteboard archive.
 pub const PASTEBOARD: u8 = 0x1f;
 // Server → client.
@@ -118,6 +120,19 @@ pub fn viewer_info() -> [u8; 66] {
 /// `SetMode(control)`.
 pub fn set_mode_control() -> [u8; 4] {
     [SET_MODE, 0, 0, 1]
+}
+
+/// Arms pushed updates for `w` × `h` at most every `interval_us` (0: as fast
+/// as the Mac captures). Version 1, as Apple's viewer sends it. A display
+/// layout (1105) clears the arming, so it is sent again after each.
+pub fn auto_framebuffer_update(interval_us: u32, w: u16, h: u16) -> [u8; 16] {
+    let mut m = [0u8; 16];
+    m[0] = AUTO_FRAMEBUFFER_UPDATE;
+    m[2..4].copy_from_slice(&1u16.to_be_bytes());
+    m[4..8].copy_from_slice(&interval_us.to_be_bytes());
+    m[12..14].copy_from_slice(&w.to_be_bytes());
+    m[14..16].copy_from_slice(&h.to_be_bytes());
+    m
 }
 
 /// `AutoPasteboard(start)`: the Mac watches its pasteboard and says when it
@@ -430,9 +445,51 @@ pub fn scroll_wheel(dx: f32, dy: f32, x: u16, y: u16) -> Option<[u8; 58]> {
     Some(msg)
 }
 
+/// Apple's cursor shape (1104) as straight RGBA. `deflated` holds one zlib
+/// stream of `w*h` BGRX pixels, then a separate plane of `w*h` alpha bytes.
+/// Each shape is its own stream.
+pub fn cursor_rgba(w: usize, h: usize, deflated: &[u8]) -> Result<Vec<u8>, String> {
+    let n = w * h;
+    let raw = inflate(deflated, n * 5)?;
+    let (bgrx, alpha) = raw.split_at(n * 4);
+    Ok(bgrx
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(alpha)
+        .flat_map(|(p, &a)| [p[2], p[1], p[0], a])
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pushed_updates_are_armed_with_sixteen_bytes() {
+        assert_eq!(
+            auto_framebuffer_update(0, 1920, 1080),
+            [9, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x80, 0x04, 0x38]
+        );
+    }
+
+    #[test]
+    fn a_cursor_shape_is_bgrx_then_an_alpha_plane() {
+        use std::io::Write;
+        // 2x1: a red pixel (B, G, R, X) fully opaque, a blue one at half alpha.
+        let raw = [0, 0, 255, 0, 255, 0, 0, 0, 255, 128];
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw).unwrap();
+        let deflated = z.finish().unwrap();
+        assert_eq!(
+            cursor_rgba(2, 1, &deflated).unwrap(),
+            vec![255, 0, 0, 255, 0, 0, 255, 128]
+        );
+        assert!(
+            cursor_rgba(3, 1, &deflated).is_err(),
+            "the wrong size is refused"
+        );
+    }
 
     #[test]
     fn compressed_archives_require_exact_complete_framing() {

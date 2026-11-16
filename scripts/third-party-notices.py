@@ -43,6 +43,8 @@ crate_texts = {
 }
 # Swift packages: name, the exact version app/project.yml pins, SPDX id, vendored text.
 swift = [("SwiftTerm", "MIT", "SwiftTerm.txt")]
+# Code vendored into Halo's own crates: the crate it ships in, a label, SPDX id, text.
+vendored = [("halo-proto-vnc", "zdesk Apple Adaptive decoder (commit 73d87ee)", "MIT", "zdesk.txt")]
 # Each file: where it goes, the crate whose links it lists, its targets, and whether
 # the Swift packages ship too. System libraries the desktop app loads at run time
 # (FFmpeg's libavcodec, ALSA, the Secret Service) aren't shipped, so aren't listed.
@@ -116,7 +118,8 @@ def swift_versions():
 def render(meta, crate, targets, with_swift):
     packages = {(p["name"], p["version"]): p for p in meta["packages"]}
     entries = []  # (label, texts)
-    for key in sorted(shipped(crate, targets)):
+    ids = shipped(crate, targets)
+    for key in sorted(ids):
         pkg = packages[key]
         if pkg["source"] is None:  # Halo's own crates
             continue
@@ -124,6 +127,9 @@ def render(meta, crate, targets, with_swift):
     versions = swift_versions() if with_swift else {}
     for name, spdx, file in swift if with_swift else []:
         entries.append((f"{name} {versions[name]} ({spdx}, Swift package)", [(licenses / file).read_text()]))
+    for owner, label, spdx, file in vendored:
+        if any(name == owner for name, _ in ids):
+            entries.append((f"{label} ({spdx}, vendored in {owner})", [(licenses / file).read_text()]))
 
     # One section per distinct text (whitespace aside), naming every package it covers;
     # a dual-licensed crate appears under each of its texts.
