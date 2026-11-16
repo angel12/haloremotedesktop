@@ -1,0 +1,515 @@
+<!doctype html>
+<!--
+  Test patterns for screen_probe --capture: open this on the remote Mac in a
+  browser, go full screen (Safari: View > Enter Full Screen, or Control-Command-F)
+  and keep the pointer still. It cycles through simple, known pictures, one every
+  three seconds, drawn pixel for pixel, so captures of Apple's encodings can be
+  compared with exactly what was on the screen. Click or press Space to go on
+  sooner. Nothing is sent anywhere.
+
+  With #cells after the address (patterns.html#cells), the screen stays black
+  and only one 16x16 cell near the top left changes, every 2.5 seconds, so
+  each change arrives as a small update whose pixels are known exactly. The
+  cell sits on the screen's 16-pixel grid.
+
+  With #layout, the screen is black but for 16x16 blocks at set places on the
+  screen's grid, changing every 2.5 seconds. Hide the toolbar first (Safari:
+  View > Always Show Toolbar in Full Screen, unticked) so the page starts at
+  the screen's top left. #sweep does the same with one white block stepping
+  through grid positions; #refs shows flat-colour rectangles in combinations;
+  #prefix shows single cells of colour in set orders; #mixed, single cells
+  holding more than one colour; #mixed2, the same varying one thing at a time;
+  #cmask, coloured masks in one 8x8 half, a pixel at a time; #photo, halves
+  with three or more colours or smooth content; #dct, grey halves made of
+  one or two JPEG-style DCT patterns, varying the average, the strength and
+  the place in the zigzag order, every 2 seconds; #dct2, the same with colour,
+  longer zero runs, both halves of a cell, and very dark or bright averages.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Screen probe patterns</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  canvas { display: block; image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d", { alpha: false });
+const SECONDS = 3;
+
+function solid(r, g, b) {
+  return (img) => {
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) { d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = 255; }
+  };
+}
+function square(x0, y0, size, v) {
+  return (img) => {
+    solid(0, 0, 0)(img);
+    for (let y = y0; y < y0 + size; y++) for (let x = x0; x < x0 + size; x++) {
+      const i = (y * img.width + x) * 4;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+    }
+  };
+}
+function each(f) {
+  return (img) => {
+    for (let y = 0; y < img.height; y++) for (let x = 0; x < img.width; x++) {
+      const [r, g, b] = f(x, y, img.width, img.height);
+      const i = (y * img.width + x) * 4;
+      img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = 255;
+    }
+  };
+}
+
+// In this order; keep the list and its order in step with the capture notes.
+const PATTERNS = [
+  ["black", solid(0, 0, 0)],
+  ["white", solid(255, 255, 255)],
+  ["grey 128", solid(128, 128, 128)],
+  ["grey 64", solid(64, 64, 64)],
+  ["red", solid(255, 0, 0)],
+  ["green", solid(0, 255, 0)],
+  ["blue", solid(0, 0, 255)],
+  ["white 16x16 at 64,64", square(64, 64, 16, 255)],
+  ["white 8x8 at 64,64", square(64, 64, 8, 255)],
+  ["white 8x8 at 72,64", square(72, 64, 8, 255)],
+  ["white pixel at 64,64", square(64, 64, 1, 255)],
+  ["horizontal ramp", each((x, y, w) => { const v = Math.floor(x * 256 / w); return [v, v, v]; })],
+  ["vertical ramp", each((x, y, w, h) => { const v = Math.floor(y * 256 / h); return [v, v, v]; })],
+  ["1-pixel stripes", each((x) => (x & 1 ? [255, 255, 255] : [0, 0, 0]))],
+  ["8x8 checks", each((x, y) => (((x >> 3) ^ (y >> 3)) & 1 ? [255, 255, 255] : [0, 0, 0]))],
+];
+
+// #cells: what the 16x16 cell shows, in order. Each is f(x, y) for x, y in
+// 0..16, giving [r, g, b].
+const flat = (r, g, b) => () => [r, g, b];
+const grey = (v) => [`grey ${v}`, flat(v, v, v)];
+// JPEG's YCbCr to RGB, so a sweep can hold Y and one chroma still.
+function rgb(y, cb, cr) {
+  const c = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  return [c(y + 1.402 * (cr - 128)), c(y - 0.344136 * (cb - 128) - 0.714136 * (cr - 128)),
+          c(y + 1.772 * (cb - 128))];
+}
+const ycc = (y, cb, cr) => [`ycc ${y} ${cb} ${cr}`, () => rgb(y, cb, cr)];
+const W = [255, 255, 255], K = [0, 0, 0];
+const CELLS = [
+  ["black", flat(0, 0, 0)],
+  ...[1, 2, 3, 7, 8, 9, 127, 128, 129, 254, 255].map(grey),
+  ...[0, 32, 64, 96, 160, 192, 224, 255].map((cb) => ycc(128, cb, 128)),
+  ...[0, 32, 64, 96, 160, 192, 224, 255].map((cr) => ycc(128, 128, cr)),
+  ["red", flat(255, 0, 0)],
+  ["green", flat(0, 255, 0)],
+  ["blue", flat(0, 0, 255)],
+  ["top-left 8x8 white", (x, y) => (x < 8 && y < 8 ? W : K)],
+  ["top-right 8x8 white", (x, y) => (x >= 8 && y < 8 ? W : K)],
+  ["bottom-left 8x8 white", (x, y) => (x < 8 && y >= 8 ? W : K)],
+  ["bottom-right 8x8 white", (x, y) => (x >= 8 && y >= 8 ? W : K)],
+  ["left half white", (x) => (x < 8 ? W : K)],
+  ["left 64, right 192", (x) => (x < 8 ? [64, 64, 64] : [192, 192, 192])],
+  ["one white pixel at 0,0", (x, y) => (x === 0 && y === 0 ? W : K)],
+  ["one white pixel at 3,5", (x, y) => (x === 3 && y === 5 ? W : K)],
+  ["1-pixel stripes", (x) => (x & 1 ? W : K)],
+  ["horizontal ramp", (x) => { const v = x * 16; return [v, v, v]; }],
+];
+// The cell's top left, chosen so that on the screen it sits on the 16-pixel
+// grid, below whatever (a toolbar) sits above the page.
+const CELL_X = 64;
+const CELL_Y = (() => {
+  const above = Math.max(0, screen.height - window.innerHeight);
+  return 64 + ((16 - ((above + 64) % 16)) % 16);
+})();
+const CELL_SECONDS = 2.5;
+const cells = location.hash === "#cells";
+
+// #layout: a black screen with 16x16 blocks at known places on the screen's
+// grid (hide the browser's toolbar first, so page and screen line up). Each
+// step is a list of [x, y, f], f as for CELLS.
+const layout = ["#layout", "#sweep", "#refs", "#prefix", "#mixed", "#mixed2", "#cmask", "#photo", "#dct", "#dct2"].includes(location.hash);
+const WHITE = () => W, GREY = () => [128, 128, 128], RED = () => [255, 0, 0];
+const at00 = (f) => [[0, 0, f]];
+let seed = 1;
+const noise = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; const v = seed >> 23; return [v, v, v]; };
+const LAYOUT = [
+  ["all black", []],
+  ...[[0, 0], [16, 0], [32, 0], [48, 0], [64, 0], [128, 0], [1904, 0], [0, 16], [0, 32], [16, 16],
+      [0, 1056]].map(([x, y]) => [`white block at ${x},${y}`, [[x, y, WHITE]]]),
+  ["white at 0,0 and 16,0", [[0, 0, WHITE], [16, 0, WHITE]]],
+  ["white at 0,0, grey at 16,0", [[0, 0, WHITE], [16, 0, GREY]]],
+  ["white at 0,0 and 32,0", [[0, 0, WHITE], [32, 0, WHITE]]],
+  ["white at 0,0 and 0,16", [[0, 0, WHITE], [0, 16, WHITE]]],
+  ["grey block at 0,0", at00(GREY)],
+  ["0,0: left half white", at00((x) => (x < 8 ? W : K))],
+  ["0,0: top half white", at00((x, y) => (y < 8 ? W : K))],
+  ["0,0: top-left 8x8 white", at00((x, y) => (x < 8 && y < 8 ? W : K))],
+  ["0,0: white pixel at 0,0", at00((x, y) => (x === 0 && y === 0 ? W : K))],
+  ["0,0: white pixel at 15,15", at00((x, y) => (x === 15 && y === 15 ? W : K))],
+  ["0,0: white pixel at 1,0", at00((x, y) => (x === 1 && y === 0 ? W : K))],
+  ["0,0: 8x8 checks", at00((x, y) => (((x >> 3) ^ (y >> 3)) & 1 ? W : K))],
+  ["0,0: left white, right red", at00((x) => (x < 8 ? W : [255, 0, 0]))],
+  ["0,0: left grey, right white", at00((x) => (x < 8 ? [128, 128, 128] : W))],
+  ["0,0: white, red, blue", at00((x, y) => (x < 8 ? W : y < 8 ? [255, 0, 0] : [0, 0, 255]))],
+  ["0,0: horizontal ramp", at00((x) => { const v = x * 16; return [v, v, v]; })],
+  ["0,0: noise", at00(() => noise())],
+  ["red block at 0,0", at00(RED)],
+];
+// #sweep: like #layout, one white block stepping through grid positions
+// (in blocks), to map how a position is coded.
+const SWEEP_AT = [
+  ...Array.from({ length: 16 }, (_, c) => [c, 0]),
+  [16, 0], [17, 0], [31, 0], [32, 0], [33, 0], [63, 0], [64, 0], [100, 0], [118, 0],
+  [0, 1], [0, 2], [0, 3], [0, 4], [0, 8], [0, 16], [0, 32], [0, 66],
+  [1, 1], [2, 3], [5, 7], [119, 1],
+];
+if (location.hash === "#sweep") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [c, r] of SWEEP_AT) LAYOUT.push([`white block at column ${c}, row ${r}`, [[c * 16, r * 16, WHITE]]]);
+}
+// #refs: like #layout, rectangles of flat colour (x, y, w, h in pixels), to
+// see how a run says what it is of: new colours, repeats, neighbours above.
+const R = [255, 0, 0], G = [0, 255, 0], B = [0, 0, 255], Y = [255, 255, 0];
+const sq = (c, r, colour) => [c * 16, r * 16, 16, 16, colour];
+const REFS = [
+  ["white at column 0", [sq(0, 0, W)]],
+  ["red at column 0", [sq(0, 0, R)]],
+  ["red at columns 0 and 2", [sq(0, 0, R), sq(2, 0, R)]],
+  ["red at 0, green at 2", [sq(0, 0, R), sq(2, 0, G)]],
+  ["red 0, green 2, red 4", [sq(0, 0, R), sq(2, 0, G), sq(4, 0, R)]],
+  ["red green blue red green blue, every other column",
+   [R, G, B, R, G, B].map((c, i) => sq(2 * i, 0, c))],
+  ["red yellow green blue twice, every other column",
+   [R, Y, G, B, R, Y, G, B].map((c, i) => sq(2 * i, 0, c))],
+  ["red at columns 0 and 1", [sq(0, 0, R), sq(1, 0, R)]],
+  ["red at 0, green at 1", [sq(0, 0, R), sq(1, 0, G)]],
+  ["red at rows 0 and 1", [sq(0, 0, R), sq(0, 1, R)]],
+  ["red at row 0, green at row 1", [sq(0, 0, R), sq(0, 1, G)]],
+  ["red at rows 0 and 2", [sq(0, 0, R), sq(0, 2, R)]],
+  ["white at columns 0, 2 and 4", [sq(0, 0, W), sq(2, 0, W), sq(4, 0, W)]],
+  ["grey at column 0", [sq(0, 0, [128, 128, 128])]],
+  ["red at column 5", [sq(5, 0, R)]],
+  ["white top half (one cell) at 0,0", [[0, 0, 16, 8, W]]],
+  ["white bottom half (one cell) at 0,8", [[0, 8, 16, 8, W]]],
+  ["white top half, red bottom half", [[0, 0, 16, 8, W], [0, 8, 16, 8, R]]],
+  ["white 32x8 (two cells) at 0,0", [[0, 0, 32, 8, W]]],
+  ["red 16x8 at 0,0 and 32,0", [[0, 0, 16, 8, R], [32, 0, 16, 8, R]]],
+];
+// #prefix: single 16x8 cells of flat colour in set orders, to pin down how
+// part B refers back to colours. Cell (c, r) is column c, cell row r; the
+// shared-screen icon sits at column 119, cell rows 0 and 1.
+const M = [255, 0, 255], C = [0, 255, 255];
+const cell = (c, r, colour) => [c * 16, r * 8, 16, 8, colour];
+const row0 = (...colours) => colours.map((c, i) => cell(2 * i, 0, c));
+const PREFIX = [
+  ["A B C A", row0(R, G, B, R)],
+  ["A B C D A", row0(R, G, B, Y, R)],
+  ["A B C D E A", row0(R, G, B, Y, M, R)],
+  ["A B A B A", row0(R, G, R, G, R)],
+  ["A B C B A", row0(R, G, B, G, R)],
+  ["A B C A B C", row0(R, G, B, R, G, B)],
+  ["A W B W A (white between)", row0(R, W, G, W, R)],
+  ["A A B B, adjacent", [cell(0, 0, R), cell(1, 0, R), cell(2, 0, G), cell(3, 0, G)]],
+  ["new colour on cell row 1, after the icon's top", [cell(0, 1, M)]],
+  ["new colour on cell row 2, after the icon's bottom", [cell(0, 2, M)]],
+  ["A on row 0, A again on row 2", [cell(0, 0, R), cell(0, 2, R)]],
+  ["A B on row 0, B on row 2", [cell(0, 0, R), cell(2, 0, G), cell(0, 2, G)]],
+  ["A B C on row 0, A on row 2", [...row0(R, G, B), cell(0, 2, R)]],
+  ["A B on row 0, new C on row 1", [cell(0, 0, R), cell(2, 0, G), cell(0, 1, B)]],
+  ["three new colours on row 2", [cell(0, 2, R), cell(2, 2, G), cell(4, 2, B)]],
+  ["A B C D E F then F E D C B A", row0(R, G, B, Y, M, C, C, M, Y, B, G, R)],
+];
+// #mixed: one 16x8 cell (column, cell row) holding more than one colour,
+// f(x, y) for x in 0..16, y in 0..8, to see how mixed cells are coded.
+const GR = [128, 128, 128];
+const one = (c, r, f) => [c * 16, r * 8, f, 16, 8];
+const MIXED = [
+  ["left half white", [one(0, 0, (x) => (x < 8 ? W : K))]],
+  ["right half white", [one(0, 0, (x) => (x >= 8 ? W : K))]],
+  ["top half white", [one(0, 0, (x, y) => (y < 4 ? W : K))]],
+  ["left quarter white", [one(0, 0, (x) => (x < 4 ? W : K))]],
+  ["white pixel at 0,0", [one(0, 0, (x, y) => (x === 0 && y === 0 ? W : K))]],
+  ["white pixel at 1,0", [one(0, 0, (x, y) => (x === 1 && y === 0 ? W : K))]],
+  ["white pixel at 0,1", [one(0, 0, (x, y) => (x === 0 && y === 1 ? W : K))]],
+  ["white pixel at 15,7", [one(0, 0, (x, y) => (x === 15 && y === 7 ? W : K))]],
+  ["white pixels at 0,0 and 1,0", [one(0, 0, (x, y) => (y === 0 && x < 2 ? W : K))]],
+  ["left half red", [one(0, 0, (x) => (x < 8 ? R : K))]],
+  ["left half grey", [one(0, 0, (x) => (x < 8 ? GR : K))]],
+  ["left red, right green", [one(0, 0, (x) => (x < 8 ? R : G))]],
+  ["left white, right red", [one(0, 0, (x) => (x < 8 ? W : R))]],
+  ["red, green, blue thirds", [one(0, 0, (x) => (x < 5 ? R : x < 10 ? G : B))]],
+  ["1-pixel stripes", [one(0, 0, (x) => (x & 1 ? W : K))]],
+  ["1-pixel checks", [one(0, 0, (x, y) => ((x ^ y) & 1 ? W : K))]],
+  ["left half white at column 2", [one(2, 0, (x) => (x < 8 ? W : K))]],
+  ["left half white at columns 0 and 2", [one(0, 0, (x) => (x < 8 ? W : K)), one(2, 0, (x) => (x < 8 ? W : K))]],
+  ["left half white, then right half white", [one(0, 0, (x) => (x < 8 ? W : K)), one(2, 0, (x) => (x >= 8 ? W : K))]],
+  ["grey ramp", [one(0, 0, (x) => [x * 16, x * 16, x * 16])]],
+  ["noise", [one(0, 0, () => noise())]],
+];
+// #mixed2: the same single cell, varying one thing at a time.
+const leftCols = (n, a = W, b = K) => (x) => (x < n ? a : b);
+const topRows = (n, a = W, b = K) => (x, y) => (y < n ? a : b);
+const MIXED2 = [
+  ...[1, 2, 4, 8, 12, 15].map((n) => [`left ${n} columns white`, [one(0, 0, leftCols(n))]]),
+  ...[1, 2, 4, 7].map((n) => [`top ${n} rows white`, [one(0, 0, topRows(n))]]),
+  ["left 8 columns black on white", [one(0, 0, leftCols(8, K, W))]],
+  ["black pixel at 0,0 on white", [one(0, 0, (x, y) => (x === 0 && y === 0 ? K : W))]],
+  ["white pixel at 8,4", [one(0, 0, (x, y) => (x === 8 && y === 4 ? W : K))]],
+  ["stripes starting white", [one(0, 0, (x) => (x & 1 ? K : W))]],
+  ["left 4 columns red on black", [one(0, 0, leftCols(4, R, K))]],
+  ["left 4 columns white on red", [one(0, 0, leftCols(4, W, R))]],
+  ["left 4 columns red on green", [one(0, 0, leftCols(4, R, G))]],
+  ["red pixel at 0,0 on black", [one(0, 0, (x, y) => (x === 0 && y === 0 ? R : K))]],
+  ["red pixel at 0,0 on green", [one(0, 0, (x, y) => (x === 0 && y === 0 ? R : G))]],
+  ["red stripes on black", [one(0, 0, (x) => (x & 1 ? R : K))]],
+  ["white pixel at 0,0, cell at column 3", [one(3, 0, (x, y) => (x === 0 && y === 0 ? W : K))]],
+  ["white pixel at 15,0 (right column not black)", [one(0, 0, (x, y) => (x === 15 && y === 0 ? W : K))]],
+  ["white pixel at 0,0, then red at column 1", [one(0, 0, (x, y) => (x === 0 && y === 0 ? W : K)), [16, 0, () => R, 16, 8]]],
+];
+// #cmask: the left 8x8 half of one cell, red on black unless named, varying
+// a pixel at a time, to see how masks in colours other than black and white
+// are compressed.
+const px = (pts, fg = R, bg = K) => [one(0, 0, (x, y) => (pts.some(([a, b]) => a === x && b === y) ? fg : (x < 8 ? bg : K)))];
+const area = (f, fg = R, bg = K) => [one(0, 0, (x, y) => (x < 8 && f(x, y) ? fg : (x < 8 ? bg : K)))];
+const CMASK = [
+  ...[[0, 0], [1, 0], [2, 0], [7, 0], [0, 1], [0, 7], [7, 7], [3, 4]].map(([x, y]) => [`red pixel at ${x},${y}`, px([[x, y]])]),
+  ["red pixels at 0,0 and 1,0", px([[0, 0], [1, 0]])],
+  ["red pixels at 0,0 and 0,1", px([[0, 0], [0, 1]])],
+  ["red pixels at 0,0 and 7,7", px([[0, 0], [7, 7]])],
+  ["red row 0", area((x, y) => y === 0)],
+  ["red rows 0-1", area((x, y) => y < 2)],
+  ["red rows 0-3", area((x, y) => y < 4)],
+  ["red column 0", area((x) => x === 0)],
+  ["red columns 0-1", area((x) => x < 2)],
+  ["red columns 0-3", area((x) => x < 4)],
+  ["red pixel at 0,0 on green", px([[0, 0]], R, G)],
+  ["blue pixel at 0,0 on black", px([[0, 0]], B, K)],
+  ["white pixel at 0,0 on red", px([[0, 0]], W, R)],
+  ["red stripes", area((x) => x & 1)],
+];
+// #photo: the left 8x8 half of one cell (the right half black), with three
+// or more colours or smooth content, to see how those halves are coded.
+const half = (f) => [one(0, 0, (x, y) => (x < 8 ? f(x, y) : K))];
+const g = (v) => [v, v, v];
+const PHOTO = [
+  ["red, green, blue thirds", half((x) => (x < 3 ? R : x < 6 ? G : B))],
+  ["red and green pixels on black", half((x, y) => (y === 0 && x === 0 ? R : y === 0 && x === 1 ? G : K))],
+  ["red at 0,0, green at 7,7, on black", half((x, y) => (x === 0 && y === 0 ? R : x === 7 && y === 7 ? G : K))],
+  ["red, green, blue, yellow quarters", half((x, y) => (y < 4 ? (x < 4 ? R : G) : (x < 4 ? B : Y)))],
+  ["red, green, blue pixels on black", half((x, y) => (y === 0 ? [R, G, B][x] || K : K))],
+  ["grey ramp across", half((x) => g(x * 32))],
+  ["grey ramp down", half((x, y) => g(y * 32))],
+  ["grey 128, one pixel 129", half((x, y) => g(x === 0 && y === 0 ? 129 : 128))],
+  ["grey 128, one pixel 140", half((x, y) => g(x === 0 && y === 0 ? 140 : 128))],
+  ["horizontal cosine", half((x) => g(Math.round(128 + 100 * Math.cos(Math.PI * (2 * x + 1) / 16))))],
+  ["two-step grey 96 | 160", half((x) => g(x < 4 ? 96 : 160))],
+  ["noise", half(() => noise())],
+  ["colour ramp red to blue", half((x) => [255 - x * 32, 0, x * 32])],
+];
+// #dct: grey left halves made of DCT patterns, sized so that, divided by the
+// luma table Apple sends first (QY below, from the 0x0 rectangle), each comes
+// out at a known whole number: mean grey m plus value v of the pattern at
+// zigzag place k (1 to 63), optionally plus a second one.
+const QY = [12, 9, 9, 11, 18, 17, 18, 25, 9, 9, 9, 9, 20, 14, 15, 18, 10, 10, 11, 18, 15, 16, 17, 21,
+  10, 13, 11, 16, 18, 19, 26, 26, 13, 17, 14, 19, 24, 24, 26, 33, 18, 15, 13, 21, 27, 30, 33, 41,
+  23, 27, 21, 23, 26, 33, 41, 48, 27, 23, 25, 29, 34, 42, 49, 57];
+const ZIGZAG = [];
+for (let s = 0; s < 15; s++) {
+  for (let i = 0; i <= s; i++) {
+    const r = s % 2 ? i : s - i, c = s - r;
+    if (r < 8 && c < 8) ZIGZAG.push([r, c]);
+  }
+}
+// The pixel offset that pattern k adds at x, y for a quantised value v.
+function pattern(k, v) {
+  const [r, c] = ZIGZAG[k];
+  const cr = r ? 1 : Math.SQRT1_2, cc = c ? 1 : Math.SQRT1_2;
+  // Inverse DCT of one coefficient F = v * q: f = F/4 * C(u) C(v) cos cos.
+  const amp = v * QY[r * 8 + c] / 4 * cr * cc;
+  return (x, y) => amp * Math.cos(Math.PI * (2 * x + 1) * c / 16) * Math.cos(Math.PI * (2 * y + 1) * r / 16);
+}
+const dctHalf = (m, parts) => half((x, y) => {
+  const v = Math.round(m + parts.reduce((t, [k, val]) => t + pattern(k, val)(x, y), 0));
+  return g(Math.max(0, Math.min(255, v)));
+});
+const DCT = [];
+for (const d of [-70, -50, -40, -30, -20, -16, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0,
+                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 20, 30, 40, 50, 70]) {
+  DCT.push([`mean step ${d}, value 8 at place 1`, dctHalf(128 + 1.5 * d, [[1, 8]])]);
+}
+for (const v of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 31, 32, 33, 48, 63, 64, 65, 80,
+                 -1, -2, -3, -4, -8, -16, -32, -64]) {
+  DCT.push([`value ${v} at place 1`, dctHalf(128, [[1, v]])]);
+}
+for (let k = 1; k < 64; k++) DCT.push([`value 4 at place ${k}`, dctHalf(128, [[k, 4]])]);
+for (let k = 2; k < 12; k++) DCT.push([`value 4 at places 1 and ${k}`, dctHalf(128, [[1, 4], [k, 4]])]);
+for (const k of [3, 6, 10, 20]) DCT.push([`value 4 at places 2 and ${k}`, dctHalf(128, [[2, 4], [k, 4]])]);
+// #dct2: as #dct, with colour: the luma, Cb and Cr planes each a mean plus
+// patterns quantised by their table (QC for colour), turned into RGB.
+const QC = [15, 15, 18, 36, 57, 75, 75, 75, 15, 16, 20, 50, 75, 75, 75, 75, 18, 20, 42, 75, 75, 75, 75, 75,
+  36, 50, 75, 75, 75, 75, 75, 75, 57, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75,
+  75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75];
+function patternQ(q, k, v) {
+  const [r, c] = ZIGZAG[k];
+  const amp = v * q[r * 8 + c] / 4 * (r ? 1 : Math.SQRT1_2) * (c ? 1 : Math.SQRT1_2);
+  return (x, y) => amp * Math.cos(Math.PI * (2 * x + 1) * c / 16) * Math.cos(Math.PI * (2 * y + 1) * r / 16);
+}
+const plane = (q, m, parts) => (x, y) => m + parts.reduce((t, [k, v]) => t + patternQ(q, k, v)(x, y), 0);
+const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+// One 8x8 block's pixels from Y, Cb and Cr planes (BT.601 full range).
+const ycbcr = (py, pb, pr) => (x, y) => {
+  const Yv = py(x, y), cb = pb(x, y) - 128, cr = pr(x, y) - 128;
+  return [clamp(Yv + 1.402 * cr), clamp(Yv - 0.344136 * cb - 0.714136 * cr), clamp(Yv + 1.772 * cb)];
+};
+const colourHalf = (ym, yp, cbm, cbp, crm, crp) =>
+  half(ycbcr(plane(QY, ym, yp), plane(QC, cbm, cbp), plane(QC, crm, crp)));
+const Y8 = [[1, 8]];
+const DCT2 = [];
+for (const s of [-8, -4, -2, -1, 1, 2, 4, 8, 16]) {
+  DCT2.push([`Cb mean step ${s}`, colourHalf(128, Y8, 128 + s * QC[0] / 8, [], 128, [])]);
+}
+for (const s of [-8, -4, -2, -1, 1, 2, 4, 8, 16]) {
+  DCT2.push([`Cr mean step ${s}`, colourHalf(128, Y8, 128, [], 128 + s * QC[0] / 8, [])]);
+}
+for (const v of [4, 8, 16]) DCT2.push([`Cb value ${v} at place 1`, colourHalf(128, Y8, 128, [[1, v]], 128, [])]);
+for (const v of [4, 8, 16]) DCT2.push([`Cr value ${v} at place 1`, colourHalf(128, Y8, 128, [], 128, [[1, v]])]);
+DCT2.push(["flat luma, Cb value 8 at place 1", colourHalf(128, [], 128, [[1, 8]], 128, [])]);
+DCT2.push(["flat luma, Cb and Cr value 8 at place 1", colourHalf(128, [], 128, [[1, 8]], 128, [[1, 8]])]);
+// Both halves of the cell, then two cells: the right half's mean varies.
+const cellOf = (fl, fr) => (x, y) => (x < 8 ? fl(x, y) : fr(x - 8, y));
+const greyQ = (m, parts) => (x, y) => g(clamp(plane(QY, m, parts)(x, y)));
+for (const dd of [0, 4, -4, 16]) {
+  DCT2.push([`both halves, right mean step ${dd}`, [one(0, 0, cellOf(greyQ(128, Y8), greyQ(128 + 1.5 * dd, Y8)))]]);
+  DCT2.push([`two cells, second's right mean step ${dd}`,
+    [one(0, 0, cellOf(greyQ(128, Y8), greyQ(128, Y8))), one(1, 0, cellOf(greyQ(128, Y8), greyQ(128 + 1.5 * dd, Y8)))]]);
+}
+for (const v of [2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48]) {
+  DCT2.push([`value ${v} at place 7`, dctHalf(128, [[7, v]])]);
+}
+for (let k = 14; k <= 40; k++) DCT2.push([`value 8 at place 1, 12 at place ${k}`, dctHalf(128, [[1, 8], [k, 12]])]);
+for (const d of [-56, -60, -64, -68, -72, -76, -80, 56, 60, 64, 68, 72, 76, 78]) {
+  DCT2.push([`mean step ${d}, value 4 at place 1`, dctHalf(128 + 1.5 * d, [[1, 4]])]);
+}
+if (location.hash === "#dct2") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of DCT2) LAYOUT.push([name, rects]);
+}
+if (location.hash === "#dct") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of DCT) LAYOUT.push([name, rects]);
+}
+if (location.hash === "#photo") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of PHOTO) LAYOUT.push([name, rects]);
+}
+if (location.hash === "#cmask") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of CMASK) LAYOUT.push([name, rects]);
+}
+if (location.hash === "#mixed2") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of MIXED2) LAYOUT.push([name, rects]);
+}
+if (location.hash === "#mixed") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of MIXED) LAYOUT.push([name, rects]);
+}
+if (location.hash === "#prefix") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of PREFIX) {
+    LAYOUT.push([name, rects.map(([x, y, w, h, colour]) => [x, y, () => colour, w, h])]);
+  }
+}
+if (location.hash === "#refs") {
+  LAYOUT.length = 0;
+  LAYOUT.push(["all black", []]);
+  for (const [name, rects] of REFS) {
+    LAYOUT.push([name, rects.map(([x, y, w, h, colour]) => [x, y, () => colour, w, h])]);
+  }
+}
+const LAYOUT_SECONDS = location.hash.startsWith("#dct") ? 2 : 2.5;
+
+let at = -1;
+let timer = 0;
+function showCell(n) {
+  at = n % CELLS.length;
+  const img = ctx.createImageData(16, 16);
+  const f = CELLS[at][1];
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const [r, g, b] = f(x, y);
+    const i = (y * 16 + x) * 4;
+    img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = 255;
+  }
+  ctx.putImageData(img, CELL_X, CELL_Y);
+  document.title = `cell ${at}: ${CELLS[at][0]}`;
+  clearTimeout(timer);
+  timer = setTimeout(() => showCell(at + 1), CELL_SECONDS * 1000);
+}
+function showLayout(n) {
+  at = n % LAYOUT.length;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  seed = 1;
+  for (const [bx, by, f, bw = 16, bh = 16] of LAYOUT[at][1]) {
+    const img = ctx.createImageData(bw, bh);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      const [r, g, b] = f(x, y);
+      const i = (y * bw + x) * 4;
+      img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = 255;
+    }
+    ctx.putImageData(img, bx, by);
+  }
+  document.title = `layout ${at}: ${LAYOUT[at][0]}`;
+  clearTimeout(timer);
+  timer = setTimeout(() => showLayout(at + 1), LAYOUT_SECONDS * 1000);
+}
+function show(n) {
+  if (layout) {
+    showLayout(n);
+    return;
+  }
+  if (cells) {
+    // Black once, then only the cell changes.
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    showCell(n);
+    return;
+  }
+  at = n % PATTERNS.length;
+  const w = canvas.width, h = canvas.height;
+  const img = ctx.createImageData(w, h);
+  PATTERNS[at][1](img);
+  ctx.putImageData(img, 0, 0);
+  document.title = `${at}: ${PATTERNS[at][0]}`;
+  clearTimeout(timer);
+  timer = setTimeout(() => show(at + 1), SECONDS * 1000);
+}
+function size() {
+  // One canvas pixel per screen pixel.
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(window.innerWidth * ratio);
+  canvas.height = Math.round(window.innerHeight * ratio);
+  canvas.style.width = window.innerWidth + "px";
+  canvas.style.height = window.innerHeight + "px";
+  show(Math.max(at, 0));
+}
+window.addEventListener("resize", size);
+const next = () => (layout ? showLayout(at + 1) : cells ? showCell(at + 1) : show(at + 1));
+window.addEventListener("click", next);
+window.addEventListener("keydown", (e) => { if (e.key === " ") next(); });
+window.addEventListener("hashchange", () => location.reload());
+size();
+</script>
+</body>
+</html>

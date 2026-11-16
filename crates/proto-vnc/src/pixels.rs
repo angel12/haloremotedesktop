@@ -1,6 +1,7 @@
-//! Each connection's pixel thread: it inflates ZRLE and writes into the
-//! framebuffer, and allocates the new buffer when the desktop resizes, so this
-//! CPU-heavy work never runs on the async runtime every session shares.
+//! Each connection's pixel thread: it inflates ZRLE, decodes Apple's Adaptive
+//! tiles and writes into the framebuffer, and allocates the new buffer when
+//! the desktop resizes, so this CPU-heavy work never runs on the async runtime
+//! every session shares.
 //!
 //! Queued pixel data is bounded by bytes: the reader takes permits from a
 //! shared budget before it allocates a rectangle's buffer, and the pixel thread
@@ -14,6 +15,7 @@ use std::thread;
 use halo_framebuffer::{Framebuffer, Rect};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
+use crate::adaptive;
 use crate::decode::ZrleDecoder;
 use crate::VncError;
 
@@ -41,6 +43,13 @@ pub(crate) enum Work {
         /// Held until the piece is drawn.
         _permit: OwnedSemaphorePermit,
     },
+    /// Apple's Adaptive tiles (encoding 1011): one rectangle's body.
+    Adaptive {
+        rect: Rect,
+        body: Vec<u8>,
+        /// Held until the piece is drawn.
+        _permit: OwnedSemaphorePermit,
+    },
     /// Answers once everything sent before it is in the framebuffer, or with
     /// the first error since the last flush.
     Flush(oneshot::Sender<Result<(), VncError>>),
@@ -54,7 +63,9 @@ pub(crate) const QUEUE: usize = 4;
 /// 6K fits compressed input (~78 MiB), worst-case inflation (~80 MiB), and
 /// BGRX output (~78 MiB). One sequential decoder retains the charge until draw.
 /// Together with 288 MiB of epochs this bounds CPU pixel storage at 608 MiB;
-/// GPU, allocator, and library overhead are additional.
+/// GPU, allocator, and library overhead are additional. An Adaptive session
+/// also keeps the decoder's copy of the desktop, at most about 140 MiB at
+/// `MAX_FRAME_BYTES`.
 pub(crate) const QUEUE_BYTES: usize = 320 * 1024 * 1024;
 
 /// Takes the budget for a piece of `len` bytes. Call it before allocating the
@@ -85,6 +96,7 @@ pub(crate) fn spawn(fb: Arc<Framebuffer>) -> (mpsc::Sender<Work>, Arc<Semaphore>
             let mut pixels = Pixels {
                 fb,
                 zrle: ZrleDecoder::default(),
+                adaptive: None,
                 failed: None,
             };
             while let Some(work) = rx.blocking_recv() {
@@ -103,6 +115,9 @@ struct Pixels {
     fb: Arc<Framebuffer>,
     /// One zlib stream for the whole connection.
     zrle: ZrleDecoder,
+    /// Apple's Adaptive decoder, made at the first Adaptive rectangle. It
+    /// keeps its own copy of the desktop for later rectangles to build on.
+    adaptive: Option<Box<adaptive::Decoder>>,
     /// After an error, work is skipped until the next flush reports it.
     failed: Option<VncError>,
 }
@@ -119,6 +134,8 @@ impl Pixels {
                     self.failed = Some(VncError::Protocol(
                         "framebuffer storage budget exhausted".into(),
                     ));
+                } else if let Some(d) = self.adaptive.as_mut() {
+                    d.resize(width as usize, height as usize);
                 }
             }
             // The permit is dropped with the piece, returning its budget.
@@ -128,6 +145,20 @@ impl Pixels {
                 match self.zrle.decode(rect.w as usize, rect.h as usize, &body) {
                     Ok(px) => self.fb.write(|p| p.put_bgrx(rect, &px)),
                     Err(e) => self.failed = Some(e.into()),
+                }
+            }
+            Work::Adaptive { rect, body, .. } => {
+                let (w, h) = self.fb.size();
+                let decoder = self
+                    .adaptive
+                    .get_or_insert_with(|| adaptive::new_decoder(w, h));
+                match adaptive::draw(decoder, rect, &body) {
+                    Ok(Some(px)) => self.fb.write(|p| p.put_bgrx(rect, &px)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.failed =
+                            Some(VncError::Protocol(format!("Apple's Adaptive picture: {e}")))
+                    }
                 }
             }
         }
@@ -147,6 +178,62 @@ mod tests {
         let (reply, rx) = oneshot::channel();
         tx.blocking_send(Work::Flush(reply)).unwrap();
         rx.blocking_recv().unwrap()
+    }
+
+    /// The quantisation tables, all ones (zdesk's `tables()` fixture).
+    fn adaptive_tables() -> Vec<u8> {
+        let mut body = vec![2];
+        body.extend([1; 128]);
+        body
+    }
+
+    /// A full update coding one white 8×8 tile: header (kind 0, precisions 3
+    /// and 5, data at byte 8), the command stream `0 000 0` then the mark 0x6d,
+    /// and the data stream's mark alone. zdesk's `full(&mut one(0), ...)`.
+    const WHITE_TILE: [u8; 9] = [0, 3, 5, 0, 0, 8, 0x03, 0x68, 0x6d];
+
+    #[test]
+    fn adaptive_tiles_are_drawn_into_the_framebuffer() {
+        let fb = Arc::new(Framebuffer::new(16, 8));
+        let (tx, budget) = spawn(fb.clone());
+        let before = fb.write(|p| p.pixel(8, 0));
+        for (rect, body) in [
+            (Rect::new(0, 0, 0, 0), adaptive_tables()),
+            (Rect::new(0, 0, 8, 8), WHITE_TILE.to_vec()),
+        ] {
+            let _permit = permit(&budget, body.len());
+            tx.blocking_send(Work::Adaptive {
+                rect,
+                body,
+                _permit,
+            })
+            .unwrap();
+        }
+        assert_eq!(flush(&tx), Ok(()));
+        assert_eq!(fb.write(|p| p.pixel(0, 0)), [255, 255, 255, 255]);
+        assert_eq!(fb.write(|p| p.pixel(7, 7)), [255, 255, 255, 255]);
+        // Outside the rectangle, nothing changed.
+        assert_eq!(fb.write(|p| p.pixel(8, 0)), before);
+    }
+
+    #[test]
+    fn an_adaptive_rectangle_that_does_not_decode_is_reported() {
+        let fb = Arc::new(Framebuffer::new(16, 8));
+        let (tx, budget) = spawn(fb.clone());
+        // Tables first, then a full update whose data stream starts past its end.
+        for (rect, body) in [
+            (Rect::new(0, 0, 0, 0), adaptive_tables()),
+            (Rect::new(0, 0, 8, 8), vec![0, 3, 5, 0, 0, 200]),
+        ] {
+            let _permit = permit(&budget, body.len());
+            tx.blocking_send(Work::Adaptive {
+                rect,
+                body,
+                _permit,
+            })
+            .unwrap();
+        }
+        assert!(matches!(flush(&tx), Err(VncError::Protocol(_))));
     }
 
     #[test]
