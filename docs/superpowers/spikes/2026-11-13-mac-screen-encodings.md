@@ -315,7 +315,7 @@ sends, not Halo's drawing.
   against 683–1029 ms for ZRLE).
 - **Pushed updates help ZRLE as much** (6.2 → 27.2 updates a second over the
   VPN, 8.9 → 33.7 on the LAN), at more bytes: 25 MB/s over the VPN, more
-  than any earlier run carried. Halo arms them only for Adaptive so far.
+  than any earlier run carried. Halo arms them for "Full" quality too.
 - **On a still screen, asking for ZRLE stalls.** An earlier VPN run with
   little moving (1–2% of the screen per update) got nothing in 10 s after
   the first screen with one ZRLE request out, and 95th percentile gaps over
@@ -330,9 +330,7 @@ sends, not Halo's drawing.
    settles (partial updates), cursor shapes look right (including their size
    on Retina), and the picture recovers after a display change or a switch of
    user.
-2. Arm pushed updates for "Full" quality (ZRLE) too: they quadrupled its
-   rate on both links. Watch the bytes: 25 MB/s over the VPN.
-3. Consider a "Reduced colour" setting (16-bit ZRLE). It halves the
+2. Consider a "Reduced colour" setting (16-bit ZRLE). It halves the
    bandwidth over VPN or slow links. It needs a 16-bit path in Halo's ZRLE
    decoder. Less pressing now that 1011 is the default on Macs.
-4. Still open from the decoding work: the bottom rows' overrun.
+3. Still open from the decoding work: the bottom rows' overrun.
