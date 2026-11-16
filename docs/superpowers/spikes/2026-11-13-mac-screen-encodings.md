@@ -15,6 +15,9 @@ noise. Captures from round 5 of the 1011 work on are from the LAN.
 
 ## Verdict
 
+- **Update (2026-11-16): Halo now uses 1011 with pushed updates on Macs,**
+  which beats every setup below by a wide margin (154 updates a second on
+  the LAN, 76 over the VPN). See "Halo with the Adaptive picture".
 - **Apple's encoding 1011 is far faster than anything else,** on either
   link: about 55 updates a second on the LAN (an update every 18 ms) at
   1.5 MB/s, against 16–25 for ZRLE at 15 MB/s; over the VPN, 15.6 against
@@ -275,20 +278,61 @@ colour of a rebuilt frame (`tools/reconstruct1011.py`, full updates only:
 each detail half's colour is its average) is what a viewer that asks for
 updates gets; refinement needs the arming.
 
+## Halo with the Adaptive picture
+
+Halo now vendors zdesk's decoder (`crates/proto-vnc/src/adaptive/`, with
+its MIT notice) and, on Macs that offer 003.889, asks for 1011 by default
+("Adaptive" quality; "Full" keeps ZRLE). When the Mac accepts message 9,
+Halo arms pushed updates instead of asking, and arms them again after
+each display layout (1105) and resize. It also draws Apple's cursor shapes
+(1104).
+
+Two sweeps of `screen_probe --sweep --apple889` against the Mac mini, 10 s
+per setup, with something moving on the Mac. They measure what the Mac
+sends, not Halo's drawing.
+
+- **LAN:** a busy screen, about 30% of it changing per update.
+- **VPN (2026-11-16):** a video playing, about 50% per update.
+
+| Setup | LAN updates/s | LAN MB/s | LAN gap p50 / p95 | VPN updates/s | VPN MB/s | VPN gap p50 / p95 | First screen (LAN / VPN) |
+|---|---|---|---|---|---|---|---|
+| ZRLE, 1 request (Halo before) | 8.9 | 7.22 | 104 / 176 ms | 6.2 | 10.18 | 146 / 256 ms | 683 / 1004 ms |
+| ZRLE, early request | – | – | – | 8.6 | 11.87 | 112 / 161 ms | – / 1029 ms |
+| ZRLE, 16-bit | 20.3 | 4.01 | – | 10.4 | 3.83 | 97 / 141 ms | – / 796 ms |
+| ZRLE, pushed | 33.7 | 17.40 | 5 / 89 ms | 27.2 | 24.84 | 25 / 100 ms | 706 / 910 ms |
+| Apple 1011 | 29.7 | 2.30 | 30 / 63 ms | 16.1 | 0.71 | 61 / 81 ms | 63 / 90 ms |
+| Apple 1011, early request | 36.0 | 2.11 | – | 16.2 | 0.96 | 61 / 76 ms | – / 100 ms |
+| **Apple 1011, pushed (Halo now)** | **154.5** | 5.32 | **3 / 28 ms** | **75.8** | 2.86 | **4 / 46 ms** | 117 / 104 ms |
+
+- **Pushed 1011 wins on both links:** about 5 times the updates of asking
+  for 1011 on either, and 12 times what Halo got before over the VPN (6.2
+  → 75.8 a second), in a quarter of the bytes. The 95th percentile gap stays
+  under 50 ms. Updates averaged 34 KB on the LAN and 38 KB over the VPN.
+- **Asking for 1011 is round-trip bound over the VPN** (16 updates a
+  second, as in the first sweeps, early request or not); pushed updates
+  remove that.
+- **The first screen arrives about 10 times sooner** with 1011 (63–117 ms
+  against 683–1029 ms for ZRLE).
+- **Pushed updates help ZRLE as much** (6.2 → 27.2 updates a second over the
+  VPN, 8.9 → 33.7 on the LAN), at more bytes: 25 MB/s over the VPN, more
+  than any earlier run carried. Halo arms them only for Adaptive so far.
+- **On a still screen, asking for ZRLE stalls.** An earlier VPN run with
+  little moving (1–2% of the screen per update) got nothing in 10 s after
+  the first screen with one ZRLE request out, and 95th percentile gaps over
+  a second with the others; 1011 answered within 65 ms, and pushed within 35.
+  Small changes like typing are where Halo felt slowest.
+- Armed, the Mac sent one 1104 cursor shape, one 1105 layout and one 1102,
+  as zdesk describes.
+
 ## Next steps
 
-1. Keep decoding 1011, with one of `patterns.html`'s modes (`#cells`,
-   `#layout`, `#sweep`, `#refs`; hide the browser toolbar for the last three)
-   up on the Mac and
-   `screen_probe --capture DIR --apple889 --seconds 105 --encodings 1011,16,1100,1101,1102,1103,1104,1105`:
-   - decide between porting zdesk's MIT decoder (with its notice) and
-     finishing our own from its notes: partial updates and the tile cache
-     are what remain;
-   - measure pushed updates (`--sweep` now has "Apple 1011, pushed" and
-     "ZRLE, pushed") with something moving on the Mac: they drop the round
-     trip per update that held ZRLE back over the VPN;
-   - the bottom rows' overrun.
-   Compare small changes against each other, as the colour fields were found.
-2. Meanwhile, consider a "Reduced colour" setting (16-bit ZRLE). It halves the
+1. Check Halo by eye against the Mac: colour detail fills in once the screen
+   settles (partial updates), cursor shapes look right (including their size
+   on Retina), and the picture recovers after a display change or a switch of
+   user.
+2. Arm pushed updates for "Full" quality (ZRLE) too: they quadrupled its
+   rate on both links. Watch the bytes: 25 MB/s over the VPN.
+3. Consider a "Reduced colour" setting (16-bit ZRLE). It halves the
    bandwidth over VPN or slow links. It needs a 16-bit path in Halo's ZRLE
-   decoder.
+   decoder. Less pressing now that 1011 is the default on Macs.
+4. Still open from the decoding work: the bottom rows' overrun.
