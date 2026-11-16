@@ -75,6 +75,7 @@ mod sync;
 mod sync_e2e;
 mod transfer;
 mod tree;
+mod workspace;
 
 pub use backup::{recover_backup, SnapshotInfo};
 pub use credentials::{CredKindTag, CredentialInput, CredentialRow, CredentialUpdate, SecretInput};

@@ -1,0 +1,28 @@
+[package]
+name = "halo-rdweb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+halo-tls.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+data-encoding.workspace = true
+bytes.workspace = true
+# No TLS features: the TLS connection is ours (halo-tls, ring only).
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+roxmltree = "0.20"
+# NTLM for the feed's Windows sign-in comes from sspi, as IronRDP links it.
+ironrdp-connector = "=0.11.0"
+
+[dev-dependencies]
+halo-proto-rdp.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

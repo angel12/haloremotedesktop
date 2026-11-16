@@ -62,6 +62,10 @@ impl EventQueue {
                 .events
                 .iter_mut()
                 .find(|e| matches!(e, SessionEvent::DesktopResized { .. })),
+            SessionEvent::RemoteWindows { .. } => inner
+                .events
+                .iter_mut()
+                .find(|e| matches!(e, SessionEvent::RemoteWindows { .. })),
             _ => None,
         };
         match pending {

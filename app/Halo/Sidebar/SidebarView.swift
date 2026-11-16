@@ -16,10 +16,17 @@ struct SidebarView: View {
                             .environment(vaultLibrary)
                     }
                 }
+                #if os(macOS)
+                ForEach(WorkspaceStore.shared.workspaces) { WorkspaceSection(workspace: $0, filter: library.searchText) }
+                #endif
             } else {
                 ForEach(store.vaults) { vault in
                     VaultSection(vault: vault, navigates: false)
                 }
+                #if os(macOS)
+                // RemoteApp workspaces sit under the vaults, kept on this Mac only.
+                ForEach(WorkspaceStore.shared.workspaces) { WorkspaceSection(workspace: $0) }
+                #endif
             }
         }
         .safeAreaBar(edge: .top) { SidebarSearchRow() }

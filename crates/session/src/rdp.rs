@@ -9,6 +9,8 @@ use halo_proto_rdp::input::{
     button, key, pointer_move, text_events, usage_to_scancode, Button, WheelAccumulator,
 };
 use halo_proto_rdp::layout::layout_id;
+use halo_proto_rdp::rail::{ExecResult, RailCommand, RailEvent, RemoteApp, SystemCommand};
+use halo_proto_rdp::windows::WindowTracker;
 use halo_proto_rdp::{
     connect, AudioQueue, CertInfo, ConnectParams, Handshake, RdpCredential, RdpError, RdpEvent,
     RdpReader, RdpWriter, ReconnectCookie,
@@ -19,7 +21,7 @@ pub use halo_proto_rdp::Audio;
 use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 use crate::events::{
     CertificateKind, CredentialPromptKind, InputEvent, MouseButton, NetworkKind, PromptReason,
-    RemoteSize, SessionEvent, SessionState, TermSize,
+    RemoteAppCommand, RemoteSize, RemoteWindow, SessionEvent, SessionState, TermSize,
 };
 use crate::prompts::{CertificateRequest, CredentialRequest};
 use crate::ssh::{notice_text, EnvError, SaveOffer};
@@ -47,6 +49,18 @@ pub struct RdpTarget {
     pub clipboard: bool,
     /// A BCP-47 tag, or "auto" for the hardware keyboard's layout.
     pub keyboard_layout: String,
+    /// Launch a program as a RemoteApp instead of showing the desktop.
+    pub remote_app: Option<RemoteAppTarget>,
+}
+
+/// A RemoteApp program and how to reach it through a Connection Broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAppTarget {
+    /// A path or published alias such as `||Notepad`.
+    pub program: String,
+    pub arguments: String,
+    /// The broker's routing string (`loadbalanceinfo`).
+    pub load_balance_info: Option<String>,
 }
 
 /// What Halo remembers about a pinned certificate.
@@ -118,6 +132,14 @@ impl<E: RdpEnvironment> RdpDriver<E> {
             tag => tag,
         };
         p.keyboard_layout = layout_id(tag);
+        if let Some(app) = &target.remote_app {
+            p.remote_app = Some(RemoteApp {
+                program: app.program.clone(),
+                arguments: app.arguments.clone(),
+                working_dir: String::new(),
+            });
+            p.load_balance_info.clone_from(&app.load_balance_info);
+        }
         p.reconnect_cookie = self
             .cookie
             .lock()
@@ -349,10 +371,14 @@ impl<E: RdpEnvironment> Driver for RdpDriver<E> {
                 inner: reader,
                 server,
                 cookie: self.cookie.clone(),
+                windows: WindowTracker::default(),
             },
             RdpSessionWriter {
                 inner: writer,
-                follow_window: target.follow_window && target.fixed_size.is_none(),
+                // A RemoteApp's desktop is the screen's, whatever the window.
+                follow_window: target.follow_window
+                    && target.fixed_size.is_none()
+                    && target.remote_app.is_none(),
                 clipboard: target.clipboard,
                 last_size: connected_size,
                 at: (0, 0),
@@ -363,6 +389,7 @@ impl<E: RdpEnvironment> Driver for RdpDriver<E> {
 }
 
 pub struct RdpSessionReader {
+    windows: WindowTracker,
     inner: RdpReader,
     server: Server,
     cookie: Arc<Mutex<Option<(Server, ReconnectCookie)>>>,
@@ -389,6 +416,22 @@ impl Reader for RdpSessionReader {
                     rgba,
                 }),
                 RdpEvent::Clipboard(text) => ReadEvent::Event(SessionEvent::Clipboard { text }),
+                RdpEvent::Windows(orders) => {
+                    if !self.windows.apply(&orders) {
+                        continue;
+                    }
+                    let snapshot = self.windows.snapshot();
+                    ReadEvent::Event(SessionEvent::RemoteWindows {
+                        windows: snapshot.windows.iter().map(remote_window).collect(),
+                        active: snapshot.active,
+                    })
+                }
+                RdpEvent::RemoteApp(RailEvent::ExecResult {
+                    result, program, ..
+                }) if result != ExecResult::Success => ReadEvent::Event(SessionEvent::Notice {
+                    message: launch_failure(result, &program),
+                }),
+                RdpEvent::RemoteApp(_) => continue,
                 RdpEvent::ReconnectCookie => {
                     if let Some(c) = self.inner.reconnect_cookie() {
                         *self.cookie.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -408,6 +451,46 @@ impl Reader for RdpSessionReader {
                 }
             };
         }
+    }
+}
+
+fn remote_window(w: &halo_proto_rdp::windows::RemoteWindow) -> RemoteWindow {
+    RemoteWindow {
+        id: w.id,
+        owner: w.owner,
+        title: w.title.clone(),
+        x: w.x,
+        y: w.y,
+        width: w.width,
+        height: w.height,
+        topmost: w.topmost(),
+        transient: w.transient(),
+        minimized: w.minimized(),
+    }
+}
+
+/// What the user is told when a RemoteApp program won't start.
+fn launch_failure(result: ExecResult, program: &str) -> String {
+    let why = match result {
+        ExecResult::NotInAllowList => "it isn't published on the server",
+        ExecResult::FileNotFound => "the server couldn't find it",
+        ExecResult::SessionLocked => "the remote session is locked",
+        ExecResult::HookNotLoaded => "the server's RemoteApp support didn't start",
+        _ => "the server couldn't start it",
+    };
+    format!("{program} didn't open: {why}.")
+}
+
+fn rail_command(command: RemoteAppCommand) -> RailCommand {
+    let system = |window_id, command| RailCommand::System { window_id, command };
+    match command {
+        RemoteAppCommand::Activate { window_id, active } => {
+            RailCommand::Activate { window_id, active }
+        }
+        RemoteAppCommand::Close { window_id } => system(window_id, SystemCommand::Close),
+        RemoteAppCommand::Minimize { window_id } => system(window_id, SystemCommand::Minimize),
+        RemoteAppCommand::Maximize { window_id } => system(window_id, SystemCommand::Maximize),
+        RemoteAppCommand::Restore { window_id } => system(window_id, SystemCommand::Restore),
     }
 }
 
@@ -456,6 +539,10 @@ impl Writer for RdpSessionWriter {
                 vec![button(rdp_button(b), down, self.at.0, self.at.1)]
             }
             InputEvent::Scroll { dx, dy } => self.wheel.add(dx, dy, self.at.0, self.at.1),
+            InputEvent::RemoteApp(command) => {
+                self.inner.rail(rail_command(command)).await;
+                return;
+            }
         };
         self.inner.input(events).await;
     }

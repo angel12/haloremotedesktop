@@ -84,6 +84,7 @@ fn target(port: u16) -> RdpTarget {
         audio: Audio::Local,
         clipboard: true,
         keyboard_layout: "auto".into(),
+        remote_app: None,
     }
 }
 
