@@ -453,7 +453,9 @@ pub fn cursor_rgba(w: usize, h: usize, deflated: &[u8]) -> Result<Vec<u8>, Strin
     let raw = inflate(deflated, n * 5)?;
     let (bgrx, alpha) = raw.split_at(n * 4);
     Ok(bgrx
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(alpha)
         .flat_map(|(p, &a)| [p[2], p[1], p[0], a])
         .collect())
