@@ -1005,11 +1005,17 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
             }
             if w == 0 || h == 0 || w > MAX_CURSOR || h > MAX_CURSOR || len as usize > MAX_CUT_TEXT {
                 skip(rd, u64::from(len)).await?;
+                // The id now names a shape we don't have: forget the old one.
+                cx.cursors.remove(&id);
                 return Ok(None);
             }
             let deflated = read_body(rd, len as usize).await?;
-            // A shape that doesn't inflate is dropped: nothing later depends on it.
-            if let Ok(rgba) = apple::cursor_rgba(w as usize, h as usize, &deflated) {
+            // A shape that doesn't inflate is dropped, and so is what the id held.
+            let decoded = apple::cursor_rgba(w as usize, h as usize, &deflated);
+            if decoded.is_err() {
+                cx.cursors.remove(&id);
+            }
+            if let Ok(rgba) = decoded {
                 let event = VncEvent::Cursor {
                     width: w,
                     height: h,

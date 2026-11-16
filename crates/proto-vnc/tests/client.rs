@@ -466,6 +466,70 @@ async fn apple_cursor_shapes_are_shown_and_selected_again_by_id() {
 }
 
 #[tokio::test]
+async fn apple_cursor_shapes_that_do_not_decode_are_forgotten() {
+    use std::io::Write;
+    let port = fake_mac(|mut s| async move {
+        let _ = read_for(&mut s, 200).await;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[255, 255, 255, 0, 255]).unwrap();
+        let shape = z.finish().unwrap();
+        let mut msg = update(&[
+            // Each id is stored, replaced by a shape that doesn't decode (not
+            // zlib; too wide), then selected again.
+            cursor_rect((0, 0), (1, 1), 7, &shape),
+            cursor_rect((0, 0), (1, 1), 7, &[1, 2, 3, 4]),
+            cursor_rect((0, 0), (0, 0), 7, &[]),
+            cursor_rect((0, 0), (1, 1), 8, &shape),
+            cursor_rect((0, 0), (u16::MAX, 1), 8, &[0; 4]),
+            cursor_rect((0, 0), (0, 0), 8, &[]),
+        ]);
+        msg.push(2);
+        s.write_all(&msg).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (mut reader, _writer) = authed.start(fb);
+    let is_cursor = |e: &VncEvent| matches!(e, VncEvent::Cursor { .. });
+    // The two good shapes show; the replays of 7 and 8 must not.
+    next_matching(&mut reader, is_cursor).await;
+    next_matching(&mut reader, is_cursor).await;
+    let rest = stays_up(&mut reader).await;
+    assert!(!rest.iter().any(is_cursor), "{rest:?}");
+}
+
+#[tokio::test]
+async fn a_resize_arms_pushed_updates_again_without_asking() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut sent = read_for(&mut s, 200).await;
+        let size = m::rect_header(0, 0, 16, 8, m::ENC_DESKTOP_SIZE);
+        s.write_all(&update(&[size])).await.unwrap();
+        sent.extend(read_for(&mut s, 300).await);
+        let _ = sent_tx.send(sent);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.start(fb);
+    let sent = sent_rx.await.unwrap();
+    assert_eq!(count(&sent, &apple::auto_framebuffer_update(0, 8, 8)), 1);
+    assert_eq!(
+        count(&sent, &apple::auto_framebuffer_update(0, 16, 8)),
+        1,
+        "armed again for the new size"
+    );
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 8, 8)), 0);
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 16, 8)), 0);
+}
+
+#[tokio::test]
 async fn a_mac_that_does_not_take_pushed_updates_is_asked_as_before() {
     // TestVncServer's Mac doesn't list message 9 as accepted.
     let mac = TestVncServer::start(apple_server_config()).await;

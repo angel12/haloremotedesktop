@@ -1,6 +1,7 @@
 //! Each connection's pixel thread: it inflates ZRLE, decodes Apple's Adaptive
-//! tiles and writes into the framebuffer, and allocates the new buffer when the desktop resizes, so this
-//! CPU-heavy work never runs on the async runtime every session shares.
+//! tiles and writes into the framebuffer, and allocates the new buffer when
+//! the desktop resizes, so this CPU-heavy work never runs on the async runtime
+//! every session shares.
 //!
 //! Queued pixel data is bounded by bytes: the reader takes permits from a
 //! shared budget before it allocates a rectangle's buffer, and the pixel thread
