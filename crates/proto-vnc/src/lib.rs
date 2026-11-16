@@ -1,6 +1,7 @@
 //! RFB (VNC) client for Halo, including Apple Screen Sharing's ARD sign-in.
 #![forbid(unsafe_code)]
 
+mod adaptive;
 pub mod apple;
 pub mod auth;
 pub mod client;
