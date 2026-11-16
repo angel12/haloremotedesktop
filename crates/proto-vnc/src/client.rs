@@ -1097,6 +1097,16 @@ async fn resize(cx: &mut ReadCtx, w: u32, h: u32) -> Result<Option<(u32, u32)>, 
         return Err(VncError::Protocol("desktop too large".into()));
     }
     if cx.size == (w, h) || w == 0 || h == 0 {
+        // A Mac sends its size at the start, unchanged, and that clears
+        // pushed updates' arming as a new size does: arm them again.
+        if cx.pushed && (w, h) == cx.size {
+            let _ = cx
+                .out
+                .send(m::update_request(false, 0, 0, w as u16, h as u16));
+            let _ = cx
+                .out
+                .send(apple::auto_framebuffer_update(0, w as u16, h as u16).to_vec());
+        }
         return Ok(None);
     }
     cx.size = (w, h);

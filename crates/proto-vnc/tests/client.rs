@@ -530,6 +530,36 @@ async fn a_resize_arms_pushed_updates_again_without_asking() {
 }
 
 #[tokio::test]
+async fn an_unchanged_size_arms_pushed_updates_again() {
+    // A real Mac's first update is its size, unchanged, and it pushes nothing
+    // more until armed again.
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut sent = read_for(&mut s, 200).await;
+        let size = m::rect_header(0, 0, 8, 8, m::ENC_DESKTOP_SIZE);
+        s.write_all(&update(&[size])).await.unwrap();
+        sent.extend(read_for(&mut s, 300).await);
+        let _ = sent_tx.send(sent);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.start(fb);
+    let sent = sent_rx.await.unwrap();
+    let arm = apple::auto_framebuffer_update(0, 8, 8);
+    assert_eq!(
+        count(&sent, &arm),
+        2,
+        "armed at the start and after the size"
+    );
+    assert_eq!(count(&sent, &m::update_request(false, 0, 0, 8, 8)), 2);
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 8, 8)), 0);
+}
+
+#[tokio::test]
 async fn a_mac_that_does_not_take_pushed_updates_is_asked_as_before() {
     // TestVncServer's Mac doesn't list message 9 as accepted.
     let mac = TestVncServer::start(apple_server_config()).await;
