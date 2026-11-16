@@ -79,6 +79,17 @@ pub struct Handshake {
     apple: bool,
 }
 
+/// How a Mac sends its picture, as Apple's viewer offers it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AppleQuality {
+    /// Apple's 8×8 tiles (encoding 1011). They are lossy at first and
+    /// refined as the screen settles, and much smaller than ZRLE.
+    #[default]
+    Adaptive,
+    /// ZRLE: lossless, as on any other server.
+    Full,
+}
+
 /// Signed in and initialised: the server's desktop size and name.
 pub struct Authed {
     stream: Box<dyn VncStream>,
@@ -86,6 +97,7 @@ pub struct Authed {
     pub height: u16,
     pub name: String,
     apple: Option<AppleFeatures>,
+    quality: AppleQuality,
 }
 
 /// What a Mac on Apple's revision takes, from its extended ServerInit.
@@ -368,6 +380,7 @@ impl Handshake {
             height: h,
             name,
             apple,
+            quality: AppleQuality::default(),
         })
     }
 }
@@ -396,6 +409,13 @@ struct Layout {
 }
 
 impl Authed {
+    /// The picture quality a Mac is asked for (Adaptive unless set). Ignored
+    /// on anything but Apple's revision.
+    pub fn with_apple_quality(mut self, quality: AppleQuality) -> Self {
+        self.quality = quality;
+        self
+    }
+
     /// The signed-in stream, for tools that speak RFB themselves (the
     /// `clipboard_probe` example). Nothing has been sent after ClientInit.
     pub fn into_stream(self) -> Box<dyn VncStream> {
@@ -430,7 +450,13 @@ impl Authed {
             _ => Vec::new(),
         };
         setup.extend_from_slice(&m::set_pixel_format(&m::PixelFormat::BGRX));
-        setup.extend_from_slice(&m::set_encodings(&m::CLIENT_ENCODINGS));
+        let adaptive = self.apple.is_some() && self.quality == AppleQuality::Adaptive;
+        let encodings: &[i32] = if adaptive {
+            &m::ADAPTIVE_ENCODINGS
+        } else {
+            &m::CLIENT_ENCODINGS
+        };
+        setup.extend_from_slice(&m::set_encodings(encodings));
         setup.extend_from_slice(&m::update_request(false, 0, 0, w, h));
         // This fixed-size setup fits the new, empty queue. Failure cancels it.
         if out_tx.send(setup).is_err() {
@@ -459,6 +485,8 @@ impl Authed {
             drawing: None,
             apple: self.apple,
             pasteboard: pasteboard.clone(),
+            adaptive,
+            tiles_seen: false,
         };
         let mut cancel = out_tx.cancellation();
         let mut events_cancel = cx.events.cancellation();
@@ -637,6 +665,12 @@ struct ReadCtx {
     /// Speaking Apple's 003.889, and what the Mac takes.
     apple: Option<AppleFeatures>,
     pasteboard: Arc<Mutex<Pasteboard>>,
+    /// The Mac was asked for Adaptive tiles.
+    adaptive: bool,
+    /// An Adaptive rectangle has arrived. Lossless pixels after that would
+    /// leave the decoder's copy of the desktop behind Halo's, so they end
+    /// the session.
+    tiles_seen: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -870,6 +904,11 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
         }
     };
     match encoding {
+        m::ENC_RAW | m::ENC_COPYRECT | m::ENC_ZRLE if cx.tiles_seen => {
+            return Err(VncError::Protocol(format!(
+                "encoding {encoding} after Apple's Adaptive tiles"
+            )));
+        }
         m::ENC_RAW => {
             inside()?;
             let len = raw_len(w as usize, h as usize);
@@ -907,6 +946,23 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
             let permit = pixels::acquire(&cx.budget, cost).await?;
             let body = read_body(rd, len).await?;
             let work = Work::Zrle {
+                rect,
+                body,
+                _permit: permit,
+            };
+            queue(&cx.pixels, work).await?;
+        }
+        m::ENC_APPLE_ADAPTIVE if cx.adaptive => {
+            inside()?;
+            let len = read_body_len(rd).await?;
+            // The body, and the BGRX copy of what it drew.
+            let cost = len
+                .checked_add(raw_len(w as usize, h as usize))
+                .ok_or_else(|| VncError::Protocol("pixel working set too large".into()))?;
+            let permit = pixels::acquire(&cx.budget, cost).await?;
+            let body = read_body(rd, len).await?;
+            cx.tiles_seen = true;
+            let work = Work::Adaptive {
                 rect,
                 body,
                 _permit: permit,

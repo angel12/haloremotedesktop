@@ -7,11 +7,26 @@ pub const ENC_ZRLE: i32 = 16;
 pub const ENC_CURSOR: i32 = -239;
 pub const ENC_DESKTOP_SIZE: i32 = -223;
 pub const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
+/// Apple's 8×8 tiles, Screen Sharing's "Adaptive quality" (undocumented;
+/// decoded by `crate::adaptive`).
+pub const ENC_APPLE_ADAPTIVE: i32 = 1011;
 
 /// What the client asks for, in preference order.
 pub const CLIENT_ENCODINGS: [i32; 6] = [
     ENC_ZRLE,
     ENC_COPYRECT,
+    ENC_RAW,
+    ENC_CURSOR,
+    ENC_DESKTOP_SIZE,
+    ENC_EXTENDED_DESKTOP_SIZE,
+];
+
+/// What a Mac is asked for in Adaptive quality. Like Apple's viewer, this
+/// puts the tiles first, then ZRLE (the lossless codec the Mac remembers),
+/// and leaves out CopyRect. A Mac sends only the first codec it knows.
+pub const ADAPTIVE_ENCODINGS: [i32; 6] = [
+    ENC_APPLE_ADAPTIVE,
+    ENC_ZRLE,
     ENC_RAW,
     ENC_CURSOR,
     ENC_DESKTOP_SIZE,

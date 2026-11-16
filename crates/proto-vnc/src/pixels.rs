@@ -43,7 +43,6 @@ pub(crate) enum Work {
         _permit: OwnedSemaphorePermit,
     },
     /// Apple's Adaptive tiles (encoding 1011): one rectangle's body.
-    #[allow(dead_code)] // The reader sends it from the next task on.
     Adaptive {
         rect: Rect,
         body: Vec<u8>,

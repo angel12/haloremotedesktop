@@ -14,7 +14,7 @@ use halo_proto_vnc::apple;
 use halo_proto_vnc::client::{MAX_BODY, MAX_CUT_TEXT};
 use halo_proto_vnc::messages::{self as m, PixelFormat};
 use halo_proto_vnc::{
-    connect, AppleFeatures, ConnectParams, VncError, VncEvent, VncReader, VncWriter,
+    connect, AppleFeatures, AppleQuality, ConnectParams, VncError, VncEvent, VncReader, VncWriter,
 };
 use halo_vnc_testserver::{TestVncConfig, TestVncServer};
 
@@ -291,6 +291,130 @@ where
         after(s).await;
     });
     port
+}
+
+/// One FramebufferUpdate of `rects` (each a header and its body).
+fn update(rects: &[Vec<u8>]) -> Vec<u8> {
+    let mut msg = m::update_header(rects.len() as u16);
+    for r in rects {
+        msg.extend_from_slice(r);
+    }
+    msg
+}
+
+/// An Adaptive (1011) rectangle: header, u32 length, body.
+fn adaptive_rect(x: u16, y: u16, w: u16, h: u16, body: &[u8]) -> Vec<u8> {
+    let mut r = m::rect_header(x, y, w, h, m::ENC_APPLE_ADAPTIVE);
+    r.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    r.extend_from_slice(body);
+    r
+}
+
+/// The quantisation tables, all ones.
+fn adaptive_tables() -> Vec<u8> {
+    let mut body = vec![2];
+    body.extend([1; 128]);
+    body
+}
+
+/// A full update coding one white 8×8 tile (see pixels.rs).
+const WHITE_TILE: [u8; 9] = [0, 3, 5, 0, 0, 8, 0x03, 0x68, 0x6d];
+
+/// Everything the client sends in the first `ms` milliseconds after sign-in.
+async fn read_for(s: &mut tokio::net::TcpStream, ms: u64) -> Vec<u8> {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_millis(ms), async {
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await;
+    got
+}
+
+fn count(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+#[tokio::test]
+async fn a_mac_is_asked_for_adaptive_tiles_and_they_are_drawn() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut setup = read_for(&mut s, 200).await;
+        s.write_all(&update(&[
+            adaptive_rect(0, 0, 0, 0, &adaptive_tables()),
+            adaptive_rect(0, 0, 8, 8, &WHITE_TILE),
+        ]))
+        .await
+        .unwrap();
+        setup.extend(read_for(&mut s, 200).await);
+        let _ = sent_tx.send(setup);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.start(fb.clone());
+    let sent = sent_rx.await.unwrap();
+    assert_eq!(count(&sent, &m::set_encodings(&m::ADAPTIVE_ENCODINGS)), 1);
+    until("the white tile", || {
+        fb.write(|px| px.pixel(0, 0)) == [255, 255, 255, 255]
+    })
+    .await;
+    assert_eq!(fb.write(|px| px.pixel(7, 7)), [255, 255, 255, 255]);
+}
+
+#[tokio::test]
+async fn full_quality_keeps_zrle() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let _ = sent_tx.send(read_for(&mut s, 200).await);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.with_apple_quality(AppleQuality::Full).start(fb);
+    let sent = sent_rx.await.unwrap();
+    assert_eq!(count(&sent, &m::set_encodings(&m::CLIENT_ENCODINGS)), 1);
+}
+
+#[tokio::test]
+async fn lossless_pixels_after_adaptive_tiles_end_the_session() {
+    let port = fake_mac(|mut s| async move {
+        let _ = read_for(&mut s, 200).await;
+        let mut raw = m::rect_header(0, 0, 1, 1, m::ENC_RAW);
+        raw.extend_from_slice(&[0; 4]);
+        s.write_all(&update(&[
+            adaptive_rect(0, 0, 0, 0, &adaptive_tables()),
+            raw,
+        ]))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (mut reader, _writer) = authed.start(fb);
+    let lost = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
+    assert!(
+        matches!(lost, VncEvent::Lost(VncError::Protocol(_))),
+        "{lost:?}"
+    );
 }
 
 /// A pasteboard message with a hand-made header and body.
