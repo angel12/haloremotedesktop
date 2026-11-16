@@ -462,8 +462,9 @@ impl Authed {
         };
         setup.extend_from_slice(&m::set_encodings(encodings));
         setup.extend_from_slice(&m::update_request(false, 0, 0, w, h));
-        // Like Apple's viewer: arm pushed updates once, ask no more.
-        let pushed = adaptive && self.apple.is_some_and(|a| a.pushed);
+        // Like Apple's viewer: arm pushed updates once, ask no more. ZRLE
+        // gains as much as 1011 does (about 4 times the updates).
+        let pushed = self.apple.is_some_and(|a| a.pushed);
         if pushed {
             setup.extend_from_slice(&apple::auto_framebuffer_update(0, w, h));
         }

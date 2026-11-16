@@ -559,6 +559,27 @@ async fn full_quality_keeps_zrle() {
 }
 
 #[tokio::test]
+async fn full_quality_arms_pushed_updates_too() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let port = fake_mac(|mut s| async move {
+        let mut sent = read_for(&mut s, 200).await;
+        s.write_all(&update(&[])).await.unwrap();
+        sent.extend(read_for(&mut s, 300).await);
+        let _ = sent_tx.send(sent);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (_reader, _writer) = authed.with_apple_quality(AppleQuality::Full).start(fb);
+    let sent = sent_rx.await.unwrap();
+    assert_eq!(count(&sent, &apple::auto_framebuffer_update(0, 8, 8)), 1);
+    assert_eq!(count(&sent, &m::update_request(true, 0, 0, 8, 8)), 0);
+}
+
+#[tokio::test]
 async fn lossless_pixels_after_adaptive_tiles_end_the_session() {
     let port = fake_mac(|mut s| async move {
         let _ = read_for(&mut s, 200).await;
