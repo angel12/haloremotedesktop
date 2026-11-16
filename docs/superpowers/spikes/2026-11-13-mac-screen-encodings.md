@@ -323,6 +323,10 @@ sends, not Halo's drawing.
   Small changes like typing are where Halo felt slowest.
 - Armed, the Mac sent one 1104 cursor shape, one 1105 layout and one 1102,
   as zdesk describes.
+- **A DesktopSize clears the arming too, even at the same size.** Asked for
+  Halo's encodings (no 1100–1103), the Mac's first update is its size,
+  unchanged; a client that doesn't arm again gets nothing more (a black
+  screen, found in Halo's first build). Halo arms again after any size.
 
 ## Next steps
 
