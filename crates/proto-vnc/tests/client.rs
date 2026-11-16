@@ -416,6 +416,55 @@ async fn adaptive_sessions_arm_pushed_updates_and_stop_asking() {
     assert_eq!(count(&sent, &m::update_request(true, 0, 0, 8, 8)), 0);
 }
 
+/// A cursor-shape (1104) rectangle: hotspot, size, cache id, zlib bytes.
+fn cursor_rect(hotspot: (u16, u16), size: (u16, u16), id: u32, deflated: &[u8]) -> Vec<u8> {
+    let mut r = m::rect_header(hotspot.0, hotspot.1, size.0, size.1, m::ENC_APPLE_CURSOR);
+    r.extend_from_slice(&id.to_be_bytes());
+    r.extend_from_slice(&(deflated.len() as u32).to_be_bytes());
+    r.extend_from_slice(deflated);
+    r
+}
+
+#[tokio::test]
+async fn apple_cursor_shapes_are_shown_and_selected_again_by_id() {
+    use std::io::Write;
+    let port = fake_mac(|mut s| async move {
+        let _ = read_for(&mut s, 200).await;
+        // 1x1 white, opaque.
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[255, 255, 255, 0, 255]).unwrap();
+        let shape = z.finish().unwrap();
+        let mut msg = update(&[
+            cursor_rect((0, 0), (1, 1), 7, &shape),
+            cursor_rect((0, 0), (0, 0), 7, &[]),
+            cursor_rect((0, 0), (0, 0), 99, &[]),
+        ]);
+        // A Bell after them tells `stays_up` the session is still going.
+        msg.push(2);
+        s.write_all(&msg).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let fb = Arc::new(Framebuffer::new(8, 8));
+    let mut p = ConnectParams::new("127.0.0.1", port);
+    p.apple = true;
+    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let (mut reader, _writer) = authed.start(fb);
+    let want = VncEvent::Cursor {
+        width: 1,
+        height: 1,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        rgba: vec![255, 255, 255, 255],
+    };
+    let is_cursor = |e: &VncEvent| matches!(e, VncEvent::Cursor { .. });
+    assert_eq!(next_matching(&mut reader, is_cursor).await, want);
+    assert_eq!(next_matching(&mut reader, is_cursor).await, want);
+    // An unknown id leaves the pointer alone, and the session goes on.
+    let rest = stays_up(&mut reader).await;
+    assert!(!rest.iter().any(is_cursor), "{rest:?}");
+}
+
 #[tokio::test]
 async fn a_mac_that_does_not_take_pushed_updates_is_asked_as_before() {
     // TestVncServer's Mac doesn't list message 9 as accepted.

@@ -445,8 +445,24 @@ pub fn scroll_wheel(dx: f32, dy: f32, x: u16, y: u16) -> Option<[u8; 58]> {
     Some(msg)
 }
 
+/// Apple's cursor shape (1104) as straight RGBA. `deflated` holds one zlib
+/// stream of `w*h` BGRX pixels, then a separate plane of `w*h` alpha bytes.
+/// Each shape is its own stream.
+pub fn cursor_rgba(w: usize, h: usize, deflated: &[u8]) -> Result<Vec<u8>, String> {
+    let n = w * h;
+    let raw = inflate(deflated, n * 5)?;
+    let (bgrx, alpha) = raw.split_at(n * 4);
+    Ok(bgrx
+        .chunks_exact(4)
+        .zip(alpha)
+        .flat_map(|(p, &a)| [p[2], p[1], p[0], a])
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn pushed_updates_are_armed_with_sixteen_bytes() {
         assert_eq!(
@@ -455,7 +471,23 @@ mod tests {
         );
     }
 
-    use super::*;
+    #[test]
+    fn a_cursor_shape_is_bgrx_then_an_alpha_plane() {
+        use std::io::Write;
+        // 2x1: a red pixel (B, G, R, X) fully opaque, a blue one at half alpha.
+        let raw = [0, 0, 255, 0, 255, 0, 0, 0, 255, 128];
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw).unwrap();
+        let deflated = z.finish().unwrap();
+        assert_eq!(
+            cursor_rgba(2, 1, &deflated).unwrap(),
+            vec![255, 0, 0, 255, 0, 0, 255, 128]
+        );
+        assert!(
+            cursor_rgba(3, 1, &deflated).is_err(),
+            "the wrong size is refused"
+        );
+    }
 
     #[test]
     fn compressed_archives_require_exact_complete_framing() {

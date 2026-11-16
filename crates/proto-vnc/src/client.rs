@@ -3,6 +3,7 @@
 //! runtime), and a writer task that owns the socket's write half, so reading
 //! never waits on writing.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -496,6 +497,7 @@ impl Authed {
             adaptive,
             pushed,
             tiles_seen: false,
+            cursors: HashMap::new(),
         };
         let mut cancel = out_tx.cancellation();
         let mut events_cancel = cx.events.cancellation();
@@ -682,6 +684,8 @@ struct ReadCtx {
     /// leave the decoder's copy of the desktop behind Halo's, so they end
     /// the session.
     tiles_seen: bool,
+    /// Apple's cursor shapes by cache id, as Cursor events to send again.
+    cursors: HashMap<u32, VncEvent>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -987,6 +991,39 @@ async fn read_rect(cx: &mut ReadCtx) -> Result<Option<(u32, u32)>, VncError> {
                 _permit: permit,
             };
             queue(&cx.pixels, work).await?;
+        }
+        m::ENC_APPLE_CURSOR if cx.adaptive => {
+            let id = rd.read_u32().await?;
+            let len = rd.read_u32().await?;
+            if len == 0 {
+                // A shape stored earlier. An unknown id leaves the pointer
+                // as it is, which is closer to the truth than hiding it.
+                if let Some(event) = cx.cursors.get(&id) {
+                    let _ = cx.events.send(event.clone());
+                }
+                return Ok(None);
+            }
+            if w == 0 || h == 0 || w > MAX_CURSOR || h > MAX_CURSOR || len as usize > MAX_CUT_TEXT {
+                skip(rd, u64::from(len)).await?;
+                return Ok(None);
+            }
+            let deflated = read_body(rd, len as usize).await?;
+            // A shape that doesn't inflate is dropped: nothing later depends on it.
+            if let Ok(rgba) = apple::cursor_rgba(w as usize, h as usize, &deflated) {
+                let event = VncEvent::Cursor {
+                    width: w,
+                    height: h,
+                    hotspot_x: x,
+                    hotspot_y: y,
+                    rgba,
+                };
+                // A Mac reuses a handful of ids; bound the map all the same.
+                if cx.cursors.len() >= 64 {
+                    cx.cursors.clear();
+                }
+                cx.cursors.insert(id, event.clone());
+                let _ = cx.events.send(event);
+            }
         }
         m::ENC_APPLE_LAYOUT if cx.adaptive => {
             let len = rd.read_u16().await?;
