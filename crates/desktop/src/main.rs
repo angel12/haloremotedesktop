@@ -17,6 +17,7 @@ mod display;
 mod guests;
 mod inspector;
 mod keys;
+mod layout;
 mod library;
 mod members;
 mod qr;

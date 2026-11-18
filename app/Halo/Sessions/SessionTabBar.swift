@@ -38,7 +38,7 @@ struct TabActions: View {
     }
 }
 
-/// Mac and regular-width iPad: closable, reorderable document tabs over the session.
+/// Mac and regular-width iPad: closable, reorderable document tabs, in the top bar.
 struct SessionTabBar: View {
     @Environment(SessionStore.self) private var sessions
 
@@ -49,10 +49,9 @@ struct SessionTabBar: View {
                     TabBarItem(tab: tab, selected: tab.id == sessions.selectedId)
                 }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 2)
         }
-        .background(.bar)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .accessibilityIdentifier("tabBar")
     }
 }
@@ -110,10 +109,6 @@ struct SessionArea: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !sessions.fullScreen {
-                SessionTabBar()
-                Divider()
-            }
             if let tab = sessions.selected {
                 SessionContentView(tab: tab).id(tab.id).tabLibrary(tab)
             } else {
@@ -121,13 +116,6 @@ struct SessionArea: View {
             }
         }
         .background { SessionShortcuts() }
-        .toolbar {
-            if let tab = sessions.selected, tab.graphics != nil {
-                ToolbarItemGroup {
-                    SessionToolbarItems(tab: tab).tabLibrary(tab)
-                }
-            }
-        }
         #if os(iOS)
         .statusBarHidden(sessions.fullScreen)
         #endif

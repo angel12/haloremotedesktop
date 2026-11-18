@@ -65,7 +65,7 @@ final class AppStore {
     /// False when this build has no iCloud container (ad-hoc and test builds).
     let cloudAvailable: Bool
     /// Selection, search, sheet and collapsed sections, shared by every vault's library.
-    let workspace = Workspace()
+    let workspace: Workspace
     /// The vault the lock screen's passphrase and Recovery Key fields unlock; nil means
     /// the first locked one.
     var unlockTargetId: String?
@@ -102,8 +102,8 @@ final class AppStore {
         return sync.allSent
     }
 
-    /// `root` is Halo's folder (`vaults.json`, `vaults/`, `session-tabs.json`).
-    /// `remembersTabs` false keeps tabs in memory (tests). `cloudContainer` nil or empty
+    /// `root` is Halo's folder (`vaults.json`, `vaults/`, `session-tabs.json`, `layout.json`).
+    /// `remembersTabs` false keeps tabs and the screen's layout in memory (tests). `cloudContainer` nil or empty
     /// leaves iCloud sync unavailable (tests, ad-hoc builds).
     init(root: URL, keyStore: VaultKeyStore, autoLock: AutoLock = AutoLock(), cloudContainer: String? = nil,
          remembersTabs: Bool = false, defaults: UserDefaults = .standard) {
@@ -114,6 +114,7 @@ final class AppStore {
         self.cloudContainer = cloudContainer
         cloudAvailable = !(cloudContainer ?? "").isEmpty
         tabsURL = remembersTabs ? root.appending(path: TabsFile.fileName) : nil
+        workspace = Workspace(layoutFile: remembersTabs ? root.appending(path: ScreenLayout.fileName) : nil)
         sessions = SessionStore(dataDir: remembersTabs ? root : nil)
         do {
             registry = try VaultRegistry.open(rootDir: root.path(percentEncoded: false))

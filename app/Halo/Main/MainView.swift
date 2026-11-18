@@ -37,16 +37,26 @@ struct MainView: View {
 }
 
 struct RegularMainView: View {
+    #if os(iOS)
+    static let barButtonsWidth: CGFloat = 190
+    #else
+    static let barButtonsWidth: CGFloat = 120
+    #endif
+
     @Environment(AppStore.self) private var store
     @Environment(LibraryStore.self) private var library
     @Environment(SessionStore.self) private var sessions
-    @State private var showInspector = true
-    @State private var inspectorBeforeFullScreen = true
     @State private var columns = NavigationSplitViewVisibility.automatic
+    /// The center column's width, which the top bar's tabs share with its buttons.
+    @State private var centerWidth: CGFloat = 600
 
-    private var inspectorToggle: some View {
-        Button("Inspector", systemImage: "sidebar.right") { showInspector.toggle() }
-            .keyboardShortcut("i", modifiers: [.command, .option])
+    /// Shown unless hidden (which is remembered) or a remote screen is full screen.
+    private var showInspector: Binding<Bool> {
+        let workspace = store.workspace
+        return Binding(
+            get: { !workspace.inspectorHidden && !sessions.fullScreen },
+            set: { shown in if !sessions.fullScreen { workspace.inspectorHidden = !shown } }
+        )
     }
 
     var body: some View {
@@ -55,30 +65,26 @@ struct RegularMainView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260)
         } detail: {
-            if sessions.tabs.isEmpty {
-                SessionPlaceholderView(item: library.selection)
-            } else {
-                SessionArea()
+            Group {
+                if sessions.tabs.isEmpty {
+                    SessionPlaceholderView(item: library.selection)
+                } else {
+                    SessionArea()
+                }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { centerWidth = $0 }
+            .background { MainShortcuts() }
+            // Room for Paste, ⋯ and the bar's own buttons (iPad's sidebar button).
+            .toolbar { TopBar(tabsWidth: centerWidth - Self.barButtonsWidth) }
         }
-        .inspector(isPresented: $showInspector) {
+        .inspector(isPresented: showInspector) {
             InspectorPane(item: library.selection)
                 .inspectorColumnWidth(min: 300, ideal: 340, max: 480)
-                #if os(macOS)
-                // In the inspector's own toolbar section, so the other items end
-                // at its edge instead of spilling over it. It stays when closed.
-                .toolbar {
-                    Spacer()
-                    inspectorToggle
-                }
-                #endif
         }
-        .toolbar {
-            MainToolbar(library: library)
-            #if os(iOS)
-            ToolbarItem { inspectorToggle }
-            #endif
-        }
+        #if os(macOS)
+        // The tabs take the title's place (the Window menu still shows it).
+        .toolbar(removing: .title)
+        #endif
         .sheet(item: $store.openSheet) { sheet in
             if let sheetLibrary = store.vault(sheet.vault)?.library {
                 SheetHost(sheet: sheet.sheet).environment(sheetLibrary)
@@ -89,19 +95,13 @@ struct RegularMainView: View {
             guard let request else { return }
             store.workspace.selection = VaultItem(
                 vault: request.vault, item: .endpoint(host: request.host, endpoint: request.endpoint))
-            showInspector = true
+            store.workspace.inspectorHidden = false
             sessions.editRequest = nil
         }
         .onAppear { store.workspace.selectsNewItems = true }
-        // iPad full screen: only the remote screen.
+        // iPad full screen: only the remote screen (the inspector hides with `showInspector`).
         .onChange(of: sessions.fullScreen) { _, full in
             columns = full ? .detailOnly : .automatic
-            if full {
-                inspectorBeforeFullScreen = showInspector
-                showInspector = false
-            } else {
-                showInspector = inspectorBeforeFullScreen
-            }
         }
     }
 }

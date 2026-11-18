@@ -1,7 +1,4 @@
 import SwiftUI
-#if os(iOS)
-import GameController
-#endif
 
 /// Shows a tab's long-lived Metal view. The view belongs to the tab's
 /// `GraphicalController`, so it keeps its last frame when this wrapper is rebuilt.
@@ -38,25 +35,20 @@ struct GraphicalHostView: UIViewRepresentable {
     let controller: GraphicalController
     let focused: Bool
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
     func makeUIView(context: Context) -> MetalSessionView {
         controller.view
     }
 
     func updateUIView(_ view: MetalSessionView, context: Context) {
-        let became = focused && !context.coordinator.focused
-        context.coordinator.focused = focused
         if !focused {
+            view.wantsKeyboard = false
             // A prompt or a lost connection takes the keyboard away.
             if view.isFirstResponder { DispatchQueue.main.async { view.releaseKeyboard() } }
-        } else if became, GCKeyboard.coalesced != nil {
-            DispatchQueue.main.async { _ = view.becomeFirstResponder() }
+        } else if !view.wantsKeyboard {
+            // With a hardware keyboard the view takes it now, and again if it
+            // connects later or a closing prompt takes it back.
+            DispatchQueue.main.async { view.wantsKeyboard = true }
         }
-    }
-
-    final class Coordinator {
-        var focused = false
     }
 }
 #endif

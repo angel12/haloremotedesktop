@@ -21,6 +21,7 @@ use crate::display::DisplaySettings;
 use crate::guests::{self, GuestMessage, GuestPicker, Outcome};
 use crate::inspector::{self, Inspector, InspectorMessage};
 use crate::keys::KeyStore;
+use crate::layout::Layout;
 use crate::library::{self, MoveMessage, MovePane, TrashMessage, TrashPane};
 use crate::members::{self, MembersMessage, MembersPane};
 use crate::recovery::{self, RecoveryMessage, RecoveryPane};
@@ -103,6 +104,10 @@ pub struct App {
     /// The inspector column, editing the selected computer or folder.
     inspector: Option<Inspector>,
     show_inspector: bool,
+    /// The screen's layout as last saved; vaults take theirs as they load.
+    layout: Layout,
+    /// Vaults that have taken their saved layout.
+    laid_out: HashSet<String>,
 }
 
 struct Vault {
@@ -176,8 +181,8 @@ impl Vault {
         self.favorites.clear();
         self.trash_count = 0;
         self.access = self.unlocked_core().and_then(|core| core.access());
+        // Open folders stay open while locked (they're saved for the next launch).
         let Some(core) = self.unlocked_core().cloned() else {
-            self.expanded.clear();
             return Ok(());
         };
         self.favorites = core.favorites().map_err(|e| e.to_string())?;
@@ -416,6 +421,8 @@ pub enum Message {
     Guests(GuestMessage),
     /// Show or hide the inspector column (Ctrl+Alt+I).
     ToggleInspector,
+    /// An entry chosen from the top bar's ⋯ menu.
+    TopMenu(MenuEntry),
     EditNode {
         vault: String,
         id: String,
@@ -454,6 +461,7 @@ pub enum Message {
 impl App {
     pub fn new(root: PathBuf) -> (Self, Task<Message>) {
         let settings = Settings::load(&root);
+        let layout = Layout::load(&root);
         let keyring_available = KeyStore::available();
         let app = Self {
             root: root.clone(),
@@ -481,7 +489,9 @@ impl App {
             mode: iced::theme::Mode::Light,
             behind: None,
             inspector: None,
-            show_inspector: true,
+            show_inspector: !layout.inspector_hidden,
+            layout,
+            laid_out: HashSet::new(),
         };
         let (keys, events) = (app.keys(), app.events.clone());
         let load = Task::perform(
@@ -1103,9 +1113,35 @@ impl App {
         }
     }
 
+    /// Gives newly loaded vaults their saved sections, then saves the
+    /// layout when it changed, so it comes back on the next launch.
+    fn remember_layout(&mut self) {
+        let mut layout = self.layout.clone();
+        for vault in &mut self.vaults {
+            let id = vault.entry.id.clone();
+            if self.laid_out.insert(id.clone()) {
+                vault.collapsed = layout.collapsed.contains(&id);
+                if let Some(open) = layout.expanded_folders.get(&id) {
+                    vault.expanded = open.iter().cloned().collect();
+                    if let Err(e) = vault.reload() {
+                        vault.error = Some(e);
+                    }
+                }
+            }
+            layout.set_vault(&id, vault.collapsed, &vault.expanded);
+        }
+        layout.inspector_hidden = !self.show_inspector;
+        if layout != self.layout {
+            // The layout is a convenience: a failed write just isn't remembered.
+            let _ = layout.save(&self.root);
+            self.layout = layout;
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let was_unlocking = matches!(self.pane, Pane::Unlock { .. });
         let task = self.handle(message);
+        self.remember_layout();
         // Like a Mac sheet, the unlock form starts with its field focused.
         if !was_unlocking && matches!(self.pane, Pane::Unlock { .. }) {
             return Task::batch([task, iced::widget::operation::focus(UNLOCK_FIELD)]);
@@ -1289,6 +1325,21 @@ impl App {
                     self.sync_inspector();
                 }
             }
+            Message::TopMenu(entry) => match entry.command {
+                MenuCommand::Session(action) => {
+                    if let Some(id) = self.active {
+                        return self.update(Message::Tab(id, TabMessage::Toolbar(action)));
+                    }
+                }
+                MenuCommand::Credentials => {
+                    if let Some(v) = self.current_vault().map(str::to_owned) {
+                        return self.update(Message::OpenCredentials(v));
+                    }
+                }
+                MenuCommand::Settings => return self.update(Message::OpenSettings),
+                MenuCommand::Lock => return self.update(Message::LockAll),
+                MenuCommand::Inspector => return self.update(Message::ToggleInspector),
+            },
             Message::ToggleInspector => {
                 self.show_inspector = !self.show_inspector;
                 self.sync_inspector();
@@ -2079,7 +2130,9 @@ impl App {
             ),
             Screen::Create(form) => self.create_view(form),
             Screen::RecoveryKey { code } => recovery_view(code),
-            Screen::Main if self.full_screen && self.active.is_some() => self.detail(),
+            Screen::Main if self.full_screen && self.active.is_some() => {
+                column![self.toolbar(), ui::hr(), self.detail()].into()
+            }
             Screen::Main => self.main_window(),
         };
         match &self.notice {
@@ -2112,7 +2165,7 @@ impl App {
                 .height(Fill)
                 .style(ui::sidebar_style),
             ui::vr(),
-            column![self.toolbar(), ui::hr(), self.tab_bar(), self.detail()].width(Fill),
+            column![self.toolbar(), ui::hr(), self.detail()].width(Fill),
         ];
         if self.show_inspector {
             columns = columns
@@ -2125,42 +2178,101 @@ impl App {
         self.sheet(columns.into())
     }
 
-    /// The window toolbar: the title on the left, then Credentials, Settings,
-    /// Lock and the inspector toggle on the right, as on the Mac.
-    fn toolbar(&self) -> Element<'_, Message> {
-        let title = match self.active.and_then(|id| self.tab(id)) {
-            Some(tab) => tab.title().to_owned(),
-            None => self
-                .selected()
-                .map_or_else(|| "Halo".to_owned(), |(_, r)| r.name.clone()),
+    /// The entries of the ⋯ menu: the open screen's session actions first, then
+    /// Credentials, Settings, Lock and the inspector toggle. Entries that can't
+    /// be used right now are left out.
+    fn menu_entries(&self) -> Vec<MenuEntry> {
+        let entry = |label: &str, command| MenuEntry {
+            label: label.to_owned(),
+            command,
         };
-        let any_unlocked = self.vaults.iter().any(|v| v.state == VaultState::Unlocked);
-        let credentials = self
-            .current_vault()
-            .map(|v| Message::OpenCredentials(v.to_owned()));
-        container(
+        let mut entries: Vec<MenuEntry> = self
+            .active
+            .and_then(|id| self.tab(id))
+            .map(|tab| tab.menu_items(self.full_screen))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| MenuEntry {
+                label: i.label,
+                command: MenuCommand::Session(i.action),
+            })
+            .collect();
+        // Full screen hides the window's own controls; only the session's stay.
+        if self.full_screen {
+            return entries;
+        }
+        if self.current_vault().is_some() {
+            entries.push(entry("Credentials", MenuCommand::Credentials));
+        }
+        entries.push(entry("Settings", MenuCommand::Settings));
+        if self.vaults.iter().any(|v| v.state == VaultState::Unlocked) {
+            entries.push(entry("Lock", MenuCommand::Lock));
+        }
+        entries.push(entry(
+            if self.show_inspector {
+                "Hide Inspector"
+            } else {
+                "Show Inspector"
+            },
+            MenuCommand::Inspector,
+        ));
+        entries
+    }
+
+    /// The window's top bar: the open tabs (else the title) on the left, then
+    /// Type Clipboard when the screen offers it and the ⋯ menu.
+    fn toolbar(&self) -> Element<'_, Message> {
+        let active = self.active.and_then(|id| self.tab(id));
+        let left: Element<'_, Message> = if self.full_screen {
+            space().width(Fill).into()
+        } else if self.tabs.is_empty() && self.waiting.is_empty() {
+            let title = self
+                .selected()
+                .map_or_else(|| "Halo".to_owned(), |(_, r)| r.name.clone());
+            ui::headline(title).width(Fill).into()
+        } else {
+            self.tab_bar()
+        };
+        let mut bar = row![left].spacing(2).align_y(iced::Center);
+        if active.is_some_and(Tab::view_only) {
+            bar = bar.push(ui::icon(Icon::Lock, 13.0).style(ui::secondary_text));
+        }
+        if let (Some(tab), true) = (active, active.is_some_and(Tab::can_type_clipboard)) {
+            // The symbol alone; its name shows on hover.
+            let id = tab.id;
+            bar = bar.push(iced::widget::tooltip(
+                ui::icon_button(
+                    Icon::ClipboardType,
+                    Some(Message::Tab(
+                        id,
+                        TabMessage::Toolbar(tabs::ToolbarAction::TypeClipboard),
+                    )),
+                ),
+                container(ui::caption("Type Clipboard"))
+                    .padding([3, 6])
+                    .style(ui::bar_style),
+                iced::widget::tooltip::Position::Bottom,
+            ));
+        }
+        // A pop-up list styled as a toolbar button; it is as wide as the labels need.
+        bar = bar.push(
             row![
-                ui::headline(title).width(Fill),
-                ui::icon_button(Icon::KeyRound, credentials),
-                ui::icon_button(Icon::Settings, Some(Message::OpenSettings)),
-                ui::icon_button(Icon::Lock, any_unlocked.then_some(Message::LockAll)),
-                space().width(ui::SPACE_S),
-                button(ui::icon(Icon::PanelRight, 15.0))
-                    .padding([5, 7])
-                    .style(if self.show_inspector {
-                        ui::tab(true)
-                    } else {
-                        ui::tab(false)
-                    })
-                    .on_press(Message::ToggleInspector),
+                ui::icon(Icon::Ellipsis, 15.0).style(ui::secondary_text),
+                pick_list(self.menu_entries(), None::<MenuEntry>, Message::TopMenu)
+                    .placeholder("More")
+                    .width(200)
+                    .text_size(ui::CALLOUT)
+                    .padding([3, 6])
+                    .style(ui::toolbar_menu_style),
             ]
             .spacing(2)
             .align_y(iced::Center),
-        )
-        .padding([6, 12])
-        .height(44)
-        .align_y(iced::Center)
-        .into()
+        );
+        container(bar)
+            .padding([6, 12])
+            .height(44)
+            .align_y(iced::Center)
+            .into()
     }
 
     /// The vault a vault-wide action (Credentials) acts on: the selection's,
@@ -2181,16 +2293,13 @@ impl App {
             })
     }
 
+    /// The Library button and the open (and waiting) tabs, scrolling sideways.
     fn tab_bar(&self) -> Element<'_, Message> {
-        if self.tabs.is_empty() && self.waiting.is_empty() {
-            return space().height(0).into();
-        }
         let mut bar = row![button(ui::icon_label(Icon::LibraryBig, "Library"))
             .padding([5, 10])
             .style(ui::tab(self.active.is_none()))
             .on_press(Message::SelectTab(None))]
         .spacing(4)
-        .padding([4, 6])
         .align_y(iced::Center);
         let close = |message: Message| {
             button(ui::icon(Icon::X, 11.0))
@@ -2238,22 +2347,19 @@ impl App {
                 .on_press(Message::SelectWaiting(*id)),
             );
         }
-        column![
-            container(scrollable(bar).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(0).scroller_width(0)
-            )))
+        scrollable(bar)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(0).scroller_width(0),
+            ))
             .width(Fill)
-            .style(ui::bar_style),
-            ui::hr(),
-        ]
-        .into()
+            .into()
     }
 
     /// The detail column: the open tab, else the selection's summary.
     fn detail(&self) -> Element<'_, Message> {
         if let Some(tab) = self.active.and_then(|id| self.tab(id)) {
             let id = tab.id;
-            return container(tab.view(self.full_screen).map(move |m| Message::Tab(id, m)))
+            return container(tab.view().map(move |m| Message::Tab(id, m)))
                 .width(Fill)
                 .height(Fill)
                 .style(ui::session_style)
@@ -3431,6 +3537,30 @@ fn unlock(
     Ok(saved.err())
 }
 
+/// What a ⋯ menu entry does.
+#[derive(Debug, Clone, PartialEq)]
+enum MenuCommand {
+    /// An action of the open screen, sent to its tab.
+    Session(tabs::ToolbarAction),
+    Credentials,
+    Settings,
+    Lock,
+    Inspector,
+}
+
+/// An entry of the top bar's ⋯ menu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuEntry {
+    label: String,
+    command: MenuCommand,
+}
+
+impl std::fmt::Display for MenuEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3486,14 +3616,16 @@ mod tests {
         assert_eq!(top.len(), 1);
         assert_eq!(top[0].name, "Lab");
         // Expanding the folder loads its children on the next reload.
-        vault.expanded.insert(top[0].id.clone());
+        let top_id = top[0].id.clone();
+        vault.expanded.insert(top_id.clone());
         vault.reload().unwrap();
         let lab = Some(vault.rows[&None][0].id.clone());
         assert_eq!(vault.rows[&lab][0].name, "nas");
 
         core.lock();
         vault.reload().unwrap();
-        assert!(vault.rows.is_empty() && vault.expanded.is_empty());
+        // Locked, nothing shows; the open folder stays open for the next unlock.
+        assert!(vault.rows.is_empty() && vault.expanded.contains(&top_id));
 
         unlock(&core, KeyStore::Off, &id, created.code, true).unwrap();
         assert_eq!(core.state(), VaultState::Unlocked);

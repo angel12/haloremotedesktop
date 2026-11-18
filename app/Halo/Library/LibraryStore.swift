@@ -54,7 +54,11 @@ final class LibraryStore {
     /// the `VaultStore` that owns this library.
     var access: VaultAccess?
     /// Sidebar folders shown expanded.
-    var expandedFolders: Set<String> = []
+    /// Open folders in the sidebar, kept with the screen's layout.
+    var expandedFolders: Set<String> {
+        get { workspace.expandedFolders[vaultId] ?? [] }
+        set { workspace.expandedFolders[vaultId] = newValue.isEmpty ? nil : newValue }
+    }
 
     init(core: HaloCore, vaultId: String = "", workspace: Workspace = Workspace()) {
         self.core = core
