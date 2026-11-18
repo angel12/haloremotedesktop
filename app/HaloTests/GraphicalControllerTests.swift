@@ -565,8 +565,18 @@ final class GraphicalControllerTests: XCTestCase {
 
     private let click: [InputEvent] = [.button(button: .left, down: true), .button(button: .left, down: false)]
 
-    func testATrackpadTapClicksOnceNoSecondTouchCame() {
+    /// Connected, with the remote pointer already placed. On the Mac the
+    /// session starts with no pointer (iOS puts it in the middle), and the
+    /// first tap's move to place it would come before its click.
+    private func trackpadReady() -> GraphicalController {
         let (c, _) = connected()
+        c.pointerMoved(to: CGPoint(x: 250, y: 250), at: 1)
+        inputs = []
+        return c
+    }
+
+    func testATrackpadTapClicksOnceNoSecondTouchCame() {
+        let c = trackpadReady()
         c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10)
         c.tick(now: 10.2)
         XCTAssertTrue(inputs.isEmpty, "waiting for a second touch")
@@ -575,7 +585,7 @@ final class GraphicalControllerTests: XCTestCase {
     }
 
     func testATrackpadTapDragDragsWithoutAClickFirst() {
-        let (c, _) = connected()
+        let c = trackpadReady()
         c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10)
         c.secondTouch(down: true, at: 10.1)
         c.touchPress(down: true, at: .zero, now: 10.2)
@@ -588,7 +598,7 @@ final class GraphicalControllerTests: XCTestCase {
     }
 
     func testATrackpadDoubleTapIsADoubleClickAndALostSecondTouchStillClicks() {
-        let (c, _) = connected()
+        let c = trackpadReady()
         c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10)
         c.secondTouch(down: true, at: 10.1)
         c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10.2)
@@ -601,7 +611,7 @@ final class GraphicalControllerTests: XCTestCase {
     }
 
     func testAWaitingTapClicksBeforeTheCursorMovesOrAKeyGoes() {
-        let (c, _) = connected()
+        let c = trackpadReady()
         c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10)
         let before = c.pointer
         c.trackpadMoved(dx: 50, dy: 0, dt: 1, pointScale: 1, at: 10.1)
