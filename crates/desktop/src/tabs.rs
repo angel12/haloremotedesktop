@@ -14,7 +14,7 @@ use halo_ffi::{
 };
 use halo_framebuffer::Framebuffer;
 use iced::futures::Stream;
-use iced::widget::{column, container, pick_list, row, shader, stack, text};
+use iced::widget::{column, container, row, shader, stack, text};
 use iced::{Element, Fill, Font, Size, Task};
 use zeroize::Zeroize;
 
@@ -212,11 +212,11 @@ pub enum ToolbarAction {
     FullScreen,
 }
 
-/// A toolbar menu entry.
+/// A session menu entry: what it says and what it does.
 #[derive(Debug, Clone, PartialEq)]
-struct MenuItem {
-    label: String,
-    action: ToolbarAction,
+pub struct MenuItem {
+    pub label: String,
+    pub action: ToolbarAction,
 }
 
 impl std::fmt::Display for MenuItem {
@@ -1142,109 +1142,72 @@ impl Tab {
         }
     }
 
-    /// The slim row of toolbar controls above a remote screen, right-aligned.
-    fn toolbar<'a>(&'a self, s: &'a ScreenState, full_screen: bool) -> Element<'a, TabMessage> {
-        let menu = |i: Icon, items: Vec<MenuItem>, label: &str| {
-            row![
-                ui::icon(i, 14.0).style(ui::secondary_text),
-                pick_list(items, None::<MenuItem>, |i: MenuItem| {
-                    TabMessage::Toolbar(i.action)
-                })
-                .placeholder(label.to_owned())
-                .text_size(ui::CALLOUT)
-                .padding([2, 6])
-                .style(ui::toolbar_menu_style)
-            ]
-            .spacing(2)
-            .align_y(iced::Center)
+    /// The session's entries for the window's ⋯ menu: power, display, keys and
+    /// full screen. Only a remote screen has any.
+    pub fn menu_items(&self, full_screen: bool) -> Vec<MenuItem> {
+        let Body::Screen(s) = &self.body else {
+            return Vec::new();
         };
-        let mut bar = row![iced::widget::space::horizontal()]
-            .spacing(ui::SPACE_S)
-            .align_y(iced::Center);
-        if self.settings.view_only {
-            bar = bar.push(ui::icon(Icon::Lock, 13.0).style(ui::secondary_text));
-        }
+        let item = |label: &str, action| MenuItem {
+            label: label.to_owned(),
+            action,
+        };
+        let mut items = Vec::new();
         if self.protocol == ProtocolTag::Proxmox {
-            let actions = [
+            for a in [
                 PowerActionRecord::Start,
                 PowerActionRecord::Shutdown,
                 PowerActionRecord::Reboot,
                 PowerActionRecord::Reset,
                 PowerActionRecord::Stop,
-            ];
-            bar = bar.push(menu(
-                Icon::Power,
-                actions
-                    .into_iter()
-                    .map(|a| MenuItem {
-                        label: power_label(a).into(),
-                        action: ToolbarAction::Power(a),
-                    })
-                    .collect(),
-                "Power",
-            ));
+            ] {
+                // Everything but Start asks first, so it ends in an ellipsis.
+                let dots = if a == PowerActionRecord::Start {
+                    ""
+                } else {
+                    "…"
+                };
+                items.push(item(
+                    &format!("Power: {}{dots}", power_label(a)),
+                    ToolbarAction::Power(a),
+                ));
+            }
         }
-        let display = vec![
-            MenuItem {
-                label: "Fit to the Tab".into(),
-                action: ToolbarAction::Display(false),
-            },
-            MenuItem {
-                label: "Actual Size".into(),
-                action: ToolbarAction::Display(true),
-            },
-            MenuItem {
-                label: "Save as Connection Default".into(),
-                action: ToolbarAction::SaveDisplay,
-            },
-        ];
-        bar = bar.push(menu(
-            if s.actual_size {
-                Icon::Scaling
-            } else {
-                Icon::Shrink
-            },
-            display,
-            if s.actual_size {
-                "Display: Actual Size"
-            } else {
-                "Display: Fit"
-            },
+        let mark = |on: bool| if on { " ✓" } else { "" };
+        items.push(item(
+            &format!("Display: Fit to the Tab{}", mark(!s.actual_size)),
+            ToolbarAction::Display(false),
         ));
-        bar = bar.push(menu(
-            Icon::Command,
-            key_items(self.protocol == ProtocolTag::ScreenSharing),
-            "Send Keys",
+        items.push(item(
+            &format!("Display: Actual Size{}", mark(s.actual_size)),
+            ToolbarAction::Display(true),
         ));
-        if s.capabilities.type_text {
-            bar = bar.push(
-                row![
-                    ui::icon_button(
-                        Icon::ClipboardType,
-                        Some(TabMessage::Toolbar(ToolbarAction::TypeClipboard)),
-                    ),
-                    ui::caption("Type Clipboard"),
-                ]
-                .spacing(0)
-                .align_y(iced::Center),
-            );
+        items.push(item("Display: Save as Default", ToolbarAction::SaveDisplay));
+        for k in key_items(self.protocol == ProtocolTag::ScreenSharing) {
+            items.push(MenuItem {
+                label: format!("Send {}", k.label),
+                action: k.action,
+            });
         }
-        bar = bar.push(ui::icon_button(
+        items.push(item(
             if full_screen {
-                Icon::Minimize
+                "Exit Full Screen"
             } else {
-                Icon::Maximize
+                "Enter Full Screen"
             },
-            Some(TabMessage::Toolbar(ToolbarAction::FullScreen)),
+            ToolbarAction::FullScreen,
         ));
-        column![
-            container(bar)
-                .padding([2, 8])
-                .style(ui::bar_style)
-                .width(Fill),
-            ui::hr()
-        ]
-        .into()
+        items
+    }
+
+    /// Whether the tab is a remote screen that can type the clipboard.
+    pub fn can_type_clipboard(&self) -> bool {
+        matches!(&self.body, Body::Screen(s) if s.capabilities.type_text)
+    }
+
+    /// Whether input is blocked (a view-only screen).
+    pub fn view_only(&self) -> bool {
+        self.settings.view_only && matches!(self.body, Body::Screen(_))
     }
 
     fn status(&self) -> Option<String> {
@@ -1351,8 +1314,8 @@ impl Tab {
         Some(overlay_card(c))
     }
 
-    /// The tab's contents; `full_screen` is the window's mode, for the toolbar.
-    pub fn view(&self, full_screen: bool) -> Element<'_, TabMessage> {
+    /// The tab's contents.
+    pub fn view(&self) -> Element<'_, TabMessage> {
         let body: Element<'_, TabMessage> = match (&self.prompt, &self.body) {
             (Some(prompt), _) => container(prompt_view(prompt))
                 .center(Fill)
@@ -1374,11 +1337,7 @@ impl Tab {
                     actual,
                     TabMessage::Screen,
                 );
-                column![
-                    self.toolbar(s, full_screen),
-                    shader(screen).width(Fill).height(Fill)
-                ]
-                .into()
+                shader(screen).width(Fill).height(Fill).into()
             }
         };
         let overlay = self.overlay();
@@ -1968,6 +1927,8 @@ pub(crate) mod tests {
         };
 
         let mut tab = open_tab(1, "test".into(), endpoint, ProtocolTag::Rdp, core, open).unwrap();
+        assert!(!has_power_entries(&tab));
+        assert!(labels(&tab).contains(&"Send Ctrl+Alt+Del".to_owned()));
         let Body::Screen(screen) = &tab.body else {
             panic!("an RDP tab has a screen");
         };
@@ -2044,6 +2005,12 @@ pub(crate) mod tests {
             unsized_open(),
         )
         .unwrap();
+        assert!(has_power_entries(&tab));
+        let l = labels(&tab);
+        assert_eq!(l[0], "Power: Start");
+        assert_eq!(l[1], "Power: Shut Down…");
+        assert_eq!(l[5], "Display: Fit to the Tab ✓");
+        assert_eq!(l.last().unwrap(), "Enter Full Screen");
         let Body::Screen(screen) = &tab.body else {
             panic!("a Proxmox tab has a screen");
         };
@@ -2145,6 +2112,9 @@ pub(crate) mod tests {
             unsized_open(),
         )
         .unwrap();
+        assert!(!has_power_entries(&tab));
+        assert!(tab.can_type_clipboard());
+        assert_eq!(labels(&tab)[0], "Display: Fit to the Tab ✓");
         let Body::Screen(screen) = &tab.body else {
             panic!("a PiKVM tab has a screen");
         };
@@ -2183,6 +2153,23 @@ pub(crate) mod tests {
     }
 
     /// Not every pixel of the framebuffer is the same.
+    /// The labels of a tab's menu entries.
+    fn labels(tab: &Tab) -> Vec<String> {
+        tab.menu_items(false).into_iter().map(|i| i.label).collect()
+    }
+
+    fn has_power_entries(tab: &Tab) -> bool {
+        labels(tab).iter().any(|l| l.starts_with("Power: "))
+    }
+
+    #[test]
+    fn menu_entries_lists_display_keys_and_full_screen() {
+        // Mac keys differ from the rest; the order is power, display, keys, full screen.
+        let keys = key_items(false);
+        assert_eq!(keys[0].label, "Ctrl+Alt+Del");
+        assert_eq!(keys.len(), 7 + 12);
+    }
+
     fn patterned(fb: &Framebuffer) -> bool {
         fb.read(1, |f| {
             let first = &f.pixels[..4];

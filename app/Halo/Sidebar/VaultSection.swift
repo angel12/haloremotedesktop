@@ -46,13 +46,26 @@ struct VaultSection: View {
 struct VaultContents: View {
     @Environment(LibraryStore.self) private var library
     let navigates: Bool
-    @State private var favoritesOpen = true
-    @State private var unfiledOpen = true
+
+    private var favoritesOpen: Binding<Bool> { open("favorites") }
+    private var unfiledOpen: Binding<Bool> { open("unfiled") }
+
+    /// A group's open state, kept with the screen's layout.
+    private func open(_ group: String) -> Binding<Bool> {
+        let key = "\(group):\(library.vaultId)"
+        let workspace = library.workspace
+        return Binding(
+            get: { !workspace.collapsed.contains(key) },
+            set: { open in
+                if open { workspace.collapsed.remove(key) } else { workspace.collapsed.insert(key) }
+            }
+        )
+    }
 
     var body: some View {
         let favorites = library.favorites()
         if !favorites.isEmpty {
-            DisclosureGroup(isExpanded: $favoritesOpen) {
+            DisclosureGroup(isExpanded: favoritesOpen) {
                 FavoriteRows(rows: favorites, navigates: navigates)
             } label: {
                 Label("Favorites", systemImage: "star")
@@ -65,7 +78,7 @@ struct VaultContents: View {
         }
         let orphans = library.orphans()
         if !orphans.isEmpty {
-            DisclosureGroup(isExpanded: $unfiledOpen) {
+            DisclosureGroup(isExpanded: unfiledOpen) {
                 ForEach(orphans, id: \.id) { row in
                     if navigates {
                         CompactNodeLink(row: row)

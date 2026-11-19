@@ -46,10 +46,17 @@ final class MetalSessionView: MTKView {
     var onTap: ((CGPoint, MouseButton, CGFloat) -> Void)?
     /// A long press starting (true) or ending, and where.
     var onPress: ((Bool, CGPoint) -> Void)?
+    /// Trackpad mode: the second touch of a tap-drag went down (true), or
+    /// went away without a drag or a tap (false).
+    var onSecondTouch: ((Bool) -> Void)?
     /// The finger moving during a long press: where (pixels), how far (points), over how long, pixels per point.
     var onDrag: ((CGPoint, CGFloat, CGFloat, TimeInterval, CGFloat) -> Void)?
     /// One finger moving: how far (points), over how long, pixels per point.
     var onOneFingerDrag: ((CGFloat, CGFloat, TimeInterval, CGFloat) -> Void)?
+    /// One finger's drag starting (where it touched down), moving or ending, in pixels.
+    var onOneFingerPan: ((DragPhase, CGPoint) -> Void)?
+    /// A trackpad or mouse button going down or up, and where (pixels).
+    var onPointerButton: ((MouseButton, Bool, CGPoint) -> Void)?
     /// Two fingers, a trackpad or a mouse wheel scrolling: points, positive down
     /// and right, then pixels per point.
     var onScrollRemote: ((CGFloat, CGFloat, CGFloat) -> Void)?
@@ -70,6 +77,14 @@ final class MetalSessionView: MTKView {
     /// A two-finger scroll still going after the fingers lifted.
     private var glide: ScrollGlide?
     private var keyboardObservers: [NSObjectProtocol] = []
+    /// The tab is connected with no prompt up, so a hardware keyboard's keys
+    /// belong here (the host view sets it).
+    var wantsKeyboard = false {
+        didSet { if wantsKeyboard, !oldValue { takeHardwareKeyboard() } }
+    }
+    private var focusRetry: Task<Void, Never>?
+    private var tapGesture: UITapGestureRecognizer?
+    private var tapDragGesture: UILongPressGestureRecognizer?
     #endif
 
     private var link: CADisplayLink?
@@ -92,7 +107,11 @@ final class MetalSessionView: MTKView {
         let center = NotificationCenter.default
         for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
             keyboardObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.reloadInputViews() }
+                MainActor.assumeIsolated {
+                    self?.reloadInputViews()
+                    // A keyboard attached (or found) after the tab connected.
+                    if name == .GCKeyboardDidConnect { self?.takeHardwareKeyboard() }
+                }
             })
         }
         // Switching apps takes the keyboard away: keys still held are let go.
@@ -305,38 +324,89 @@ final class MetalSessionView: MTKView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         updateDisplayLink()
+        takeHardwareKeyboard()
+    }
+
+    /// With a hardware keyboard attached, takes the keyboard when the tab
+    /// wants it. Becoming first responder can fail or be undone while a sheet
+    /// (a sign-in prompt) is still going away, so it tries again for a moment.
+    private func takeHardwareKeyboard() {
+        guard wantsKeyboard, GCKeyboard.coalesced != nil, !isFirstResponder else { return }
+        if window != nil { _ = becomeFirstResponder() }
+        focusRetry?.cancel()
+        focusRetry = Task { [weak self] in
+            for _ in 0..<6 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, !Task.isCancelled, self.wantsKeyboard, GCKeyboard.coalesced != nil else { return }
+                if !self.isFirstResponder, self.window != nil { _ = self.becomeFirstResponder() }
+            }
+        }
+    }
+
+    /// A tap or click on the screen gives it a hardware keyboard's keys, as a
+    /// click does on the Mac. The software keyboard still waits for its button.
+    private func takeKeyboardOnTouch() {
+        if GCKeyboard.coalesced != nil, !isFirstResponder { _ = becomeFirstResponder() }
     }
 
     // MARK: Gestures
 
     private func addGestures() {
+        // Fingers and the Pencil; a trackpad's or mouse's clicks have their own recognizers below.
+        let touches = [UITouch.TouchType.direct, .pencil].map { NSNumber(value: $0.rawValue) }
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
         let reset = UITapGestureRecognizer(target: self, action: #selector(doubleTapped))
         reset.numberOfTouchesRequired = 2
         reset.numberOfTapsRequired = 2
+        reset.allowedTouchTypes = touches
         addGestureRecognizer(reset)
         let rightClick = UITapGestureRecognizer(target: self, action: #selector(twoFingerTapped(_:)))
         rightClick.numberOfTouchesRequired = 2
         rightClick.require(toFail: reset)
+        rightClick.allowedTouchTypes = touches
         addGestureRecognizer(rightClick)
         let click = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        click.allowedTouchTypes = touches
+        click.delegate = self
         addGestureRecognizer(click)
+        tapGesture = click
         let press = UILongPressGestureRecognizer(target: self, action: #selector(pressed(_:)))
         press.minimumPressDuration = 0.35
+        press.allowedTouchTypes = touches
         addGestureRecognizer(press)
-        // Tap, then touch again and drag: holds the left button, as on a Mac trackpad.
+        // Tap, then touch again and drag: holds the left button, as on a Mac
+        // trackpad. It recognizes alongside the tap, whose click would
+        // otherwise make it fail before the second touch.
         let tapDrag = UILongPressGestureRecognizer(target: self, action: #selector(tapDragged(_:)))
         tapDrag.numberOfTapsRequired = 1
         tapDrag.minimumPressDuration = 0
         tapDrag.allowableMovement = .greatestFiniteMagnitude
+        tapDrag.allowedTouchTypes = touches
+        tapDrag.delegate = self
         addGestureRecognizer(tapDrag)
+        tapDragGesture = tapDrag
         let move = UIPanGestureRecognizer(target: self, action: #selector(oneFingerPanned(_:)))
         move.maximumNumberOfTouches = 1
+        move.allowedTouchTypes = touches
         addGestureRecognizer(move)
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
         scroll.minimumNumberOfTouches = 2
         scroll.maximumNumberOfTouches = 2
+        scroll.allowedTouchTypes = touches
         addGestureRecognizer(scroll)
+        // A trackpad's or mouse's main button: down where the pointer is,
+        // held while it moves (a drag), up when let go.
+        let pointerTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        let pointerPress = UILongPressGestureRecognizer(target: self, action: #selector(pointerPressed(_:)))
+        pointerPress.minimumPressDuration = 0
+        pointerPress.allowableMovement = .greatestFiniteMagnitude
+        pointerPress.allowedTouchTypes = pointerTypes
+        addGestureRecognizer(pointerPress)
+        // Its secondary click (a two-finger click on a trackpad): a right click.
+        let pointerRightClick = UITapGestureRecognizer(target: self, action: #selector(pointerRightClicked(_:)))
+        pointerRightClick.buttonMaskRequired = .secondary
+        pointerRightClick.allowedTouchTypes = pointerTypes
+        addGestureRecognizer(pointerRightClick)
         // An iPad's trackpad or mouse: its wheel and two-finger scrolls, and the pointer.
         let wheel = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
         wheel.allowedScrollTypesMask = .all
@@ -363,17 +433,40 @@ final class MetalSessionView: MTKView {
     }
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
+        takeKeyboardOnTouch()
         onTap?(pixels(g), .left, scale)
     }
 
     @objc private func twoFingerTapped(_ g: UITapGestureRecognizer) {
+        takeKeyboardOnTouch()
         onTap?(pixels(g), .right, scale)
+    }
+
+    @objc private func pointerPressed(_ g: UILongPressGestureRecognizer) {
+        switch g.state {
+        case .began:
+            takeKeyboardOnTouch()
+            onPointerButton?(.left, true, pixels(g))
+        case .changed:
+            onPointer?(pixels(g))
+        case .ended, .cancelled, .failed:
+            onPointerButton?(.left, false, pixels(g))
+        default:
+            break
+        }
+    }
+
+    @objc private func pointerRightClicked(_ g: UITapGestureRecognizer) {
+        takeKeyboardOnTouch()
+        onPointerButton?(.right, true, pixels(g))
+        onPointerButton?(.right, false, pixels(g))
     }
 
     @objc private func pressed(_ g: UILongPressGestureRecognizer) {
         let now = CACurrentMediaTime()
         switch g.state {
         case .began:
+            takeKeyboardOnTouch()
             lastDrag = (g.location(in: self), now)
             onPress?(true, pixels(g))
         case .changed:
@@ -399,6 +492,7 @@ final class MetalSessionView: MTKView {
         case .began:
             tapDragging = false
             lastDrag = (p, now)
+            onSecondTouch?(true)
         case .changed:
             guard let last = lastDrag else { return }
             if !tapDragging {
@@ -414,6 +508,8 @@ final class MetalSessionView: MTKView {
                 onPress?(false, pixels(g))
             } else if g.state == .ended {
                 onTap?(pixels(g), .left, scale)
+            } else {
+                onSecondTouch?(false)
             }
             tapDragging = false
             lastDrag = nil
@@ -424,12 +520,31 @@ final class MetalSessionView: MTKView {
 
     @objc private func oneFingerPanned(_ g: UIPanGestureRecognizer) {
         let now = CACurrentMediaTime()
-        if g.state == .began { lastMove = now }
-        guard g.state == .changed else { return }
-        let t = g.translation(in: self)
-        onOneFingerDrag?(t.x, t.y, now - lastMove, scale)
-        lastMove = now
-        g.setTranslation(.zero, in: self)
+        switch g.state {
+        case .began:
+            lastMove = now
+            // The pan begins once the finger has moved a little: the drag starts where it touched down.
+            let p = g.location(in: self), t = g.translation(in: self)
+            onOneFingerPan?(.began, CGPoint(x: (p.x - t.x) * scale, y: (p.y - t.y) * scale))
+            onOneFingerPan?(.moved, pixels(g))
+        case .changed:
+            let t = g.translation(in: self)
+            onOneFingerDrag?(t.x, t.y, now - lastMove, scale)
+            onOneFingerPan?(.moved, pixels(g))
+            lastMove = now
+            g.setTranslation(.zero, in: self)
+        case .ended, .cancelled, .failed:
+            onOneFingerPan?(.ended, pixels(g))
+        default:
+            break
+        }
+    }
+
+    /// The second touch of a tap-drag is the tap-drag's (its click or its
+    /// drag), not the tap's. (UIView's method, which the delegate shares.)
+    override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        guard g === tapGesture, let tapDrag = tapDragGesture else { return super.gestureRecognizerShouldBegin(g) }
+        return tapDrag.state == .possible || tapDrag.state == .failed
     }
 
     /// A finger down stops a glide, as in a scroll view.
@@ -473,6 +588,7 @@ final class MetalSessionView: MTKView {
 
     /// The toolbar's keyboard button.
     func toggleKeyboard() {
+        focusRetry?.cancel()
         if isFirstResponder {
             _ = resignFirstResponder()
         } else {
@@ -482,6 +598,7 @@ final class MetalSessionView: MTKView {
 
     /// The ⌃⌥⌘ chord on a hardware keyboard.
     func releaseKeyboard() {
+        focusRetry?.cancel()
         if isFirstResponder { _ = resignFirstResponder() }
     }
 
@@ -540,6 +657,15 @@ final class MetalSessionView: MTKView {
 }
 
 #if os(iOS)
+extension MetalSessionView: UIGestureRecognizerDelegate {
+    /// The tap that starts a tap-drag clicks as it lifts, alongside the tap-drag waiting for its second touch.
+    func gestureRecognizer(_ g: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        (g === tapGesture && other === tapDragGesture) || (g === tapDragGesture && other === tapGesture)
+    }
+
+}
+
 extension MetalSessionView: UIKeyInput {
     var hasText: Bool { true }
 

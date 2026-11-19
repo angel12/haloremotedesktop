@@ -563,6 +563,107 @@ final class GraphicalControllerTests: XCTestCase {
         XCTAssertEqual(inputs, [.scroll(dx: 0, dy: 15)])
     }
 
+    private let click: [InputEvent] = [.button(button: .left, down: true), .button(button: .left, down: false)]
+
+    /// Connected, with the remote pointer already placed. On the Mac the
+    /// session starts with no pointer (iOS puts it in the middle), and the
+    /// first tap's move to place it would come before its click.
+    private func trackpadReady() -> GraphicalController {
+        let (c, _) = connected()
+        c.pointerMoved(to: CGPoint(x: 250, y: 250), at: 1)
+        inputs = []
+        return c
+    }
+
+    func testATrackpadTapClicksOnceNoSecondTouchCame() {
+        let c = trackpadReady()
+        c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10)
+        c.tick(now: 10.2)
+        XCTAssertTrue(inputs.isEmpty, "waiting for a second touch")
+        c.tick(now: 10 + GraphicalController.tapDragWindow + 0.01)
+        XCTAssertEqual(inputs, click)
+    }
+
+    func testATrackpadTapDragDragsWithoutAClickFirst() {
+        let c = trackpadReady()
+        c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10)
+        c.secondTouch(down: true, at: 10.1)
+        c.touchPress(down: true, at: .zero, now: 10.2)
+        c.touchDragged(to: .zero, dx: 20, dy: 0, dt: 1, pointScale: 1, at: 10.3)
+        c.touchPress(down: false, at: .zero, now: 10.4)
+        c.tick(now: 11)
+        XCTAssertEqual(inputs.filter { if case .button = $0 { true } else { false } }, click,
+                       "one press for the drag, no double click: \(inputs)")
+        XCTAssertEqual(inputs.first, .button(button: .left, down: true))
+    }
+
+    func testATrackpadDoubleTapIsADoubleClickAndALostSecondTouchStillClicks() {
+        let c = trackpadReady()
+        c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10)
+        c.secondTouch(down: true, at: 10.1)
+        c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10.2)
+        XCTAssertEqual(inputs, click + click)
+        inputs = []
+        c.touchTap(at: .zero, button: .left, pointScale: 2, at: 20)
+        c.secondTouch(down: true, at: 20.1)
+        c.secondTouch(down: false, at: 20.2)
+        XCTAssertEqual(inputs, click)
+    }
+
+    func testAWaitingTapClicksBeforeTheCursorMovesOrAKeyGoes() {
+        let c = trackpadReady()
+        c.touchTap(at: .zero, button: .left, pointScale: 2, at: 10)
+        let before = c.pointer
+        c.trackpadMoved(dx: 50, dy: 0, dt: 1, pointScale: 1, at: 10.1)
+        XCTAssertEqual(Array(inputs.prefix(2)), click, "clicked where the cursor was")
+        XCTAssertNotEqual(c.pointer, before)
+        inputs = []
+        c.touchTap(at: .zero, button: .left, pointScale: 2, at: 20)
+        c.focusChanged(true)
+        c.key(HIDUsage.a, down: true)
+        XCTAssertEqual(inputs, click + [.key(usage: HIDUsage.a, down: true)])
+    }
+
+    func testADirectTouchDragHoldsTheButtonWhenTheWholeDesktopShows() {
+        let (c, _) = connected()
+        c.touchMode = .direct
+        inputs = []
+        c.oneFingerPan(.began, at: CGPoint(x: 10, y: 10), now: 1)
+        c.oneFingerDrag(dx: 5, dy: 0, dt: 0.1, pointScale: 2, at: 2)
+        c.oneFingerPan(.moved, at: CGPoint(x: 20, y: 10), now: 2)
+        c.oneFingerPan(.ended, at: CGPoint(x: 30, y: 10), now: 3)
+        XCTAssertEqual(inputs, [
+            .pointerMove(x: 10, y: 10), .button(button: .left, down: true),
+            .pointerMove(x: 20, y: 10), .pointerMove(x: 30, y: 10), .button(button: .left, down: false),
+        ])
+    }
+
+    func testADirectTouchDragPansAZoomedDesktopAndTrackpadModeNeverHoldsTheButton() {
+        let (c, _) = connected()
+        c.mode = .actualSize
+        c.desktopResized(width: 1000, height: 1000)
+        c.touchMode = .direct
+        inputs = []
+        c.oneFingerPan(.began, at: CGPoint(x: 10, y: 10), now: 1)
+        c.oneFingerPan(.ended, at: CGPoint(x: 30, y: 10), now: 2)
+        c.touchMode = .trackpad
+        c.oneFingerPan(.began, at: CGPoint(x: 10, y: 10), now: 3)
+        c.oneFingerPan(.ended, at: CGPoint(x: 30, y: 10), now: 4)
+        XCTAssertTrue(inputs.isEmpty)
+    }
+
+    func testATrackpadClickAndDragHoldsTheButtonWhereThePointerIs() {
+        let (c, _) = connected()
+        inputs = []
+        c.pointerButton(.left, down: true, at: CGPoint(x: 10, y: 10), now: 1)
+        c.pointerMoved(to: CGPoint(x: 40, y: 20), at: 2)
+        c.pointerButton(.left, down: false, at: CGPoint(x: 40, y: 20), now: 3)
+        XCTAssertEqual(inputs, [
+            .pointerMove(x: 10, y: 10), .button(button: .left, down: true),
+            .pointerMove(x: 40, y: 20), .button(button: .left, down: false),
+        ])
+    }
+
     func testTwoFingersScrollTheRemoteAsFarAsTheyMoveOverTheDesktop() {
         let (c, _) = connected()
         c.viewResized(pixels: CGSize(width: 250, height: 250)) // scale 0.5

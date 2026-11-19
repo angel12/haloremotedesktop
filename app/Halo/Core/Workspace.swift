@@ -15,17 +15,72 @@ struct VaultSheet: Identifiable {
 }
 
 /// UI state every vault's library shares: one selection, one search, one sheet, and
-/// which vault sections are collapsed.
+/// the screen's layout (collapsed sections, open folders, the inspector), which
+/// is kept in `layoutFile` from one launch to the next.
 @MainActor
 @Observable
 final class Workspace {
     var selection: VaultItem?
     var searchText = ""
     var sheet: VaultSheet?
-    var collapsed: Set<String> = []
+    /// Collapsed sidebar sections: vault ids, `workspace:<id>` (RD Web), and
+    /// `favorites:<vault>` / `unfiled:<vault>`.
+    var collapsed: Set<String> = [] {
+        didSet { if collapsed != oldValue { saveLayout() } }
+    }
+    /// Open folders, by vault id.
+    var expandedFolders: [String: Set<String>] = [:] {
+        didSet { if expandedFolders != oldValue { saveLayout() } }
+    }
+    /// The inspector on the right was hidden (full screen hides it without changing this).
+    var inspectorHidden = false {
+        didSet { if inspectorHidden != oldValue { saveLayout() } }
+    }
     /// False on iPhone, where the selection means "the folder on screen" and new items
     /// must not replace it. One setting for every vault's library.
     var selectsNewItems = true
+
+    /// Where the layout is kept; nil keeps it in memory (tests).
+    @ObservationIgnored private let layoutFile: URL?
+
+    init(layoutFile: URL? = nil) {
+        self.layoutFile = layoutFile
+        guard let layoutFile, let data = try? Data(contentsOf: layoutFile),
+              let layout = try? JSONDecoder().decode(ScreenLayout.self, from: data) else { return }
+        collapsed = layout.collapsed
+        expandedFolders = layout.expandedFolders
+        inspectorHidden = layout.inspectorHidden
+    }
+
+    private func saveLayout() {
+        guard let layoutFile else { return }
+        let layout = ScreenLayout(collapsed: collapsed, expandedFolders: expandedFolders,
+                                  inspectorHidden: inspectorHidden)
+        if let data = try? JSONEncoder().encode(layout) { try? data.write(to: layoutFile, options: .atomic) }
+    }
+}
+
+/// `layout.json`: what the screen looked like when Halo last ran. Ids only, no names.
+struct ScreenLayout: Codable, Equatable {
+    static let fileName = "layout.json"
+
+    var collapsed: Set<String> = []
+    var expandedFolders: [String: Set<String>] = [:]
+    var inspectorHidden = false
+
+    init(collapsed: Set<String>, expandedFolders: [String: Set<String>], inspectorHidden: Bool) {
+        self.collapsed = collapsed
+        self.expandedFolders = expandedFolders
+        self.inspectorHidden = inspectorHidden
+    }
+
+    /// Fields a later version adds are missing from an older file: they take their defaults.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        collapsed = try c.decodeIfPresent(Set<String>.self, forKey: .collapsed) ?? []
+        expandedFolders = try c.decodeIfPresent([String: Set<String>].self, forKey: .expandedFolders) ?? [:]
+        inspectorHidden = try c.decodeIfPresent(Bool.self, forKey: .inspectorHidden) ?? false
+    }
 }
 
 /// A sidebar node being dragged, with its vault: `halo-node:<vault>:<node>`.

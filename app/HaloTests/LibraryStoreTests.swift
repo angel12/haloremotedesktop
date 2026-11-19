@@ -350,3 +350,32 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(other.selection, .folder(f))
     }
 }
+
+@MainActor
+final class ScreenLayoutTests: XCTestCase {
+    func testTheLayoutIsKeptForTheNextLaunch() throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "layout-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let first = Workspace(layoutFile: file)
+        first.collapsed = ["vault-a", "workspace:w", "favorites:vault-b"]
+        first.expandedFolders["vault-a"] = ["folder-1"]
+        first.inspectorHidden = true
+
+        let next = Workspace(layoutFile: file)
+        XCTAssertEqual(next.collapsed, ["vault-a", "workspace:w", "favorites:vault-b"])
+        XCTAssertEqual(next.expandedFolders, ["vault-a": ["folder-1"]])
+        XCTAssertTrue(next.inspectorHidden)
+        XCTAssertFalse(Workspace().inspectorHidden, "without a file nothing is kept")
+    }
+
+    func testAnOlderOrUnreadableFileStartsFromTheDefaults() throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "layout-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data(#"{"collapsed":["v"]}"#.utf8).write(to: file)
+        let older = Workspace(layoutFile: file)
+        XCTAssertEqual(older.collapsed, ["v"])
+        XCTAssertFalse(older.inspectorHidden)
+        try Data("not json".utf8).write(to: file)
+        XCTAssertEqual(Workspace(layoutFile: file).collapsed, [])
+    }
+}

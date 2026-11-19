@@ -41,29 +41,14 @@ struct PowerMenu: View {
     let tab: SessionTab
     @State private var asking: PowerActionRecord?
 
-    private var usable: Bool {
-        guard tab.guest != nil else { return false }
-        return tab.phase == .connected || tab.isGuestOff
-    }
-
     var body: some View {
         let confirmation = asking?.confirmation(name: tab.guestName)
         Menu {
-            Section(tab.guestStatus?.header(now: .now) ?? tab.guestName) {
-                ForEach(PowerActionRecord.menu(kind: tab.guest?.kind ?? .qemu, off: tab.isGuestOff),
-                        id: \.self) { action in
-                    Button(action.title, systemImage: action.symbol) {
-                        if action.confirmation(name: tab.guestName) == nil { tab.power(action) } else {
-                            asking = action
-                        }
-                    }
-                    .accessibilityIdentifier("power-\(action.id)")
-                }
-            }
+            PowerMenuItems(tab: tab, asking: $asking)
         } label: {
             Label("Power", systemImage: "power")
         }
-        .disabled(!usable)
+        .disabled(!PowerMenuItems.usable(tab))
         .help("Power")
         .accessibilityIdentifier("powerMenu")
         .alert(confirmation?.title ?? "", isPresented: Binding(
@@ -79,6 +64,32 @@ struct PowerMenu: View {
             .accessibilityIdentifier("powerConfirm")
         } message: { _ in
             Text(confirmation?.message ?? "")
+        }
+    }
+}
+
+/// The power actions, under a header with the guest's state. One that needs
+/// confirming goes to `asking`, for the menu's owner to ask.
+struct PowerMenuItems: View {
+    let tab: SessionTab
+    @Binding var asking: PowerActionRecord?
+
+    static func usable(_ tab: SessionTab) -> Bool {
+        guard tab.guest != nil else { return false }
+        return tab.phase == .connected || tab.isGuestOff
+    }
+
+    var body: some View {
+        Section(tab.guestStatus?.header(now: .now) ?? tab.guestName) {
+            ForEach(PowerActionRecord.menu(kind: tab.guest?.kind ?? .qemu, off: tab.isGuestOff),
+                    id: \.self) { action in
+                Button(action.title, systemImage: action.symbol) {
+                    if action.confirmation(name: tab.guestName) == nil { tab.power(action) } else {
+                        asking = action
+                    }
+                }
+                .accessibilityIdentifier("power-\(action.id)")
+            }
         }
     }
 }
@@ -116,6 +127,7 @@ struct PasteToRemoteButton: View {
             let text = strings.joined(separator: "\n")
             Task { @MainActor in tab.graphics?.pasteToRemote(text) }
         }
+        .toolbarPasteStyle()
         .help("Paste to Remote")
         .accessibilityIdentifier("pasteToRemote")
     }
@@ -149,11 +161,24 @@ struct TypeClipboardButton: View {
             let text = strings.joined(separator: "\n")
             Task { @MainActor in tab.typeClipboard(text) }
         }
+        .toolbarPasteStyle()
         #else
         Button("Type Clipboard", systemImage: "keyboard.badge.ellipsis") {
             tab.typeClipboard(tab.graphics?.pasteboard.string ?? "")
         }
         #endif
+    }
+}
+
+extension View {
+    /// A system paste button drawn like the toolbar's other buttons: the
+    /// symbol alone in a neutral gray circle, not the accent-colored rounded
+    /// square it draws by default. Its symbol stays white whatever the style
+    /// says, so the gray is dark enough to read it in light and dark mode.
+    func toolbarPasteStyle() -> some View {
+        labelStyle(.iconOnly)
+            .buttonBorderShape(.circle)
+            .tint(.gray)
     }
 }
 

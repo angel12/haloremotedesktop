@@ -66,9 +66,17 @@ final class GraphicalController {
         didSet { if sticky != oldValue { onStickyChanged?() } }
     }
     /// iPhone and iPad: trackpad or direct touch (the toolbar switches it).
-    var touchMode: TouchMode = .trackpad
+    var touchMode: TouchMode = .trackpad {
+        didSet { if touchMode != oldValue { flushPendingTap(at: ProcessInfo.processInfo.systemUptime) } }
+    }
     /// The trackpad cursor in desktop pixels, kept fractional so slow moves add up.
     private var trackpadAt: CGPoint?
+    /// Direct touch: a one-finger drag is holding the left button.
+    private var fingerDragging = false
+    /// Trackpad mode: when a tap's click is waiting to see if a tap-drag follows.
+    private(set) var pendingTap: TimeInterval?
+    /// Trackpad mode: a tap's click was held back for the second touch that came.
+    private var heldTap = false
     private var clipboard = ClipboardSync.platform
     /// The last text this controller sent to the remote clipboard.
     private var lastSentText: String?
@@ -92,6 +100,11 @@ final class GraphicalController {
 
     /// How often the Mac looks at the pasteboard while the screen has focus.
     static let clipboardInterval: TimeInterval = 0.5
+    /// Trackpad mode: how long a tap's click waits for a second touch, which
+    /// makes it a tap-drag (a drag, without the click) or a double click.
+    /// Sent at once, the click and the drag's press would reach the remote as
+    /// a double click (Windows opens or maximizes what's under the cursor).
+    static let tapDragWindow: TimeInterval = 0.35
     /// How close, in points, the trackpad cursor gets to an edge before the view pans.
     static let edgeMargin: CGFloat = 40
 
@@ -148,6 +161,15 @@ final class GraphicalController {
         }
         view.onOneFingerDrag = { [weak self] dx, dy, dt, scale in
             self?.oneFingerDrag(dx: dx, dy: dy, dt: dt, pointScale: scale, at: ProcessInfo.processInfo.systemUptime)
+        }
+        view.onOneFingerPan = { [weak self] phase, point in
+            self?.oneFingerPan(phase, at: point, now: ProcessInfo.processInfo.systemUptime)
+        }
+        view.onSecondTouch = { [weak self] down in
+            self?.secondTouch(down: down, at: ProcessInfo.processInfo.systemUptime)
+        }
+        view.onPointerButton = { [weak self] button, down, point in
+            self?.pointerButton(button, down: down, at: point, now: ProcessInfo.processInfo.systemUptime)
         }
         view.onScrollRemote = { [weak self] dx, dy, scale in
             self?.touchScroll(dx: dx, dy: dy, pointScale: scale, at: ProcessInfo.processInfo.systemUptime)
@@ -267,6 +289,7 @@ final class GraphicalController {
 
     func tick(now: TimeInterval) {
         if let renderer, let source, renderer.upload(from: source) { needsDraw = true }
+        if let tap = pendingTap, now - tap >= Self.tapDragWindow { flushPendingTap(at: now) }
         if let p = throttle.due(at: now) { onInput?(.pointerMove(x: p.x, y: p.y)) }
         if capturing, now - lastClipboardCheck >= Self.clipboardInterval {
             lastClipboardCheck = now
@@ -360,6 +383,7 @@ final class GraphicalController {
     // MARK: Pointer (positions in view pixels)
 
     func pointerMoved(to point: CGPoint, at now: TimeInterval) {
+        flushPendingTap(at: now)
         trackpadAt = nil
         setPointer(geometry.desktopPoint(at: point), at: now)
     }
@@ -377,11 +401,13 @@ final class GraphicalController {
     }
 
     func button(_ button: MouseButton, down: Bool, at now: TimeInterval) {
+        flushPendingTap(at: now)
         if let p = throttle.flush(at: now) { onInput?(.pointerMove(x: p.x, y: p.y)) }
         onInput?(.button(button: button, down: down))
     }
 
     func scroll(dx: CGFloat, dy: CGFloat, at now: TimeInterval) {
+        flushPendingTap(at: now)
         if let p = throttle.flush(at: now) { onInput?(.pointerMove(x: p.x, y: p.y)) }
         onInput?(.scroll(dx: Float(dx), dy: Float(dy)))
     }
@@ -447,6 +473,7 @@ final class GraphicalController {
 
     /// A hardware key (a HID usage) went down or up.
     func key(_ usage: UInt32, down: Bool) {
+        flushPendingTap(at: ProcessInfo.processInfo.systemUptime)
         let (event, release) = keys.key(usage, down: down)
         if let event { onInput?(event) }
         if release { view.releaseKeyboard() }
@@ -567,12 +594,50 @@ final class GraphicalController {
 
     /// A tap: in trackpad mode a click where the cursor is, in direct touch
     /// a click where the finger is.
+    /// In trackpad mode a left click waits `tapDragWindow` for a second
+    /// touch; the second touch's own tap makes it a double click.
     func touchTap(at point: CGPoint, button: MouseButton, pointScale: CGFloat, at now: TimeInterval) {
         if touchMode == .direct {
             pointerMoved(to: point, at: now)
         } else if pointer == nil {
             trackpadMoved(dx: 0, dy: 0, dt: 1, pointScale: pointScale, at: now)
         }
+        if touchMode == .trackpad, button == .left {
+            if heldTap {
+                heldTap = false
+                click(.left, at: now)
+                click(.left, at: now)
+            } else {
+                flushPendingTap(at: now)
+                pendingTap = now
+            }
+            return
+        }
+        click(button, at: now)
+    }
+
+    /// Trackpad mode: the second touch of a tap-drag went down (the waiting
+    /// click is held for it), or went away with neither a drag nor a tap
+    /// (the click is sent after all).
+    func secondTouch(down: Bool, at now: TimeInterval) {
+        if down {
+            guard pendingTap != nil else { return }
+            pendingTap = nil
+            heldTap = true
+        } else if heldTap {
+            heldTap = false
+            click(.left, at: now)
+        }
+    }
+
+    /// Sends a tap's click that was waiting, before anything else reaches the remote.
+    private func flushPendingTap(at now: TimeInterval) {
+        guard pendingTap != nil else { return }
+        pendingTap = nil
+        click(.left, at: now)
+    }
+
+    private func click(_ button: MouseButton, at now: TimeInterval) {
         self.button(button, down: true, at: now)
         self.button(button, down: false, at: now)
     }
@@ -580,6 +645,8 @@ final class GraphicalController {
     /// A long press starting (`down`) or ending: the left button. In direct
     /// touch it starts where the finger is.
     func touchPress(down: Bool, at point: CGPoint, now: TimeInterval) {
+        // A tap-drag: the drag takes the place of the tap's click.
+        if down { heldTap = false }
         if down, touchMode == .direct { pointerMoved(to: point, at: now) }
         button(.left, down: down, at: now)
     }
@@ -595,18 +662,47 @@ final class GraphicalController {
     }
 
     /// One finger moving: the trackpad cursor, or in direct touch the view
-    /// (when there's something to pan).
+    /// when it's zoomed in (otherwise `oneFingerPan` drags with the button held).
     func oneFingerDrag(dx: CGFloat, dy: CGFloat, dt: TimeInterval, pointScale: CGFloat, at now: TimeInterval) {
         if touchMode == .direct {
-            pan(dx: dx * pointScale, dy: dy * pointScale)
+            if !fingerDragging { pan(dx: dx * pointScale, dy: dy * pointScale) }
         } else {
             trackpadMoved(dx: dx, dy: dy, dt: dt, pointScale: pointScale, at: now)
         }
     }
 
+    /// Direct touch, with the whole desktop in view: a one-finger drag holds
+    /// the left button from where the finger touched down until it lifts.
+    /// Zoomed in, the drag pans the view instead (a long press still drags).
+    func oneFingerPan(_ phase: DragPhase, at point: CGPoint, now: TimeInterval) {
+        switch phase {
+        case .began:
+            guard touchMode == .direct, !geometry.canPan else { return }
+            fingerDragging = true
+            pointerMoved(to: point, at: now)
+            button(.left, down: true, at: now)
+        case .moved:
+            if fingerDragging { pointerMoved(to: point, at: now) }
+        case .ended:
+            guard fingerDragging else { return }
+            fingerDragging = false
+            pointerMoved(to: point, at: now)
+            button(.left, down: false, at: now)
+        }
+    }
+
+    /// A trackpad's or mouse's button: pressed where the pointer is, so a
+    /// click-and-drag drags on the remote.
+    func pointerButton(_ button: MouseButton, down: Bool, at point: CGPoint, now: TimeInterval) {
+        pointerMoved(to: point, at: now)
+        self.button(button, down: down, at: now)
+    }
+
     /// Moves the trackpad cursor by an accelerated finger movement, and pans
     /// a desktop larger than the view when the cursor nears its edge.
     func trackpadMoved(dx: CGFloat, dy: CGFloat, dt: TimeInterval, pointScale: CGFloat, at now: TimeInterval) {
+        // A tap's click lands where the cursor was when the finger tapped.
+        flushPendingTap(at: now)
         let travel = TrackpadMotion.travel(dx: dx, dy: dy, dt: dt)
         let start = trackpadAt ?? pointer.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
             ?? CGPoint(x: geometry.desktop.width / 2, y: geometry.desktop.height / 2)

@@ -18,6 +18,11 @@ enum TouchMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// Where a one-finger drag is: touched down, moving, or lifted.
+enum DragPhase {
+    case began, moved, ended
+}
+
 /// Trackpad acceleration: slow finger movements move the cursor `baseGain`
 /// times as far as the finger went, faster ones further (up to `maxGain` times that).
 enum TrackpadMotion {
