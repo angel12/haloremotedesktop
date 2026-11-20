@@ -316,8 +316,10 @@ final class SessionStore {
 
     // MARK: Selection and order
 
+    /// Selects `tab` and shows its connection in the inspector (Mac and iPad).
     func select(_ tab: SessionTab) {
         selectedId = tab.id
+        libraryFor(tab.vaultId)?.reveal(host: tab.hostId, endpoint: tab.endpointId)
     }
 
     /// ⌘1–⌘9: the n-th tab (1-based); ⌘9 is always the last one, as in browsers.
@@ -325,7 +327,7 @@ final class SessionStore {
         guard !tabs.isEmpty, n >= 1 else { return }
         let index = n == 9 ? tabs.count - 1 : n - 1
         guard tabs.indices.contains(index) else { return }
-        selectedId = tabs[index].id
+        select(tabs[index])
     }
 
     func selectNext() { step(1) }
@@ -334,7 +336,7 @@ final class SessionStore {
     private func step(_ delta: Int) {
         guard !tabs.isEmpty else { return }
         let current = tabs.firstIndex { $0.id == selectedId } ?? 0
-        selectedId = tabs[(current + delta + tabs.count) % tabs.count].id
+        select(tabs[(current + delta + tabs.count) % tabs.count])
     }
 
     /// Drag to reorder: puts `tab` where `target` is.

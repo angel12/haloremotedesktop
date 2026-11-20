@@ -283,6 +283,16 @@ final class LibraryStore {
         if selection == .endpoint(host: host, endpoint: endpoint) { selection = .node(host) }
     }
 
+    /// Mac and iPad: points the selection, and so the inspector, at a tab's connection
+    /// when the tab is picked. A selection already on that computer's row stays, so
+    /// connecting from the sidebar doesn't move its highlight. iPhone's selection is the
+    /// folder on screen, so it is left alone there.
+    func reveal(host: String, endpoint: String) {
+        guard workspace.selectsNewItems, row(host) != nil else { return }
+        if selection == .node(host) || selection == .endpoint(host: host, endpoint: endpoint) { return }
+        selection = .endpoint(host: host, endpoint: endpoint)
+    }
+
     func makeDefault(host: String, endpoint: String) {
         edit { try core.setDefaultEndpoint(host: host, endpoint: endpoint) }
     }

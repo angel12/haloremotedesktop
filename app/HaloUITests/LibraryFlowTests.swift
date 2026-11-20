@@ -104,6 +104,45 @@ final class LibraryFlowTests: XCTestCase {
     }
     #endif
 
+    /// Mac and iPad: the inspector has its own collapse button. On the Mac it stays in
+    /// the toolbar while the inspector is closed, so it can be opened again.
+    @MainActor
+    func testInspectorCollapseButton() throws {
+        #if os(iOS)
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPhone has no inspector column")
+        #endif
+        #if os(iOS)
+        // Landscape shows the sidebar beside the screen and the inspector.
+        XCUIDevice.shared.orientation = .landscapeLeft
+        #endif
+        let app = XCUIApplication.freshUnlocked()
+        let showSidebar = app.buttons["Show Sidebar"].firstMatch
+        if showSidebar.waitForExistence(timeout: 2) {
+            #if os(macOS)
+            showSidebar.click()
+            #else
+            showSidebar.tap()
+            #endif
+        }
+        app.addComputer("alpha", address: "10.0.0.1")
+        let general = app.staticTexts["General"]
+        XCTAssertTrue(general.waitForExistence(timeout: 5), "the inspector shows the new computer")
+        let collapse = app.buttons["inspectorCollapse"]
+        XCTAssertTrue(collapse.waitForExistence(timeout: 5), app.debugDescription)
+        #if os(macOS)
+        collapse.click()
+        #else
+        collapse.tap()
+        #endif
+        XCTAssertTrue(general.waitForNonExistence(timeout: 5), "the inspector closed")
+        #if os(macOS)
+        let show = app.toolbars.buttons["Show Inspector"]
+        XCTAssertTrue(show.waitForExistence(timeout: 5), "the button stays to open it again")
+        show.click()
+        XCTAssertTrue(general.waitForExistence(timeout: 5), "the inspector opened again")
+        #endif
+    }
+
     #if os(macOS)
     /// Issue 15: a click on a sidebar row's name or address selects it, a right-click still
     /// shows the row's menu, and a double-click connects.
