@@ -487,6 +487,30 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(names(), ["a", "b", "c"])
     }
 
+    func testPickingATabShowsItsConnectionInTheInspector() async throws {
+        let f = try await fixture()
+        f.sessions.libraryFor = { [library = f.library] _ in library }
+        let (a, aEndpoint) = try computer("a", port: 9, in: f)
+        let (b, bEndpoint) = try computer("b", port: 9, in: f)
+        f.library.selection = .node(a.id)
+        f.sessions.open(host: a, endpoint: aEndpoint, library: f.library)
+        XCTAssertEqual(f.library.selection, .node(a.id), "connecting from a computer's row keeps that row")
+        f.sessions.open(host: b, endpoint: bEndpoint, library: f.library)
+        XCTAssertEqual(f.library.selection, .endpoint(host: b.id, endpoint: bEndpoint.id))
+        f.sessions.select(f.sessions.tabs[0])
+        XCTAssertEqual(f.library.selection, .endpoint(host: a.id, endpoint: aEndpoint.id))
+        f.sessions.selectNext()
+        XCTAssertEqual(f.library.selection, .endpoint(host: b.id, endpoint: bEndpoint.id))
+        // Clicking the tab that is already showing brings its connection back.
+        f.library.selection = .node(a.id)
+        f.sessions.select(f.sessions.tabs[1])
+        XCTAssertEqual(f.library.selection, .endpoint(host: b.id, endpoint: bEndpoint.id))
+        // iPhone: the selection is the folder on screen and stays.
+        f.store.workspace.selectsNewItems = false
+        f.sessions.select(f.sessions.tabs[0])
+        XCTAssertEqual(f.library.selection, .endpoint(host: b.id, endpoint: bEndpoint.id))
+    }
+
     func testClosingAsksOnlyForConnectedTabsAndSelectsANeighbour() async throws {
         let f = try await fixture()
         for name in ["a", "b"] {

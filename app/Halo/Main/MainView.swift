@@ -80,6 +80,14 @@ struct RegularMainView: View {
         .inspector(isPresented: showInspector) {
             InspectorPane(item: library.selection)
                 .inspectorColumnWidth(min: 300, ideal: 340, max: 480)
+                #if os(macOS)
+                // In the inspector's own toolbar section, so it sits over the inspector
+                // and stays at the window's edge while the inspector is closed.
+                .toolbar {
+                    Spacer()
+                    InspectorToggle()
+                }
+                #endif
         }
         #if os(macOS)
         // The tabs take the title's place (the Window menu still shows it).

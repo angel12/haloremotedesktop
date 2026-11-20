@@ -13,9 +13,38 @@ struct InspectorPane: View {
                 case .trash, nil: ContentUnavailableView("Nothing selected", systemImage: "sidebar.right")
                 }
             }
-            .navigationDestination(for: Target.self) { InspectorView(target: $0) }
+            .inspectorBarToggle()
+            .navigationDestination(for: Target.self) { InspectorView(target: $0).inspectorBarToggle() }
         }
         .id(item)
+    }
+}
+
+/// Collapses the inspector (or, on the Mac while it's closed, opens it again).
+/// ⋯ and ⌥⌘I do the same.
+struct InspectorToggle: View {
+    @Environment(AppStore.self) private var store
+    @Environment(SessionStore.self) private var sessions
+
+    var body: some View {
+        let hidden = store.workspace.inspectorHidden || sessions.fullScreen
+        Button(hidden ? "Show Inspector" : "Hide Inspector", systemImage: "sidebar.right") {
+            if !sessions.fullScreen { store.workspace.inspectorHidden.toggle() }
+        }
+        .help(hidden ? "Show Inspector" : "Hide Inspector")
+        .accessibilityIdentifier("inspectorCollapse")
+    }
+}
+
+extension View {
+    /// iPad: the toggle in the inspector's own bar, on every page of its stack.
+    /// The Mac puts it in the window toolbar's inspector section instead (`RegularMainView`).
+    @ViewBuilder func inspectorBarToggle() -> some View {
+        #if os(iOS)
+        toolbar { ToolbarItem(placement: .topBarTrailing) { InspectorToggle() } }
+        #else
+        self
+        #endif
     }
 }
 
