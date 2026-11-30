@@ -8,6 +8,10 @@ The core is written in Rust: the data model, the encrypted vault, a SQLite store
 sync logic, session state machines and the protocol clients. The SwiftUI app talks to
 the core through [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings.
 
+Vaults can stay on one device, sync through iCloud (Apple only), or live on a
+self-hosted [Halo server](#halo-server), which syncs them between the Apple and
+desktop apps and lets a team share vaults with end-to-end encryption.
+
 ## Connection types
 
 | Type | Crate | Notes |
@@ -32,7 +36,14 @@ crates/            Rust workspace (see Cargo.toml for the member list)
   framebuffer      Shared BGRA8 framebuffer between decoder and GPU
   h264             H.264 parsing and decoding (VideoToolbox on Apple platforms)
   bounded-queue    Nonblocking admission queue for duplex protocols
-  *-testserver     Test-only servers for each protocol (never shipped)
+  rdweb            RD Web Access feeds: RemoteApp and desktop lists, .rdp files
+  server           The Halo server (halo-server): API, web admin, backups, CLI
+  server-api       Wire types of the server's /api/v1, shared with the client
+  server-auth      Password hashes, TOTP, tokens, sign-in throttling
+  server-ldap      LDAP / Active Directory client for directory sign-in
+  sync-http        The apps' client for a Halo server and its sync loops
+  vault-log        Signed membership log of a shared vault
+  *-testserver     Test-only servers for each protocol and the Halo server (never shipped)
   ffi              UniFFI bindings (halo-ffi) and the uniffi-bindgen binary
   desktop          The Linux and Windows app (iced), linking halo-ffi directly
 app/               SwiftUI app for macOS, iOS and iPadOS
@@ -239,6 +250,53 @@ for s in 16 24 32 48 64 128 256 512; do
   magick $src -filter Lanczos -resize ${s}x$s -strip PNG32:packaging/linux/icons/halo-$s.png
 done
 magick $src -filter Lanczos -resize 64x64 -depth 8 RGBA:crates/desktop/assets/icon-64.rgba
+```
+
+## Halo server
+
+`halo-server` (`crates/server`) keeps server vaults in sync between devices and is
+what makes shared vaults possible. It stores only encrypted vaults: keys are made and
+kept on the devices, and an admin can't read a vault. It provides:
+
+- `/api/v1` for the apps (wire types in `server-api`; the apps' client is
+  `sync-http`, linked into `halo-ffi`) and a WebSocket hub that pushes changes.
+- A web admin at `<public_url>/admin`: users and invites, devices, vaults, session
+  settings, backups, the audit log and directory (LDAP / Active Directory) sign-in.
+  Every account signs in with a password and an authenticator (TOTP) code.
+- Shared vaults with roles and a signed membership log (`vault-log`), and optional
+  organisational recovery through Recovery admins and a break-glass code.
+- SQLite storage with migrations on start, nightly backups, and a hash-chained audit
+  log that is also written to stdout as JSON lines.
+
+It ships as a Docker image (`linux/amd64`), built from the [Dockerfile](Dockerfile)
+and pushed by CI's `docker` job to `ghcr.io/angel12/halo-server`.
+To run it, copy [docker-compose.example.yml](docker-compose.example.yml), start it,
+set `public_url` in `/data/config.toml`, and open the setup link from the log.
+[docs/server/README.md](docs/server/README.md) covers setup, configuration, backups and
+restores, the audit log, recovery and upgrades;
+[docs/server/nginx-proxy-manager.md](docs/server/nginx-proxy-manager.md) covers the
+reverse proxy.
+
+The binary's commands, all taking the data directory (`config.toml`, `halo.db`,
+`backups/`) from `--data`, else `$HALO_DATA`, else `/data`:
+
+```
+halo-server [--data <dir>] [serve | backup <path> | restore <backup> | reset-admin <username> | audit verify | healthcheck | version]
+```
+
+To try it locally without Docker (it listens on `0.0.0.0:8080` and logs a setup link):
+
+```bash
+cargo run -p halo-server -- --data /tmp/halo-server serve
+```
+
+For the app's server tests there is a seeded, test-only server on `127.0.0.1`:
+`test-halo-server` (`crates/server-testserver`, port 8787, codes on 8788), with
+users `ada`, `bea` and `cy` and a directory (LDAP) beside it. Its credentials are fixed
+and public; see the top of `crates/server-testserver/src/lib.rs`.
+
+```bash
+cargo run -p halo-server-testserver --bin test-halo-server
 ```
 
 ## Local test servers
