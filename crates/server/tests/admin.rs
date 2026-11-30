@@ -843,6 +843,29 @@ async fn reset_admin_links_reset_password_and_totp() {
     ));
 }
 
+/// A new reset link is how a leaked one is revoked: only the newest works.
+#[tokio::test]
+async fn a_new_reset_admin_link_revokes_the_earlier_one() {
+    let server = TestServer::start().await;
+    server.add_admin("root", "password-1").await;
+    let actor = halo_server::audit::AuditActor::system();
+    let first = admin::reset_admin_link(&server.state, &actor, "root")
+        .await
+        .unwrap();
+    let second = admin::reset_admin_link(&server.state, &actor, "root")
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin::check_setup_token(&server.state, token_of(&first.url)).await,
+        Err(AdminError::InvalidLink)
+    ));
+    assert!(
+        admin::check_setup_token(&server.state, token_of(&second.url))
+            .await
+            .is_ok()
+    );
+}
+
 #[tokio::test]
 async fn the_first_admins_enrolment_code_cannot_sign_in() {
     let server = TestServer::start().await;

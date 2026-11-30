@@ -67,8 +67,8 @@ pub use settings::{
     DIRECTORY_SYNC_RANGE_SECS,
 };
 pub use setup::{
-    create_setup_token, delete_first_admin_setup_tokens, find_setup_token, mark_setup_token_used,
-    SetupToken,
+    create_setup_token, delete_first_admin_setup_tokens, delete_setup_tokens_for, find_setup_token,
+    mark_setup_token_used, SetupToken,
 };
 pub use throttle::{clear_throttle, get_throttle, put_throttle};
 pub use users::{

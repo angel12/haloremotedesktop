@@ -1542,6 +1542,8 @@ pub fn reset_admin_link_blocking(
     }
     let token = new_token();
     let expires_at = now + RESET_LINK_TTL_SECS;
+    // Re-issuing is how a leaked link is revoked: only the newest works.
+    store::delete_setup_tokens_for(&tx, user.id)?;
     store::create_setup_token(&tx, &token.hash, Some(user.id), Some(expires_at))?;
     let event = AuditEvent::new(actor.clone(), audit::server::SERVER_RESET_ADMIN)
         .target_user(user.id, user.username.clone());
