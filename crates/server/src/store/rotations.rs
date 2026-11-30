@@ -178,7 +178,8 @@ pub fn stage_records(
 pub const MIN_STAGED_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Which of the `records` to be staged (those not marked `deleted`) are not a
-/// live, non-overlay record of the vault right now. Ascending, no repeats.
+/// live, non-overlay record of the vault right now at their `from_seq`.
+/// Ascending, no repeats.
 pub fn unstageable_ids(
     conn: &Connection,
     vault_id: Uuid,
@@ -186,11 +187,12 @@ pub fn unstageable_ids(
 ) -> Result<Vec<String>, StoreError> {
     let mut live = conn.prepare_cached(
         "SELECT 1 FROM records
-         WHERE vault_id = ?1 AND id = ?2 AND deleted = 0 AND rtype <> ?3",
+         WHERE vault_id = ?1 AND id = ?2 AND deleted = 0 AND rtype <> ?3 AND seq = ?4",
     )?;
     let mut unknown = std::collections::BTreeSet::new();
     for record in records.iter().filter(|r| !r.deleted) {
-        if !live.exists(params![vault_id, record.id, RTYPE_OVERLAY])? {
+        let at = params![vault_id, record.id, RTYPE_OVERLAY, seq_in(record.from_seq)];
+        if !live.exists(at)? {
             unknown.insert(record.id.clone());
         }
     }
@@ -670,6 +672,33 @@ mod tests {
             unstageable_ids(&conn, other, &[staged("live", 1, 1)]).unwrap(),
             vec!["live".to_string()]
         );
+    }
+
+    /// A staged copy must be made from the record's current `seq`: one from
+    /// an older or a future `seq` is refused, or a later edit reaching that
+    /// `seq` would let a stale envelope commit.
+    #[test]
+    fn a_staged_copy_must_be_made_from_the_current_seq() {
+        let (conn, vault, ada) = setup();
+        let manager = Caller::manager(ada);
+        apply_push(&conn, vault, &manager, &[rec("x", "host", 0, 1)], 1).unwrap();
+        let seq = changes(&conn, vault, &manager, 0, 100)
+            .unwrap()
+            .records
+            .into_iter()
+            .find(|r| r.id == "x")
+            .unwrap()
+            .seq;
+        assert!(unstageable_ids(&conn, vault, &[staged("x", seq, 1)])
+            .unwrap()
+            .is_empty());
+        for from_seq in [seq - 1, seq + 1] {
+            assert_eq!(
+                unstageable_ids(&conn, vault, &[staged("x", from_seq, 1)]).unwrap(),
+                vec!["x".to_string()],
+                "from_seq {from_seq}"
+            );
+        }
     }
 
     #[test]

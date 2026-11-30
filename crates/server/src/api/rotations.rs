@@ -205,8 +205,8 @@ pub async fn start(
 /// copies of the same ids. A record with `deleted` unstages its id.
 ///
 /// Every staged id must be a live, non-overlay record of the vault right now,
-/// or the request is refused whole with 409 `changed_since_stage` and the
-/// offending `ids`. The envelopes staged so far (counting each id once) may
+/// with `from_seq` its current `seq`, or the request is refused whole with
+/// 409 `changed_since_stage` and the offending `ids`. The envelopes staged so far (counting each id once) may
 /// not pass [`store::staging_cap`], the larger of
 /// [`store::MIN_STAGED_BYTES`] (256 MiB, smaller in some tests) and twice the vault's live
 /// envelope bytes: past it the request is refused whole with 413
@@ -250,7 +250,7 @@ pub async fn stage(
                     ids: Some(unknown),
                     ..ApiError::new(
                         ErrorCode::ChangedSinceStage,
-                        "these are not live records of the vault",
+                        "these are not live records of the vault at the seq they were made from",
                     )
                 }));
             }
