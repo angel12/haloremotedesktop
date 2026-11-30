@@ -558,6 +558,21 @@ impl std::fmt::Debug for Db {
     }
 }
 
+/// A connection out of the pool, handed back when dropped, so a panic in
+/// [`Db::run_blocking`]'s `f` still frees its slot.
+struct CheckedOut<'a> {
+    db: &'a Db,
+    conn: Option<Connection>,
+}
+
+impl Drop for CheckedOut<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.db.give_back(conn);
+        }
+    }
+}
+
 impl Db {
     /// Opens (creating if needed) the database and runs migrations.
     pub fn open(path: &Path) -> Result<Db, StoreError> {
@@ -645,10 +660,12 @@ impl Db {
     where
         E: From<StoreError>,
     {
-        let mut conn = self.take()?;
-        let result = f(&mut conn);
-        self.give_back(conn);
-        result
+        let mut checked_out = CheckedOut {
+            db: self,
+            conn: Some(self.take()?),
+        };
+        let conn = checked_out.conn.as_mut().expect("set just above");
+        f(conn)
     }
 
     /// Runs `f` with a pooled connection on tokio's blocking pool. Callers
@@ -696,6 +713,20 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "{name}");
         }
+    }
+
+    /// A panic inside `f` still hands the connection back: losing a slot
+    /// per panic would leave every later caller waiting once all are gone.
+    #[test]
+    fn a_panic_returns_its_connection_to_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("halo.db")).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db.run_blocking(|_| -> Result<(), StoreError> { panic!("boom") })
+        }));
+        assert!(panicked.is_err());
+        let pool = db.pool();
+        assert_eq!((pool.open, pool.idle.len()), (1, 1));
     }
 
     #[test]
