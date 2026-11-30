@@ -516,11 +516,16 @@ fn append_entry(
         .ok_or_else(no_vault)?;
     let caller = match appender {
         Appender::Member(caller) | Appender::Reseal(caller) => {
-            if store::grant_for(tx, vault_id, caller)?.is_none() {
-                return Err(no_vault());
-            }
+            let grant = store::grant_for(tx, vault_id, caller)?.ok_or_else(no_vault)?;
             if entry.signer() != caller {
                 return Err(forbidden("entries must be signed by you"));
+            }
+            // The enforced role, not the log's: directory rules narrow a
+            // Manager in `grants` only, and the log would still let them
+            // sign their old role back.
+            let leaving = matches!(entry.body(), EntryBody::Remove { user } if *user == caller);
+            if !leaving && grant.role != api::Role::Manager {
+                return Err(forbidden("only a manager can change the members"));
             }
             Some(caller)
         }
