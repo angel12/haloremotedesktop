@@ -355,6 +355,23 @@ async fn sessions_end_after_twelve_hours_however_busy() {
     assert!(!is_signed_in(&mut browser).await);
 }
 
+/// Built-in TLS serves HTTPS whatever `public_url` says, so its cookies are
+/// `Secure` and `__Host-` even with the default localhost `public_url`.
+#[tokio::test]
+async fn cookies_are_secure_with_built_in_tls_on_a_localhost_public_url() {
+    let server =
+        TestServer::start_with_config("tls_cert = \"/data/cert.pem\"\ntls_key = \"/data/key.pem\"")
+            .await;
+    let mut browser = Browser::new(&server);
+    let page = browser.get("/admin/signin").await;
+    let form_cookie = page.set_cookies().into_iter().next().unwrap();
+    assert!(
+        form_cookie.starts_with("__Host-halo_form="),
+        "{form_cookie}"
+    );
+    assert!(form_cookie.ends_with("; Secure"), "{form_cookie}");
+}
+
 #[tokio::test]
 async fn cookies_are_secure_unless_public_url_is_http_localhost() {
     let server = TestServer::start_with_config("public_url = \"https://halo.example.com\"").await;

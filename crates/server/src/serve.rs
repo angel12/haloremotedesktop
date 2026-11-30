@@ -151,6 +151,14 @@ pub async fn run(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
     state.reload_directory().await?;
+    if !state.secure_cookies() {
+        tracing::warn!(
+            "Admin cookies are sent without Secure or the __Host- prefix because \
+             public_url ({}) is plain-HTTP localhost; set public_url to the \
+             address browsers use",
+            state.public_url()
+        );
+    }
     if let Some(link) = admin::ensure_setup_link(&state).await? {
         tracing::warn!("No admin yet. Create one at {}", link.url);
     }

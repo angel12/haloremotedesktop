@@ -367,4 +367,12 @@ impl AppState {
     pub fn public_url(&self) -> &str {
         &self.inner.config.public_url
     }
+
+    /// Whether the admin cookies get `Secure` and the `__Host-` prefix: when
+    /// the server serves TLS itself, or `public_url` isn't plain-HTTP
+    /// localhost ([`crate::web::session::secure_cookies`]).
+    pub fn secure_cookies(&self) -> bool {
+        self.inner.config.tls_cert.is_some()
+            || crate::web::session::secure_cookies(self.public_url())
+    }
 }
