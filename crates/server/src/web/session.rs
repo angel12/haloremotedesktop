@@ -11,8 +11,9 @@
 //!
 //! Cookies are `Path=/; HttpOnly; SameSite=Strict; Secure`, named with the
 //! `__Host-` prefix (so no other host or path can set them). `Secure` and
-//! the prefix are left off only when `public_url` is `http://localhost…`,
-//! for development; [`cookie_name`] gives the name in use.
+//! the prefix are left off only when `public_url` is `http://localhost…`
+//! and the server isn't serving TLS itself, for development (the server
+//! warns at startup); [`cookie_name`] gives the name in use.
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Request};
@@ -41,10 +42,10 @@ pub const FORM_COOKIE: &str = "halo_form";
 pub const HOST_PREFIX: &str = "__Host-";
 
 /// The cookie name in use for `base` ([`ADMIN_COOKIE`] or [`FORM_COOKIE`]):
-/// `__Host-<base>` when cookies are `Secure`, plain `<base>` on
-/// `http://localhost`.
-pub fn cookie_name(public_url: &str, base: &str) -> String {
-    if secure_cookies(public_url) {
+/// `__Host-<base>` when cookies are `secure` ([`AppState::secure_cookies`]),
+/// plain `<base>` otherwise.
+pub fn cookie_name(secure: bool, base: &str) -> String {
+    if secure {
         format!("{HOST_PREFIX}{base}")
     } else {
         base.to_string()
@@ -67,8 +68,9 @@ pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.trim())
 }
 
-/// Whether cookies get `Secure`: always, unless `public_url` is a plain-HTTP
-/// localhost address.
+/// Whether `public_url` calls for `Secure` cookies: always, unless it is a
+/// plain-HTTP localhost address. Built-in TLS overrides it
+/// ([`AppState::secure_cookies`]).
 pub fn secure_cookies(public_url: &str) -> bool {
     let Some(rest) = public_url.strip_prefix("http://localhost") else {
         return true;
@@ -78,9 +80,10 @@ pub fn secure_cookies(public_url: &str) -> bool {
 
 /// A `Set-Cookie` value. `max_age` `Some(0)` deletes the cookie.
 fn set_cookie(state: &AppState, base: &str, value: &str, max_age: Option<i64>) -> HeaderValue {
-    let name = cookie_name(state.public_url(), base);
+    let secure = state.secure_cookies();
+    let name = cookie_name(secure, base);
     let mut text = format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict");
-    if secure_cookies(state.public_url()) {
+    if secure {
         text.push_str("; Secure");
     }
     if let Some(secs) = max_age {
@@ -153,7 +156,7 @@ pub async fn end_presented_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(), StoreError> {
-    let name = cookie_name(state.public_url(), ADMIN_COOKIE);
+    let name = cookie_name(state.secure_cookies(), ADMIN_COOKIE);
     if let Some(token) = cookie(headers, &name) {
         let hash = hash_token(token);
         state
@@ -181,7 +184,7 @@ pub fn clear_session_cookie(state: &AppState) -> HeaderValue {
 /// The double-submit token for a public form: the request's [`FORM_COOKIE`]
 /// if it has one, else a new one with the `Set-Cookie` value to send.
 pub fn form_token(state: &AppState, headers: &HeaderMap) -> (String, Option<HeaderValue>) {
-    let name = cookie_name(state.public_url(), FORM_COOKIE);
+    let name = cookie_name(state.secure_cookies(), FORM_COOKIE);
     match cookie(headers, &name).filter(|v| is_token(v)) {
         Some(token) => (token.to_string(), None),
         None => {
@@ -295,7 +298,7 @@ impl FromRequestParts<AppState> for AdminAuth {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
-        let name = cookie_name(state.public_url(), ADMIN_COOKIE);
+        let name = cookie_name(state.secure_cookies(), ADMIN_COOKIE);
         let Some(token) = cookie(&parts.headers, &name) else {
             return Err(to_sign_in(state, false));
         };
@@ -393,7 +396,7 @@ impl<T: DeserializeOwned> FromRequest<AppState> for PublicPost<T> {
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &AppState) -> Result<Self, Response> {
-        let name = cookie_name(state.public_url(), FORM_COOKIE);
+        let name = cookie_name(state.secure_cookies(), FORM_COOKIE);
         let expected = cookie(req.headers(), &name).unwrap_or_default().to_string();
         let (csrf, form) = read_form(req, state).await?;
         if !is_token(&expected) || !same_secret(&csrf, &expected) {
@@ -426,18 +429,9 @@ mod tests {
 
     #[test]
     fn host_prefix_only_with_secure() {
-        assert_eq!(
-            cookie_name("https://halo.example.com", ADMIN_COOKIE),
-            "__Host-halo_admin"
-        );
-        assert_eq!(
-            cookie_name("https://halo.example.com", FORM_COOKIE),
-            "__Host-halo_form"
-        );
-        assert_eq!(
-            cookie_name("http://localhost:8080", ADMIN_COOKIE),
-            "halo_admin"
-        );
+        assert_eq!(cookie_name(true, ADMIN_COOKIE), "__Host-halo_admin");
+        assert_eq!(cookie_name(true, FORM_COOKIE), "__Host-halo_form");
+        assert_eq!(cookie_name(false, ADMIN_COOKIE), "halo_admin");
     }
 
     #[test]

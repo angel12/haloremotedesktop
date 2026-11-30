@@ -29,6 +29,11 @@ pub fn create_setup_token(
     Ok(())
 }
 
+/// Removes every reset token for `user_id` (a new link replaces them).
+pub fn delete_setup_tokens_for(conn: &Connection, user_id: Uuid) -> Result<usize, StoreError> {
+    Ok(conn.execute("DELETE FROM setup_tokens WHERE user_id = ?1", [user_id])?)
+}
+
 /// Removes every first-admin token (a new one replaces them; or an admin now exists).
 pub fn delete_first_admin_setup_tokens(conn: &Connection) -> Result<usize, StoreError> {
     Ok(conn.execute("DELETE FROM setup_tokens WHERE user_id IS NULL", [])?)

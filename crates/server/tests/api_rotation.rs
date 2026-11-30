@@ -869,7 +869,16 @@ async fn staging_obeys_the_push_limits() {
         )
         .await;
     assert!(pushed.iter().all(ok), "{pushed:?}");
-    let exactly = (0..200).map(|i| staged(format!("r{i}"), "host")).collect();
+    let exactly = pushed
+        .iter()
+        .map(|result| match result {
+            PushResult::Ok { id, seq } => StagedRecord {
+                from_seq: *seq,
+                ..staged(id.clone(), "host")
+            },
+            other => panic!("{other:?}"),
+        })
+        .collect();
     assert_eq!(
         w.stage_records(&w.ada, rotation, exactly).await.status(),
         204

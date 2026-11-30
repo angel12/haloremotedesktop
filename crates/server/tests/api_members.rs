@@ -530,6 +530,35 @@ async fn only_the_signer_who_is_a_manager_may_append() {
     assert_eq!(ada.log(vault).await.len(), 2);
 }
 
+/// A Manager whom the directory rules narrowed (their grant says Editor,
+/// the signed log still says Manager) can't sign member changes, so they
+/// can't regrant themselves; they may still leave.
+#[tokio::test]
+async fn a_manager_narrowed_by_the_rules_cannot_change_the_members() {
+    let (server, ada, bob, vault) = setup().await;
+    add(&ada, vault, &bob, Role::Manager, Scope::All).await;
+    let bob_id = bob.id();
+    server
+        .state
+        .db()
+        .run_blocking(move |conn| {
+            store::set_grant_role(conn, vault, bob_id, halo_server_api::Role::Editor)
+        })
+        .unwrap();
+
+    let regrant = Account::change_body(vault, bob.id(), Role::Manager, Scope::All);
+    let entry = bob.entry_by(&bob, vault, regrant).await;
+    let resp = bob.post_log(vault, &entry, None).await;
+    expect_error(resp, 403, ErrorCode::Forbidden).await;
+    assert_eq!(
+        grant_of(&bob, vault).await.role,
+        halo_server_api::Role::Editor
+    );
+
+    bob.append_ok(vault, EntryBody::Remove { user: bob.id() }, None)
+        .await;
+}
+
 #[tokio::test]
 async fn an_added_member_whose_keys_differ_from_the_servers_is_refused() {
     let (_server, ada, bob, vault) = setup().await;

@@ -823,6 +823,21 @@ pub fn can_add_directory_users(state: &AppState) -> bool {
         .is_some_and(|d| d.settings().provisioning == Provisioning::AdminAdded)
 }
 
+/// `text` with every occurrence of `secret` replaced by `***` (unchanged
+/// when `secret` is empty): directory errors may echo the bind credentials.
+pub(crate) fn scrub_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "***")
+    }
+}
+
+/// A directory failure for the admin's flash, without `bind_password`.
+fn directory_error(bind_password: &str, err: impl fmt::Display) -> AdminError {
+    AdminError::Directory(scrub_secret(&err.to_string(), bind_password))
+}
+
 fn directory_for_adding(state: &AppState) -> Result<halo_server_ldap::Directory, AdminError> {
     let directory = state
         .directory()
@@ -846,7 +861,7 @@ pub async fn search_directory_users(
     let found = directory
         .search_users(&prefix, DIRECTORY_SEARCH_LIMIT)
         .await
-        .map_err(|err| AdminError::Directory(err.to_string()))?;
+        .map_err(|err| directory_error(&directory.settings().bind_password, err))?;
     db(state, move |conn| {
         let linked: HashSet<String> = store::directory_users(conn)?
             .into_iter()
@@ -886,7 +901,7 @@ pub async fn add_directory_user(
     let found = directory
         .find_by_username(username)
         .await
-        .map_err(|err| AdminError::Directory(err.to_string()))?
+        .map_err(|err| directory_error(&directory.settings().bind_password, err))?
         .ok_or_else(|| AdminError::Directory("no such user in the directory".into()))?;
     if !crate::directory_check::in_required_group(&found, directory.settings()) {
         return Err(AdminError::Directory(
@@ -1542,6 +1557,8 @@ pub fn reset_admin_link_blocking(
     }
     let token = new_token();
     let expires_at = now + RESET_LINK_TTL_SECS;
+    // Re-issuing is how a leaked link is revoked: only the newest works.
+    store::delete_setup_tokens_for(&tx, user.id)?;
     store::create_setup_token(&tx, &token.hash, Some(user.id), Some(expires_at))?;
     let event = AuditEvent::new(actor.clone(), audit::server::SERVER_RESET_ADMIN)
         .target_user(user.id, user.username.clone());
@@ -1773,4 +1790,19 @@ pub async fn last_backup(state: &AppState) -> Result<Option<BackupInfo>, AdminEr
         .await
         .map_err(|e| AdminError::Backup(e.to_string()))?
         .map_err(|e| AdminError::Backup(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_errors_never_show_the_bind_password() {
+        let err = directory_error("hunter2", "bind as cn=halo with hunter2 failed");
+        assert!(
+            matches!(&err, AdminError::Directory(text) if text == "bind as cn=halo with *** failed"),
+            "{err:?}"
+        );
+        assert_eq!(scrub_secret("no secret here", ""), "no secret here");
+    }
 }
