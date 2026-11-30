@@ -68,6 +68,11 @@ final class MetalSessionView: MTKView {
     var onKeyTap: ((UInt32) -> Void)?
     /// ⌘V on a hardware keyboard.
     var onPaste: (() -> Void)?
+    /// How many pixels at the bottom of the view the keyboard covers (0 when
+    /// it's gone), and the screen's points-to-pixels scale.
+    var onKeyboardCover: ((CGFloat, CGFloat) -> Void)?
+    /// The keyboard's last frame on screen, kept for layout changes while it's up.
+    private var keyboardFrame: CGRect?
     /// The extra keys row, shown above the software keyboard.
     var keysBar: UIView?
     private var lastMove: TimeInterval = 0
@@ -114,6 +119,16 @@ final class MetalSessionView: MTKView {
                 }
             })
         }
+        // The keyboard and its keys row cover the bottom of the screen.
+        keyboardObservers.append(center.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification,
+                                                    object: nil, queue: .main) { [weak self] note in
+            let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+            MainActor.assumeIsolated { self?.keyboardMoved(to: frame) }
+        })
+        keyboardObservers.append(center.addObserver(forName: UIResponder.keyboardWillHideNotification,
+                                                    object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.keyboardMoved(to: nil) }
+        })
         // Switching apps takes the keyboard away: keys still held are let go.
         for (name, focused) in [(UIApplication.willResignActiveNotification, false),
                                 (UIApplication.didBecomeActiveNotification, true)] {
@@ -325,6 +340,33 @@ final class MetalSessionView: MTKView {
         super.didMoveToWindow()
         updateDisplayLink()
         takeHardwareKeyboard()
+        reportKeyboardCover()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        reportKeyboardCover()
+    }
+
+    private func keyboardMoved(to frame: CGRect?) {
+        keyboardFrame = frame
+        reportKeyboardCover()
+    }
+
+    /// How much of the view the keyboard covers, from the bottom up. A
+    /// floating iPad keyboard (narrower than the view) or one that's gone
+    /// covers nothing: the floating one can be moved out of the way.
+    private func reportKeyboardCover() {
+        var covered: CGFloat = 0
+        if let keyboardFrame, let window, !keyboardFrame.isEmpty {
+            let local = convert(keyboardFrame, from: window.screen.coordinateSpace)
+            let overlap = bounds.intersection(local)
+            if !overlap.isNull, overlap.height > 0, local.width >= bounds.width - 1 {
+                covered = max(bounds.maxY - overlap.minY, 0)
+            }
+        }
+        let scale = self.scale
+        onKeyboardCover?((covered * scale).rounded(), scale)
     }
 
     /// With a hardware keyboard attached, takes the keyboard when the tab

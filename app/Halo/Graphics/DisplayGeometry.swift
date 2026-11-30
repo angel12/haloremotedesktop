@@ -25,6 +25,9 @@ struct PixelPoint: Equatable {
 /// Where the remote desktop sits in its view, all in pixels. Smart sizing
 /// fits the whole desktop (letterboxed); actual size shows it 1:1. Pinch zoom
 /// multiplies either, and `pan` moves a desktop larger than the view.
+/// On iOS the software keyboard (and its keys row) covers the bottom of the
+/// view: the desktop then sits in the part still showing, `visible`, at the
+/// same scale, so the remote isn't resized each time the keyboard comes up.
 struct DisplayGeometry: Equatable {
     /// The remote desktop (framebuffer) size.
     var desktop: CGSize
@@ -36,6 +39,10 @@ struct DisplayGeometry: Equatable {
     /// How far the desktop is moved from centred; kept so no gap shows at an
     /// edge of a desktop larger than the view.
     private(set) var pan: CGPoint = .zero
+    /// How many pixels at the bottom of the view something covers (the keyboard).
+    var coveredBottom: CGFloat = 0 {
+        didSet { settle() }
+    }
 
     static let maxZoom: CGFloat = 8
 
@@ -52,21 +59,30 @@ struct DisplayGeometry: Equatable {
         return base * zoom
     }
 
+    /// The part of the view that shows: all of it, less what the keyboard covers.
+    var visible: CGSize {
+        CGSize(width: view.width, height: max(view.height - min(max(coveredBottom, 0), view.height), 0))
+    }
+
     /// The desktop's rectangle in the view. At 1:1 it sits on whole pixels:
     /// half a pixel off, the renderer's nearest sampler drops and doubles
     /// columns (issue 17).
     var frame: CGRect {
         let size = CGSize(width: desktop.width * scale, height: desktop.height * scale)
         let p = clamped(pan, for: size)
-        var origin = CGPoint(x: (view.width - size.width) / 2 + p.x, y: (view.height - size.height) / 2 + p.y)
+        let shown = visible
+        var origin = CGPoint(x: (shown.width - size.width) / 2 + p.x, y: (shown.height - size.height) / 2 + p.y)
         if scale == 1 {
             origin = CGPoint(x: origin.x.rounded(.down), y: origin.y.rounded(.down))
         }
         return CGRect(origin: origin, size: size)
     }
 
-    /// Whether the desktop is bigger than the view, so panning means something.
-    var canPan: Bool { frame.width > view.width || frame.height > view.height }
+    /// Whether the desktop is bigger than the part of the view that shows, so panning means something.
+    var canPan: Bool {
+        let shown = visible
+        return frame.width > shown.width || frame.height > shown.height
+    }
 
     /// The desktop pixel under a view point, clamped to the desktop.
     func desktopPoint(at point: CGPoint) -> PixelPoint {
@@ -100,7 +116,8 @@ struct DisplayGeometry: Equatable {
         zoom = newZoom
         let size = CGSize(width: desktop.width * scale, height: desktop.height * scale)
         // Put the anchor's desktop point back under the anchor.
-        let centred = CGPoint(x: (view.width - size.width) / 2, y: (view.height - size.height) / 2)
+        let shown = visible
+        let centred = CGPoint(x: (shown.width - size.width) / 2, y: (shown.height - size.height) / 2)
         pan = clamped(CGPoint(x: anchor.x - u * size.width - centred.x,
                               y: anchor.y - v * size.height - centred.y), for: size)
     }
@@ -117,8 +134,9 @@ struct DisplayGeometry: Equatable {
     }
 
     private func clamped(_ p: CGPoint, for size: CGSize) -> CGPoint {
-        let limitX = max((size.width - view.width) / 2, 0)
-        let limitY = max((size.height - view.height) / 2, 0)
+        let shown = visible
+        let limitX = max((size.width - shown.width) / 2, 0)
+        let limitY = max((size.height - shown.height) / 2, 0)
         return CGPoint(x: min(max(p.x, -limitX), limitX), y: min(max(p.y, -limitY), limitY))
     }
 }

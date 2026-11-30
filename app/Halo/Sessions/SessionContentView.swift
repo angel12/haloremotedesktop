@@ -14,6 +14,11 @@ struct SessionContentView: View {
                 TerminalHostView(terminal: terminal, focused: tab.phase == .connected && tab.prompt == nil)
             } else if let graphics = tab.graphics {
                 GraphicalHostView(controller: graphics, focused: tab.phase == .connected && tab.prompt == nil)
+                    #if os(iOS)
+                    // The view keeps its size under the keyboard (resizing it would resize
+                    // the remote desktop); the desktop moves up within it instead.
+                    .ignoresSafeArea(.keyboard)
+                    #endif
                 if !graphics.canDraw {
                     Text("This device can't draw remote screens (no Metal).")
                         .foregroundStyle(.secondary)

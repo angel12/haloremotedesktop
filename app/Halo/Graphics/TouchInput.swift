@@ -67,14 +67,16 @@ struct ScrollGlide {
 
 extension DisplayGeometry {
     /// Pans a zoomed or actual-size desktop so a view point stays at least
-    /// `margin` pixels inside the view (the trackpad cursor pushing an edge).
+    /// `margin` pixels inside the part of the view that shows (the trackpad
+    /// cursor pushing an edge, or the keyboard coming up over the pointer).
     mutating func reveal(_ point: CGPoint, margin: CGFloat) {
+        let shown = visible
         func push(_ v: CGFloat, _ size: CGFloat) -> CGFloat {
             let m = min(margin, size / 2)
             if v < m { return m - v }
             if v > size - m { return size - m - v }
             return 0
         }
-        panBy(dx: push(point.x, view.width), dy: push(point.y, view.height))
+        panBy(dx: push(point.x, shown.width), dy: push(point.y, shown.height))
     }
 }
