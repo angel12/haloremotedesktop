@@ -388,7 +388,11 @@ pub(crate) const AUDIT_SINCE: u32 = 7;
 pub(crate) const RESTORED_MARKER: &str = "restored_from";
 
 /// Opens a connection with the server's pragmas (WAL, foreign keys, busy wait).
+/// A database it creates is owner-only (0600) on Unix, as backups are; SQLite
+/// gives the `-wal` and `-shm` files the database file's mode.
 pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
+    #[cfg(unix)]
+    create_private_if_missing(path)?;
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -400,6 +404,21 @@ pub fn open_connection(path: &Path) -> Result<Connection, StoreError> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
+}
+
+/// Creates an empty owner-only file at `path` unless something is there.
+#[cfg(unix)]
+fn create_private_if_missing(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => Err(err),
+        _ => Ok(()),
+    }
 }
 
 /// Opens the database for `halo-server audit verify` without writing:
@@ -659,6 +678,25 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `halo.db` holds password hashes and TOTP secrets, like the backups:
+    /// a fresh database and SQLite's sidecars are owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_and_its_sidecars_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo.db");
+        let db = Db::open(&path).unwrap();
+        let _hold = db.take().unwrap();
+        for name in ["halo.db", "halo.db-wal", "halo.db-shm"] {
+            let mode = std::fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+    }
 
     #[test]
     fn migrations_create_every_table_once() {
