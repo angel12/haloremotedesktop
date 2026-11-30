@@ -78,6 +78,35 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(g.frame, CGRect(x: 50, y: 100, width: 400, height: 300), "centred again")
     }
 
+    func testTheKeyboardMovesAFittedDesktopUpWithoutShrinkingIt() {
+        // iPhone portrait: a wide desktop letterboxed in a tall view.
+        var g = DisplayGeometry(desktop: CGSize(width: 1000, height: 500), view: CGSize(width: 500, height: 1000))
+        XCTAssertEqual(g.frame, CGRect(x: 0, y: 375, width: 500, height: 250))
+        g.coveredBottom = 600
+        XCTAssertEqual(g.scale, 0.5, "the same size")
+        XCTAssertEqual(g.frame, CGRect(x: 0, y: 75, width: 500, height: 250), "centred in the 400 px still showing")
+        XCTAssertFalse(g.canPan)
+        g.coveredBottom = 0
+        XCTAssertEqual(g.frame, CGRect(x: 0, y: 375, width: 500, height: 250), "back when the keyboard goes")
+    }
+
+    func testUnderTheKeyboardADesktopPansToItsBottomEdge() {
+        // iPad: the desktop fills the view; the keyboard covers 400 of its 800 px.
+        var g = DisplayGeometry(desktop: CGSize(width: 1200, height: 800), view: CGSize(width: 1200, height: 800))
+        g.coveredBottom = 400
+        XCTAssertEqual(g.frame.size, CGSize(width: 1200, height: 800))
+        XCTAssertTrue(g.canPan, "the part under the keyboard can be brought up")
+        g.panBy(dx: 0, dy: -10_000)
+        XCTAssertEqual(g.frame.maxY, 400, "the desktop's bottom stops at the keyboard's top")
+        g.panBy(dx: 0, dy: 10_000)
+        XCTAssertEqual(g.frame.minY, 0)
+        // A point under the keyboard is brought into view.
+        g.reveal(g.viewPoint(x: 600, y: 700), margin: 40)
+        XCTAssertEqual(g.viewPoint(x: 600, y: 700).y, 360)
+        g.coveredBottom = 0
+        XCTAssertEqual(g.frame, CGRect(x: 0, y: 0, width: 1200, height: 800), "settles when the keyboard goes")
+    }
+
     func testPointerMovesAreLimitedTo120ASecond() {
         var t = PointerThrottle()
         XCTAssertEqual(t.move(to: PixelPoint(x: 1, y: 1), at: 0), PixelPoint(x: 1, y: 1), "the first move goes at once")

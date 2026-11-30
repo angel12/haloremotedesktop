@@ -276,6 +276,23 @@ final class GraphicalControllerTests: XCTestCase {
         XCTAssertNotEqual(c.geometry.frame, before)
     }
 
+    func testTheKeyboardBringsThePointerAboveItWithoutResizingTheRemote() async {
+        let c = controller()
+        c.attach(TestFramebuffer(width: 4, height: 4))
+        c.viewResized(pixels: CGSize(width: 1200, height: 800))
+        c.desktopResized(width: 1200, height: 800)
+        requests = []
+        c.pointerMoved(to: CGPoint(x: 600, y: 700), at: 1)
+        c.keyboardCovers(pixels: 400, pointScale: 2)
+        let y = c.geometry.viewPoint(x: 600, y: 700).y
+        XCTAssertLessThanOrEqual(y, 400 - GraphicalController.edgeMargin * 2, "the pointer shows above the keyboard")
+        XCTAssertEqual(c.geometry.scale, 1)
+        await settle()
+        XCTAssertTrue(requests.isEmpty, "the remote desktop keeps its size")
+        c.keyboardCovers(pixels: 0, pointScale: 2)
+        XCTAssertEqual(c.geometry.frame, CGRect(x: 0, y: 0, width: 1200, height: 800))
+    }
+
     // MARK: Keyboard
 
     private func connected(_ settings: GraphicalSettings = .standard) -> (GraphicalController, FakePasteboard) {

@@ -178,6 +178,9 @@ final class GraphicalController {
         view.onText = { [weak self] text in self?.type(text) }
         view.onKeyTap = { [weak self] usage in self?.tapKey(usage) }
         view.onPaste = { [weak self] in self?.pasteFromKeyboard() }
+        view.onKeyboardCover = { [weak self] pixels, pointScale in
+            self?.keyboardCovers(pixels: pixels, pointScale: pointScale)
+        }
         let bar = GraphicalKeysBar(controller: self)
         view.keysBar = bar
         onStickyChanged = { [weak bar] in bar?.rebuild() }
@@ -447,6 +450,20 @@ final class GraphicalController {
 
     func resetZoom() {
         geometry.resetZoom()
+        needsDraw = true
+    }
+
+    /// The software keyboard (or the keys row over a hardware one) covers the
+    /// bottom `pixels` of the view, or nothing. The desktop moves up into the
+    /// part still showing and pans to keep the pointer there, where typing
+    /// usually goes; a desktop taller than that part can be panned.
+    func keyboardCovers(pixels: CGFloat, pointScale: CGFloat) {
+        guard pixels != geometry.coveredBottom else { return }
+        geometry.coveredBottom = pixels
+        if pixels > 0, let pointer {
+            geometry.reveal(geometry.viewPoint(x: CGFloat(pointer.x), y: CGFloat(pointer.y)),
+                            margin: Self.edgeMargin * pointScale)
+        }
         needsDraw = true
     }
 
