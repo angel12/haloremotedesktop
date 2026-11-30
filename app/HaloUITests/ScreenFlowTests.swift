@@ -74,11 +74,25 @@ final class ScreenFlowTests: XCTestCase {
         addScreenSharingComputer("mac", in: app)
         connectScreenFirstTime("mac", save: false, in: app)
         let screen = app.descendants(matching: .any)["graphicalSession"]
+        /// A point in the part of the screen that shows. The view reaches under the
+        /// software keyboard (the Simulator may show it on connecting), and the
+        /// floating toolbar sits just above the keyboard, so `y` is a fraction of
+        /// the height above both.
+        func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
+            let frame = screen.frame
+            var bottom = frame.maxY
+            let keyboard = app.keyboards.firstMatch
+            if keyboard.exists { bottom = min(bottom, keyboard.frame.minY) }
+            let bar = app.descendants(matching: .any)["sessionToolbar"].firstMatch
+            if bar.exists, bar.frame.minY > frame.minY, bar.frame.minY < bottom { bottom = bar.frame.minY }
+            return screen.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: frame.width * x, dy: (bottom - frame.minY) * y))
+        }
         /// Taps the screen and returns where the remote saw the click.
         func click(at x: CGFloat, _ y: CGFloat) -> String? {
             let clicks = { TestServer.vncLog().filter { $0.hasPrefix("ptr 1 ") } }
             let before = clicks().count
-            screen.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)).tap()
+            point(x, y).tap()
             XCTAssertTrue(TestServer.waitForVncLog { $0.filter { $0.hasPrefix("ptr 1 ") }.count > before })
             return clicks().last
         }
@@ -91,7 +105,7 @@ final class ScreenFlowTests: XCTestCase {
         // A double tap is still a double click: the second tap doesn't become a drag.
         let presses = { TestServer.vncLog().filter { $0.hasPrefix("ptr 1 ") }.count }
         let beforeDouble = presses()
-        screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleTap()
+        point(0.5, 0.5).doubleTap()
         XCTAssertTrue(TestServer.waitForVncLog { $0.filter { $0.hasPrefix("ptr 1 ") }.count >= beforeDouble + 2 },
                       "\(TestServer.vncLog().suffix(8))")
 
