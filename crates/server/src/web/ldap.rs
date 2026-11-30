@@ -245,13 +245,7 @@ pub(crate) struct ReportView {
 impl ReportView {
     /// `secret` (the bind password) is scrubbed from every detail text.
     pub(crate) fn new(report: &TestReport, secret: &str) -> ReportView {
-        let scrub = |text: &str| {
-            if secret.is_empty() {
-                text.to_string()
-            } else {
-                text.replace(secret, "***")
-            }
-        };
+        let scrub = |text: &str| crate::admin::scrub_secret(text, secret);
         ReportView {
             passed: report.passed(),
             steps: report
