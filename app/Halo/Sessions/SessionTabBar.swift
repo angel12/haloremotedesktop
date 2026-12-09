@@ -39,8 +39,13 @@ struct TabActions: View {
 }
 
 /// Mac and regular-width iPad: closable, reorderable document tabs, in the top bar.
+/// As wide as its tabs, up to `maxWidth`, then it scrolls. A toolbar item is as wide
+/// as its frame, so a wider one would push the bar's buttons into its » overflow.
 struct SessionTabBar: View {
     @Environment(SessionStore.self) private var sessions
+    let maxWidth: CGFloat
+    /// The tabs' own width.
+    @State private var tabsWidth: CGFloat = 0
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -50,7 +55,9 @@ struct SessionTabBar: View {
                 }
             }
             .padding(.horizontal, 2)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { tabsWidth = $0 }
         }
+        .frame(width: max(min(tabsWidth, maxWidth), 0))
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .accessibilityIdentifier("tabBar")
     }

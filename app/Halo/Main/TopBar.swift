@@ -14,22 +14,34 @@ struct TopBar: ToolbarContent {
     private let tabsPlacement = ToolbarItemPlacement.navigation
     #endif
 
+    /// Room for each of Paste to Remote and Type Clipboard, with the space between items.
+    private static let clipboardButtonWidth: CGFloat = 50
+
+    /// The connected screen tab whose Paste to Remote and Type Clipboard show, and which of them.
+    private var clipboardButtons: (tab: SessionTab, paste: Bool, type: Bool)? {
+        guard let tab = sessions.selected, tab.graphics != nil, !tab.viewOnly else { return nil }
+        let paste = tab.sendsClipboard && tab.capabilities.clipboardSync
+        let type = tab.capabilities.typeText
+        return paste || type ? (tab, paste, type) : nil
+    }
+
     var body: some ToolbarContent {
+        let clipboard = clipboardButtons
         if !sessions.tabs.isEmpty && !sessions.fullScreen {
+            let buttons = CGFloat((clipboard?.paste == true ? 1 : 0) + (clipboard?.type == true ? 1 : 0))
             ToolbarItem(placement: tabsPlacement) {
-                SessionTabBar().frame(width: max(tabsWidth, 120))
+                SessionTabBar(maxWidth: max(tabsWidth - buttons * Self.clipboardButtonWidth, 120))
             }
             .sharedBackgroundVisibility(.hidden)
         }
-        if let tab = sessions.selected, tab.graphics != nil, !tab.viewOnly,
-           (tab.sendsClipboard && tab.capabilities.clipboardSync) || tab.capabilities.typeText {
+        if let clipboard {
             // Its own circle, without the bar's glass around it.
             ToolbarItem(placement: .primaryAction) {
                 Group {
-                    if tab.sendsClipboard && tab.capabilities.clipboardSync { PasteToRemoteButton(tab: tab) }
-                    if tab.capabilities.typeText { TypeClipboardButton(tab: tab) }
+                    if clipboard.paste { PasteToRemoteButton(tab: clipboard.tab) }
+                    if clipboard.type { TypeClipboardButton(tab: clipboard.tab) }
                 }
-                .tabLibrary(tab)
+                .tabLibrary(clipboard.tab)
             }
             .sharedBackgroundVisibility(.hidden)
         }
