@@ -41,7 +41,7 @@ targets:
         PRODUCT_NAME: Halo
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: Halo
+        INFOPLIST_KEY_CFBundleDisplayName: HaloRD
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         INFOPLIST_KEY_NSFaceIDUsageDescription: Halo uses Face ID to unlock your vault.
         INFOPLIST_KEY_NSCameraUsageDescription: Halo uses the camera to scan another member's fingerprint code, and nothing else.
