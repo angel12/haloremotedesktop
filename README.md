@@ -346,3 +346,10 @@ pushes to `main`, on the project's Gitea:
   packages). The runner must give this job's `ubuntu-latest` container the Docker CLI and the
   host's Docker socket. Running the server:
   [docs/server/README.md](docs/server/README.md).
+
+## Privacy policy
+
+The App Store privacy policy is [PRIVACY.md](PRIVACY.md). Its published copy is at
+<https://angel12.github.io/haloremotedesktop/privacy>, from the
+[angel12/haloremotedesktop](https://github.com/angel12/haloremotedesktop) repository on GitHub
+(`privacy.md`). Keep the two the same: change both, and raise the effective date.
