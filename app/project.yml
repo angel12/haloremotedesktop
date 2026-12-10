@@ -16,7 +16,7 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     DEVELOPMENT_TEAM: Z4JCFHY88D
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.9.0"
+    MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 targets:
@@ -41,10 +41,14 @@ targets:
         PRODUCT_NAME: Halo
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: Halo
+        INFOPLIST_KEY_CFBundleDisplayName: HaloRD
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         INFOPLIST_KEY_NSFaceIDUsageDescription: Halo uses Face ID to unlock your vault.
         INFOPLIST_KEY_NSCameraUsageDescription: Halo uses the camera to scan another member's fingerprint code, and nothing else.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Halo connects to the computers you add on your local network, such as over SSH, VNC or RDP.
+        # Standard algorithms (XChaCha20-Poly1305, Argon2id, TLS, SSH) beyond Apple's: see
+        # "Export compliance" in docs/beta-release.md.
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight

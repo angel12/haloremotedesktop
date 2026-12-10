@@ -1,6 +1,6 @@
 # Halo beta: building, installing and TestFlight
 
-Version **0.9.0** (`MARKETING_VERSION` in `app/project.yml`). `scripts/archive.sh` sets the build number to the commit count (`git rev-list --count HEAD`), so it goes up with every commit. Set `BUILD_NUMBER=` to override it.
+Version **1.0.0** (`MARKETING_VERSION` in `app/project.yml`). `scripts/archive.sh` sets the build number to the commit count (`git rev-list --count HEAD`), so it goes up with every commit. Set `BUILD_NUMBER=` to override it.
 
 What's still missing for the beta: `docs/beta-readiness.md`.
 
@@ -113,12 +113,12 @@ These are Apple account steps that only you can do.
 
    The second command is for the Mac. Each one archives a single platform.
 2. Upload: open Xcode ▸ Window ▸ Organizer, select the archive (`build/archive/Halo-ios.xcarchive` or `Halo-mac.xcarchive`, which Organizer also lists) and choose **Distribute App ▸ App Store Connect ▸ Upload**. Or drag the exported file into Transporter.
-3. **Version and build:** every upload of 0.9.0 needs a higher build number than the one before. The commit count does this, as long as you commit between uploads. For the release after the beta, raise `MARKETING_VERSION`.
-4. **Export compliance**, asked on each build until the Info.plist answers it:
+3. **Version and build:** every upload of a version needs a higher build number than the one before. The commit count does this, as long as you commit between uploads. For each new App Store release, raise `MARKETING_VERSION`.
+4. **Export compliance.** `app/project.yml` sets `ITSAppUsesNonExemptEncryption` to YES. If App Store Connect still asks about a build, answer:
    - Halo implements standard algorithms itself (XChaCha20-Poly1305 and Argon2id for the vault; TLS, SSH and VNC/RDP security through Rust libraries), in addition to Apple's.
    - Answer: uses encryption, **Yes**. Proprietary or non-standard algorithms, **No**. Standard algorithms instead of, or in addition to, Apple's operating system, **Yes**. Then answer the distribution-in-France question.
    - This is mass-market encryption (category 5D992.c). Apple's documentation says such apps don't need an export-compliance code, but the US may require a yearly self-classification report once the app is distributed. Check Apple's current "Complying with Encryption Export Regulations" page; this isn't legal advice.
-   - Once you've answered, you can skip the question on later builds by adding `INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: YES` to `app/project.yml`, plus any `ITSEncryptionExportComplianceCode` Apple gives you.
+   - If Apple gives you an `ITSEncryptionExportComplianceCode`, add it to `app/project.yml` next to that key so later builds aren't asked again.
 5. **App icon check:** the asset catalog has the iOS 1024 × 1024 icon (no alpha, which App Store Connect requires) and every Mac size from 16 pt to 512 pt @2x. Validation in Organizer catches anything missing before upload.
 6. When processing finishes (about 10–30 minutes), add the build to the internal group, then install it with the **TestFlight** app on the iPhone, iPad and Mac.
 
