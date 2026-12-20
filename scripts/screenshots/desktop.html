@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<!-- The made-up desktop the Studio computer shows in the App Store screenshots.
+     serve.sh renders it at 1920×1080 and test-vncd shows it. No real screen is involved. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; }
+  body {
+    font-family: -apple-system, "Helvetica Neue", Arial, sans-serif;
+    background:
+      radial-gradient(1200px 800px at 15% 20%, #3b6fd8 0%, transparent 60%),
+      radial-gradient(1000px 900px at 90% 85%, #8a4fd1 0%, transparent 55%),
+      radial-gradient(900px 700px at 70% 10%, #1fb5a8 0%, transparent 50%),
+      linear-gradient(135deg, #1b2a55, #2b1d4f);
+    color: #1d2333;
+  }
+  .bar {
+    position: absolute; top: 0; left: 0; right: 0; height: 34px;
+    background: rgba(12, 16, 30, .55); backdrop-filter: blur(20px);
+    color: #e8ecf6; font-size: 15px; display: flex; align-items: center; padding: 0 18px; gap: 26px;
+  }
+  .bar .clock { position: absolute; left: 50%; transform: translateX(-50%); font-weight: 600; }
+  .bar .right { margin-left: auto; display: flex; gap: 16px; align-items: center; }
+  .dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid #e8ecf6; }
+  .batt { width: 26px; height: 13px; border: 2px solid #e8ecf6; border-radius: 3px; position: relative; }
+  .batt::after { content: ""; position: absolute; inset: 2px 5px 2px 2px; background: #e8ecf6; border-radius: 1px; }
+  .win {
+    position: absolute; border-radius: 12px; overflow: hidden;
+    box-shadow: 0 30px 80px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.08);
+  }
+  .title {
+    height: 40px; display: flex; align-items: center; padding: 0 16px; gap: 8px; font-size: 14px; font-weight: 600;
+  }
+  .title i { width: 13px; height: 13px; border-radius: 50%; display: inline-block; }
+  .title span { margin-left: 12px; }
+  /* Monitor window */
+  .mon { left: 90px; top: 96px; width: 1120px; height: 790px; background: #f5f7fb; }
+  .mon .title { background: #e9edf5; color: #3a4256; }
+  .mon .body { padding: 26px 30px; }
+  .mon h1 { font-size: 26px; margin-bottom: 4px; }
+  .mon .sub { color: #6b7488; font-size: 15px; margin-bottom: 22px; }
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 22px; }
+  .card { background: #fff; border-radius: 12px; padding: 16px 18px; box-shadow: 0 1px 3px rgba(20,30,60,.08); }
+  .card .k { color: #6b7488; font-size: 14px; }
+  .card .v { font-size: 32px; font-weight: 700; margin-top: 6px; }
+  .card .d { font-size: 13px; color: #1f9d63; margin-top: 4px; }
+  .chart { background: #fff; border-radius: 12px; padding: 16px 18px 8px; box-shadow: 0 1px 3px rgba(20,30,60,.08); margin-bottom: 18px; }
+  .chart .k { color: #6b7488; font-size: 14px; margin-bottom: 8px; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden;
+          box-shadow: 0 1px 3px rgba(20,30,60,.08); font-size: 15px; }
+  th { text-align: left; color: #6b7488; font-weight: 500; padding: 11px 18px; background: #fafbfd; font-size: 13px; }
+  td { padding: 11px 18px; border-top: 1px solid #eef1f6; }
+  .ok { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #22b573; margin-right: 8px; }
+  .warn { background: #f0a020; }
+  /* Editor window */
+  .ed { left: 1010px; top: 300px; width: 820px; height: 640px; background: #1e2230; }
+  .ed .title { background: #262b3b; color: #c4cadb; }
+  .ed .tabs { display: flex; background: #222636; font-size: 13px; color: #8a93ab; }
+  .ed .tabs div { padding: 9px 18px; }
+  .ed .tabs .on { background: #1e2230; color: #e3e7f2; }
+  pre { font: 15px/1.6 "SF Mono", Menlo, monospace; color: #d5dbea; padding: 16px 0; }
+  pre b { display: inline-block; width: 52px; text-align: right; padding-right: 18px; color: #4f5770; font-weight: 400; }
+  .kw { color: #c792ea; } .s { color: #c3e88d; } .n { color: #f78c6c; } .c { color: #697098; font-style: italic; } .f { color: #82aaff; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <div style="font-weight:600">Studio</div><div>Files</div><div>Edit</div><div>View</div><div>Window</div>
+    <div class="clock">Fri 18 Dec  09:41</div>
+    <div class="right"><div class="dot"></div><div class="batt"></div></div>
+  </div>
+
+  <div class="win mon">
+    <div class="title"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span>Service Monitor</span></div>
+    <div class="body">
+      <h1>Production</h1>
+      <div class="sub">4 services · last updated a few seconds ago</div>
+      <div class="cards">
+        <div class="card"><div class="k">Requests / s</div><div class="v">1,284</div><div class="d">▲ 8% vs last week</div></div>
+        <div class="card"><div class="k">CPU</div><div class="v">23%</div><div class="d">Normal</div></div>
+        <div class="card"><div class="k">Memory</div><div class="v">41%</div><div class="d">Normal</div></div>
+        <div class="card"><div class="k">Uptime</div><div class="v">41 d</div><div class="d">No incidents</div></div>
+      </div>
+      <div class="chart">
+        <div class="k">Requests, last 24 hours</div>
+        <svg width="1020" height="190" viewBox="0 0 1020 190">
+          <defs><linearGradient id="g" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0" stop-color="#3b6fd8" stop-opacity=".35"/><stop offset="1" stop-color="#3b6fd8" stop-opacity="0"/></linearGradient></defs>
+          <g stroke="#eef1f6"><line x1="0" x2="1020" y1="40" y2="40"/><line x1="0" x2="1020" y1="95" y2="95"/><line x1="0" x2="1020" y1="150" y2="150"/></g>
+          <path d="M0,150 C60,145 100,140 150,128 S250,90 320,98 S420,130 480,112 S580,60 650,58 S760,80 820,70 S930,40 1020,46 L1020,190 L0,190 Z" fill="url(#g)"/>
+          <path d="M0,150 C60,145 100,140 150,128 S250,90 320,98 S420,130 480,112 S580,60 650,58 S760,80 820,70 S930,40 1020,46" fill="none" stroke="#3b6fd8" stroke-width="3"/>
+        </svg>
+      </div>
+      <table>
+        <tr><th>Service</th><th>Host</th><th>Status</th><th>Latency</th></tr>
+        <tr><td>api</td><td>web-01</td><td><span class="ok"></span>Healthy</td><td>42 ms</td></tr>
+        <tr><td>worker</td><td>web-02</td><td><span class="ok"></span>Healthy</td><td>—</td></tr>
+        <tr><td>database</td><td>db-primary</td><td><span class="ok"></span>Healthy</td><td>3 ms</td></tr>
+        <tr><td>builds</td><td>build-runner</td><td><span class="ok warn"></span>2 queued</td><td>—</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="win ed">
+    <div class="title"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span>deploy.py — site</span></div>
+    <div class="tabs"><div class="on">deploy.py</div><div>config.yml</div><div>README.md</div></div>
+<pre><b>1</b><span class="kw">import</span> subprocess
+<b>2</b><span class="kw">from</span> pathlib <span class="kw">import</span> Path
+<b>3</b>
+<b>4</b><span class="n">HOSTS</span> = [<span class="s">"web-01"</span>, <span class="s">"web-02"</span>]
+<b>5</b>
+<b>6</b><span class="kw">def</span> <span class="f">deploy</span>(host: str, release: Path) -&gt; None:
+<b>7</b>    <span class="c"># Copy the release, then restart the service.</span>
+<b>8</b>    subprocess.<span class="f">run</span>([<span class="s">"rsync"</span>, <span class="s">"-a"</span>, release, <span class="s">f"{host}:/srv/site"</span>],
+<b>9</b>                   check=<span class="n">True</span>)
+<b>10</b>    subprocess.<span class="f">run</span>([<span class="s">"ssh"</span>, host, <span class="s">"sudo systemctl reload nginx"</span>],
+<b>11</b>                   check=<span class="n">True</span>)
+<b>12</b>
+<b>13</b><span class="kw">if</span> __name__ == <span class="s">"__main__"</span>:
+<b>14</b>    <span class="kw">for</span> host <span class="kw">in</span> <span class="n">HOSTS</span>:
+<b>15</b>        <span class="f">deploy</span>(host, <span class="f">Path</span>(<span class="s">"build"</span>))
+<b>16</b>        <span class="f">print</span>(<span class="s">f"deployed to {host}"</span>)
+</pre>
+  </div>
+</body>
+</html>

@@ -195,6 +195,9 @@ final class AppStore {
         derivePhase()
         if phase == .locked { await unlockWithBiometrics() }
         resumePendingMoves()
+        #if DEBUG
+        await DemoData.seedIfAsked(self)
+        #endif
     }
 
     /// Welcome: creates the first vault and shows its Recovery Key. An iCloud vault (Join
