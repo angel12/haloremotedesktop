@@ -10,7 +10,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use halo_core_model::{
-    CredRef, Credential, CredentialSecret, EffectiveSettings, GuestKind, Protocol, Tree,
+    CredRef, Credential, CredentialSecret, EffectiveSettings, GuestKind, Node, Protocol,
+    ProtocolSettings, Tree,
 };
 use halo_proto_proxmox::model::{GuestState, Kind};
 use halo_proto_proxmox::{tls, Api, ApiToken, ProxmoxError};
@@ -27,7 +28,7 @@ use crate::session::{
     env_error, host_of, is_password, is_token, openable, own_credential, save_typed_as, GuestPower,
     NetworkKind,
 };
-use crate::tree::parse_id;
+use crate::tree::{parse_id, update_node};
 
 /// How long the guest list waits for the server to answer a connection.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -242,6 +243,52 @@ impl hs::ProxmoxEnvironment for ProxmoxEnv {
                     ChangeSet {
                         nodes: vec![host.to_string()],
                         credentials: true,
+                        ..ChangeSet::default()
+                    },
+                ))
+            })
+            .map_err(env_error)
+    }
+
+    fn guest_moved(&self, from: &hs::GuestRef, to: &hs::GuestRef) -> Result<(), EnvError> {
+        let (host, endpoint) = (self.host, self.endpoint);
+        let (from, to) = (from.clone(), to.clone());
+        self.core()?
+            .write(move |repo, tree, _, now| {
+                // Only the guest this session opened: one the user has since
+                // chosen is theirs.
+                let still_from = |s: &halo_core_model::ProxmoxSettings| {
+                    s.guest.as_ref().is_some_and(|g| {
+                        g.node == from.node && g.vmid == from.vmid && kind_of(g.kind) == from.kind
+                    })
+                };
+                let current = tree
+                    .get(host)
+                    .and_then(Node::as_host)
+                    .and_then(|h| h.endpoints.get(&endpoint))
+                    .is_some_and(|ep| match &ep.settings {
+                        ProtocolSettings::Proxmox(s) => still_from(s),
+                        _ => false,
+                    });
+                if !current {
+                    return Ok(((), ChangeSet::default()));
+                }
+                update_node(repo, tree, host, now, |node| {
+                    if let Some(ProtocolSettings::Proxmox(s)) = node
+                        .as_host_mut()
+                        .and_then(|h| h.endpoints.get_mut(&endpoint))
+                        .map(|ep| &mut ep.settings)
+                    {
+                        if let Some(g) = s.guest.as_mut() {
+                            g.node = to.node.clone();
+                        }
+                    }
+                    Ok(())
+                })?;
+                Ok((
+                    (),
+                    ChangeSet {
+                        nodes: vec![host.to_string()],
                         ..ChangeSet::default()
                     },
                 ))
@@ -796,6 +843,37 @@ mod tests {
             }),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_moved_guest_saves_its_new_node_unless_the_user_chose_another() {
+        use hs::ProxmoxEnvironment;
+        let (_d, core) = unlocked_test_core();
+        let (host, endpoint) = add_pve(&core, 8006, Some(token("a@pve!t", "s")));
+        choose_guest(&core, host, endpoint, 100);
+        let env = ProxmoxEnv {
+            core: Arc::downgrade(&core),
+            host,
+            endpoint,
+        };
+        let at = |node: &str| hs::GuestRef {
+            node: node.into(),
+            vmid: 100,
+            kind: Kind::Qemu,
+        };
+        let saved_node = || {
+            core.proxmox_guest(host.to_string(), endpoint.to_string())
+                .unwrap()
+                .unwrap()
+                .node
+        };
+
+        env.guest_moved(&at("pve1"), &at("pve2")).unwrap();
+        assert_eq!(saved_node(), "pve2");
+        // The session's idea of where it was is stale: the vault is left alone.
+        env.guest_moved(&at("pve1"), &at("pve3")).unwrap();
+        assert_eq!(saved_node(), "pve2");
+        assert_eq!(env.resolve().unwrap().guest.unwrap().guest, at("pve2"));
     }
 
     fn view() -> GraphicalOpen {

@@ -1,11 +1,12 @@
 //! The Proxmox driver end to end against the in-process Proxmox test server.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use halo_framebuffer::Framebuffer;
 use halo_proxmox_testserver::{
-    Power, Script, Step, TestPveServer, CT_RUNNING, NODE, TOKEN_ID, TOKEN_SECRET, VIEWER_ID,
+    Power, Script, Step, TestPveServer, CT_RUNNING, NODE, NODE2, TOKEN_ID, TOKEN_SECRET, VIEWER_ID,
     VIEWER_SECRET, VM_RUNNING, VM_STOPPED,
 };
 use halo_session::{
@@ -20,6 +21,10 @@ struct Env {
     target: Mutex<ProxmoxTarget>,
     pins: Mutex<Vec<(u16, PinnedCertInfo)>>,
     saved: Mutex<Vec<(String, String)>>,
+    /// Every `guest_moved` call.
+    moves: Mutex<Vec<(GuestRef, GuestRef)>>,
+    /// `guest_moved` fails (after recording the call) and changes nothing.
+    refuse_moves: AtomicBool,
 }
 
 impl Env {
@@ -28,6 +33,8 @@ impl Env {
             target: Mutex::new(target),
             pins: Mutex::new(Vec::new()),
             saved: Mutex::new(Vec::new()),
+            moves: Mutex::new(Vec::new()),
+            refuse_moves: AtomicBool::new(false),
         })
     }
 
@@ -88,6 +95,18 @@ impl ProxmoxEnvironment for Env {
             .lock()
             .unwrap()
             .push((typed.id.clone(), typed.secret.to_string()));
+        Ok(())
+    }
+
+    fn guest_moved(&self, from: &GuestRef, to: &GuestRef) -> Result<(), EnvError> {
+        self.moves.lock().unwrap().push((from.clone(), to.clone()));
+        if self.refuse_moves.load(Ordering::SeqCst) {
+            return Err(EnvError::Other("the vault is locked".into()));
+        }
+        let mut target = self.target.lock().unwrap();
+        if let Some(g) = target.guest.as_mut().filter(|g| g.guest == *from) {
+            g.guest = to.clone();
+        }
         Ok(())
     }
 }
@@ -983,4 +1002,127 @@ async fn a_slow_reboot_keeps_the_restart_window() {
     }
     assert!(noticed && stopped_in_reconnect && retried_after_stop);
     assert_eq!(server.power(VM_RUNNING), Some(Power::Running));
+}
+
+/// Collects events until the session is connected, failing on off or close.
+async fn until_connected(h: &SessionHandle, what: &str) -> Vec<SessionEvent> {
+    let mut seen = Vec::new();
+    loop {
+        match next_interesting(h, what).await {
+            SessionEvent::State(SessionState::Connected) => return seen,
+            SessionEvent::State(SessionState::GuestOff) => panic!("went off"),
+            SessionEvent::Closed(reason) => panic!("closed: {reason:?}"),
+            e => seen.push(e),
+        }
+    }
+}
+
+fn moved_notice(seen: &[SessionEvent]) -> bool {
+    seen.iter().any(|e| {
+        *e == SessionEvent::Notice {
+            message: "web-01 is now on node pve2.".into(),
+        }
+    })
+}
+
+fn on(node: &str, vmid: u32, kind: GuestKind) -> GuestRef {
+    GuestRef {
+        node: node.into(),
+        vmid,
+        kind,
+    }
+}
+
+#[tokio::test]
+async fn a_guest_moved_before_opening_is_found_on_its_new_node_and_saved() {
+    let (server, env) = trusted(Script::default(), VM_RUNNING, GuestKind::Qemu, good_token()).await;
+    server.migrate(VM_RUNNING, NODE2);
+    let s = open(&env);
+    let seen = until_connected(&s.h, "the console").await;
+    assert!(moved_notice(&seen), "{seen:?}");
+    assert_eq!(
+        *env.moves.lock().unwrap(),
+        vec![(
+            on(NODE, VM_RUNNING, GuestKind::Qemu),
+            on(NODE2, VM_RUNNING, GuestKind::Qemu)
+        )]
+    );
+    assert_eq!(
+        env.resolve().unwrap().guest.unwrap().guest,
+        on(NODE2, VM_RUNNING, GuestKind::Qemu)
+    );
+    assert!(server
+        .requests()
+        .iter()
+        .any(|r| r.path == format!("/nodes/{NODE2}/qemu/{VM_RUNNING}/vncproxy")));
+}
+
+#[tokio::test]
+async fn a_guest_migrated_mid_session_reconnects_on_its_new_node() {
+    let (server, env) = trusted(Script::default(), VM_RUNNING, GuestKind::Qemu, good_token()).await;
+    let s = open(&env);
+    connected(&s.h).await;
+    server.migrate(VM_RUNNING, NODE2);
+    let seen = until_connected(&s.h, "the reconnect").await;
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, SessionEvent::State(SessionState::Reconnecting { .. }))),
+        "{seen:?}"
+    );
+    assert!(moved_notice(&seen), "{seen:?}");
+    assert_eq!(server.node_of(VM_RUNNING).as_deref(), Some(NODE2));
+    assert_eq!(env.moves.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_moved_guest_still_starting_on_its_new_node_is_waited_for() {
+    // A container's migration (and an HA failover) restarts it: on the new
+    // node it shows stopped for a moment, which mustn't look like "off".
+    let (server, env) = trusted(Script::default(), CT_RUNNING, GuestKind::Lxc, good_token()).await;
+    let s = open(&env);
+    connected_at(&s.h, 800, 600).await;
+    // Back to back on this test's one thread: the reconnect sees both at once.
+    server.migrate(CT_RUNNING, NODE2);
+    server.set_power(CT_RUNNING, Power::Stopped);
+    let restart = async {
+        // Past the first reconnect, which comes after a second.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        server.set_power(CT_RUNNING, Power::Running);
+    };
+    let (seen, ()) = tokio::join!(until_connected(&s.h, "the reconnect"), restart);
+    assert!(
+        seen.contains(&SessionEvent::GuestStatus {
+            state: GuestPower::Stopped,
+            uptime_secs: 0
+        }),
+        "{seen:?}"
+    );
+    assert_eq!(
+        env.resolve().unwrap().guest.unwrap().guest,
+        on(NODE2, CT_RUNNING, GuestKind::Lxc)
+    );
+}
+
+#[tokio::test]
+async fn a_move_the_vault_cannot_keep_is_still_followed_for_the_session() {
+    let (server, env) = trusted(Script::default(), VM_RUNNING, GuestKind::Qemu, good_token()).await;
+    env.refuse_moves.store(true, Ordering::SeqCst);
+    let s = open(&env);
+    connected(&s.h).await;
+    server.migrate(VM_RUNNING, NODE2);
+    let seen = until_connected(&s.h, "the first reconnect").await;
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, SessionEvent::Notice { message }
+            if message.starts_with("Halo couldn't remember the guest's new node"))),
+        "{seen:?}"
+    );
+    let lookups = count(&server, "cluster/resources");
+    assert_eq!(lookups, 1);
+
+    // The vault still says pve1, but the session goes straight to pve2.
+    server.drop_connections();
+    until_connected(&s.h, "the second reconnect").await;
+    assert_eq!(count(&server, "cluster/resources"), lookups);
+    assert_eq!(env.moves.lock().unwrap().len(), 1);
 }

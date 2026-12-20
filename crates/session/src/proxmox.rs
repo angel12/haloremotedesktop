@@ -68,6 +68,10 @@ pub trait ProxmoxEnvironment: Send + Sync + 'static {
     fn pin_cert(&self, host: &str, port: u16, cert: &CertInfo) -> Result<(), EnvError>;
     /// Called after a successful sign-in, only when the user chose "Save".
     fn save_typed(&self, typed: &ApiToken) -> Result<(), EnvError>;
+    /// The chosen guest was found on another node (migrated, or moved by an HA
+    /// failover): remember `to` in place of `from`. Should leave a guest the
+    /// user has since changed alone.
+    fn guest_moved(&self, from: &GuestRef, to: &GuestRef) -> Result<(), EnvError>;
 }
 
 /// How long the driver waits for things. The defaults are the spec's; tests
@@ -120,6 +124,8 @@ pub struct ProxmoxDriver<E: ProxmoxEnvironment> {
     certs: CertTrust,
     cached: Option<ProxmoxTarget>,
     restarting: Restarting,
+    /// A move found in this session, for when the vault couldn't keep it.
+    moved: Option<(GuestRef, GuestRef)>,
 }
 
 impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
@@ -134,6 +140,7 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
             certs: CertTrust::default(),
             cached: None,
             restarting: Arc::new(Mutex::new(None)),
+            moved: None,
         }
     }
 
@@ -171,14 +178,16 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
 
     /// Asks Proxmox for the guest's status, which signs the token in. A
     /// rejected token is asked for again (never on a reconnect); a typed one is
-    /// remembered for the session and saved if the user said so.
+    /// remembered for the session and saved if the user said so. A guest its
+    /// node no longer has is looked for across the cluster, so the guest
+    /// returned may be on another node than `guest`.
     async fn sign_in(
         &mut self,
         ctx: &ConnectCtx<'_>,
         target: &ProxmoxTarget,
-        guest: &ProxmoxGuestTarget,
+        guest: &GuestRef,
         sha256: &str,
-    ) -> Result<(Api, GuestStatus), ConnectError> {
+    ) -> Result<(Api, GuestRef, GuestStatus), ConnectError> {
         let server = server_of(target);
         let mut next = self
             .typed
@@ -230,7 +239,8 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
                 sha256.to_owned(),
             )
             .with_poll_interval(self.limits.poll);
-            match api.guest_status(&guest.guest).await {
+            let (found, status) = status_anywhere(&api, guest).await;
+            match status {
                 Ok(status) => {
                     if typed && save {
                         if let Err(e) = self.env.save_typed(&token) {
@@ -242,7 +252,7 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
                     if typed {
                         self.typed = Some((server, token));
                     }
-                    return Ok((api, status));
+                    return Ok((api, found, status));
                 }
                 Err(ProxmoxError::Unauthorized) => {
                     // What failed isn't tried again.
@@ -250,9 +260,28 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
                     reason = PromptReason::Rejected;
                     rejected = true;
                 }
-                Err(e) => return Err(from_status(&e, &guest.guest)),
+                Err(e) => return Err(from_status(&e, &found)),
             }
         }
+    }
+
+    /// Keeps a guest found on another node: saved for later sessions, and
+    /// remembered here in case saving fails. A move during a session is
+    /// followed by a restart (a container's migration is one, as is an HA
+    /// failover), so a reconnect gives the guest the restart window to come up.
+    fn relocated(&mut self, ctx: &ConnectCtx<'_>, from: &GuestRef, to: &GuestRef, name: &str) {
+        if let Err(e) = self.env.guest_moved(from, to) {
+            ctx.events.push(SessionEvent::Notice {
+                message: notice_text("remember the guest's new node", &e),
+            });
+        }
+        self.moved = Some((from.clone(), to.clone()));
+        if ctx.reconnect {
+            self.set_restarting(Some(Instant::now() + self.limits.restart_grace));
+        }
+        ctx.events.push(SessionEvent::Notice {
+            message: format!("{name} is now on node {}.", short(&to.node)),
+        });
     }
 
     fn set_restarting(&self, until: Option<Instant>) {
@@ -312,6 +341,49 @@ impl<E: ProxmoxEnvironment> ProxmoxDriver<E> {
 
 fn server_of(target: &ProxmoxTarget) -> Server {
     (target.host.clone(), target.port)
+}
+
+/// Whether a failed status may mean the guest is now on another node: its
+/// old node doesn't have it, or the old node can't be reached through the
+/// cluster (down, after an HA failover). Errors about the server Halo talks
+/// to, or about the token, would fail the cluster-wide look-up too.
+fn may_have_moved(e: &ProxmoxError) -> bool {
+    matches!(e, ProxmoxError::NoSuchGuest | ProxmoxError::Server(_))
+}
+
+/// The guest's status from its node; if that fails in a way a move explains,
+/// it is looked for across the cluster (VMIDs are unique in a cluster) and
+/// asked again on the node it is on now. Returns the guest as found, with the
+/// original error when the look-up finds nothing new.
+async fn status_anywhere(
+    api: &Api,
+    guest: &GuestRef,
+) -> (GuestRef, Result<GuestStatus, ProxmoxError>) {
+    let first = api.guest_status(guest).await;
+    match first {
+        Err(ref e) if may_have_moved(e) => match find_moved(api, guest).await {
+            Some(moved) => {
+                let status = api.guest_status(&moved).await;
+                (moved, status)
+            }
+            None => (guest.clone(), first),
+        },
+        _ => (guest.clone(), first),
+    }
+}
+
+/// The guest with `guest`'s id and kind on another node, if the cluster has one.
+async fn find_moved(api: &Api, guest: &GuestRef) -> Option<GuestRef> {
+    api.list_guests()
+        .await
+        .ok()?
+        .into_iter()
+        .find(|g| g.vmid == guest.vmid && g.kind == guest.kind && g.node != guest.node)
+        .map(|g| GuestRef {
+            node: g.node,
+            vmid: g.vmid,
+            kind: g.kind,
+        })
 }
 
 fn power_of(state: &GuestState) -> GuestPower {
@@ -462,19 +534,26 @@ impl<E: ProxmoxEnvironment> Driver for ProxmoxDriver<E> {
                 "Choose a guest in the inspector first.".into(),
             ));
         };
-        let guest = chosen.guest.clone();
+        // A move found earlier that the vault couldn't keep still applies.
+        let asked = match &self.moved {
+            Some((from, to)) if *from == chosen.guest => to.clone(),
+            _ => chosen.guest.clone(),
+        };
 
         let sha256 = self.trust(&ctx, &target).await?;
         if !ctx.reconnect {
             ctx.events
                 .push(SessionEvent::State(SessionState::Authenticating));
         }
-        let (api, status) = self.sign_in(&ctx, &target, &chosen, &sha256).await?;
+        let (api, guest, status) = self.sign_in(&ctx, &target, &asked, &sha256).await?;
         let name = status
             .name
             .clone()
             .or(chosen.name.clone())
             .unwrap_or_else(|| default_name(&guest));
+        if guest != asked {
+            self.relocated(&ctx, &chosen.guest, &guest, &name);
+        }
         ctx.events.push(SessionEvent::GuestStatus {
             state: power_of(&status.state),
             uptime_secs: status.uptime_secs,
@@ -508,7 +587,13 @@ impl<E: ProxmoxEnvironment> Driver for ProxmoxDriver<E> {
         let proxy = api
             .vncproxy(&guest, Some((size.width, size.height)))
             .await
-            .map_err(|e| from_status(&e, &guest))?;
+            .map_err(|e| match e {
+                // Moved off this node since the status call: the next attempt finds it.
+                ProxmoxError::NoSuchGuest if ctx.reconnect => {
+                    ConnectError::Network(NetworkKind::Lost)
+                }
+                e => from_status(&e, &guest),
+            })?;
         let stream = ws::connect_console(&api, &guest, &proxy)
             .await
             .map_err(|e| from_console(&e, ctx.reconnect))?;

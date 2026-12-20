@@ -46,8 +46,15 @@ pub const TOKEN_SECRET: &str = "halo-test-secret";
 pub const VIEWER_ID: &str = "viewer@pve!test";
 pub const VIEWER_SECRET: &str = "viewer-secret";
 
-/// The only node.
+/// The node every guest starts on.
 pub const NODE: &str = "pve1";
+/// A second node in the cluster, empty until a guest is moved there
+/// (see `TestPveServer::migrate`).
+pub const NODE2: &str = "pve2";
+
+fn is_node(node: &str) -> bool {
+    node == NODE || node == NODE2
+}
 /// VM "web-01", running.
 pub const VM_RUNNING: u32 = 100;
 /// VM "db-01", stopped.
@@ -224,6 +231,8 @@ fn new_identity() -> Identity {
 }
 
 struct Guest {
+    /// The node it runs on.
+    node: String,
     vmid: u32,
     kind: Kind,
     name: &'static str,
@@ -237,6 +246,7 @@ struct Guest {
 impl Guest {
     fn new(vmid: u32, kind: Kind, name: &'static str, power: Power) -> Guest {
         Guest {
+            node: NODE.to_owned(),
             vmid,
             kind,
             name,
@@ -434,6 +444,29 @@ impl TestPveServer {
         if power == Power::Stopped {
             self.state.drop_sockets(kind, vmid);
         }
+    }
+
+    /// Moves a guest to `node` (`NODE` or `NODE2`), as a migration or an HA
+    /// failover would: its console is cut, and the old node no longer knows it.
+    pub fn migrate(&self, vmid: u32, node: &str) {
+        assert!(is_node(node), "no node {node}");
+        let kind = {
+            let mut guests = lock(&self.state.guests);
+            let Some(g) = guests.iter_mut().find(|g| g.vmid == vmid) else {
+                return;
+            };
+            g.node = node.to_owned();
+            g.kind
+        };
+        self.state.drop_sockets(kind, vmid);
+    }
+
+    /// The node a guest is on now.
+    pub fn node_of(&self, vmid: u32) -> Option<String> {
+        lock(&self.state.guests)
+            .iter()
+            .find(|g| g.vmid == vmid)
+            .map(|g| g.node.clone())
     }
 
     /// Cuts every live connection and console, like a network drop.
@@ -733,11 +766,14 @@ fn status_text(power: Power) -> &'static str {
 }
 
 fn guest_status(state: &State, node: &str, kind: Kind, vmid: u32) -> Reply {
-    if node != NODE {
+    if !is_node(node) {
         return no_such_node(node);
     }
     let guests = lock(&state.guests);
-    let Some(g) = guests.iter().find(|g| g.vmid == vmid && g.kind == kind) else {
+    let Some(g) = guests
+        .iter()
+        .find(|g| g.node == node && g.vmid == vmid && g.kind == kind)
+    else {
         return no_such_guest(node, kind, vmid);
     };
     let mut body = json!({
@@ -785,7 +821,7 @@ fn resources(state: &State, only_guests: bool) -> Value {
         list.push(json!({
             "id": format!("{}/{}", g.kind.segment(), g.vmid),
             "type": g.kind.segment(),
-            "node": NODE,
+            "node": g.node,
             "vmid": g.vmid,
             "name": g.name,
             "status": status,
@@ -800,10 +836,12 @@ fn resources(state: &State, only_guests: bool) -> Value {
         }));
     }
     if !only_guests {
-        list.push(json!({
-            "id": format!("node/{NODE}"), "type": "node", "node": NODE,
-            "status": "online", "cpu": 0.02, "maxcpu": 8, "uptime": 999_999,
-        }));
+        for node in [NODE, NODE2] {
+            list.push(json!({
+                "id": format!("node/{node}"), "type": "node", "node": node,
+                "status": "online", "cpu": 0.02, "maxcpu": 8, "uptime": 999_999,
+            }));
+        }
         list.push(json!({
             "id": format!("storage/{NODE}/local"), "type": "storage", "node": NODE,
             "storage": "local", "status": "available", "shared": 0,
@@ -864,14 +902,14 @@ fn power_action(
     action: &str,
     user: &str,
 ) -> Reply {
-    if node != NODE {
+    if !is_node(node) {
         return no_such_node(node);
     }
     let power = {
         let guests = lock(&state.guests);
         let Some(g) = guests
             .iter()
-            .find(|g| g.vmid == vmid && g.kind == kind && !g.template)
+            .find(|g| g.node == node && g.vmid == vmid && g.kind == kind && !g.template)
         else {
             return no_such_guest(node, kind, vmid);
         };
@@ -1007,14 +1045,14 @@ async fn vncproxy(
     params: &[(String, String)],
     user: &str,
 ) -> Reply {
-    if node != NODE {
+    if !is_node(node) {
         return no_such_node(node);
     }
     let (power, name) = {
         let guests = lock(&state.guests);
         let Some(g) = guests
             .iter()
-            .find(|g| g.vmid == vmid && g.kind == kind && !g.template)
+            .find(|g| g.node == node && g.vmid == vmid && g.kind == kind && !g.template)
         else {
             return no_such_guest(node, kind, vmid);
         };
@@ -1163,7 +1201,7 @@ fn websocket(
     if !header_has(req, "sec-websocket-protocol", "binary") {
         return failure(400, "Bad Request: the binary subprotocol is required");
     }
-    if node != NODE {
+    if !is_node(node) {
         return no_such_node(node);
     }
     let port = query.get("port").and_then(|p| p.parse::<u16>().ok());
@@ -1177,7 +1215,7 @@ fn websocket(
     }
     let running = lock(&state.guests)
         .iter()
-        .any(|g| g.vmid == vmid && g.kind == kind && g.power != Power::Stopped);
+        .any(|g| g.node == node && g.vmid == vmid && g.kind == kind && g.power != Power::Stopped);
     // A ticket works once, for the guest and port it was issued for.
     let vnc = {
         let mut tickets = lock(&state.tickets);
