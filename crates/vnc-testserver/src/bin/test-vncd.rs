@@ -2,6 +2,7 @@
 //! `test-vncd [--port N] [--apple]` (default 5959, clear of macOS Screen Sharing on 5900). Listens on 127.0.0.1 only.
 //! Screen Sharing sign-in: user `halo`, password `halo-test`; VNC password `halotest`.
 //! Shows a generated test pattern; logs nothing from any real screen.
+//! `--picture FILE WxH` shows that raw BGRX picture instead, at a fixed size.
 //!
 //! The next port up (5960 by default) is the log port: each connection to it
 //! gets the keys, pointer events and clipboard text clients have sent so far (see
@@ -30,6 +31,15 @@ async fn main() {
                     .expect("--port needs a number");
             }
             "--apple" => config.apple_version = true,
+            "--picture" => {
+                let path = args.next().expect("--picture needs a file");
+                let size = args.next().expect("--picture needs WxH");
+                let (w, h) = size.split_once('x').expect("WxH");
+                config.width = w.parse().expect("width");
+                config.height = h.parse().expect("height");
+                config.extended_desktop_size = false;
+                config.picture = Some(std::fs::read(&path).expect("read the picture"));
+            }
             other => panic!("unknown argument {other}"),
         }
     }

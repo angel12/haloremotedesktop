@@ -1,0 +1,20 @@
+Linux web-01 6.12.0-amd64 x86_64
+[2mLast login: Fri Dec 18 09:12:44 2026 from 10.20.0.5[0m
+
+[1;32mhalo@web-01[0m:[1;34m~[0m$ uptime
+ 09:41:07 up 41 days,  3:12,  1 user,  load: 0.08
+[1;32mhalo@web-01[0m:[1;34m~[0m$ systemctl status nginx
+[32m●[0m nginx.service - nginx web server
+     Loaded: loaded (/lib/systemd/system/nginx)
+     Active: [1;32mactive (running)[0m since Mon 2026-11-09
+   Main PID: 812 (nginx)
+      Tasks: 5 (limit: 9474)
+     Memory: 14.2M
+[1;32mhalo@web-01[0m:[1;34m~[0m$ df -h /
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        80G   23G   54G  30% /
+[1;32mhalo@web-01[0m:[1;34m~[0m$ free -h
+        total   used   free  shared  avail
+Mem:     7.8G   2.1G   3.9G    12M    5.4G
+Swap:    2.0G     0B   2.0G
+[1;32mhalo@web-01[0m:[1;34m~[0m$ 

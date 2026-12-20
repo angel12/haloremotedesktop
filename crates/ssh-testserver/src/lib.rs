@@ -81,6 +81,7 @@ struct State {
     host_key: Mutex<PrivateKey>,
     accepting: AtomicBool,
     reply_to_shell: AtomicBool,
+    greeting: Mutex<Vec<u8>>,
     sessions: Mutex<Vec<AbortHandle>>,
     log: Mutex<ServerLog>,
 }
@@ -106,6 +107,11 @@ pub fn random_key() -> PrivateKey {
 }
 
 impl TestServer {
+    /// Replaces the `welcome` line a shell starts with (screenshots show a made-up session).
+    pub fn set_greeting(&self, greeting: impl Into<Vec<u8>>) {
+        *lock(&self.state.greeting) = greeting.into();
+    }
+
     /// Keeps the session alive but withholds the shell acknowledgement and greeting.
     pub fn stall_shell(&self) {
         self.state.reply_to_shell.store(false, Ordering::SeqCst);
@@ -126,6 +132,7 @@ impl TestServer {
             host_key: Mutex::new(random_key()),
             accepting: AtomicBool::new(true),
             reply_to_shell: AtomicBool::new(true),
+            greeting: Mutex::new(b"welcome\r\n".to_vec()),
             sessions: Mutex::new(Vec::new()),
             log: Mutex::new(ServerLog::default()),
         });
@@ -346,7 +353,8 @@ impl server::Handler for Handler {
             return Ok(());
         }
         session.channel_success(channel)?;
-        session.data(channel, &b"welcome\r\n"[..])?;
+        let greeting = lock(&self.state.greeting).clone();
+        session.data(channel, greeting)?;
         Ok(())
     }
 
