@@ -289,4 +289,25 @@ final class SessionModelTests: XCTestCase {
                        TabsFile(tabs: [.init(vaultId: "v1", hostId: "h1", endpointId: "e1")], selected: 0))
         XCTAssertFalse(TabsFile.addVaultIds(at: url, vaultId: "v2"), "ids already there stay")
     }
+
+    /// Disconnect ends a live session and leaves the tab, offering Connect;
+    /// it does nothing to a tab that isn't live.
+    @MainActor
+    func testDisconnectKeepsTheTab() {
+        let tab = SessionTab(hostId: "h", endpointId: "e", hostName: "pc", graphical: .vnc, settings: .standard)
+        tab.disconnect()
+        XCTAssertEqual(tab.phase, .notConnected)
+
+        for live in [SessionState.connecting, .authenticating, .connected, .reconnecting(attempt: 2, nextRetrySecs: 4)] {
+            tab.apply(.state(state: live))
+            XCTAssertTrue(tab.phase.isLive)
+            tab.disconnect()
+            XCTAssertEqual(tab.phase, .notConnected, "\(live)")
+            XCTAssertNil(tab.prompt)
+        }
+
+        tab.apply(.closed(reason: .network(kind: .refused)))
+        tab.disconnect()
+        if case .closed = tab.phase {} else { XCTFail("a closed tab keeps its message, got \(tab.phase)") }
+    }
 }

@@ -87,6 +87,9 @@ struct SessionCommands: Commands {
             }
             .keyboardShortcut(.return, modifiers: [.command, .option])
             .disabled(!canConnect)
+            Button("Disconnect") { sessions?.selected?.disconnect() }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(!canDisconnect)
             Divider()
             Button("Show Next Tab") { sessions?.selectNext() }
                 .keyboardShortcut(.tab, modifiers: .control)
@@ -115,6 +118,8 @@ struct SessionCommands: Commands {
     private var closesTab: Bool {
         unlocked && sessions?.selected != nil && store.library?.sheet == nil
     }
+
+    private var canDisconnect: Bool { unlocked && sessions?.selected?.phase.isLive == true }
 
     /// Font sizes are for terminal tabs.
     private var canSize: Bool { unlocked && sessions?.selected?.terminal != nil }

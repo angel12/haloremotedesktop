@@ -31,10 +31,22 @@ struct TabActions: View {
         Button("Close", systemImage: "xmark") { sessions.requestClose(tab) }
         Button("Reconnect", systemImage: "arrow.clockwise") { sessions.connect(tab, library: library) }
             .disabled({ if case .unavailable = tab.phase { return true } else { return false } }())
+        DisconnectButton(tab: tab)
         Button("Duplicate", systemImage: "plus.square.on.square") { sessions.duplicate(tab, library: library) }
         Button("Edit Connection", systemImage: "slider.horizontal.3") {
             sessions.editRequest = EditRequest(vault: tab.vaultId, host: tab.hostId, endpoint: tab.endpointId)
         }
+    }
+}
+
+/// Ends a tab's session and keeps the tab, to connect again later. Only while it's live.
+struct DisconnectButton: View {
+    let tab: SessionTab
+
+    var body: some View {
+        Button("Disconnect", systemImage: "bolt.horizontal.circle") { tab.disconnect() }
+            .disabled(!tab.phase.isLive)
+            .accessibilityIdentifier("disconnect")
     }
 }
 

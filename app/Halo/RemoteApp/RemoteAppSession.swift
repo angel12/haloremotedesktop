@@ -55,7 +55,7 @@ final class RemoteAppSession {
             let app = RemoteAppSession(name: info.name, session: session, scale: scale,
                                        origin: CGPoint(x: frame.minX, y: frame.maxY))
             sessions.append(app)
-            remoteAppLog.notice("opening \(info.name, privacy: .public) on \(info.host, privacy: .public)")
+            remoteAppLog.notice("opening \(info.name, privacy: .public) on \(info.host, privacy: .private)")
             app.start()
         } catch {
             alert("Couldn't open the RemoteApp.", presentableMessage(error))

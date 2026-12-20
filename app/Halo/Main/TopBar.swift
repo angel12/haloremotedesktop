@@ -50,7 +50,8 @@ struct TopBar: ToolbarContent {
 }
 
 /// ⋯: the selected screen's controls (Power, Display, Send Keys, keyboard,
-/// touch mode, full screen), then Connect, Credentials, Settings, Lock and the inspector.
+/// touch mode, full screen) and the selected tab's Disconnect, then Connect,
+/// Credentials, Settings, Lock and the inspector.
 struct MoreMenu: View {
     @Environment(AppStore.self) private var store
     @Environment(LibraryStore.self) private var library
@@ -69,9 +70,10 @@ struct MoreMenu: View {
         let confirming = screen.flatMap { tab in asking.map { (tab, $0) } }
         let confirmation = confirming.flatMap { tab, action in action.confirmation(name: tab.guestName) }
         Menu {
-            if let tab = screen {
+            if let tab = sessions.selected {
                 Section(tab.title) {
-                    ScreenMenuItems(tab: tab, asking: $asking).tabLibrary(tab)
+                    if tab.graphics != nil { ScreenMenuItems(tab: tab, asking: $asking).tabLibrary(tab) }
+                    DisconnectButton(tab: tab)
                 }
             }
             Section {

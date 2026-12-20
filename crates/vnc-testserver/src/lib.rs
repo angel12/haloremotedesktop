@@ -35,6 +35,9 @@ pub struct TestVncConfig {
     pub height: u16,
     pub extended_desktop_size: bool,
     pub name: String,
+    /// A picture to show instead of the test pattern, as BGRX rows of `width` × `height`
+    /// (screenshots show a made-up desktop). A size change still draws the pattern.
+    pub picture: Option<Vec<u8>>,
 }
 
 impl Default for TestVncConfig {
@@ -51,6 +54,7 @@ impl Default for TestVncConfig {
             height: 200,
             extended_desktop_size: true,
             name: "Halo test".into(),
+            picture: None,
         }
     }
 }
@@ -191,7 +195,14 @@ impl TestVncServer {
         let frame = Frame {
             w: config.width,
             h: config.height,
-            pixels: pattern(config.width, config.height),
+            pixels: match &config.picture {
+                Some(p)
+                    if p.len() == usize::from(config.width) * usize::from(config.height) * 4 =>
+                {
+                    p.clone()
+                }
+                _ => pattern(config.width, config.height),
+            },
         };
         let state = Arc::new(State {
             config,

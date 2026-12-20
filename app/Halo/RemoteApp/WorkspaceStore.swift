@@ -43,7 +43,7 @@ final class WorkspaceStore {
     @ObservationIgnored private let dir: URL
     @ObservationIgnored private var listURL: URL { dir.appending(path: "workspaces.json") }
 
-    init(dir: URL = URL.applicationSupportDirectory.appending(path: "Halo/workspaces", directoryHint: .isDirectory)) {
+    init(dir: URL = LaunchConfig.dataDirectory.appending(path: "workspaces", directoryHint: .isDirectory)) {
         self.dir = dir
         if let data = try? Data(contentsOf: listURL),
            let list = try? JSONDecoder().decode([SavedWorkspace].self, from: data) {
