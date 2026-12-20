@@ -47,8 +47,11 @@ async fn pokes_pull_and_local_edits_push_after_a_quiet_period() {
         b.envelope("r1").as_deref() == Some(&b"draft 4"[..])
     })
     .await;
-    assert_eq!(a.pending_count(), 0);
-    assert_eq!(sa.vault_state(vault), Some(SyncState::Synced));
+    // The phone can see the push before the Mac has recorded it as done.
+    eventually("the Mac has nothing left to push", || {
+        a.pending_count() == 0 && sa.vault_state(vault) == Some(SyncState::Synced)
+    })
+    .await;
 
     b.edit("r2", b"from the phone");
     sb.local_change(vault);
