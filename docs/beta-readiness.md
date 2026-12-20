@@ -26,12 +26,12 @@ Everything else that the data relies on checked out:
 
 ## Should fix soon
 
-- **Wrong-passphrase rate limiting** (spec §8). Only Argon2's cost (about half a second) slows guessing on the lock screen. It doesn't matter against someone who has the file, but the spec asks for it.
+- ~~**Wrong-passphrase rate limiting**~~ (spec §8). Fixed for 1.0: after five wrong passphrases or Recovery Keys in a row, each try waits 30 s, 1 min, 5 min, then 15 min (`UnlockThrottle`). The count is kept in Halo's folder, so quitting doesn't reset it.
 - **Restore vs sync state.** A restored database brings back an old outbox and old `remote_version`s. The sync work owns this (core-foundation follow-ups, "Restore vs sync state"). Until sync lands, restore is safe.
 - **Snapshots only when you unlock.** On a Mac that stays unlocked for days (auto-lock Never), no new daily snapshot is taken. Take one on a timer, or when the app comes to the front.
 - **Sidebar:** no multi-select (the Rust API already takes lists), no Recents (last 10), and no Duplicate or New Credential in the context menu.
-- **Sessions:** no tear-off tabs into their own window (two remote screens side by side), no Disconnect in the session toolbar, no toolbar on SSH tabs, and no live clipboard switch.
-- **Export Diagnostics** has no log lines yet. The app shell spec asks for the last 500.
+- **Sessions:** no tear-off tabs into their own window (two remote screens side by side), no toolbar on SSH tabs, and no live clipboard switch. Disconnect was added for 1.0: ⋯ More, the tab's context menu and Session ▸ Disconnect (⇧⌘D). It keeps the tab, to connect again.
+- ~~**Export Diagnostics** has no log lines yet.~~ Fixed for 1.0: it ends with up to 500 of this launch's Halo log lines, with IP addresses and host names removed (`DiagnosticsLog`). Earlier launches aren't included.
 - **Manual checklists:** most of the VNC checklist and all of the RDP checklist (`2026-10-30-rdp-manual-checklist.md`, "Result: not yet run") are still open. Run the RDP sections against the Windows PC in the first week: certificate trust and change, the sign-in forms, display scaling, keyboard layouts and sound. Also record the golden fixtures (E1 Task 10 Step 5).
 - **RDP sound:** Windows' 186 ms sound blocks are longer than the jitter buffer's targets (E3 follow-up). Fix it if you hear gaps.
 

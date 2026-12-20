@@ -260,6 +260,14 @@ final class SessionTab: Identifiable {
         audio?.stop()
     }
 
+    /// Ends the session but keeps the tab, which then offers Connect again.
+    func disconnect() {
+        guard phase.isLive else { return }
+        sessionLog.notice("\(self.hostId, privacy: .public): disconnected by the user")
+        detach()
+        phase = .notConnected
+    }
+
     /// The tab is going away: also stops its display link.
     func shutDown() {
         graphics?.stop()

@@ -1,6 +1,9 @@
 import Foundation
 import Observation
+import os
 import SwiftUI
+
+let vaultLog = Logger(subsystem: "com.spencermcguire.halord", category: "vault")
 
 enum AppPhase: Equatable {
     case loading
@@ -78,6 +81,9 @@ final class AppStore {
     @ObservationIgnored private let keyStore: VaultKeyStore
     @ObservationIgnored private let cloudContainer: String?
     @ObservationIgnored private let tabsURL: URL?
+    /// Wrong passphrases and Recovery Keys in a row, kept in Halo's folder.
+    @ObservationIgnored private var throttle: UnlockThrottle
+    @ObservationIgnored private let throttleURL: URL
     @ObservationIgnored private var started = false
     /// True while Welcome creates the first vault, so a listener-driven `.unlocked`
     /// can't flash before the Recovery Key screen.
@@ -114,6 +120,8 @@ final class AppStore {
         self.cloudContainer = cloudContainer
         cloudAvailable = !(cloudContainer ?? "").isEmpty
         tabsURL = remembersTabs ? root.appending(path: TabsFile.fileName) : nil
+        throttleURL = root.appending(path: UnlockThrottle.fileName)
+        throttle = UnlockThrottle.load(from: throttleURL)
         workspace = Workspace(layoutFile: remembersTabs ? root.appending(path: ScreenLayout.fileName) : nil)
         sessions = SessionStore(dataDir: remembersTabs ? root : nil)
         do {
@@ -444,6 +452,7 @@ final class AppStore {
     /// Unlocks vault `id`, else the first locked vault. A server vault takes its account's
     /// Halo passphrase, which unlocks every vault of that server.
     func unlockWithPassphrase(_ passphrase: String, vault id: String? = nil) async -> Bool {
+        if refusedByThrottle(vault: id) { return false }
         if let server = server(of: unlockCandidate(id)) {
             return await unlockServerVaults(server, secret: passphrase, isRecoveryKey: false)
         }
@@ -451,6 +460,7 @@ final class AppStore {
     }
 
     func unlockWithRecovery(_ code: String, vault id: String? = nil) async -> Bool {
+        if refusedByThrottle(vault: id) { return false }
         if let server = server(of: unlockCandidate(id)) {
             return await unlockServerVaults(server, secret: code, isRecoveryKey: true)
         }
@@ -537,7 +547,8 @@ final class AppStore {
         try unlockedVault(id).exportQuarantine()
     }
 
-    /// A plain-text report with no addresses or secrets.
+    /// A plain-text report with no addresses or secrets: the app and vault state, then
+    /// this launch's last log lines (`DiagnosticsLog`).
     func diagnosticsReport() throws -> URL {
         let info = Bundle.main.infoDictionary
         let version = "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))"
@@ -549,6 +560,9 @@ final class AppStore {
         Vaults: \(vaults.count)
         Unreadable items: \(status.quarantined)
         Items needing a newer version: \(status.unreadable + status.newerSchema)
+
+        Log since Halo opened (last \(DiagnosticsLog.lineLimit) lines, addresses removed):
+        \(DiagnosticsLog.recentLines().joined(separator: "\n"))
         """
         let url = FileManager.default.temporaryDirectory.appending(path: "halo-diagnostics.txt")
         try report.write(to: url, atomically: true, encoding: .utf8)
@@ -1309,9 +1323,10 @@ final class AppStore {
         }
         do {
             try await unlockKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey)
+            unlockSucceeded()
             return true
         } catch {
-            let text = presentableMessage(error)
+            let text = unlockFailed(error)
             if phase == .locked { message = text } else { notify(server, text) }
             return false
         }
@@ -1391,13 +1406,54 @@ final class AppStore {
         defer { busy = false }
         do {
             let saved = try await vault.unlock(call)
+            unlockSucceeded()
             derivePhase()
             if !saved { message = Self.biometricsUnavailable }
             return true
         } catch {
-            if phase == .locked { message = presentableMessage(error) } else { vault.message = presentableMessage(error) }
+            let text = unlockFailed(error)
+            if phase == .locked { message = text } else { vault.message = text }
             return false
         }
+    }
+
+    // MARK: Unlock throttle
+
+    /// True, with a message saying how long to wait, while too many wrong tries in a
+    /// row hold off the next passphrase or Recovery Key.
+    private func refusedByThrottle(vault id: String?) -> Bool {
+        let now = Date.now
+        let before = throttle
+        let until = throttle.waitUntil(now: now)
+        if throttle != before { throttle.save(to: throttleURL) }
+        guard let until else { return false }
+        let text = UnlockThrottle.waitMessage(until: until, now: now)
+        if phase == .locked {
+            message = text
+        } else if let vault = unlockCandidate(id) {
+            if let server = server(of: vault) { notify(server, text) } else { vault.message = text }
+        }
+        vaultLog.notice("unlock refused: waiting after \(self.throttle.failures, privacy: .public) wrong tries")
+        return true
+    }
+
+    /// The message for a failed unlock. A wrong passphrase or Recovery Key counts
+    /// toward the throttle, and says so once the next try has to wait.
+    private func unlockFailed(_ error: Error) -> String {
+        let text = presentableMessage(error)
+        guard (error as? HaloError)?.kind == .wrongPassphrase else { return text }
+        let now = Date.now
+        throttle.recordFailure(now: now)
+        throttle.save(to: throttleURL)
+        vaultLog.notice("unlock failed: wrong passphrase or Recovery Key (\(self.throttle.failures, privacy: .public) in a row)")
+        guard let until = throttle.waitUntil(now: now) else { return text }
+        return "That didn't unlock the vault. \(UnlockThrottle.waitMessage(until: until, now: now))"
+    }
+
+    private func unlockSucceeded() {
+        guard throttle != UnlockThrottle() else { return }
+        throttle.reset()
+        throttle.save(to: throttleURL)
     }
 
     /// The vault a restore replaces when none is named: on the failed screen the one that
