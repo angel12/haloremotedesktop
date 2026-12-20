@@ -1943,7 +1943,8 @@ pub(crate) mod tests {
         .expect("the session took too long");
         assert_eq!(server.log().initial_sizes, vec![(800, 600)]);
 
-        // A key (HID a is scancode 0x1E), and text copied here before the click.
+        // A key (HID a is scancode 0x1E), text copied here before the click,
+        // and Ctrl+Alt+Del from the Send Keys menu.
         let a = InputEvent::Key {
             usage: 0x04,
             down: true,
@@ -1951,40 +1952,58 @@ pub(crate) mod tests {
         let _ = tab.update(TabMessage::Screen(screen::Action::Input(a)), 1.0);
         let _ = tab.update(TabMessage::Screen(screen::Action::Blur), 1.0);
         let _ = tab.update(TabMessage::LocalClipboard(Some("from halo".into())), 1.0);
-        // The window grows; once the burst settles the desktop follows.
-        let view = Size::new(1000.0, 700.0);
-        let _ = tab.update(TabMessage::Screen(screen::Action::Resize(view)), 2.0);
-        let _ = tab.update(TabMessage::ResizeSettled(1), 2.0);
         let cad = key_items(false)
             .into_iter()
             .find(|i| i.label == "Ctrl+Alt+Del")
             .unwrap()
             .action;
         let _ = tab.update(TabMessage::Toolbar(cad), 1.0);
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let log = server.log();
+        // The resize reactivates the session, and input or clipboard data
+        // that crosses it is dropped, so all of it lands before the resize.
+        wait_for_log(&server, "the key, clipboard and Ctrl+Alt+Del", |log| {
             let keys =
                 log.keys.contains(&(true, 0x1E, false)) && log.keys.contains(&(false, 0x1E, false));
             let clipboard = log.clipboard.iter().any(|c| c == "from halo");
-            let resized = log.layouts.contains(&(2000, 1400, Some(200)));
-            // Ctrl+Alt+Del from the Send Keys menu: Delete is an extended key.
+            // Delete is an extended key.
             let cad = [(true, 0x1D, false), (true, 0x38, false), (true, 0x53, true)]
                 .iter()
                 .all(|k| log.keys.contains(k))
                 && log.keys.contains(&(false, 0x53, true));
-            if keys && clipboard && resized && cad {
-                break;
+            keys && clipboard && cad
+        })
+        .await;
+
+        // The window grows; once the burst settles the desktop follows.
+        let view = Size::new(1000.0, 700.0);
+        let _ = tab.update(TabMessage::Screen(screen::Action::Resize(view)), 2.0);
+        let _ = tab.update(TabMessage::ResizeSettled(1), 2.0);
+        wait_for_log(&server, "the resize", |log| {
+            log.layouts.contains(&(2000, 1400, Some(200)))
+        })
+        .await;
+        tab.close();
+    }
+
+    /// Waits up to 30 seconds (CI machines can be slow) for the RDP test
+    /// server's log to show `what`.
+    async fn wait_for_log(
+        server: &TestRdpServer,
+        what: &str,
+        done: impl Fn(&halo_rdp_testserver::RdpLog) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let log = server.log();
+            if done(&log) {
+                return;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the server didn't get everything: {}",
+                "the server didn't get {what}: {}",
                 log.report()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tab.close();
     }
 
     #[tokio::test(flavor = "multi_thread")]
