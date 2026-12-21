@@ -11,7 +11,7 @@ for member in workspace["members"]:
     assert manifest.get("lints") == {"workspace": True}, f"{member}: inherit workspace lints"
     assert manifest["package"]["rust-version"] == {"workspace": True}, f"{member}: inherit MSRV"
 msrv = workspace["package"]["rust-version"]
-workflow = (root / ".gitea/workflows/ci.yml").read_text()
+workflow = (root / ".github/workflows/ci.yml").read_text()
 versions = re.findall(r"(?:toolchain: |cargo \+)(\d+\.\d+\.\d+)", workflow)
 assert versions and all(v == msrv + ".0" for v in versions), "CI compiler must match workspace MSRV"
 # The server image's builder (FROM rust:<version>-...) is pinned to the MSRV too.
