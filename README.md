@@ -333,7 +333,10 @@ same servers in-process.
 ## CI
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every pull request and on
-pushes to `main`. [Changed paths and dependencies](docs/rust-ci.md#which-checks-run) select the jobs on GitHub-hosted runners:
+pushes to `main`. [Changed paths and dependencies](docs/rust-ci.md#which-checks-run)
+select PR checks. Product changes on main run the full regression suite. Nightly
+runs, manual runs and `v*` tags also build device and Intel slices and check the
+iPad and Mac sidebar. All jobs use GitHub-hosted runners.
 
 - `msrv` (Linux): the policy script and `cargo check` on Rust 1.94.0.
 - `rust` (Linux): fmt, clippy, tests, rustdoc, and the `capture` feature tests.

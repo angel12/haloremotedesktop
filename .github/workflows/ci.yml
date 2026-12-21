@@ -2,7 +2,11 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+  schedule:
+    - cron: '17 8 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,6 +20,15 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
+      all_arch: ${{ steps.scope.outputs.all_arch }}
+      halo_server: ${{ steps.scope.outputs.halo_server }}
+      ffi_key: ${{ steps.scope.outputs.ffi_key }}
+      ssh_key: ${{ steps.scope.outputs.ssh_key }}
+      vnc_key: ${{ steps.scope.outputs.vnc_key }}
+      rdp_key: ${{ steps.scope.outputs.rdp_key }}
+      proxmox_key: ${{ steps.scope.outputs.proxmox_key }}
+      pikvm_key: ${{ steps.scope.outputs.pikvm_key }}
+      server_key: ${{ steps.scope.outputs.server_key }}
       apple_suites: ${{ steps.scope.outputs.apple_suites }}
       notices: ${{ steps.scope.outputs.notices }}
       msrv: ${{ steps.scope.outputs.msrv }}
@@ -255,6 +268,8 @@ jobs:
     if: needs.changes.outputs.unit == 'true' || needs.changes.outputs.ui == 'true'
     runs-on: xcode-27
     env:
+      ALL_ARCH: ${{ needs.changes.outputs.all_arch }}
+      HALO_SERVER: ${{ needs.changes.outputs.halo_server }}
       HALO_DERIVED: ${{ github.workspace }}/build/DerivedData
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
@@ -266,45 +281,109 @@ jobs:
             rustc -vV
             xcodebuild -version
             xcodebuild -showsdks
-            git ls-tree HEAD -- Cargo.toml Cargo.lock rust-toolchain.toml .cargo crates \
-              scripts/build-xcframework.sh .github/workflows/ci.yml
           } > "$RUNNER_TEMP/native-inputs"
           echo "version=$(shasum -a 256 "$RUNNER_TEMP/native-inputs" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
         shell: bash
-      # Only exact matches can bypass Cargo. Swift edits do not change the
-      # XCFramework, generated bindings or Rust test servers.
-      - uses: actions/cache/restore@v5
-        id: native
+      # Each target and server has a separate exact key. Keep these files
+      # outside target/ so Cargo dependency restores cannot overwrite them.
+      - uses: actions/cache@v5
         with:
-          key: native-v1-${{ steps.toolchain.outputs.version }}
-          path: &native-paths |
-            target/xcframework/HaloCore.xcframework
-            app/Generated/halo_ffi.swift
-            target/debug/test-sshd
-            target/debug/test-vncd
-            target/debug/test-rdpd
-            target/debug/test-pved
-            target/debug/test-kvmd
-      - if: steps.native.outputs.cache-hit != 'true'
-        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin
+          path: build/native/aarch64-apple-darwin
+          key: slice-v1-mac-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
+      - uses: actions/cache@v5
+        with:
+          path: build/native/aarch64-apple-ios-sim
+          key: slice-v1-sim-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
+      - uses: actions/cache@v5
+        if: env.ALL_ARCH == 'true'
+        with:
+          path: build/native/aarch64-apple-ios
+          key: slice-v1-device-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
+      - uses: actions/cache@v5
+        if: env.ALL_ARCH == 'true'
+        with:
+          path: build/native/x86_64-apple-darwin
+          key: slice-v1-intel-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
+      - uses: actions/cache@v5
+        with:
+          path: build/servers/test-sshd
+          key: server-v1-ssh-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ssh_key }}
+      - uses: actions/cache@v5
+        with:
+          path: build/servers/test-vncd
+          key: server-v1-vnc-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.vnc_key }}
+      - uses: actions/cache@v5
+        with:
+          path: build/servers/test-rdpd
+          key: server-v1-rdp-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.rdp_key }}
+      - uses: actions/cache@v5
+        with:
+          path: build/servers/test-pved
+          key: server-v1-proxmox-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.proxmox_key }}
+      - uses: actions/cache@v5
+        with:
+          path: build/servers/test-kvmd
+          key: server-v1-pikvm-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.pikvm_key }}
+      - uses: actions/cache@v5
+        if: env.HALO_SERVER == 'true'
+        with:
+          path: build/servers/test-halo-server
+          key: server-v1-server-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.server_key }}
+      - name: Check for missing native outputs
+        id: missing
+        run: |
+          targets=(aarch64-apple-darwin aarch64-apple-ios-sim)
+          if [[ "$ALL_ARCH" == true ]]; then
+            targets+=(aarch64-apple-ios x86_64-apple-darwin)
+          fi
+          for target in "${targets[@]}"; do
+            if [[ ! -f "build/native/$target/libhalo_ffi.a" ]]; then
+              rustup target add "$target"
+              echo "cargo=true" >> "$GITHUB_OUTPUT"
+            fi
+          done
+          servers=(sshd vncd rdpd pved kvmd)
+          if [[ "$HALO_SERVER" == true ]]; then servers+=(halo-server); fi
+          for server in "${servers[@]}"; do
+            if [[ ! -x "build/servers/test-$server" ]]; then
+              echo "cargo=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
       - uses: Swatinem/rust-cache@v2
+        if: steps.missing.outputs.cargo == 'true'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-        if: steps.native.outputs.cache-hit != 'true'
-      - name: Build XCFramework
-        if: steps.native.outputs.cache-hit != 'true'
-        run: scripts/build-xcframework.sh
-      - name: Build test-sshd, test-vncd, test-rdpd, test-pved and test-kvmd
-        if: steps.native.outputs.cache-hit != 'true'
+      - name: Assemble XCFramework
         run: |
-          cargo build --locked -p halo-ssh-testserver --bin test-sshd -p halo-vnc-testserver --bin test-vncd \
-            -p halo-rdp-testserver --bin test-rdpd -p halo-proxmox-testserver --bin test-pved \
-            -p halo-pikvm-testserver --bin test-kvmd
-      - uses: actions/cache/save@v5
-        if: steps.native.outputs.cache-hit != 'true'
+          if [[ "$ALL_ARCH" == true ]]; then
+            scripts/build-xcframework.sh --ci-all
+          else
+            scripts/build-xcframework.sh --ci-test
+          fi
+      - name: Build missing test servers
+        if: steps.missing.outputs.cargo == 'true'
+        run: |
+          mkdir -p build/servers
+          args=()
+          bins=()
+          for pair in ssh:sshd vnc:vncd rdp:rdpd proxmox:pved pikvm:kvmd server:halo-server; do
+            if [[ "$pair" == server:* && "$HALO_SERVER" != true ]]; then continue; fi
+            bin="test-${pair#*:}"
+            if [[ ! -x "build/servers/$bin" ]]; then
+              args+=(-p "halo-${pair%%:*}-testserver" --bin "$bin")
+              bins+=("$bin")
+            fi
+          done
+          if (( ${#bins[@]} )); then
+            cargo build --locked "${args[@]}"
+            for bin in "${bins[@]}"; do cp "target/debug/$bin" build/servers/; done
+          fi
+      - name: Cache Swift package sources
+        uses: actions/cache@v5
         with:
-          key: ${{ steps.native.outputs.cache-primary-key }}
-          path: *native-paths
+          path: build/DerivedData/SourcePackages
+          key: swiftpm-v1-${{ runner.arch }}-${{ hashFiles('app/project.yml') }}
       - name: XcodeGen
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Metal Toolchain
@@ -319,22 +398,22 @@ jobs:
             -destination 'generic/platform=iOS Simulator' -derivedDataPath "$HALO_DERIVED" \
             -skipPackagePluginValidation ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
           cd "$HALO_DERIVED/Build/Products"
-          mv ./*.xctestrun ios.xctestrun
-      - name: Build macOS unit tests
+          mv ./Halo_iphonesimulator*.xctestrun ios.xctestrun
+      - name: Build macOS tests
         if: needs.changes.outputs.unit == 'true'
         run: |
           xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo \
-            -destination 'platform=macOS' -only-testing:HaloTests \
+            -destination 'platform=macOS' \
             -derivedDataPath "$HALO_DERIVED" -skipPackagePluginValidation \
             CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
             HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
           cd "$HALO_DERIVED/Build/Products"
-          mv ./Halo*.xctestrun macos.xctestrun
+          mv ./Halo_macosx*.xctestrun macos.xctestrun
       - name: Preserve test bundle symlinks and executable modes
         run: |
           # The static libraries are already linked into the apps.
           tar --exclude '*/libhalo_ffi.a' -cf tests.tar \
-            target/debug/test-{sshd,vncd,rdpd,pved,kvmd} \
+            -C build servers \
             -C "$HALO_DERIVED/Build/Products" .
       - uses: actions/upload-artifact@v7
         with:
@@ -361,38 +440,40 @@ jobs:
           mkdir -p build
           tar -xf tests.tar -C build
       - name: Simulator
-        # The tests' own iPhone. The newest iOS runtime may not run an iPhone 18 Pro
-        # ("Incompatible device"), so take the newest runtime that does, else that
-        # runtime's newest iPhone.
+        if: matrix.suite.name != 'mac-ui'
+        env:
+          FAMILY: ${{ matrix.suite.name == 'ipad' && 'iPad' || 'iPhone' }}
         run: |
-          name="Halo CI iPhone 18 Pro"
           read -r runtime devicetype < <(xcrun simctl list runtimes available -j | python3 -c '
-          import json, sys
-          want = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+          import json, os, sys
+          family = os.environ["FAMILY"]
           ios = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS"]
           ios.sort(key=lambda r: [int(p) for p in r["version"].split(".")], reverse=True)
-          for r in ios:
-              print(r["identifier"], [t["identifier"] for t in r.get("supportedDeviceTypes", [])], file=sys.stderr)
-          for r in ios:
-              if any(t["identifier"] == want for t in r.get("supportedDeviceTypes", [])):
-                  print(r["identifier"], want); sys.exit()
-          phones = [t["identifier"] for t in ios[0].get("supportedDeviceTypes", []) if t.get("productFamily") == "iPhone"]
-          print(ios[0]["identifier"], phones[-1])')
-          udid=$(xcrun simctl create "$name" "$devicetype" "$runtime")
-          echo "created $name: $devicetype on $runtime"
+          for runtime in ios:
+              models = [d["identifier"] for d in runtime.get("supportedDeviceTypes", [])
+                        if d.get("productFamily") == family and "iPhone-Duo" not in d["identifier"]]
+              if models:
+                  preferred = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+                  print(runtime["identifier"], preferred if preferred in models else models[-1])
+                  sys.exit()
+          sys.exit(f"No available {family} runtime")')
+          udid=$(xcrun simctl create "Halo CI $FAMILY" "$devicetype" "$runtime")
+          echo "created $udid: $devicetype on $runtime"
           echo "HALO_SIM=id=$udid" >> "$GITHUB_ENV"
+          xcrun simctl boot "$udid"
       - name: Start test-sshd, test-vncd, test-rdpd, test-pved and test-kvmd
+        if: matrix.suite.name != 'mac-ui' && matrix.suite.name != 'ipad'
         # UI and session tests sign in to them (the simulator shares this network): test-sshd on
         # 127.0.0.1:2222, test-vncd on 127.0.0.1:5959 with the log the UI tests read on 5960, and
         # test-rdpd on 127.0.0.1:3390 with its log on 3391 (3392 rotates its certificate, so don't probe it),
         # test-pved on 127.0.0.1:8007 with its log on 8008 (8009 rotates its certificate, so don't probe it),
         # and test-kvmd on 127.0.0.1:8443 with its log on 8444 (8445 switches its video signal, so don't probe it).
         run: |
-          nohup build/target/debug/test-sshd --port 2222 > build/test-sshd.log 2>&1 &
-          nohup build/target/debug/test-vncd --port 5959 > build/test-vncd.log 2>&1 &
-          nohup build/target/debug/test-rdpd --port 3390 > build/test-rdpd.log 2>&1 &
-          nohup build/target/debug/test-pved --port 8007 > build/test-pved.log 2>&1 &
-          nohup build/target/debug/test-kvmd --port 8443 > build/test-kvmd.log 2>&1 &
+          nohup build/servers/test-sshd --port 2222 > build/test-sshd.log 2>&1 &
+          nohup build/servers/test-vncd --port 5959 > build/test-vncd.log 2>&1 &
+          nohup build/servers/test-rdpd --port 3390 > build/test-rdpd.log 2>&1 &
+          nohup build/servers/test-pved --port 8007 > build/test-pved.log 2>&1 &
+          nohup build/servers/test-kvmd --port 8443 > build/test-kvmd.log 2>&1 &
           for _ in $(seq 1 40); do
             nc -z 127.0.0.1 2222 && nc -z 127.0.0.1 5959 && nc -z 127.0.0.1 5960 \
               && nc -z 127.0.0.1 3390 && nc -z 127.0.0.1 3391 \
@@ -402,6 +483,18 @@ jobs:
           done
           cat build/test-sshd.log build/test-vncd.log build/test-rdpd.log build/test-pved.log \
             build/test-kvmd.log; exit 1
+      - name: Start an isolated Halo account server
+        if: matrix.suite.server
+        run: |
+          nohup build/servers/test-halo-server > build/test-halo-server.log 2>&1 &
+          pid=$!
+          for _ in $(seq 1 90); do
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            if nc -z 127.0.0.1 8787; then exit 0; fi
+            sleep 1
+          done
+          cat build/test-halo-server.log
+          exit 1
       - name: macOS and iOS unit tests
         if: matrix.suite.name == 'unit'
         run: |
@@ -409,11 +502,19 @@ jobs:
             -destination 'platform=macOS' -only-testing:HaloTests -resultBundlePath build/macos.xcresult
           xcodebuild test-without-building -xctestrun build/ios.xctestrun \
             -destination "$HALO_SIM" -only-testing:HaloTests -resultBundlePath build/ios-unit.xcresult
+      - name: macOS sidebar UI tests
+        if: matrix.suite.name == 'mac-ui'
+        env:
+          FILTERS: ${{ matrix.suite.filters }}
+        run: >
+          xcodebuild test-without-building -xctestrun build/macos.xctestrun
+          -destination 'platform=macOS' "$FILTERS" -resultBundlePath build/mac-ui.xcresult
       - name: iOS UI tests
-        if: matrix.suite.name != 'unit'
+        if: matrix.suite.name != 'unit' && matrix.suite.name != 'mac-ui'
         timeout-minutes: 40
         env:
           FILTERS: ${{ matrix.suite.filters }}
+          ACCOUNT_FLOW: ${{ matrix.suite.server }}
         run: |
           (
             seen=" "
@@ -440,11 +541,17 @@ jobs:
           watcher=$!
           status=0
           read -ra filters <<< "$FILTERS"
+          policy=(-default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600
+                  -retry-tests-on-failure -test-iterations 2)
+          # Multi-device account flows wait for fresh sign-in codes and cannot
+          # retry against the same mutated accounts.
+          if [[ "$ACCOUNT_FLOW" == true ]]; then
+            policy=(-default-test-execution-time-allowance 900 -maximum-test-execution-time-allowance 900)
+          fi
           xcodebuild test-without-building -xctestrun build/ios.xctestrun \
             -destination "$HALO_SIM" "${filters[@]}" \
             -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
-            -retry-tests-on-failure -test-iterations 2 \
+            "${policy[@]}" \
             -collect-test-diagnostics never \
             -resultBundlePath build/ios-ui.xcresult || status=$?
           kill "$watcher" 2>/dev/null || true

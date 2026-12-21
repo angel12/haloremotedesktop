@@ -10,14 +10,21 @@ extension XCUIApplication {
     }
 
     /// Launches with a fresh data folder and no Keychain, then creates a vault and lands unlocked.
-    static func freshUnlocked(passphrase: String = "correct horse battery",
-                              dataName: String = "uitest-\(UUID().uuidString)") -> XCUIApplication {
+    static func freshUnlocked(dataName: String = "uitest-\(UUID().uuidString)",
+                              throughUI: Bool = false) -> XCUIApplication {
         let app = XCUIApplication.forTesting()
         app.launchArguments += [
             "-HaloTestDataName", dataName,
             "-HaloResetData", "YES",
             "-HaloNoKeychain", "YES",
         ]
+        if !throughUI {
+            app.launchArguments += ["-HaloSeedTestVault", "YES"]
+            app.launch()
+            XCTAssertTrue(app.descendants(matching: .any)["mainView"].waitForExistence(timeout: 20))
+            return app
+        }
+        let passphrase = "correct horse battery"
         app.launch()
         app.buttons["createVault"].tap()
         let pass = app.secureTextFields["passphrase"]
