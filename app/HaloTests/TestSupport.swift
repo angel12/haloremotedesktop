@@ -113,6 +113,9 @@ enum TestHaloServer {
             }
         }
         guard ok else { return "" }
+        // EOF requests the local account code immediately. Without it the
+        // server waits a second for an optional directory username.
+        guard shutdown(fd, SHUT_WR) == 0 else { return "" }
         var timeout = timeval(tv_sec: 40, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var out = Data()
@@ -125,24 +128,42 @@ enum TestHaloServer {
         return String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Signs `store` in and unlocks the key pair, setting it up when this server's user has
-    /// none yet (or unlocking it when another device finished first).
+    private enum SetupFailure: Error {
+        case missingCode, unexpectedChallenge
+    }
+
+    /// Sign-in registers a device, so a lost response is unsafe to replay.
     @MainActor
     static func signIn(_ store: AppStore) async throws -> ServerStore {
-        let totp = await Task.detached { code() }.value
-        guard case .signedIn(let account) = try await store.signInToServer(
-            url: url, username: username, password: password, totp: totp) else {
-            throw HaloError.Failed(kind: .signInFailed, message: "The test server asked for a second step.",
-                                   retryable: false)
-        }
-        let (server, hasKeyPair) = (account.server, account.hasKeyPair)
-        if !hasKeyPair {
+        var stage = "get sign-in code"
+        do {
+            let totp = await Task.detached { code() }.value
+            guard !totp.isEmpty else { throw SetupFailure.missingCode }
+            stage = "sign in"
+            let step = try await store.signInToServer(
+                url: url, username: username, password: password, totp: totp)
+            guard case .signedIn(let account) = step else { throw SetupFailure.unexpectedChallenge }
+            let server = account.server
+            if !account.hasKeyPair {
+                stage = "create key pair"
+                do {
+                    _ = try await store.setUpKeyPair(server, passphrase: passphrase)
+                    return server
+                } catch let error as HaloError where error.kind == .keyPairExists {}
+            }
+            stage = "unlock key pair"
+            // Only the existing key-pair GET is safe to repeat.
             do {
-                _ = try await store.setUpKeyPair(server, passphrase: passphrase)
-                return server
-            } catch let error as HaloError where error.kind == .keyPairExists {}
+                try await store.unlockKeyPair(server, secret: passphrase, isRecoveryKey: false)
+            } catch let error as HaloError where error.kind == .serverUnreachable && error.isRetryable {
+                print("TestHaloServer lost the key-pair connection, retrying once")
+                try await store.unlockKeyPair(server, secret: passphrase, isRecoveryKey: false)
+            }
+            return server
+        } catch {
+            // XCTest can lose the underlying error during serialization.
+            print("TestHaloServer failed to \(stage): \(error)")
+            throw error
         }
-        try await store.unlockKeyPair(server, secret: passphrase, isRecoveryKey: false)
-        return server
     }
 }
