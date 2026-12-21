@@ -4,7 +4,7 @@ import re
 import unittest
 from unittest.mock import patch
 
-from ci_changes import FLAGS, apple_suites, select
+from ci_changes import FLAGS, SERVER_GROUPS, UI_GROUPS, apple_suites, native_keys, plan, select
 
 
 class RoutingTests(unittest.TestCase):
@@ -14,7 +14,7 @@ class RoutingTests(unittest.TestCase):
         paths = ["app/HaloTests/StoreTests.swift", "app/HaloUITests/SessionFlowTests.swift"]
         flags, _ = select(paths)
         self.assertCountEqual([s["name"] for s in apple_suites(flags, paths)],
-                              ["unit", "sessions", "desktop", "console", "other"])
+                              ["unit", "sessions"])
 
     def test_ui_classes_run_once(self):
         classes = set()
@@ -43,8 +43,56 @@ class RoutingTests(unittest.TestCase):
         for addition in ("    extension XCUIApplication {}",
                          "#if os(iOS)\n    final class NewFlowTests : XCTestCase {}\n#endif"):
             with patch.object(Path, "read_text", return_value=source + "\n" + addition):
-                self.assertEqual(len(groups("ProxmoxFlowTests.swift")), 4)
-        self.assertEqual(len(groups("UITestSupport.swift")), 4)
+                self.assertEqual(len(groups("ProxmoxFlowTests.swift")), len(UI_GROUPS) + 1)
+        self.assertEqual(len(groups("UITestSupport.swift")), len(UI_GROUPS) + 1)
+
+    def test_pr_scope_and_main_regressions(self):
+        for path, expected in {
+            "crates/proto-rdp/src/client.rs": {"unit", "desktop"},
+            "app/Halo/Sidebar/NodeRows.swift": {"unit", "other"},
+            "app/Halo/Sessions/TerminalController.swift": {"unit", "sessions"},
+            "app/Halo/Graphics/TouchInput.swift": {"unit", "desktop", "sessions", "console"},
+            "crates/desktop/src/main.rs": set(),
+        }.items():
+            with self.subTest(path=path):
+                flags, _, suites = plan([path], "pull_request")
+                self.assertEqual({s["name"] for s in suites}, expected)
+                merged, packages, suites = plan([path], "push")
+                self.assertEqual(packages, "--workspace")
+                self.assertEqual(merged & {"desktop", "docker"}, flags & {"desktop", "docker"})
+                self.assertEqual(suites, apple_suites(set(FLAGS)))
+        self.assertEqual(plan(["README.md"], "push"), (set(), "", []))
+
+    def test_full_suite_isolates_accounts(self):
+        for event in ("schedule", "workflow_dispatch", "push"):
+            flags, packages, suites = plan(["README.md"], event, exhaustive=True)
+            self.assertEqual({s["name"] for s in suites},
+                             set(UI_GROUPS) | {"unit", "other", "ipad", "mac-ui"})
+            self.assertEqual(flags, set(FLAGS))
+            self.assertEqual(packages, "--workspace")
+            self.assertEqual({s["name"] for s in suites if s["server"]}, SERVER_GROUPS | {"unit"})
+        _, _, suites = plan(["app/HaloTests/ServerAccountTests.swift"], "pull_request")
+        self.assertTrue(suites[0]["server"])
+
+    def test_native_inputs(self):
+        # Model a change to a tracked path without touching the checkout.
+        def keys(changed):
+            def tree(args):
+                return b"new" if any(changed.startswith(p + "/") or changed == p
+                                     for p in args[args.index("--") + 1:]) else b"old"
+            with patch("ci_changes.subprocess.check_output", side_effect=tree):
+                return dict(native_keys())
+
+        baseline = keys("app/Halo/RootView.swift")
+        for path, expected in {
+            "crates/desktop/src/main.rs": set(),
+            "crates/server/src/main.rs": {"server"},
+            "crates/ffi/src/lib.rs": {"ffi"},
+            "crates/h264/tests/fixtures/solid-320x240.h264": {"ffi", "pikvm"},
+            "Cargo.lock": set(baseline),
+        }.items():
+            updated = keys(path)
+            self.assertEqual({k for k in baseline if baseline[k] != updated[k]}, expected, path)
 
     def test_cross_crate_fixtures(self):
         flags, args = select(["crates/h264/tests/fixtures/solid-320x240.h264"])

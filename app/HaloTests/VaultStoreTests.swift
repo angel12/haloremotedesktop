@@ -3,6 +3,28 @@ import XCTest
 
 @MainActor
 final class VaultStoreTests: XCTestCase {
+    #if DEBUG
+    func testUITestSeedCreatesAnIsolatedVaultThatCanBeUnlockedAgain() async throws {
+        let defaults = UserDefaults.standard
+        let original = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(original, forName: UserDefaults.argumentDomain) }
+        let name = "uitest-\(UUID().uuidString)"
+        let root = FileManager.default.temporaryDirectory.appending(path: name, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        defaults.setVolatileDomain(original.merging([
+            "HaloTestDataName": name, "HaloResetData": true,
+            "HaloNoKeychain": true, "HaloSeedTestVault": true,
+        ]) { _, value in value }, forName: UserDefaults.argumentDomain)
+        let store = AppStore(root: root, keyStore: NullKeyStore())
+        await store.start()
+        XCTAssertEqual(store.phase, .unlocked)
+        XCTAssertEqual(store.vaults.map { $0.name }, ["Halo"])
+        store.lock()
+        let unlocked = await store.unlockWithPassphrase("correct horse battery")
+        XCTAssertTrue(unlocked)
+    }
+    #endif
+
     /// Spec §6: an install from before multiple vaults opens as its one vault.
     func testAnOldInstallOpensAsItsOneVault() async throws {
         let root = URL(filePath: TestVault.freshDir())

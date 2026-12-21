@@ -204,7 +204,19 @@ final class AppStore {
         if phase == .locked { await unlockWithBiometrics() }
         resumePendingMoves()
         #if DEBUG
-        await DemoData.seedIfAsked(self)
+        // Use the real creation path in an isolated UI-test store. Never
+        // seed an existing vault, a Keychain-backed store or a relaunch.
+        let args = UserDefaults.standard
+        if phase == .welcome, keyStore is NullKeyStore,
+           let name = args.string(forKey: "HaloTestDataName"), name.hasPrefix("uitest-"),
+           UUID(uuidString: String(name.dropFirst(7))) != nil,
+           root == LaunchConfig.dataDirectory, args.bool(forKey: "HaloResetData"),
+           args.bool(forKey: "HaloSeedTestVault") {
+            await createVault(passphrase: "correct horse battery")
+            confirmRecoveryKeySaved()
+        } else {
+            await DemoData.seedIfAsked(self)
+        }
         #endif
     }
 

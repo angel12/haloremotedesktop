@@ -21,49 +21,55 @@ maintenance PR; resolve any documentation overlap against their final behavior.
 
 ## Which checks run
 
-The GitHub CI workflow runs a small `changes` job on every PR and push to main.
-It compares the PR head with its merge base, or the push head with the previous
-tip. Renames count as a deletion and an addition. A missing base, an unknown
-path, CI changes, Cargo manifests and lockfile changes select the full suite.
+The GitHub CI workflow compares each PR with its merge base and each push
+to main with the previous tip. Renames count as a deletion and an addition.
+A missing base, unknown path, CI change, Cargo manifest or lockfile selects
+all standard checks.
 
-- Site and privacy changes use the separate Pages workflow. Markdown documentation alone needs no application build. Text contracts under docs can
-  feed FFI tests.
-- App source changes run Apple unit and UI tests. Edits confined to one test
-  suite run that suite. Apple Rust tests are selected separately.
-- Rust checks cover changed crates and downstream consumers, including direct
-  consumers of test dependencies. Integration tests, examples and benches stay
-  local to their crate. Formatting still checks the whole workspace.
-- On main, the desktop package and server image each follow their own build
-  dependencies and packaging inputs. A test dependency alone cannot trigger
-  publication. Selected Rust checks must pass first.
+- PRs run Rust checks for changed crates and their downstream consumers,
+  including direct consumers of test dependencies. Integration tests,
+  examples and benches stay local to their crate. Formatting checks the workspace.
+- App source changes run unit tests and the UI groups for affected areas.
+  For example, terminal changes select sessions and RDP changes select desktop.
+  Mixed areas combine their groups. Shared code and unknown UI helpers select
+  all groups. Changes confined to unit tests or UI tests select just that suite.
+- Main runs workspace and Apple regressions for product changes. Desktop
+  packaging and server image publication still follow their own build inputs
+  and run only on pushes to main.
+- Nightly at 08:17 UTC, manual dispatches and `v*` tags add iOS device and
+  Intel Mac builds plus iPad and Mac sidebar UI checks.
+- Markdown documentation alone needs no application build. Text contracts
+  under docs can feed FFI tests. The site uses the separate Pages workflow.
 
 Run `python3 -B scripts/test_ci_changes.py` from the root with Python 3.11+
 to check routing. To replay a merge, run
 `EVENT=push BASE_SHA=HEAD^1 HEAD_SHA=HEAD GITHUB_OUTPUT=/dev/null python3 scripts/ci_changes.py`.
-Keep the selector and tests in sync with new build inputs outside Cargo,
-especially files embedded from other directories.
 
 ## Apple build and test jobs
 
-The Apple Rust tests run alongside the Xcode build. The build reuses the
-XCFramework, generated Swift bindings and five test servers only when the
-native inputs, CI workflow, Rust compiler and Xcode SDKs match. On a miss,
-Cargo still uses its dependency cache. Only main saves the large Apple
-Cargo dependency caches to limit eviction. Keep the native input list in sync
-with any new files the Rust builds read outside the crates directory.
+Apple Rust tests run alongside the Xcode build. Standard CI builds only the
+arm64 Mac and iOS Simulator slices. Local builds without flags keep all four
+targets. The CI flags `--ci-test` and `--ci-all` assume a clean checkout with
+matching restored files in `build/native`.
 
-Xcode builds the test bundles once. A one-day artifact carries the products
-and test servers to fresh runners. Each group has its own
-simulator and servers. Unit tests share one runner. UI tests run in four
-groups, with each class kept together because tests can rotate certificates
-and count server log entries. New classes join the catch-all group. The
-routing tests check that each class runs exactly once. Changes confined to
-known self-contained UI test files select their groups. Shared helpers and mixed
-changes keep the full UI suite when UI tests are selected. The `apple` check
-requires every selected job to pass.
+Each architecture and test server has its own cache keyed by toolchain,
+SDKs, workspace manifests, lockfile and transitive build inputs. Generated
+bindings travel with the native Mac slice. Keep `native_keys` in sync with
+new inputs outside Cargo, and bump the workflow cache version when build
+settings change. Only main saves large Apple Cargo dependency caches.
+Swift package sources are cached separately using the XcodeGen spec.
 
-This trades more concurrent macOS runners for shorter feedback times.
-If the artifact expires, rerun the build along with the tests.
+Xcode builds once. A one-day artifact carries the test bundles and servers
+to separate hosted runners. Rerun the build if the artifact expires. Unit
+tests share one runner. Sessions, desktop and console tests keep each class
+together because tests rotate certificates and count log entries. Four
+account flows each get a fresh Halo server to isolate account mutations.
+New UI classes join the catch-all group. The required `apple` check verifies
+every selected job.
+
+Most UI tests create a vault directly through the debug app in a fresh UUID
+directory with Keychain disabled. `VaultFlowTests` still drives onboarding,
+recovery confirmation, locking and unlocking through the UI.
 
 ## Gitea artifact evidence
 
