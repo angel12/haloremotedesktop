@@ -1835,33 +1835,18 @@ pub(crate) mod tests {
         };
         let fb = screen.fb.clone();
         tokio::time::timeout(Duration::from_secs(20), async {
-            run_until(&mut tab, "halotest", |t| {
-                t.state == SessionState::Connected && fb.size() == (320, 200)
-            })
-            .await;
+            run_until(&mut tab, "halotest", |t| t.state == SessionState::Connected).await;
         })
         .await
         .expect("the session took too long");
 
-        // The test pattern arrives after the size: wait until not every pixel is the same.
-        let patterned = |fb: &Framebuffer| {
-            fb.read(1, |f| {
-                let first = &f.pixels[..4];
-                (0..f.height as usize).any(|y| {
-                    f.pixels[y * f.stride..y * f.stride + f.width as usize * 4]
-                        .chunks(4)
-                        .any(|p| p != first)
-                })
-            })
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !patterned(&fb) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the screen never showed the test pattern"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        // The pixel worker can apply the resize after the last session event.
+        // Wait on the framebuffer itself for both the size and the pattern.
+        wait_for(
+            || fb.size() == (320, 200) && patterned(&fb),
+            "the screen never showed the 320x200 test pattern",
+        )
+        .await;
 
         // A click that takes focus, a key, and the release when focus goes.
         let click = InputEvent::Button {
