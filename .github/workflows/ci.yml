@@ -364,10 +364,13 @@ jobs:
             while true; do
               for set in default testing; do
                 if [ "$set" = default ]; then sim=(xcrun simctl); else sim=(xcrun simctl --set testing); fi
-                for udid in $("${sim[@]}" list devices booted -j 2>/dev/null | python3 -c '
+                # The testing device set may be absent on a single-simulator runner.
+                devices=$("${sim[@]}" list devices booted -j 2>/dev/null) || continue
+                [ -n "$devices" ] || continue
+                for udid in $(python3 -c '
           import json, sys
           for devs in json.load(sys.stdin)["devices"].values():
-              for d in devs: print(d["udid"])'); do
+              for d in devs: print(d["udid"])' <<< "$devices"); do
                   case "$seen" in *" $udid "*) continue ;; esac
                   seen="$seen$udid "
                   echo "streaming Halo's log from $set simulator $udid"
