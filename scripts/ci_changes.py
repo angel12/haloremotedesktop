@@ -1,5 +1,7 @@
 """Select checks from a complete PR or push diff. Run from the repository root."""
+import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tomllib
@@ -66,6 +68,11 @@ def select(paths):
                 flags.update(("msrv", "notices", "desktop"))
             elif parts[2] in ("tests", "benches", "examples"):
                 tests_only.add(member)
+                # Cross-crate include_bytes!/include_str! are invisible to Cargo.
+                if path.startswith("crates/h264/tests/fixtures/"):
+                    changed.add("crates/pikvm-testserver")
+                elif path == "crates/proto-ssh/tests/fixtures/ed25519_enc":
+                    tests_only.add("crates/ffi")
             else:
                 changed.add(member)
         elif path.startswith("app/HaloTests/"):
@@ -116,14 +123,65 @@ def select(paths):
     return flags, " ".join(f"-p {name}" for name in sorted(tests))
 
 
+# Keep each class on one runner because its tests share server state. New
+# classes run in the catch-all group without maintaining a second list.
+UI_GROUPS = {
+    "sessions": ["SessionFlowTests"],
+    "desktop": ["RemoteDesktopFlowTests", "ScreenFlowTests"],
+    "console": ["ProxmoxFlowTests", "PiKvmFlowTests"],
+}
+
+
+# Only known self-contained files qualify for narrow routing. New files,
+# shared helpers and files such as ServerFlowTests with extensions run all.
+LOCAL_UI_FILES = {f"app/HaloUITests/{name}.swift": group
+                  for group, names in UI_GROUPS.items() for name in names}
+
+
+def ui_groups(paths):
+    all_groups = set(UI_GROUPS) | {"other"}
+    selected = set()
+    for path in paths or []:
+        if path not in LOCAL_UI_FILES or not Path(path).is_file():
+            return all_groups
+        text = Path(path).read_text()
+        # Any additional class could belong to the catch-all group.
+        if (len(re.findall(r"\bclass\b", text)) != 1
+                or re.findall(r"\bclass\s+(\w+)\s*:\s*XCTestCase\b", text) != [Path(path).stem]
+                or re.search(r"\b(extension|struct|enum|protocol|actor|typealias)\b", text)
+                or re.search(r"^(?!import |final class )[a-zA-Z@]", text, re.M)):
+            return all_groups
+        selected.add(LOCAL_UI_FILES[path])
+    return selected or all_groups
+
+
+def apple_suites(flags, paths=None):
+    suites = [{"name": "unit", "filters": ""}] if "unit" in flags else []
+    if "ui" in flags:
+        selected = ui_groups(paths)
+        excluded = ["-skip-testing:HaloTests"]
+        for group, names in UI_GROUPS.items():
+            excluded.extend(f"-skip-testing:HaloUITests/{name}" for name in names)
+            if group in selected:
+                filters = " ".join(f"-only-testing:HaloUITests/{name}" for name in names)
+                suites.append({"name": group, "filters": filters})
+        if "other" in selected:
+            suites.append({"name": "other", "filters": " ".join(excluded)})
+    return suites
+
+
 if __name__ == "__main__":
     try:
-        flags, packages = select(changed_files())
+        paths = changed_files()
+        flags, packages = select(paths)
+        suites = apple_suites(flags, paths)
     except (subprocess.CalledProcessError, IndexError, KeyError, ValueError, OSError) as error:
         print(f"Cannot scope changes ({error}), running full CI")
         flags, packages = select(None)
+        suites = apple_suites(flags)
     print("Checks:", sorted(flags), packages)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         for flag in FLAGS:
             print(f"{flag}={str(flag in flags).lower()}", file=output)
+        print(f"apple_suites={json.dumps(suites)}", file=output)
         print(f"packages={packages}", file=output)

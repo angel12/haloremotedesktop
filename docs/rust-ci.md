@@ -43,6 +43,28 @@ to check routing. To replay a merge, run
 Keep the selector and tests in sync with new build inputs outside Cargo,
 especially files embedded from other directories.
 
+## Apple build and test jobs
+
+The Apple Rust tests run alongside the Xcode build. The build reuses the
+XCFramework, generated Swift bindings and five test servers only when the
+native inputs, CI workflow, Rust compiler and Xcode SDKs match. On a miss,
+Cargo still uses its dependency cache. Only main saves the large Apple
+Cargo dependency caches to limit eviction. Keep the native input list in sync
+with any new files the Rust builds read outside the crates directory.
+
+Xcode builds the test bundles once. A one-day artifact carries the products
+and test servers to fresh runners. Each group has its own
+simulator and servers. Unit tests share one runner. UI tests run in four
+groups, with each class kept together because tests can rotate certificates
+and count server log entries. New classes join the catch-all group. The
+routing tests check that each class runs exactly once. Changes confined to
+known self-contained UI test files select their groups. Shared helpers and mixed
+changes keep the full UI suite when UI tests are selected. The `apple` check
+requires every selected job to pass.
+
+This trades more concurrent macOS runners for shorter feedback times.
+If the artifact expires, rerun the build along with the tests.
+
 ## Gitea artifact evidence
 
 On November 5, 2026 the server API reports Gitea 1.27.3. The macOS job in

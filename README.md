@@ -333,12 +333,12 @@ same servers in-process.
 ## CI
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every pull request and on
-pushes to `main`, on GitHub-hosted runners:
+pushes to `main`. [Changed paths and dependencies](docs/rust-ci.md#which-checks-run) select the jobs on GitHub-hosted runners:
 
 - `msrv` (Linux): the policy script and `cargo check` on Rust 1.94.0.
 - `rust` (Linux): fmt, clippy, tests, rustdoc, and the `capture` feature tests.
-- `apple` (the `xcode-27` image): the Apple-only H.264 decoder tests, the xcframework,
-  XcodeGen, the test servers, then macOS unit tests and iOS Simulator unit and UI tests.
+- `apple` checks the selected Apple jobs. Rust tests and the Xcode build run in
+  parallel on `xcode-27`. Unit and UI test groups reuse the same build on separate runners.
 - `desktop` (Linux, pushes to `main` only): the Linux desktop app's `.deb` and tarball.
 - `docker` (Linux, pushes to `main` only, after `msrv` and `rust`): builds the
   `halo-server` image for `linux/amd64` and pushes it to
