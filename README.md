@@ -332,24 +332,26 @@ same servers in-process.
 
 ## CI
 
-[.gitea/workflows/ci.yml](.gitea/workflows/ci.yml) runs on every pull request and on
-pushes to `main`, on the project's Gitea:
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every pull request and on
+pushes to `main`, on GitHub-hosted runners:
 
 - `msrv` (Linux): the policy script and `cargo check` on Rust 1.94.0.
 - `rust` (Linux): fmt, clippy, tests, rustdoc, and the `capture` feature tests.
-- `apple` (macOS): the Apple-only H.264 decoder tests, the xcframework, XcodeGen,
-  the test servers, then macOS unit tests and iOS Simulator unit and UI tests.
+- `apple` (the `xcode-27` image): the Apple-only H.264 decoder tests, the xcframework,
+  XcodeGen, the test servers, then macOS unit tests and iOS Simulator unit and UI tests.
+- `desktop` (Linux, pushes to `main` only): the Linux desktop app's `.deb` and tarball.
 - `docker` (Linux, pushes to `main` only, after `msrv` and `rust`): builds the
   `halo-server` image for `linux/amd64` and pushes it to
   `ghcr.io/angel12/halo-server` as `latest`, `<version>` and `<version>-<short SHA>`,
-  logging in as `spencer` with the `REGISTRY_TOKEN` secret (a Gitea token that can write
-  packages). The runner must give this job's `ubuntu-latest` container the Docker CLI and the
-  host's Docker socket. Running the server:
+  with the workflow's own `GITHUB_TOKEN`. Running the server:
   [docs/server/README.md](docs/server/README.md).
+
+[.github/workflows/pages.yml](.github/workflows/pages.yml) publishes the website in
+[site/](site/) to GitHub Pages.
 
 ## Privacy policy
 
-The App Store privacy policy is [PRIVACY.md](PRIVACY.md). Its published copy is at
-<https://angel12.github.io/haloremotedesktop/privacy>, from the
-[angel12/haloremotedesktop](https://github.com/angel12/haloremotedesktop) repository on GitHub
-(`privacy.md`). Keep the two the same: change both, and raise the effective date.
+The App Store privacy policy is [PRIVACY.md](PRIVACY.md), published at
+<https://angel12.github.io/haloremotedesktop/privacy>. The Pages workflow copies it into the
+site on every push to `main` that changes it, so edit only `PRIVACY.md`, and raise its
+effective date.

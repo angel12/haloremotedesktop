@@ -1,0 +1,51 @@
+name: Pages
+# The website (site/) and the App Store privacy policy, published to
+# https://angel12.github.io/haloremotedesktop/. PRIVACY.md is the one copy of the policy:
+# it is copied into the site at build time. Pull requests only build the site.
+on:
+  push:
+    branches: [main]
+    paths: [PRIVACY.md, "site/**", .github/workflows/pages.yml]
+  pull_request:
+    paths: [PRIVACY.md, "site/**", .github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; a newer push waits rather than cancelling one in progress.
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy the privacy policy into the site
+        run: cp PRIVACY.md site/privacy.md
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: site
+          destination: _site
+      - name: Check the pages exist
+        run: test -s _site/index.html && test -s _site/privacy.html && ls -l _site
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with:
+          path: _site
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
