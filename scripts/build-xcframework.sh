@@ -11,16 +11,17 @@ lib=libhalo_ffi.a
 cargo build --locked --release -p halo-ffi --lib \
   --target aarch64-apple-ios --target aarch64-apple-ios-sim \
   --target aarch64-apple-darwin --target x86_64-apple-darwin
-# Host build: its dylib carries the UniFFI metadata the bindgen reads.
-cargo build --locked --release -p halo-ffi --lib
+# Both Mac architectures were just built. Use the native slice's dylib for
+# UniFFI instead of compiling the whole dependency tree a fifth time.
+host=$(rustc -vV | awk '/^host:/ {print $2}')
 out=$root/target/xcframework
 # Assemble in a staging folder and swap outputs in only when they differ: a fresh copy of
 # identical files would still make Xcode recompile everything that imports them.
 stage=$root/target/xcframework-stage
 rm -rf $stage
 mkdir -p $stage/headers $stage/macos $stage/gen
-cargo run --locked --release -q -p halo-ffi --bin uniffi-bindgen -- generate \
-  --library target/release/libhalo_ffi.dylib --language swift --out-dir $stage/gen
+cargo run --locked --release --target "$host" -q -p halo-ffi --bin uniffi-bindgen -- generate \
+  --library target/$host/release/libhalo_ffi.dylib --language swift --out-dir $stage/gen
 cp $stage/gen/halo_ffiFFI.h $stage/headers/
 # Xcode looks for module.modulemap inside each slice's Headers.
 cp $stage/gen/halo_ffiFFI.modulemap $stage/headers/module.modulemap

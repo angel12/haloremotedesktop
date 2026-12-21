@@ -1,10 +1,58 @@
 """Run with python3 -B scripts/test_ci_changes.py from the workspace root."""
+from pathlib import Path
+import re
 import unittest
+from unittest.mock import patch
 
-from ci_changes import FLAGS, select
+from ci_changes import FLAGS, apple_suites, select
 
 
 class RoutingTests(unittest.TestCase):
+    def test_apple_suites(self):
+        self.assertEqual(apple_suites({"apple_rust"}), [])
+        self.assertEqual([s["name"] for s in apple_suites({"unit"})], ["unit"])
+        paths = ["app/HaloTests/StoreTests.swift", "app/HaloUITests/SessionFlowTests.swift"]
+        flags, _ = select(paths)
+        self.assertCountEqual([s["name"] for s in apple_suites(flags, paths)],
+                              ["unit", "sessions", "desktop", "console", "other"])
+
+    def test_ui_classes_run_once(self):
+        classes = set()
+        for path in Path("app/HaloUITests").glob("*.swift"):
+            classes.update(re.findall(r"\bclass\s+(\w+)\s*:\s*XCTestCase\b", path.read_text()))
+        self.assertTrue(classes)
+        selected = []
+        for suite in apple_suites({"ui"}):
+            only = set(re.findall(r"-only-testing:HaloUITests/(\w+)", suite["filters"]))
+            skip = set(re.findall(r"-skip-testing:HaloUITests/(\w+)", suite["filters"]))
+            if not only:
+                self.assertIn("-skip-testing:HaloTests", suite["filters"])
+            group = (only or classes) - skip
+            self.assertTrue(group)
+            selected.extend(group)
+        self.assertCountEqual(selected, classes)
+
+    def test_ui_only_changes(self):
+        def groups(*files):
+            paths = ["app/HaloUITests/" + name for name in files]
+            return [s["name"] for s in apple_suites({"ui"}, paths)]
+
+        self.assertEqual(groups("ProxmoxFlowTests.swift"), ["console"])
+        self.assertEqual(groups("SessionFlowTests.swift", "ScreenFlowTests.swift"), ["sessions", "desktop"])
+        source = Path("app/HaloUITests/ProxmoxFlowTests.swift").read_text()
+        for addition in ("    extension XCUIApplication {}",
+                         "#if os(iOS)\n    final class NewFlowTests : XCTestCase {}\n#endif"):
+            with patch.object(Path, "read_text", return_value=source + "\n" + addition):
+                self.assertEqual(len(groups("ProxmoxFlowTests.swift")), 4)
+        self.assertEqual(len(groups("UITestSupport.swift")), 4)
+
+    def test_cross_crate_fixtures(self):
+        flags, args = select(["crates/h264/tests/fixtures/solid-320x240.h264"])
+        self.assertTrue({"unit", "ui", "pikvm"} <= flags)
+        self.assertIn("-p halo-pikvm-testserver", args)
+        _, args = select(["crates/proto-ssh/tests/fixtures/ed25519_enc"])
+        self.assertIn("-p halo-ffi", args)
+
     def test_non_rust(self):
         for path, expected in {
             "docs/server/README.md": set(),

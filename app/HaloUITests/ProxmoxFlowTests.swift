@@ -14,6 +14,9 @@ final class ProxmoxFlowTests: XCTestCase {
 
     @MainActor
     func testATypedGuestConnectsPowersOffStartsAndThePickerChoosesIt() throws {
+        // This end-to-end flow took 323s on a hosted simulator. Keep the
+        // shorter default timeout for the rest of the suite.
+        executionTimeAllowance = 480
         try XCTSkipUnless(TestServer.pvedIsRunning, "test-pved isn't listening on 127.0.0.1:8007")
         let app = XCUIApplication.freshUnlocked()
         addProxmoxComputer("pve", in: app)
