@@ -7,7 +7,7 @@ update dependencies merely to change the minimum. The separate stable job keeps
 formatting, Clippy, tests and rustdoc coverage on the current development compiler.
 `rust-toolchain.toml` intentionally remains stable.
 
-All 16 members inherit the root lint policy. The initial set checks ignored must-use results, unsafe API safety documentation
+All workspace members inherit the root lint policy. The initial set checks ignored must-use results, unsafe API safety documentation
 and broken rustdoc
 links. CI promotes warnings to errors. `scripts/check-rust-policy.py` checks member
 inheritance and the CI/MSRV agreement, including the server Dockerfile's `rust:` builder image. Add lints only after resolving their findings;
@@ -18,6 +18,30 @@ contract and `Framebuffer::new` panic contract are documented first. Broader
 Errors/Panics documentation remains incremental work under #53: the reviewed
 baseline had hundreds of diagnostics. Functional PRs should land before this
 maintenance PR; resolve any documentation overlap against their final behavior.
+
+## Which checks run
+
+The GitHub CI workflow runs a small `changes` job on every PR and push to main.
+It compares the PR head with its merge base, or the push head with the previous
+tip. Renames count as a deletion and an addition. A missing base, an unknown
+path, CI changes, Cargo manifests and lockfile changes select the full suite.
+
+- Site and privacy changes use the separate Pages workflow. Markdown documentation alone needs no application build. Text contracts under docs can
+  feed FFI tests.
+- App source changes run Apple unit and UI tests. Edits confined to one test
+  suite run that suite. Apple Rust tests are selected separately.
+- Rust checks cover changed crates and downstream consumers, including direct
+  consumers of test dependencies. Integration tests, examples and benches stay
+  local to their crate. Formatting still checks the whole workspace.
+- On main, the desktop package and server image each follow their own build
+  dependencies and packaging inputs. A test dependency alone cannot trigger
+  publication. Selected Rust checks must pass first.
+
+Run `python3 -B scripts/test_ci_changes.py` from the root with Python 3.11+
+to check routing. To replay a merge, run
+`EVENT=push BASE_SHA=HEAD^1 HEAD_SHA=HEAD GITHUB_OUTPUT=/dev/null python3 scripts/ci_changes.py`.
+Keep the selector and tests in sync with new build inputs outside Cargo,
+especially files embedded from other directories.
 
 ## Gitea artifact evidence
 

@@ -17,7 +17,12 @@ final class LibraryFlowTests: XCTestCase {
         // Folder Info is a secondary toolbar action: on iPhone it lives in the More menu, where
         // UIKit drops the accessibility id, so it is found by its label.
         let info = app.buttons["Folder Info"]
-        if !info.waitForExistence(timeout: 2) { app.buttons["OverflowBarButtonItem"].tap() }
+        if !info.waitForExistence(timeout: 2) {
+            // UIKit changes the overflow button's internal identifier between iOS releases.
+            let more = app.buttons.matching(NSPredicate(format: "label == %@", "More")).firstMatch
+            XCTAssertTrue(more.waitForExistence(timeout: 5))
+            more.tap()
+        }
         XCTAssertTrue(info.waitForExistence(timeout: 5))
         info.tap()
         app.buttons["link-SSH defaults"].tap()

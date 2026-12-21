@@ -137,8 +137,10 @@ final class BackupTests: XCTestCase {
         store.lock()
         let ok = await store.unlockWithPassphrase("pw")
         XCTAssertTrue(ok)
-        // The snapshot runs in a background task.
-        for _ in 0..<50 where store.snapshots().isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        // The snapshot runs in a low-priority background task; wait for it to finish (a
+        // busy CI runner can take longer than any fixed deadline).
+        let vault = try XCTUnwrap(store.focusedVault)
+        await vault.snapshotTask?.value
         XCTAssertEqual(store.snapshots().count, 1)
     }
 

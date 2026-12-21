@@ -565,8 +565,11 @@ final class VaultStore: Identifiable {
     /// next unlock tries again.
     func snapshotIfDue() {
         guard let core else { return }
-        Task.detached(priority: .utility) { _ = try? core.snapshotIfDue() }
+        snapshotTask = Task.detached(priority: .utility) { _ = try? core.snapshotIfDue() }
     }
+
+    /// The latest `snapshotIfDue` run, so tests can wait for it rather than poll.
+    @ObservationIgnored private(set) var snapshotTask: Task<Void, Never>?
 
     func refreshStatus() {
         guard let core else { return }
