@@ -9,11 +9,46 @@ permissions:
 
 # A newer push to the same PR replaces the run in progress; main always finishes.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      notices: ${{ steps.scope.outputs.notices }}
+      msrv: ${{ steps.scope.outputs.msrv }}
+      rust: ${{ steps.scope.outputs.rust }}
+      apple_rust: ${{ steps.scope.outputs.apple_rust }}
+      unit: ${{ steps.scope.outputs.unit }}
+      ui: ${{ steps.scope.outputs.ui }}
+      desktop: ${{ steps.scope.outputs.desktop }}
+      docker: ${{ steps.scope.outputs.docker }}
+      rdp: ${{ steps.scope.outputs.rdp }}
+      proxmox: ${{ steps.scope.outputs.proxmox }}
+      pikvm: ${{ steps.scope.outputs.pikvm }}
+      packages: ${{ steps.scope.outputs.packages }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Test CI routing
+        run: python3 -B scripts/test_ci_changes.py
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 scripts/ci_changes.py
+
   msrv:
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
+    needs: changes
+    if: needs.changes.outputs.msrv == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,8 +56,10 @@ jobs:
         with:
           toolchain: 1.94.0
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.rust == 'true'
       # The desktop app's sound (cpal) builds against ALSA's headers.
       - name: ALSA headers
+        if: needs.changes.outputs.rust == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
@@ -30,12 +67,20 @@ jobs:
         with:
           python-version: "3.13"
       - run: python3 scripts/check-rust-policy.py
-      - run: cargo +1.94.0 check --workspace --all-targets --all-features --locked
+      - if: needs.changes.outputs.rust == 'true'
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo +1.94.0 check "${packages[@]}" --all-targets --all-features --locked
       # The app's license notices list every crate halo-ffi ships; a dependency change
       # needs the file regenerated.
-      - run: python3 scripts/third-party-notices.py --check
+      - if: needs.changes.outputs.notices == 'true'
+        run: python3 scripts/third-party-notices.py --check
 
   rust:
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,28 +99,44 @@ jobs:
         # made halo-core-store and halo-ffi take minutes instead of seconds.
         run: echo "TMPDIR=$(mktemp -d -p /dev/shm)" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: cargo doc --workspace --no-deps --locked
+      - run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo clippy "${packages[@]}" --all-targets --all-features --locked -- -D warnings
+      - run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo test "${packages[@]}" --locked
+      - run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo doc "${packages[@]}" --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
       # Golden-frame recordings: record a test-server session and replay it.
-      - run: cargo clippy -p halo-proto-rdp --all-targets --features capture -- -D warnings
-      - run: cargo test -p halo-proto-rdp --features capture --test capture
+      - if: needs.changes.outputs.rdp == 'true'
+        run: cargo clippy -p halo-proto-rdp --all-targets --features capture --locked -- -D warnings
+      - if: needs.changes.outputs.rdp == 'true'
+        run: cargo test -p halo-proto-rdp --features capture --locked --test capture
       # The Proxmox capture feature (raw fixtures, redaction) is off by default.
-      - run: cargo test -p halo-proto-proxmox --features capture --locked
-      - run: cargo clippy -p halo-proto-proxmox --all-targets --features capture --locked -- -D warnings
+      - if: needs.changes.outputs.proxmox == 'true'
+        run: cargo test -p halo-proto-proxmox --features capture --locked
+      - if: needs.changes.outputs.proxmox == 'true'
+        run: cargo clippy -p halo-proto-proxmox --all-targets --features capture --locked -- -D warnings
       # The same for the GL.iNet / PiKVM capture feature (raw frames, redaction, recording).
-      - run: cargo test -p halo-proto-pikvm --features capture --locked
-      - run: cargo clippy -p halo-proto-pikvm --all-targets --features capture --locked -- -D warnings
+      - if: needs.changes.outputs.pikvm == 'true'
+        run: cargo test -p halo-proto-pikvm --features capture --locked
+      - if: needs.changes.outputs.pikvm == 'true'
+        run: cargo clippy -p halo-proto-pikvm --all-targets --features capture --locked -- -D warnings
 
   desktop:
     # The Linux desktop app's release build, on pushes to main once the Rust jobs pass:
     # a .deb for Debian and Ubuntu (scripts/package-deb.sh), and a tarball of bin/ and
     # share/ (`tar -xf … -C ~/.local` installs it for one user). packaging/linux/arch
     # has the Arch package.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [msrv, rust]
+    needs: [changes, msrv, rust]
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' && needs.changes.outputs.desktop == 'true' &&
+      (needs.msrv.result == 'success' || needs.changes.outputs.msrv == 'false') &&
+      (needs.rust.result == 'success' || needs.changes.outputs.rust == 'false')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -115,8 +176,12 @@ jobs:
     # The server image (spec §3.1): linux/amd64, pushed to GitHub's container registry on
     # pushes to main once the Rust jobs pass. Tags: latest, <server version>,
     # <server version>-<short SHA>.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [msrv, rust]
+    needs: [changes, msrv, rust]
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' && needs.changes.outputs.docker == 'true' &&
+      (needs.msrv.result == 'success' || needs.changes.outputs.msrv == 'false') &&
+      (needs.rust.result == 'success' || needs.changes.outputs.rust == 'false')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -160,23 +225,29 @@ jobs:
           docker push "$IMAGE:latest"
 
   apple:
+    needs: changes
+    if: needs.changes.outputs.apple_rust == 'true' || needs.changes.outputs.unit == 'true' || needs.changes.outputs.ui == 'true'
     # GitHub's Xcode 27 image (macOS 27, Apple silicon). It starts clean every run, so
     # cargo's dependencies come from the cache and the XCFramework is built from scratch.
     runs-on: xcode-27
     timeout-minutes: 300
     env:
+      XCODE_TESTS: ${{ (needs.changes.outputs.unit == 'true' || needs.changes.outputs.ui == 'true') && 'true' || 'false' }}
       HALO_DERIVED: ${{ github.workspace }}/build/DerivedData
     steps:
       - uses: actions/checkout@v4
       - name: Rust targets
         run: |
           rustup show active-toolchain || rustup default stable
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin
+          if [ "$XCODE_TESTS" = true ]; then
+            rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin
+          fi
           rustup component add clippy
       - uses: Swatinem/rust-cache@v2
         with:
           key: apple
       - name: Simulator
+        if: env.XCODE_TESTS == 'true'
         # The tests' own iPhone. The newest iOS runtime may not run an iPhone 18 Pro
         # ("Incompatible device"), so take the newest runtime that does, else that
         # runtime's newest iPhone.
@@ -198,6 +269,7 @@ jobs:
           echo "created $name: $devicetype on $runtime"
           echo "HALO_SIM=id=$udid" >> "$GITHUB_ENV"
       - name: Test (Rust, Apple-only decoder)
+        if: needs.changes.outputs.apple_rust == 'true'
         # Only the VideoToolbox decoder (crates/h264/src/vt.rs) is Apple-only. The Linux job
         # builds and tests the PiKVM driver and the FFI too, with the stand-in decoder; here
         # they run again over VideoToolbox, and vt.rs is linted, which Linux can't do.
@@ -208,15 +280,19 @@ jobs:
           cargo clippy --locked -p halo-h264 --all-targets -- -D warnings
           cargo test --locked -p halo-h264 -p halo-session -p halo-ffi -p halo-proto-pikvm
       - name: XcodeGen
+        if: env.XCODE_TESTS == 'true'
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Build XCFramework
+        if: env.XCODE_TESTS == 'true'
         run: scripts/build-xcframework.sh
       - name: Build test-sshd, test-vncd, test-rdpd, test-pved and test-kvmd
+        if: env.XCODE_TESTS == 'true'
         run: |
           cargo build --locked -p halo-ssh-testserver --bin test-sshd -p halo-vnc-testserver --bin test-vncd \
             -p halo-rdp-testserver --bin test-rdpd -p halo-proxmox-testserver --bin test-pved \
             -p halo-pikvm-testserver --bin test-kvmd
       - name: Start test-sshd, test-vncd, test-rdpd, test-pved and test-kvmd
+        if: env.XCODE_TESTS == 'true'
         # UI and session tests sign in to them (the simulator shares this network): test-sshd on
         # 127.0.0.1:2222, test-vncd on 127.0.0.1:5959 with the log the UI tests read on 5960, and
         # test-rdpd on 127.0.0.1:3390 with its log on 3391 (3392 rotates its certificate, so don't probe it),
@@ -229,7 +305,7 @@ jobs:
           nohup target/debug/test-rdpd --port 3390 > build/test-rdpd.log 2>&1 &
           nohup target/debug/test-pved --port 8007 > build/test-pved.log 2>&1 &
           nohup target/debug/test-kvmd --port 8443 > build/test-kvmd.log 2>&1 &
-          for i in $(seq 1 40); do
+          for _ in $(seq 1 40); do
             nc -z 127.0.0.1 2222 && nc -z 127.0.0.1 5959 && nc -z 127.0.0.1 5960 \
               && nc -z 127.0.0.1 3390 && nc -z 127.0.0.1 3391 \
               && nc -z 127.0.0.1 8007 && nc -z 127.0.0.1 8008 && nc -z 127.0.0.1 8444 \
@@ -239,12 +315,15 @@ jobs:
           cat build/test-sshd.log build/test-vncd.log build/test-rdpd.log build/test-pved.log \
             build/test-kvmd.log; exit 1
       - name: Metal Toolchain
+        if: env.XCODE_TESTS == 'true'
         # SwiftTerm compiles a Metal shader. Since Xcode 26 the Metal toolchain is a separate
         # download.
         run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
       - name: Generate project
+        if: env.XCODE_TESTS == 'true'
         run: xcodegen generate --spec app/project.yml
       - name: Test (macOS unit tests)
+        if: needs.changes.outputs.unit == 'true'
         run: >
           xcodebuild test -project app/Halo.xcodeproj -scheme Halo
           -destination 'platform=macOS' -only-testing:HaloTests
@@ -254,12 +333,14 @@ jobs:
           CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
           HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
       - name: Build for testing (iOS Simulator)
+        if: env.XCODE_TESTS == 'true'
         run: >
           xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo
           -destination "$HALO_SIM" -derivedDataPath "$HALO_DERIVED"
           -skipPackagePluginValidation
           CODE_SIGNING_ALLOWED=NO
       - name: Test (iOS Simulator, unit)
+        if: needs.changes.outputs.unit == 'true'
         # Serial, and apart from the UI tests: these also talk to test-rdpd, whose log the
         # UI tests count and whose certificate they rotate.
         run: >
@@ -268,6 +349,7 @@ jobs:
           -only-testing:HaloTests
           -resultBundlePath build/ios-unit.xcresult
       - name: Test (iOS Simulator, UI)
+        if: needs.changes.outputs.ui == 'true'
         # One simulator: the standard runner has 3 cores and 7 GB, and on the 16 GB Mac mini
         # three clones already made the simulator stop answering XCUITest's idle check.
         # A stuck test is cut off by the allowance (the slowest takes ~150 s) and retried once;
@@ -282,10 +364,13 @@ jobs:
             while true; do
               for set in default testing; do
                 if [ "$set" = default ]; then sim=(xcrun simctl); else sim=(xcrun simctl --set testing); fi
-                for udid in $("${sim[@]}" list devices booted -j 2>/dev/null | python3 -c '
+                # The testing device set may be absent on a single-simulator runner.
+                devices=$("${sim[@]}" list devices booted -j 2>/dev/null) || continue
+                [ -n "$devices" ] || continue
+                for udid in $(python3 -c '
           import json, sys
           for devs in json.load(sys.stdin)["devices"].values():
-              for d in devs: print(d["udid"])'); do
+              for d in devs: print(d["udid"])' <<< "$devices"); do
                   case "$seen" in *" $udid "*) continue ;; esac
                   seen="$seen$udid "
                   echo "streaming Halo's log from $set simulator $udid"
@@ -310,7 +395,7 @@ jobs:
           pkill -f "log stream --style compact --level debug" || true
           exit $status
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() && env.XCODE_TESTS == 'true'
         with:
           name: xcresults
           path: |
