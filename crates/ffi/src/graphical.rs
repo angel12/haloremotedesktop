@@ -120,6 +120,7 @@ impl From<RemoteAppCommand> for hs::RemoteAppCommand {
 /// What an RD Web `.rdp` file opens, for the app to show before connecting.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RemoteAppInfo {
+    pub clipboard: bool,
     /// The program's name for people, or the program itself.
     pub name: String,
     pub host: String,
@@ -138,6 +139,7 @@ fn remote_app_file(rdp_file: &[u8]) -> Result<RemoteAppFile, HaloError> {
 pub fn remote_app_info(rdp_file: Vec<u8>) -> Result<RemoteAppInfo, HaloError> {
     let file = remote_app_file(&rdp_file)?;
     Ok(RemoteAppInfo {
+        clipboard: file.clipboard,
         name: file.name.clone().unwrap_or_else(|| file.program.clone()),
         host: file.host,
         port: file.port,
@@ -290,6 +292,13 @@ impl GraphicalSession {
     /// Asks something of a RemoteApp window; other sessions ignore it.
     pub fn remote_app(&self, command: RemoteAppCommand) {
         self.handle.input(hs::InputEvent::RemoteApp(command.into()));
+    }
+
+    pub fn send_rich_clipboard(
+        &self,
+        parts: Vec<halo_proto_rdp::clipboard::ClipboardPart>,
+    ) -> bool {
+        self.handle.send_rich_clipboard(parts)
     }
 
     pub fn send_clipboard(&self, text: String) -> bool {

@@ -188,6 +188,16 @@ final class SessionTab: Identifiable {
             }
             return self?.graphical?.sendClipboard(text: text) ?? false
         }
+        if tag == .rdp {
+            graphics.onRichClipboard = { [weak self] parts in
+                guard self?.graphical?.sendRichClipboard(parts: parts) == true else {
+                    self?.notice = "Halo couldn’t share this clipboard. Check file names and size."
+                    return false
+                }
+                return true
+            }
+            graphics.onClipboardError = { [weak self] message in self?.notice = message }
+        }
         graphics.onCaptureStarted = { [weak self] in self?.keyboardHint = true }
         graphics.onKeyboardChanged = { [weak self] focused in self?.hasKeyboard = focused }
     }
@@ -283,6 +293,7 @@ final class SessionTab: Identifiable {
         case .output(let bytes):
             terminal?.feed(bytes)
         case .reconnected(let atMs):
+            graphics?.clipboardReconnected()
             sessionLog.notice("\(self.hostId, privacy: .public): reconnected")
             let time = Date(timeIntervalSince1970: TimeInterval(atMs) / 1000)
             terminal?.feedMarker("reconnected \(time.formatted(date: .omitted, time: .shortened))")
@@ -315,6 +326,12 @@ final class SessionTab: Identifiable {
             // An empty shape hides the cursor.
             graphics?.setCursor(RemoteCursor(width: width, height: height, hotspotX: hotspotX,
                                              hotspotY: hotspotY, rgba: rgba))
+        case .clipboardEcho:
+            graphics?.remoteClipboardEcho(isFront: isFront())
+        case .clipboardFiles(let enabled):
+            graphics?.fileClipboardEnabled = enabled
+        case .richClipboard(let parts):
+            graphics?.remoteClipboard(parts, isFront: isFront())
         case .clipboard(let text):
             graphics?.remoteClipboard(text, isFront: isFront())
         case .bell:

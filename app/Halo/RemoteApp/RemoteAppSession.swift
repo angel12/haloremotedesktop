@@ -32,7 +32,7 @@ final class RemoteAppSession {
     private var pump: Task<Void, Never>?
     private var keys = HeldKeys()
     private(set) var cursor: NSCursor = .arrow
-    private var pasteboardChange = NSPasteboard.general.changeCount
+    private var clipboard = ClipboardSync.platform
     private var closed = false
 
     // MARK: Opening
@@ -54,6 +54,7 @@ final class RemoteAppSession {
                                                  password: password)
             let app = RemoteAppSession(name: info.name, session: session, scale: scale,
                                        origin: CGPoint(x: frame.minX, y: frame.maxY))
+            app.clipboard.enabled = info.clipboard
             sessions.append(app)
             remoteAppLog.notice("opening \(info.name, privacy: .public) on \(info.host, privacy: .private)")
             app.start()
@@ -67,6 +68,8 @@ final class RemoteAppSession {
         self.session = session
         self.scale = scale
         self.origin = origin
+        // Opening a RemoteApp does not share the pre-existing Mac clipboard.
+        clipboard.wrote(changeCount: SystemPasteboard.shared.changeCount)
     }
 
     private func start() {
@@ -108,10 +111,26 @@ final class RemoteAppSession {
         case .cursor(let width, let height, let hotspotX, let hotspotY, let rgba):
             setCursor(RemoteCursor(width: width, height: height, hotspotX: hotspotX, hotspotY: hotspotY,
                                    rgba: rgba))
+        case .clipboardFiles(let enabled):
+            clipboard.fileStreaming = enabled
+        case .clipboardEcho:
+            guard clipboard.enabled else { return }
+            clipboard.receivedEcho(changeCount: SystemPasteboard.shared.changeCount)
         case .clipboard(let text):
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            pasteboardChange = NSPasteboard.general.changeCount
+            guard clipboard.enabled else { return }
+            clipboard.lastSentText = nil
+            SystemPasteboard.shared.setString(text)
+            markRemoteCopy()
+        case .richClipboard(let parts):
+            guard clipboard.enabled else { return }
+            if parts.isEmpty {
+                clipboard.remoteOffer(changeCount: SystemPasteboard.shared.changeCount)
+            } else {
+                clipboard.wrote(changeCount: SystemPasteboard.shared.changeCount)
+                clipboard.lastSentText = nil
+                if SystemPasteboard.shared.writeRDP(parts) { markRemoteCopy() }
+                else { Self.alert(name, "Halo couldn’t read the remote clipboard.") }
+            }
         case .desktopResized:
             dirty.formUnion(windows.keys)
         case .notice(let message):
@@ -123,7 +142,9 @@ final class RemoteAppSession {
         case .trustPrompt(let id, _, _, _, _, _), .insecurePrompt(let id, _, _, _),
              .startGuestPrompt(let id, _):
             session.answerTrust(promptId: id, trust: false)
-        case .kbdInteractivePrompt, .output, .reconnected, .guestStatus, .bell, .videoSignal:
+        case .reconnected:
+            clipboard.reconnected()
+        case .kbdInteractivePrompt, .output, .guestStatus, .bell, .videoSignal:
             break
         }
     }
@@ -289,7 +310,11 @@ final class RemoteAppSession {
     func macKey(code: UInt16, kind: MacKeyKind, flags: UInt) {
         guard let usage = MacKeyCodes.usage(code) else { return }
         switch kind {
-        case .down: key(usage, down: true)
+        case .down:
+            if usage == HIDUsage.v, !keys.isHeld(usage),
+               [HIDUsage.leftGUI, HIDUsage.rightGUI, HIDUsage.leftControl, HIDUsage.rightControl].contains(where: keys.isHeld),
+               !syncClipboard(forPaste: true) { return }
+            key(usage, down: true)
         case .up: key(usage, down: false)
         case .flagsChanged:
             if usage == HIDUsage.capsLock {
@@ -308,12 +333,34 @@ final class RemoteAppSession {
 
     func windowBecameKey(_ window: RemoteAppWindow) {
         session.remoteApp(command: .activate(windowId: window.info.id, active: true))
-        let pasteboard = NSPasteboard.general
-        if pasteboard.changeCount != pasteboardChange {
-            pasteboardChange = pasteboard.changeCount
-            if let text = pasteboard.string(forType: .string), text.utf8.count <= 1024 * 1024 {
-                _ = session.sendClipboard(text: text)
+        _ = syncClipboard(forPaste: false)
+    }
+
+    private func markRemoteCopy() {
+        let board = SystemPasteboard.shared
+        board.remoteChangeCount = board.changeCount
+        clipboard.wrote(changeCount: board.changeCount)
+    }
+
+    private func syncClipboard(forPaste: Bool) -> Bool {
+        let board = SystemPasteboard.shared
+        let count = board.changeCount
+        guard forPaste || count != board.remoteChangeCount,
+              clipboard.shouldSend(changeCount: count, forPaste: forPaste) else { return true }
+        do {
+            guard let parts = try board.readRDP(includeFiles: forPaste) else {
+                clipboard.sendRejected(changeCount: count)
+                return false
             }
+            guard !parts.isEmpty else { return true }
+            try clipboard.checkSupport(parts)
+            guard session.sendRichClipboard(parts: parts) else { throw ClipboardError.unsupported }
+            clipboard.sent(parts, changeCount: count)
+            return true
+        } catch {
+            clipboard.sendRejected(changeCount: count)
+            if forPaste { Self.alert(name, error.localizedDescription) }
+            return false
         }
     }
 

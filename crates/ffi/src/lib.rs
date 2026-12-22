@@ -87,6 +87,7 @@ pub use graphical::{
 pub use halo_core::{
     ChangeSet, CoreListener, CoreStatus, HaloCore, KeyHandoff, NewVaultInfo, VaultState,
 };
+pub use halo_proto_rdp::clipboard::ClipboardPart;
 pub use inspector::{
     ChoiceOption, CredChoice, FieldInput, FieldKind, FieldModel, FieldValue, GuestKindRecord,
     InspectorLink, InspectorModel, InspectorSection, OriginModel, ProxmoxGuestRecord, Target,

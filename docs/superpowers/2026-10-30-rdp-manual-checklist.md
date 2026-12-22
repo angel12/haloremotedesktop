@@ -85,8 +85,23 @@ and an iPhone unless it says otherwise.
 **Clipboard**
 - [ ] Mac: copy non-Latin text (Grüße, 你好, emoji) on the Mac, then ⌘V on the PC; copy on the PC, then
       ⌘V on the Mac.
+- [ ] Mac: copy text locally, focus the PC, then copy a screenshot in Windows Snipping Tool.
+      Ctrl+V in Paint pastes the screenshot. Copy fresh text on the Mac and Ctrl+V in Notepad pastes it.
+- [ ] Paste a Snipping Tool screenshot into Preview on Mac, then copy a Mac screenshot and paste it into Paint.
+- [ ] Copy a formatted selection with emoji between Word and TextEdit in both directions. Check the formatting
+      in rich text mode and the plain fallback in Notepad.
+- [ ] Copy two regular files under 7 MiB total between Finder and Explorer both ways. Verify names and bytes.
+      Focusing the PC alone must not send local file contents. Use Ctrl+V or Paste to Remote.
+- [ ] Repeat the same file paste after two minutes idle. With file streaming disabled, check that
+      Ctrl+V reports the limitation and leaves the destination unchanged.
+- [ ] On a slow uplink, paste a near-limit image and scroll continuously. Verify the session stays connected.
+- [ ] Copy a bitmap larger than 7 MiB on Windows with no PNG fallback. It should still paste within Windows.
+- [ ] Check an oversized local copy or a folder does not paste stale text or disconnect the session.
 - [ ] iPhone: Paste to Remote sends the clipboard; text copied on the PC reaches the iPhone while its
       tab is in front.
+- [ ] Copy a file from iOS Files, tap Paste to Remote and paste in Explorer. Copy back to a different
+      folder in Files and compare bytes. Check a portrait photo stays upright in Paint.
+- [ ] In two RDP tabs, copy in A and focus B. Only an explicit paste should send A's copy to B.
 - [ ] The connection's "Share clipboard" off: nothing moves either way, and Paste to Remote is gone.
 
 **Sound**
