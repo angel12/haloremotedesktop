@@ -144,3 +144,10 @@ missing_safety_doc = "warn"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "warn"
+
+# Tests derive passphrase keys constantly, and unoptimized Argon2 makes that the
+# slowest thing they do.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

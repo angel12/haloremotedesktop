@@ -212,63 +212,168 @@ def ui_groups(paths):
     return selected or all_groups
 
 
+# GitHub runs five macOS jobs at once and each one spends about five minutes booting
+# a simulator, so groups share five runners, balanced by measured test time.
+RUNNERS = [
+    ["desktop"],
+    ["sessions"],
+    ["recovery", "other"],
+    ["sharing", "directory"],
+    ["unit", "console", "server"],
+]
+
+
 def apple_suites(flags, paths=None):
+    """One entry per runner. Its phases run in order, each account flow on a fresh server."""
     selected = ui_groups(paths) if "ui" in flags else set()
-    suites = []
+    phases = {}
     if "unit" in flags:
         account_tests = any(p.startswith(("app/HaloTests/Server", "app/HaloTests/Backup",
                                           "app/HaloTests/MoveToServer", "app/HaloTests/TestSupport"))
                             for p in paths or [])
-        suites.append({"name": "unit", "filters": "", "server": account_tests or bool(selected & SERVER_GROUPS)})
-    if selected:
-        excluded = ["-skip-testing:HaloTests"]
-        for group, names in UI_GROUPS.items():
-            excluded.extend(f"-skip-testing:HaloUITests/{name}" for name in names)
-            if group in selected:
-                filters = " ".join(f"-only-testing:HaloUITests/{name}" for name in names)
-                suites.append({"name": group, "filters": filters, "server": group in SERVER_GROUPS})
-        if "other" in selected:
-            suites.append({"name": "other", "filters": " ".join(excluded), "server": False})
+        phases["unit"] = {"filters": "-only-testing:HaloTests",
+                          "server": paths is None or account_tests or bool(selected & SERVER_GROUPS)}
+    for group in selected - {"other"}:
+        phases[group] = {"filters": " ".join(f"-only-testing:HaloUITests/{name}" for name in UI_GROUPS[group]),
+                         "server": group in SERVER_GROUPS}
+    if "other" in selected:
+        named = [name for names in UI_GROUPS.values() for name in names]
+        phases["other"] = {"filters": " ".join(["-skip-testing:HaloTests"] + [
+            f"-skip-testing:HaloUITests/{name}" for name in named]), "server": False}
+    suites = []
+    for runner in RUNNERS:
+        names = [name for name in runner if name in phases]
+        if names:
+            suites.append({"name": "+".join(names), "phases": [{"name": n, **phases[n]} for n in names]})
     return suites
 
 
-def plan(paths, event, *, exhaustive=False):
+def plan(paths, event, *, exhaustive=False, tested=False):
     if exhaustive:
         paths = None
     flags, packages = select(paths)
-    # Main runs all regressions on product changes. Publication stays scoped.
-    if event != "pull_request" and flags & {"rust", "unit", "ui"}:
-        flags.update(set(FLAGS) - {"desktop", "docker"})
-        packages = "--workspace"
-        paths = None
+    if tested:
+        # The PR ran these checks on identical code. Publish, and rerun the Rust jobs
+        # only to save dependency caches: a PR's own caches are invisible to other PRs.
+        keep = {"desktop", "docker"}
+        if paths is None or any(Path(p).name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") for p in paths):
+            keep = set(FLAGS) - {"unit", "ui"}
+        flags &= keep
+        return flags, packages if "rust" in flags else "", []
     suites = apple_suites(flags, paths)
     if exhaustive:
         # These checks skip on iPhone or compile only for macOS.
-        suites.extend([
-            {"name": "ipad", "server": False, "filters":
-             "-only-testing:HaloUITests/LibraryFlowTests/testSidebarAddBesideSearch "
-             "-only-testing:HaloUITests/LibraryFlowTests/testInspectorCollapseButton"},
-            {"name": "mac-ui", "server": False, "filters": "-only-testing:HaloUITests/LibraryFlowTests"},
-        ])
+        suites.extend({"name": name, "phases": [{"name": name, "server": False, "filters": filters}]}
+                      for name, filters in {
+            "ipad": "-only-testing:HaloUITests/LibraryFlowTests/testSidebarAddBesideSearch "
+                    "-only-testing:HaloUITests/LibraryFlowTests/testInspectorCollapseButton",
+            "mac-ui": "-only-testing:HaloUITests/LibraryFlowTests",
+        }.items())
     return flags, packages, suites
 
 
-if __name__ == "__main__":
-    event = os.environ["EVENT"]
-    exhaustive = event in ("schedule", "workflow_dispatch") or os.getenv("GITHUB_REF", "").startswith("refs/tags/")
+def apple_platforms(suites, *, all_arch=False, missing=()):
+    """The Xcode builds to run: those the suites need, or those whose caches main lacks."""
+    phases = {phase["name"] for suite in suites for phase in suite["phases"]}
+    needed = set(missing)
+    if phases - {"mac-ui"}:
+        needed.add("ios")
+    if phases & {"unit", "mac-ui"}:
+        needed.add("macos")
+    targets = {"ios": ["aarch64-apple-ios-sim"], "macos": ["aarch64-apple-darwin"]}
+    if all_arch:
+        targets["ios"].append("aarch64-apple-ios")
+        targets["macos"].append("x86_64-apple-darwin")
+    return [{"name": name, "targets": " ".join(targets[name])} for name in targets if name in needed]
+
+
+def github(path):
+    repo = os.environ["GITHUB_REPOSITORY"]
+    return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}"], text=True))
+
+
+def passed(sha, event):
+    runs = github(f"actions/workflows/ci.yml/runs?head_sha={sha}&event={event}&status=success")
+    return runs["total_count"] > 0
+
+
+def tested_in_pr(sha):
+    """Whether a merged PR passed CI on exactly the files now on main."""
+    tree = github(f"git/commits/{sha}")["tree"]["sha"]
+    for pull in github(f"commits/{sha}/pulls"):
+        head = pull["head"]["sha"]
+        if pull["merged_at"] and github(f"git/commits/{head}")["tree"]["sha"] == tree:
+            return passed(head, "pull_request")
+    return False
+
+
+def uncached_platforms(keys):
+    """Platforms whose native outputs main's cache lacks. The toolchain part of a key
+    is only known on the Mac, so match around it."""
+    def cached(prefix, digest):
+        found = github(f"actions/caches?ref=refs/heads/main&per_page=100&key={prefix}-")
+        return any(c["key"].endswith(f"-{digest}") for c in found["actions_caches"])
+
+    missing = set()
+    for name, digest in keys.items():
+        if name != "ffi":
+            if not cached(f"server-v1-{name}", digest):
+                missing.add("ios")
+            continue
+        for platform, target in (("ios", "sim"), ("macos", "mac")):
+            if not cached(f"slice-v2-{target}", digest):
+                missing.add(platform)
+    return missing
+
+
+def attempt(check, *args, default):
+    """A failed lookup must only ever add work."""
     try:
-        flags, packages, suites = plan(None if exhaustive else changed_files(), event, exhaustive=exhaustive)
-    except (subprocess.CalledProcessError, IndexError, KeyError, ValueError, OSError) as error:
-        print(f"Cannot scope changes ({error}), running full CI")
-        flags, packages, suites = plan(None, event, exhaustive=exhaustive)
+        return check(*args)
+    except (subprocess.CalledProcessError, KeyError, ValueError, OSError) as error:
+        print(f"{check.__name__} failed ({error})")
+        return default
+
+
+def main():
+    event, ref = os.environ["EVENT"], os.getenv("GITHUB_REF", "")
+    sha = os.environ["HEAD_SHA"]
+    exhaustive = event in ("schedule", "workflow_dispatch") or ref.startswith("refs/tags/")
+    tested = event == "push" and ref == "refs/heads/main" and attempt(tested_in_pr, sha, default=False)
+    missing = set()
+    if event == "schedule" and attempt(passed, sha, "schedule", default=False):
+        print("This commit already passed a nightly run")
+        exhaustive, flags, packages, suites = False, set(), "", []
+    else:
+        try:
+            paths = None if exhaustive else changed_files()
+            flags, packages, suites = plan(paths, event, exhaustive=exhaustive, tested=tested)
+            product = tested and select(paths)[0] & {"rust", "unit", "ui"}
+        except (subprocess.CalledProcessError, IndexError, KeyError, ValueError, OSError) as error:
+            print(f"Cannot scope changes ({error}), running full CI")
+            tested = product = False
+            flags, packages, suites = plan(None, event, exhaustive=exhaustive)
+        if product:
+            missing = attempt(uncached_platforms, dict(native_keys()), default={"ios", "macos"})
+    platforms = apple_platforms(suites, all_arch=exhaustive, missing=missing)
+    if tested:
+        print("The merged PR passed CI on identical code. Native caches to build:", sorted(missing))
     print("Checks:", sorted(flags), packages)
+    print("Apple runners:", [suite["name"] for suite in suites])
+    server = bool(missing) or any(phase["server"] for suite in suites for phase in suite["phases"])
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        print(f"all_arch={str(exhaustive).lower()}", file=output)
-        print(f"halo_server={str(any(s['server'] for s in suites)).lower()}", file=output)
-        if suites:
+        print(f"halo_server={str(server).lower()}", file=output)
+        if platforms:
             for key, digest in native_keys():
                 print(f"{key}_key={digest}", file=output)
         for flag in FLAGS:
             print(f"{flag}={str(flag in flags).lower()}", file=output)
+        print(f"apple={str(bool(platforms)).lower()}", file=output)
+        print(f"apple_platforms={json.dumps(platforms)}", file=output)
+        print(f"apple_tests={str(bool(suites)).lower()}", file=output)
         print(f"apple_suites={json.dumps(suites)}", file=output)
         print(f"packages={packages}", file=output)
+
+
+if __name__ == "__main__":
+    main()

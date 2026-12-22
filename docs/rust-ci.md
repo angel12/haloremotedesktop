@@ -33,11 +33,17 @@ all standard checks.
   For example, terminal changes select sessions and RDP changes select desktop.
   Mixed areas combine their groups. Shared code and unknown UI helpers select
   all groups. Changes confined to unit tests or UI tests select just that suite.
-- Main runs workspace and Apple regressions for product changes. Desktop
-  packaging and server image publication still follow their own build inputs
-  and run only on pushes to main.
-- Nightly at 08:17 UTC, manual dispatches and `v*` tags add iOS device and
-  Intel Mac builds plus iPad and Mac sidebar UI checks.
+- Pushes to main select checks the same way. When the push merges a PR that
+  passed CI and main now has exactly that PR's files, the tests are skipped.
+  Desktop packaging and server image publication still follow their own build
+  inputs and run only on pushes to main.
+- After a skipped run, main still refills caches, because a PR's caches are
+  invisible to other PRs. It builds any native output main's cache lacks, and
+  runs the Rust jobs when a manifest or the lockfile changed.
+- Nightly at 08:17 UTC, manual dispatches and `v*` tags run every check, plus iOS
+  device and Intel Mac builds and iPad and Mac sidebar UI checks. This is where
+  a break outside a PR's selected areas shows up. A nightly run is skipped when
+  one already passed on the same commit.
 - Markdown documentation alone needs no application build. Text contracts
   under docs can feed FFI tests. The site uses the separate Pages workflow.
 
@@ -47,25 +53,34 @@ to check routing. To replay a merge, run
 
 ## Apple build and test jobs
 
-Apple Rust tests run alongside the Xcode build. Standard CI builds only the
-arm64 Mac and iOS Simulator slices. Local builds without flags keep all four
-targets. The CI flags `--ci-test` and `--ci-all` assume a clean checkout with
-matching restored files in `build/native`.
+Apple Rust tests run alongside separate iOS and macOS builds. Each builds only its
+own slice: arm64 Simulator or arm64 Mac, plus device or Intel in exhaustive runs.
+Local builds without flags keep all four targets. `--ci target...` assembles just
+those targets and assumes a clean checkout with matching restored files in `build/native`.
 
 Each architecture and test server has its own cache keyed by toolchain,
 SDKs, workspace manifests, lockfile and transitive build inputs. Generated
-bindings travel with the native Mac slice. Keep `native_keys` in sync with
+bindings travel with each build's first slice. Keep `native_keys` in sync with
 new inputs outside Cargo, and bump the workflow cache version when build
-settings change. Only main saves large Apple Cargo dependency caches.
+settings change, along with the matching prefix in `uncached_platforms`. Only
+main saves Cargo dependency caches: they are large, and the repository's 10 GB
+limit evicts main's caches when PRs save their own.
 Swift package sources are cached separately using the XcodeGen spec.
 
-Xcode builds once. A one-day artifact carries the test bundles and servers
-to separate hosted runners. Rerun the build if the artifact expires. Unit
-tests share one runner. Sessions, desktop and console tests keep each class
-together because tests rotate certificates and count log entries. Four
-account flows each get a fresh Halo server to isolate account mutations.
-New UI classes join the catch-all group. The required `apple` check verifies
-every selected job.
+Each platform builds once. One-day artifacts carry the test bundles and servers
+to separate hosted runners. Rerun the builds if they expire. GitHub runs five
+macOS jobs at once and each spends about five minutes booting a simulator, so
+`RUNNERS` in `scripts/ci_changes.py` packs the groups onto five runners, balanced
+by measured test time. `scripts/ci-apple-tests.sh` runs a runner's groups in order
+and continues past a failed one. Sessions, desktop and console tests keep each
+class together because tests rotate certificates and count log entries. Unit
+tests and the four account flows each get a fresh Halo server to isolate account
+mutations. New UI classes join the catch-all group. The required `apple` check
+verifies every selected job.
+
+The Linux Rust job uses [nextest](https://nexte.st) to run test programs in parallel,
+with doc tests separately. The Mac job keeps `cargo test`: one program holds most of
+its tests, and nextest's process per test made it slower. Both work locally.
 
 Most UI tests create a vault directly through the debug app in a fresh UUID
 directory with Keychain disabled. `VaultFlowTests` still drives onboarding,
