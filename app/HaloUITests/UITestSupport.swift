@@ -65,23 +65,23 @@ extension XCUIApplication {
     func element(_ id: String) -> XCUIElement { descendants(matching: .any)[id].firstMatch }
 
     func addFolder(_ name: String) {
-        element("addMenu").tap()
-        element("newFolder").tap()
+        element("addMenu").clickOrTap()
+        element("newFolder").clickOrTap()
         let field = textFields["newFolderName"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        field.tap(); field.typeText(name)
-        buttons["createFolder"].tap()
+        field.clickOrTap(); field.typeText(name)
+        buttons["createFolder"].clickOrTap()
     }
 
     func addComputer(_ name: String, address: String) {
-        element("addMenu").tap()
-        element("newComputer").tap()
+        element("addMenu").clickOrTap()
+        element("newComputer").clickOrTap()
         let n = textFields["newComputerName"]
         XCTAssertTrue(n.waitForExistence(timeout: 5))
-        n.tap(); n.typeText(name)
+        n.clickOrTap(); n.typeText(name)
         let a = textFields["newComputerAddress"]
-        a.tap(); a.typeText(address)
-        buttons["createComputer"].tap()
+        a.clickOrTap(); a.typeText(address)
+        buttons["createComputer"].clickOrTap()
     }
 
     /// The root list's New Local Vault…: name, passphrase, then its Recovery Key.
@@ -138,6 +138,16 @@ extension XCUIApplication {
 }
 
 extension XCUIElement {
+    /// Clicks on the Mac and taps elsewhere, for helpers both platforms use. On macOS 27
+    /// `tap()` is a touch rather than a click, and a touch doesn't open a menu button.
+    func clickOrTap() {
+        #if os(macOS)
+        click()
+        #else
+        tap()
+        #endif
+    }
+
     /// A static text's string: iOS exposes it as the label, macOS as the value.
     var text: String {
         if let value = value as? String, !value.isEmpty { return value }
@@ -145,6 +155,18 @@ extension XCUIElement {
     }
 
     #if os(macOS)
+    /// Drags this window left by its toolbar until its right edge is on screen. With the
+    /// inspector open the window is wider than a hosted runner's 1024-point display.
+    func dragRightEdgeOnScreen() {
+        guard let screen = NSScreen.main else { return XCTFail("no screen") }
+        let overflow = frame.maxX - screen.frame.maxX
+        guard overflow > 0 else { return }
+        let grip = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0)).withOffset(CGVector(dx: 0, dy: 26))
+        // A drag moves the window a few points less than the pointer, so go past the edge.
+        grip.click(forDuration: 0.2, thenDragTo: grip.withOffset(CGVector(dx: -overflow - 20, dy: 0)))
+        XCTAssertLessThanOrEqual(frame.maxX, screen.frame.maxX, "the window's right edge is on screen")
+    }
+
     /// Whether this list draws a selection highlight behind `label`'s row: the row's
     /// padding just above the label differs from the list's background at its left edge.
     func drawsHighlight(at label: XCUIElement) -> Bool {

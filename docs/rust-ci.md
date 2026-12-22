@@ -40,6 +40,8 @@ all standard checks.
 - After a skipped run, main still refills caches, because a PR's caches are
   invisible to other PRs. It builds any native output main's cache lacks, and
   runs the Rust jobs when a manifest or the lockfile changed.
+- A PR that edits `LibraryFlowTests.swift` or `UITestSupport.swift` also runs the Mac
+  sidebar UI checks, which otherwise wait for the nightly.
 - Nightly at 08:17 UTC, manual dispatches and `v*` tags run every check, plus iOS
   device and Intel Mac builds and iPad and Mac sidebar UI checks. This is where
   a break outside a PR's selected areas shows up. A nightly run is skipped when

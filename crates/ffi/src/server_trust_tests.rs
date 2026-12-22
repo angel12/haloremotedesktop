@@ -551,6 +551,8 @@ fn a_legacy_genesis_is_never_signed_for_a_key_only_the_server_vouched_for() {
 #[test]
 fn the_trust_cache_never_moves_back() {
     let t = two_devices();
+    // As below: no removal or rotation of the made-up member joins the log.
+    t.a.follow().pause_rotations(true);
     let entry = t.a.create_vault("Team".into()).unwrap();
     let vault = Uuid::parse_str(&entry.id).unwrap();
     let core = t.mac.registry.core(entry.id.clone()).unwrap();
@@ -757,6 +759,9 @@ pub(crate) fn signed_add(
 #[test]
 fn a_longer_log_extends_the_cache_and_a_shorter_or_forked_one_is_refused() {
     let t = two_devices();
+    // The member added below isn't a user of the server, so the Mac's unlock
+    // would sign their removal and rotate while the log is being rewritten.
+    t.a.follow().pause_rotations(true);
     let entry = t.a.create_vault("Team".into()).unwrap();
     let vault = Uuid::parse_str(&entry.id).unwrap();
     let core_a = t.mac.registry.core(entry.id.clone()).unwrap();
@@ -836,5 +841,5 @@ fn a_longer_log_extends_the_cache_and_a_shorter_or_forked_one_is_refused() {
     assert_eq!(core_a.state(), VaultState::Locked);
     // A fresh device has no checkpoint and takes the forked log as it is
     // (signed by the Manager); only a device that saw the other one objects.
-    assert!(t.b.attach_vault(entry.id).is_ok());
+    t.b.attach_vault(entry.id).unwrap();
 }

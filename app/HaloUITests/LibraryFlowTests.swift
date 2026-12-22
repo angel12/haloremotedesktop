@@ -132,6 +132,9 @@ final class LibraryFlowTests: XCTestCase {
         app.addComputer("alpha", address: "10.0.0.1")
         let general = app.staticTexts["General"]
         XCTAssertTrue(general.waitForExistence(timeout: 5), "the inspector shows the new computer")
+        #if os(macOS)
+        app.windows.firstMatch.dragRightEdgeOnScreen()
+        #endif
         let collapse = app.buttons["inspectorCollapse"]
         XCTAssertTrue(collapse.waitForExistence(timeout: 5), app.debugDescription)
         #if os(macOS)

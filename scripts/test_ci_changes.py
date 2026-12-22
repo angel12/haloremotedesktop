@@ -142,6 +142,13 @@ class RoutingTests(unittest.TestCase):
         _, _, suites = plan(["app/HaloTests/ServerAccountTests.swift"], "pull_request")
         self.assertTrue(phases(suites)["unit"]["server"])
 
+    def test_editing_the_mac_ui_tests_runs_them(self):
+        for name, runs in (("LibraryFlowTests", True), ("UITestSupport", True), ("SharedVaultFlowTests", False)):
+            _, _, suites = plan([f"app/HaloUITests/{name}.swift"], "pull_request")
+            self.assertEqual("mac-ui" in phases(suites), runs, name)
+            self.assertNotIn("ipad", phases(suites))
+            self.assertEqual("macos" in {p["name"] for p in apple_platforms(suites)}, runs, name)
+
     def test_native_inputs(self):
         # Model a change to a tracked path without touching the checkout.
         def keys(changed):
