@@ -19,8 +19,12 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    # Reads earlier runs, merged PRs and main's caches to skip work already done.
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     outputs:
-      all_arch: ${{ steps.scope.outputs.all_arch }}
       halo_server: ${{ steps.scope.outputs.halo_server }}
       ffi_key: ${{ steps.scope.outputs.ffi_key }}
       ssh_key: ${{ steps.scope.outputs.ssh_key }}
@@ -29,13 +33,14 @@ jobs:
       proxmox_key: ${{ steps.scope.outputs.proxmox_key }}
       pikvm_key: ${{ steps.scope.outputs.pikvm_key }}
       server_key: ${{ steps.scope.outputs.server_key }}
+      apple: ${{ steps.scope.outputs.apple }}
+      apple_platforms: ${{ steps.scope.outputs.apple_platforms }}
+      apple_tests: ${{ steps.scope.outputs.apple_tests }}
       apple_suites: ${{ steps.scope.outputs.apple_suites }}
       notices: ${{ steps.scope.outputs.notices }}
       msrv: ${{ steps.scope.outputs.msrv }}
       rust: ${{ steps.scope.outputs.rust }}
       apple_rust: ${{ steps.scope.outputs.apple_rust }}
-      unit: ${{ steps.scope.outputs.unit }}
-      ui: ${{ steps.scope.outputs.ui }}
       desktop: ${{ steps.scope.outputs.desktop }}
       docker: ${{ steps.scope.outputs.docker }}
       rdp: ${{ steps.scope.outputs.rdp }}
@@ -54,6 +59,7 @@ jobs:
       - id: scope
         env:
           EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python3 scripts/ci_changes.py
@@ -69,8 +75,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.94.0
+      # Only main saves Cargo caches: each is large, and a PR's is invisible to other PRs.
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.rust == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The desktop app's sound (cpal) builds against ALSA's headers.
       - name: ALSA headers
         if: needs.changes.outputs.rust == 'true'
@@ -104,6 +113,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.154
       # The desktop app's sound (cpal) builds against ALSA's headers, and halo-h264's
       # FFmpeg decoder is tested against the system's libavcodec (loaded at run time).
       - name: ALSA headers and FFmpeg
@@ -120,7 +134,12 @@ jobs:
           cargo clippy "${packages[@]}" --all-targets --all-features --locked -- -D warnings
       - run: |
           read -ra packages <<< "$PACKAGES"
-          cargo test "${packages[@]}" --locked
+          # nextest runs test programs in parallel but can't run doc tests.
+          cargo nextest run "${packages[@]}" --locked --no-fail-fast --no-tests=pass
+          # The desktop app has no library, and --doc fails without one.
+          if [[ "$PACKAGES" != "-p halo-desktop" ]]; then
+            cargo test "${packages[@]}" --locked --doc
+          fi
       - run: |
           read -ra packages <<< "$PACKAGES"
           cargo doc "${packages[@]}" --no-deps --locked
@@ -264,11 +283,18 @@ jobs:
           cargo test --locked -p halo-h264 -p halo-session -p halo-ffi -p halo-proto-pikvm
 
   apple-build:
+    name: Apple build (${{ matrix.platform.name }})
     needs: changes
-    if: needs.changes.outputs.unit == 'true' || needs.changes.outputs.ui == 'true'
+    if: needs.changes.outputs.apple == 'true'
     runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.apple_platforms) }}
     env:
-      ALL_ARCH: ${{ needs.changes.outputs.all_arch }}
+      TARGETS: ${{ matrix.platform.targets }}
+      # The iOS build also carries the test servers.
+      SERVERS: ${{ matrix.platform.name == 'ios' }}
       HALO_SERVER: ${{ needs.changes.outputs.halo_server }}
       HALO_DERIVED: ${{ github.workspace }}/build/DerivedData
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -286,65 +312,72 @@ jobs:
         shell: bash
       # Each target and server has a separate exact key. Keep these files
       # outside target/ so Cargo dependency restores cannot overwrite them.
+      # scripts/ci_changes.py looks these keys up by prefix.
       - uses: actions/cache@v5
+        if: contains(format(' {0} ', matrix.platform.targets), ' aarch64-apple-darwin ')
         with:
           path: build/native/aarch64-apple-darwin
-          key: slice-v1-mac-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
+          key: slice-v2-mac-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
       - uses: actions/cache@v5
+        if: contains(format(' {0} ', matrix.platform.targets), ' aarch64-apple-ios-sim ')
         with:
           path: build/native/aarch64-apple-ios-sim
-          key: slice-v1-sim-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
+          key: slice-v2-sim-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
       - uses: actions/cache@v5
-        if: env.ALL_ARCH == 'true'
+        if: contains(format(' {0} ', matrix.platform.targets), ' aarch64-apple-ios ')
         with:
           path: build/native/aarch64-apple-ios
-          key: slice-v1-device-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
+          key: slice-v2-device-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
       - uses: actions/cache@v5
-        if: env.ALL_ARCH == 'true'
+        if: contains(format(' {0} ', matrix.platform.targets), ' x86_64-apple-darwin ')
         with:
           path: build/native/x86_64-apple-darwin
-          key: slice-v1-intel-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
+          key: slice-v2-intel-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
       - uses: actions/cache@v5
+        if: env.SERVERS == 'true'
         with:
           path: build/servers/test-sshd
           key: server-v1-ssh-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ssh_key }}
       - uses: actions/cache@v5
+        if: env.SERVERS == 'true'
         with:
           path: build/servers/test-vncd
           key: server-v1-vnc-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.vnc_key }}
       - uses: actions/cache@v5
+        if: env.SERVERS == 'true'
         with:
           path: build/servers/test-rdpd
           key: server-v1-rdp-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.rdp_key }}
       - uses: actions/cache@v5
+        if: env.SERVERS == 'true'
         with:
           path: build/servers/test-pved
           key: server-v1-proxmox-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.proxmox_key }}
       - uses: actions/cache@v5
+        if: env.SERVERS == 'true'
         with:
           path: build/servers/test-kvmd
           key: server-v1-pikvm-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.pikvm_key }}
       - uses: actions/cache@v5
-        if: env.HALO_SERVER == 'true'
+        if: env.SERVERS == 'true' && env.HALO_SERVER == 'true'
         with:
           path: build/servers/test-halo-server
           key: server-v1-server-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.server_key }}
       - name: Check for missing native outputs
         id: missing
         run: |
-          targets=(aarch64-apple-darwin aarch64-apple-ios-sim)
-          if [[ "$ALL_ARCH" == true ]]; then
-            targets+=(aarch64-apple-ios x86_64-apple-darwin)
-          fi
-          for target in "${targets[@]}"; do
+          for target in $TARGETS; do
             if [[ ! -f "build/native/$target/libhalo_ffi.a" ]]; then
               rustup target add "$target"
               echo "cargo=true" >> "$GITHUB_OUTPUT"
             fi
           done
-          servers=(sshd vncd rdpd pved kvmd)
-          if [[ "$HALO_SERVER" == true ]]; then servers+=(halo-server); fi
-          for server in "${servers[@]}"; do
+          servers=()
+          if [[ "$SERVERS" == true ]]; then
+            servers=(sshd vncd rdpd pved kvmd)
+            if [[ "$HALO_SERVER" == true ]]; then servers+=(halo-server); fi
+          fi
+          for server in ${servers[@]+"${servers[@]}"}; do
             if [[ ! -x "build/servers/test-$server" ]]; then
               echo "cargo=true" >> "$GITHUB_OUTPUT"
               break
@@ -353,16 +386,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: steps.missing.outputs.cargo == 'true'
         with:
+          key: ${{ matrix.platform.name }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Assemble XCFramework
         run: |
-          if [[ "$ALL_ARCH" == true ]]; then
-            scripts/build-xcframework.sh --ci-all
-          else
-            scripts/build-xcframework.sh --ci-test
-          fi
+          read -ra targets <<< "$TARGETS"
+          scripts/build-xcframework.sh --ci "${targets[@]}"
       - name: Build missing test servers
-        if: steps.missing.outputs.cargo == 'true'
+        if: env.SERVERS == 'true' && steps.missing.outputs.cargo == 'true'
         run: |
           mkdir -p build/servers
           args=()
@@ -379,20 +410,26 @@ jobs:
             cargo build --locked "${args[@]}"
             for bin in "${bins[@]}"; do cp "target/debug/$bin" build/servers/; done
           fi
+      # A run without tests is main refilling its native caches, which ends here.
       - name: Cache Swift package sources
+        if: needs.changes.outputs.apple_tests == 'true'
         uses: actions/cache@v5
         with:
           path: build/DerivedData/SourcePackages
           key: swiftpm-v1-${{ runner.arch }}-${{ hashFiles('app/project.yml') }}
       - name: XcodeGen
+        if: needs.changes.outputs.apple_tests == 'true'
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Metal Toolchain
+        if: needs.changes.outputs.apple_tests == 'true'
         # SwiftTerm compiles a Metal shader. Since Xcode 26 the Metal toolchain is a separate
         # download.
         run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
       - name: Generate project
+        if: needs.changes.outputs.apple_tests == 'true'
         run: xcodegen generate --spec app/project.yml
-      - name: Build simulator tests once
+      - name: Build iOS Simulator tests
+        if: needs.changes.outputs.apple_tests == 'true' && matrix.platform.name == 'ios'
         run: |
           xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath "$HALO_DERIVED" \
@@ -400,7 +437,7 @@ jobs:
           cd "$HALO_DERIVED/Build/Products"
           mv ./Halo_iphonesimulator*.xctestrun ios.xctestrun
       - name: Build macOS tests
-        if: needs.changes.outputs.unit == 'true'
+        if: needs.changes.outputs.apple_tests == 'true' && matrix.platform.name == 'macos'
         run: |
           xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo \
             -destination 'platform=macOS' \
@@ -410,14 +447,17 @@ jobs:
           cd "$HALO_DERIVED/Build/Products"
           mv ./Halo_macosx*.xctestrun macos.xctestrun
       - name: Preserve test bundle symlinks and executable modes
+        if: needs.changes.outputs.apple_tests == 'true'
         run: |
           # The static libraries are already linked into the apps.
+          mkdir -p build/servers
           tar --exclude '*/libhalo_ffi.a' -cf tests.tar \
             -C build servers \
             -C "$HALO_DERIVED/Build/Products" .
       - uses: actions/upload-artifact@v7
+        if: needs.changes.outputs.apple_tests == 'true'
         with:
-          name: apple-tests
+          name: apple-tests-${{ matrix.platform.name }}
           path: tests.tar
           overwrite: true
           retention-days: 1
@@ -426,21 +466,34 @@ jobs:
   apple-tests:
     name: Apple tests (${{ matrix.suite.name }})
     needs: [changes, apple-build]
-    if: needs.apple-build.result == 'success'
+    if: needs.apple-build.result == 'success' && needs.changes.outputs.apple_tests == 'true'
     runs-on: xcode-27
     strategy:
       fail-fast: false
       matrix:
         suite: ${{ fromJSON(needs.changes.outputs.apple_suites) }}
+    env:
+      SUITE: ${{ toJSON(matrix.suite) }}
+      # The unit phase, when present, is a runner's first.
+      MACOS: ${{ matrix.suite.phases[0].name == 'unit' || matrix.suite.name == 'mac-ui' }}
+      IOS: ${{ matrix.suite.name != 'mac-ui' }}
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
+        if: env.IOS == 'true'
         with:
-          name: apple-tests
+          name: apple-tests-ios
+          path: artifacts/ios
+      - uses: actions/download-artifact@v8
+        if: env.MACOS == 'true'
+        with:
+          name: apple-tests-macos
+          path: artifacts/macos
       - run: |
           mkdir -p build
-          tar -xf tests.tar -C build
+          for tests in artifacts/*/tests.tar; do tar -xf "$tests" -C build; done
       - name: Simulator
-        if: matrix.suite.name != 'mac-ui'
+        if: env.IOS == 'true'
         env:
           FAMILY: ${{ matrix.suite.name == 'ipad' && 'iPad' || 'iPhone' }}
         run: |
@@ -483,79 +536,9 @@ jobs:
           done
           cat build/test-sshd.log build/test-vncd.log build/test-rdpd.log build/test-pved.log \
             build/test-kvmd.log; exit 1
-      - name: Start an isolated Halo account server
-        if: matrix.suite.server
-        run: |
-          nohup build/servers/test-halo-server > build/test-halo-server.log 2>&1 &
-          pid=$!
-          for _ in $(seq 1 90); do
-            if ! kill -0 "$pid" 2>/dev/null; then break; fi
-            if nc -z 127.0.0.1 8787; then exit 0; fi
-            sleep 1
-          done
-          cat build/test-halo-server.log
-          exit 1
-      - name: macOS and iOS unit tests
-        if: matrix.suite.name == 'unit'
-        run: |
-          xcodebuild test-without-building -xctestrun build/macos.xctestrun \
-            -destination 'platform=macOS' -only-testing:HaloTests -resultBundlePath build/macos.xcresult
-          xcodebuild test-without-building -xctestrun build/ios.xctestrun \
-            -destination "$HALO_SIM" -only-testing:HaloTests -resultBundlePath build/ios-unit.xcresult
-      - name: macOS sidebar UI tests
-        if: matrix.suite.name == 'mac-ui'
-        env:
-          FILTERS: ${{ matrix.suite.filters }}
-        run: >
-          xcodebuild test-without-building -xctestrun build/macos.xctestrun
-          -destination 'platform=macOS' "$FILTERS" -resultBundlePath build/mac-ui.xcresult
-      - name: iOS UI tests
-        if: matrix.suite.name != 'unit' && matrix.suite.name != 'mac-ui'
-        timeout-minutes: 40
-        env:
-          FILTERS: ${{ matrix.suite.filters }}
-          ACCOUNT_FLOW: ${{ matrix.suite.server }}
-        run: |
-          (
-            seen=" "
-            while true; do
-              for set in default testing; do
-                if [ "$set" = default ]; then sim=(xcrun simctl); else sim=(xcrun simctl --set testing); fi
-                # The testing device set may be absent on a single-simulator runner.
-                devices=$("${sim[@]}" list devices booted -j 2>/dev/null) || continue
-                [ -n "$devices" ] || continue
-                for udid in $(python3 -c '
-          import json, sys
-          for devs in json.load(sys.stdin)["devices"].values():
-              for d in devs: print(d["udid"])' <<< "$devices"); do
-                  case "$seen" in *" $udid "*) continue ;; esac
-                  seen="$seen$udid "
-                  echo "streaming Halo's log from $set simulator $udid"
-                  "${sim[@]}" spawn "$udid" log stream --style compact --level debug \
-                    --predicate 'subsystem == "com.spencermcguire.halord"' > "build/sim-$udid.log" 2>&1 &
-                done
-              done
-              sleep 2
-            done
-          ) &
-          watcher=$!
-          status=0
-          read -ra filters <<< "$FILTERS"
-          policy=(-default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600
-                  -retry-tests-on-failure -test-iterations 2)
-          # Multi-device account flows wait for fresh sign-in codes and cannot
-          # retry against the same mutated accounts.
-          if [[ "$ACCOUNT_FLOW" == true ]]; then
-            policy=(-default-test-execution-time-allowance 900 -maximum-test-execution-time-allowance 900)
-          fi
-          xcodebuild test-without-building -xctestrun build/ios.xctestrun \
-            -destination "$HALO_SIM" "${filters[@]}" \
-            -test-timeouts-enabled YES \
-            "${policy[@]}" \
-            -collect-test-diagnostics never \
-            -resultBundlePath build/ios-ui.xcresult || status=$?
-          kill "$watcher" 2>/dev/null || true
-          exit "$status"
+      - name: Tests
+        timeout-minutes: 60
+        run: scripts/ci-apple-tests.sh
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
@@ -570,7 +553,7 @@ jobs:
     needs: [changes, apple-rust, apple-build, apple-tests]
     if: >-
       always() && !cancelled() &&
-      (needs.changes.result != 'success' || needs.changes.outputs.apple_rust == 'true' || needs.changes.outputs.unit == 'true' || needs.changes.outputs.ui == 'true')
+      (needs.changes.result != 'success' || needs.changes.outputs.apple_rust == 'true' || needs.changes.outputs.apple == 'true')
     runs-on: ubuntu-latest
     steps:
       - name: Verify selected Apple jobs
@@ -583,7 +566,9 @@ jobs:
           if [[ "${{ needs.changes.outputs.apple_rust }}" == true ]]; then
             test "$RUST" = success
           fi
-          if [[ "${{ needs.changes.outputs.unit }}" == true || "${{ needs.changes.outputs.ui }}" == true ]]; then
+          if [[ "${{ needs.changes.outputs.apple }}" == true ]]; then
             test "$BUILD" = success
+          fi
+          if [[ "${{ needs.changes.outputs.apple_tests }}" == true ]]; then
             test "$TESTS" = success
           fi

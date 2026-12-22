@@ -10,12 +10,15 @@ lib=libhalo_ffi.a
 # Local builds and archives always use Cargo and all four targets. Hosted
 # runners restore each slice independently into a clean, job-local directory.
 host=$(rustc -vV | awk '/^host:/ {print $2}')
-targets=(aarch64-apple-ios-sim aarch64-apple-darwin)
-case ${1:-} in
-  --ci-test) ;;
-  --ci-all|"") targets+=(aarch64-apple-ios x86_64-apple-darwin) ;;
-  *) echo "usage: $0 [--ci-test|--ci-all]" >&2; exit 2 ;;
-esac
+all=(aarch64-apple-ios-sim aarch64-apple-darwin aarch64-apple-ios x86_64-apple-darwin)
+targets=($all)
+if [[ $# -gt 0 ]]; then
+  targets=(${@:2})
+  if [[ $1 != --ci || ${#targets} == 0 || -n ${targets:|all} ]]; then
+    echo "usage: $0 [--ci target...]" >&2
+    exit 2
+  fi
+fi
 native=$root/build/native
 if [[ $# == 0 ]]; then
   native=$root/target/xcframework-local
@@ -36,12 +39,15 @@ if (( ${#missing} )); then
     fi
   done
 fi
-# Bindings travel with the native Mac slice.
-gen=$native/$host/gen
+# Bindings travel with the first slice. The generator only reads the library's metadata,
+# so it needn't match the target; a debug one avoids a second release build for the host.
+gen=$native/$targets[1]/gen
 if [[ ! -f $gen/halo_ffi.swift ]]; then
   mkdir -p $gen
-  cargo run --locked --release --target "$host" -q -p halo-ffi --bin uniffi-bindgen -- generate \
-    --library target/$host/release/libhalo_ffi.dylib --language swift --out-dir $gen
+  profile=()
+  if (( ${targets[(Ie)$host]} )); then profile=(--release --target "$host"); fi
+  cargo run --locked $profile -q -p halo-ffi --bin uniffi-bindgen -- generate \
+    --library target/$targets[1]/release/libhalo_ffi.dylib --language swift --out-dir $gen
 fi
 out=$root/target/xcframework
 # Assemble in a staging folder and swap outputs in only when they differ: a fresh copy of
@@ -56,13 +62,17 @@ cp $gen/halo_ffiFFI.modulemap $stage/headers/module.modulemap
 cp crates/ffi/include/halo_fb.h $stage/headers/
 perl -0pi -e 's/(header "halo_ffiFFI.h"\n)/$1    header "halo_fb.h"\n/' $stage/headers/module.modulemap
 grep -q 'header "halo_fb.h"' $stage/headers/module.modulemap || { echo "halo_fb.h missing from the modulemap"; exit 1; }
-libs=($native/aarch64-apple-ios-sim/$lib)
-if [[ ${1:-} == --ci-test ]]; then
-  libs+=($native/aarch64-apple-darwin/$lib)
-else
-  lipo -create $native/aarch64-apple-darwin/$lib $native/x86_64-apple-darwin/$lib \
-    -output $stage/macos/$lib
-  libs+=($native/aarch64-apple-ios/$lib $stage/macos/$lib)
+libs=()
+mac=()
+for triple in $targets; do
+  case $triple in
+    *-darwin) mac+=($native/$triple/$lib) ;;
+    *) libs+=($native/$triple/$lib) ;;
+  esac
+done
+if (( ${#mac} )); then
+  lipo -create $mac -output $stage/macos/$lib
+  libs+=($stage/macos/$lib)
 fi
 mkdir -p $out $root/app/Generated
 sum=$(cat $libs $stage/headers/* | shasum -a 256 | cut -d' ' -f1)

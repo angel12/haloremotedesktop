@@ -334,14 +334,14 @@ same servers in-process.
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every pull request and on
 pushes to `main`. [Changed paths and dependencies](docs/rust-ci.md#which-checks-run)
-select PR checks. Product changes on main run the full regression suite. Nightly
-runs, manual runs and `v*` tags also build device and Intel slices and check the
-iPad and Mac sidebar. All jobs use GitHub-hosted runners.
+select the checks. `main` skips the ones a merged PR already passed on identical code.
+Nightly runs, manual runs and `v*` tags run everything, build device and Intel slices
+and check the iPad and Mac sidebar. All jobs use GitHub-hosted runners.
 
 - `msrv` (Linux): the policy script and `cargo check` on Rust 1.94.0.
 - `rust` (Linux): fmt, clippy, tests, rustdoc, and the `capture` feature tests.
-- `apple` checks the selected Apple jobs. Rust tests and the Xcode build run in
-  parallel on `xcode-27`. Unit and UI test groups reuse the same build on separate runners.
+- `apple` checks the selected Apple jobs. Rust tests and the iOS and macOS builds run in
+  parallel on `xcode-27`. Unit and UI test groups share those builds on up to five runners.
 - `desktop` (Linux, pushes to `main` only): the Linux desktop app's `.deb` and tarball.
 - `docker` (Linux, pushes to `main` only, after `msrv` and `rust`): builds the
   `halo-server` image for `linux/amd64` and pushes it to
