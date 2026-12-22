@@ -223,6 +223,9 @@ RUNNERS = [
 ]
 
 
+MAC_UI_TESTS = {"app/HaloUITests/LibraryFlowTests.swift", "app/HaloUITests/UITestSupport.swift"}
+
+
 def apple_suites(flags, paths=None):
     """One entry per runner. Its phases run in order, each account flow on a fresh server."""
     selected = ui_groups(paths) if "ui" in flags else set()
@@ -261,14 +264,19 @@ def plan(paths, event, *, exhaustive=False, tested=False):
         flags &= keep
         return flags, packages if "rust" in flags else "", []
     suites = apple_suites(flags, paths)
+    # These checks skip on iPhone or compile only for macOS. A PR that edits the
+    # Mac UI tests runs them; otherwise they wait for the nightly.
+    extra = {
+        "ipad": "-only-testing:HaloUITests/LibraryFlowTests/testSidebarAddBesideSearch "
+                "-only-testing:HaloUITests/LibraryFlowTests/testInspectorCollapseButton",
+        "mac-ui": "-only-testing:HaloUITests/LibraryFlowTests",
+    }
     if exhaustive:
-        # These checks skip on iPhone or compile only for macOS.
-        suites.extend({"name": name, "phases": [{"name": name, "server": False, "filters": filters}]}
-                      for name, filters in {
-            "ipad": "-only-testing:HaloUITests/LibraryFlowTests/testSidebarAddBesideSearch "
-                    "-only-testing:HaloUITests/LibraryFlowTests/testInspectorCollapseButton",
-            "mac-ui": "-only-testing:HaloUITests/LibraryFlowTests",
-        }.items())
+        names = list(extra)
+    else:
+        names = ["mac-ui"] if set(paths or []) & MAC_UI_TESTS else []
+    suites.extend({"name": name, "phases": [{"name": name, "server": False, "filters": extra[name]}]}
+                  for name in names)
     return flags, packages, suites
 
 

@@ -65,23 +65,23 @@ extension XCUIApplication {
     func element(_ id: String) -> XCUIElement { descendants(matching: .any)[id].firstMatch }
 
     func addFolder(_ name: String) {
-        element("addMenu").tap()
-        element("newFolder").tap()
+        element("addMenu").clickOrTap()
+        element("newFolder").clickOrTap()
         let field = textFields["newFolderName"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        field.tap(); field.typeText(name)
-        buttons["createFolder"].tap()
+        field.clickOrTap(); field.typeText(name)
+        buttons["createFolder"].clickOrTap()
     }
 
     func addComputer(_ name: String, address: String) {
-        element("addMenu").tap()
-        element("newComputer").tap()
+        element("addMenu").clickOrTap()
+        element("newComputer").clickOrTap()
         let n = textFields["newComputerName"]
         XCTAssertTrue(n.waitForExistence(timeout: 5))
-        n.tap(); n.typeText(name)
+        n.clickOrTap(); n.typeText(name)
         let a = textFields["newComputerAddress"]
-        a.tap(); a.typeText(address)
-        buttons["createComputer"].tap()
+        a.clickOrTap(); a.typeText(address)
+        buttons["createComputer"].clickOrTap()
     }
 
     /// The root list's New Local Vault…: name, passphrase, then its Recovery Key.
@@ -138,6 +138,16 @@ extension XCUIApplication {
 }
 
 extension XCUIElement {
+    /// Clicks on the Mac and taps elsewhere, for helpers both platforms use. On macOS 27
+    /// `tap()` is a touch rather than a click, and a touch doesn't open a menu button.
+    func clickOrTap() {
+        #if os(macOS)
+        click()
+        #else
+        tap()
+        #endif
+    }
+
     /// A static text's string: iOS exposes it as the label, macOS as the value.
     var text: String {
         if let value = value as? String, !value.isEmpty { return value }
