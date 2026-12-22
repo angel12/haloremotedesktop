@@ -116,6 +116,13 @@ pub trait Writer: Send + 'static {
         async {}
     }
 
+    fn send_rich_clipboard(
+        &mut self,
+        _parts: Vec<halo_proto_rdp::clipboard::ClipboardPart>,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     /// Graphical sessions: ask the remote desktop to take this size in pixels.
     fn request_size(&mut self, _size: RemoteSize) -> impl Future<Output = ()> + Send {
         async {}

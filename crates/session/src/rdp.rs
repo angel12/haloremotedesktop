@@ -415,6 +415,13 @@ impl Reader for RdpSessionReader {
                     hotspot_y,
                     rgba,
                 }),
+                RdpEvent::ClipboardEcho => ReadEvent::Event(SessionEvent::ClipboardEcho),
+                RdpEvent::ClipboardFiles(enabled) => {
+                    ReadEvent::Event(SessionEvent::ClipboardFiles { enabled })
+                }
+                RdpEvent::RichClipboard(parts) => {
+                    ReadEvent::Event(SessionEvent::RichClipboard { parts })
+                }
                 RdpEvent::Clipboard(text) => ReadEvent::Event(SessionEvent::Clipboard { text }),
                 RdpEvent::Windows(orders) => {
                     if !self.windows.apply(&orders) {
@@ -547,6 +554,11 @@ impl Writer for RdpSessionWriter {
         self.inner.input(events).await;
     }
 
+    async fn send_rich_clipboard(&mut self, parts: Vec<halo_proto_rdp::clipboard::ClipboardPart>) {
+        if self.clipboard {
+            self.inner.rich_clipboard(parts).await;
+        }
+    }
     async fn send_clipboard(&mut self, text: String) {
         if self.clipboard {
             self.inner.clipboard(text).await;

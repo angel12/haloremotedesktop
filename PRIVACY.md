@@ -18,7 +18,9 @@ Your passphrase is never stored or sent anywhere. If you turn on Face ID or Touc
 
 ## Connections to your computers
 
-When you open a connection, Halo connects directly from your device to the computer you entered, without passing through the developer. To make the connection, Halo sends that computer what the connection needs: your keyboard and mouse or touch input, the credentials you saved for it, and the text you copy, unless you turn clipboard sharing off for that connection. The remote computer sends back its screen, sound and terminal output. All of this goes only to the computer you chose.
+When you open a connection, Halo connects directly from your device to the computer you entered, without passing through the developer. Halo sends that computer your keyboard, mouse or touch input and the credentials you saved for it. The remote computer sends back its screen, sound and terminal output. All of this goes only to the computer you chose.
+
+With clipboard sharing enabled, Halo can exchange text with the remote computer. RDP also supports formatted text, images and files. On Mac, a focused remote desktop can receive copied text and images automatically. Halo reads local files for transfer only when you paste. Files copied from the remote computer are staged in a private temporary directory on your device so you can paste them into other apps. Halo removes those temporary copies after the clipboard changes or on the next app launch.
 
 ## Permissions
 

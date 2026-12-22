@@ -142,7 +142,7 @@ pub(crate) struct RemoteAppEnv {
 }
 
 impl RemoteAppEnv {
-    /// The session target for `file`, with sound and clipboard on.
+    /// The session target for `file`, honoring clipboard redirection.
     pub(crate) fn target(file: &RemoteAppFile, keyboard_layout: String) -> hs::RdpTarget {
         hs::RdpTarget {
             host: file.host.clone(),
@@ -157,7 +157,7 @@ impl RemoteAppEnv {
             fixed_size: None,
             follow_window: false,
             audio: hs::Audio::Local,
-            clipboard: true,
+            clipboard: file.clipboard,
             keyboard_layout,
             remote_app: Some(hs::RemoteAppTarget {
                 program: file.program.clone(),

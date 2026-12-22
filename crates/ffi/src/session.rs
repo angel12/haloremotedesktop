@@ -5,6 +5,7 @@ use halo_core_model::{
     CredRef, Credential, CredentialSecret, EffectiveConnection, EffectiveSettings, Node, Origin,
     SecretText, Tree,
 };
+use halo_proto_rdp::clipboard::ClipboardPart;
 use halo_session as hs;
 use halo_session::{EnvError, HostKeyInfo, SaveOffer, SshEnvironment, SshTarget, Typed};
 use uuid::Uuid;
@@ -13,6 +14,17 @@ use zeroize::Zeroizing;
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::{ChangeSet, Creds, HaloCore};
 use crate::tree::{parse_id, update_node};
+
+#[uniffi::remote(Enum)]
+pub enum ClipboardPart {
+    Text { text: String },
+    Html { data: Vec<u8> },
+    Rtf { data: Vec<u8> },
+    Png { data: Vec<u8> },
+    Dib { data: Vec<u8> },
+    DibV5 { data: Vec<u8> },
+    File { name: String, data: Vec<u8> },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SessionState {
@@ -246,7 +258,15 @@ pub enum SessionEvent {
         hotspot_y: u32,
         rgba: Vec<u8>,
     },
-    /// The remote clipboard changed.
+    /// The server returned our text. Preserve any newer local pasteboard.
+    ClipboardEcho,
+    /// Whether the session negotiated clipboard file streaming.
+    ClipboardFiles {
+        enabled: bool,
+    },
+    RichClipboard {
+        parts: Vec<ClipboardPart>,
+    },
     Clipboard {
         text: String,
     },
@@ -495,6 +515,9 @@ impl From<hs::SessionEvent> for SessionEvent {
                 hotspot_y,
                 rgba,
             },
+            hs::SessionEvent::ClipboardEcho => Self::ClipboardEcho,
+            hs::SessionEvent::ClipboardFiles { enabled } => Self::ClipboardFiles { enabled },
+            hs::SessionEvent::RichClipboard { parts } => Self::RichClipboard { parts },
             hs::SessionEvent::Clipboard { text } => Self::Clipboard { text },
             hs::SessionEvent::Bell => Self::Bell,
             hs::SessionEvent::VideoSignal { online } => Self::VideoSignal { online },

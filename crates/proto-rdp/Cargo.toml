@@ -13,6 +13,7 @@ tokio.workspace = true
 thiserror.workspace = true
 socket2.workspace = true
 sha2.workspace = true
+crc32fast = "1.5"
 # ring only, and our own certificate checks in halo-tls (spec §4, §5): not ironrdp-tls.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 zeroize.workspace = true

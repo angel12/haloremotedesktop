@@ -150,6 +150,7 @@ async fn next_interesting(h: &SessionHandle, what: &str) -> SessionEvent {
     loop {
         match next(h, what).await {
             SessionEvent::State(SessionState::Connecting | SessionState::Authenticating)
+            | SessionEvent::ClipboardFiles { .. }
             | SessionEvent::Cursor { .. } => continue,
             e => return e,
         }

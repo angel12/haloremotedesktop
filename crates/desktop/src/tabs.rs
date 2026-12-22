@@ -963,7 +963,19 @@ impl Tab {
             SessionEvent::Clipboard { text } if self.settings.clipboard => {
                 return iced::clipboard::write(text);
             }
-            SessionEvent::Clipboard { .. } => {}
+            // iced exposes a text clipboard. Keep the plain representation
+            // when the remote also offers HTML, RTF or an image.
+            SessionEvent::RichClipboard { parts } if self.settings.clipboard => {
+                for part in parts {
+                    if let halo_ffi::ClipboardPart::Text { text } = part {
+                        return iced::clipboard::write(text);
+                    }
+                }
+            }
+            SessionEvent::ClipboardEcho
+            | SessionEvent::ClipboardFiles { .. }
+            | SessionEvent::Clipboard { .. }
+            | SessionEvent::RichClipboard { .. } => {}
             SessionEvent::VideoSignal { online } => {
                 if let Body::Screen(s) = &mut self.body {
                     s.video = online;

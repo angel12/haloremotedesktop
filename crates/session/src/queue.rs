@@ -50,10 +50,16 @@ impl EventQueue {
                 .events
                 .iter_mut()
                 .find(|e| matches!(e, SessionEvent::Cursor { .. })),
-            SessionEvent::Clipboard { .. } => inner
-                .events
-                .iter_mut()
-                .find(|e| matches!(e, SessionEvent::Clipboard { .. })),
+            SessionEvent::ClipboardEcho
+            | SessionEvent::Clipboard { .. }
+            | SessionEvent::RichClipboard { .. } => inner.events.iter_mut().find(|e| {
+                matches!(
+                    e,
+                    SessionEvent::ClipboardEcho
+                        | SessionEvent::Clipboard { .. }
+                        | SessionEvent::RichClipboard { .. }
+                )
+            }),
             SessionEvent::Bell => inner
                 .events
                 .iter_mut()
@@ -264,6 +270,9 @@ mod tests {
         assert_eq!(q.next().await, cursor(1000));
         assert_eq!(q.next().await, clip("1000"));
         assert_eq!(q.next().await, SessionEvent::Bell);
+        q.push(SessionEvent::RichClipboard { parts: vec![] });
+        q.push(SessionEvent::ClipboardEcho);
+        assert_eq!(q.next().await, SessionEvent::ClipboardEcho);
         // Once taken, a new one queues again.
         q.push(cursor(7));
         q.push(cursor(8));

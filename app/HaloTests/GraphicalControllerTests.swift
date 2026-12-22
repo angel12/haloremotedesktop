@@ -427,6 +427,9 @@ final class GraphicalControllerTests: XCTestCase {
             a.tick(now: 2)
             a.tick(now: 3)
             XCTAssertEqual(sent, ["x"], "another tab's remote text isn't sent back")
+            a.key(HIDUsage.leftControl, down: true)
+            a.macKey(code: 9, kind: .down, flags: 1 << 18)
+            XCTAssertEqual(sent, ["x", "y"], "explicit cross-tab paste sends the other tab's copy")
         } else {
             XCTAssertTrue(sent.isEmpty, "iOS sends only on request")
         }
@@ -513,6 +516,106 @@ final class GraphicalControllerTests: XCTestCase {
         XCTAssertEqual(inputs.count, 4)
     }
 
+    #if os(macOS)
+    func testReconnectReoffersOnlyLocalCopiesAndOnlyOnPaste() {
+        let (c, board) = connected()
+        var sent: [[ClipboardPart]] = []
+        c.onRichClipboard = { sent.append($0); return true }
+        board.parts = [.png(data: Data([1]))]
+        c.focusChanged(true)
+        c.key(HIDUsage.leftControl, down: true)
+        c.clipboardReconnected()
+        c.tick(now: 2)
+        XCTAssertEqual(sent.count, 1)
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        c.macKey(code: 9, kind: .up, flags: 1 << 18)
+        XCTAssertEqual(sent.count, 2)
+        c.remoteClipboard([.png(data: Data([2]))], isFront: true)
+        c.clipboardReconnected()
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        XCTAssertEqual(sent.count, 2)
+    }
+
+    func testRichClipboardDefersFilesAndDoesNotEchoRemoteContent() {
+        let (c, board) = connected()
+        var sent: [[ClipboardPart]] = []
+        c.onRichClipboard = { sent.append($0); return true }
+        board.parts = [.file(name: "first.txt", data: Data([1, 2]))]
+        var errors: [String] = []
+        c.onClipboardError = { errors.append($0) }
+        c.focusChanged(true)
+        XCTAssertTrue(sent.isEmpty)
+        c.key(HIDUsage.leftControl, down: true)
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        c.macKey(code: 9, kind: .up, flags: 1 << 18)
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertEqual(errors, [ClipboardError.fileStreamingUnavailable.localizedDescription])
+        XCTAssertFalse(inputs.contains(.key(usage: HIDUsage.v, down: true)))
+        c.fileClipboardEnabled = true
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        c.macKey(code: 9, kind: .up, flags: 1 << 18)
+        XCTAssertEqual(sent, [board.parts])
+        board.parts = [.file(name: "second.txt", data: Data([3]))]
+        c.tick(now: 2)
+        c.remoteClipboard([], isFront: true)
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        c.macKey(code: 9, kind: .up, flags: 1 << 18)
+        XCTAssertEqual(sent.count, 1, "an unsupported remote offer supersedes the deferred file")
+        let screenshot: [ClipboardPart] = [.png(data: Data([3]))]
+        c.remoteClipboard(screenshot, isFront: true)
+        XCTAssertEqual(board.parts, screenshot)
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testControlVPreservesRemoteScreenshotUntilNextLocalCopy() {
+        let (c, board) = connected()
+        var sent: [String] = []
+        c.onClipboard = { sent.append($0); return true }
+        c.onRichClipboard = { _ in XCTFail("Text should use the plain path"); return false }
+        board.parts = [.text(text: "old text")]
+        c.focusChanged(true)
+        c.key(HIDUsage.leftControl, down: true)
+        inputs = []
+
+        // Snipping Tool copies an image on Windows without a text callback.
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        c.macKey(code: 9, kind: .up, flags: 1 << 18)
+        XCTAssertEqual(sent, ["old text"])
+        XCTAssertEqual(inputs, [.key(usage: HIDUsage.v, down: true),
+                                .key(usage: HIDUsage.v, down: false)])
+
+        board.parts = [.text(text: "new text")]
+        c.remoteClipboard([], isFront: true)
+        c.remoteClipboardEcho(isFront: true) // Delayed echo of the first copy.
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        c.macKey(code: 9, kind: .up, flags: 1 << 18)
+        XCTAssertEqual(sent, ["old text", "new text"])
+        board.parts = [.text(text: "new text")] // A real new copy, even with identical text.
+        c.remoteClipboardEcho(isFront: true) // Coalesced echo without an offer.
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        XCTAssertEqual(sent, ["old text", "new text", "new text"])
+        c.macKey(code: 9, kind: .up, flags: 1 << 18)
+        board.parts = [.text(text: "before response")]
+        let count = board.changeCount
+        c.remoteClipboard([], isFront: true)
+        c.remoteClipboard([], isFront: true) // Repeated notification before the response.
+        c.tick(now: 2)
+        XCTAssertEqual(sent.count, 3, "polling must wait for the pending response")
+        c.macKey(code: 9, kind: .down, flags: 1 << 18)
+        XCTAssertEqual(sent.last, "before response")
+        c.remoteClipboardEcho(isFront: true) // Already queued before Ctrl+V.
+        XCTAssertEqual(board.changeCount, count)
+        c.tick(now: 3)
+        XCTAssertEqual(sent.count, 4, "the queued echo must not re-arm a successful paste")
+        c.remoteClipboardEcho(isFront: true) // No marker reached Swift.
+        XCTAssertEqual(board.changeCount, count)
+        c.remoteClipboard([], isFront: true)
+        c.remoteClipboard("new text", isFront: true) // An independent Windows copy.
+        XCTAssertEqual(board.text, "new text")
+    }
+    #endif
+
     func testMacRejectedClipboardSuppressesVButReleasesHeldModifiers() {
         let (c, board) = connected()
         c.focusChanged(true)
@@ -523,6 +626,9 @@ final class GraphicalControllerTests: XCTestCase {
         c.macKey(code: 9, kind: .down, flags: 1 << 20)
         c.macKey(code: 9, kind: .up, flags: 1 << 20)
         XCTAssertTrue(inputs.isEmpty)
+        c.macKey(code: 9, kind: .down, flags: 1 << 20)
+        c.macKey(code: 9, kind: .up, flags: 1 << 20)
+        XCTAssertTrue(inputs.isEmpty, "a repeated paste must still respect rejection")
         c.key(HIDUsage.leftGUI, down: false)
         XCTAssertEqual(inputs, [.key(usage: HIDUsage.leftGUI, down: false)])
     }
@@ -707,6 +813,16 @@ final class FakePasteboard: PasteboardAccess {
     private(set) var changeCount = 0
     var text: String? {
         didSet { changeCount += 1 }
+    }
+
+    var parts: [ClipboardPart] = [] { didSet { changeCount += 1 } }
+    func readRDP(includeFiles: Bool) throws -> [ClipboardPart]? {
+        if !includeFiles, case .file = parts.first { return nil }
+        return parts
+    }
+    func writeRDP(_ parts: [ClipboardPart]) -> Bool {
+        self.parts = parts
+        return true
     }
 
     var string: String? { text }

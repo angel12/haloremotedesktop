@@ -6,7 +6,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use halo_framebuffer::{Framebuffer, Rect};
-use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, OwnedFormatDataResponse};
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::connection_activation::{
     ConnectionActivationSequence, ConnectionActivationState,
@@ -28,7 +27,7 @@ use ironrdp_svc::SvcProcessorMessages;
 use ironrdp_tokio::{split_tokio_framed, FramedWrite as _};
 use tokio::task::AbortHandle;
 
-use crate::clipboard::ClipEvent;
+use crate::clipboard::{cost, ClipEvent, Clipboard, ClipboardPart};
 use crate::connect::Connected;
 use crate::display::DisplayRequest;
 use crate::error::RdpError;
@@ -70,6 +69,9 @@ pub enum RdpEvent {
         rgba: Vec<u8>,
     },
     Clipboard(String),
+    ClipboardEcho,
+    RichClipboard(Vec<ClipboardPart>),
+    ClipboardFiles(bool),
     /// RemoteApp windows were created, changed or deleted (in wire order).
     Windows(Vec<WindowingOrder>),
     /// The server said something on the RemoteApp channel.
@@ -188,11 +190,82 @@ fn rect_of(r: &InclusiveRectangle) -> Rect {
 /// Server PDUs read ahead of the worker before the reader waits.
 const FRAME_BACKLOG: usize = 32;
 
+// Batch complete fast-path PDUs while the socket is busy. Reserve the whole
+// slot against the queue budget and never grow it. Only consecutive moves
+// may replace one another, so wheel deltas, keys and clicks stay ordered.
+const INPUT_SLOT: usize = 8192;
+type InputSlot = std::sync::Mutex<Vec<u8>>;
+enum Outbound {
+    Frame(Vec<u8>),
+    Input(Arc<InputSlot>),
+}
+impl Outbound {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Frame(bytes) => bytes.capacity(),
+            Self::Input(_) => INPUT_SLOT,
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Frame(bytes) => bytes,
+            Self::Input(slot) => {
+                std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingInput {
+    slot: std::sync::Weak<InputSlot>,
+    last_move: Option<usize>,
+}
+impl PendingInput {
+    fn enqueue(
+        &mut self,
+        out: &halo_bounded_queue::Sender<Outbound>,
+        bytes: Vec<u8>,
+        motion: bool,
+    ) {
+        let previous = self.last_move.take();
+        if bytes.len() > INPUT_SLOT {
+            self.slot = Default::default();
+            let _ = out.send(Outbound::Frame(bytes));
+            return;
+        }
+        self.last_move = motion.then_some(bytes.len());
+        if let Some(slot) = self.slot.upgrade() {
+            let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
+            // An empty slot has already been taken by the writer.
+            if !current.is_empty() {
+                if motion && previous == Some(bytes.len()) {
+                    let start = current.len() - bytes.len();
+                    current[start..].copy_from_slice(&bytes);
+                    return;
+                }
+                if current.len() + bytes.len() <= INPUT_SLOT {
+                    current.extend_from_slice(&bytes);
+                    return;
+                }
+            }
+        }
+        let mut batch = Vec::with_capacity(INPUT_SLOT);
+        batch.extend_from_slice(&bytes);
+        let slot = Arc::new(InputSlot::new(batch));
+        self.slot = Arc::downgrade(&slot);
+        let _ = out.send(Outbound::Input(slot));
+    }
+}
+
 enum Msg {
     Frame(Action, Vec<u8>),
     ReadFailed(RdpError),
+    ClipboardTimeout,
+    ExpireClipboardLocks,
     Input(Vec<FastPathInputEvent>),
-    Clipboard(String),
+    Clipboard(Vec<ClipboardPart>),
     Resize(DisplayRequest),
     Rail(RailCommand),
     Close,
@@ -256,7 +329,12 @@ impl RdpWriter {
 
     /// Offers `text` as the local clipboard.
     pub async fn clipboard(&self, text: String) {
-        let _ = self.inbox.send(Msg::Clipboard(text));
+        self.rich_clipboard(vec![ClipboardPart::Text { text }])
+            .await;
+    }
+
+    pub async fn rich_clipboard(&self, parts: Vec<ClipboardPart>) {
+        let _ = self.inbox.send(Msg::Clipboard(parts));
     }
 
     /// Asks for a new desktop size and scale, once Display Control is ready.
@@ -294,10 +372,11 @@ impl Connected {
         } = self;
         let (mut read, mut write) = split_tokio_framed(framed);
         let (inbox, mut messages) = halo_bounded_queue::channel(Msg::cost);
-        let (out, mut outgoing) = halo_bounded_queue::channel(Vec::<u8>::capacity);
+        let (out, mut outgoing) = halo_bounded_queue::channel(Outbound::cost);
         let (events, event_rx) = halo_bounded_queue::channel(|event| match event {
             RdpEvent::Cursor { rgba, .. } => rgba.capacity(),
             RdpEvent::Clipboard(text) => text.capacity(),
+            RdpEvent::RichClipboard(parts) => cost(parts),
             RdpEvent::Windows(orders) => orders.len() * WINDOW_ORDER_COST,
             RdpEvent::RemoteApp(event) => crate::rail::cost(event),
             _ => 0,
@@ -333,7 +412,8 @@ impl Connected {
             tokio::select! {
                 _ = cancel.cancelled() => {},
                 _ = async {
-                    while let Some(bytes) = outgoing.recv().await {
+                    while let Some(frame) = outgoing.recv().await {
+                        let bytes = frame.into_bytes();
                         if write.write_all(&bytes).await.is_err() { return; }
                     }
                 } => {}
@@ -390,11 +470,11 @@ impl Connected {
             activation: result.activation_factory,
             reactivating: None,
             pending_resize: None,
-            local_text: None,
-            clip_ready: false,
+            clipboard: Clipboard::default(),
             clip_events,
             rail_events,
             out,
+            pending_input: PendingInput::default(),
             events: events.clone(),
             cookie: cookie.clone(),
             audio: audio.clone(),
@@ -406,10 +486,16 @@ impl Connected {
             .name("halo-rdp-session".into())
             .spawn(move || {
                 let _writer_guard = writer_guard;
+                let mut lock_cleanup = runtime.block_on(async {
+                    tokio::time::interval(std::time::Duration::from_secs(30))
+                });
                 // Commands first, so Close and input aren't stuck behind a paint.
                 while let Some(msg) = runtime.block_on(async {
+                    let deadline = worker.clipboard.recovery_deadline();
                     tokio::select! {
                         biased;
+                        _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await } }, if deadline.is_some() => Some(Msg::ClipboardTimeout),
+                        _ = lock_cleanup.tick(), if worker.clip_events.is_some() => Some(Msg::ExpireClipboardLocks),
                         msg = messages.recv() => msg,
                         frame = net.recv() => frame,
                     }
@@ -448,13 +534,11 @@ struct Worker {
     activation: ironrdp_connector::connection_activation::ConnectionActivationFactory,
     reactivating: Option<ConnectionActivationSequence>,
     pending_resize: Option<DisplayRequest>,
-    /// The text last offered as the local clipboard.
-    local_text: Option<String>,
-    /// The server sent Monitor Ready, so the client's format lists may go out.
-    clip_ready: bool,
+    clipboard: Clipboard,
     clip_events: Option<halo_bounded_queue::Receiver<ClipEvent>>,
     rail_events: Option<halo_bounded_queue::Receiver<RailEvent>>,
-    out: halo_bounded_queue::Sender<Vec<u8>>,
+    out: halo_bounded_queue::Sender<Outbound>,
+    pending_input: PendingInput,
     events: halo_bounded_queue::Sender<RdpEvent>,
     cookie: Arc<std::sync::Mutex<Option<ReconnectCookie>>>,
     audio: Option<Arc<AudioQueue>>,
@@ -466,12 +550,31 @@ impl Worker {
         let result = match msg {
             Msg::Frame(action, frame) => self.frame(action, &frame),
             Msg::ReadFailed(e) => Err(e),
+            Msg::ExpireClipboardLocks => {
+                if let Some(client) = self.stage.get_svc_processor_mut::<CliprdrClient>() {
+                    let messages = client.drive_timeouts().ok();
+                    self.send_clip_messages(messages);
+                    // Synthetic file errors can start a fallback without another PDU.
+                    self.clipboard_events();
+                }
+                Ok(true)
+            }
+            Msg::ClipboardTimeout => match self.clipboard.timed_out() {
+                Some(parts) => {
+                    self.publish_clipboard(parts);
+                    Ok(true)
+                }
+                None => Err(RdpError::Timeout),
+            },
             Msg::Input(events) => {
                 self.send(events);
                 Ok(true)
             }
-            Msg::Clipboard(text) => {
-                self.offer_text(text);
+            Msg::Clipboard(parts) => {
+                if let Some(client) = self.stage.get_svc_processor_mut::<CliprdrClient>() {
+                    let messages = self.clipboard.offer(client, parts);
+                    self.send_clip_messages(messages);
+                }
                 Ok(true)
             }
             Msg::Close => {
@@ -512,9 +615,10 @@ impl Worker {
         let _ = self.events.send(event);
     }
 
-    fn write(&self, bytes: Vec<u8>) {
+    fn write(&mut self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
-            let _ = self.out.send(bytes);
+            self.pending_input = PendingInput::default();
+            let _ = self.out.send(Outbound::Frame(bytes));
         }
     }
 
@@ -526,7 +630,8 @@ impl Worker {
             if let Ok(outputs) = self.stage.process_fastpath_input(&mut self.image, batch) {
                 for o in outputs {
                     if let ActiveStageOutput::ResponseFrame(f) = o {
-                        self.write(f);
+                        let motion = matches!(batch, [FastPathInputEvent::MouseEvent(m)] if m.flags == ironrdp_pdu::input::mouse::PointerFlags::MOVE);
+                        self.pending_input.enqueue(&self.out, f, motion);
                     }
                 }
             }
@@ -694,27 +799,15 @@ impl Worker {
         }
     }
 
-    /// Before Monitor Ready the text waits, and goes out with the first format list.
-    fn offer_text(&mut self, text: String) {
-        self.local_text = Some(text);
-        if self.clip_ready {
-            self.announce_formats();
-        }
-    }
-
-    /// Sends the client's format list: text once the app has offered some,
-    /// otherwise empty. The first one also carries the channel's capabilities.
-    fn announce_formats(&mut self) {
-        let formats: &[ClipboardFormat] = if self.local_text.is_some() {
-            &[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
-        } else {
-            &[]
-        };
-        let Some(cliprdr) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
-            return;
-        };
-        if let Ok(messages) = cliprdr.initiate_copy(formats) {
-            if let Ok(bytes) = self.stage.process_svc_processor_messages(messages) {
+    fn send_clip_messages(
+        &mut self,
+        messages: Option<ironrdp_cliprdr::CliprdrSvcMessages<ironrdp_cliprdr::Client>>,
+    ) {
+        if let Some(messages) = messages {
+            if let Ok(mut bytes) = self.stage.process_svc_processor_messages(messages) {
+                // Large clipboard frames may have spare encoder capacity above
+                // the queue budget even when the wire data fits.
+                bytes.shrink_to_fit();
                 self.write(bytes);
             }
         }
@@ -759,38 +852,37 @@ impl Worker {
         };
         let pending: Vec<ClipEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         for event in pending {
-            match event {
-                ClipEvent::FormatListRequested => {
-                    self.clip_ready = true;
-                    self.announce_formats();
-                }
-                ClipEvent::RemoteHasText => {
-                    let Some(cliprdr) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
-                        continue;
-                    };
-                    if let Ok(messages) = cliprdr.initiate_paste(ClipboardFormatId::CF_UNICODETEXT)
-                    {
-                        if let Ok(bytes) = self.stage.process_svc_processor_messages(messages) {
-                            self.write(bytes);
-                        }
-                    }
-                }
-                ClipEvent::TextRequested => {
-                    let response = match &self.local_text {
-                        Some(text) => OwnedFormatDataResponse::new_unicode_string(text),
-                        None => OwnedFormatDataResponse::new_error(),
-                    };
-                    let Some(cliprdr) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
-                        continue;
-                    };
-                    if let Ok(messages) = cliprdr.submit_format_data(response) {
-                        if let Ok(bytes) = self.stage.process_svc_processor_messages(messages) {
-                            self.write(bytes);
-                        }
-                    }
-                }
-                ClipEvent::Text(text) => self.emit(RdpEvent::Clipboard(text)),
+            let Some(client) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
+                continue;
+            };
+            // An empty offer invalidates deferred local copies immediately.
+            // The UI may receive no data for unsupported or oversized formats.
+            let remote_copy = matches!(event, ClipEvent::Remote(_));
+            let ready = matches!(event, ClipEvent::Ready);
+            let previous = self.clipboard.files_enabled();
+            let messages = self.clipboard.handle(client, event);
+            if ready || previous != self.clipboard.files_enabled() {
+                self.emit(RdpEvent::ClipboardFiles(self.clipboard.files_enabled()));
             }
+            if remote_copy {
+                self.emit(RdpEvent::RichClipboard(Vec::new()));
+            }
+            self.send_clip_messages(messages);
+            if let Some(parts) = self.clipboard.take() {
+                self.publish_clipboard(parts);
+            }
+        }
+    }
+
+    fn publish_clipboard(&mut self, mut parts: Vec<ClipboardPart>) {
+        if self.clipboard.is_echo(&parts) {
+            self.emit(RdpEvent::ClipboardEcho);
+        } else if matches!(parts.as_slice(), [ClipboardPart::Text { .. }]) {
+            if let Some(ClipboardPart::Text { text }) = parts.pop() {
+                self.emit(RdpEvent::Clipboard(text));
+            }
+        } else {
+            self.emit(RdpEvent::RichClipboard(parts));
         }
     }
 }
@@ -802,7 +894,7 @@ impl Msg {
             Self::Input(events) => events
                 .len()
                 .saturating_mul(std::mem::size_of::<FastPathInputEvent>()),
-            Self::Clipboard(text) => text.capacity(),
+            Self::Clipboard(parts) => cost(parts),
             _ => 0,
         }
     }
@@ -811,6 +903,36 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_upload_coalesces_moves_on_each_side_of_a_click() {
+        let (tx, mut rx) = halo_bounded_queue::channel(Outbound::cost);
+        assert!(tx
+            .send(Outbound::Frame(vec![0; crate::clipboard::MAX_TRANSFER]))
+            .is_ok());
+        let upload = rx.recv().await.unwrap().into_bytes();
+        // Hold the upload as a stalled socket writer would, without draining.
+        let mut pending = PendingInput::default();
+        let mut expected = Vec::new();
+        for _ in 0..2 {
+            for position in 0..1200u32 {
+                pending.enqueue(&tx, vec![0; 4], true);
+                pending.enqueue(&tx, position.to_le_bytes().to_vec(), true);
+                pending.enqueue(&tx, vec![2; 8], false); // wheel
+                expected.extend(position.to_le_bytes());
+                expected.extend([2; 8]);
+            }
+            pending.enqueue(&tx, vec![1], false); // click
+            expected.push(1);
+        }
+        assert_eq!(upload.len(), crate::clipboard::MAX_TRANSFER);
+        let mut actual = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            actual.extend(frame.into_bytes());
+        }
+        assert_eq!(actual, expected);
+        assert!(!tx.is_failed());
+    }
 
     #[tokio::test]
     async fn dropping_reader_cancels_a_stalled_socket_writer() {

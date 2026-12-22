@@ -5,7 +5,7 @@ import MetalKit
 /// Owns one graphical tab's view, renderer and display state for the tab's
 /// whole life (like `TerminalController`), so the last frame survives tab
 /// switches and reconnects. Turns ticks into uploads and draws; keys, pointer
-/// and touch input into `InputEvent`s; the clipboard into text for the remote;
+/// and touch input into `InputEvent`s; the clipboard into remote formats;
 /// and view sizes into size requests.
 @MainActor
 final class GraphicalController {
@@ -78,8 +78,13 @@ final class GraphicalController {
     /// Trackpad mode: a tap's click was held back for the second touch that came.
     private var heldTap = false
     private var clipboard = ClipboardSync.platform
-    /// The last text this controller sent to the remote clipboard.
-    private var lastSentText: String?
+    #if os(iOS)
+    private var providerPaste: Task<Void, Never>?
+    #endif
+    var fileClipboardEnabled: Bool {
+        get { clipboard.fileStreaming }
+        set { clipboard.fileStreaming = newValue }
+    }
     private var lastClipboardCheck: TimeInterval = -.infinity
     /// Where the clipboard sync reads and writes; tests swap in a fake.
     var pasteboard: PasteboardAccess = SystemPasteboard.shared
@@ -92,6 +97,8 @@ final class GraphicalController {
     var space: @MainActor () -> DisplaySpace = { DisplaySpace(view: .zero, screen: .zero, pointScale: 1) }
     /// Text for the remote clipboard.
     var onClipboard: ((String) -> Bool)?
+    var onRichClipboard: (([ClipboardPart]) -> Bool)?
+    var onClipboardError: ((String) -> Void)?
     /// Keys started going to the remote (the Mac shows how to get them back).
     var onCaptureStarted: (() -> Void)?
     /// The view gained or lost the keyboard (iOS: the keyboard button shows it).
@@ -236,6 +243,9 @@ final class GraphicalController {
         throttle = PointerThrottle()
         pointer = nil
         trackpadAt = nil
+        #if os(iOS)
+        providerPaste?.cancel()
+        #endif
         clipboard.reset()
         cursorChanged()
     }
@@ -507,7 +517,7 @@ final class GraphicalController {
             if usage == HIDUsage.v, !keys.isHeld(usage), clipboard.enabled,
                [HIDUsage.leftGUI, HIDUsage.rightGUI, HIDUsage.leftControl, HIDUsage.rightControl]
                 .contains(where: { keys.isHeld($0) }),
-               let text = pasteboard.string, !pasteToRemote(text) { return }
+               !sendPasteboardIfChanged(forPaste: true) { return }
             key(usage, down: true)
         case .up: key(usage, down: false)
         case .flagsChanged:
@@ -562,31 +572,127 @@ final class GraphicalController {
 
     // MARK: Clipboard
 
-    /// Mac, with focus: the pasteboard goes to the remote when it changed.
-    private func sendPasteboardIfChanged() {
+    func clipboardReconnected() {
+        #if os(iOS)
+        providerPaste?.cancel()
+        #endif
+        clipboard.reconnected()
+    }
+
+    /// Leave unchanged text alone even on paste. The remote may now hold
+    /// an image or another format that never reaches the Mac pasteboard.
+    @discardableResult
+    private func sendPasteboardIfChanged(forPaste: Bool = false) -> Bool {
         let count = pasteboard.changeCount
-        guard clipboard.shouldSend(changeCount: count) else { return }
-        // Another tab wrote this change from its remote: not ours to send.
-        if count == pasteboard.remoteChangeCount { return }
-        guard let text = pasteboard.string else { return }
-        if onClipboard?(text) == true { lastSentText = text }
+        // Another tab's copy is eligible for explicit paste only.
+        guard forPaste || count != pasteboard.remoteChangeCount,
+              clipboard.shouldSend(changeCount: count, forPaste: forPaste) else { return true }
+        guard copyPasteboard(includeFiles: forPaste) else {
+            clipboard.sendRejected(changeCount: count)
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    private func copyPasteboard(includeFiles: Bool = true) -> Bool {
+        guard clipboard.enabled else { return false }
+        guard let onRichClipboard else { return pasteboard.string.map(pasteToRemote) ?? true }
+        do {
+            guard let parts = try pasteboard.readRDP(includeFiles: includeFiles) else { return false }
+            guard !parts.isEmpty else { return true }
+            if parts.count == 1, case .text(let text) = parts[0] { return pasteToRemote(text) }
+            try clipboard.checkSupport(parts)
+            guard onRichClipboard(parts) else { return false }
+            clipboard.sent(parts, changeCount: pasteboard.changeCount)
+            return true
+        } catch {
+            onClipboardError?(error.localizedDescription)
+            return false
+        }
+    }
+
+    func pasteToRemoteFromToolbar() {
+        copyPasteboard()
+    }
+
+    func remoteClipboard(_ parts: [ClipboardPart], isFront: Bool) {
+        guard clipboard.shouldWrite(isFront: isFront), onRichClipboard != nil else { return }
+        if parts.isEmpty {
+            clipboard.remoteOffer(changeCount: pasteboard.changeCount)
+            #if os(iOS)
+            if clipboard.lastSentText == nil { providerPaste?.cancel() }
+            #endif
+            return
+        }
+        #if os(iOS)
+        providerPaste?.cancel()
+        #endif
+        clipboard.wrote(changeCount: pasteboard.changeCount)
+        guard pasteboard.writeRDP(parts) else {
+            onClipboardError?("Halo couldn’t read the remote clipboard.")
+            return
+        }
+        clipboard.lastSentText = nil
+        pasteboard.remoteChangeCount = pasteboard.changeCount
+        clipboard.wrote(changeCount: pasteboard.changeCount)
     }
 
     /// Paste to Remote: the text goes to the remote clipboard.
     @discardableResult
     func pasteToRemote(_ text: String) -> Bool {
         guard clipboard.enabled, onClipboard?(text) == true else { return false }
-        lastSentText = text
+        clipboard.lastSentText = text
+        clipboard.sent(changeCount: pasteboard.changeCount)
         return true
     }
+
+    #if os(iOS)
+    func pasteProviders(_ providers: [NSItemProvider], sendShortcut: Bool) {
+        guard clipboard.enabled, live, onRichClipboard != nil else { return }
+        providerPaste?.cancel()
+        let count = pasteboard.changeCount
+        if providers.isEmpty {
+            clipboard.wrote(changeCount: count)
+            if sendShortcut { sendPasteShortcut() }
+            return
+        }
+        providerPaste = Task { [weak self] in
+            do {
+                let parts = try await IOSClipboard.read(providers)
+                guard !Task.isCancelled, let self, self.live, self.clipboard.enabled,
+                      self.pasteboard.changeCount == count, !sendShortcut || self.capturing else { return }
+                try self.clipboard.checkSupport(parts)
+                guard self.onRichClipboard?(parts) == true else { return }
+                self.clipboard.sent(parts, changeCount: count)
+                if sendShortcut { self.sendPasteShortcut() }
+            } catch {
+                if !Task.isCancelled { self?.onClipboardError?(error.localizedDescription) }
+            }
+        }
+    }
+    #endif
 
     /// iOS ⌘V: the pasteboard goes to the remote clipboard, then the remote
     /// gets ⌘V. ⌘ is usually held already (its press came through).
     func pasteFromKeyboard() {
         guard capturing else { return }
-        if clipboard.enabled, let text = pasteboard.string {
-            guard pasteToRemote(text) else { return }
+        if clipboard.enabled {
+            if onRichClipboard != nil {
+                #if os(iOS)
+                if clipboard.needsPaste(changeCount: pasteboard.changeCount) {
+                    pasteProviders(UIPasteboard.general.itemProviders, sendShortcut: true)
+                    return
+                }
+                #else
+                guard sendPasteboardIfChanged(forPaste: true) else { return }
+                #endif
+            } else if !copyPasteboard() { return }
         }
+        sendPasteShortcut()
+    }
+
+    private func sendPasteShortcut() {
         let v: [InputEvent] = [.key(usage: HIDUsage.v, down: true), .key(usage: HIDUsage.v, down: false)]
         if keys.isHeld(HIDUsage.leftGUI) || keys.isHeld(HIDUsage.rightGUI) {
             for event in v { onInput?(event) }
@@ -595,13 +701,22 @@ final class GraphicalController {
         }
     }
 
+    func remoteClipboardEcho(isFront: Bool) {
+        guard clipboard.shouldWrite(isFront: isFront) else { return }
+        clipboard.receivedEcho(changeCount: pasteboard.changeCount)
+    }
+
     /// Text the remote copied. `isFront`: the tab is the one on screen.
     func remoteClipboard(_ text: String, isFront: Bool) {
         guard clipboard.shouldWrite(isFront: isFront) else { return }
-        // A server echoing Halo's own text mustn't replace a richer pasteboard.
-        if text == lastSentText { return }
+        // RDP classifies echoes before queuing. Text-only protocols still
+        // need local echo detection.
+        if onRichClipboard == nil && text == clipboard.lastSentText { return }
+        #if os(iOS)
+        providerPaste?.cancel()
+        #endif
         // The remote has moved on: the same text later is its own copy, not an echo.
-        lastSentText = nil
+        clipboard.lastSentText = nil
         pasteboard.setString(text)
         pasteboard.remoteChangeCount = pasteboard.changeCount
         clipboard.wrote(changeCount: pasteboard.changeCount)

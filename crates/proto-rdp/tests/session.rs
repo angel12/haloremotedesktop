@@ -231,9 +231,20 @@ async fn long_input_batches_are_split() {
 async fn the_clipboard_moves_both_ways() {
     let mut s = start(TestRdpConfig::default(), |_| {}).await;
     shows_pattern(&s.fb, 640, 480).await;
+    let files = until(&mut s.reader, |e| match e {
+        RdpEvent::ClipboardFiles(enabled) => Some(enabled),
+        _ => None,
+    })
+    .await;
+    assert!(!files, "the test server only supports text");
     s.writer.clipboard("from Halo ✓".into()).await;
     let log = log_until(&s.server, |l| !l.clipboard.is_empty()).await;
     assert_eq!(log.clipboard, vec!["from Halo ✓".to_owned()]);
+    s.server.send_clipboard("from Halo ✓");
+    until(&mut s.reader, |e| {
+        matches!(e, RdpEvent::ClipboardEcho).then_some(())
+    })
+    .await;
     s.server.send_clipboard("from Windows ✓");
     let text = until(&mut s.reader, |e| match e {
         RdpEvent::Clipboard(t) => Some(t),

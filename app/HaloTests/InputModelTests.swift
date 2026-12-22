@@ -171,6 +171,27 @@ final class InputModelTests: XCTestCase {
         XCTAssertFalse(sync.shouldWrite(isFront: true))
     }
 
+    func testRejectedClipboardChangeRetriesOnlyOnPaste() {
+        var sync = ClipboardSync(automatic: true)
+        XCTAssertTrue(sync.shouldSend(changeCount: 4))
+        sync.sendRejected(changeCount: 4)
+        XCTAssertFalse(sync.shouldSend(changeCount: 4))
+        XCTAssertTrue(sync.shouldSend(changeCount: 4, forPaste: true))
+        XCTAssertFalse(sync.shouldSend(changeCount: 4, forPaste: true))
+    }
+
+    func testDeferredFileSurvivesRepeatedMarkersOnlyAfterEcho() {
+        var sync = ClipboardSync(automatic: true)
+        sync.sent([.text(text: "A")], changeCount: 1)
+        XCTAssertTrue(sync.shouldSend(changeCount: 2))
+        sync.sendRejected(changeCount: 2)
+        sync.remoteOffer(changeCount: 2)
+        sync.remoteOffer(changeCount: 2)
+        XCTAssertFalse(sync.shouldSend(changeCount: 2, forPaste: true))
+        sync.receivedEcho(changeCount: 2)
+        XCTAssertTrue(sync.shouldSend(changeCount: 2, forPaste: true))
+    }
+
     func testIOSSendsOnlyOnRequestAndTakesTextOnlyInFront() {
         var sync = ClipboardSync(automatic: false)
         XCTAssertFalse(sync.shouldSend(changeCount: 1))

@@ -277,7 +277,11 @@ async fn main() {
             RdpEvent::RemoteApp(e) => eprintln!("[rail] {e:?}"),
             RdpEvent::Resized { width, height } => eprintln!("[surface] {width}x{height}"),
             RdpEvent::Cursor { .. } => cursors += 1,
-            RdpEvent::Clipboard(_) | RdpEvent::ReconnectCookie => {}
+            RdpEvent::ClipboardFiles(_)
+            | RdpEvent::RichClipboard(_)
+            | RdpEvent::ClipboardEcho
+            | RdpEvent::Clipboard(_)
+            | RdpEvent::ReconnectCookie => {}
             RdpEvent::Ended(m) => {
                 eprintln!("[ended] {m:?}");
                 break;
