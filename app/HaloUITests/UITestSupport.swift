@@ -162,7 +162,8 @@ extension XCUIElement {
         let overflow = frame.maxX - screen.frame.maxX
         guard overflow > 0 else { return }
         let grip = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0)).withOffset(CGVector(dx: 0, dy: 26))
-        grip.click(forDuration: 0.2, thenDragTo: grip.withOffset(CGVector(dx: -overflow, dy: 0)))
+        // A drag moves the window a few points less than the pointer, so go past the edge.
+        grip.click(forDuration: 0.2, thenDragTo: grip.withOffset(CGVector(dx: -overflow - 20, dy: 0)))
         XCTAssertLessThanOrEqual(frame.maxX, screen.frame.maxX, "the window's right edge is on screen")
     }
 
