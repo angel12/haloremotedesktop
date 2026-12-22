@@ -184,10 +184,13 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, VncError> {
     }
     let stream = stream.ok_or(last)?;
     let _ = stream.set_nodelay(true);
-    // A dead peer shows up within about a minute even while nothing is sent.
+    // An idle session learns the server is gone only by sending: a reset that
+    // never arrives (lost, suppressed by macOS RST rate limiting, or a dead
+    // network) leaves the reader waiting. Probing after 5 s idle notices within
+    // about 11 s; each probe is one empty segment.
     let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10))
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(2))
         .with_retries(3);
     let _ = SockRef::from(&stream).set_tcp_keepalive(&keepalive);
     greet_by(Box::new(stream), deadline, params.timeout, params.apple).await
