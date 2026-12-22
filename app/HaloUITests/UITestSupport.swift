@@ -155,6 +155,17 @@ extension XCUIElement {
     }
 
     #if os(macOS)
+    /// Drags this window left by its toolbar until its right edge is on screen. With the
+    /// inspector open the window is wider than a hosted runner's 1024-point display.
+    func dragRightEdgeOnScreen() {
+        guard let screen = NSScreen.main else { return XCTFail("no screen") }
+        let overflow = frame.maxX - screen.frame.maxX
+        guard overflow > 0 else { return }
+        let grip = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0)).withOffset(CGVector(dx: 0, dy: 26))
+        grip.click(forDuration: 0.2, thenDragTo: grip.withOffset(CGVector(dx: -overflow, dy: 0)))
+        XCTAssertLessThanOrEqual(frame.maxX, screen.frame.maxX, "the window's right edge is on screen")
+    }
+
     /// Whether this list draws a selection highlight behind `label`'s row: the row's
     /// padding just above the label differs from the list's background at its left edge.
     func drawsHighlight(at label: XCUIElement) -> Bool {
