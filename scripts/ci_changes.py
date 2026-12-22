@@ -218,8 +218,8 @@ RUNNERS = [
     ["desktop"],
     ["sessions"],
     ["recovery", "other"],
-    ["sharing", "directory"],
-    ["unit", "console", "server"],
+    ["sharing", "directory", "server"],
+    ["unit", "console"],
 ]
 
 
