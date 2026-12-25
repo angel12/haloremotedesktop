@@ -5,7 +5,25 @@ on:
   pull_request:
 
 jobs:
+  # Leave the Mac free to start immediately, even when Linux is queued.
+  linux-scope:
+    runs-on: ubuntu-latest
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/ci-linux-required.sh >> "$GITHUB_OUTPUT"
+
   msrv:
+    needs: linux-scope
+    if: needs.linux-scope.outputs.required != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +47,8 @@ jobs:
       - run: python3 scripts/third-party-notices.py --check
 
   rust:
+    needs: linux-scope
+    if: needs.linux-scope.outputs.required != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
