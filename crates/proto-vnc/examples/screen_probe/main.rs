@@ -688,7 +688,10 @@ impl Stats {
     }
 
     fn decode_ms(&self) -> Option<f64> {
-        (self.decoded > 0).then(|| self.decode_time.as_secs_f64() * 1e3 / self.decoded as f64)
+        if self.decoded == 0 {
+            return None;
+        }
+        Some(self.decode_time.as_secs_f64() * 1e3 / self.decoded as f64)
     }
 
     fn detail(&self) -> String {
