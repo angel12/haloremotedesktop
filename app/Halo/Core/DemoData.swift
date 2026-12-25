@@ -12,8 +12,16 @@ enum DemoData {
 
     static func seedIfAsked(_ store: AppStore) async {
         let args = UserDefaults.standard
-        guard args.bool(forKey: "HaloDemoData"), args.string(forKey: "HaloTestDataName") != nil,
-              store.phase == .welcome else { return }
+        guard args.string(forKey: "HaloTestDataName") != nil, store.phase == .welcome else { return }
+        // Most UI tests need an empty unlocked vault. VaultFlowTests still drives
+        // first launch and confirms the recovery key through the real controls.
+        if args.bool(forKey: "HaloResetData"), args.bool(forKey: "HaloNoKeychain"),
+           args.bool(forKey: "HaloTestEmptyVault") {
+            await store.createVault(passphrase: "correct horse battery")
+            store.confirmRecoveryKeySaved()
+            return
+        }
+        guard args.bool(forKey: "HaloDemoData") else { return }
         await store.createVault(passphrase: passphrase, name: "Personal")
         store.confirmRecoveryKeySaved()
         guard let library = store.vaults.first?.library else { return }

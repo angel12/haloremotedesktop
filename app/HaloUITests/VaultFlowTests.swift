@@ -3,7 +3,7 @@ import XCTest
 final class VaultFlowTests: XCTestCase {
     @MainActor
     func testCreateConfirmLockAndUnlockWithPassphrase() throws {
-        let app = XCUIApplication.freshUnlocked()
+        let app = XCUIApplication.createVaultThroughUI()
         app.buttons["lock"].tap()
         XCTAssertTrue(app.staticTexts["lockTitle"].waitForExistence(timeout: 5))
 
