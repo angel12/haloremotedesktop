@@ -257,17 +257,6 @@ jobs:
           rustup show active-toolchain || rustup default stable
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin
           rustup component add clippy
-      - name: Test (Rust, Apple-only decoder)
-        # Only the VideoToolbox decoder (crates/h264/src/vt.rs) is Apple-only. The Linux job
-        # builds and tests the PiKVM driver and the FFI too, with the stand-in decoder; here
-        # they run again over VideoToolbox, and vt.rs is linted, which Linux can't do.
-        # The FFI's server tests run in-process Halo and LDAP servers in parallel in one test
-        # process; macOS's default soft limit of 256 open files isn't enough for them.
-        run: |
-          ulimit -n 4096
-          export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-          cargo clippy --locked -p halo-h264 --all-targets -- -D warnings
-          cargo test --locked -p halo-h264 -p halo-session -p halo-ffi -p halo-proto-pikvm
       - name: XcodeGen
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Build XCFramework
@@ -306,15 +295,10 @@ jobs:
         run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
       - name: Generate project
         run: xcodegen generate --spec app/project.yml
-      - name: Test (macOS unit tests)
-        run: >
-          xcodebuild test -project app/Halo.xcodeproj -scheme Halo
-          -destination 'platform=macOS' -only-testing:HaloTests
-          -derivedDataPath "$HALO_DERIVED"
-          -skipPackagePluginValidation
-          -resultBundlePath build/macos.xcresult
-          CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
-          HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
+      - name: Test (macOS unit tests and Apple Rust checks in parallel)
+        run: |
+          export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+          scripts/test-macos.sh
       - name: Build for testing (iOS Simulator)
         run: >
           xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo
