@@ -144,3 +144,8 @@ missing_safety_doc = "warn"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "warn"
+
+# Vault and sign-in fixtures use real password hashing. Optimize just this
+# dependency in tests, keeping the same parameters and debug assertions.
+[profile.test.package.argon2]
+opt-level = 3
