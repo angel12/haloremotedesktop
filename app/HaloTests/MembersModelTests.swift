@@ -29,7 +29,12 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
     func credentials() throws -> [CredentialChoice] { [CredentialChoice(id: "c1", name: "Root")] }
     func leave() throws { try record("leave") }
     func list() throws -> MembersInfo { try record("list"); return info }
-    func markVerified(userId: String) throws { try record("verify \(userId)") }
+    /// Refuses only `markVerified`, as when the key moved while its fingerprint was on screen.
+    var verifyRefusal: HaloError?
+    func markVerified(userId: String, shown: FingerprintInfo) throws {
+        try record("verify \(userId) \(shown.digits)")
+        if let verifyRefusal { throw verifyRefusal }
+    }
     func myFingerprint() -> FingerprintInfo { FingerprintInfo(digits: "11111", qrPayload: "halo-fp:me:00") }
     func remove(userId: String) throws { try record("remove \(userId)") }
     func searchUsers(query: String) throws -> [UserCandidate] {
@@ -179,6 +184,23 @@ final class MembersModelTests: XCTestCase {
         await search.settled()
         XCTAssertEqual(search.error, "No connection.")
         XCTAssertTrue(search.results.isEmpty)
+    }
+
+    /// The core gets the fingerprint that was on screen. When it refuses because the key moved,
+    /// the list reloads for the next look and the reason stays.
+    func testMarkingVerifiedSendsTheShownFingerprintAndKeepsARefusal() async {
+        let fake = FakeMembers()
+        let model = MembersModel(members: fake)
+        fake.verifyRefusal = HaloError.Failed(
+            kind: .invalid, message: "bob's fingerprint changed while you were comparing it.", retryable: false)
+        let refused = await model.markVerified(userId: "u", shown: fp)
+        XCTAssertFalse(refused)
+        XCTAssertEqual(fake.calls, ["verify u 12345", "list"])
+        XCTAssertEqual(model.error, "bob's fingerprint changed while you were comparing it.")
+        fake.verifyRefusal = nil
+        let marked = await model.markVerified(userId: "u", shown: fp)
+        XCTAssertTrue(marked)
+        XCTAssertNil(model.error)
     }
 
     func testAChangeReloadsTheListAndAFailureShowsItsMessage() async {

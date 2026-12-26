@@ -1243,20 +1243,41 @@ impl VaultMembers {
         fingerprint_info(self.my_id(), &self.me)
     }
 
-    /// Marks a person's pinned key as compared in person. `KeyChanged` if
+    /// Marks a person's pinned key as compared in person. `shown` is the
+    /// fingerprint the user compared: only that key is vouched for.
+    /// `Invalid` if an approved reset replaced it meanwhile; `KeyChanged` if
     /// their key changed; `NotFound` if this device has no pin for them.
-    pub fn mark_verified(&self, user_id: String) -> Result<(), HaloError> {
+    pub fn mark_verified(&self, user_id: String, shown: FingerprintInfo) -> Result<(), HaloError> {
         let user = parse_user(&user_id)?;
+        let compared = match Fingerprint::parse_qr(&shown.qr_payload) {
+            Some((owner, compared)) if owner == user => compared,
+            _ => return Err(HaloError::invalid("That isn't this person's fingerprint.")),
+        };
         let pins = self.account.pins()?;
-        match pins.set_verified(user, true)? {
+        match pins.set_verified_if(user, true, Some(&compared))? {
             SetVerified::Done => Ok(()),
             SetVerified::NoPin => Err(HaloError::not_found()),
-            SetVerified::Changed => Err(HaloError::key_changed(
-                pins.get(user)?
+            SetVerified::Changed => {
+                let pin = pins.get(user)?;
+                let changed = pin.as_ref().is_some_and(|p| p.changed.is_some());
+                let name = pin
                     .and_then(|p| p.username)
-                    .as_deref()
-                    .unwrap_or("This person"),
-            )),
+                    .unwrap_or_else(|| "This person".into());
+                if changed {
+                    return Err(HaloError::key_changed(&name));
+                }
+                // An approved reset moved the pin: the new key is fine to
+                // use, but it isn't the one on screen. Not `KeyChanged`, which
+                // the apps show as a warning to remove the person.
+                Err(HaloError::new(
+                    ErrorKind::Invalid,
+                    format!(
+                        "{name}'s fingerprint changed while you were comparing it. \
+                         Close this, look them up again and compare the new one."
+                    ),
+                    false,
+                ))
+            }
         }
     }
 

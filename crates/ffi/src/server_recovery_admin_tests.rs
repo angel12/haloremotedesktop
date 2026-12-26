@@ -11,6 +11,7 @@ use halo_server::testing::TestUser;
 use halo_vault_log::PublicKeys;
 
 use crate::server_members_tests::kind;
+use crate::server_recovery;
 use crate::server_testing::{Device, Harness};
 use crate::server_trust_tests::{sql_err, tamper};
 use crate::{ErrorKind, KeyTrust, RecoveryRole, ServerAccount};
@@ -232,6 +233,50 @@ fn a_break_glass_code_makes_any_user_act_as_a_holder_until_lock() {
     cy.lock_key_pair();
     cy.unlock_key_pair(PASSPHRASE.into()).unwrap();
     assert_eq!(cy.recovery_status().unwrap().role, RecoveryRole::Holder);
+}
+
+/// Halo locks while the server is still answering: the lock already forgot
+/// every recovery seed, and the late answer must not bring one back.
+#[test]
+fn a_lock_during_a_recovery_call_keeps_the_seed_forgotten() {
+    let h = Harness::new();
+    let mac = Device::new("Mac");
+    let (_ada, code) = ada_sets_up(&h, &mac);
+    let cy_user = h.add_user("cy");
+    let cy_device = Device::new("Cy's Mac");
+    let cy = signed_in(&h, &cy_user, &cy_device);
+
+    // Typing the break-glass code.
+    let late = server_recovery::use_break_glass_with(&cy, &code, || cy.lock_key_pair());
+    assert_eq!(kind(late), ErrorKind::Locked);
+    assert!(!cy.has_break_glass_for_tests());
+
+    // Making a replacement key.
+    cy.use_break_glass_code(code).unwrap();
+    let late = server_recovery::replace_with(&cy, || cy.lock_key_pair());
+    assert_eq!(kind(late), ErrorKind::Locked);
+    assert!(!cy.has_pending_seed_for_tests());
+}
+
+/// The server already took the replacement, so it stands and the pin moves;
+/// only the seed stays out of the locked account.
+#[test]
+fn a_lock_while_replacing_the_key_ends_the_break_glass_session() {
+    let h = Harness::new();
+    let mac = Device::new("Mac");
+    let (_ada, code) = ada_sets_up(&h, &mac);
+    let cy_user = h.add_user("cy");
+    let cy_device = Device::new("Cy's Mac");
+    let cy = signed_in(&h, &cy_user, &cy_device);
+    cy.use_break_glass_code(code).unwrap();
+    let new_code = cy.replace_recovery_key().unwrap();
+    server_recovery::confirm_with(&cy, &new_code, || cy.lock_key_pair()).unwrap();
+    assert!(!cy.has_break_glass_for_tests());
+    let new = public_of(&RecoverySeed::parse_break_glass_code(&new_code).unwrap());
+    assert_eq!(pin_of(&cy), Some(new));
+    // The new code opens a session again.
+    cy.use_break_glass_code(new_code).unwrap();
+    assert_eq!(cy.recovery_status().unwrap().role, RecoveryRole::BreakGlass);
 }
 
 #[test]

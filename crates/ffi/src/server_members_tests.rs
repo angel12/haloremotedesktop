@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use halo_core_vault::{fingerprint, UserKeyPair};
+use halo_core_vault::{fingerprint, UserKeyPair, UserPublicKeys};
 use halo_server_api::{ApiError, ErrorCode};
 use halo_sync_http::ClientError;
 use uuid::Uuid;
@@ -15,8 +15,8 @@ use crate::server_account::from_client;
 use crate::server_members::{Step, VaultMembers};
 use crate::server_testing::{eventually, Device, Harness};
 use crate::{
-    CredentialInput, CredentialScope, ErrorKind, HaloCore, HaloError, KeyTrust, MemberRole,
-    MembersInfo, SecretInput, ServerAccount, VaultEntry,
+    CredentialInput, CredentialScope, ErrorKind, FingerprintInfo, HaloCore, HaloError, KeyTrust,
+    MemberRole, MembersInfo, SecretInput, ServerAccount, VaultEntry,
 };
 
 pub(crate) fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
@@ -286,13 +286,69 @@ fn a_viewer_is_added_listed_verified_and_cannot_manage() {
     assert_eq!(t.member(&t.bob).unwrap().trust, KeyTrust::Verified);
     // Marking by hand, and for someone this device never saw.
     t.add(&t.cy, MemberRole::Viewer, all()).unwrap();
-    t.m.mark_verified(Trio::id(&t.cy)).unwrap();
+    let shown = t.member(&t.cy).unwrap().fingerprint;
+    t.m.mark_verified(Trio::id(&t.cy), shown.clone()).unwrap();
     assert_eq!(t.member(&t.cy).unwrap().trust, KeyTrust::Verified);
     assert_eq!(
-        kind(t.m.mark_verified(Uuid::new_v4().to_string())),
+        kind(t.m.mark_verified("nope".into(), shown.clone())),
         ErrorKind::NotFound
     );
-    assert_eq!(kind(t.m.mark_verified("nope".into())), ErrorKind::NotFound);
+    let nobody = Uuid::new_v4();
+    let unknown = FingerprintInfo {
+        qr_payload: fingerprint(&UserKeyPair::generate().public()).qr_payload(nobody),
+        ..shown.clone()
+    };
+    assert_eq!(
+        kind(t.m.mark_verified(nobody.to_string(), unknown)),
+        ErrorKind::NotFound
+    );
+    // Another person's fingerprint can't vouch for this one.
+    assert_eq!(
+        kind(t.m.mark_verified(Trio::id(&t.bob), shown)),
+        ErrorKind::Invalid
+    );
+}
+
+/// An approved key reset can move the pin while the Verify page is open. The
+/// page still shows the old fingerprint, so its button must not vouch for
+/// the new key nobody compared.
+#[test]
+fn marking_verified_vouches_only_for_the_fingerprint_shown() {
+    let t = trio();
+    let pins = t.ada.pins().unwrap();
+    // Pinned here only: no background sync touches this pin.
+    let person = Uuid::new_v4();
+    let public = |keys: &UserPublicKeys| halo_vault_log::PublicKeys {
+        x25519: keys.x25519,
+        ed25519: keys.ed25519,
+    };
+    let info = |keys: &UserPublicKeys| {
+        let fp = fingerprint(keys);
+        FingerprintInfo {
+            digits: fp.display(),
+            qr_payload: fp.qr_payload(person),
+        }
+    };
+    let original = UserKeyPair::generate().public();
+    let reset = UserKeyPair::generate().public();
+    pins.observe_all(
+        &BTreeMap::from([(person, public(&original))]),
+        &HashMap::from([(person, "dee".to_owned())]),
+    )
+    .unwrap();
+    pins.move_pin(person, &public(&reset), 123).unwrap();
+
+    let stale =
+        t.m.mark_verified(person.to_string(), info(&original))
+            .unwrap_err();
+    // Not `KeyChanged`: the apps would say to remove them.
+    assert_eq!(stale.kind(), ErrorKind::Invalid);
+    assert!(stale.to_string().contains("dee's fingerprint changed"));
+    assert!(!pins.get(person).unwrap().unwrap().verified);
+
+    // Comparing the new fingerprint does verify them.
+    t.m.mark_verified(person.to_string(), info(&reset)).unwrap();
+    assert!(pins.get(person).unwrap().unwrap().verified);
 }
 
 #[test]
@@ -588,7 +644,10 @@ fn a_changed_key_refuses_to_add_and_to_verify() {
     assert_eq!(t.log_len(), 1, "nothing was signed");
     assert!(t.member(&t.cy).is_none());
     assert_eq!(
-        kind(t.m.mark_verified(Trio::id(&t.cy))),
+        kind(t.m.mark_verified(
+            Trio::id(&t.cy),
+            t.m.search_users("cy".into()).unwrap().remove(0).fingerprint
+        )),
         ErrorKind::KeyChanged
     );
     // Even a scan of cy's real key doesn't verify the pinned one.

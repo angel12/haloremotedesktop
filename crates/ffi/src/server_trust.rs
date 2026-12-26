@@ -379,6 +379,7 @@ impl PinStore {
     /// Marks a pinned user as verified (or not). Nothing changes for a user
     /// with no pin, or whose keys changed: they can't be verified, only
     /// removed and added again.
+    #[cfg(test)]
     pub(crate) fn set_verified(
         &self,
         user: Uuid,
