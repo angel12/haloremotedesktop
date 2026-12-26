@@ -4,45 +4,24 @@
 
 mod common;
 
+use common::recovery::{first_holder, put_body, rows, sealed_for, set_flag};
 use common::shared::{next_event, open_stream, Account};
-use common::{client, expect_error, sign_in};
-use halo_core_vault::{open_recovery_seed, seal_recovery_seed, RecoverySeed, UserKeyPair};
+use common::{client, expect_error, log_keys, sign_in};
+use halo_core_vault::{open_recovery_seed, RecoverySeed};
 use halo_server::admin;
 use halo_server::audit::AuditActor;
 use halo_server::store;
-use halo_server::store::audit::{self as audit_store, AuditFilter, AuditRow};
 use halo_server::testing::TestServer;
 use halo_server_api::{
     Blob, Challenge, ChallengeAnswer, ErrorCode, Holder, HolderState, MySeed, PostSuccessor,
-    PutRecoveryKey, RecoveryKeyInfo, RefreshResponse, SealedSeed, ShareSeed, StreamEvent,
+    RecoveryKeyInfo, RefreshResponse, SealedSeed, ShareSeed, StreamEvent,
 };
-use halo_vault_log::{PublicKeys, SuccessorStatement};
+use halo_vault_log::SuccessorStatement;
 use serde_json::json;
 use uuid::Uuid;
 
 /// The proof context of a break-glass answer.
 const PROOF_CONTEXT: &[u8] = b"halo recovery proof v1";
-
-fn log_keys(keys: &UserKeyPair) -> PublicKeys {
-    let public = keys.public();
-    PublicKeys {
-        x25519: public.x25519,
-        ed25519: public.ed25519,
-    }
-}
-
-fn sealed_for(account: &Account, seed: &RecoverySeed) -> Blob {
-    Blob(seal_recovery_seed(&account.keys.public(), account.id(), seed).unwrap())
-}
-
-fn put_body(account: &Account, seed: &RecoverySeed) -> PutRecoveryKey {
-    let public = seed.key_pair().public();
-    PutRecoveryKey {
-        public_x25519: Blob(public.x25519.to_vec()),
-        public_ed25519: Blob(public.ed25519.to_vec()),
-        sealed_seed: sealed_for(account, seed),
-    }
-}
 
 /// A successor statement from `old` to `new`, signed by `signer`.
 fn statement(old: &RecoverySeed, new: &RecoverySeed, signer: &RecoverySeed) -> Blob {
@@ -76,13 +55,6 @@ fn successor_body(
     }
 }
 
-/// Flags (or unflags) `user` as a Recovery admin, as the CLI would.
-async fn set_flag(server: &TestServer, user: Uuid, on: bool) {
-    admin::change_recovery_admin(&server.state, &AuditActor::cli(), user, on)
-        .await
-        .unwrap();
-}
-
 /// Sets the flag in the store only, skipping the key-pair check.
 async fn force_flag(server: &TestServer, user: Uuid) {
     let now = server.state.now();
@@ -99,15 +71,6 @@ async fn force_flag(server: &TestServer, user: Uuid) {
 
 async fn setup(account: &Account, seed: &RecoverySeed) -> reqwest::Response {
     account.put("/recovery/key", &put_body(account, seed)).await
-}
-
-/// A flagged account that set up the server's key with `seed`.
-async fn first_holder(server: &TestServer, name: &str, seed: &RecoverySeed) -> Account {
-    let account = Account::new(server, name).await;
-    set_flag(server, account.id(), true).await;
-    let resp = setup(&account, seed).await;
-    assert_eq!(resp.status(), 201);
-    account
 }
 
 async fn share(by: &Account, to: &Account, seed: &RecoverySeed) -> reqwest::Response {
@@ -136,22 +99,6 @@ async fn key_info(account: &Account) -> RecoveryKeyInfo {
     let resp = account.get("/recovery/key").await;
     assert_eq!(resp.status(), 200);
     resp.json().await.unwrap()
-}
-
-async fn rows(server: &TestServer, event: &str) -> Vec<AuditRow> {
-    let filter = AuditFilter {
-        event_prefix: Some(event.to_string()),
-        ..AuditFilter::default()
-    };
-    let mut rows = server
-        .state
-        .db()
-        .run(move |conn| audit_store::query(conn, &filter, None, 1000))
-        .await
-        .unwrap();
-    rows.retain(|r| r.event == event);
-    rows.reverse();
-    rows
 }
 
 #[tokio::test]
@@ -347,10 +294,13 @@ async fn a_flagged_user_waits_until_a_holder_shares_the_seed() {
     let mine = my_seed(&bob).await;
     let opened = open_recovery_seed(&bob.keys, bob.id(), mine.sealed_seed.as_bytes()).unwrap();
     assert_eq!(opened.as_bytes(), seed.as_bytes());
-    assert!(holders(&bob)
-        .await
-        .iter()
-        .all(|h| h.state == HolderState::Confirmed));
+    let list = holders(&bob).await;
+    assert_eq!(list.len(), 2);
+    for id in [ada.id(), bob.id()] {
+        assert!(list
+            .iter()
+            .any(|h| h.user_id == id && h.state == HolderState::Confirmed));
+    }
 
     let confirmed = rows(&server, "recovery.holder_confirmed").await;
     assert_eq!(confirmed.len(), 1);
@@ -402,6 +352,27 @@ async fn sharing_is_refused_for_unflagged_or_keyless_users_and_by_non_holders() 
 }
 
 #[tokio::test]
+async fn seed_and_creation_time_belong_to_the_same_key_during_rotation() {
+    let server = TestServer::start().await;
+    let first = RecoverySeed::generate();
+    let ada = first_holder(&server, "ada", &first).await;
+    let before = my_seed(&ada).await;
+    server.clock.advance(1);
+    let second = RecoverySeed::generate();
+    let body = successor_body(&first, &second, &first, &[&ada]);
+    let (resp, during) = tokio::join!(ada.post("/recovery/successor", &body), my_seed(&ada));
+    assert_eq!(resp.status(), 200);
+    let after = my_seed(&ada).await;
+    assert_eq!(after.recovery_key_created_at, server.state.now());
+    assert_ne!(
+        before.recovery_key_created_at,
+        after.recovery_key_created_at
+    );
+    assert_ne!(before.sealed_seed, after.sealed_seed);
+    assert!(during == before || during == after);
+}
+
+#[tokio::test]
 async fn a_valid_successor_replaces_the_key_and_keeps_the_holders() {
     let server = TestServer::start().await;
     let first = RecoverySeed::generate();
@@ -435,6 +406,9 @@ async fn a_valid_successor_replaces_the_key_and_keeps_the_holders() {
     let info = key_info(&ada).await;
     assert_eq!(info.successors, vec![body.statement, body2.statement]);
     expect_error(ada.get("/recovery/seed").await, 404, ErrorCode::NotFound).await;
+    for path in ["/recovery/holders", "/recovery/requests"] {
+        expect_error(ada.get(path).await, 403, ErrorCode::NotRecoveryAdmin).await;
+    }
     let list = holders(&bob).await;
     let state = |id| list.iter().find(|h| h.user_id == id).unwrap().state;
     assert_eq!(state(ada.id()), HolderState::Waiting);

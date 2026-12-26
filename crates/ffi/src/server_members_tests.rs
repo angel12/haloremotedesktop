@@ -631,6 +631,31 @@ fn a_changed_key_of_a_member_shows_in_the_list_and_blocks_changes() {
 }
 
 #[test]
+fn sharing_retry_preserves_a_concurrent_demotion() {
+    let t = trio();
+    t.add(&t.cy, MemberRole::Editor, selected(&[&t.root]))
+        .unwrap();
+    let db = Uuid::parse_str(&t.db).unwrap();
+    let calls = Cell::new(0);
+    t.m.mutate(|fresh| {
+        let step = t.m.sharing_step(fresh, t.cy.user_id(), db, true)?;
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            t.m.change(Trio::id(&t.cy), MemberRole::Viewer, selected(&[&t.root]))
+                .unwrap();
+        }
+        Ok(step)
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 2);
+    assert_eq!(t.member(&t.cy).unwrap().role, MemberRole::Viewer);
+    assert_eq!(
+        t.m.credential_sharing(t.db.clone()).unwrap(),
+        [Trio::id(&t.cy)]
+    );
+}
+
+#[test]
 fn a_log_conflict_is_retried_once() {
     let t = trio();
     t.add(&t.bob, MemberRole::Viewer, all()).unwrap();

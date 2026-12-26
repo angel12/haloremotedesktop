@@ -6,7 +6,6 @@ use std::time::Duration;
 use halo_server_api::{RequestState, SignOutReason, StreamEvent};
 use halo_server_auth::{AuthError, Local, PasswordHasher, PasswordParams};
 use halo_server_ldap::Directory;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, Notify, Semaphore};
 
 use crate::signin::SignInGate;
@@ -36,6 +35,15 @@ pub struct AppState {
     inner: Arc<Inner>,
 }
 
+#[derive(Default)]
+struct DirectoryConfig {
+    client: Option<Directory>,
+    generation: u64,
+    // Only the latest pause under this configuration can be approved.
+    pause: Option<Uuid>,
+    apply_anyway: bool,
+}
+
 struct Inner {
     db: Db,
     config: Config,
@@ -48,17 +56,11 @@ struct Inner {
     hub: Arc<Hub>,
     ping_interval: Duration,
     min_staged_bytes: u64,
-    /// The directory client (R9): `None` while the LDAP source is off.
-    directory: RwLock<Option<Directory>>,
-    /// Bumped by every [`AppState::set_directory`]: a sync run that started
-    /// under an older one is stale.
-    directory_generation: AtomicU64,
+    directory: RwLock<DirectoryConfig>,
     /// Held for the whole of a directory sync run: runs never overlap.
     sync_guard: Mutex<()>,
     /// "Sync now": wakes the sync scheduler.
     sync_request: Notify,
-    /// Set by a request that asks to apply a paused run anyway.
-    sync_apply_anyway: AtomicBool,
     /// Wakes the audit tailer after an audit transaction commits.
     audit_written: Notify,
     /// Sign-in refusals per throttle key, summarised hourly.
@@ -82,11 +84,9 @@ impl AppState {
                 hub: Hub::new(),
                 ping_interval: parts.ping_interval,
                 min_staged_bytes: parts.min_staged_bytes,
-                directory: RwLock::new(None),
-                directory_generation: AtomicU64::new(0),
+                directory: RwLock::default(),
                 sync_guard: Mutex::new(()),
                 sync_request: Notify::new(),
-                sync_apply_anyway: AtomicBool::new(false),
                 audit_written: Notify::new(),
                 throttle_summary: ThrottleSummary::default(),
             }),
@@ -133,11 +133,13 @@ impl AppState {
             .await
             .map_err(|e| AuthError::Hash(e.to_string()))?;
         let state = self.clone();
-        let result = tokio::task::spawn_blocking(move || f(state.identity()))
-            .await
-            .map_err(|e| AuthError::Hash(e.to_string()));
-        drop(permit);
-        result
+        tokio::task::spawn_blocking(move || {
+            // The blocking job outlives a cancelled request.
+            let _permit = permit;
+            f(state.identity())
+        })
+        .await
+        .map_err(|e| AuthError::Hash(e.to_string()))
     }
 
     /// A new argon2id hash of `password`, through [`with_hasher`](Self::with_hasher).
@@ -150,26 +152,71 @@ impl AppState {
     /// The directory client, if the LDAP source is enabled. A cheap clone
     /// out of the lock; never held across an await.
     pub fn directory(&self) -> Option<Directory> {
-        match self.inner.directory.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.directory_snapshot().1
     }
 
-    /// Counts the directory client replacements (settings saves, reloads).
-    pub fn directory_generation(&self) -> u64 {
-        self.inner.directory_generation.load(Ordering::SeqCst)
-    }
-
-    /// Replaces the directory client (`None` turns the LDAP source off).
-    pub fn set_directory(&self, directory: Option<Directory>) {
+    fn directory_config(&self) -> std::sync::RwLockReadGuard<'_, DirectoryConfig> {
         self.inner
-            .directory_generation
-            .fetch_add(1, Ordering::SeqCst);
-        match self.inner.directory.write() {
-            Ok(mut guard) => *guard = directory,
-            Err(poisoned) => *poisoned.into_inner() = directory,
+            .directory
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn directory_config_mut(&self) -> std::sync::RwLockWriteGuard<'_, DirectoryConfig> {
+        self.inner
+            .directory
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn directory_snapshot(&self) -> (u64, Option<Directory>) {
+        let config = self.directory_config();
+        (config.generation, config.client.clone())
+    }
+
+    pub fn directory_generation(&self) -> u64 {
+        self.directory_config().generation
+    }
+
+    /// Replacing the client also revokes outstanding and queued approvals.
+    pub fn set_directory(&self, directory: Option<Directory>) {
+        let mut config = self.directory_config_mut();
+        *config = DirectoryConfig {
+            client: directory,
+            generation: config.generation + 1,
+            ..DirectoryConfig::default()
+        };
+    }
+
+    /// Keep the generation stable from the final check through SQLite commit.
+    pub(crate) fn commit_directory_sync(
+        &self,
+        generation: u64,
+        tx: rusqlite::Transaction<'_>,
+        paused: bool,
+    ) -> Result<bool, StoreError> {
+        let mut config = self.directory_config_mut();
+        if config.generation != generation {
+            return Ok(false);
         }
+        tx.commit()?;
+        config.pause = paused.then(Uuid::new_v4);
+        Ok(true)
+    }
+
+    pub(crate) fn directory_pause(&self) -> Option<Uuid> {
+        self.directory_config().pause
+    }
+
+    pub(crate) fn approve_directory_sync(&self, pause: Uuid) -> bool {
+        let mut config = self.directory_config_mut();
+        if config.pause != Some(pause) {
+            return false;
+        }
+        config.pause = None;
+        config.apply_anyway = true;
+        self.inner.sync_request.notify_one();
+        true
     }
 
     /// Rebuilds the directory client from the stored settings: `None` when
@@ -202,17 +249,15 @@ impl AppState {
     /// Requests made while a run is in progress or before the task waits are
     /// remembered and run next.
     pub fn request_directory_sync(&self, apply_anyway: bool) {
-        if apply_anyway {
-            self.inner.sync_apply_anyway.store(true, Ordering::SeqCst);
-        }
+        self.directory_config_mut().apply_anyway = apply_anyway;
         self.inner.sync_request.notify_one();
     }
 
-    /// Resolves when a sync was requested; the value is whether it asks to
-    /// apply anyway. Used by the sync scheduler.
-    pub(crate) async fn directory_sync_requested(&self) -> bool {
+    /// Carry the approved generation across scheduling and task startup.
+    pub(crate) async fn directory_sync_requested(&self) -> Option<u64> {
         self.inner.sync_request.notified().await;
-        self.inner.sync_apply_anyway.swap(false, Ordering::SeqCst)
+        let mut config = self.directory_config_mut();
+        std::mem::take(&mut config.apply_anyway).then_some(config.generation)
     }
 
     /// The guard a sync run holds while it runs.
@@ -375,4 +420,59 @@ impl AppState {
         self.inner.config.tls_cert.is_some()
             || crate::web::session::secure_cookies(self.public_url())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_request_keeps_hash_slot_until_worker_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::serve::open_state(&DataDir(dir.path().to_owned())).unwrap();
+    let slots = state.inner.hashing.clone();
+    let capacity = slots.available_permits();
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let caller = tokio::spawn(async move {
+        state
+            .with_hasher(move |_| {
+                started.send(()).unwrap();
+                let _ = wait.blocking_recv();
+            })
+            .await
+    });
+    running.await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert_eq!(slots.available_permits(), capacity - 1);
+    release.send(()).unwrap();
+    let _all = slots.acquire_many(capacity as u32).await.unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn directory_snapshots_pair_the_client_with_its_generation() {
+    use halo_server_ldap::{LdapSettings, Preset};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::serve::open_state(&DataDir(dir.path().to_owned())).unwrap();
+    let mut settings = LdapSettings::preset_defaults(Preset::ActiveDirectory);
+    settings.urls = vec!["ldaps://directory.example.org".into()];
+    settings.bind_dn = "cn=service".into();
+    settings.user_base = "ou=people".into();
+    let client = Directory::new(settings).unwrap();
+    let writer = state.clone();
+    let thread = std::thread::spawn(move || {
+        for _ in 0..1000 {
+            writer.set_directory(Some(client.clone()));
+            writer.set_directory(None);
+        }
+    });
+    loop {
+        let (generation, directory) = state.directory_snapshot();
+        assert_eq!(directory.is_some(), generation % 2 == 1);
+        if thread.is_finished() {
+            break;
+        }
+    }
+    thread.join().unwrap();
+    assert_eq!(state.directory_generation(), 2000);
 }

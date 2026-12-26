@@ -131,16 +131,62 @@ final class SharedCredentialsTests: XCTestCase {
         XCTAssertEqual(model.shared, ["id-bea"])
         XCTAssertEqual(model.summary, "All-access members, bea")
         XCTAssertFalse(model.changed)
-        model.shared.insert("id-cy")
+        model.setShared(true, for: "id-cy")
         XCTAssertTrue(model.changed)
         XCTAssertFalse(model.narrows)
-        XCTAssertEqual(model.summary, "All-access members, bea, cy")
-        model.shared.remove("id-bea")
+        XCTAssertEqual(model.summary, "All-access members, bea")
+        model.discardChanges()
+        XCTAssertEqual(model.shared, ["id-bea"])
+        XCTAssertFalse(model.changed)
+        model.setShared(true, for: "id-cy")
+        model.setShared(false, for: "id-bea")
         XCTAssertTrue(model.narrows, "taking it away rotates keys")
         let ok = await model.save()
         XCTAssertTrue(ok)
+        XCTAssertEqual(model.summary, "All-access members, cy")
         XCTAssertEqual(fake.calls.last, "share c1 [\"id-cy\"]")
         XCTAssertFalse(model.changed)
+    }
+
+    func testSharingIsFrozenUntilSaveCompletes() async {
+        let fake = FakeMembers()
+        fake.info = MembersInfo(members: [member("cy", scope: .selected(credentialIds: []))],
+                                myRole: .manager, rotationDue: false, rotating: false)
+        let model = CredentialSharingModel(members: fake, credentialId: "c1")
+        await model.load()
+        model.setShared(true, for: "id-cy")
+        let gate = DispatchSemaphore(value: 0)
+        let started = expectation(description: "Sharing request started")
+        fake.onShare = {
+            started.fulfill()
+            _ = gate.wait(timeout: .now() + 5)
+        }
+        let save = Task { await model.save() }
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertTrue(model.saving)
+        model.setShared(false, for: "id-cy")
+        model.discardChanges()
+        XCTAssertEqual(model.shared, ["id-cy"])
+        XCTAssertEqual(model.summary, "No one")
+        let second = await model.save()
+        XCTAssertFalse(second)
+        gate.signal()
+        let saved = await save.value
+        XCTAssertTrue(saved)
+        XCTAssertEqual(model.summary, "cy")
+        XCTAssertFalse(model.changed)
+
+        fake.onShare = nil
+        fake.failing = HaloError.Failed(kind: .notAllowed, message: "raw", retryable: false)
+        model.setShared(false, for: "id-cy")
+        let removed = await model.save()
+        XCTAssertFalse(removed)
+        XCTAssertTrue(model.changed)
+        XCTAssertEqual(model.summary, "cy")
+        XCTAssertNotNil(model.error)
+        model.discardChanges()
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.shared, ["id-cy"])
     }
 
     func testASharingErrorShowsItsMessage() async {

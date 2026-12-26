@@ -45,10 +45,10 @@ fn recoverable_label(recovery: VaultRecovery) -> &'static str {
 }
 
 impl VaultRow {
-    fn new(stats: &VaultStats) -> VaultRow {
+    fn new(stats: VaultStats) -> VaultRow {
         VaultRow {
             id: stats.id,
-            owner: stats.owner_username.clone(),
+            owner: stats.owner_username,
             short_id: short_id(stats.id),
             members: stats.member_count,
             records: stats.record_count,
@@ -78,7 +78,7 @@ pub async fn list(
             StatusCode::OK,
             &VaultsPage {
                 nav,
-                rows: vaults.iter().map(VaultRow::new).collect(),
+                rows: vaults.into_iter().map(VaultRow::new).collect(),
             },
         ),
         Err(err) => service_error_page(&err),
@@ -140,12 +140,11 @@ pub(crate) struct MemberView {
 }
 
 impl MemberView {
-    fn new(member: &MemberDetail, credentials: usize) -> MemberView {
+    fn new(member: MemberDetail, credentials: usize) -> MemberView {
         MemberView {
             user_id: member.user_id,
             username: member
                 .username
-                .clone()
                 .unwrap_or_else(|| "(deleted user)".to_string()),
             role: role_label(member.role),
             scope: match member.scope {
@@ -182,18 +181,18 @@ pub(crate) struct VaultPage {
 }
 
 impl VaultPage {
-    fn new(nav: Nav, vault: &VaultDetail) -> VaultPage {
+    fn new(nav: Nav, vault: VaultDetail) -> VaultPage {
         VaultPage {
             nav,
             id: vault.id,
             short_id: short_id(vault.id),
-            owner: vault.owner_username.clone(),
+            owner: vault.owner_username,
             created: when(vault.created_at),
             rotation_due: vault.rotation_due.map(when),
             log_entries: vault.log_entries,
             members: vault
                 .members
-                .iter()
+                .into_iter()
                 .map(|m| MemberView::new(m, vault.credentials))
                 .collect(),
             rules: vault.rules.iter().map(RuleView::new).collect(),
@@ -215,7 +214,7 @@ pub async fn detail(
         return service_error_page(&AdminError::NoSuchVault);
     };
     match admin::vault_detail(&state, id).await {
-        Ok(vault) => render(StatusCode::OK, &VaultPage::new(nav, &vault)),
+        Ok(vault) => render(StatusCode::OK, &VaultPage::new(nav, vault)),
         Err(err) => service_error_page(&err),
     }
 }

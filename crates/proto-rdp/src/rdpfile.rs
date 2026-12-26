@@ -65,6 +65,7 @@ impl RdpFile {
             .ok_or("the file has no `remoteapplicationprogram`")?
             .to_owned();
         Ok(RemoteAppFile {
+            clipboard: self.int("redirectclipboard") != Some(0),
             host,
             port,
             program,
@@ -107,6 +108,7 @@ impl From<i64> for GatewayUsage {
 /// The settings of a RemoteApp `.rdp` file that a connection needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteAppFile {
+    pub clipboard: bool,
     pub host: String,
     pub port: u16,
     /// The program to launch, usually a published alias such as `||Notepad`.
@@ -176,10 +178,18 @@ mod tests {
 
     #[test]
     fn reads_an_rd_web_remoteapp_file() {
+        let disabled = RD_WEB.replace("redirectclipboard:i:1", "redirectclipboard:i:0");
+        assert!(
+            !RdpFile::parse(disabled.as_bytes())
+                .remote_app()
+                .unwrap()
+                .clipboard
+        );
         let app = RdpFile::parse(RD_WEB.as_bytes()).remote_app().unwrap();
         assert_eq!(
             app,
             RemoteAppFile {
+                clipboard: true,
                 host: "SESSIONHOST.EXAMPLE.TEST".into(),
                 port: 3389,
                 program: "||Notepad".into(),

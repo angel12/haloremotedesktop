@@ -593,12 +593,9 @@ impl ServerAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_members_tests::kind;
     use crate::server_testing::{eventually, Device, Harness};
     use crate::{Position, ServerStatus, VaultState};
-
-    fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
-        r.err().expect("expected an error").kind()
-    }
 
     /// An iCloud vault with some folders, sync on (as the driver would leave it).
     fn icloud_vault(device: &Device, folders: usize) -> (VaultEntry, Arc<HaloCore>) {

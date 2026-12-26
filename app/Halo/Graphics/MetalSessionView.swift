@@ -81,6 +81,7 @@ final class MetalSessionView: MTKView {
     private var tapDragging = false
     /// A two-finger scroll still going after the fingers lifted.
     private var glide: ScrollGlide?
+    private var scrollTranslation = CGPoint.zero
     private var keyboardObservers: [NSObjectProtocol] = []
     /// The tab is connected with no prompt up, so a hardware keyboard's keys
     /// belong here (the host view sets it).
@@ -146,11 +147,14 @@ final class MetalSessionView: MTKView {
         fatalError("not used from storyboards")
     }
 
-    #if os(macOS)
     isolated deinit {
+        #if os(macOS)
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+        #else
+        keyboardObservers.forEach(NotificationCenter.default.removeObserver)
+        #endif
     }
-    #endif
 
     // MARK: Display link: runs only while the view is on screen
 
@@ -266,8 +270,6 @@ final class MetalSessionView: MTKView {
     override func keyDown(with event: NSEvent) {}
     override func keyUp(with event: NSEvent) {}
     override func flagsChanged(with event: NSEvent) {}
-
-    func toggleKeyboard() {}
 
     // MARK: Mouse
 
@@ -596,11 +598,25 @@ final class MetalSessionView: MTKView {
     }
 
     @objc private func scrolled(_ g: UIPanGestureRecognizer) {
-        guard g.state == .changed else { return }
+        switch g.state {
+        case .began:
+            glide = nil
+            scrollTranslation = .zero
+        case .changed, .ended:
+            break
+        default:
+            glide = nil
+            return
+        }
+        // Resetting the recognizer's translation also resets its velocity.
         let t = g.translation(in: self)
-        // Fingers moving up scroll the content up: the remote scrolls down.
-        onScrollRemote?(-t.x, -t.y, scale)
-        g.setTranslation(.zero, in: self)
+        if t != scrollTranslation {
+            onScrollRemote?(scrollTranslation.x - t.x, scrollTranslation.y - t.y, scale)
+            scrollTranslation = t
+        }
+        if g.state == .ended {
+            glide = ScrollGlide.released(velocity: g.velocity(in: self), wheel: !g.allowedScrollTypesMask.isEmpty)
+        }
     }
 
     @objc private func hovered(_ g: UIHoverGestureRecognizer) {

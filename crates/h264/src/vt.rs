@@ -279,8 +279,13 @@ impl<'a> Locked<'a> {
         // unlock in `Drop`.
         let status =
             unsafe { CVPixelBufferLockBaseAddress(picture, CVPixelBufferLockFlags::ReadOnly) };
-        (status == kCVReturnSuccess).then_some(Self(picture))
+        lock_guard(status, || Self(picture))
     }
+}
+
+// Constructing the guard commits us to unlocking, even if it is immediately dropped.
+fn lock_guard<T>(status: i32, guard: impl FnOnce() -> T) -> Option<T> {
+    (status == kCVReturnSuccess).then(guard)
 }
 
 impl Drop for Locked<'_> {
@@ -350,7 +355,8 @@ impl H264Decoder for VtDecoder {
     ) -> Result<bool, DecodeError> {
         let nals = nal_units(au);
         if self.params.update(&nals) {
-            self.create_session()?;
+            // A failed setup must not leave the rejected pair marked current.
+            self.create_session().inspect_err(|_| self.reset())?;
         }
         // The same rules as the stand-in decoder: no slice decodes before an IDR.
         let mut slices = Vec::new();
@@ -396,7 +402,13 @@ impl Drop for VtDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::bgra_len;
+    use super::{bgra_len, kCVReturnSuccess, lock_guard};
+
+    #[test]
+    fn only_a_successful_lock_creates_an_unlock_guard() {
+        assert!(lock_guard(-1, || panic!("guard for failed lock")).is_none());
+        assert_eq!(lock_guard(kCVReturnSuccess, || 42), Some(42));
+    }
 
     #[test]
     fn a_picture_must_fit_its_buffer() {

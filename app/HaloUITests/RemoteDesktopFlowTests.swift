@@ -21,7 +21,7 @@ final class RemoteDesktopFlowTests: XCTestCase {
         XCTAssertTrue(trust.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(app.staticTexts["certificateAuthority"].label, "Self-signed, or not trusted by this device")
         trust.tap()
-        signInToRemoteDesktop(save: true, in: app)
+        answerSignInPrompt(save: true, in: app)
         waitUntilConnected("pc", in: app)
         XCTAssertTrue(app.descendants(matching: .any)["graphicalSession"].exists)
         XCTAssertTrue(app.descendants(matching: .any)["sessionToolbar"].exists)

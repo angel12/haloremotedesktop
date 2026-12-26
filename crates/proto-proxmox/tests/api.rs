@@ -41,13 +41,9 @@ fn api(server: &TestPveServer) -> Api {
     api_with(server, TOKEN_ID, TOKEN_SECRET)
 }
 
-async fn started(script: Script) -> TestPveServer {
-    TestPveServer::start(script).await
-}
-
 #[tokio::test]
 async fn open_reports_the_certificate_and_checks_the_expected_one() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let timeout = Duration::from_secs(5);
     let (_tls, info) = tls::open("127.0.0.1", server.port(), timeout, None)
         .await
@@ -70,7 +66,7 @@ async fn open_reports_the_certificate_and_checks_the_expected_one() {
 
 #[tokio::test]
 async fn a_self_signed_certificate_is_not_trusted_by_the_system() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let (_tls, _info, presented) =
         tls::open_presented("127.0.0.1", server.port(), Duration::from_secs(5), None)
             .await
@@ -80,7 +76,7 @@ async fn a_self_signed_certificate_is_not_trusted_by_the_system() {
 
 #[tokio::test]
 async fn nothing_listening_is_refused() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let port = server.port();
     drop(server);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -92,7 +88,7 @@ async fn nothing_listening_is_refused() {
 
 #[tokio::test]
 async fn status_reports_a_running_vm_and_a_stopped_one() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     let status = api.guest_status(&vm(VM_RUNNING)).await.unwrap();
     assert_eq!(status.state, GuestState::Running);
@@ -109,7 +105,7 @@ async fn status_reports_a_running_vm_and_a_stopped_one() {
 
 #[tokio::test]
 async fn a_paused_vm_is_paused() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     server.set_power(VM_RUNNING, Power::Paused);
     let status = api(&server).guest_status(&vm(VM_RUNNING)).await.unwrap();
     assert_eq!(status.state, GuestState::Paused);
@@ -117,7 +113,7 @@ async fn a_paused_vm_is_paused() {
 
 #[tokio::test]
 async fn every_request_carries_the_token_and_the_log_has_no_secret() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     api(&server).guest_status(&vm(VM_RUNNING)).await.unwrap();
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
@@ -127,7 +123,7 @@ async fn every_request_carries_the_token_and_the_log_has_no_secret() {
 
 #[tokio::test]
 async fn a_bad_token_is_unauthorized() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let err = api_with(&server, TOKEN_ID, "wrong")
         .guest_status(&vm(VM_RUNNING))
         .await
@@ -142,7 +138,7 @@ async fn a_bad_token_is_unauthorized() {
 
 #[tokio::test]
 async fn a_token_without_power_rights_is_forbidden_to_power() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let viewer = api_with(&server, VIEWER_ID, VIEWER_SECRET);
     match viewer.power(&vm(VM_STOPPED), PowerAction::Start).await {
         Err(ProxmoxError::Forbidden(message)) => {
@@ -157,7 +153,7 @@ async fn a_token_without_power_rights_is_forbidden_to_power() {
 
 #[tokio::test]
 async fn a_missing_guest_is_no_such_guest() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     // Real Proxmox answers 500 "... does not exist".
     let err = api(&server).guest_status(&vm(999)).await.err();
     assert_eq!(err, Some(ProxmoxError::NoSuchGuest));
@@ -170,7 +166,7 @@ async fn a_missing_guest_is_no_such_guest() {
 
 #[tokio::test]
 async fn a_scripted_failure_is_a_server_error_with_proxmoxs_words() {
-    let server = started(Script {
+    let server = TestPveServer::start(Script {
         fail: vec![(Step::Status, 500)],
         ..Script::default()
     })
@@ -181,7 +177,7 @@ async fn a_scripted_failure_is_a_server_error_with_proxmoxs_words() {
 
 #[tokio::test]
 async fn start_returns_a_task_that_finishes() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     let upid = api
         .power(&vm(VM_STOPPED), PowerAction::Start)
@@ -206,7 +202,7 @@ async fn start_returns_a_task_that_finishes() {
 
 #[tokio::test]
 async fn a_slow_start_is_waited_for() {
-    let server = started(Script {
+    let server = TestPveServer::start(Script {
         start_delay: Duration::from_millis(300),
         ..Script::default()
     })
@@ -230,7 +226,7 @@ async fn a_slow_start_is_waited_for() {
 
 #[tokio::test]
 async fn a_task_that_never_finishes_times_out() {
-    let server = started(Script {
+    let server = TestPveServer::start(Script {
         ignore_shutdown: true,
         ..Script::default()
     })
@@ -249,7 +245,7 @@ async fn a_task_that_never_finishes_times_out() {
 
 #[tokio::test]
 async fn a_failed_task_is_reported_not_raised() {
-    let server = started(Script {
+    let server = TestPveServer::start(Script {
         task_exit_status: Some("command 'qm start 101' failed".into()),
         ..Script::default()
     })
@@ -274,7 +270,7 @@ async fn a_failed_task_is_reported_not_raised() {
 
 #[tokio::test]
 async fn power_on_the_wrong_state_is_a_server_error() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let err = api(&server)
         .power(&vm(VM_RUNNING), PowerAction::Start)
         .await
@@ -287,7 +283,7 @@ async fn power_on_the_wrong_state_is_a_server_error() {
 
 #[tokio::test]
 async fn reset_is_refused_for_a_container_without_asking_the_server() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let err = api(&server)
         .power(&guest(CT_RUNNING, Kind::Lxc), PowerAction::Reset)
         .await
@@ -298,7 +294,7 @@ async fn reset_is_refused_for_a_container_without_asking_the_server() {
 
 #[tokio::test]
 async fn the_guest_list_leaves_out_templates() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let list = api(&server).list_guests().await.unwrap();
     let ids: Vec<u32> = list.iter().map(|g| g.vmid).collect();
     assert!(ids.contains(&VM_RUNNING) && ids.contains(&VM_STOPPED) && ids.contains(&CT_RUNNING));
@@ -310,7 +306,7 @@ async fn the_guest_list_leaves_out_templates() {
 
 #[tokio::test]
 async fn vncproxy_gives_a_ticket_and_password() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let proxy = api(&server).vncproxy(&vm(VM_RUNNING), None).await.unwrap();
     assert!((5900..=5999).contains(&proxy.port));
     assert_eq!(proxy.password.len(), 8);
@@ -324,7 +320,7 @@ async fn vncproxy_gives_a_ticket_and_password() {
 
 #[tokio::test]
 async fn an_old_server_without_a_password_is_too_old() {
-    let server = started(Script {
+    let server = TestPveServer::start(Script {
         omit_password: true,
         ..Script::default()
     })
@@ -335,7 +331,7 @@ async fn an_old_server_without_a_password_is_too_old() {
 
 #[tokio::test]
 async fn a_container_gets_its_size_and_a_vm_does_not() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     // A VM would be refused (400) if the size were sent.
     api.vncproxy(&vm(VM_RUNNING), Some((1280, 720)))
@@ -362,7 +358,7 @@ async fn a_container_gets_its_size_and_a_vm_does_not() {
 
 #[tokio::test]
 async fn a_container_size_is_clamped() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     let ct = guest(CT_RUNNING, Kind::Lxc);
     api.vncproxy(&ct, Some((1, 99_999))).await.unwrap();
@@ -380,14 +376,14 @@ async fn a_container_size_is_clamped() {
 
 #[tokio::test]
 async fn vncproxy_on_a_stopped_guest_is_a_server_error() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let err = api(&server).vncproxy(&vm(VM_STOPPED), None).await.err();
     assert_eq!(err, Some(ProxmoxError::Server("VM 101 not running".into())));
 }
 
 #[tokio::test]
 async fn a_changed_certificate_stops_every_call() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     api.guest_status(&vm(VM_RUNNING)).await.unwrap();
     server.rotate_cert();
@@ -401,7 +397,7 @@ async fn a_changed_certificate_stops_every_call() {
 
 #[tokio::test]
 async fn the_console_carries_a_vnc_session() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     let target = vm(VM_RUNNING);
     let proxy = api.vncproxy(&target, None).await.unwrap();
@@ -434,7 +430,7 @@ async fn the_console_carries_a_vnc_session() {
 
 #[tokio::test]
 async fn the_container_console_has_the_asked_size() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     let target = guest(CT_RUNNING, Kind::Lxc);
     let proxy = api.vncproxy(&target, Some((800, 600))).await.unwrap();
@@ -446,7 +442,7 @@ async fn the_container_console_has_the_asked_size() {
 
 #[tokio::test]
 async fn a_wrong_vnc_password_is_refused_over_the_console() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     let target = vm(VM_RUNNING);
     let proxy = api.vncproxy(&target, None).await.unwrap();
@@ -457,7 +453,7 @@ async fn a_wrong_vnc_password_is_refused_over_the_console() {
 
 #[tokio::test]
 async fn a_ticket_works_once() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     let target = vm(VM_RUNNING);
     let proxy = api.vncproxy(&target, None).await.unwrap();
@@ -468,7 +464,7 @@ async fn a_ticket_works_once() {
 
 #[tokio::test]
 async fn the_console_needs_a_valid_token() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let target = vm(VM_RUNNING);
     let proxy = api(&server).vncproxy(&target, None).await.unwrap();
     let err = connect_console(&api_with(&server, TOKEN_ID, "wrong"), &target, &proxy)
@@ -479,7 +475,7 @@ async fn the_console_needs_a_valid_token() {
 
 #[tokio::test]
 async fn the_console_refuses_a_changed_certificate() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     let target = vm(VM_RUNNING);
     let proxy = api.vncproxy(&target, None).await.unwrap();
@@ -490,7 +486,7 @@ async fn the_console_refuses_a_changed_certificate() {
 
 #[tokio::test]
 async fn a_failed_upgrade_is_a_server_error() {
-    let server = started(Script {
+    let server = TestPveServer::start(Script {
         fail: vec![(Step::VncWebSocket, 500)],
         ..Script::default()
     })
@@ -504,7 +500,7 @@ async fn a_failed_upgrade_is_a_server_error() {
 
 #[tokio::test]
 async fn shutdown_ends_the_console_like_end_of_stream() {
-    let server = started(Script::default()).await;
+    let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
     let target = vm(VM_RUNNING);
     let proxy = api.vncproxy(&target, None).await.unwrap();
@@ -526,5 +522,5 @@ async fn shutdown_ends_the_console_like_end_of_stream() {
     })
     .await
     .expect("the console should end");
-    let _ = lost;
+    assert_eq!(lost, halo_proto_vnc::VncError::Lost);
 }

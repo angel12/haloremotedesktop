@@ -1299,6 +1299,7 @@ impl HaloCore {
 mod tests {
     use super::*;
     use crate::halo_core::unlocked_test_core;
+    use crate::server_members_tests::kind;
     use crate::tree::Position;
     use crate::ErrorKind;
 
@@ -1308,10 +1309,6 @@ mod tests {
             .flat_map(|s| s.fields.iter())
             .find(|f| f.key == key)
             .unwrap_or_else(|| panic!("no field {key}"))
-    }
-
-    fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
-        r.err().expect("expected an error").kind()
     }
 
     struct Fx {

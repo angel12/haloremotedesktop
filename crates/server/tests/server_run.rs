@@ -112,7 +112,11 @@ async fn built_in_tls_serves_https() {
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     assert!(response.contains("halo-api: 4.0"), "{response}");
     stop.send(()).unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server shutdown timed out")
+        .expect("server task failed")
+        .expect("server returned an error");
 }
 
 #[tokio::test]
@@ -458,4 +462,60 @@ async fn cli_audit_verify_writes_nothing_and_refuses_an_old_database() {
     );
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     assert_eq!(version(&conn), 6);
+}
+
+#[tokio::test]
+async fn failed_startup_releases_the_database_in_a_live_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = DataDir(dir.path().to_owned());
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = occupied.local_addr().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!("listen = \"{addr}\""),
+    )
+    .unwrap();
+    let run = || {
+        serve::run(
+            serve::open_state(&data).unwrap(),
+            axum::Router::new(),
+            std::future::pending(),
+        )
+    };
+    assert!(matches!(run().await, Err(serve::ServeError::Listen { .. })));
+    assert!(halo_server::backup::hold_live(&data.db_path()).is_ok());
+
+    write_config(
+        dir.path(),
+        "tls_cert = \"missing.pem\"\ntls_key = \"missing.key\"",
+    );
+    assert!(matches!(run().await, Err(serve::ServeError::Tls(_))));
+    assert!(halo_server::backup::hold_live(&data.db_path()).is_ok());
+}
+
+#[tokio::test]
+async fn cancelling_run_stops_background_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = write_config(dir.path(), "");
+    let data = DataDir(dir.path().to_owned());
+    let server = tokio::spawn(serve::run(
+        serve::open_state(&data).unwrap(),
+        axum::Router::new(),
+        std::future::pending(),
+    ));
+    wait_for_port(port).await;
+    let response = reqwest::get(format!("http://127.0.0.1:{port}/healthz"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    drop(response);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while halo_server::backup::hold_live(&data.db_path()).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancelled server still holds the database");
 }

@@ -54,31 +54,19 @@ pub enum Event {
     },
     /// This device is adding people the vault's group rules admit: `adding`
     /// still to do, 0 once the pass is done.
-    GroupGrants {
-        vault: String,
-        adding: u32,
-    },
+    GroupGrants { vault: String, adding: u32 },
     /// Members whose keys an admin reset wait for a Manager: reload
     /// `pending_recovers`.
     PendingRecovers(String),
     /// A Manager's open found the server's recovery key changed to one this
     /// device can't confirm. `fingerprint` is the one to compare and trust.
-    RecoveryKeyChanged {
-        vault: String,
-        fingerprint: String,
-    },
+    RecoveryKeyChanged { vault: String, fingerprint: String },
     /// This device turned admin recovery on for the vault by itself.
     RecoveryTurnedOn(String),
-    /// A Recovery admin's badge counts: open requests, or admins waiting for
-    /// the Recovery Key (whichever changed; 0 clears).
-    RecoveryRequests {
-        account: String,
-        count: u32,
-    },
-    RecoveryHolders {
-        account: String,
-        count: u32,
-    },
+    /// The number of open recovery requests changed.
+    RecoveryRequests { account: String },
+    /// The number of admins waiting for the Recovery Key changed.
+    RecoveryHolders { account: String },
     /// The user's own recovery request reached `state`.
     RecoveryRequest {
         account: String,
@@ -270,17 +258,15 @@ impl ServerAccountListener for AccountWatch {
         );
     }
 
-    fn recovery_requests_changed(&self, count: u32) {
+    fn recovery_requests_changed(&self, _count: u32) {
         self.send(Event::RecoveryRequests {
             account: self.account.clone(),
-            count,
         });
     }
 
-    fn recovery_holders_changed(&self, count: u32) {
+    fn recovery_holders_changed(&self, _count: u32) {
         self.send(Event::RecoveryHolders {
             account: self.account.clone(),
-            count,
         });
     }
 
@@ -367,13 +353,21 @@ pub struct Server {
     pub info: ServerAccountInfo,
     pub status: ServerStatus,
     watch: Arc<AccountWatch>,
-    /// As a Recovery admin: open recovery requests, and admins waiting for
-    /// the Recovery Key (the server reports both).
-    pub recovery_requests: u32,
-    pub recovery_holders: u32,
 }
 
 impl Server {
+    pub fn listen(account: Arc<ServerAccount>, events: &Events) -> Self {
+        let info = account.info();
+        let watch = events.account_listener(info.account_id.clone(), KeyStore::available());
+        account.set_listener(Some(watch.clone()));
+        Self {
+            info,
+            status: account.status(),
+            account,
+            watch,
+        }
+    }
+
     pub fn refresh(&mut self) {
         self.info = self.account.info();
         self.status = self.account.status();
@@ -454,8 +448,6 @@ pub fn resume_all(
                 status: account.status(),
                 account,
                 watch,
-                recovery_requests: 0,
-                recovery_holders: 0,
             };
             if server.info.key_pair_unlocked {
                 open_vaults(registry, &server.account);
@@ -504,16 +496,15 @@ pub fn unlock_key_pair(
     registry: &VaultRegistry,
     account: &ServerAccount,
     keys: KeyStore,
-    mut secret: String,
+    secret: String,
     recovery: bool,
 ) -> Result<Option<String>, String> {
-    let result = if recovery {
-        account.unlock_key_pair_with_recovery(secret.clone())
+    let mut handoff = if recovery {
+        account.unlock_key_pair_with_recovery(secret)
     } else {
-        account.unlock_key_pair(secret.clone())
-    };
-    secret.zeroize();
-    let mut handoff = result.map_err(|e| e.to_string())?;
+        account.unlock_key_pair(secret)
+    }
+    .map_err(|e| e.to_string())?;
     let id = account.info().account_id;
     let saved = keys.save_item(&keys::server_key(&id), &handoff.bytes);
     handoff.zeroize();
@@ -692,6 +683,7 @@ pub struct ServerPane {
     watch: Option<Arc<AccountWatch>>,
     mode: Mode,
     busy: bool,
+    list_generation: u64,
     error: Option<String>,
 }
 
@@ -705,7 +697,7 @@ pub enum ServerMessage {
     /// The key pair was set up: its Recovery Key, and why the private key
     /// wasn't remembered, if it wasn't.
     KeyPairSetUp(Result<(String, Option<String>), String>),
-    VaultsListed(Result<Vec<ServerVaultInfo>, String>),
+    VaultsListed(u64, Result<Vec<ServerVaultInfo>, String>),
     Attach(String),
     CreateVault,
     VaultAdded(Result<VaultEntry, String>),
@@ -720,6 +712,10 @@ pub enum ServerMessage {
     Done(Result<(), String>),
     SignOut,
     ConfirmSignOut,
+    SignedOut {
+        account: String,
+        revoked: bool,
+    },
     Remove,
     Copy(String),
     Back,
@@ -732,7 +728,10 @@ pub enum Outcome {
     SignedIn(Server),
     /// The account's vaults changed (added here, or unlocked).
     VaultsChanged,
-    SignedOut(String),
+    SignedOut {
+        account: String,
+        revoked: bool,
+    },
     Removed(String),
     /// The account's (its id) recovery or activity page.
     OpenRecovery(String, Section),
@@ -756,6 +755,7 @@ impl ServerPane {
                 totp: String::new(),
             },
             busy: false,
+            list_generation: 0,
             error: None,
         }
     }
@@ -788,6 +788,13 @@ impl ServerPane {
         (pane, task)
     }
 
+    pub fn take_recovery_key(&mut self) -> Option<(String, String)> {
+        let Mode::RecoveryKey(code) = &mut self.mode else {
+            return None;
+        };
+        Some((self.account.clone()?, std::mem::take(code)))
+    }
+
     fn account(&self) -> Option<&Arc<ServerAccount>> {
         self.server.as_ref().map(|s| &s.0)
     }
@@ -796,6 +803,8 @@ impl ServerPane {
         let Some(account) = self.account().cloned() else {
             return Task::none();
         };
+        self.list_generation += 1;
+        let generation = self.list_generation;
         let info = account.info();
         self.server = Some((account.clone(), info.clone(), account.status()));
         if !info.key_pair_unlocked {
@@ -813,7 +822,7 @@ impl ServerPane {
         };
         Task::perform(
             blocking(move || account.list_vaults().map_err(|e| e.to_string())),
-            ServerMessage::VaultsListed,
+            move |list| ServerMessage::VaultsListed(generation, list),
         )
     }
 
@@ -866,7 +875,23 @@ impl ServerPane {
                 }
                 Task::none()
             }
-            ServerMessage::Submit if self.busy => Task::none(),
+            ServerMessage::Submit
+            | ServerMessage::CreateVault
+            | ServerMessage::Attach(_)
+            | ServerMessage::Back
+            | ServerMessage::Close
+            | ServerMessage::OpenRecovery(_)
+            | ServerMessage::ChangePassphrase
+            | ServerMessage::SetNewPassphrase
+            | ServerMessage::ChangePassword
+            | ServerMessage::NewRecoveryKey
+            | ServerMessage::SignOut
+            | ServerMessage::ConfirmSignOut
+            | ServerMessage::Remove
+                if self.busy =>
+            {
+                Task::none()
+            }
             ServerMessage::Submit => self.submit(),
             ServerMessage::SignedIn(result) => {
                 self.busy = false;
@@ -888,18 +913,7 @@ impl ServerPane {
                         };
                     }
                     Ok(SignInStep::SignedIn(account, has_key_pair)) => {
-                        let watch = self
-                            .events
-                            .account_listener(account.info().account_id, KeyStore::available());
-                        account.set_listener(Some(watch.clone()));
-                        let server = Server {
-                            info: account.info(),
-                            status: account.status(),
-                            account: account.clone(),
-                            watch,
-                            recovery_requests: 0,
-                            recovery_holders: 0,
-                        };
+                        let server = Server::listen(account.clone(), &self.events);
                         self.account = Some(server.id().to_owned());
                         self.watch = Some(server.watch.clone());
                         self.server = Some((account, server.info.clone(), server.status.clone()));
@@ -952,7 +966,11 @@ impl ServerPane {
                 }
                 Task::none()
             }
-            ServerMessage::VaultsListed(result) => {
+            ServerMessage::VaultsListed(generation, result) => {
+                if generation != self.list_generation || !matches!(self.mode, Mode::Account { .. })
+                {
+                    return (Task::none(), Outcome::Stay);
+                }
                 match (&mut self.mode, result) {
                     (Mode::Account { vaults, .. }, Ok(list)) => *vaults = Some(list),
                     (_, Err(e)) => self.error = Some(e),
@@ -1068,21 +1086,25 @@ impl ServerPane {
                 let Some(account) = self.account().cloned() else {
                     return (Task::none(), Outcome::Stay);
                 };
-                let id = account.info().account_id;
+                if !matches!(self.mode, Mode::ConfirmSignOut) {
+                    return (Task::none(), Outcome::Stay);
+                }
                 if let Some(watch) = &self.watch {
                     watch.saving.store(false, Ordering::SeqCst);
                 }
-                let revoked = account.sign_out();
-                let _ = KeyStore::delete_item(&keys::server_refresh(&id));
-                let _ = KeyStore::delete_item(&keys::server_key(&id));
-                if !revoked {
-                    self.error = Some(
-                        "Signed out here, but the server couldn't be told: remove this device in \
-                         its web admin."
-                            .into(),
-                    );
-                }
-                return (Task::none(), Outcome::SignedOut(id));
+                self.slow(
+                    move || {
+                        let id = account.info().account_id;
+                        let revoked = account.sign_out();
+                        let _ = KeyStore::delete_item(&keys::server_refresh(&id));
+                        let _ = KeyStore::delete_item(&keys::server_key(&id));
+                        (id, revoked)
+                    },
+                    |(account, revoked)| ServerMessage::SignedOut { account, revoked },
+                )
+            }
+            ServerMessage::SignedOut { account, revoked } => {
+                return (Task::none(), Outcome::SignedOut { account, revoked });
             }
             ServerMessage::Remove => {
                 let Some(id) = self.account.clone() else {
@@ -1261,7 +1283,7 @@ impl ServerPane {
         let (heading, sections, buttons): (
             String,
             Vec<Element<'_, ServerMessage>>,
-            Option<Element<'_, ServerMessage>>,
+            Element<'_, ServerMessage>,
         ) = match &self.mode {
             Mode::SignIn {
                 url,
@@ -1280,10 +1302,10 @@ impl ServerPane {
                     ],
                     note("Your server's address, and the account its admin made for you."),
                 )],
-                Some(ui::dialog_buttons(
-                    Some(("Cancel", ServerMessage::Close)),
+                ui::dialog_buttons(
+                    (!self.busy).then_some(("Cancel", ServerMessage::Close)),
                     go("Sign In", false),
-                )),
+                ),
             ),
             Mode::Enrol { info, qr, code, .. } => {
                 let mut sections: Vec<Element<'_, ServerMessage>> = vec![ui::footnote(
@@ -1334,10 +1356,10 @@ impl ServerPane {
                 (
                     "Set Up an Authenticator".into(),
                     sections,
-                    Some(ui::dialog_buttons(
-                        Some(("Cancel", ServerMessage::Close)),
+                    ui::dialog_buttons(
+                        (!self.busy).then_some(("Cancel", ServerMessage::Close)),
                         go("Sign In", false),
-                    )),
+                    ),
                 )
             }
             Mode::KeyPair {
@@ -1426,10 +1448,10 @@ impl ServerPane {
                         "Unlock Your Vaults".into()
                     },
                     sections,
-                    Some(ui::dialog_buttons(
-                        Some(("Cancel", ServerMessage::Close)),
+                    ui::dialog_buttons(
+                        (!self.busy).then_some(("Cancel", ServerMessage::Close)),
                         go(if *setup { "Set Up" } else { "Unlock" }, false),
-                    )),
+                    ),
                 )
             }
             Mode::RecoveryKey(code) => (
@@ -1456,19 +1478,19 @@ impl ServerPane {
                     .style(ui::code_style)
                     .into(),
                 ],
-                Some(ui::dialog_buttons(
+                ui::dialog_buttons(
                     None,
                     ui::primary_button("I've Saved It", Some(ServerMessage::Back)),
-                )),
+                ),
             ),
-            Mode::Account { vaults, new_vault } => {
-                (account_title, self.account_sections(vaults, new_vault), {
-                    Some(ui::dialog_buttons(
-                        None,
-                        ui::primary_button("Done", Some(ServerMessage::Close)),
-                    ))
-                })
-            }
+            Mode::Account { vaults, new_vault } => (
+                account_title,
+                self.account_sections(vaults, new_vault),
+                ui::dialog_buttons(
+                    None,
+                    ui::primary_button("Done", (!self.busy).then_some(ServerMessage::Close)),
+                ),
+            ),
             Mode::ChangePassphrase { old, new, confirm } => (
                 "Change Halo Passphrase".into(),
                 vec![ui::section(
@@ -1483,10 +1505,10 @@ impl ServerPane {
                     ],
                     None,
                 )],
-                Some(ui::dialog_buttons(
-                    Some(("Cancel", ServerMessage::Back)),
+                ui::dialog_buttons(
+                    (!self.busy).then_some(("Cancel", ServerMessage::Back)),
                     go("Change", false),
-                )),
+                ),
             ),
             Mode::SetNewPassphrase { new, confirm } => (
                 "Set a New Halo Passphrase".into(),
@@ -1504,10 +1526,10 @@ impl ServerPane {
                          this server uses it; your Recovery Key still works.",
                     ),
                 )],
-                Some(ui::dialog_buttons(
-                    Some(("Cancel", ServerMessage::Back)),
+                ui::dialog_buttons(
+                    (!self.busy).then_some(("Cancel", ServerMessage::Back)),
                     go("Set Passphrase", false),
-                )),
+                ),
             ),
             Mode::ChangePassword {
                 current,
@@ -1531,10 +1553,10 @@ impl ServerPane {
                         "Your password signs you in to this server; it doesn't unlock your vaults.",
                     ),
                 )],
-                Some(ui::dialog_buttons(
-                    Some(("Cancel", ServerMessage::Back)),
+                ui::dialog_buttons(
+                    (!self.busy).then_some(("Cancel", ServerMessage::Back)),
                     go("Change Password", false),
-                )),
+                ),
             ),
             Mode::ConfirmSignOut => (
                 "Sign out of this server?".into(),
@@ -1543,11 +1565,18 @@ impl ServerPane {
                      in again.",
                 )
                 .into()],
-                Some(ui::dialog_buttons(
-                    Some(("Cancel", ServerMessage::Back)),
-                    ui::primary_button("Sign Out", Some(ServerMessage::ConfirmSignOut))
-                        .style(ui::destructive_prominent),
-                )),
+                ui::dialog_buttons(
+                    (!self.busy).then_some(("Cancel", ServerMessage::Back)),
+                    ui::primary_button(
+                        if self.busy {
+                            "Signing Out…"
+                        } else {
+                            "Sign Out"
+                        },
+                        (!self.busy).then_some(ServerMessage::ConfirmSignOut),
+                    )
+                    .style(ui::destructive_prominent),
+                ),
             ),
         };
         let mut body = column![ui::title(heading)].spacing(ui::SPACE_M);
@@ -1557,10 +1586,7 @@ impl ServerPane {
         for s in sections {
             body = body.push(s);
         }
-        if let Some(b) = buttons {
-            body = body.push(b);
-        }
-        body.into()
+        body.push(buttons).into()
     }
 
     /// An account page's sections: the account, security, vaults and removal.
@@ -1724,14 +1750,9 @@ mod tests {
     use halo_server_testserver::{next_code, TestHaloServer, PASSWORD, USERNAME};
 
     use super::*;
+    use crate::worker::blocking as off;
 
     const PASSPHRASE: &str = "a long halo passphrase 2026";
-
-    /// Runs blocking FFI work on a plain thread, as the app's tasks do (not a
-    /// Tokio blocking thread: the core refuses server calls from inside a runtime).
-    async fn off<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        crate::worker::blocking(f).await
-    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn sign_in_set_up_the_key_pair_create_a_vault_and_unlock_it_again() {
@@ -1799,6 +1820,17 @@ mod tests {
         assert_eq!(core.state(), halo_ffi::VaultState::Unlocked);
         assert_eq!(entries_of(&registry.vaults(), account.id()).len(), 1);
 
+        let _ = pane.update(ServerMessage::Field(0, "Another".into()));
+        pane.busy = true; // An earlier Create is still in flight.
+        assert_eq!(pane.update(ServerMessage::CreateVault).0.units(), 0);
+        assert!(matches!(pane.update(ServerMessage::Close).1, Outcome::Stay));
+        pane.busy = false;
+        let _ = pane.update(ServerMessage::VaultsListed(
+            pane.list_generation - 1,
+            Err("stale".into()),
+        ));
+        assert!(pane.error.is_none());
+
         // Locked (as at the next launch, with no key kept): the passphrase opens it.
         core.lock();
         account.account.lock_key_pair();
@@ -1822,5 +1854,14 @@ mod tests {
         assert_eq!(vaults.len(), 1);
         assert_eq!(vaults[0].entry_id.as_deref(), Some(entry.id.as_str()));
         assert_eq!(status_label(&ServerStatus::SignedOut), "sign in again");
+
+        let _ = pane.update(ServerMessage::SignOut);
+        assert!(matches!(pane.mode, Mode::ConfirmSignOut));
+        pane.busy = true;
+        let (task, outcome) = pane.update(ServerMessage::ConfirmSignOut);
+        assert_eq!(task.units(), 0);
+        assert!(matches!(outcome, Outcome::Stay));
+        let _ = pane.update(ServerMessage::Back);
+        assert!(matches!(pane.mode, Mode::ConfirmSignOut));
     }
 }

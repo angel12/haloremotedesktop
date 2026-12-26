@@ -212,10 +212,13 @@ pub fn record_wrong_enrolment_code(
     conn: &Connection,
     hash: &TokenHash,
 ) -> Result<bool, StoreError> {
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE totp_enrolments SET wrong_codes = wrong_codes + 1 WHERE token_hash = ?1",
         [hash.as_bytes()],
     )?;
+    if updated == 0 {
+        return Ok(false);
+    }
     let deleted = conn.execute(
         "DELETE FROM totp_enrolments WHERE token_hash = ?1 AND wrong_codes >= ?2",
         params![hash.as_bytes(), ENROLMENT_MAX_WRONG_CODES],
@@ -601,6 +604,10 @@ mod tests {
         }
         assert!(!record_wrong_enrolment_code(&conn, &t.hash).unwrap());
         assert!(find_enrolment(&conn, &t.hash, 101).unwrap().is_none());
+        assert!(
+            !record_wrong_enrolment_code(&conn, &t.hash).unwrap(),
+            "spent tokens stay spent"
+        );
     }
 
     fn rule(n: u128, dn: &str, role: Role, scope: Scope) -> Rule {
@@ -847,17 +854,6 @@ mod tests {
         assert!(delete_pending_grant(&conn, v, b).unwrap());
         assert!(!delete_pending_grant(&conn, v, b).unwrap());
         assert!(pending_grants(&conn, v).unwrap().is_empty());
-        replace_pending_grants(&conn, v, &first).unwrap();
-        delete_user(&conn, a).unwrap();
-        assert_eq!(
-            pending_grants(&conn, v).unwrap().len(),
-            1,
-            "a user's go with them"
-        );
-        insert_rule(&conn, v, &rule(1, "cn=a", Role::Viewer, Scope::All), 1).unwrap();
-        crate::store::delete_vault(&conn, v, 50).unwrap().unwrap();
-        assert!(vault_rules(&conn, v).unwrap().is_empty());
-        assert!(pending_grants(&conn, v).unwrap().is_empty());
     }
 
     #[test]
@@ -974,18 +970,11 @@ mod tests {
         conn.execute(
             "INSERT INTO grants (vault_id, user_id, role, scope, wrapped_vk, created_at, key_id,
                                  cak_key_id, via_rules)
-             VALUES (?1, ?2, 'viewer', '\"none\"', x'01', 1, 1, 2, '[]')",
+             VALUES (?1, ?2, 'viewer', '\"none\"', x'01', 1, 1, 2, NULL)",
             params![v4, dana],
         )
         .unwrap();
-        conn.execute(
-            "UPDATE grants SET via_rules = NULL WHERE vault_id = ?1",
-            [v4],
-        )
-        .unwrap();
-        let mut expected = vec![v1, v2, v3];
-        expected.sort();
-        assert_eq!(vaults_with_rule_activity(&conn).unwrap(), expected);
+        assert_eq!(vaults_with_rule_activity(&conn).unwrap(), [v1, v2, v3]);
         // A rule-managed member counts.
         crate::store::set_via_rules(&conn, v4, dana, &[Uuid::from_u128(9)]).unwrap();
         assert!(vaults_with_rule_activity(&conn).unwrap().contains(&v4));

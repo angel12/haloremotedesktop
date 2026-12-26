@@ -9,8 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use halo_core_vault::{open_escrow_vault_key, open_vault_key, RecoverySeed};
-use halo_server::admin;
-use halo_server::audit::AuditActor;
 use halo_server::store::recovery::{get_escrow, EscrowRow};
 use halo_server::testing::TestUser;
 use halo_server_api::RecordOut;
@@ -19,24 +17,17 @@ use uuid::Uuid;
 
 use crate::server_members::RotationReason;
 use crate::server_members_tests::{add_credential, all, credential_names, kind, trio, Trio};
-use crate::server_rotation_tests::{keys_held, live_records, readable_with, wait_rotated};
+use crate::server_recovery_admin_tests::flag;
+use crate::server_rotation_tests::{
+    keys_held, live_records, log_kinds as kinds, readable_with, wait_rotated,
+};
 use crate::server_testing::{eventually, Device, Harness};
 use crate::{
-    ErrorKind, HaloCore, KeyTrust, MemberRole, RecoveryRole, RequestVaultState, ServerAccount,
+    ErrorKind, KeyTrust, MemberRole, RecoveryRole, RequestVaultState, ServerAccount,
     VaultRecoveryState,
 };
 
 const PASSPHRASE: &str = "correct horse";
-
-fn flag(h: &Harness, user: &TestUser) {
-    h.admin(admin::change_recovery_admin(
-        &h.server.state,
-        &AuditActor::cli(),
-        user.id,
-        true,
-    ))
-    .unwrap();
-}
 
 /// `user` (flagged) sets up the server's recovery key; returns its code.
 fn sets_up(h: &Harness, user: &TestUser, account: &ServerAccount) -> String {
@@ -56,15 +47,6 @@ fn records(account: &ServerAccount, vault: Uuid) -> Vec<RecordOut> {
         .call(|api, access| async move { api.changes(&access, vault, 0, 500).await })
         .unwrap()
         .records
-}
-
-fn kinds(core: &HaloCore) -> Vec<&'static str> {
-    core.stored_trust()
-        .unwrap()
-        .log
-        .iter()
-        .map(|e| e.body().kind_name())
-        .collect()
 }
 
 /// `user` asks for recovery on `device` with a new passphrase.
@@ -311,6 +293,10 @@ fn a_break_glass_session_approves_and_re_grants_without_being_a_holder() {
     let core = d_bob.registry.core(entry.id.clone()).unwrap();
     add_credential(&core, "bob secret");
     let vault = core.header_vault_id().unwrap();
+    // The approval signs this device out, so what it hasn't sent by then is lost.
+    eventually("the credential reached the server", || {
+        core.clone().sync().status().unwrap().pending == 0
+    });
     let log_before = core.stored_trust().unwrap().log.len();
 
     // cy is no Recovery admin; the break-glass code lets her act as one.
@@ -336,14 +322,9 @@ fn a_break_glass_session_approves_and_re_grants_without_being_a_holder() {
         bob_new.info().key_pair_unlocked
     });
     let status = bob_new.recovery_request_status().unwrap().unwrap();
-    assert!(
-        status
-            .vaults
-            .iter()
-            .all(|v| v.state == RequestVaultState::Recovered),
-        "{:?}",
-        status.vaults
-    );
+    assert_eq!(status.vaults.len(), 1);
+    assert_eq!(status.vaults[0].vault_id, vault.to_string());
+    assert_eq!(status.vaults[0].state, RequestVaultState::Recovered);
     let own = bob_new.attach_vault(vault.to_string()).unwrap();
     let own_core = d_new.registry.core(own.id.clone()).unwrap();
     eventually("bob's credential", || {

@@ -3,13 +3,9 @@ import XCTest
 
 @MainActor
 final class AppStoreTests: XCTestCase {
-    private func freshDir() -> String {
-        FileManager.default.temporaryDirectory.appending(path: UUID().uuidString).path(percentEncoded: false)
-    }
-
     func testCreateShowsRecoveryKeyThenUnlocks() async throws {
         let keys = EphemeralKeyStore()
-        let store = AppStore(root: URL(filePath: freshDir()), keyStore: keys)
+        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: keys)
         await store.start()
         XCTAssertEqual(store.phase, .welcome)
         await store.createVault(passphrase: "correct horse")
@@ -21,7 +17,7 @@ final class AppStoreTests: XCTestCase {
     }
 
     func testTheRecoveryKeySetsANewPassphrase() async throws {
-        let store = AppStore(root: URL(filePath: freshDir()), keyStore: EphemeralKeyStore())
+        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: EphemeralKeyStore())
         await store.start()
         await store.createVault(passphrase: "forgotten")
         guard case .recoveryKey(let code) = store.phase else { return XCTFail("expected recovery key") }
@@ -35,7 +31,7 @@ final class AppStoreTests: XCTestCase {
     }
 
     func testLockThenBiometricAndPassphraseUnlock() async throws {
-        let dir = freshDir()
+        let dir = TestVault.freshDir()
         let keys = EphemeralKeyStore()
         let store = AppStore(root: URL(filePath: dir), keyStore: keys)
         await store.start()
@@ -55,7 +51,7 @@ final class AppStoreTests: XCTestCase {
     }
 
     func testStaleKeychainKeyIsDeletedAndStaysLocked() async throws {
-        let dir = freshDir()
+        let dir = TestVault.freshDir()
         let keys = EphemeralKeyStore()
         let first = AppStore(root: URL(filePath: dir), keyStore: keys)
         await first.start()
@@ -68,7 +64,7 @@ final class AppStoreTests: XCTestCase {
     }
 
     func testLockOnRecoveryScreenThenConfirmLeavesLocked() async throws {
-        let store = AppStore(root: URL(filePath: freshDir()), keyStore: EphemeralKeyStore())
+        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: EphemeralKeyStore())
         await store.start()
         await store.createVault(passphrase: "pw")
         store.lock()
@@ -81,7 +77,7 @@ final class AppStoreTests: XCTestCase {
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let auto = AutoLock(defaults: defaults)
         auto.timeoutSeconds = 0
-        let store = AppStore(root: URL(filePath: freshDir()), keyStore: NullKeyStore(), autoLock: auto)
+        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: NullKeyStore(), autoLock: auto)
         await store.start()
         await store.createVault(passphrase: "pw")
         store.confirmRecoveryKeySaved()
@@ -217,7 +213,7 @@ final class AppStoreTests: XCTestCase {
     #endif
 
     func testKeychainSaveFailureNoticeSurvivesPhaseChange() async throws {
-        let store = AppStore(root: URL(filePath: freshDir()), keyStore: FailingKeyStore())
+        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: FailingKeyStore())
         await store.start()
         await store.createVault(passphrase: "pw")
         guard case .recoveryKey = store.phase else { return XCTFail("expected recovery key, got \(store.phase)") }

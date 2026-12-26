@@ -5,6 +5,21 @@ import XCTest
 /// settings change never reaches iCloud: the upload finishes and the move waits.
 @MainActor
 final class MoveToServerTests: XCTestCase {
+    func testCanSelectAnotherDestinationWhileFirstAccountIsLocked() {
+        func account(_ id: String, unlocked: Bool) -> ServerStore {
+            var info = LostKeysModelTests.accountInfo(unlocked: unlocked)
+            info.accountId = id
+            return ServerStore(account: FakeServerAccount(info: info), keyStore: EphemeralKeyStore(),
+                               passphrases: PassphraseSchedule(defaults: UserDefaults(suiteName: UUID().uuidString)!))
+        }
+        let locked = account("locked", unlocked: false)
+        let ready = account("ready", unlocked: true)
+        let candidates = [locked, ready]
+        XCTAssertIdentical(MoveToServerSheet.destination(in: candidates, selected: nil), locked)
+        XCTAssertIdentical(MoveToServerSheet.destination(in: candidates, selected: ready.id), ready)
+        XCTAssertIdentical(MoveToServerSheet.destination(in: [ready], selected: locked.id), ready)
+    }
+
     func testMoveStatesShowUntilMoved() {
         XCTAssertTrue(MoveState.uploading.showsInSection)
         XCTAssertTrue(MoveState.waitingForICloud(uploaded: 3).showsInSection)

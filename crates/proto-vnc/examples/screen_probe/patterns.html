@@ -324,16 +324,8 @@ for (let s = 0; s < 15; s++) {
     if (r < 8 && c < 8) ZIGZAG.push([r, c]);
   }
 }
-// The pixel offset that pattern k adds at x, y for a quantised value v.
-function pattern(k, v) {
-  const [r, c] = ZIGZAG[k];
-  const cr = r ? 1 : Math.SQRT1_2, cc = c ? 1 : Math.SQRT1_2;
-  // Inverse DCT of one coefficient F = v * q: f = F/4 * C(u) C(v) cos cos.
-  const amp = v * QY[r * 8 + c] / 4 * cr * cc;
-  return (x, y) => amp * Math.cos(Math.PI * (2 * x + 1) * c / 16) * Math.cos(Math.PI * (2 * y + 1) * r / 16);
-}
 const dctHalf = (m, parts) => half((x, y) => {
-  const v = Math.round(m + parts.reduce((t, [k, val]) => t + pattern(k, val)(x, y), 0));
+  const v = Math.round(m + parts.reduce((t, [k, val]) => t + patternQ(QY, k, val)(x, y), 0));
   return g(Math.max(0, Math.min(255, v)));
 });
 const DCT = [];
@@ -353,6 +345,7 @@ for (const k of [3, 6, 10, 20]) DCT.push([`value 4 at places 2 and ${k}`, dctHal
 const QC = [15, 15, 18, 36, 57, 75, 75, 75, 15, 16, 20, 50, 75, 75, 75, 75, 18, 20, 42, 75, 75, 75, 75, 75,
   36, 50, 75, 75, 75, 75, 75, 75, 57, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75,
   75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75];
+// Inverse DCT of one coefficient F = v * q: f = F/4 * C(u) C(v) cos cos.
 function patternQ(q, k, v) {
   const [r, c] = ZIGZAG[k];
   const amp = v * q[r * 8 + c] / 4 * (r ? 1 : Math.SQRT1_2) * (c ? 1 : Math.SQRT1_2);
@@ -394,48 +387,18 @@ for (let k = 14; k <= 40; k++) DCT2.push([`value 8 at place 1, 12 at place ${k}`
 for (const d of [-56, -60, -64, -68, -72, -76, -80, 56, 60, 64, 68, 72, 76, 78]) {
   DCT2.push([`mean step ${d}, value 4 at place 1`, dctHalf(128 + 1.5 * d, [[1, 4]])]);
 }
-if (location.hash === "#dct2") {
+const selected = new Map([
+  ["#dct2", DCT2], ["#dct", DCT], ["#photo", PHOTO], ["#cmask", CMASK],
+  ["#mixed2", MIXED2], ["#mixed", MIXED], ["#prefix", PREFIX], ["#refs", REFS],
+]).get(location.hash);
+if (selected) {
   LAYOUT.length = 0;
   LAYOUT.push(["all black", []]);
-  for (const [name, rects] of DCT2) LAYOUT.push([name, rects]);
-}
-if (location.hash === "#dct") {
-  LAYOUT.length = 0;
-  LAYOUT.push(["all black", []]);
-  for (const [name, rects] of DCT) LAYOUT.push([name, rects]);
-}
-if (location.hash === "#photo") {
-  LAYOUT.length = 0;
-  LAYOUT.push(["all black", []]);
-  for (const [name, rects] of PHOTO) LAYOUT.push([name, rects]);
-}
-if (location.hash === "#cmask") {
-  LAYOUT.length = 0;
-  LAYOUT.push(["all black", []]);
-  for (const [name, rects] of CMASK) LAYOUT.push([name, rects]);
-}
-if (location.hash === "#mixed2") {
-  LAYOUT.length = 0;
-  LAYOUT.push(["all black", []]);
-  for (const [name, rects] of MIXED2) LAYOUT.push([name, rects]);
-}
-if (location.hash === "#mixed") {
-  LAYOUT.length = 0;
-  LAYOUT.push(["all black", []]);
-  for (const [name, rects] of MIXED) LAYOUT.push([name, rects]);
-}
-if (location.hash === "#prefix") {
-  LAYOUT.length = 0;
-  LAYOUT.push(["all black", []]);
-  for (const [name, rects] of PREFIX) {
-    LAYOUT.push([name, rects.map(([x, y, w, h, colour]) => [x, y, () => colour, w, h])]);
-  }
-}
-if (location.hash === "#refs") {
-  LAYOUT.length = 0;
-  LAYOUT.push(["all black", []]);
-  for (const [name, rects] of REFS) {
-    LAYOUT.push([name, rects.map(([x, y, w, h, colour]) => [x, y, () => colour, w, h])]);
+  for (const [name, rects] of selected) {
+    const blocks = selected === PREFIX || selected === REFS
+      ? rects.map(([x, y, w, h, colour]) => [x, y, () => colour, w, h])
+      : rects;
+    LAYOUT.push([name, blocks]);
   }
 }
 const LAYOUT_SECONDS = location.hash.startsWith("#dct") ? 2 : 2.5;

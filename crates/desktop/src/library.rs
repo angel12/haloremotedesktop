@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use halo_ffi::{HaloCore, NodeKindTag, NodeRow, Position, VaultRegistry};
 use iced::widget::{button, column, container, row, space};
-use iced::{Element, Fill, Task};
+use iced::{Element, Fill};
 
 use crate::ui::{self, Icon};
 
@@ -35,9 +35,6 @@ pub enum TrashMessage {
     Empty,
     ConfirmEmpty,
     Cancel,
-    /// Closes the pane; the Trash is a sidebar page now, so nothing sends it.
-    #[allow(dead_code)]
-    Close,
 }
 
 impl TrashPane {
@@ -60,8 +57,8 @@ impl TrashPane {
         }
     }
 
-    pub fn update(&mut self, message: TrashMessage) -> (Task<TrashMessage>, Outcome) {
-        let outcome = match message {
+    pub fn update(&mut self, message: TrashMessage) -> Outcome {
+        match message {
             TrashMessage::Restore(id) => match self.core.restore_nodes(vec![id]) {
                 Ok(()) => {
                     self.reload();
@@ -93,9 +90,7 @@ impl TrashPane {
                 self.confirm_empty = false;
                 Outcome::Stay
             }
-            TrashMessage::Close => Outcome::Close,
-        };
-        (Task::none(), outcome)
+        }
     }
 
     pub fn view(&self) -> Element<'_, TrashMessage> {
@@ -263,8 +258,8 @@ impl MovePane {
         })
     }
 
-    pub fn update(&mut self, message: MoveMessage) -> (Task<MoveMessage>, Outcome) {
-        let outcome = match message {
+    pub fn update(&mut self, message: MoveMessage) -> Outcome {
+        match message {
             MoveMessage::Copy(on) => {
                 self.copy = on;
                 Outcome::Stay
@@ -272,7 +267,7 @@ impl MovePane {
             MoveMessage::Close => Outcome::Close,
             MoveMessage::Pick(i) => {
                 let Some(d) = self.destinations.get(i) else {
-                    return (Task::none(), Outcome::Stay);
+                    return Outcome::Stay;
                 };
                 let (to, parent) = (d.vault.clone(), d.parent.clone());
                 let result = if to == self.vault {
@@ -299,8 +294,7 @@ impl MovePane {
                     }
                 }
             }
-        };
-        (Task::none(), outcome)
+        }
     }
 
     pub fn view(&self) -> Element<'_, MoveMessage> {
@@ -428,7 +422,7 @@ mod tests {
             .iter()
             .position(|d| d.parent.as_deref() == Some(lab.as_str()))
             .unwrap();
-        let (_, outcome) = pane.update(MoveMessage::Pick(into_lab));
+        let outcome = pane.update(MoveMessage::Pick(into_lab));
         assert!(matches!(outcome, Outcome::Moved { .. }));
         assert_eq!(
             home_core.node(nas.clone()).unwrap().parent_id,
@@ -458,7 +452,7 @@ mod tests {
 
         // Moved: the original goes to the Trash.
         let mut pane = MovePane::open(registry, home.clone(), vec![nas.clone()], vaults()).unwrap();
-        let (_, outcome) = pane.update(MoveMessage::Pick(work_top));
+        let outcome = pane.update(MoveMessage::Pick(work_top));
         let Outcome::Moved { vault, selected } = outcome else {
             panic!("moved");
         };

@@ -202,7 +202,7 @@ HALO_DATA_DIR=/tmp/halo-try HALO_NO_KEYRING=1 cargo run -p halo-desktop
 ```
 
 `HALO_MUTE=1` keeps RDP sound off (`test-rdpd` plays a test tone), and
-`HALO_DEBUG_EVENTS=1` prints each session event to stderr.
+`HALO_DEBUG_EVENTS=1` prints session event names, lengths and prompt acceptance to stderr.
 
 H.264 (GL.iNet / PiKVM) is decoded by the first of these that works:
 

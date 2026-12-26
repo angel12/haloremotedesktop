@@ -29,12 +29,14 @@ use crate::VncError;
 // Accommodate incompressible 6K ZRLE bodies; working-set admission still
 // charges compressed + inflated + output before allocating pixel data.
 pub const MAX_BODY: usize = 128 * 1024 * 1024;
+/// Byte budget shared by queued and in-flight pixel decoding work.
+pub const MAX_PIXEL_BYTES: usize = crate::pixels::QUEUE_BYTES;
 /// Largest desktop width or height the client accepts from a server.
 pub const MAX_DIMENSION: u32 = 16384;
 /// Largest cursor width or height the client shows. Bigger cursors are read
 /// and ignored.
 pub const MAX_CURSOR: u32 = 256;
-/// Largest server clipboard text the client passes on. Longer text (up to
+/// Largest server clipboard text in UTF-8 bytes. Longer text (up to
 /// [`MAX_BODY`]) is read and ignored.
 pub const MAX_CUT_TEXT: usize = 8 * 1024 * 1024;
 /// Chunk size for reading and discarding ignored data.
@@ -472,12 +474,19 @@ impl Authed {
             setup.extend_from_slice(&apple::auto_framebuffer_update(0, w, h));
         }
         // This fixed-size setup fits the new, empty queue. Failure cancels it.
-        if out_tx.send(setup).is_err() {
-            out_tx.cancel();
-        }
+        let _ = out_tx.send(setup);
         let mut cancel = out_tx.cancellation();
+        let writer_out = out_tx.clone();
         let writer = tokio::spawn(async move {
-            tokio::select! { _ = cancel.cancelled() => {}, _ = write_loop(wr, out_rx) => {} }
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                result = write_loop(wr, out_rx) => {
+                    // Wake the reader even when the server sends nothing more.
+                    if result.is_err() {
+                        writer_out.cancel();
+                    }
+                }
+            }
         })
         .abort_handle();
         let (ev_tx, ev_rx) = halo_bounded_queue::channel(|event| match event {
@@ -523,17 +532,13 @@ impl Authed {
 async fn write_loop(
     mut wr: WriteHalf<Box<dyn VncStream>>,
     mut rx: halo_bounded_queue::Receiver<Vec<u8>>,
-) {
+) -> std::io::Result<()> {
     while let Some(bytes) = rx.recv().await {
-        if wr.write_all(&bytes).await.is_err() {
-            return;
-        }
+        wr.write_all(&bytes).await?;
         // Streams such as Proxmox's WebSocket hold a frame until flushed.
-        if wr.flush().await.is_err() {
-            return;
-        }
+        wr.flush().await?;
     }
-    let _ = wr.shutdown().await;
+    wr.shutdown().await
 }
 
 /// Receives what the reader task saw. Cancel-safe.
@@ -569,9 +574,7 @@ impl Drop for VncWriter {
 
 impl VncWriter {
     fn send(&self, bytes: Vec<u8>) {
-        if self.out.send(bytes).is_err() {
-            self.out.cancel();
-        }
+        let _ = self.out.send(bytes);
     }
 
     /// A key; on Apple's revision, Alt goes as Meta (the Mac's Option).
@@ -631,8 +634,6 @@ impl VncWriter {
                 }
                 if self.out.send(message).is_ok() {
                     lock(&self.pasteboard).sent = Some(text.to_owned());
-                } else {
-                    self.out.cancel();
                 }
             }
             // A Mac without the pasteboard ignores ClientCutText too.
@@ -721,7 +722,7 @@ async fn read_loop(mut cx: ReadCtx) {
             Err(e) => break e.into(),
         };
         match read_message(&mut cx, ty).await {
-            Ok(Some(true)) => {
+            Ok(true) => {
                 // The early request covered the old size: ask for the whole
                 // new desktop.
                 let (w, h) = cx.size;
@@ -734,15 +735,15 @@ async fn read_loop(mut cx: ReadCtx) {
                         .send(apple::auto_framebuffer_update(0, w as u16, h as u16).to_vec());
                 }
             }
-            Ok(Some(false) | None) => {}
+            Ok(false) => {}
             Err(e) => break e,
         }
     };
     let _ = cx.events.send(VncEvent::Lost(err));
 }
 
-/// Reads one server message, of type `ty`. `Some(resized)` after a FramebufferUpdate.
-async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError> {
+/// Reads one server message, returning whether the desktop changed size.
+async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<bool, VncError> {
     let rd = &mut cx.rd;
     match ty {
         m::S_UPDATE => {
@@ -778,11 +779,9 @@ async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError
                 drawn(done).await?;
                 let _ = cx.events.send(VncEvent::Resized { width, height });
             } else {
-                // Otherwise the next request goes out now: the server prepares
-                // the next update while the pixel thread draws this one.
                 cx.drawing = Some(done);
             }
-            Ok(Some(resized.is_some()))
+            Ok(resized.is_some())
         }
         m::S_COLOUR_MAP => {
             // Ignored: the client always asks for true colour.
@@ -791,11 +790,11 @@ async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError
             let n = usize::from(u16::from_be_bytes([head[3], head[4]]));
             let mut skip = vec![0u8; n * 6];
             rd.read_exact(&mut skip).await?;
-            Ok(None)
+            Ok(false)
         }
         m::S_BELL => {
             let _ = cx.events.send(VncEvent::Bell);
-            Ok(None)
+            Ok(false)
         }
         m::S_CUT_TEXT => {
             let mut pad = [0u8; 3];
@@ -803,14 +802,15 @@ async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError
             let len = read_body_len(rd).await?;
             if len > MAX_CUT_TEXT {
                 skip(rd, len as u64).await?;
-                return Ok(None);
+                return Ok(false);
             }
             let mut text = vec![0u8; len];
             rd.read_exact(&mut text).await?;
-            let _ = cx
-                .events
-                .send(VncEvent::ClipboardText(m::from_latin1(&text)));
-            Ok(None)
+            let limit = MAX_CUT_TEXT.min(halo_bounded_queue::MAX_BYTES);
+            if let Some(text) = m::from_latin1_limited(&text, limit) {
+                let _ = cx.events.send(VncEvent::ClipboardText(text));
+            }
+            Ok(false)
         }
         apple::MISC_STATUS if cx.apple.is_some() => {
             rd.read_u8().await?;
@@ -828,11 +828,11 @@ async fn read_message(cx: &mut ReadCtx, ty: u8) -> Result<Option<bool>, VncError
                     .send(apple::fetch(id).to_vec())
                     .map_err(|_| VncError::Lost)?;
             }
-            Ok(None)
+            Ok(false)
         }
         apple::PASTEBOARD if cx.apple.is_some() => {
             read_pasteboard(cx).await?;
-            Ok(None)
+            Ok(false)
         }
         other => Err(VncError::Protocol(format!("message type {other}"))),
     }
@@ -849,7 +849,7 @@ async fn read_pasteboard(cx: &mut ReadCtx) -> Result<(), VncError> {
     // One archive is decoded at a time. Bound compressed bytes, inflated
     // bytes (including the overflow sentinel), and the extracted text together.
     // The blocking job may finish after cancellation, but no next job is staged.
-    if clen as usize > MAX_BODY || !apple::clipboard_work_fits(clen as usize, size as usize) {
+    if !apple::clipboard_work_fits(clen as usize, size as usize) {
         return skip(rd, u64::from(clen)).await;
     }
     let compressed = read_body(rd, clen as usize).await?;
@@ -864,7 +864,7 @@ async fn read_pasteboard(cx: &mut ReadCtx) -> Result<(), VncError> {
     // The echo of Halo's own paste is dropped; anything else is new.
     let sent = lock(&cx.pasteboard).sent.take();
     match text {
-        Some(text) if text.len() <= MAX_CUT_TEXT && sent.as_ref() != Some(&text) => {
+        Some(text) if sent.as_ref() != Some(&text) => {
             cx.events
                 .send(VncEvent::ClipboardText(text))
                 .map_err(|_| VncError::Lost)?;
@@ -1099,10 +1099,10 @@ async fn resize(cx: &mut ReadCtx, w: u32, h: u32) -> Result<Option<(u32, u32)>, 
     if w > MAX_DIMENSION || h > MAX_DIMENSION || !halo_framebuffer::desktop_fits(w, h) {
         return Err(VncError::Protocol("desktop too large".into()));
     }
-    if cx.size == (w, h) || w == 0 || h == 0 {
+    if cx.size == (w, h) {
         // A Mac sends its size at the start, unchanged, and that clears
         // pushed updates' arming as a new size does: arm them again.
-        if cx.pushed && (w, h) == cx.size {
+        if cx.pushed {
             let _ = cx
                 .out
                 .send(m::update_request(false, 0, 0, w as u16, h as u16));

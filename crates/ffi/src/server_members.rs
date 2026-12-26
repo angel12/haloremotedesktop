@@ -72,6 +72,7 @@ use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::HaloCore;
 use crate::server_account::{from_client, ServerAccount};
 use crate::server_history::HistoryItem;
+pub(crate) use crate::server_recovery::to_user as public_of;
 use crate::server_recovery::{fingerprint_of, wire_keys};
 use crate::server_recovery_vault::VaultRecovery;
 use crate::server_trust::{now_secs, Fetched, Pin, PinCheck, PinStore, SetVerified};
@@ -233,13 +234,6 @@ fn fingerprint_info(user: Uuid, keys: &UserPublicKeys) -> FingerprintInfo {
     }
 }
 
-pub(crate) fn public_of(keys: &PublicKeys) -> UserPublicKeys {
-    UserPublicKeys {
-        x25519: keys.x25519,
-        ed25519: keys.ed25519,
-    }
-}
-
 pub(crate) fn trust_of(pin: Option<&Pin>) -> KeyTrust {
     match pin {
         Some(p) if p.changed.is_some() => KeyTrust::KeyChanged,
@@ -328,7 +322,6 @@ pub(crate) enum RotationReason {
 }
 
 /// What to post for a change.
-#[derive(Clone)]
 pub(crate) enum Posting {
     Append(AppendLogRequest),
     Leave(LeaveRequest),
@@ -515,14 +508,11 @@ impl VaultMembers {
     /// Posts; false on `log_conflict`.
     fn post(&self, posting: &Posting) -> Result<bool, HaloError> {
         let vault = self.vault;
-        let sent = self.account.call_raw(|api, access| {
-            let posting = posting.clone();
-            async move {
-                match posting {
-                    Posting::Append(r) => api.append_log(&access, vault, &r).await.map(|_| ()),
-                    Posting::Leave(r) => api.leave(&access, vault, &r).await,
-                    Posting::Escrow(r) => api.put_escrow(&access, vault, &r).await.map(|_| ()),
-                }
+        let sent = self.account.call_raw(|api, access| async move {
+            match posting {
+                Posting::Append(r) => api.append_log(&access, vault, r).await.map(|_| ()),
+                Posting::Leave(r) => api.leave(&access, vault, r).await,
+                Posting::Escrow(r) => api.put_escrow(&access, vault, r).await.map(|_| ()),
             }
         })?;
         match sent {
@@ -820,6 +810,38 @@ impl VaultMembers {
                 via_rules: Vec::new(),
             },
         )
+    }
+
+    // A sharing edit changes only scope. Re-read both scope and role on every retry.
+    pub(crate) fn sharing_step(
+        &self,
+        fresh: &Fresh,
+        user: Uuid,
+        id: Uuid,
+        hold: bool,
+    ) -> Result<Step, HaloError> {
+        let Some(member) = fresh.state.member(user) else {
+            return Ok(Step::Nothing);
+        };
+        let mut ids = match &member.scope {
+            Scope::Selected(ids) => ids.clone(),
+            Scope::None | Scope::All => Vec::new(),
+        };
+        if hold == ids.contains(&id) || matches!(member.scope, Scope::All) {
+            return Ok(Step::Nothing);
+        }
+        if hold {
+            ids.push(id);
+            ids.sort();
+        } else {
+            ids.retain(|c| *c != id);
+        }
+        let scope = if ids.is_empty() {
+            Scope::None
+        } else {
+            Scope::Selected(ids)
+        };
+        self.change_step(fresh, user, member.role, &scope)
     }
 
     fn change_to(&self, user: Uuid, role: Role, scope: &Scope) -> Result<bool, HaloError> {
@@ -1244,18 +1266,11 @@ impl VaultMembers {
     pub fn verify_qr(&self, payload: String) -> Result<bool, HaloError> {
         let (user, scanned) = Fingerprint::parse_qr(payload.trim())
             .ok_or_else(|| HaloError::invalid("That isn't a Halo fingerprint code."))?;
-        let pins = self.account.pins()?;
-        let Some(pin) = pins.get(user)? else {
-            return Ok(false);
-        };
-        let Ok(pinned) = UserPublicKeys::from_slices(pin.x25519.as_bytes(), pin.ed25519.as_bytes())
-        else {
-            return Ok(false);
-        };
-        if fingerprint(&pinned) != scanned {
-            return Ok(false);
-        }
-        Ok(pins.set_verified(user, true)? == SetVerified::Done)
+        Ok(self
+            .account
+            .pins()?
+            .set_verified_if(user, true, Some(&scanned))?
+            == SetVerified::Done)
     }
 
     /// Whether the vault is recoverable by the server's Recovery admins, as
@@ -1415,39 +1430,11 @@ impl VaultMembers {
                 "{stranger} isn't a member of this vault."
             )));
         }
-        let limited: Vec<(Uuid, Role)> = fresh
-            .state
-            .members
-            .iter()
-            .filter(|(_, m)| !matches!(m.scope, Scope::All))
-            .map(|(u, m)| (*u, m.role))
-            .collect();
-        for (user, role) in limited {
-            let hold = wanted.contains(&user);
-            self.mutate(|fresh| {
-                let Some(member) = fresh.state.member(user) else {
-                    return Ok(Step::Nothing);
-                };
-                let mut ids = match &member.scope {
-                    Scope::Selected(ids) => ids.clone(),
-                    Scope::None | Scope::All => Vec::new(),
-                };
-                if hold == ids.contains(&id) || matches!(member.scope, Scope::All) {
-                    return Ok(Step::Nothing);
-                }
-                if hold {
-                    ids.push(id);
-                    ids.sort();
-                } else {
-                    ids.retain(|c| *c != id);
-                }
-                let scope = if ids.is_empty() {
-                    Scope::None
-                } else {
-                    Scope::Selected(ids)
-                };
-                self.change_step(fresh, user, role, &scope)
-            })?;
+        for (&user, member) in &fresh.state.members {
+            if !matches!(member.scope, Scope::All) {
+                let hold = wanted.contains(&user);
+                self.mutate(|fresh| self.sharing_step(fresh, user, id, hold))?;
+            }
         }
         Ok(())
     }

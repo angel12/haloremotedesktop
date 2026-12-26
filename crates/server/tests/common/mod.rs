@@ -2,6 +2,9 @@
 #![allow(dead_code)]
 
 pub mod browser;
+pub mod directory;
+pub mod ldap;
+pub mod recovery;
 pub mod shared;
 
 use halo_core_vault::UserKeyPair;
@@ -145,4 +148,27 @@ pub async fn create_vault_response_at(api: &str, session: &SignInResponse, id: U
         .send()
         .await
         .unwrap()
+}
+
+/// Create a real pause so the admin form carries a current approval token.
+pub async fn pause_directory_sync(server: &TestServer) {
+    use halo_server::directory_sync::{run_once, RunResult};
+    use halo_server::store::{create_directory_user, SyncOutcome};
+    let now = server.state.now();
+    server
+        .state
+        .db()
+        .run(move |conn| {
+            for name in ["missing1", "missing2", "missing3"] {
+                let id = Uuid::new_v4().simple().to_string();
+                create_directory_user(conn, name, &id, "cn=missing", now)?;
+            }
+            Ok::<_, halo_server::StoreError>(())
+        })
+        .await
+        .unwrap();
+    let RunResult::Finished(status) = run_once(&server.state, false).await.unwrap() else {
+        panic!("expected a completed sync");
+    };
+    assert_eq!(status.outcome, SyncOutcome::Paused);
 }

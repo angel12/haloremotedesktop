@@ -10,32 +10,12 @@ final class SharedVaultFlowTests: XCTestCase {
     #if os(iOS)
     private static let beaPassphrase = "halo-test-passphrase"
 
-    /// Settings ▸ Members… (a section header's context menu isn't reachable on iPhone).
-    @MainActor
-    private func openMembers(in app: XCUIApplication) {
-        app.buttons["settingsButton"].tap()
-        let members = app.buttons["settingsMembers"]
-        members.scrollIntoView(in: app)
-        XCTAssertTrue(members.waitForExistence(timeout: 10), app.debugDescription)
-        members.tap()
-        XCTAssertTrue(app.element("membersList").waitForExistence(timeout: 30), app.debugDescription)
-    }
-
-    /// Closes the Members sheet and Settings.
-    @MainActor
-    private func closeMembers(in app: XCUIApplication) {
-        app.buttons["membersDone"].tap()
-        let done = app.buttons["settingsDone"]
-        XCTAssertTrue(done.waitForExistence(timeout: 5))
-        done.tap()
-    }
-
     /// A computer at 127.0.0.1 whose SSH connection uses port 2222 (`test-sshd`).
     @MainActor
     private func addSshComputer(_ name: String, in app: XCUIApplication) {
         app.addComputer(name, address: "127.0.0.1")
         let row = app.buttons["node-\(name)"]
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(row.waitForExistence(timeout: 30))
         guard TestServer.isRunning else { return }
         row.swipeLeft()
         app.buttons["edit-\(name)"].tap()
@@ -43,16 +23,16 @@ final class SharedVaultFlowTests: XCTestCase {
         sshLink.scrollIntoView(in: app)
         sshLink.tap()
         let port = app.textFields["input-port"]
-        XCTAssertTrue(port.waitForExistence(timeout: 5))
+        XCTAssertTrue(port.waitForExistence(timeout: 30))
         port.tap()
         port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "2222")
         let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
         other?.tap()
         other?.typeText("\n")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 30))
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(row.waitForExistence(timeout: 30))
     }
 
     @MainActor
@@ -69,12 +49,7 @@ final class SharedVaultFlowTests: XCTestCase {
         ada.buttons["signInToServer"].tap()
         ada.signInToHaloServer()
         ada.setUpOrUnlockKeyPair()
-        let name = ada.textFields["newServerVaultName"]
-        XCTAssertTrue(name.waitForExistence(timeout: 20), ada.debugDescription)
-        name.tap(); name.typeText(vaultName)
-        ada.buttons["createServerVault"].tap()
-        let adaHeader = ada.element("vaultHeader-\(vaultName)")
-        XCTAssertTrue(adaHeader.waitForExistence(timeout: 20), ada.debugDescription)
+        let adaHeader = ada.createServerVault(vaultName, headerTimeout: 20)
         addSshComputer(computer, in: ada)
         XCTAssertTrue(adaHeader.waitForLabel(containing: "Synced", timeout: 30), adaHeader.label)
 
@@ -91,7 +66,7 @@ final class SharedVaultFlowTests: XCTestCase {
         XCTAssertTrue(result.waitForExistence(timeout: 20), ada.debugDescription)
         result.tap()
         // Role Viewer and scope No credentials are the defaults.
-        XCTAssertTrue(ada.element("memberRole").waitForExistence(timeout: 5))
+        XCTAssertTrue(ada.element("memberRole").waitForExistence(timeout: 30))
         XCTAssertTrue(ada.element("memberScope").exists)
         ada.buttons["memberAddConfirm"].tap()
         XCTAssertTrue(ada.element("member-bea").waitForExistence(timeout: 60), ada.debugDescription)
@@ -118,7 +93,7 @@ final class SharedVaultFlowTests: XCTestCase {
         XCTAssertTrue(beaHeader.waitForLabel(containing: "View only", timeout: 30), beaHeader.label)
         bea.element("addMenu").tap()
         let newComputer = bea.element("newComputer")
-        XCTAssertTrue(newComputer.waitForExistence(timeout: 5))
+        XCTAssertTrue(newComputer.waitForExistence(timeout: 30))
         XCTAssertFalse(newComputer.isEnabled, "a Viewer can't add computers")
         XCTAssertFalse(bea.element("newFolder").isEnabled)
         bea.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.9)).tap()
@@ -144,7 +119,7 @@ final class SharedVaultFlowTests: XCTestCase {
             waitUntilConnected(computer, in: bea)
             bea.buttons["backToTree"].tap()
             // It is kept once the connection worked: listed under My saved sign-ins.
-            XCTAssertTrue(bea.buttons["sessionsPill"].waitForExistence(timeout: 5))
+            XCTAssertTrue(bea.buttons["sessionsPill"].waitForExistence(timeout: 30))
             openMembers(in: bea)
             let saved = bea.buttons["deleteSavedSignIn-\(computer)"]
             saved.scrollIntoView(in: bea)
@@ -165,10 +140,10 @@ final class SharedVaultFlowTests: XCTestCase {
         XCTAssertTrue(ada2.element("member-bea").waitForExistence(timeout: 30), ada2.debugDescription)
         ada2.element("memberActions-bea").tap()
         let remove = ada2.element("memberRemove-bea")
-        XCTAssertTrue(remove.waitForExistence(timeout: 5), ada2.debugDescription)
+        XCTAssertTrue(remove.waitForExistence(timeout: 30), ada2.debugDescription)
         remove.tap()
         let confirm = ada2.buttons["memberRemoveConfirm"].firstMatch
-        XCTAssertTrue(confirm.waitForExistence(timeout: 5), ada2.debugDescription)
+        XCTAssertTrue(confirm.waitForExistence(timeout: 30), ada2.debugDescription)
         confirm.tap()
         XCTAssertTrue(ada2.element("member-bea").waitForNonExistence(timeout: 60), ada2.debugDescription)
         closeMembers(in: ada2)

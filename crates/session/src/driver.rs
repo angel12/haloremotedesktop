@@ -6,6 +6,7 @@ use crate::events::{
 };
 use crate::prompts::Prompts;
 use crate::queue::EventQueue;
+use crate::ssh::EnvError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectError {
@@ -45,6 +46,23 @@ impl ConnectError {
             },
             ConnectError::Internal(what) => CloseReason::Internal(what),
         }
+    }
+}
+
+/// Prefer the latest target, keeping the last successful resolution for
+/// reconnects when the environment is unavailable.
+pub(crate) fn resolved_target<T: Clone>(
+    fresh: Result<T, EnvError>,
+    cached: &mut Option<T>,
+) -> Result<T, ConnectError> {
+    match fresh {
+        Ok(target) => {
+            *cached = Some(target.clone());
+            Ok(target)
+        }
+        Err(e) => cached
+            .clone()
+            .ok_or_else(|| ConnectError::Internal(e.to_string())),
     }
 }
 
@@ -113,6 +131,13 @@ pub trait Writer: Send + 'static {
 
     /// Graphical sessions: the local clipboard, sent to the remote.
     fn send_clipboard(&mut self, _text: String) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    fn send_rich_clipboard(
+        &mut self,
+        _parts: Vec<halo_proto_rdp::clipboard::ClipboardPart>,
+    ) -> impl Future<Output = ()> + Send {
         async {}
     }
 

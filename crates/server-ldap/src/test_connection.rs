@@ -1,11 +1,10 @@
 //! "Test connection" for the admin page (spec §6.3): runs the sign-in path's
 //! steps against settings that are not saved, and reports each one.
 //!
-//! The server certificate comes from the one TLS handshake the test makes: the
-//! client config wraps the normal WebPki verifier in one that records the
-//! end-entity certificate once the real verifier has accepted the chain, so
-//! verification is exactly as strict as in `Directory`. It works for LDAPS and
-//! StartTLS alike; plain LDAP has no certificate.
+//! The report captures the initial connection's certificate after the normal
+//! WebPki verifier accepts the chain (LDAPS or StartTLS). Plain LDAP has no
+//! certificate. The test closes that connection after the service bind, then
+//! opens a separate pooled connection for searches.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -32,7 +31,7 @@ pub struct TestStep {
 pub struct TestReport {
     /// "Connect and TLS", "Service bind", "User base readable", "Test user", "Group search".
     pub steps: Vec<TestStep>,
-    /// From the TLS handshake (LDAPS or after StartTLS).
+    /// From the initial connection's TLS handshake (LDAPS or after StartTLS).
     pub certificate: Option<CertSummary>,
     pub test_user: Option<TestUserResult>,
 }

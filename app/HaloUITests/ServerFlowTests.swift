@@ -19,14 +19,9 @@ final class ServerFlowTests: XCTestCase {
         a.buttons["signInToServer"].tap()
         a.signInToHaloServer()
         a.setUpOrUnlockKeyPair()
-        let name = a.textFields["newServerVaultName"]
-        XCTAssertTrue(name.waitForExistence(timeout: 20), a.debugDescription)
-        name.tap(); name.typeText(vaultName)
-        a.buttons["createServerVault"].tap()
-        let header = a.element("vaultHeader-\(vaultName)")
-        XCTAssertTrue(header.waitForExistence(timeout: 20), a.debugDescription)
+        let header = a.createServerVault(vaultName, headerTimeout: 20)
         a.addComputer("srv-a\(tag)", address: "192.0.2.10")
-        XCTAssertTrue(a.buttons["node-srv-a\(tag)"].waitForExistence(timeout: 5))
+        XCTAssertTrue(a.buttons["node-srv-a\(tag)"].waitForExistence(timeout: 30))
         XCTAssertTrue(header.waitForLabel(containing: "Synced", timeout: 30), header.label)
 
         // Sign out of this device: the vault locks (Halo's only vault, so the lock screen),
@@ -36,14 +31,14 @@ final class ServerFlowTests: XCTestCase {
         a.buttons["settingsButton"].tap()
         let account = a.buttons["serverAccount-127.0.0.1"]
         account.scrollIntoView(in: a)
-        XCTAssertTrue(account.waitForExistence(timeout: 5), a.debugDescription)
+        XCTAssertTrue(account.waitForExistence(timeout: 30), a.debugDescription)
         account.tap()
         let signOut = a.buttons["serverSignOut"]
-        XCTAssertTrue(a.buttons["renameDevice"].waitForExistence(timeout: 5), a.debugDescription)
+        XCTAssertTrue(a.buttons["renameDevice"].waitForExistence(timeout: 30), a.debugDescription)
         signOut.scrollIntoView(in: a)
         signOut.tap()
         let confirm = a.buttons["confirmServerSignOut"].firstMatch
-        XCTAssertTrue(confirm.waitForExistence(timeout: 5), a.debugDescription)
+        XCTAssertTrue(confirm.waitForExistence(timeout: 30), a.debugDescription)
         confirm.tap()
         let again = a.buttons["lockSignInAgain-127.0.0.1"]
         XCTAssertTrue(again.waitForExistence(timeout: 20), a.debugDescription)
@@ -104,23 +99,23 @@ extension XCUIApplication {
                             codeFor codeUser: String? = nil,
                             enrolling: Bool = false) {
         let url = textFields["serverURL"]
-        XCTAssertTrue(url.waitForExistence(timeout: 10), debugDescription)
+        XCTAssertTrue(url.waitForExistence(timeout: 30), debugDescription)
         if (url.value as? String) != TestServer.haloServerURL {
-            url.tap(); url.typeText(TestServer.haloServerURL)
+            url.focus(); url.typeText(TestServer.haloServerURL)
         }
-        XCTAssertTrue(element("serverPlainHttpWarning").waitForExistence(timeout: 5), "http:// on 127.0.0.1 warns")
+        XCTAssertTrue(element("serverPlainHttpWarning").waitForExistence(timeout: 30), "http:// on 127.0.0.1 warns")
         let user = textFields["serverUsername"]
         if (user.value as? String) != name {
-            user.tap(); user.typeText(name)
+            user.focus(); user.typeText(name)
         }
         let password = secureTextFields["serverPassword"]
-        password.tap(); password.typeText(plain)
+        password.focus(); password.typeText(plain)
         // The first round has no code field; the server asks for one.
         buttons["serverSignIn"].tap()
         if enrolling { return }
         let code = textFields["server.signin.code"]
-        XCTAssertTrue(code.waitForExistence(timeout: 10), debugDescription)
-        code.tap()
+        XCTAssertTrue(code.waitForExistence(timeout: 30), debugDescription)
+        code.focus()
         code.typeText(codeUser.map { TestServer.haloServerCode(for: $0) } ?? TestServer.haloServerCode())
         buttons["serverSignIn"].tap()
     }
@@ -133,27 +128,39 @@ extension XCUIApplication {
         let deadline = Date().addingTimeInterval(30)
         while !setup.exists && !unlock.exists && Date() < deadline { _ = setup.waitForExistence(timeout: 1) }
         if setup.exists {
-            setup.tap(); setup.typeText(passphrase)
+            setup.focus(); setup.typeText(passphrase)
             let confirm = secureTextFields["confirmPassphrase"]
-            confirm.tap(); confirm.typeText(passphrase)
+            confirm.focus(); confirm.typeText(passphrase)
             buttons["create"].tap()
             let code = staticTexts["recoveryCode"]
             if code.waitForExistence(timeout: 30) {
                 let typed = textFields["lastGroup"]
-                typed.tap(); typed.typeText(String(code.text.split(separator: "-").last ?? ""))
+                typed.focus(); typed.typeText(String(code.text.split(separator: "-").last ?? ""))
                 buttons["continue"].tap()
                 return
             }
             // Another device finished first: the passphrase screen follows.
         }
-        XCTAssertTrue(unlock.waitForExistence(timeout: 10), debugDescription)
-        unlock.tap(); unlock.typeText(passphrase)
+        XCTAssertTrue(unlock.waitForExistence(timeout: 30), debugDescription)
+        unlock.focus(); unlock.typeText(passphrase)
         buttons["serverUnlock"].tap()
         XCTAssertTrue(unlock.waitForNonExistence(timeout: 30), debugDescription)
     }
 }
 
 extension XCUIElement {
+    /// Taps a field until it has the keyboard. A slow simulator can drop a tap while a
+    /// sheet is still settling, and typing without focus fails the test.
+    func focus(file: StaticString = #filePath, line: UInt = #line) {
+        let focused = NSPredicate(format: "hasKeyboardFocus == true")
+        for _ in 0..<3 {
+            tap()
+            let wait = XCTNSPredicateExpectation(predicate: focused, object: self)
+            if XCTWaiter.wait(for: [wait], timeout: 10) == .completed { return }
+        }
+        XCTFail("\(self) never got the keyboard", file: file, line: line)
+    }
+
     /// Waits until the element's label contains `text` (a status in a combined header).
     func waitForLabel(containing text: String, timeout: TimeInterval) -> Bool {
         let predicate = NSPredicate(format: "label CONTAINS %@", text)

@@ -4,9 +4,9 @@
 
 mod common;
 
-use common::expect_error;
+use common::expect_error as error_of;
 use common::shared::{ck_commits, grant_keys, next_event, open_stream, Account};
-use common::{client, sign_entry};
+use common::sign_entry;
 use halo_server::admin;
 use halo_server::store::ServerSettings;
 use halo_server::testing::TestServer;
@@ -201,15 +201,8 @@ impl World {
     }
 
     async fn abandon(&self, who: &Account, rotation: Uuid) -> Response {
-        client()
-            .delete(
-                self.server
-                    .api(&format!("/vaults/{}/rotations/{rotation}", self.vault)),
-            )
-            .bearer_auth(&who.session.access)
-            .send()
+        who.delete(&format!("/vaults/{}/rotations/{rotation}", self.vault))
             .await
-            .unwrap()
     }
 
     /// Entries for `pre` (each signed by `who`) followed by the rotate,
@@ -337,10 +330,6 @@ impl World {
     }
 }
 
-async fn error_of(resp: Response, status: u16, code: ErrorCode) -> ApiError {
-    expect_error(resp, status, code).await
-}
-
 // ---- The happy path
 
 #[tokio::test]
@@ -395,6 +384,7 @@ async fn a_rotation_removing_a_member_swaps_records_grants_and_keys() {
         assert!(after.seq > old.iter().map(|r| r.seq).max().unwrap());
     }
     let mut seqs: Vec<u64> = new.iter().map(|r| r.seq).collect();
+    seqs.sort_unstable();
     seqs.dedup();
     assert_eq!(seqs.len(), new.len());
 
@@ -868,7 +858,7 @@ async fn staging_obeys_the_push_limits() {
             (0..200).map(|i| rec(format!("r{i}"), "host", 1)).collect(),
         )
         .await;
-    assert!(pushed.iter().all(ok), "{pushed:?}");
+    assert_eq!(pushed.len(), 200);
     let exactly = pushed
         .iter()
         .map(|result| match result {
@@ -969,24 +959,14 @@ async fn a_rotation_may_not_stage_more_than_its_cap() {
         live.iter().find(|r| r.id == "host-b").unwrap(),
     );
     // Fill the staging to the cap with one big copy of host-a.
-    w.server
-        .state
-        .db()
-        .run(move |conn| -> Result<(), halo_server::StoreError> {
-            conn.execute(
-                "INSERT INTO staged_records
-                 (rotation_id, id, rtype, schema, envelope, staged_from_seq)
-                 VALUES (?1, 'host-a', 'host', 1, zeroblob(?2), 0)",
-                rusqlite::params![rotation, cap as i64],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let mut large = World::staged(a);
+    large.envelope = Blob(vec![7; cap as usize]);
+    let resp = w.stage_records(&w.ada, rotation, vec![large]).await;
+    assert_eq!(resp.status(), 204);
     // One more byte is too much.
-    let resp = w
-        .stage_records(&w.ada, rotation, vec![World::staged(b)])
-        .await;
+    let mut extra = World::staged(b);
+    extra.envelope = Blob(vec![7]);
+    let resp = w.stage_records(&w.ada, rotation, vec![extra]).await;
     error_of(resp, 413, ErrorCode::PayloadTooLarge).await;
     let count = w
         .server
@@ -1196,12 +1176,11 @@ async fn the_entries_must_be_removes_and_changes_then_one_matching_rotate() {
     let log_len = w.ada.log(w.vault).await.len();
     let records = w.live().await;
     let dee = Account::new(&w.server, "dee").await;
-    let (_, state) = w.build(&w.ada, Vec::new()).await;
+    let (good, state) = w.build(&w.ada, Vec::new()).await;
     let grants = w.grants(&state);
 
     // No entries, the rotate to a wrong key, a rotate that skips a key, and
     // entries not ending in the rotate.
-    let (good, _) = w.build(&w.ada, Vec::new()).await;
     let (wrong_key, _) = w
         .build_rotate(&w.ada, Vec::new(), |body| {
             if let EntryBody::Rotate { key_id, .. } = body {
@@ -1227,11 +1206,7 @@ async fn the_entries_must_be_removes_and_changes_then_one_matching_rotate() {
         via_rules.push(Uuid::new_v4());
     }
     let (with_via_rules, _) = w.build(&w.ada, vec![via]).await;
-    let (twice, _) = {
-        let (mut first, _) = w.build(&w.ada, Vec::new()).await;
-        first.extend(good.clone());
-        (first, ())
-    };
+    let twice = [good.as_slice(), good.as_slice()].concat();
     let remove_last = {
         let mut entries = w
             .build(&w.ada, vec![EntryBody::Remove { user: w.cy.id() }])
@@ -1258,7 +1233,7 @@ async fn the_entries_must_be_removes_and_changes_then_one_matching_rotate() {
         }
         w.assert_unchanged(rotation, log_len, &records).await;
     }
-    w.commit(rotation, good, grants).await;
+    w.commit_ok(rotation, good, &state).await;
 }
 
 #[tokio::test]

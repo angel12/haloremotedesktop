@@ -153,7 +153,6 @@ mod tests {
         joined.extend_from_slice(&e[..]);
         let expected = UserKeyPair::from_private_bytes(&joined).unwrap();
         assert_eq!(seed.key_pair().public(), expected.public());
-        assert_eq!(seed.key_pair().public(), seed.key_pair().public());
     }
 
     #[test]

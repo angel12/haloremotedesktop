@@ -4,6 +4,7 @@
 mod common;
 
 use common::client;
+use common::recovery::assert_chain;
 use common::shared::{grant_keys, Account};
 use common::sign_entry;
 use halo_ldap_testserver::{
@@ -58,19 +59,6 @@ fn details(row: &AuditRow) -> Value {
     serde_json::from_str(&row.details).unwrap()
 }
 
-async fn assert_intact(server: &TestServer) {
-    let verdict = server
-        .state
-        .db()
-        .run(|conn| audit_store::verify(conn))
-        .await
-        .unwrap();
-    assert!(
-        matches!(verdict, Verification::Intact { .. }),
-        "{verdict:?}"
-    );
-}
-
 /// The row was written by `who` over the API: their id, name and device, from
 /// 127.0.0.1.
 fn assert_user_actor(row: &AuditRow, who: &Account) {
@@ -98,17 +86,12 @@ async fn creating_and_deleting_a_vault_are_audited() {
     // The genesis is covered by vault.created.
     assert!(named(&server, "member.added").await.is_empty());
 
-    let resp = client()
-        .delete(server.api(&format!("/vaults/{vault}")))
-        .bearer_auth(&ada.session.access)
-        .send()
-        .await
-        .unwrap();
+    let resp = ada.delete(&format!("/vaults/{vault}")).await;
     assert_eq!(resp.status(), 204);
     let deleted = one(&server, "vault.deleted").await;
     assert_user_actor(&deleted, &ada);
     assert_eq!(deleted.vault_id, Some(vault));
-    assert_intact(&server).await;
+    assert_chain(&server).await;
 }
 
 #[tokio::test]
@@ -179,7 +162,7 @@ async fn log_entries_write_one_event_each() {
     assert_eq!(details(&removed), json!({"seq": 5}));
 
     assert_eq!(named(&server, "member.added").await.len(), 2);
-    assert_intact(&server).await;
+    assert_chain(&server).await;
 }
 
 #[tokio::test]
@@ -220,7 +203,7 @@ async fn rule_entries_are_audited() {
     assert_user_actor(&removed, &ada);
     assert_eq!(removed.target_id, Some(Uuid::from_u128(7)));
     assert_eq!(details(&removed), json!({"seq": 2}));
-    assert_intact(&server).await;
+    assert_chain(&server).await;
 }
 
 // ---- Rotations
@@ -306,12 +289,9 @@ async fn rotations_are_audited_when_started_committed_and_abandoned() {
     // Start key 3 and abandon it explicitly.
     let state = ada.state(vault).await;
     let second = start_rotation(&ada, vault, 3, state.head_seq).await;
-    let resp = client()
-        .delete(server.api(&format!("/vaults/{vault}/rotations/{second}")))
-        .bearer_auth(&ada.session.access)
-        .send()
-        .await
-        .unwrap();
+    let resp = ada
+        .delete(&format!("/vaults/{vault}/rotations/{second}"))
+        .await;
     assert_eq!(resp.status(), 204);
     let abandoned = one(&server, "rotation.abandoned").await;
     assert_user_actor(&abandoned, &ada);
@@ -337,7 +317,7 @@ async fn rotations_are_audited_when_started_committed_and_abandoned() {
         json!({"key_id": 3, "reason": "idle", "rotation_id": third.to_string()})
     );
     assert_eq!(named(&server, "rotation.started").await.len(), 4);
-    assert_intact(&server).await;
+    assert_chain(&server).await;
 }
 
 // ---- The directory
@@ -451,7 +431,7 @@ async fn a_sync_audits_each_user_change_once_and_the_run_once() {
         })
     );
     assert!(named(&d.server, "ldap.sync_paused").await.is_empty());
-    assert_intact(&d.server).await;
+    assert_chain(&d.server).await;
 }
 
 #[tokio::test]
@@ -474,7 +454,7 @@ async fn a_paused_sync_is_audited_as_paused() {
     assert!(named(&d.server, "user.gone_from_directory")
         .await
         .is_empty());
-    assert_intact(&d.server).await;
+    assert_chain(&d.server).await;
 }
 
 #[tokio::test]
@@ -496,7 +476,7 @@ async fn directory_admin_changes_are_audited() {
     let lost = one(&d.server, "user.admin_lost_directory").await;
     assert_eq!(lost.actor_kind, "directory");
     assert_eq!(lost.target_name.as_deref(), Some("dana"));
-    assert_intact(&d.server).await;
+    assert_chain(&d.server).await;
 }
 
 #[tokio::test]
@@ -562,7 +542,7 @@ async fn pending_grants_are_audited_when_created_and_fulfilled() {
         .collect();
     assert_eq!(added.len(), 1);
     assert_eq!(details(&added[0])["via_rules"], 1);
-    assert_intact(&d.server).await;
+    assert_chain(&d.server).await;
 }
 
 // ---- Backups and restore
@@ -581,7 +561,7 @@ async fn the_nightly_backup_is_audited() {
         details["bytes"].as_u64(),
         Some(std::fs::metadata(path).unwrap().len())
     );
-    assert_intact(&server).await;
+    assert_chain(&server).await;
 }
 
 #[tokio::test]

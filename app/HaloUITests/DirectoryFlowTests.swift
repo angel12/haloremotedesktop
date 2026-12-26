@@ -12,35 +12,13 @@ final class DirectoryFlowTests: XCTestCase {
     #if os(iOS)
     private static let danaPassword = "directory-pass"
 
-    @MainActor
-    private func openMembers(in app: XCUIApplication) {
-        app.buttons["settingsButton"].tap()
-        let members = app.buttons["settingsMembers"]
-        members.scrollIntoView(in: app)
-        XCTAssertTrue(members.waitForExistence(timeout: 10), app.debugDescription)
-        members.tap()
-        XCTAssertTrue(app.element("membersList").waitForExistence(timeout: 30), app.debugDescription)
-    }
-
-    @MainActor
-    private func closeMembers(in app: XCUIApplication) {
-        app.buttons["membersDone"].tap()
-        let done = app.buttons["settingsDone"]
-        XCTAssertTrue(done.waitForExistence(timeout: 5))
-        done.tap()
-    }
-
     /// Sign In Again from the lock screen as `user`, then unlock the key pair.
     @MainActor
-    private func signInAgain(_ app: XCUIApplication, as user: String, password: String? = nil, directory: Bool = false) {
+    private func signInAgain(_ app: XCUIApplication, as user: String) {
         let again = app.buttons["lockSignInAgain-127.0.0.1"]
         XCTAssertTrue(again.waitForExistence(timeout: 30), app.debugDescription)
         again.tap()
-        if directory {
-            app.signInToHaloServer(user: user, password: password ?? TestServer.haloServerPassword, codeFor: user)
-        } else {
-            app.signInToHaloServer(user: user)
-        }
+        app.signInToHaloServer(user: user)
         app.setUpOrUnlockKeyPair()
     }
 
@@ -59,12 +37,7 @@ final class DirectoryFlowTests: XCTestCase {
         ada.buttons["signInToServer"].tap()
         ada.signInToHaloServer()
         ada.setUpOrUnlockKeyPair()
-        let name = ada.textFields["newServerVaultName"]
-        XCTAssertTrue(name.waitForExistence(timeout: 30), ada.debugDescription)
-        name.tap(); name.typeText(vaultName)
-        ada.buttons["createServerVault"].tap()
-        let adaHeader = ada.element("vaultHeader-\(vaultName)")
-        XCTAssertTrue(adaHeader.waitForExistence(timeout: 30), ada.debugDescription)
+        let adaHeader = ada.createServerVault(vaultName, fieldTimeout: 30)
         ada.addComputer(computer, address: "192.0.2.20")
         XCTAssertTrue(ada.buttons["node-\(computer)"].waitForExistence(timeout: 10), ada.debugDescription)
         XCTAssertTrue(adaHeader.waitForLabel(containing: "Synced", timeout: 60), adaHeader.label)
@@ -168,7 +141,7 @@ final class DirectoryFlowTests: XCTestCase {
         XCTAssertFalse(dana2.element("changeServerPassword").exists, "a directory account has no Change Password")
         dana2.buttons["BackButton"].firstMatch.tap()
         let settingsDone = dana2.buttons["settingsDone"]
-        XCTAssertTrue(settingsDone.waitForExistence(timeout: 5), dana2.debugDescription)
+        XCTAssertTrue(settingsDone.waitForExistence(timeout: 30), dana2.debugDescription)
         settingsDone.tap()
         XCTAssertTrue(dana2.buttons["node-\(computer)"].exists, "the vault's list has settled")
         dana2.buttons["credentialsButton"].tap()

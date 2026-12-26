@@ -94,12 +94,13 @@ ldaps://dc2.example.com</textarea>
 <h2>Sync</h2>
 
 <p>Last sync: <strong class="step-failed">Paused</strong>, 2023-11-15 03:00 UTC.</p>
-<p class="muted">Checked 120, disabled 2, re-enabled 1, gone 3, pending 0, removed 0.</p>
-<div class="error" role="alert">Paused: 40 users are gone from the directory and 5 would be newly disabled.</div>
+<p class="muted">Checked 120, disabled 5, re-enabled 0, gone 40, pending 0, removed 0.</p>
+<div class="error" role="alert">45 users would be removed from Halo (40 gone from the directory, 5 disabled or outside the required group).</div>
 
-<p>The sync is paused: applying it would mark users gone. Nothing was changed.</p>
-<form method="post" action="/admin/ldap/sync/apply" data-confirm="Apply the paused sync and mark these users gone?">
+<p>The sync is paused. Nothing was changed.</p>
+<form method="post" action="/admin/ldap/sync/apply" data-confirm="Apply the paused sync? Gone from the directory: 40. Disabled or outside the required group: 5.">
 <input type="hidden" name="csrf" value="csrf-token-for-snapshots">
+<input type="hidden" name="pause" value="00000000-0000-0000-0000-000000000000">
 <button class="danger" type="submit">Apply anyway</button>
 </form>
 <form method="post" action="/admin/ldap/sync/keep">

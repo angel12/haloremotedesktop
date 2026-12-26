@@ -123,7 +123,7 @@ struct Queue {
     samples: VecDeque<f32>,
     rate: u32,
     channels: usize,
-    /// Position between the first two queued frames (0..1).
+    /// Next source position, relative to the first queued frame.
     position: f64,
     playing: bool,
 }
@@ -184,6 +184,12 @@ impl Queue {
         }
         let step = f64::from(self.rate) / f64::from(rate);
         for frame in out.chunks_exact_mut(channels) {
+            // Consume whole steps before interpolation, including any that
+            // crossed a callback boundary while the input ran dry.
+            while self.position >= 1.0 && self.frames() > 0 {
+                self.samples.drain(..self.channels);
+                self.position -= 1.0;
+            }
             if self.frames() < 2 {
                 // Ran dry: wait for a fresh prebuffer.
                 self.playing = false;
@@ -195,10 +201,6 @@ impl Queue {
                 *o = a + (b - a) * t;
             }
             self.position += step;
-            while self.position >= 1.0 && self.frames() >= 2 {
-                self.samples.drain(..self.channels);
-                self.position -= 1.0;
-            }
         }
     }
 }
@@ -250,6 +252,22 @@ mod tests {
         let expected = [0.0, 50.0, 100.0, 150.0].map(|v: f32| v / 32768.0);
         for (o, e) in out.iter().zip(expected) {
             assert!((o - e).abs() < 1e-6, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn downsampling_skips_pending_frames_after_refill() {
+        // The first output consumes three source frames, but only two
+        // have arrived. Starvation can occur inside or between callbacks.
+        for len in [1, 2] {
+            let mut q = Queue::default();
+            q.push(&chunk(30, 1, &[8192, 0]));
+            let mut out = [0.0; 2];
+            q.fill(&mut out[..len], 1, 10);
+            assert_eq!(out, [0.25, 0.0]);
+            q.push(&chunk(30, 1, &[-16384, 16384, 0]));
+            q.fill(&mut out[..1], 1, 10);
+            assert_eq!(out[0], 0.5);
         }
     }
 

@@ -178,12 +178,25 @@ fn normalize_public_url(url: &str) -> Result<String, ConfigError> {
         .ok_or_else(|| {
             ConfigError::Invalid("public_url must start with https:// or http://".into())
         })?;
-    if rest.is_empty() || rest.contains(char::is_whitespace) {
-        return Err(ConfigError::Invalid(format!(
-            "public_url {url:?} has no host"
-        )));
+    let invalid = || {
+        ConfigError::Invalid(
+            "public_url needs a host and must not contain credentials, a query or a fragment"
+                .into(),
+        )
+    };
+    let base = url::Url::parse(url).map_err(|_| invalid())?;
+    if rest.starts_with('/')
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || rest.contains('\\')
+        || rest.contains(char::is_whitespace)
+        || !base.has_host()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return Err(invalid());
     }
-    Ok(url.to_string())
+    Ok(base.as_str().trim_end_matches('/').to_owned())
 }
 
 fn parse_net(text: &str) -> Result<IpNet, ConfigError> {
@@ -245,10 +258,29 @@ mod tests {
     }
 
     #[test]
+    fn public_url_preserves_a_path_prefix_for_both_links() {
+        let base = normalize_public_url(" https://halo.example:8443/team/// ").unwrap();
+        assert_eq!(
+            crate::admin::invite_url(&base, "abc"),
+            "https://halo.example:8443/team/invite/abc"
+        );
+        assert_eq!(
+            crate::admin::setup_url(&base, "abc"),
+            "https://halo.example:8443/team/admin/setup?token=abc"
+        );
+    }
+
+    #[test]
     fn bad_values_are_refused() {
         for bad in [
             "public_url = \"halo.example.com\"",
             "public_url = \"https://\"",
+            r#"public_url = "https://halo.example/path?x=1""#,
+            r#"public_url = "https://halo.example/#""#,
+            r#"public_url = "https://halo.example/?""#,
+            r#"public_url = "https:///path""#,
+            r#"public_url = "https://halo.example:bad""#,
+            r#"public_url = "https://user:password@halo.example""#,
             "listen = \"nowhere\"",
             "trusted_proxies = [\"10.0.0.0/33\"]",
             "backup_hour = 24",

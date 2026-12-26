@@ -2,14 +2,14 @@
 
 mod common;
 
+use common::shared::{next_event, open_stream};
 use common::{client, create_vault_response, expect_error, sign_in};
 use halo_server::admin::{self, AdminError, SetupTarget, VaultDisposition};
 use halo_server::store::ServerSettings;
-use halo_server::testing::{TestServer, TestUser};
+use halo_server::testing::{wrong_totp, TestServer, TestUser};
 use halo_server::StoreError;
 use halo_server_api::{ErrorCode, SignInResponse, SignOutReason, StreamEvent};
 use halo_server_auth::{totp_at, TotpSecret, INVITE_TTL_SECS};
-use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 const URL: &str = "public_url = \"https://halo.example.com\"";
@@ -30,6 +30,67 @@ async fn new_vault(server: &TestServer, session: &SignInResponse) -> Uuid {
     let resp = create_vault_response(server, session, id).await;
     assert_eq!(resp.status(), 201);
     id
+}
+
+#[tokio::test]
+async fn directory_users_cannot_receive_or_redeem_local_credential_links() {
+    let server = TestServer::start_with_config(URL).await;
+    let state = &server.state;
+    let actor = halo_server::audit::AuditActor::cli();
+    server.add_admin("root", "password-1").await;
+    let (user, invite) = admin::create_user(state, &actor, "dana", true)
+        .await
+        .unwrap();
+    let reset = admin::reset_admin_link(state, &actor, "dana")
+        .await
+        .unwrap();
+    let invite = token_of(&invite.url);
+    let reset = token_of(&reset.url);
+
+    // Model links left over from before the account became directory-managed.
+    state
+        .db()
+        .run(move |conn| -> Result<(), StoreError> {
+            conn.execute("UPDATE users SET source = 'ldap' WHERE id = ?1", [user.id])?;
+            halo_server::store::set_credentials(conn, user.id, None, Some(b"original"))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin::reissue_invite(state, &actor, user.id).await,
+        Err(AdminError::NotLocalUser)
+    ));
+    assert!(matches!(
+        admin::reset_admin_link(state, &actor, "dana").await,
+        Err(AdminError::NotLocalUser)
+    ));
+    assert!(matches!(
+        admin::invite_target(state, invite).await,
+        Err(AdminError::InvalidLink)
+    ));
+    assert!(matches!(
+        admin::check_setup_token(state, reset).await,
+        Err(AdminError::InvalidLink)
+    ));
+    let secret = TotpSecret::generate();
+    let otp = code(&server, &secret);
+    assert!(matches!(
+        admin::complete_invite(state, invite, "password-1", &secret, &otp).await,
+        Err(AdminError::InvalidLink)
+    ));
+    assert!(matches!(
+        admin::complete_setup(state, reset, None, "password-1", &secret, &otp).await,
+        Err(AdminError::InvalidLink)
+    ));
+    let stored = state
+        .db()
+        .run(move |conn| halo_server::store::user_secrets(conn, user.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.totp_secret.as_deref(), Some(b"original".as_slice()));
+    assert!(stored.password_hash.is_none());
 }
 
 #[tokio::test]
@@ -59,10 +120,7 @@ async fn invite_flow_creates_a_user_who_can_sign_in() {
     assert!(users[0].invite_pending);
 
     let secret = TotpSecret::generate();
-    let wrong = format!(
-        "{:06}",
-        (code(&server, &secret).parse::<u32>().unwrap() + 1) % 1_000_000
-    );
+    let wrong = wrong_totp(secret.as_bytes(), server.state.now());
     assert!(matches!(
         admin::complete_invite(&server.state, &token, "password-1", &secret, &wrong).await,
         Err(AdminError::WrongCode)
@@ -114,16 +172,7 @@ async fn invite_flow_creates_a_user_who_can_sign_in() {
         admin::invite_target(&server.state, &token).await,
         Err(AdminError::InvalidLink)
     ));
-    sign_in(
-        &server,
-        &TestUser {
-            id: user.id,
-            username: "newbie".into(),
-            password: "password-1".into(),
-            totp_secret: secret,
-        },
-    )
-    .await;
+    sign_in(&server, &newbie).await;
 }
 
 #[tokio::test]
@@ -201,36 +250,23 @@ async fn reissuing_an_invite_clears_credentials_and_signs_out() {
     ));
 }
 
+async fn assert_last_admin_protected(server: &TestServer, id: Uuid) {
+    let actor = halo_server::audit::AuditActor::system();
+    for result in [
+        admin::set_admin(&server.state, &actor, id, false).await,
+        admin::set_disabled(&server.state, &actor, id, true).await,
+        admin::delete_user(&server.state, &actor, id, VaultDisposition::Keep).await,
+    ] {
+        assert!(matches!(result, Err(AdminError::LastAdmin)), "{result:?}");
+    }
+}
+
 #[tokio::test]
 async fn the_last_admin_is_protected() {
     let server = TestServer::start().await;
     let root = server.add_admin("root", "password-1").await;
     let ada = server.add_user("ada", "password-2").await;
-    for result in [
-        admin::set_admin(
-            &server.state,
-            &halo_server::audit::AuditActor::system(),
-            root.id,
-            false,
-        )
-        .await,
-        admin::set_disabled(
-            &server.state,
-            &halo_server::audit::AuditActor::system(),
-            root.id,
-            true,
-        )
-        .await,
-        admin::delete_user(
-            &server.state,
-            &halo_server::audit::AuditActor::system(),
-            root.id,
-            VaultDisposition::Keep,
-        )
-        .await,
-    ] {
-        assert!(matches!(result, Err(AdminError::LastAdmin)), "{result:?}");
-    }
+    assert_last_admin_protected(&server, root.id).await;
     admin::set_admin(
         &server.state,
         &halo_server::audit::AuditActor::system(),
@@ -279,31 +315,7 @@ async fn disabled_admins_dont_count_as_the_last_admin() {
     .await
     .unwrap();
     // root is the only admin who can sign in.
-    for result in [
-        admin::set_admin(
-            &server.state,
-            &halo_server::audit::AuditActor::system(),
-            root.id,
-            false,
-        )
-        .await,
-        admin::set_disabled(
-            &server.state,
-            &halo_server::audit::AuditActor::system(),
-            root.id,
-            true,
-        )
-        .await,
-        admin::delete_user(
-            &server.state,
-            &halo_server::audit::AuditActor::system(),
-            root.id,
-            VaultDisposition::Keep,
-        )
-        .await,
-    ] {
-        assert!(matches!(result, Err(AdminError::LastAdmin)), "{result:?}");
-    }
+    assert_last_admin_protected(&server, root.id).await;
     // The disabled one can go.
     admin::delete_user(
         &server.state,
@@ -350,8 +362,8 @@ async fn reset_admin_re_enables_and_signs_out_the_old_devices() {
     // The code that confirmed the new secret can't sign in afterwards.
     let renewed = TestUser {
         password: "password-new".into(),
-        totp_secret: secret.clone(),
-        ..root.clone()
+        totp_secret: secret,
+        ..root
     };
     let mut req = common::sign_in_request(&server, &renewed);
     req.totp = enrolment;
@@ -375,15 +387,7 @@ async fn reset_admin_re_enables_and_signs_out_the_old_devices() {
         .await
         .unwrap();
     expect_error(resp, 401, ErrorCode::DeviceRevoked).await;
-    sign_in(
-        &server,
-        &TestUser {
-            password: "password-new".into(),
-            totp_secret: secret,
-            ..root
-        },
-    )
-    .await;
+    sign_in(&server, &renewed).await;
 }
 
 #[tokio::test]
@@ -459,40 +463,6 @@ async fn disabling_and_deleting_sign_out_open_streams() {
         })
     );
     assert_eq!(next_event(&mut stream).await, None, "closed");
-}
-
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-/// Opens `/stream` with the session's access token and waits for `ready`.
-async fn open_stream(server: &TestServer, session: &SignInResponse) -> Socket {
-    use futures_util::SinkExt;
-    let (mut socket, _) = tokio_tungstenite::connect_async(server.stream_url())
-        .await
-        .unwrap();
-    let auth = serde_json::json!({ "access": session.access }).to_string();
-    socket.send(Message::Text(auth.into())).await.unwrap();
-    assert_eq!(
-        next_event(&mut socket).await,
-        Some(StreamEvent::Ready { ready: true })
-    );
-    socket
-}
-
-/// The next text message as an event, skipping pings; `None` once closed.
-async fn next_event(socket: &mut Socket) -> Option<StreamEvent> {
-    use futures_util::StreamExt;
-    loop {
-        let message = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
-            .await
-            .ok()??
-            .ok()?;
-        match message {
-            Message::Text(text) => return Some(serde_json::from_str(text.as_str()).unwrap()),
-            Message::Ping(_) | Message::Pong(_) => continue,
-            _ => return None,
-        }
-    }
 }
 
 #[tokio::test]

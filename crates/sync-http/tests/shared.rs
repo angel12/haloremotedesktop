@@ -495,6 +495,55 @@ async fn a_rekey_pauses_the_vault_until_the_keys_arrive_then_pulls_from_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_key_observer_can_supply_the_key_synchronously() {
+    struct SupplyKey {
+        sync: std::sync::OnceLock<std::sync::Weak<ServerSync>>,
+        engine: Arc<FakeEngine>,
+    }
+    impl halo_sync_http::SyncObserver for SupplyKey {
+        fn server_state(&self, _: SyncState) {}
+        fn vault_state(&self, _: Uuid, _: SyncState) {}
+        fn vault_gone(&self, _: Uuid) {}
+        fn vault_event(&self, vault: Uuid, event: VaultEvent) {
+            if let VaultEvent::StaleKey { key_id } = event {
+                self.engine.set_key_id(key_id);
+                self.engine.hold_key(key_id);
+                self.sync
+                    .get()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap()
+                    .keys_changed(vault);
+            }
+        }
+    }
+
+    let server = TestServer::start().await;
+    let ada = Member::new(&server, "ada").await;
+    let vault = ada.create_vault().await;
+    assert_eq!(ada.rotate(vault, &[]).await, 2);
+    let engine = Arc::new(FakeEngine::default());
+    engine.hold_key(1);
+    engine.edit("r1", b"one");
+    let observer = Arc::new(SupplyKey {
+        sync: std::sync::OnceLock::new(),
+        engine: engine.clone(),
+    });
+    let sync = Arc::new(ServerSync::start(
+        &Handle::current(),
+        ada.session(&server),
+        observer.clone(),
+        quick(),
+    ));
+    observer.sync.set(Arc::downgrade(&sync)).unwrap();
+    // Let the initial ready poke finish before adding the worker.
+    eventually("ready", || sync.state() == SyncState::Synced).await;
+    sync.add_vault(vault, engine.clone());
+    eventually("retried with supplied key", || engine.pending_count() == 0).await;
+    assert_eq!(engine.inner.lock().unwrap().stale, [("r1".to_owned(), 2)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_key_result_pauses_the_vault_like_a_rekey() {
     let server = TestServer::start().await;
     let ada = Member::new(&server, "ada").await;

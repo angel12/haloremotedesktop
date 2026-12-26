@@ -56,9 +56,6 @@ struct MoreMenu: View {
     @Environment(AppStore.self) private var store
     @Environment(LibraryStore.self) private var library
     @Environment(SessionStore.self) private var sessions
-    #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    #endif
     /// A Proxmox power action waiting for its confirmation.
     @State private var asking: PowerActionRecord?
 

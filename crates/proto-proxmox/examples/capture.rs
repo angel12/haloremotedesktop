@@ -133,7 +133,7 @@ async fn run() -> Result<(), String> {
                 .into(),
         );
     }
-    let api = Api::new(host, port, token.clone(), expected);
+    let api = Api::new(host, port, token, expected);
 
     let node = &guest.node;
     let seg = guest.kind.path_segment();

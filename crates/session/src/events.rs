@@ -302,7 +302,15 @@ pub enum SessionEvent {
         hotspot_y: u32,
         rgba: Vec<u8>,
     },
-    /// The remote clipboard changed.
+    /// The server returned our text. Preserve any newer local pasteboard.
+    ClipboardEcho,
+    /// Whether the session negotiated clipboard file streaming.
+    ClipboardFiles {
+        enabled: bool,
+    },
+    RichClipboard {
+        parts: Vec<halo_proto_rdp::clipboard::ClipboardPart>,
+    },
     Clipboard {
         text: String,
     },

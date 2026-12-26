@@ -6,16 +6,18 @@ Run it inside the capture folder: `python3 -I layout.py`.
 
 For every distinct full-screen encoding-1011 rectangle it lists the non-black
 16x16 blocks on the screen at that moment (column, row, number of colours),
-then part A (the layout: from byte 6 to the offset in the u16) as bits in
+then part A (the layout: from byte 6 to the 24-bit offset) as bits in
 fours, and the first bytes of part B (the values). Blocks listed in
 --ignore C,R (repeatable; default 119,0, the top-right indicator a Mac shows
 while shared) are left out of the list.
 """
 import bisect
 import csv
+import os
 import sys
 
-W, H = 1920, 1080
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from decode1011 import W, H, full_screen_pieces  # noqa: E402
 
 
 def rows(path):
@@ -55,21 +57,12 @@ def main():
         history.append((int(r["ms"]), blocks))
     times = [t for t, _ in history]
 
-    previous = None
-    for r in rows("index.tsv"):
-        if r["encoding"] != "1011" or r["w"] != "1920" or r["h"] != "1080":
-            continue
-        name = "%05d_1011_0_0_1920x1080.bin" % int(r["piece"])
-        data = open(name, "rb").read()
-        if data == previous:
-            continue  # the second pass
-        previous = data
+    for r, name, part_a, part_b, _ in full_screen_pieces():
         blocks = history[max(0, bisect.bisect_right(times, int(r["ms"]) + 30) - 1)][1]
-        offset = int.from_bytes(data[4:6], "big")
-        bits = "".join(f"{b:08b}" for b in data[6:offset])
+        bits = "".join(f"{b:08b}" for b in part_a)
         desc = " ".join(f"c{c} r{row} ({n} colours)" for c, row, n in blocks) or "none"
         print(f"{r['ms']:>6} {name}: {desc}")
-        print(f"       part B {data[offset:offset + 6].hex()}...  part A",
+        print(f"       part B {part_b[:6].hex()}...  part A",
               " ".join(bits[k:k + 4] for k in range(0, len(bits), 4)))
 
 

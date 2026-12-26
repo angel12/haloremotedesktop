@@ -88,17 +88,12 @@ impl Http {
             .map_err(|e| FeedError::Protocol(e.to_string()))?;
         let pinned = self.pinned.as_deref() == Some(cert.sha256.as_str());
         let trusted = pinned || {
-            let (leaf, chain, host) = (
-                presented.leaf.clone(),
-                presented.chain.clone(),
-                self.host.clone(),
-            );
+            let host = self.host.clone();
             within(SYSTEM_TRUST_LIMIT, move || {
-                system_trust_for_host(&leaf, &chain, &host, Vec::new())
+                system_trust_for_host(&presented.leaf, &presented.chain, &host, Vec::new())
             })
             .await
         };
-        self.certificate = Some(cert.clone());
         if !trusted {
             return Err(FeedError::Untrusted(Box::new(cert)));
         }
@@ -108,6 +103,7 @@ impl Http {
         let task = tokio::spawn(async move {
             let _ = conn.await;
         });
+        self.certificate = Some(cert);
         self.sender = Some((sender, AbortOnDrop(task)));
         Ok(())
     }
@@ -167,16 +163,14 @@ impl Http {
             .await
             .map_err(|_| FeedError::Network("timed out".into()))?
             .map_err(|e| FeedError::Network(e.to_string()))?;
-        let headers = reply.headers().clone();
-        let status = reply.status().as_u16();
-        let body = timeout(
-            STEP_TIMEOUT,
-            Limited::new(reply.into_body(), MAX_BODY).collect(),
-        )
-        .await
-        .map_err(|_| FeedError::Network("timed out".into()))?
-        .map_err(|_| FeedError::Protocol("the reply was too large or cut short".into()))?
-        .to_bytes();
+        let (parts, body) = reply.into_parts();
+        let headers = parts.headers;
+        let status = parts.status.as_u16();
+        let body = timeout(STEP_TIMEOUT, Limited::new(body, MAX_BODY).collect())
+            .await
+            .map_err(|_| FeedError::Network("timed out".into()))?
+            .map_err(|_| FeedError::Protocol("the reply was too large or cut short".into()))?
+            .to_bytes();
         for cookie in headers.get_all(SET_COOKIE) {
             if let Some((name, value)) = cookie
                 .to_str()
@@ -233,51 +227,21 @@ impl Http {
 
     /// `location` (absolute or relative) as a path on this server.
     pub(crate) fn resolve(&self, base_path: &str, location: &str) -> Result<String, FeedError> {
-        resolve(&self.host, self.port, base_path, location)
-    }
-}
-
-/// A redirect or link as a path on `host:port`; other servers are refused.
-pub(crate) fn resolve(
-    host: &str,
-    port: u16,
-    base_path: &str,
-    location: &str,
-) -> Result<String, FeedError> {
-    let location = location.trim();
-    if let Some(rest) = location
-        .strip_prefix("https://")
-        .or_else(|| location.strip_prefix("HTTPS://"))
-    {
-        let (authority, path) = match rest.find('/') {
-            Some(i) => rest.split_at(i),
-            None => (rest, "/"),
-        };
-        let (h, p) = match authority.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') || h.ends_with(']') => {
-                (h.trim_matches(['[', ']']), p.parse().unwrap_or(0))
-            }
-            _ => (authority.trim_matches(['[', ']']), 443),
-        };
-        if !h.eq_ignore_ascii_case(host) || p != port {
-            return Err(FeedError::Protocol(format!(
-                "the server sent Halo to another address ({authority})"
-            )));
+        let invalid = |_| FeedError::Protocol("invalid RD Web URL".into());
+        let base = url::Url::parse(&format!("https://{}{base_path}", self.host_header()))
+            .map_err(invalid)?;
+        let target = base.join(location.trim()).map_err(invalid)?;
+        if target.scheme() != "https"
+            || target.origin() != base.origin()
+            || !target.username().is_empty()
+            || target.password().is_some()
+        {
+            return Err(FeedError::Protocol(
+                "the server sent Halo to another address".into(),
+            ));
         }
-        return Ok(path.to_owned());
+        Ok(target[url::Position::BeforePath..url::Position::AfterQuery].to_owned())
     }
-    if location.starts_with("http://") || location.starts_with("HTTP://") {
-        return Err(FeedError::Protocol(
-            "the server sent Halo to an unencrypted address".into(),
-        ));
-    }
-    if location.starts_with('/') {
-        return Ok(location.to_owned());
-    }
-    // Relative to the directory of the base path.
-    let base = base_path.split('?').next().unwrap_or("/");
-    let dir = &base[..base.rfind('/').map_or(0, |i| i + 1)];
-    Ok(format!("{dir}{location}"))
 }
 
 #[cfg(test)]
@@ -286,7 +250,20 @@ mod tests {
 
     #[test]
     fn redirects_resolve_on_this_server_only() {
-        let r = |l| resolve("ra.example.test", 443, "/RDWeb/Feed/webfeed.aspx", l);
+        let http = Http::new("ra.example.test".into(), 443, None);
+        let r = |l| http.resolve("/RDWeb/Feed/webfeed.aspx?old", l);
+        assert_eq!(r("?new#ignore").unwrap(), "/RDWeb/Feed/webfeed.aspx?new");
+        assert_eq!(r("#ignore").unwrap(), "/RDWeb/Feed/webfeed.aspx?old");
+        assert_eq!(r("../icon.png").unwrap(), "/RDWeb/icon.png");
+        assert_eq!(r("hTtPs://RA.example.test?new").unwrap(), "/?new");
+        assert_eq!(r("//ra.example.test:443/x").unwrap(), "/x");
+        assert!(r("//evil.test/x").is_err());
+        assert!(r("hTTps://evil.test/x").is_err());
+        assert!(r("hTTp://ra.example.test/x").is_err());
+        assert!(r("ftp://ra.example.test/x").is_err());
+        let ipv6 = Http::new("::1".into(), 444, None);
+        assert_eq!(ipv6.resolve("/a", "//[::1]:444/b").unwrap(), "/b");
+        assert!(ipv6.resolve("/a", "//[::1]/b").is_err());
         assert_eq!(
             r("/RDWeb/FeedLogin/WebFeedLogin.aspx?ReturnUrl=%2f").unwrap(),
             "/RDWeb/FeedLogin/WebFeedLogin.aspx?ReturnUrl=%2f"

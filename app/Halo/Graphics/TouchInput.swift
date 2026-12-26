@@ -55,6 +55,13 @@ struct ScrollGlide {
 
     init(velocity: CGVector) { self.velocity = velocity }
 
+    /// UIKit already supplies momentum for indirect scroll events. A finger
+    /// flick continues in the opposite direction to the finger's movement.
+    static func released(velocity: CGPoint, wheel: Bool) -> ScrollGlide? {
+        guard !wheel, hypot(velocity.x, velocity.y) >= minSpeed else { return nil }
+        return ScrollGlide(velocity: CGVector(dx: -velocity.x, dy: -velocity.y))
+    }
+
     mutating func step(dt: TimeInterval) -> CGVector? {
         guard hypot(velocity.dx, velocity.dy) >= Self.minSpeed else { return nil }
         let t = CGFloat(dt)

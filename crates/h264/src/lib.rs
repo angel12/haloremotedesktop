@@ -89,10 +89,46 @@ pub fn platform_decoder() -> Box<dyn H264Decoder> {
                 return Box::new(decoder);
             }
         }
-        match OpenH264Decoder::new() {
-            Ok(decoder) => Box::new(decoder),
-            // OpenH264 failing to start is not expected; fall back to the stand-in.
-            Err(_) => Box::new(StubDecoder::new()),
-        }
+        builtin_or_error(OpenH264Decoder::new())
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn builtin_or_error(result: Result<OpenH264Decoder, DecodeError>) -> Box<dyn H264Decoder> {
+    match result {
+        Ok(decoder) => Box::new(decoder),
+        Err(DecodeError::Unsupported(reason)) => Box::new(Unavailable(reason)),
+        Err(error) => Box::new(Unavailable(error.to_string())),
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+struct Unavailable(String);
+
+#[cfg(not(target_vendor = "apple"))]
+impl H264Decoder for Unavailable {
+    fn decode(
+        &mut self,
+        _au: &[u8],
+        _f: &mut dyn FnMut(DecodedFrame<'_>),
+    ) -> Result<bool, DecodeError> {
+        Err(DecodeError::Unsupported(self.0.clone()))
+    }
+
+    fn reset(&mut self) {}
+}
+
+#[cfg(all(test, not(target_vendor = "apple")))]
+#[test]
+fn failed_initialization_never_paints_a_stand_in_picture() {
+    let error = DecodeError::Unsupported("OpenH264 failed to start".into());
+    let mut decoder = builtin_or_error(Err(error.clone()));
+    let stream = include_bytes!("../tests/fixtures/solid-320x240.h264");
+    for _ in 0..2 {
+        assert_eq!(
+            decoder.decode(stream, &mut |_| panic!("unexpected picture")),
+            Err(error.clone())
+        );
+        decoder.reset();
     }
 }

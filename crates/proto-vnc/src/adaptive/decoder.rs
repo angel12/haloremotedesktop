@@ -2,8 +2,8 @@
 //
 // Vendored from zdesk, https://github.com/andrewtheguy/zdesk, commit
 // 73d87ee2f18af51f75ce597c88294688ab413689,
-// frontend/wasm/apple-adaptive/src/decoder.rs. Upstream's text follows this
-// header unchanged; to update, replace everything below the licence.
+// frontend/wasm/apple-adaptive/src/decoder.rs. To update, replace the code
+// below the licence and reapply the edition change if still needed.
 // Changes from upstream: one let-chain (the `2 =>` arm of the partial update)
 // rewritten as nested `if`s for edition 2021.
 //

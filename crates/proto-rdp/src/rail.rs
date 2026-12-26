@@ -154,7 +154,7 @@ const CLIENT_BUILD: u32 = 0x1DB0;
 // windows itself, and the client follows the windowing orders.
 const STATUS_ZORDER_SYNC: u32 = 0x0004;
 const EXEC_FLAG_EXPAND_ARGUMENTS: u16 = 0x0008;
-/// `ExeOrFile`, `WorkingDir` and `Arguments` are at most this many bytes.
+/// UTF-16 byte limit for `ExeOrFile` and `WorkingDir`.
 const MAX_EXEC_FIELD: usize = 520;
 const MAX_ARGUMENTS: usize = 16_000;
 
@@ -168,13 +168,12 @@ const RAIL_SPI_DISPLAYCHANGE: u32 = 0xF001;
 /// The `rail` static channel's client side.
 #[derive(Debug)]
 pub struct RailClient {
-    /// The encoded Client Execute PDU.
-    exec: Vec<u8>,
+    /// Taken on the first server handshake.
+    pending_exec: Option<Vec<u8>>,
     /// The desktop the server lays windows out on.
     width: u16,
     height: u16,
     events: Sender<RailEvent>,
-    launched: bool,
 }
 
 ironrdp_core::impl_as_any!(RailClient);
@@ -182,8 +181,8 @@ ironrdp_core::impl_as_any!(RailClient);
 impl RailClient {
     pub const CHANNEL_NAME: ChannelName = ChannelName::from_static(b"rail\0\0\0\0");
 
-    /// Fails when the program, working directory or arguments are empty or
-    /// too long to launch.
+    /// Only the program is required. In UTF-16, the program and working
+    /// directory can each use up to 520 bytes and arguments up to 16,000.
     pub fn new(
         app: &RemoteApp,
         width: u16,
@@ -191,11 +190,10 @@ impl RailClient {
         events: Sender<RailEvent>,
     ) -> Result<Self, String> {
         Ok(Self {
-            exec: exec(app)?,
+            pending_exec: Some(exec(app)?),
             width,
             height,
             events,
-            launched: false,
         })
     }
 
@@ -213,19 +211,16 @@ impl RailClient {
         pdus.push(sysparam(SPI_SETKEYBOARDCUES, &[0]));
         pdus.push(sysparam(SPI_SETWORKAREA, &desktop));
         pdus.push(sysparam(RAIL_SPI_DISPLAYCHANGE, &desktop));
-        if !self.launched {
-            pdus.push(self.exec.clone());
-            self.launched = true;
+        if let Some(exec) = self.pending_exec.take() {
+            pdus.push(exec);
         }
         pdus.into_iter().map(SvcMessage::from).collect()
     }
-}
 
-impl RailClient {
     /// The PDU for `command`, once the channel is up; nothing before the
     /// server's handshake.
     pub fn command(&self, command: RailCommand) -> Vec<SvcMessage> {
-        if !self.launched {
+        if self.pending_exec.is_some() {
             return Vec::new();
         }
         vec![SvcMessage::from(encode_command(command))]

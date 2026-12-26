@@ -5,13 +5,7 @@ import XCTest
 final class SyncFlowTests: XCTestCase {
     @MainActor
     func testWelcomeOffersJoinOnlyWhenSyncIsAvailable() throws {
-        let app = XCUIApplication.forTesting()
-        app.launchArguments += [
-            "-HaloTestDataName", "uitest-\(UUID().uuidString)",
-            "-HaloResetData", "YES",
-            "-HaloNoKeychain", "YES",
-        ]
-        app.launch()
+        let app = XCUIApplication.launchedForServer(dataName: "uitest-\(UUID().uuidString)", reset: true)
         let join = app.buttons["joinVault"]
         XCTAssertTrue(join.waitForExistence(timeout: 10))
         XCTAssertFalse(join.isEnabled)

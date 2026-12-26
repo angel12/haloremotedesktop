@@ -66,14 +66,17 @@ pub fn get_admin_session(
         .optional()?)
 }
 
+/// Refresh a live session without shortening its deadline on out-of-order requests.
 pub fn touch_admin_session(
     conn: &Connection,
     hash: &TokenHash,
+    now: i64,
     idle_at: i64,
 ) -> Result<bool, StoreError> {
     Ok(conn.execute(
-        "UPDATE admin_sessions SET idle_at = ?2 WHERE hash = ?1",
-        params![hash.as_bytes(), idle_at],
+        "UPDATE admin_sessions SET idle_at = MAX(idle_at, MIN(?3, expires_at))
+         WHERE hash = ?1 AND expires_at > ?2 AND idle_at > ?2",
+        params![hash.as_bytes(), now, idle_at],
     )? == 1)
 }
 
@@ -119,12 +122,15 @@ mod tests {
             Some(session.clone())
         );
         assert!(!format!("{session:?}").contains("csrf-token"));
-        assert!(touch_admin_session(&conn, &hash, 60).unwrap());
+        assert!(touch_admin_session(&conn, &hash, 20, 60).unwrap());
+        assert!(touch_admin_session(&conn, &hash, 10, 50).unwrap());
         assert_eq!(
             get_admin_session(&conn, &hash).unwrap().unwrap().idle_at,
             60
         );
+        assert!(!touch_admin_session(&conn, &hash, 60, 90).unwrap());
         assert!(delete_admin_session(&conn, &hash).unwrap());
+        assert!(!touch_admin_session(&conn, &hash, 20, 60).unwrap());
         create_admin_session(&conn, &hash, &session).unwrap();
         assert_eq!(delete_admin_sessions_for(&conn, admin.id).unwrap(), 1);
         assert!(get_admin_session(&conn, &hash).unwrap().is_none());
@@ -142,7 +148,7 @@ mod tests {
         };
         create_admin_session(&conn, &hash_token("live"), &session(200, 150)).unwrap();
         create_admin_session(&conn, &hash_token("idle"), &session(200, 100)).unwrap();
-        create_admin_session(&conn, &hash_token("old"), &session(100, 90)).unwrap();
+        create_admin_session(&conn, &hash_token("old"), &session(100, 150)).unwrap();
         assert_eq!(purge_expired_admin_sessions(&conn, 100).unwrap(), 2);
         assert!(get_admin_session(&conn, &hash_token("live"))
             .unwrap()

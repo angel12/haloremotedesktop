@@ -447,11 +447,14 @@ pub const THROTTLE_KEY_CHARS: usize = 64;
 
 /// Counts sign-in refusals per throttle key, so the audit log gets one
 /// `signin.throttled` per key per hour rather than one row per attempt.
-/// Lives in memory: counts not yet drained are lost on restart.
+/// Lives in memory: counts not yet committed are lost on restart.
 #[derive(Debug, Default)]
 pub struct ThrottleSummary {
     /// Key → (window start, refusals since).
     windows: Mutex<HashMap<String, (i64, u64)>>,
+    /// At most one drained batch (max keys plus overflow). Only flushers
+    /// take this lock, so database waits never block new refusals.
+    pending: Mutex<Vec<(String, u64)>>,
 }
 
 impl ThrottleSummary {
@@ -490,47 +493,67 @@ impl ThrottleSummary {
     /// Takes the keys whose window began at least [`THROTTLE_WINDOW_SECS`]
     /// before `now`, with their counts, sorted by key.
     pub fn drain(&self, now: i64) -> Vec<(String, u64)> {
-        let mut windows = self.windows();
-        let due: Vec<String> = windows
-            .iter()
-            .filter(|(_, (start, _))| now.saturating_sub(*start) >= THROTTLE_WINDOW_SECS)
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut drained: Vec<(String, u64)> = due
-            .into_iter()
-            .filter_map(|key| windows.remove(&key).map(|(_, count)| (key, count)))
+        let mut drained: Vec<_> = self
+            .windows()
+            .extract_if(|_, (start, _)| now.saturating_sub(*start) >= THROTTLE_WINDOW_SECS)
+            .map(|(key, (_, count))| (key, count))
             .collect();
         drained.sort();
         drained
     }
+
+    fn flush(&self, conn: &mut rusqlite::Connection, now: i64) -> Result<usize, StoreError> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            *pending = self.drain(now);
+        }
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        // BEGIN and append failures leave the batch intact for the next tick.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (key, count) in pending.iter() {
+            let event = AuditEvent::new(AuditActor::system(), auth::SIGNIN_THROTTLED)
+                .detail("key", key.as_str())
+                .detail("count", *count);
+            store::append(&tx, &event, now)?;
+        }
+        // Inspect the transaction before rusqlite's drop rolls it back.
+        // An open transaction can safely be retried after rollback. If SQLite
+        // already ended it, replay could duplicate a committed audit batch.
+        if let Err(err) = tx.execute_batch("COMMIT") {
+            if tx.is_autocommit() {
+                tracing::warn!(
+                    keys = pending.len(),
+                    "audit: throttle summary commit outcome unknown, skipping replay"
+                );
+                pending.clear();
+            }
+            return Err(err.into());
+        }
+        let written = pending.len();
+        pending.clear();
+        Ok(written)
+    }
 }
 
-/// Drains the state's [`ThrottleSummary`] and appends one `signin.throttled`
-/// (`{ "key", "count" }`, actor `system`) per due key, in one transaction.
-/// Returns how many were written. Run by the [`Tailer`] each minute.
+/// Writes one pending or newly due batch of `signin.throttled` events
+/// (`{ "key", "count" }`, actor `system`). Run by the [`Tailer`] each minute.
 pub async fn flush_throttle_summary(state: &AppState) -> Result<usize, StoreError> {
-    let now = state.now();
-    let due = state.throttle_summary().drain(now);
-    if due.is_empty() {
-        return Ok(0);
-    }
-    let written = due.len();
+    // Drain and acknowledge in the same blocking job: a failed checkout or
+    // cancellation of the async caller must not lose or replay a batch.
+    let worker = state.clone();
     state
         .db()
-        .run(move |conn| -> Result<(), StoreError> {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for (key, count) in due {
-                let event = AuditEvent::new(AuditActor::system(), auth::SIGNIN_THROTTLED)
-                    .detail("key", key)
-                    .detail("count", count);
-                store::append(&tx, &event, now)?;
+        .run(move |conn| {
+            let written = worker.throttle_summary().flush(conn, worker.now())?;
+            if written > 0 {
+                worker.audit_written();
             }
-            tx.commit()?;
-            Ok(())
+            Ok(written)
         })
-        .await?;
-    state.audit_written();
-    Ok(written)
+        .await
 }
 
 /// How often the tailer looks for new rows without being woken.
@@ -693,6 +716,63 @@ pub fn row_json(row: &AuditRow) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn throttle_batch_survives_begin_failure_and_partial_rollback() {
+        let mut conn = crate::store::test_conn();
+        let summary = ThrottleSummary::default();
+        summary.note("a", 0);
+        summary.note("a", 1);
+        summary.note("b", 0);
+        conn.execute_batch("BEGIN").unwrap();
+        assert!(summary.flush(&mut conn, 3600).is_err());
+        conn.execute_batch(
+            "ROLLBACK;
+             CREATE TRIGGER fail_second BEFORE INSERT ON audit_log
+             WHEN NEW.seq = 2 BEGIN SELECT RAISE(ABORT, 'second row'); END;",
+        )
+        .unwrap();
+        summary.note("a", 3601);
+        assert!(summary.flush(&mut conn, 3602).is_err());
+        assert_eq!(store::max_seq(&conn).unwrap(), 0);
+        conn.execute_batch("DROP TRIGGER fail_second").unwrap();
+        assert_eq!(summary.flush(&mut conn, 3603).unwrap(), 2);
+        assert_eq!(summary.flush(&mut conn, 3604).unwrap(), 0);
+        assert_eq!(summary.flush(&mut conn, 7201).unwrap(), 1);
+        let details: Vec<Value> = store::rows_after(&conn, 0, 10)
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::from_str(&row.details).unwrap())
+            .collect();
+        assert_eq!(
+            details,
+            vec![
+                serde_json::json!({"key": "a", "count": 2}),
+                serde_json::json!({"key": "b", "count": 1}),
+                serde_json::json!({"key": "a", "count": 1}),
+            ]
+        );
+    }
+
+    #[test]
+    fn throttle_batch_retries_after_a_deferred_constraint_blocks_commit() {
+        let mut conn = crate::store::test_conn();
+        conn.execute_batch(
+            "CREATE TABLE missing_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(id INTEGER REFERENCES missing_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_commit AFTER INSERT ON audit_log
+             BEGIN INSERT INTO child VALUES (1); END;",
+        ).unwrap();
+        let summary = ThrottleSummary::default();
+        summary.note("a", 0);
+        assert!(summary.flush(&mut conn, 3600).is_err());
+        assert!(conn.is_autocommit());
+        assert_eq!(store::max_seq(&conn).unwrap(), 0);
+        conn.execute_batch("DROP TRIGGER fail_commit").unwrap();
+        assert_eq!(summary.flush(&mut conn, 3601).unwrap(), 1);
+        assert_eq!(summary.flush(&mut conn, 3602).unwrap(), 0);
+        assert_eq!(store::max_seq(&conn).unwrap(), 1);
+    }
 
     #[test]
     fn throttle_summary_waits_an_hour_from_the_first_refusal() {

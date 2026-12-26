@@ -8,8 +8,6 @@ use halo_core_vault::{
     fingerprint, seal_escrow_cak, seal_escrow_vault_key, RecoverySeed, UserKeyPair, UserPublicKeys,
     VaultKey,
 };
-use halo_server::admin;
-use halo_server::audit::AuditActor;
 use halo_server::testing::TestUser;
 use halo_server_api::{AppendLogRequest, Blob, Escrow};
 use halo_vault_log::{EntryBody, PublicKeys};
@@ -17,6 +15,7 @@ use uuid::Uuid;
 
 use crate::server_members::sign;
 use crate::server_members_tests::{add_credential, credential_names, kind, selected};
+use crate::server_recovery_admin_tests::{flag, public_of};
 use crate::server_testing::{eventually, Device, Harness};
 use crate::server_trust::now_secs;
 use crate::server_trust_tests::{sql_err, tamper};
@@ -26,24 +25,6 @@ use crate::{
 };
 
 const PASSPHRASE: &str = "correct horse";
-
-fn flag(h: &Harness, user: &TestUser) {
-    h.admin(admin::change_recovery_admin(
-        &h.server.state,
-        &AuditActor::cli(),
-        user.id,
-        true,
-    ))
-    .unwrap();
-}
-
-fn public_of(seed: &RecoverySeed) -> PublicKeys {
-    let p = seed.key_pair().public();
-    PublicKeys {
-        x25519: p.x25519,
-        ed25519: p.ed25519,
-    }
-}
 
 /// Turns recovery on for the vault as its Manager `account`: a signed
 /// `recovery_on` naming `recovery`, with the vault's keys escrowed to it.
@@ -354,6 +335,24 @@ fn a_denial_reaches_the_requester() {
 }
 
 #[test]
+fn a_request_from_another_device_does_not_inherit_the_old_fingerprint() {
+    let s = scene();
+    let device = Device::new("Bob's new Mac");
+    let bob = bob_asks(&s, &device);
+    bob.stop_sync_for_tests();
+    let first = the_request_of(&s.ada, "bob");
+    s.ada.deny_recovery_request(first.id).unwrap();
+    // This device missed the denial. A different device has since asked again.
+    let other = Device::new("Bob's phone");
+    let _other_account = bob_asks(&s, &other);
+    let status = bob.recovery_request_status().unwrap().unwrap();
+    assert_eq!(status.state, RecoveryRequestState::Open);
+    assert!(status.fingerprint.is_none());
+    assert!(status.private_key.is_none());
+    assert!(!bob.with_recovery(|m| m.has_requested_keys()));
+}
+
+#[test]
 fn a_holder_cannot_approve_their_own_request() {
     let s = scene();
     let d_new = Device::new("Ada's new Mac");
@@ -456,6 +455,43 @@ fn a_holder_unlocking_later_finishes_what_is_left() {
 }
 
 #[test]
+fn a_late_recovery_result_cannot_unlock_or_return_keys_after_lock_or_sign_out() {
+    let h = Harness::new();
+    let device = Device::new("Mac");
+    let account = h.sign_in(&device).account;
+    account.stop_sync_for_tests();
+    for sign_out in [false, true] {
+        let keys = UserKeyPair::generate();
+        let expected = keys.public();
+        let started = account.recovery_session().unwrap();
+        account.with_recovery(|m| m.set_requested(Uuid::new_v4(), keys));
+        // The network fetch is in flight. Its reply still matches the request.
+        let error = if sign_out {
+            account.sign_out_locally_for_tests();
+            ErrorKind::SignedOut
+        } else {
+            account.lock_key_pair();
+            ErrorKind::Locked
+        };
+        assert_eq!(
+            kind(account.adopt_keys(&started, expected, expected)),
+            error
+        );
+        assert_eq!(
+            kind(account.with_current_recovery(&started, |m| {
+                m.set_requested(Uuid::new_v4(), UserKeyPair::generate());
+            })),
+            error
+        );
+        assert!(!account.info().key_pair_unlocked);
+        account.with_recovery(|m| {
+            assert!(m.requested_public().is_none());
+            assert!(m.take_adopted().is_none());
+        });
+    }
+}
+
+#[test]
 fn keys_the_server_does_not_hold_are_never_adopted() {
     let s = scene();
     let d_new = Device::new("Bob's new Mac");
@@ -518,6 +554,20 @@ fn an_approval_signs_only_the_keys_shown() {
         kind(ada_other.approve_recovery_request(view.id.clone())),
         ErrorKind::NotFound
     );
+
+    // The identity in the list differs from the fresh response, even
+    // though both the existing and requested public keys match.
+    let id = Uuid::parse_str(&view.id).unwrap();
+    s.ada.with_recovery(|m| {
+        let mut shown = m.shown(id).unwrap();
+        shown.user_id = Uuid::new_v4();
+        m.set_shown([(id, shown)].into());
+    });
+    assert_eq!(
+        kind(s.ada.approve_recovery_request(view.id.clone())),
+        ErrorKind::KeyChanged
+    );
+    assert_eq!(the_request_of(&s.ada, "bob").id, view.id);
 
     // Shown with one fingerprint, then swapped for an attacker's keys.
     swap_request_keys(&s, &UserKeyPair::generate());

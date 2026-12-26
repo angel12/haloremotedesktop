@@ -150,16 +150,27 @@ impl SessionHandle {
 
     /// Returns admission, not remote delivery. Rejected text must not be followed
     /// by a paste chord. A single oversized clipboard leaves the session alive.
-    pub fn send_clipboard(&self, text: String) -> bool {
+    pub fn send_clipboard(&self, mut text: String) -> bool {
+        text.shrink_to_fit();
         // Reserve ample headroom in the 8 MiB downstream queues for UTF-16,
         // line-ending expansion, framing, and owned encoding capacities.
-        if text.capacity() > 1024 * 1024 {
+        if text.len() > 1024 * 1024 {
             self.shared.events.push(SessionEvent::Notice {
                 message: "Clipboard text is too large. Copy at most 1 MiB and try again.".into(),
             });
             return false;
         }
         self.submit(Command::Clipboard(text))
+    }
+
+    pub fn send_rich_clipboard(
+        &self,
+        parts: Vec<halo_proto_rdp::clipboard::ClipboardPart>,
+    ) -> bool {
+        if !halo_proto_rdp::clipboard::valid_offer(&parts) {
+            return false;
+        }
+        self.submit(Command::RichClipboard(parts))
     }
 
     /// Asks the remote desktop for this size in pixels (and scale, for RDP);

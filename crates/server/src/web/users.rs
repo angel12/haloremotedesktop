@@ -341,14 +341,6 @@ fn user_id(text: &str) -> Result<Uuid, AdminError> {
     Uuid::parse_str(text).map_err(|_| AdminError::NoSuchUser)
 }
 
-async fn summary(state: &AppState, id: Uuid) -> Result<UserSummary, AdminError> {
-    admin::list_users(state)
-        .await?
-        .into_iter()
-        .find(|s| s.user.id == id)
-        .ok_or(AdminError::NoSuchUser)
-}
-
 /// `POST /admin/users/{id}/invite`: clears the password and TOTP, signs out
 /// the user's devices; the Users page then shows the new invite link once.
 pub async fn reissue(
@@ -363,7 +355,7 @@ pub async fn reissue(
         if id == auth.user.id {
             return Ok(Flash::error(NOT_YOURSELF));
         }
-        let name = summary(&state, id).await?.user.username;
+        let name = admin::username(&state, id).await?;
         let link = admin::reissue_invite(&state, &auth.actor(ip), id).await?;
         Ok(Flash {
             link: Some(LinkView::new(
@@ -404,7 +396,7 @@ async fn act(
     {
         return Ok(Flash::error(NOT_YOURSELF));
     }
-    let name = summary(state, id).await?.user.username;
+    let name = admin::username(state, id).await?;
     let text = match action {
         Action::Disable => {
             admin::set_disabled(state, actor, id, true).await?;
@@ -492,7 +484,7 @@ async fn recovery_admin(
 ) -> Response {
     let result = async {
         let id = user_id(id)?;
-        let name = summary(state, id).await?.user.username;
+        let name = admin::username(state, id).await?;
         admin::change_recovery_admin(state, &auth.actor(ip), id, on).await?;
         Ok(Flash::notice(if on {
             format!("{name} is now a Recovery admin.")
@@ -557,11 +549,8 @@ pub async fn reset_keys(
         if uid == auth.user.id {
             return Ok(Flash::error(NOT_YOURSELF));
         }
-        let name = summary(&state, uid).await?.user.username;
-        if form.username.trim() != name {
-            return Err(AdminError::ConfirmUsername);
-        }
-        admin::reset_keys(&state, &auth.actor(ip), uid).await?;
+        let name =
+            admin::reset_keys_checked(&state, &auth.actor(ip), uid, Some(form.username)).await?;
         Ok(Flash::notice(format!(
             "Reset {name}'s keys and signed them out. They ask for a recovery when they next sign in to Halo."
         )))
@@ -764,17 +753,17 @@ pub async fn confirm_delete(
     Path(id): Path<String>,
     auth: AdminAuth,
 ) -> Response {
-    let found = match user_id(&id) {
-        Ok(id) => summary(&state, id).await,
-        Err(err) => Err(err),
-    };
-    match found {
-        Ok(summary) if summary.user.id == auth.user.id => {
-            done(&state, &flashes, &auth, Ok(Flash::error(NOT_YOURSELF)))
+    let id = match user_id(&id) {
+        Ok(id) if id == auth.user.id => {
+            return done(&state, &flashes, &auth, Ok(Flash::error(NOT_YOURSELF)))
         }
-        Ok(summary) => {
-            let last_holder = match admin::user_detail(&state, summary.user.id).await {
-                Ok(detail) => detail.last_holder,
+        Ok(id) => id,
+        Err(err) => return done(&state, &flashes, &auth, Err(err)),
+    };
+    match admin::deletion_info(&state, id).await {
+        Ok((username, solo_vaults)) => {
+            let last_holder = match admin::last_holder(&state, id).await {
+                Ok(last_holder) => last_holder,
                 Err(err) => return done(&state, &flashes, &auth, Err(err)),
             };
             let (nav, _) = Nav::with_flash(&state, &flashes, &auth, "users");
@@ -782,9 +771,9 @@ pub async fn confirm_delete(
                 StatusCode::OK,
                 &DeletePage {
                     nav,
-                    id: summary.user.id,
-                    username: summary.user.username,
-                    solo_vaults: summary.solo_vaults,
+                    id,
+                    username,
+                    solo_vaults,
                     last_holder,
                 },
             )
@@ -820,17 +809,14 @@ pub async fn delete(
         if uid == auth.user.id {
             return Ok(Some(Flash::error(NOT_YOURSELF)));
         }
-        let summary = summary(&state, uid).await?;
-        let disposition = match (disposition, summary.solo_vaults) {
+        let (username, solo_vaults) = admin::deletion_info(&state, uid).await?;
+        let disposition = match (disposition, solo_vaults) {
             (Some(d), _) => d,
             (None, 0) => VaultDisposition::Keep,
             (None, _) => return Ok(None),
         };
         admin::delete_user(&state, &auth.actor(ip), uid, disposition).await?;
-        Ok::<_, AdminError>(Some(Flash::notice(format!(
-            "Deleted {}.",
-            summary.user.username
-        ))))
+        Ok::<_, AdminError>(Some(Flash::notice(format!("Deleted {username}."))))
     }
     .await;
     match result {

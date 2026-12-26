@@ -150,7 +150,11 @@ mod tests {
         };
         let (w, h, px) = replay(&header.encode()).unwrap();
         assert_eq!((w, h, px.len()), (4, 2, 32));
-        assert_eq!(image_hash(&px).len(), 64);
+        assert!(px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[..3] == [0, 0, 0]));
     }
 
     #[test]

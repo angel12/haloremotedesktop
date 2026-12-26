@@ -28,15 +28,6 @@ use crate::store::recovery as recovery_store;
 use crate::store::{self, GrantRow, NewGrant, StoredHead, VaultRecovery};
 use crate::{rules, AppState, StoreError};
 
-/// The API role for a log role. The one place the two enums are converted.
-pub(super) fn role_from_log(role: vlog::Role) -> api::Role {
-    match role {
-        vlog::Role::Viewer => api::Role::Viewer,
-        vlog::Role::Editor => api::Role::Editor,
-        vlog::Role::Manager => api::Role::Manager,
-    }
-}
-
 /// The API scope for a log scope. The one place the two enums are converted.
 pub(super) fn scope_from_log(scope: &vlog::Scope) -> api::Scope {
     match scope {
@@ -79,42 +70,14 @@ pub(super) fn decode_entry(blob: &api::Blob) -> Result<LogEntry, Failure> {
     LogEntry::from_bytes(blob.as_bytes()).map_err(log_failure)
 }
 
-/// The vault's stored log replayed, or `None` while it has no genesis. A
-/// stored log that no longer decodes or replays is a server fault, not the
-/// caller's.
-pub(super) fn replay_stored(
-    conn: &Connection,
-    vault_id: Uuid,
-) -> Result<Option<LogState>, Failure> {
-    let entries: Vec<LogEntry> = store::load_log(conn, vault_id)?
-        .iter()
-        .map(|bytes| LogEntry::from_bytes(bytes))
-        .collect::<Result<_, _>>()
-        .map_err(|err| {
-            tracing::error!("stored log of {vault_id} doesn't decode: {err}");
-            Failure::internal()
-        })?;
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    vlog::replay(vault_id, &entries).map(Some).map_err(|err| {
-        tracing::error!("stored log of {vault_id} doesn't replay: {err}");
-        Failure::internal()
-    })
-}
-
-/// The members of the replayed log who hold no live grant: those an
-/// administrator removed (their grant row waits for the rotation) and those
-/// whose user was deleted (no row at all). Each still needs a `remove` in
-/// the log.
-pub(super) fn departed_members(conn: &Connection, state: &LogState) -> Result<Vec<Uuid>, Failure> {
-    let live = store::vault_members(conn, state.vault_id)?;
-    Ok(state
+/// Replayed members with no live grant still need a remove in the log.
+pub(super) fn departed_members(state: &LogState, live: &[Uuid]) -> Vec<Uuid> {
+    state
         .members
         .keys()
         .filter(|user| !live.contains(user))
         .copied()
-        .collect())
+        .collect()
 }
 
 /// Fails with `key_mismatch` unless `keys` are the server's keys for `user`.
@@ -228,7 +191,7 @@ pub(super) fn build_keys(
             for id in ids {
                 let mut given = given_cks.iter().filter(|c| c.credential_id == *id);
                 let sealed_ck = match (given.next(), given.next()) {
-                    (Some(_), Some(_)) => {
+                    (_, Some(_)) => {
                         return Err(Failure::bad_request(format!(
                             "two credential keys for {id}"
                         )))
@@ -242,7 +205,6 @@ pub(super) fn build_keys(
                                 "the grant needs a credential key for {id}"
                             ))
                         })?,
-                    (None, Some(_)) => unreachable!("an iterator never yields after None"),
                 };
                 wrapped_cks.push((*id, sealed_ck));
             }
@@ -316,7 +278,7 @@ pub(super) fn fresh_grant(
 ) -> Result<NewGrant, Failure> {
     Ok(NewGrant {
         user_id: user,
-        role: role_from_log(role),
+        role: store::role_from_log(role),
         scope: scope_from_log(scope),
         key_id,
         cak_key_id,
@@ -326,7 +288,7 @@ pub(super) fn fresh_grant(
 }
 
 /// What an appended entry changed, for the pokes after the commit.
-struct Appended {
+pub(super) struct Appended {
     head: StoredHead,
     rotation_due: bool,
     /// The members after the change.
@@ -472,15 +434,13 @@ fn finish(
 
 /// The first entry of a legacy vault's log (spec §6.2): only the owner's
 /// genesis, committing to the VK as key 1 and the derived CAK as key 1.
-fn append_genesis(
+fn check_legacy_genesis(
     tx: &Transaction<'_>,
     vault_id: Uuid,
     owner: Uuid,
     caller: Uuid,
     entry: &LogEntry,
-    actor: &AuditActor,
-    now: i64,
-) -> Result<Appended, Failure> {
+) -> Result<(), Failure> {
     if !matches!(entry.body(), EntryBody::Genesis { .. }) {
         return Err(Failure::new(
             ErrorCode::LogMissing,
@@ -490,8 +450,17 @@ fn append_genesis(
     if owner != caller {
         return Err(forbidden("only the owner can start this vault's log"));
     }
-    check_genesis(tx, vault_id, caller, entry, 1)?;
-    finish(tx, vault_id, entry, None, None, actor, now)
+    check_genesis(tx, vault_id, caller, entry, 1)
+}
+
+fn check_escrow_entry(entry: &LogEntry, escrow: Option<&api::Escrow>) -> Result<(), Failure> {
+    if escrow.is_some() && !matches!(entry.body(), EntryBody::RecoveryOn { .. }) {
+        return Err(Failure::new(
+            ErrorCode::EscrowInvalid,
+            "an escrow goes only with a recovery_on entry",
+        ));
+    }
+    Ok(())
 }
 
 fn no_recovery() -> Failure {
@@ -552,11 +521,11 @@ fn append_entry(
             ));
         }
     }
-    let Some(mut state) = replay_stored(tx, vault_id)? else {
-        return match caller {
-            Some(caller) => append_genesis(tx, vault_id, vault.owner_id, caller, entry, actor, now),
-            None => Err(no_vault()),
-        };
+    let Some(mut state) = store::replay_stored(tx, vault_id)? else {
+        let caller = caller.ok_or_else(no_vault)?;
+        check_legacy_genesis(tx, vault_id, vault.owner_id, caller, entry)?;
+        check_escrow_entry(entry, escrow)?;
+        return finish(tx, vault_id, entry, None, None, actor, now);
     };
     // A fulfilment must be what the server's own rules computation gives
     // that user (403), before anything is written.
@@ -596,12 +565,7 @@ fn append_entry(
         _ => None,
     };
     apply_entry(tx, &mut state, entry)?;
-    if escrow.is_some() && !matches!(entry.body(), EntryBody::RecoveryOn { .. }) {
-        return Err(Failure::new(
-            ErrorCode::EscrowInvalid,
-            "an escrow goes only with a recovery_on entry",
-        ));
-    }
+    check_escrow_entry(entry, escrow)?;
 
     let mut gone = None;
     // Whether the vault's pending recovers changed: whether holders should
@@ -654,7 +618,7 @@ fn append_entry(
                 tx,
                 vault_id,
                 *user,
-                role_from_log(*role),
+                store::role_from_log(*role),
                 &scope_from_log(scope),
                 &keys,
             )?;
@@ -797,7 +761,7 @@ pub(super) async fn run_append(
     entry: LogEntry,
     grant: Option<api::GrantKeys>,
     escrow: Option<api::Escrow>,
-) -> Result<StoredHeadAndDue, Failure> {
+) -> Result<Appended, Failure> {
     let now = state.now();
     let appended = state
         .db()
@@ -807,7 +771,7 @@ pub(super) async fn run_append(
                 .map_err(StoreError::from)?;
             let actor = match appender {
                 Appender::Recovery(_) => {
-                    require_holder(&tx, &auth, &auth.token_hash, now)?;
+                    require_holder(&tx, &auth, now)?;
                     let name = store::get_user(&tx, auth.user_id)?.map(|u| u.username);
                     AuditActor::recovery(auth.user_id, name, Some(ip), Some(auth.device_id))
                 }
@@ -836,19 +800,10 @@ pub(super) async fn run_append(
     if let Some(pending) = &appended.pending {
         pending.announce(state);
     }
-    Ok(StoredHeadAndDue {
-        head: appended.head,
-        rotation_due: appended.rotation_due,
-    })
+    Ok(appended)
 }
 
-/// The new head after an append, and whether a rotation is due.
-pub(super) struct StoredHeadAndDue {
-    head: StoredHead,
-    rotation_due: bool,
-}
-
-impl StoredHeadAndDue {
+impl Appended {
     /// The response of an append.
     pub(super) fn response(&self) -> api::AppendLogResponse {
         api::AppendLogResponse {
@@ -972,7 +927,7 @@ pub async fn members(
                 })
                 .collect();
             // Log members with no grant row (their user was deleted).
-            if let Some(log) = replay_stored(&tx, id)? {
+            if let Some(log) = store::replay_stored(&tx, id)? {
                 for (user, member) in &log.members {
                     if members.iter().any(|m| m.user_id == *user) {
                         continue;
@@ -982,7 +937,7 @@ pub async fn members(
                         username: store::get_user(&tx, *user)?
                             .map(|u| u.username)
                             .unwrap_or_default(),
-                        role: role_from_log(member.role),
+                        role: store::role_from_log(member.role),
                         scope: scope_from_log(&member.scope),
                         admin_removed: true,
                         added_at: 0,

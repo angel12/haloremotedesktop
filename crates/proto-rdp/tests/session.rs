@@ -166,6 +166,18 @@ async fn a_resize_reactivates_at_the_new_size_and_scale() {
 }
 
 #[tokio::test]
+async fn polite_close_drains_input_before_reader_teardown() {
+    let s = start(TestRdpConfig::default(), |_| {}).await;
+    shows_pattern(&s.fb, 640, 480).await;
+    let a = usage_to_scancode(0x04).unwrap();
+    s.writer.input(vec![key(a, true), key(a, false)]).await;
+    s.writer.close().await;
+    drop(s.reader);
+    let log = log_until(&s.server, |l| l.keys.len() >= 2).await;
+    assert_eq!(log.keys, [(true, 0x1e, false), (false, 0x1e, false)]);
+}
+
+#[tokio::test]
 async fn keys_text_and_pointer_reach_the_server() {
     let s = start(TestRdpConfig::default(), |_| {}).await;
     shows_pattern(&s.fb, 640, 480).await;
@@ -231,9 +243,20 @@ async fn long_input_batches_are_split() {
 async fn the_clipboard_moves_both_ways() {
     let mut s = start(TestRdpConfig::default(), |_| {}).await;
     shows_pattern(&s.fb, 640, 480).await;
+    let files = until(&mut s.reader, |e| match e {
+        RdpEvent::ClipboardFiles(enabled) => Some(enabled),
+        _ => None,
+    })
+    .await;
+    assert!(!files, "the test server only supports text");
     s.writer.clipboard("from Halo ✓".into()).await;
     let log = log_until(&s.server, |l| !l.clipboard.is_empty()).await;
     assert_eq!(log.clipboard, vec!["from Halo ✓".to_owned()]);
+    s.server.send_clipboard("from Halo ✓");
+    until(&mut s.reader, |e| {
+        matches!(e, RdpEvent::ClipboardEcho).then_some(())
+    })
+    .await;
     s.server.send_clipboard("from Windows ✓");
     let text = until(&mut s.reader, |e| match e {
         RdpEvent::Clipboard(t) => Some(t),

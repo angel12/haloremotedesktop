@@ -3,10 +3,11 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use halo_ffi::{HaloCore, SnapshotInfo, VaultKind, VaultRegistry, VaultState};
 use iced::widget::{button, column, container, row, text, Column};
 use iced::{Element, Fill, Font, Task};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::keys::KeyStore;
 use crate::ui::{self, Icon};
@@ -31,7 +32,7 @@ enum Mode {
         confirm: String,
     },
     /// A Recovery Key to write down, shown once.
-    ShowRecoveryKey(String),
+    ShowRecoveryKey(RecoveryKey),
     Export {
         path: String,
         /// Only for a vault whose backup needs its own passphrase (a server vault).
@@ -61,7 +62,6 @@ impl Drop for Mode {
                 new.zeroize();
                 confirm.zeroize();
             }
-            Mode::ShowRecoveryKey(code) => code.zeroize(),
             _ => {}
         }
     }
@@ -89,7 +89,7 @@ pub enum VaultMessage {
     /// A slow step finished: a message to show, or the Recovery Key to show.
     Finished(Result<Finish, String>),
     RestoreSnapshot(String),
-    Copy(String),
+    Copy,
     Cancel,
     Close,
 }
@@ -112,10 +112,23 @@ pub enum Which {
     Third,
 }
 
+/// A server vault export has its own passphrase and key, independent of the account.
+#[derive(Clone, Default)]
+pub struct RecoveryKey {
+    pub code: Zeroizing<String>,
+    pub backup: Option<String>,
+}
+
+impl std::fmt::Debug for RecoveryKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecoveryKey(***)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Finish {
     Message(String),
-    RecoveryKey(String),
+    RecoveryKey(RecoveryKey),
     /// Restored: the vault is locked now and must be unlocked with the backup's
     /// passphrase.
     Restored,
@@ -132,7 +145,7 @@ pub enum Outcome {
 }
 
 /// A backup's default file name, as the Mac app names it.
-fn backup_name(vault: &str) -> String {
+fn backup_name(vault: &str, now: DateTime<Utc>) -> String {
     let safe: String = vault
         .chars()
         .map(|c| {
@@ -148,27 +161,8 @@ fn backup_name(vault: &str) -> String {
     } else {
         safe
     };
-    let day = chrono_day();
+    let day = now.max(DateTime::UNIX_EPOCH).date_naive();
     format!("{safe} Backup {day}.halobackup")
-}
-
-/// Today's date as YYYY-MM-DD, in UTC.
-fn chrono_day() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let days = (secs / 86_400) as i64;
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// `~/` at the start of a path is the home folder.
@@ -179,27 +173,6 @@ fn expand_home(path: &str) -> String {
             .to_string_lossy()
             .into_owned(),
         _ => path.trim().to_owned(),
-    }
-}
-
-fn when(ms: i64) -> String {
-    let secs = ms / 1000;
-    let ago = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-        - secs;
-    let ago_in = |n: i64, unit: &str| {
-        if n == 1 {
-            format!("1 {unit} ago")
-        } else {
-            format!("{n} {unit}s ago")
-        }
-    };
-    match ago {
-        ..=59 => "just now".into(),
-        60..=3599 => ago_in(ago / 60, "minute"),
-        3600..=86_399 => ago_in(ago / 3600, "hour"),
-        _ => ago_in(ago / 86_400, "day"),
     }
 }
 
@@ -226,6 +199,13 @@ impl VaultPane {
         }
     }
 
+    pub fn take_recovery_key(&mut self) -> Option<RecoveryKey> {
+        let Mode::ShowRecoveryKey(key) = &mut self.mode else {
+            return None;
+        };
+        Some(std::mem::take(key))
+    }
+
     fn unlocked(&self) -> bool {
         self.core.state() == VaultState::Unlocked
     }
@@ -249,7 +229,7 @@ impl VaultPane {
                 confirm: String::new(),
             },
             Section::Export => Mode::Export {
-                path: format!("~/Documents/{}", backup_name(&self.name)),
+                path: format!("~/Documents/{}", backup_name(&self.name, Utc::now())),
                 passphrase: String::new(),
             },
             Section::Restore => Mode::Restore {
@@ -317,7 +297,12 @@ impl VaultPane {
                 let passphrase = passphrase.clone();
                 let task = self.slow(move || {
                     core.regenerate_recovery_key(passphrase)
-                        .map(Finish::RecoveryKey)
+                        .map(|code| {
+                            Finish::RecoveryKey(RecoveryKey {
+                                code: Zeroizing::new(code),
+                                backup: None,
+                            })
+                        })
                         .map_err(|e| e.to_string())
                 });
                 return (task, Outcome::Stay);
@@ -346,8 +331,13 @@ impl VaultPane {
                         if passphrase.is_empty() {
                             return Err("This vault's backup needs a passphrase of its own.".into());
                         }
-                        core.export_backup_with_passphrase(path, passphrase)
-                            .map(Finish::RecoveryKey)
+                        core.export_backup_with_passphrase(path.clone(), passphrase)
+                            .map(|code| {
+                                Finish::RecoveryKey(RecoveryKey {
+                                    code: Zeroizing::new(code),
+                                    backup: Some(path),
+                                })
+                            })
                             .map_err(|e| e.to_string())
                     } else {
                         core.export_backup(path.clone())
@@ -389,6 +379,10 @@ impl VaultPane {
     }
 
     pub fn update(&mut self, message: VaultMessage) -> (Task<VaultMessage>, Outcome) {
+        // A restore or key change cannot be cancelled once the worker starts.
+        if self.busy && !matches!(message, VaultMessage::Finished(_)) {
+            return (Task::none(), Outcome::Stay);
+        }
         match message {
             VaultMessage::Show(section) => self.show(section),
             VaultMessage::Field(which, value) => self.field(which, value),
@@ -397,8 +391,7 @@ impl VaultPane {
                     *delete_data = on;
                 }
             }
-            VaultMessage::Submit if !self.busy => return self.submit(),
-            VaultMessage::Submit => {}
+            VaultMessage::Submit => return self.submit(),
             VaultMessage::Finished(result) => {
                 self.busy = false;
                 self.snapshots = self.core.list_snapshots().unwrap_or_default();
@@ -416,11 +409,15 @@ impl VaultPane {
                 }
             }
             VaultMessage::RestoreSnapshot(path) => {
-                if !self.busy {
-                    return (self.restore(path), Outcome::Stay);
+                return (self.restore(path), Outcome::Stay);
+            }
+            VaultMessage::Copy => {
+                if let Mode::ShowRecoveryKey(key) = &self.mode {
+                    if self.unlocked() {
+                        return (iced::clipboard::write(key.code.to_string()), Outcome::Stay);
+                    }
                 }
             }
-            VaultMessage::Copy(s) => return (iced::clipboard::write(s), Outcome::Stay),
             VaultMessage::Cancel => {
                 self.error = None;
                 self.mode = Mode::Overview;
@@ -469,7 +466,7 @@ impl VaultPane {
                 c = c.push(s);
             }
             c.push(ui::dialog_buttons(
-                Some(("Cancel", VaultMessage::Cancel)),
+                (!busy).then_some(("Cancel", VaultMessage::Cancel)),
                 go,
             ))
         }
@@ -545,20 +542,21 @@ impl VaultPane {
                 "Reset",
                 true,
             )),
-            Mode::ShowRecoveryKey(code) => body.push(
+            Mode::ShowRecoveryKey(_) if !self.unlocked() => body.push(self.overview()),
+            Mode::ShowRecoveryKey(key) => body.push(
                 column![
-                    ui::title("Your New Recovery Key"),
-                    ui::footnote(
-                        "Write it down or save it in a password manager now. It won't be shown \
-                         again."
-                    ),
+                    ui::title(if key.backup.is_some() { "Backup Recovery Key" } else { "Your New Vault Recovery Key" }),
+                    ui::footnote(match &key.backup {
+                        Some(path) => format!("This key unlocks only the backup at {path}. Save it with the backup passphrase."),
+                        None => "Write it down or save it in a password manager now. It won't be shown again.".to_owned(),
+                    }),
                     container(
                         row![
-                            text(code.as_str())
+                            text(key.code.as_str())
                                 .font(Font::MONOSPACE)
                                 .size(ui::TITLE3)
                                 .width(Fill),
-                            ui::secondary_button("Copy", Some(VaultMessage::Copy(code.clone()))),
+                            ui::secondary_button("Copy", Some(VaultMessage::Copy)),
                         ]
                         .spacing(ui::SPACE_S)
                         .align_y(iced::Center)
@@ -656,7 +654,7 @@ impl VaultPane {
             .width(Fill)
             .padding([2, 0])
             .style(ui::list_row(false))
-            .on_press_maybe(enabled.then_some(VaultMessage::Show(section)))
+            .on_press_maybe((enabled && !self.busy).then_some(VaultMessage::Show(section)))
             .into()
         };
         let can_rename = unlocked && self.core.access().is_none_or(|a| a.can_manage);
@@ -686,11 +684,10 @@ impl VaultPane {
             nav("Restore from a Backup…", Section::Restore, true),
         ];
         for s in &self.snapshots {
-            let label = if s.pre_restore {
-                format!("{} (before a restore)", when(s.taken_at_ms))
-            } else {
-                when(s.taken_at_ms)
-            };
+            let mut label = crate::dates::ago(s.taken_at_ms / 1000);
+            if s.pre_restore {
+                label.push_str(" (before a restore)");
+            }
             backups.push(
                 row![
                     ui::body(label).width(Fill),
@@ -708,11 +705,11 @@ impl VaultPane {
         c = c.push(ui::section(Some("Backups"), backups, footer));
         c.push(row![ui::destructive_button(
             "Remove Vault…",
-            Some(VaultMessage::Show(Section::Remove))
+            (!self.busy).then_some(VaultMessage::Show(Section::Remove))
         )])
         .push(ui::dialog_buttons(
             None,
-            ui::primary_button("Done", Some(VaultMessage::Close)),
+            ui::primary_button("Done", (!self.busy).then_some(VaultMessage::Close)),
         ))
         .into()
     }
@@ -746,10 +743,16 @@ mod tests {
 
     #[test]
     fn backup_names_follow_the_mac_app() {
-        assert!(backup_name("Home/Work").starts_with("Home-Work Backup "));
-        assert!(backup_name("..").starts_with("Vault Backup "));
-        assert!(backup_name("Home").ends_with(".halobackup"));
-        assert_eq!(chrono_day().len(), 10);
+        let now = "2024-02-29T23:59:59Z".parse().unwrap();
+        assert_eq!(
+            backup_name("Home/Work", now),
+            "Home-Work Backup 2024-02-29.halobackup"
+        );
+        let before_epoch = DateTime::from_timestamp(-1, 0).unwrap();
+        assert_eq!(
+            backup_name("..", before_epoch),
+            "Vault Backup 1970-01-01.halobackup"
+        );
     }
 
     #[test]
@@ -773,6 +776,21 @@ mod tests {
         let _ = p.update(VaultMessage::Submit);
         assert!(p.error.as_deref().unwrap().contains("don't match"));
         assert!(!p.busy, "nothing slow was started");
+        p.busy = true;
+        for action in [
+            VaultMessage::Cancel,
+            VaultMessage::Close,
+            VaultMessage::Show(Section::Remove),
+        ] {
+            assert!(matches!(p.update(action).1, Outcome::Stay));
+            assert!(matches!(p.mode, Mode::ChangePassphrase { .. }));
+        }
+        assert!(matches!(
+            finish(&mut p, Ok(Finish::Message("done".into()))),
+            Outcome::Stay
+        ));
+        assert!(!p.busy);
+        assert!(matches!(p.mode, Mode::Overview));
     }
 
     #[test]

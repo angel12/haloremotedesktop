@@ -10,12 +10,25 @@ final class DiagnosticsLogTests: XCTestCase {
             ("host fe80::1 and 2001:db8::8a2e:370:7334", "host <address> and <address>"),
             ("full 2001:0db8:85a3:0000:0000:8a2e:0370:7334 here", "full <address> here"),
             ("loopback ::1", "loopback <address>"),
+            ("compressed ::2 and ::abcd:1", "compressed <address> and <address>"),
+            ("[::1:2:3:4:5:6:7] or ::", "[<address>] or <address>"),
+            ("Halo.example.com and Swift.private.local", "<address> and <address>"),
+            ("Halo.NetworkKind.refused.example.com:443", "<address>"),
             ("opened nas.local", "opened <address>"),
             ("cert for rdp.example.com:443 changed", "cert for <address> changed"),
         ]
         for (line, redacted) in cases {
             XCTAssertEqual(DiagnosticsLog.redact(line), redacted, line)
         }
+    }
+
+    func testMappedAddressDoesNotLeaveIPv4Octets() {
+        XCTAssertFalse(DiagnosticsLog.redact("::ffff:192.168.1.20").contains("168.1.20"))
+    }
+
+    func testCloseDiagnosticsOmitServerText() {
+        XCTAssertEqual(CloseReason.authFailed(message: "private").diagnosticName, "authFailed")
+        XCTAssertEqual(CloseReason.remoteClosed(exitStatus: nil, message: "private").diagnosticName, "remoteClosed")
     }
 
     func testOrdinaryTextIsKept() {

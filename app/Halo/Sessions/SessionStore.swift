@@ -20,7 +20,7 @@ struct EditRequest: Identifiable, Equatable {
 @Observable
 final class SessionStore {
     private(set) var tabs: [SessionTab] = []
-    var selectedId: SessionTab.ID? {
+    private(set) var selectedId: SessionTab.ID? {
         didSet {
             selected?.bell = false
             // Full screen is for remote screens.
@@ -40,15 +40,23 @@ final class SessionStore {
 
     @ObservationIgnored private let tabsURL: URL?
     @ObservationIgnored private let defaults: UserDefaults
-    /// Saved tabs of vaults that haven't unlocked yet this launch, in file order; nil
-    /// until the file is read.
-    @ObservationIgnored private var pending: [TabsFile.Entry]?
-    /// The saved file's selected entry, selected when its vault restores.
-    @ObservationIgnored private var pendingSelection: TabsFile.Entry?
-    /// The saved file's entries as read at launch, and each restored tab's place in it,
-    /// to keep the order across vaults.
-    @ObservationIgnored private var fileOrder: [TabsFile.Entry] = []
-    @ObservationIgnored private var savedIndex: [SessionTab.ID: Int] = [:]
+    /// Each occurrence has its own place, even when two tabs use the same endpoint.
+    private enum Slot {
+        case waiting(Int, TabsFile.Entry)
+        case open(SessionTab)
+
+        var tab: SessionTab? {
+            if case .open(let tab) = self { return tab }
+            return nil
+        }
+    }
+
+    @ObservationIgnored private var slots: [Slot] = [] {
+        didSet { tabs = slots.compactMap(\.tab) }
+    }
+    @ObservationIgnored private var loaded = false
+    /// Original file index, retained while another vault supplies a temporary selection.
+    @ObservationIgnored private var pendingSelection: Int?
     @ObservationIgnored private var restoredVaults: Set<String> = []
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private var networkAvailable: Bool?
@@ -93,9 +101,6 @@ final class SessionStore {
         row.endpoints.first(where: \.isDefault) ?? row.endpoints.first
     }
 
-    /// Every protocol connects: SSH, Remote Desktop, VNC, Screen Sharing, Proxmox Console and GL.iNet / PiKVM.
-    static func canConnect(_ endpoint: EndpointRow) -> Bool { true }
-
     static func isGraphical(_ tag: ProtocolTag) -> Bool { tag != .ssh }
 
     /// RDP and Proxmox start at the view's size, so a new tab waits for its layout.
@@ -103,7 +108,6 @@ final class SessionStore {
 
     /// Opens a connection: focuses its existing tab unless `newTab`, else adds one and connects.
     func open(host: NodeRow, endpoint: EndpointRow, library: LibraryStore, newTab: Bool = false) {
-        guard Self.canConnect(endpoint) else { return }
         if !newTab, let existing = tabs.first(where: { $0.endpointId == endpoint.id && $0.vaultId == library.vaultId }) {
             select(existing)
             if !existing.phase.isLive, existing.prompt == nil { connect(existing, library: library) }
@@ -111,7 +115,8 @@ final class SessionStore {
         }
         let tab = makeTab(vaultId: library.vaultId, hostId: host.id, endpoint: endpoint, hostName: host.name,
                           library: library)
-        tabs.append(tab)
+        loadPending()
+        slots.append(.open(tab))
         select(tab)
         connect(tab, library: library)
         #if os(iOS)
@@ -257,8 +262,12 @@ final class SessionStore {
         if endpoint.protocol == .proxmox {
             tab.guest = library?.proxmoxGuest(host: hostId, endpoint: endpoint.id)
         }
-        tab.accessProvider = { [weak library] in library?.access }
-        tab.saveForMeHandler = { [weak library] input in library?.saveForMe(hostId: hostId, credential: input) }
+        // Tabs outlive their library when a vault locks and unlocks.
+        tab.accessProvider = { [weak self] in self?.libraryFor(vaultId)?.access }
+        tab.saveForMeHandler = { [weak self] input in
+            guard let current = self?.libraryFor(vaultId) else { return "Unlock the vault to save this sign-in." }
+            return current.saveForMe(hostId: hostId, credential: input)
+        }
         tab.onBell = { [weak self, weak tab] in
             guard let self, let tab, tab.id != self.selectedId else { return }
             tab.bell = true
@@ -306,7 +315,7 @@ final class SessionStore {
         if pendingClose?.id == tab.id { pendingClose = nil }
         tab.shutDown()
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
-        tabs.remove(at: index)
+        slots.removeAll { $0.tab?.id == tab.id }
         if selectedId == tab.id {
             selectedId = tabs.isEmpty ? nil : tabs[min(index, tabs.count - 1)].id
         }
@@ -318,6 +327,7 @@ final class SessionStore {
 
     /// Selects `tab` and shows its connection in the inspector (Mac and iPad).
     func select(_ tab: SessionTab) {
+        pendingSelection = nil
         selectedId = tab.id
         libraryFor(tab.vaultId)?.reveal(host: tab.hostId, endpoint: tab.endpointId)
     }
@@ -342,9 +352,9 @@ final class SessionStore {
     /// Drag to reorder: puts `tab` where `target` is.
     func move(_ tab: SessionTab, to target: SessionTab) {
         guard tab.id != target.id,
-              let from = tabs.firstIndex(where: { $0.id == tab.id }),
-              let to = tabs.firstIndex(where: { $0.id == target.id }) else { return }
-        tabs.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+              let from = slots.firstIndex(where: { $0.tab?.id == tab.id }),
+              let to = slots.firstIndex(where: { $0.tab?.id == target.id }) else { return }
+        slots.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
         save()
     }
 
@@ -353,48 +363,49 @@ final class SessionStore {
     private func save() {
         guard let tabsURL else { return }
         loadPending()
-        let open = tabs.map { TabsFile.Entry(vaultId: $0.vaultId, hostId: $0.hostId, endpointId: $0.endpointId) }
-        // Saved tabs of vaults still locked stay in the file, after the open ones.
-        let file = TabsFile(tabs: open + (pending ?? []), selected: tabs.firstIndex { $0.id == selectedId })
-        file.save(to: tabsURL)
-    }
-
-    /// Reads the saved file once per launch.
-    private func loadPending() {
-        guard pending == nil else { return }
-        let file = tabsURL.flatMap(TabsFile.load(from:))
-        pending = file?.tabs ?? []
-        fileOrder = pending ?? []
-        if let file, let index = file.selected, file.tabs.indices.contains(index) {
-            pendingSelection = file.tabs[index]
+        var selected: Int?
+        let entries = slots.enumerated().map { position, slot -> TabsFile.Entry in
+            switch slot {
+            case .waiting(let index, let entry):
+                if index == pendingSelection { selected = position }
+                return entry
+            case .open(let tab):
+                if pendingSelection == nil, tab.id == selectedId { selected = position }
+                return TabsFile.Entry(vaultId: tab.vaultId, hostId: tab.hostId, endpointId: tab.endpointId)
+            }
         }
+        TabsFile(tabs: entries, selected: selected).save(to: tabsURL)
     }
 
-    /// Brings back last launch's tabs of this library's vault, disconnected, the first
-    /// time it unlocks, each at its old place among the other vaults' tabs. Tabs for
-    /// deleted connections are dropped; ones in the Trash can only be closed.
+    private func loadPending() {
+        guard !loaded else { return }
+        loaded = true
+        guard let file = tabsURL.flatMap(TabsFile.load(from:)) else { return }
+        slots = file.tabs.enumerated().map { .waiting($0.offset, $0.element) }
+        if let index = file.selected, file.tabs.indices.contains(index) { pendingSelection = index }
+    }
+
+    /// Unlocking replaces only this vault's slots. Deleted connections disappear;
+    /// ones in the Trash can only be closed.
     func restoreIfNeeded(library: LibraryStore) {
         guard restoredVaults.insert(library.vaultId).inserted, tabsURL != nil else { return }
         loadPending()
-        guard let saved = pending else { return }
-        var waiting: [TabsFile.Entry] = []
         var selectNow: SessionTab?
-        for entry in saved {
-            guard entry.vaultId == nil || entry.vaultId == library.vaultId else {
-                waiting.append(entry)
-                continue
+        slots = slots.compactMap { slot in
+            guard case .waiting(let index, let entry) = slot,
+                  entry.vaultId == nil || entry.vaultId == library.vaultId else { return slot }
+            let tab = restoredTab(entry, library: library)
+            if index == pendingSelection {
+                pendingSelection = nil
+                selectNow = tab
             }
-            guard let tab = restoredTab(entry, library: library) else { continue }
-            // Its place in the file as read at launch (two identical entries can't both
-            // be open: `open` focuses an existing tab).
-            let place = fileOrder.firstIndex(of: entry) ?? Int.max - 1
-            let at = tabs.firstIndex { (savedIndex[$0.id] ?? Int.max) > place } ?? tabs.count
-            tabs.insert(tab, at: at)
-            savedIndex[tab.id] = place
-            if entry == pendingSelection { selectNow = tab }
+            return tab.map(Slot.open)
         }
-        pending = waiting
-        if selectedId == nil { selectedId = selectNow?.id ?? tabs.first?.id }
+        if selectNow != nil || selectedId == nil {
+            selectedId = selectNow?.id ?? tabs.first?.id
+        } else {
+            save()
+        }
     }
 
     private func restoredTab(_ entry: TabsFile.Entry, library: LibraryStore) -> SessionTab? {
@@ -417,7 +428,11 @@ final class SessionStore {
     func removeVault(_ id: String) {
         for tab in tabs where tab.vaultId == id { close(tab) }
         loadPending()
-        pending?.removeAll { $0.vaultId == id }
+        slots.removeAll { slot in
+            guard case .waiting(let index, let entry) = slot, entry.vaultId == id else { return false }
+            if index == pendingSelection { pendingSelection = nil }
+            return true
+        }
         restoredVaults.remove(id)
         save()
     }

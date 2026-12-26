@@ -3,11 +3,6 @@
 //! rules; admin recovery for the vault and members waiting to be re-added; the
 //! vault's history; the sign-ins saved for me; and leaving.
 //!
-//! Interface the app relies on (keep these signatures):
-//! - [`MembersPane::open`] starts loading in the background.
-//! - [`MembersPane::event`] gets every core event; it acts on its own vault's.
-//! - [`MembersPane::update`] returns an [`Outcome`] for the app.
-//!
 //! Every `VaultMembers` call but `my_fingerprint` and `mark_verified` blocks on
 //! the network, so each runs on a worker thread. One `VaultMembers` serves the
 //! whole page: a re-add acts on what its `pending_recovers` showed.
@@ -24,9 +19,10 @@ use halo_ffi::{
     VaultRecoveryState,
 };
 use iced::widget::{button, column, container, pick_list, qr_code, row, space, text, Column};
-use iced::{border, Element, Fill, Font, Task, Theme};
+use iced::{border, Element, Fill, Task, Theme};
 
 use crate::dates::{day, stamp};
+use crate::recovery::{danger_link, mono, warning_row};
 use crate::server::Event;
 use crate::ui::{self, Icon};
 use crate::worker::blocking;
@@ -78,7 +74,7 @@ pub enum Change {
 #[derive(Debug, Clone)]
 pub enum MembersMessage {
     Opened(Result<Handle, HaloError>),
-    Loaded(Result<MembersInfo, HaloError>),
+    Loaded(u64, Result<MembersInfo, HaloError>),
     RulesLoaded(u32, Result<Vec<GroupRuleInfo>, HaloError>),
     RecoveryLoaded(Result<VaultRecovery, HaloError>),
     PendingLoaded(u32, Result<Vec<PendingRecoverInfo>, HaloError>),
@@ -118,7 +114,7 @@ pub enum MembersMessage {
     StartTrust,
     // History.
     ToggleHistory,
-    HistoryLoaded(Result<Vec<HistoryItem>, HaloError>),
+    HistoryLoaded(u64, Result<Vec<HistoryItem>, HaloError>),
     // Credential sharing.
     PickCredential(String),
     SharingLoaded(String, Result<Vec<String>, HaloError>),
@@ -311,6 +307,8 @@ pub struct MembersPane {
     credentials: Vec<CredentialChoice>,
     sharing: Option<Sharing>,
     history: HistoryState,
+    history_gen: u64,
+    list_gen: u64,
     saved: Vec<SavedSignIn>,
     /// Staged `(done, total)` of a key rotation this device runs.
     rotation: Option<(u32, u32)>,
@@ -359,6 +357,8 @@ impl MembersPane {
                 credentials: Vec::new(),
                 sharing: None,
                 history: HistoryState::Hidden,
+                history_gen: 0,
+                list_gen: 0,
                 saved,
                 rotation: None,
                 grants: 0,
@@ -418,8 +418,10 @@ impl MembersPane {
             .is_some_and(|i| i.my_role == MemberRole::Manager)
     }
 
-    fn load_list(&self) -> Task<MembersMessage> {
-        self.run(|m| m.list(), MembersMessage::Loaded)
+    fn load_list(&mut self) -> Task<MembersMessage> {
+        self.list_gen += 1;
+        let generation = self.list_gen;
+        self.run(|m| m.list(), move |r| MembersMessage::Loaded(generation, r))
     }
 
     fn load_rules(&mut self) -> Task<MembersMessage> {
@@ -453,8 +455,13 @@ impl MembersPane {
         self.run(|m| m.credentials(), MembersMessage::CredentialsLoaded)
     }
 
-    fn load_history(&self) -> Task<MembersMessage> {
-        self.run(|m| m.history(), MembersMessage::HistoryLoaded)
+    fn load_history(&mut self) -> Task<MembersMessage> {
+        self.history_gen += 1;
+        let generation = self.history_gen;
+        self.run(
+            |m| m.history(),
+            move |r| MembersMessage::HistoryLoaded(generation, r),
+        )
     }
 
     fn reload_all(&mut self) -> Task<MembersMessage> {
@@ -485,7 +492,8 @@ impl MembersPane {
                 self.error = Some(e.to_string());
                 Task::none()
             }
-            M::Loaded(r) => self.listed(r),
+            M::Loaded(generation, r) if generation == self.list_gen => self.listed(r),
+            M::Loaded(..) => Task::none(),
             M::RulesLoaded(gen, r) => {
                 // Only the newest answer counts.
                 if gen == self.rules_gen {
@@ -762,11 +770,13 @@ impl MembersPane {
                     self.load_history()
                 }
                 _ => {
+                    self.history_gen += 1;
                     self.history = HistoryState::Hidden;
                     Task::none()
                 }
             },
-            M::HistoryLoaded(r) => {
+            M::HistoryLoaded(generation, _) if generation != self.history_gen => Task::none(),
+            M::HistoryLoaded(_, r) => {
                 match r {
                     Ok(mut items) => {
                         // Newest first, by position in the log: the time is the signer's claim.
@@ -779,6 +789,9 @@ impl MembersPane {
                     }
                 }
                 Task::none()
+            }
+            M::PickCredential(_) | M::ToggleShare(_, _) if self.busy => {
+                return (Task::none(), Outcome::Stay);
             }
             M::PickCredential(id) => {
                 self.sharing = Some(Sharing {
@@ -799,7 +812,11 @@ impl MembersPane {
                     .into_iter()
                     .map(|m| m.user_id.clone())
                     .collect();
-                if let Some(s) = self.sharing.as_mut().filter(|s| s.credential == id) {
+                if let Some(s) = self
+                    .sharing
+                    .as_mut()
+                    .filter(|s| !s.loaded && s.credential == id)
+                {
                     match r {
                         Ok(holders) => {
                             let held: BTreeSet<String> = holders
@@ -820,7 +837,7 @@ impl MembersPane {
                 Task::none()
             }
             M::ToggleShare(user, on) => {
-                if let Some(s) = &mut self.sharing {
+                if let Some(s) = self.sharing.as_mut().filter(|s| s.loaded) {
                     if on {
                         s.ticked.insert(user);
                     } else {
@@ -1009,22 +1026,21 @@ impl MembersPane {
                     self.pending.clear();
                 }
             }
-            Err(e) => return self.fail(&e, None),
+            Err(e) => return self.fail(&e, Slot::Page),
         }
         Task::none()
     }
 
     /// Sets the page's error line, and brings the waiting list up to date when the
     /// call was refused for someone waiting to be re-added.
-    fn fail(&mut self, e: &HaloError, slot: Option<Slot>) -> Task<MembersMessage> {
-        let message = e.to_string();
-        match slot.unwrap_or(Slot::Page) {
-            Slot::Page => self.error = Some(message.clone()),
+    fn fail(&mut self, e: &HaloError, slot: Slot) -> Task<MembersMessage> {
+        match slot {
+            Slot::Page => self.error = Some(e.to_string()),
             Slot::Rules => {
                 self.rules_error = Some(group_message(e));
                 self.rules_error_from_change = true;
             }
-            Slot::Recovery => self.recovery_error = Some(message.clone()),
+            Slot::Recovery => self.recovery_error = Some(e.to_string()),
         }
         if waiting_for_readd(e) {
             self.load_pending()
@@ -1049,7 +1065,7 @@ impl MembersPane {
     /// What the open form or confirmation asks for. Nothing when it needs more
     /// first: a pick, a second confirmation, or a person Halo won't add.
     fn plan(&mut self) -> Option<(Change, Call)> {
-        match &self.mode {
+        match &mut self.mode {
             Mode::Add(f) => {
                 let c = f.picked.as_ref()?;
                 if c.trust == KeyTrust::KeyChanged {
@@ -1070,9 +1086,7 @@ impl MembersPane {
                     return None;
                 }
                 if f.via_groups && !f.asking {
-                    if let Mode::Edit(f) = &mut self.mode {
-                        f.asking = true;
-                    }
+                    f.asking = true;
                     return None;
                 }
                 let call = Call::Edit(f.user_id.clone(), f.draft.role, f.draft.scope());
@@ -1149,7 +1163,7 @@ impl MembersPane {
         } else if let Mode::Edit(f) = &mut self.mode {
             f.asking = false;
         }
-        let task = self.fail(&e, Some(slot));
+        let task = self.fail(&e, slot);
         // A turn-off of a vault never turned on has its own wording.
         if matches!(change, Change::Recovery(false))
             && e.kind() == ErrorKind::Invalid
@@ -1370,7 +1384,7 @@ impl MembersPane {
             ]
             .spacing(8)
             .align_y(iced::Center),
-            mono(format!("New key: {}", p.fingerprint)),
+            mono(format!("New key: {}", p.fingerprint), ui::CALLOUT),
             ui::caption(approved),
             row![
                 go("Re-add", MembersMessage::Readd(p.user_id.clone())),
@@ -1534,7 +1548,7 @@ impl MembersPane {
             .filter(|_| self.recovery_on())
             .and_then(|r| r.fingerprint.as_ref())
         {
-            rows.push(ui::form_row("Recovery key", mono(fp.to_string())));
+            rows.push(ui::form_row("Recovery key", mono(fp.as_str(), ui::CALLOUT)));
         }
         if let Some(changed) = self.changed_key.as_ref().filter(|_| manager) {
             rows.push(
@@ -1543,7 +1557,7 @@ impl MembersPane {
                     ui::caption(
                         "Compare this fingerprint with a Recovery admin before you trust it:"
                     ),
-                    mono(changed.clone()),
+                    mono(changed.as_str(), ui::CALLOUT),
                     ui::link_button(
                         "Trust New Key",
                         (!self.busy).then_some(MembersMessage::StartTrust),
@@ -1563,16 +1577,21 @@ impl MembersPane {
             .sharing
             .as_ref()
             .and_then(|s| choices.iter().find(|c| c.0.id == s.credential).cloned());
-        rows.push(ui::form_row(
-            "Credential",
-            pick_list(choices, picked, |c: Choice| {
-                MembersMessage::PickCredential(c.0.id)
-            })
-            .placeholder("Choose a credential")
-            .text_size(ui::BODY)
-            .padding([3, 8])
-            .style(ui::menu_style),
-        ));
+        if self.busy {
+            let label = picked.map_or_else(|| "Choose a credential".to_owned(), |c| c.0.name);
+            rows.push(ui::form_row("Credential", ui::caption(label)));
+        } else {
+            rows.push(ui::form_row(
+                "Credential",
+                pick_list(choices, picked, |c: Choice| {
+                    MembersMessage::PickCredential(c.0.id)
+                })
+                .placeholder("Choose a credential")
+                .text_size(ui::BODY)
+                .padding([3, 8])
+                .style(ui::menu_style),
+            ));
+        }
         let Some(s) = self.sharing.as_ref().filter(|s| s.loaded) else {
             return ui::section(Some("Credential sharing"), rows, None);
         };
@@ -1597,8 +1616,9 @@ impl MembersPane {
             let id = m.user_id.clone();
             rows.push(ui::form_row(
                 m.username.as_str(),
-                ui::switch(s.ticked.contains(&m.user_id))
-                    .on_toggle(move |on| MembersMessage::ToggleShare(id.clone(), on)),
+                ui::switch(s.ticked.contains(&m.user_id)).on_toggle_maybe(
+                    (!self.busy).then_some(move |on| MembersMessage::ToggleShare(id.clone(), on)),
+                ),
             ));
         }
         if !s.original.is_subset(&s.ticked) {
@@ -1894,8 +1914,10 @@ impl MembersPane {
             info: &'a FingerprintInfo,
             qr: Option<&'a qr_code::Data>,
         ) -> Element<'a, MembersMessage> {
-            let mut rows: Vec<Element<'a, MembersMessage>> =
-                vec![ui::headline(title).into(), mono(info.digits.clone())];
+            let mut rows: Vec<Element<'a, MembersMessage>> = vec![
+                ui::headline(title).into(),
+                mono(info.digits.as_str(), ui::CALLOUT),
+            ];
             if let Some(data) = qr {
                 rows.push(crate::qr::code(data, 5.0).into());
             }
@@ -1926,44 +1948,6 @@ impl MembersPane {
 /// A row's trailing action, right-aligned.
 fn trailing<'a>(b: iced::widget::Button<'a, MembersMessage>) -> Element<'a, MembersMessage> {
     row![space::horizontal(), b].into()
-}
-
-/// A red inline action, for removing and deleting.
-fn danger_link<'a>(
-    label: &'static str,
-    on_press: Option<MembersMessage>,
-) -> iced::widget::Button<'a, MembersMessage> {
-    button(text(label).size(ui::CALLOUT))
-        .padding(0)
-        .style(|theme: &Theme, status| button::Style {
-            text_color: match status {
-                button::Status::Disabled => ui::tertiary(theme),
-                _ => theme.palette().danger,
-            },
-            ..ui::link(theme, status)
-        })
-        .on_press_maybe(on_press)
-}
-
-/// A caution line: a warning triangle and the text.
-fn warning_row<'a>(s: String) -> Element<'a, MembersMessage> {
-    row![
-        ui::icon(Icon::TriangleAlert, ui::CALLOUT).style(|t: &Theme| text::Style {
-            color: Some(ui::tone_color(t, ui::Tone::Attention)),
-        }),
-        ui::footnote(s).style(ui::tone_text(ui::Tone::Attention)),
-    ]
-    .spacing(6)
-    .align_y(iced::Center)
-    .into()
-}
-
-/// A fingerprint or key in a monospaced box.
-fn mono<'a>(s: String) -> Element<'a, MembersMessage> {
-    container(text(s).size(ui::CALLOUT).font(Font::MONOSPACE))
-        .padding([4, 8])
-        .style(ui::code_style)
-        .into()
 }
 
 /// A trust or role badge: red when it needs attention.
@@ -2110,14 +2094,9 @@ mod tests {
     use halo_server_testserver::{next_code, TestHaloServer, PASSWORD, USERNAME};
 
     use super::*;
+    use crate::worker::blocking as off;
 
     const PASSPHRASE: &str = "a long halo passphrase 2026";
-
-    /// Runs blocking FFI work on a plain thread, as the app's tasks do (not a
-    /// Tokio blocking thread: the core refuses server calls from inside a runtime).
-    async fn off<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        crate::worker::blocking(f).await
-    }
 
     /// Signs in as `ada`, sets up the key pair and makes a vault; the pane is
     /// open on it, with its first lists loaded.
@@ -2173,7 +2152,7 @@ mod tests {
 
     async fn reload(pane: &mut MembersPane) {
         let info = call(pane, |m| m.list()).await;
-        let _ = pane.update(MembersMessage::Loaded(info));
+        let _ = pane.update(MembersMessage::Loaded(pane.list_gen, info));
     }
 
     fn member<'a>(pane: &'a MembersPane, name: &str) -> Option<&'a MemberInfo> {
@@ -2212,6 +2191,31 @@ mod tests {
         let (change, planned) = pane.plan().expect("the form has a call to make");
         let result = call(pane, move |m| execute(m, planned)).await;
         pane.update(MembersMessage::Changed(change, result)).1
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sharing_save_freezes_the_submitted_credential_and_holders() {
+        let server = TestHaloServer::start(0).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pane, _account) = open_pane(&server, dir.path()).await;
+        // Drive the completion ourselves without launching a worker.
+        pane.members = None;
+        use MembersMessage as M;
+        let _ = pane.update(M::PickCredential("db".into()));
+        let _ = pane.update(M::SharingLoaded("db".into(), Ok(vec![])));
+        let _ = pane.update(M::ToggleShare("cy".into(), true));
+        let _ = pane.update(M::SaveSharing);
+        assert!(pane.busy);
+        let _ = pane.update(M::ToggleShare("cy".into(), false));
+        let _ = pane.update(M::PickCredential("other".into()));
+        let _ = pane.update(M::SharingLoaded("db".into(), Ok(vec![])));
+        let _ = pane.update(M::Changed(Change::Sharing, Ok(())));
+        let sharing = pane.sharing.as_ref().unwrap();
+        assert_eq!(sharing.credential, "db");
+        assert_eq!(sharing.original, BTreeSet::from(["cy".to_owned()]));
+        assert_eq!(sharing.ticked, sharing.original);
+        let _ = pane.update(M::ToggleShare("cy".into(), false));
+        assert!(pane.sharing.as_ref().unwrap().ticked.is_empty());
     }
 
     /// A Viewer on another computer gets the vault read-only: no editing in
@@ -2332,7 +2336,6 @@ mod tests {
         assert!(pane.loaded && pane.is_manager());
         let ada = member(&pane, "ada").unwrap();
         assert!(ada.is_me && ada.role == MemberRole::Manager);
-        let _ = pane.update(MembersMessage::Close);
 
         // Recovery, rules and waiting members load for a Manager.
         let recovery = call(&pane, |m| m.recovery()).await;
@@ -2422,7 +2425,14 @@ mod tests {
         let _ = pane.update(MembersMessage::ToggleHistory);
         assert!(matches!(pane.history, HistoryState::Loading));
         let items = call(&pane, |m| m.history()).await;
-        let _ = pane.update(MembersMessage::HistoryLoaded(items));
+        let old = pane.history_gen;
+        let _ = pane.update(MembersMessage::ToggleHistory);
+        let _ = pane.update(MembersMessage::HistoryLoaded(old, Ok(Vec::new())));
+        assert!(matches!(pane.history, HistoryState::Hidden));
+        let _ = pane.update(MembersMessage::ToggleHistory);
+        let _ = pane.update(MembersMessage::HistoryLoaded(old, Ok(Vec::new())));
+        assert!(matches!(pane.history, HistoryState::Loading));
+        let _ = pane.update(MembersMessage::HistoryLoaded(pane.history_gen, items));
         let HistoryState::Shown(items) = &pane.history else {
             panic!("history shown: {:?}", pane.error);
         };

@@ -23,18 +23,6 @@ extension HaloError {
         return String(message[..<range.lowerBound])
     }
 
-    /// A short heading for errors that have their own wording in the shared-vault spec (§8).
-    var title: String? {
-        switch kind {
-        case .keyChanged: "Key changed"
-        case .memberLogMismatch: "Member list doesn't match"
-        case .keysMismatch: "This vault's keys don't match its signed member list"
-        case .lastManager: "A vault needs a Manager"
-        case .notAllowed: "Not allowed"
-        default: nil
-        }
-    }
-
     var userMessage: String {
         switch self {
         case .Failed(_, let message, _): message

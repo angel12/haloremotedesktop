@@ -27,66 +27,119 @@ pub struct BackupInfo {
     pub created_at: i64,
 }
 
-/// Copies the live database to `dest` with SQLite's online backup API,
-/// through a temporary `<dest>.partial` (an older one left by a crash is
-/// replaced) renamed into place. The copy is taken in one step, a consistent
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Keep SQLite's temporary database and all its sidecars together on the
+/// destination filesystem. Dropping the directory cleans up only this job.
+fn staging_dir(dest: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".halo-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir_in(parent_dir(dest))
+}
+
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// Resolve the parent even when a WAL or the destination doesn't exist yet.
+/// Keep the final component intact because rename and unlink act on it.
+fn entry_path(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a database file name",
+        )
+    })?;
+    Ok(parent_dir(path).canonicalize()?.join(name))
+}
+
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => entry_path(path),
+        result => result,
+    }
+}
+
+/// Check before opening the live file, which may checkpoint its WAL.
+/// Metadata comparisons catch hard links without opening (and closing)
+/// another descriptor for a database with active SQLite locks.
+fn guard_live(live: &Path, other: &Path) -> std::io::Result<()> {
+    let entry = entry_path(other)?;
+    let candidate = resolved(other)?;
+    let actual = resolved(live)?;
+    let original = entry_path(live)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let protected = sidecar(&actual, suffix);
+        let aliases = entry == sidecar(&original, suffix) || candidate == protected;
+        #[cfg(unix)]
+        let aliases = aliases || {
+            use std::os::unix::fs::MetadataExt;
+            matches!((protected.metadata(), candidate.metadata()), (Ok(a), Ok(b))
+                if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+        };
+        if aliases {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "backup path overlaps the live database or a SQLite sidecar",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copies the live database to a private file with SQLite's online backup
+/// API, then renames it into place. The copy is taken in one step, a consistent
 /// snapshot that writers can't restart (WAL readers don't block them).
 /// Returns the size in bytes.
 pub fn backup_to(db: &Db, dest: &Path) -> Result<u64, StoreError> {
-    let partial = dest.with_extension("partial");
-    match std::fs::remove_file(&partial) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
+    guard_live(db.path(), dest)?;
+    let staging = staging_dir(dest)?;
+    let partial = staging.path().join("backup.db");
     create_private(&partial)?;
-    let copied = db.run_blocking(|conn| -> Result<(), StoreError> {
+    db.run_blocking(|conn| -> Result<(), StoreError> {
         let mut out = Connection::open(&partial)?;
         let backup = Backup::new(conn, &mut out)?;
         loop {
             match backup.step(-1)? {
                 StepResult::Done => return Ok(()),
+                // Incremental copies can restart indefinitely under sustained writes.
+                #[cfg(test)]
+                StepResult::More => panic!("the snapshot must finish in one successful step"),
                 // Retry: a lock was briefly unavailable.
                 _ => std::thread::sleep(Duration::from_millis(50)),
             }
         }
-    });
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(&partial);
-        return Err(e);
-    }
+    })?;
+    let size = std::fs::metadata(&partial)?.len();
     std::fs::rename(&partial, dest)?;
-    Ok(std::fs::metadata(dest)?.len())
+    Ok(size)
 }
 
 /// `halo-server restore <backup>`, with the server stopped: takes the live
 /// database for itself ([`hold_live`]; refuses with
 /// [`StoreError::DatabaseInUse`] while anything else has it open, changing
-/// nothing), checks the backup, copies it to `<data>/halo.db.restoring`,
+/// nothing), checks the backup, copies it into private staging,
 /// gives it a new store epoch (so every device starts over, whatever its
 /// cursor) and only then renames it over `<data>/halo.db`, after removing the
 /// old database's `-wal` (already folded in) and `-shm`. Returns the new
 /// epoch.
 pub fn restore(source: &Path, data: &DataDir) -> Result<String, StoreError> {
     let live = data.db_path();
-    let staged = live.with_extension("db.restoring");
+    guard_live(&live, source)?;
     // Held until the swap is done, so no server opens the old file meanwhile.
     let held = hold_live(&live)?;
-    let remove = |path: &Path| match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    };
-    let sidecars = |db: &Path| -> std::io::Result<()> {
-        for suffix in ["-wal", "-shm"] {
-            let mut name = db.as_os_str().to_owned();
-            name.push(suffix);
-            remove(Path::new(&name))?;
-        }
-        Ok(())
-    };
-    remove(&staged)?;
-    sidecars(&staged)?;
+    let staging = staging_dir(&live)?;
+    let staged = staging.path().join("restore.db");
     create_private(&staged)?;
-    let epoch = (|| -> Result<String, StoreError> {
+    let epoch = {
         let from = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|_| StoreError::NotABackup(source.to_path_buf()))?;
         let tables: i64 = from
@@ -118,15 +171,7 @@ pub fn restore(source: &Path, data: &DataDir) -> Result<String, StoreError> {
         let epoch = crate::store::new_store_epoch(&conn)?;
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         conn.close().map_err(|(_, e)| e)?;
-        Ok(epoch)
-    })();
-    let epoch = match epoch {
-        Ok(epoch) => epoch,
-        Err(e) => {
-            let _ = remove(&staged);
-            let _ = sidecars(&staged);
-            return Err(e);
-        }
+        epoch
     };
     if let Some(conn) = &held {
         // Out of WAL mode, still holding the lock: SQLite removes the (empty)
@@ -136,9 +181,13 @@ pub fn restore(source: &Path, data: &DataDir) -> Result<String, StoreError> {
         conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
         conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")?;
     }
-    sidecars(&live)?;
+    for suffix in ["-wal", "-shm"] {
+        match std::fs::remove_file(sidecar(&live, suffix)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
     std::fs::rename(&staged, &live)?;
-    sidecars(&staged)?;
     drop(held);
     // The restore is done: a failure to say so in the audit log is reported,
     // not an error (the database is already the backup).
@@ -254,24 +303,45 @@ fn is_backup_name(name: &str) -> bool {
     name.starts_with(PREFIX) && name.ends_with(SUFFIX)
 }
 
+/// Compare same-second sequence numbers numerically, including after -9.
+fn backup_key(path: &Path) -> (&str, u64) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let Some((base, number)) = stem.rsplit_once('-') else {
+        return (stem, 0);
+    };
+    // The last dash of an unsuffixed name separates the date and time.
+    if base.matches('-').count() == 2 {
+        if let Ok(n) = number.parse() {
+            return (base, n);
+        }
+    }
+    (stem, 0)
+}
+
 /// Backup files in `dir`, oldest first.
 fn backups_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(is_backup_name)
-            })
-            .collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    // By stem, so `…-030000` sorts before its same-second twin `…-030000-1`.
-    files.sort_by_key(|p| p.file_stem().map(|s| s.to_os_string()));
-    Ok(files)
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_backup_name) {
+            let meta = entry.metadata()?;
+            if meta.is_file() {
+                files.push((meta.modified()?, entry.path()));
+            }
+        }
+    }
+    // Local filenames run backwards during the autumn clock change.
+    // Cache modification times once, and break ties on coarse filesystems.
+    files.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then_with(|| backup_key(a).cmp(&backup_key(b))));
+    Ok(files.into_iter().map(|(_, path)| path).collect())
 }
 
 /// Deletes all but the newest `keep` backups; returns what it removed.
@@ -307,20 +377,42 @@ pub fn last_backup(dir: &Path) -> std::io::Result<Option<BackupInfo>> {
 /// Writes a new backup into `dir` named for local time `now`, then prunes to `keep`.
 pub fn backup_into(db: &Db, dir: &Path, now: i64, keep: usize) -> Result<BackupInfo, StoreError> {
     create_private_dir(dir)?;
+    // Manual and nightly jobs must agree on a free name and finish pruning
+    // before the next job starts. Lock the directory across processes on Unix.
+    #[cfg(unix)]
+    let _guard = {
+        let directory = std::fs::File::open(dir)?;
+        directory.lock()?;
+        directory
+    };
+    #[cfg(not(unix))]
+    static JOBS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(not(unix))]
+    let _guard = JOBS.lock().unwrap_or_else(|e| e.into_inner());
     let local = Local
         .timestamp_opt(now, 0)
         .single()
         .map(|t| t.naive_local())
         .unwrap_or_default();
-    let mut path = dir.join(file_name(local));
-    let mut n = 1;
-    while path.exists() {
-        path = dir.join(format!(
-            "{}-{n}{SUFFIX}",
-            file_name(local).trim_end_matches(SUFFIX)
-        ));
-        n += 1;
-    }
+    // Pruning can leave gaps. Reusing one would make this copy the oldest
+    // in its second and prune it immediately.
+    let name = file_name(local);
+    let stem = name.trim_end_matches(SUFFIX);
+    let existing = backups_in(dir)?;
+    let path = match existing
+        .iter()
+        .map(|p| backup_key(p))
+        .filter(|(base, _)| *base == stem)
+        .max_by_key(|(_, n)| *n)
+    {
+        None => dir.join(&name),
+        Some((_, last)) => {
+            let next = last
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("backup sequence exhausted"))?;
+            dir.join(format!("{stem}-{next}{SUFFIX}"))
+        }
+    };
     let size = backup_to(db, &path)?;
     prune(dir, keep)?;
     Ok(BackupInfo {
@@ -343,16 +435,21 @@ pub fn next_run(now: NaiveDateTime, hour: u8) -> NaiveDateTime {
     }
 }
 
-/// How long to sleep from the real local time until the next backup.
+/// Resolve a missing wall-clock time from the scheduled date, even when
+/// the scheduler started the previous evening. Some gaps are only 30 minutes.
+fn resolve_run<T>(
+    next: NaiveDateTime,
+    mut resolve: impl FnMut(NaiveDateTime) -> Option<T>,
+) -> Option<T> {
+    (0..=24 * 60).find_map(|minutes| resolve(next + chrono::Duration::minutes(minutes)))
+}
+
 fn until_next(hour: u8) -> Duration {
     let now = Local::now();
     let next = next_run(now.naive_local(), hour);
-    let at = Local
-        .from_local_datetime(&next)
-        .earliest()
-        // A DST gap swallowed the hour: run an hour later.
-        .unwrap_or_else(|| now + chrono::Duration::hours(1));
-    (at - now).to_std().unwrap_or(Duration::from_secs(60))
+    resolve_run(next, |time| Local.from_local_datetime(&time).earliest())
+        .and_then(|at| (at - now).to_std().ok())
+        .unwrap_or(Duration::from_secs(86_400))
 }
 
 /// Appends `backup.made` (actor `system`; `file` is the file's name, `bytes`
@@ -460,6 +557,36 @@ mod tests {
     }
 
     #[test]
+    fn missing_hour_runs_once_at_the_end_of_the_gap() {
+        for now in [at(7, 21, 0), at(8, 0, 15), at(8, 1, 45)] {
+            let run = resolve_run(next_run(now, 2), |time| {
+                (!(at(8, 2, 0)..at(8, 3, 0)).contains(&time)).then_some(time)
+            });
+            assert_eq!(run, Some(at(8, 3, 0)));
+        }
+        assert_eq!(next_run(at(8, 3, 0), 2), at(9, 2, 0));
+    }
+
+    #[test]
+    fn pruning_keeps_the_later_copy_when_clocks_go_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, secs| {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+            path
+        };
+        let earlier = file("halo-20261101-015900.db", 1_800_000_000);
+        let ninth = file("halo-20261101-010000-9.db", 1_800_000_060);
+        let latest = file("halo-20261101-010000-10.db", 1_800_000_060);
+        assert_eq!(last_backup(dir.path()).unwrap().unwrap().path, latest);
+        assert_eq!(prune(dir.path(), 1).unwrap(), [earlier, ninth]);
+        assert!(latest.exists());
+    }
+
+    #[test]
     fn names_sort_by_time() {
         assert_eq!(file_name(at(8, 3, 0)), "halo-20261108-030000.db");
         assert!(file_name(at(8, 3, 0)) < file_name(at(9, 2, 0)));
@@ -499,10 +626,13 @@ mod tests {
             .unwrap();
         assert_eq!(users[0].username, "ada");
         let manual = dir.path().join("manual.db");
-        // A crash left a partial file behind: it is replaced.
+        // The old staging name may belong to another job.
         std::fs::write(manual.with_extension("partial"), b"junk").unwrap();
         assert!(backup_to(&db, &manual).unwrap() > 0);
-        assert!(!manual.with_extension("partial").exists());
+        assert_eq!(
+            std::fs::read(manual.with_extension("partial")).unwrap(),
+            b"junk"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -514,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_finishes_while_writes_keep_coming() {
+    fn a_backup_finishes_during_an_open_write_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("halo.db")).unwrap();
         db.run_blocking(|conn| -> Result<(), StoreError> {
@@ -525,33 +655,24 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = {
-            let (db, stop) = (db.clone(), stop.clone());
-            std::thread::spawn(move || {
-                let mut writes = 0u64;
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    db.run_blocking(|conn| -> Result<usize, StoreError> {
-                        Ok(conn.execute("INSERT INTO filler (body) VALUES (zeroblob(64))", [])?)
-                    })
-                    .unwrap();
-                    writes += 1;
-                }
-                writes
-            })
-        };
-        // Let the writer get going, then back up while it writes.
-        std::thread::sleep(Duration::from_millis(20));
+        // Hold a write transaction on a separate WAL connection for the entire copy.
+        let mut writer = crate::db::open_connection(db.path()).unwrap();
+        let tx = writer.transaction().unwrap();
+        tx.execute("INSERT INTO filler (body) VALUES (zeroblob(64))", [])
+            .unwrap();
         let dest = dir.path().join("busy.db");
         let size = backup_to(&db, &dest).unwrap();
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(writer.join().unwrap() > 0);
+        tx.commit().unwrap();
         assert!(size > 4 * 1024 * 1024);
         let copy = Connection::open(&dest).unwrap();
         let rows: i64 = copy
             .query_row("SELECT COUNT(*) FROM filler", [], |row| row.get(0))
             .unwrap();
-        assert!(rows >= 1000);
+        assert_eq!(rows, 1000);
+        let live_rows: i64 = writer
+            .query_row("SELECT COUNT(*) FROM filler", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(live_rows, 1001);
     }
 
     /// A data folder whose live database has user "root", and a backup of it
@@ -582,10 +703,96 @@ mod tests {
         names
     }
 
-    fn sidecar(db: &Path, suffix: &str) -> PathBuf {
-        let mut name = db.as_os_str().to_owned();
-        name.push(suffix);
-        PathBuf::from(name)
+    #[test]
+    fn partial_destination_works_and_failed_publication_cleans_up() {
+        let (dir, data, _) = data_with_backup();
+        let db = Db::open(&data.db_path()).unwrap();
+        let dest = dir.path().join("manual.partial");
+        std::fs::write(&dest, b"previous").unwrap();
+        backup_to(&db, &dest).unwrap();
+        assert_eq!(users(&dest), ["root"]);
+        let blocked = dir.path().join("directory");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(backup_to(&db, &blocked).is_err());
+        assert!(blocked.is_dir());
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".halo-")));
+    }
+
+    #[test]
+    fn concurrent_managed_backups_claim_distinct_names_and_prune() {
+        let (dir, data, _) = data_with_backup();
+        let db = Db::open(&data.db_path()).unwrap();
+        let backups = dir.path().join("backups");
+        let barrier = std::sync::Barrier::new(12);
+        let mut paths = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        backup_into(&db, &backups, 1_800_000_000, 3).unwrap().path
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 12);
+        let kept = backups_in(&backups).unwrap();
+        assert_eq!(kept.len(), 3);
+        assert_eq!(backup_key(&kept[2]).1, 11);
+        for path in kept {
+            assert_eq!(users(&path), ["root"]);
+        }
+    }
+
+    #[test]
+    fn restore_preserves_input_at_the_old_staging_name() {
+        let (_dir, data, backup) = data_with_backup();
+        let source = data.db_path().with_extension("db.restoring");
+        std::fs::rename(backup, &source).unwrap();
+        let before = std::fs::read(&source).unwrap();
+        restore(&source, &data).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+        assert_eq!(users(&data.db_path()), ["root"]);
+    }
+
+    #[test]
+    fn backup_and_restore_refuse_live_paths_and_aliases() {
+        let (dir, data, _) = data_with_backup();
+        let live = data.db_path();
+        let db = Db::open(&live).unwrap();
+        let mut paths = vec![
+            live.clone(),
+            sidecar(&live, "-wal"),
+            sidecar(&live, "-shm"),
+            sidecar(&live, "-journal"),
+        ];
+        #[cfg(unix)]
+        {
+            let hard = dir.path().join("hard");
+            std::fs::hard_link(&live, &hard).unwrap();
+            let soft = dir.path().join("soft");
+            std::os::unix::fs::symlink(&live, &soft).unwrap();
+            paths.extend([hard, soft]);
+        }
+        let before = files(&live);
+        for path in &paths {
+            assert!(backup_to(&db, path).is_err(), "{}", path.display());
+        }
+        assert_eq!(files(&live), before);
+        drop(db);
+        let before = files(&live);
+        for path in paths {
+            assert!(restore(&path, &data).is_err(), "{}", path.display());
+            assert_eq!(files(&live), before);
+        }
     }
 
     /// The live database and its sidecars, byte for byte (`None`: absent).

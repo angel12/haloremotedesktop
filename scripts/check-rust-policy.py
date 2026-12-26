@@ -11,9 +11,14 @@ for member in workspace["members"]:
     assert manifest.get("lints") == {"workspace": True}, f"{member}: inherit workspace lints"
     assert manifest["package"]["rust-version"] == {"workspace": True}, f"{member}: inherit MSRV"
 msrv = workspace["package"]["rust-version"]
-workflow = (root / ".github/workflows/ci.yml").read_text()
-versions = re.findall(r"(?:toolchain: |cargo \+)(\d+\.\d+\.\d+)", workflow)
-assert versions and all(v == msrv + ".0" for v in versions), "CI compiler must match workspace MSRV"
+workflow = root / ".github/workflows/ci.yml"
+job = re.search(r"^  msrv:\s*\n((?:    .*\n|\n)+)", workflow.read_text(), re.M)
+assert job, f"{workflow}: missing MSRV job"
+for pattern in (r"toolchain:\s*(\S+)", r"cargo \+(\S+)"):
+    versions = re.findall(pattern, job[1])
+    assert versions and all(v == msrv + ".0" for v in versions), (
+        f"{workflow}: expected Rust {msrv}.0 for {pattern}, found {versions}"
+    )
 # The server image's builder (FROM rust:<version>-...) is pinned to the MSRV too.
 images = re.findall(r"^FROM rust:(\d+\.\d+\.\d+)", (root / "Dockerfile").read_text(), re.M)
 assert images and all(v == msrv + ".0" for v in images), "Dockerfile's Rust must match workspace MSRV"

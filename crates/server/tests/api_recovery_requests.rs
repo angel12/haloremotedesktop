@@ -4,46 +4,25 @@
 
 mod common;
 
-use std::collections::HashSet;
-
+use common::recovery::{
+    approve, assert_chain, body, create, drain, first_holder, mine, new_keys, refresh, rows,
+    sealed_for, set_flag, statement,
+};
 use common::shared::{grant_keys, next_event, open_stream, Account};
-use common::{client, expect_error, keys_for, log_keys, sign_in};
-use halo_core_vault::{seal_recovery_seed, RecoverySeed, UserKeyPair};
+use common::{client, expect_error, log_keys, sign_in};
+use halo_core_vault::RecoverySeed;
 use halo_server::admin;
 use halo_server::audit::AuditActor;
 use halo_server::store;
-use halo_server::store::audit::{self as audit_store, AuditFilter, AuditRow, Verification};
 use halo_server::testing::{TestServer, TestUser};
 use halo_server_api::{
-    ApproveRequest, Blob, ErrorCode, KeyPair, MyRecoveryRequest, OpenRequest, PutRecoveryKey,
-    RecoveryKeyUpdate, RecoveryRequestBody, RefreshRequest, RefreshResponse, RequestState,
-    RequestVault, RequestVaultState, ShareSeed, SignInResponse, SignOutReason, StreamEvent,
+    ApproveRequest, Blob, ErrorCode, KeyPair, OpenRequest, RecoveryKeyUpdate, RefreshResponse,
+    RequestState, RequestVault, RequestVaultState, ShareSeed, SignInResponse, SignOutReason,
+    StreamEvent,
 };
-use halo_vault_log::{KeyResetStatement, PublicKeys};
 use uuid::Uuid;
 
 const WEEK: i64 = 7 * 86_400;
-
-/// Flags `user` as a Recovery admin, as the CLI would.
-async fn set_flag(server: &TestServer, user: Uuid) {
-    admin::change_recovery_admin(&server.state, &AuditActor::cli(), user, true)
-        .await
-        .unwrap();
-}
-
-/// A flagged account that set up the server's key with `seed`.
-async fn first_holder(server: &TestServer, name: &str, seed: &RecoverySeed) -> Account {
-    let account = Account::new(server, name).await;
-    set_flag(server, account.id()).await;
-    let public = seed.key_pair().public();
-    let body = PutRecoveryKey {
-        public_x25519: Blob(public.x25519.to_vec()),
-        public_ed25519: Blob(public.ed25519.to_vec()),
-        sealed_seed: Blob(seal_recovery_seed(&account.keys.public(), account.id(), seed).unwrap()),
-    };
-    assert_eq!(account.put("/recovery/key", &body).await.status(), 201);
-    account
-}
 
 /// A user with two signed-in devices ("Test Mac" both) and a key pair.
 struct TwoDevices {
@@ -60,76 +39,10 @@ async fn two_devices(server: &TestServer, name: &str) -> TwoDevices {
     TwoDevices { user, main, other }
 }
 
-/// Fresh keys for a request, unrelated to the account's own.
-fn new_keys() -> UserKeyPair {
-    keys_for(Uuid::new_v4())
-}
-
-fn body(keys: &UserKeyPair) -> RecoveryRequestBody {
-    let public = keys.public();
-    RecoveryRequestBody {
-        public_x25519: Blob(public.x25519.to_vec()),
-        public_ed25519: Blob(public.ed25519.to_vec()),
-        wrapped_by_passphrase: Blob(vec![21; 100]),
-        wrapped_by_recovery: Blob(vec![22; 100]),
-    }
-}
-
-async fn create(account: &Account, keys: &UserKeyPair) -> MyRecoveryRequest {
-    let resp = account.post("/me/recovery-request", &body(keys)).await;
-    assert_eq!(resp.status(), 201, "{:?}", resp.text().await);
-    resp.json().await.unwrap()
-}
-
-async fn mine(account: &Account) -> MyRecoveryRequest {
-    let resp = account.get("/me/recovery-request").await;
-    assert_eq!(resp.status(), 200);
-    resp.json().await.unwrap()
-}
-
 async fn open_requests(holder: &Account) -> Vec<OpenRequest> {
     let resp = holder.get("/recovery/requests").await;
     assert_eq!(resp.status(), 200);
     resp.json().await.unwrap()
-}
-
-/// A `key_reset` statement signed by `signer`.
-fn statement(
-    signer: &RecoverySeed,
-    request_id: Uuid,
-    user_id: Uuid,
-    old: PublicKeys,
-    new: PublicKeys,
-) -> Blob {
-    let st = KeyResetStatement {
-        request_id,
-        user_id,
-        old,
-        new,
-        time: 1_700_000_200,
-    };
-    let signature = signer.key_pair().sign(&st.signing_message());
-    Blob(st.into_signed(signature).to_bytes())
-}
-
-async fn approve(holder: &Account, request: Uuid, statement: Blob) -> reqwest::Response {
-    holder
-        .post(
-            &format!("/recovery/requests/{request}/approve"),
-            &ApproveRequest { statement },
-        )
-        .await
-}
-
-async fn refresh(server: &TestServer, session: &SignInResponse) -> reqwest::Response {
-    client()
-        .post(server.api("/auth/refresh"))
-        .json(&RefreshRequest {
-            refresh: session.refresh.clone(),
-        })
-        .send()
-        .await
-        .unwrap()
 }
 
 /// Renews the account's access token (after the clock moved on).
@@ -139,35 +52,6 @@ async fn renew(server: &TestServer, account: &mut Account) {
     let renewed: RefreshResponse = resp.json().await.unwrap();
     account.session.access = renewed.access;
     account.session.refresh = renewed.refresh;
-}
-
-async fn rows(server: &TestServer, event: &str) -> Vec<AuditRow> {
-    let filter = AuditFilter {
-        event_prefix: Some(event.to_string()),
-        ..AuditFilter::default()
-    };
-    let mut rows = server
-        .state
-        .db()
-        .run(move |conn| audit_store::query(conn, &filter, None, 1000))
-        .await
-        .unwrap();
-    rows.retain(|r| r.event == event);
-    rows.reverse();
-    rows
-}
-
-async fn assert_chain(server: &TestServer) {
-    let verified = server
-        .state
-        .db()
-        .run(|conn| audit_store::verify(conn))
-        .await
-        .unwrap();
-    assert!(
-        matches!(verified, Verification::Intact { .. }),
-        "{verified:?}"
-    );
 }
 
 async fn sql_count(server: &TestServer, sql: &'static str, id: Uuid) -> i64 {
@@ -210,17 +94,6 @@ async fn add_overlay(server: &TestServer, vault: Uuid, user: Uuid) {
         })
         .await
         .unwrap();
-}
-
-/// Every event that arrives until the stream goes quiet.
-async fn drain(socket: &mut common::shared::Socket) -> Vec<StreamEvent> {
-    let mut events = Vec::new();
-    while let Ok(Some(event)) =
-        tokio::time::timeout(std::time::Duration::from_millis(500), next_event(socket)).await
-    {
-        events.push(event);
-    }
-    events
 }
 
 #[tokio::test]
@@ -359,10 +232,14 @@ async fn requests_expire_after_seven_days() {
     assert!(open_requests(&ada).await.is_empty());
 
     // A new request; this one expires on the holder's path instead.
-    let next = create(&bob, &new_keys()).await;
-    server.clock.advance(WEEK + 1);
+    let keys = new_keys();
+    let next = create(&bob, &keys).await;
+    // Refresh before expiry so approval is the first request to sweep it.
+    server.clock.advance(WEEK - 1);
     renew(&server, &mut bob).await;
     renew(&server, &mut ada).await;
+    server.clock.advance(2);
+    assert_eq!(rows(&server, "recovery.request_expired").await.len(), 1);
     let old = log_keys(&bob.keys);
     let st = statement(&seed, next.id, bob.id(), old, log_keys(&keys));
     expect_error(
@@ -448,14 +325,14 @@ async fn approval_swaps_the_keys_and_signs_out_the_other_devices() {
     let ada = first_holder(&server, "ada", &seed).await;
     let TwoDevices {
         user,
-        main: bob,
+        main: mut bob,
         other,
     } = two_devices(&server, "bob").await;
 
     // Bob is a confirmed holder too.
-    set_flag(&server, bob.id()).await;
+    set_flag(&server, bob.id(), true).await;
     let share = ShareSeed {
-        sealed_seed: Blob(seal_recovery_seed(&bob.keys.public(), bob.id(), &seed).unwrap()),
+        sealed_seed: sealed_for(&bob, &seed),
     };
     assert_eq!(
         ada.put(&format!("/recovery/holders/{}", bob.id()), &share)
@@ -518,12 +395,11 @@ async fn approval_swaps_the_keys_and_signs_out_the_other_devices() {
             recovery_request: RequestState::Approved
         })
     );
-    let heard: HashSet<String> = drain(&mut ada_stream)
-        .await
-        .iter()
-        .map(|e| serde_json::to_string(e).unwrap())
-        .collect();
+    let heard = drain(&mut ada_stream).await;
     for expected in [
+        StreamEvent::RecoveryHolders {
+            recovery_holders: 1,
+        },
         StreamEvent::RecoveryRequests {
             recovery_requests: 0,
         },
@@ -534,10 +410,7 @@ async fn approval_swaps_the_keys_and_signs_out_the_other_devices() {
             pending_recovers: off,
         },
     ] {
-        assert!(
-            heard.contains(&serde_json::to_string(&expected).unwrap()),
-            "{expected:?} not in {heard:?}"
-        );
+        assert!(heard.contains(&expected), "{expected:?} not in {heard:?}");
     }
 
     // The new keys are served; the old wraps are gone.
@@ -561,6 +434,8 @@ async fn approval_swaps_the_keys_and_signs_out_the_other_devices() {
     let renewed: RefreshResponse = resp.json().await.unwrap();
     assert!(!renewed.keys_reset);
     assert_eq!(renewed.recovery_request, Some(RequestState::Approved));
+    bob.session.access = renewed.access;
+    bob.session.refresh = renewed.refresh;
 
     // Overlays under the lost key are gone (only bob's).
     assert_eq!(
@@ -592,8 +467,7 @@ async fn approval_swaps_the_keys_and_signs_out_the_other_devices() {
         .await,
         2
     );
-    let seen =
-        mine(&Account::adopt(&server, "bob", renewed_session(&bob, &renewed), false).await).await;
+    let seen = mine(&bob).await;
     assert_eq!(seen.state, RequestState::Approved);
     let mut expected = vec![
         RequestVault {
@@ -606,7 +480,7 @@ async fn approval_swaps_the_keys_and_signs_out_the_other_devices() {
         },
     ];
     expected.sort_by_key(|v| v.vault_id);
-    let mut got = seen.vaults.clone();
+    let mut got = seen.vaults;
     got.sort_by_key(|v| v.vault_id);
     assert_eq!(got, expected);
 
@@ -671,13 +545,6 @@ async fn approval_swaps_the_keys_and_signs_out_the_other_devices() {
         }]
     );
     assert_chain(&server).await;
-}
-
-fn renewed_session(account: &Account, renewed: &RefreshResponse) -> SignInResponse {
-    let mut session = account.session.clone();
-    session.access = renewed.access.clone();
-    session.refresh = renewed.refresh.clone();
-    session
 }
 
 #[tokio::test]
@@ -927,6 +794,30 @@ async fn the_nightly_job_expires_overdue_requests() {
         })
     );
     assert_chain(&server).await;
+}
+
+#[tokio::test]
+async fn an_admin_reset_expires_an_overdue_request_and_notifies_holders() {
+    let server = TestServer::start().await;
+    let ada = first_holder(&server, "ada", &RecoverySeed::generate()).await;
+    let bob = Account::new(&server, "bob").await;
+    let made = create(&bob, &new_keys()).await;
+    let mut holder_stream = open_stream(&server, &ada.session).await;
+
+    server.clock.advance(WEEK + 1);
+    admin::reset_keys(&server.state, &AuditActor::cli(), bob.id())
+        .await
+        .unwrap();
+    let expired = rows(&server, "recovery.request_expired").await;
+    assert_eq!(expired.len(), 1);
+    assert!(expired[0].details.contains(&made.id.to_string()));
+    assert!(rows(&server, "recovery.request_denied").await.is_empty());
+    assert_eq!(
+        next_event(&mut holder_stream).await,
+        Some(StreamEvent::RecoveryRequests {
+            recovery_requests: 0
+        })
+    );
 }
 
 #[tokio::test]

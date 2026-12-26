@@ -19,7 +19,7 @@ use tokio::time::Instant;
 pub use halo_proto_proxmox::model::{GuestRef, Kind as GuestKind};
 pub use halo_proto_proxmox::ApiToken;
 
-use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
+use crate::driver::{resolved_target, ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 use crate::events::{
     CredentialPromptKind, GuestPower, InputEvent, NetworkKind, PowerAction, PromptReason,
     RemoteSize, SessionEvent, SessionState, TermSize,
@@ -519,16 +519,7 @@ impl<E: ProxmoxEnvironment> Driver for ProxmoxDriver<E> {
         &mut self,
         ctx: ConnectCtx<'_>,
     ) -> Result<(ProxmoxReader, ProxmoxWriter), ConnectError> {
-        let target = match self.env.resolve() {
-            Ok(target) => {
-                self.cached = Some(target.clone());
-                target
-            }
-            Err(e) => match &self.cached {
-                Some(target) => target.clone(),
-                None => return Err(ConnectError::Internal(e.to_string())),
-            },
-        };
+        let target = resolved_target(self.env.resolve(), &mut self.cached)?;
         let Some(chosen) = target.guest.clone() else {
             return Err(ConnectError::Internal(
                 "Choose a guest in the inspector first.".into(),

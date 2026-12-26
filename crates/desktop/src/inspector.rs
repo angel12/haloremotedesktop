@@ -11,7 +11,7 @@ use halo_ffi::{
     HaloCore, InspectorModel, OriginModel, ProtocolTag, Target,
 };
 use iced::widget::{button, column, container, pick_list, row};
-use iced::{Element, Fill, Task};
+use iced::{Element, Fill};
 
 use crate::app::{protocol_name, PROTOCOLS};
 use crate::ui::{self, Icon};
@@ -48,9 +48,6 @@ pub enum InspectorMessage {
     RemoveConnection(String),
     MakeDefault(String),
     ChooseGuest,
-    /// Closes the pane. The column stays open now, so nothing sends it.
-    #[allow(dead_code)]
-    Done,
 }
 
 /// What the app does after a message.
@@ -62,7 +59,6 @@ pub enum Outcome {
         host: String,
         endpoint: String,
     },
-    Close,
 }
 
 /// RDP's resolution modes, as the core names them.
@@ -297,26 +293,29 @@ impl Inspector {
         }
     }
 
-    pub fn update(&mut self, message: InspectorMessage) -> (Task<InspectorMessage>, Outcome) {
-        let viewing = matches!(
-            message,
-            InspectorMessage::Open(_) | InspectorMessage::Back | InspectorMessage::Done
-        );
+    pub fn update(&mut self, message: InspectorMessage) -> Outcome {
+        let viewing = matches!(message, InspectorMessage::Open(_) | InspectorMessage::Back);
         if self.read_only && !viewing {
-            return (Task::none(), Outcome::Stay);
+            return Outcome::Stay;
         }
-        let outcome = match message {
+        match message {
             InspectorMessage::Draft(key, value) => {
                 self.drafts.insert(key, value);
                 Outcome::Stay
             }
             InspectorMessage::Save(key) => {
-                let base = key.split('.').next().unwrap_or(&key).to_owned();
-                let Some(field) = self.field(&base).cloned() else {
-                    return (Task::none(), Outcome::Stay);
+                let Some(field) = self.field(&key) else {
+                    return Outcome::Stay;
                 };
-                match self.typed(&field) {
-                    Ok(input) => self.set(&base, input),
+                // Enter on an untouched field isn't an edit. Resolution drafts
+                // live under the width and height subkeys instead.
+                if !matches!(field.kind, FieldKind::Resolution { .. })
+                    && !self.drafts.contains_key(&key)
+                {
+                    return Outcome::Stay;
+                }
+                match self.typed(field) {
+                    Ok(input) => self.set(&key, input),
                     Err(e) => {
                         self.error = Some(e);
                         Outcome::Stay
@@ -399,9 +398,7 @@ impl Inspector {
                 },
                 _ => Outcome::Stay,
             },
-            InspectorMessage::Done => Outcome::Close,
-        };
-        (Task::none(), outcome)
+        }
     }
 
     fn endpoint_change(
@@ -707,16 +704,15 @@ impl Inspector {
 
     /// A computer's connections, or a folder's per-protocol defaults.
     fn links_view<'a>(&'a self, model: &'a InspectorModel) -> Element<'a, InspectorMessage> {
-        let endpoints = self.core.node(self.node.clone()).map(|n| n.endpoints).ok();
-        let is_host = model
-            .links
-            .iter()
-            .all(|l| matches!(l.target, Target::Endpoint { .. }))
-            && endpoints.is_some()
-            && self
-                .core
-                .node(self.node.clone())
-                .is_ok_and(|n| n.kind == halo_ffi::NodeKindTag::Host);
+        let node = self.core.node(self.node.clone()).ok();
+        let is_host = node
+            .as_ref()
+            .is_some_and(|n| n.kind == halo_ffi::NodeKindTag::Host)
+            && model
+                .links
+                .iter()
+                .all(|l| matches!(l.target, Target::Endpoint { .. }));
+        let endpoints = node.map(|n| n.endpoints).unwrap_or_default();
         let title = if is_host {
             "Connections"
         } else {
@@ -742,7 +738,7 @@ impl Inspector {
                 );
                 continue;
             };
-            let found = endpoints.iter().flatten().find(|e| &e.id == endpoint);
+            let found = endpoints.iter().find(|e| &e.id == endpoint);
             let default = found.is_some_and(|e| e.is_default);
             let mut head = row![].spacing(ui::SPACE_S).align_y(iced::Center);
             if let Some(e) = found {
@@ -844,7 +840,7 @@ mod tests {
             "nas",
             "not saved while typing"
         );
-        let (_, outcome) = i.update(InspectorMessage::Save("name".into()));
+        let outcome = i.update(InspectorMessage::Save("name".into()));
         assert!(matches!(outcome, Outcome::Changed));
         assert_eq!(core.node(host).unwrap().name, "storage");
         assert_eq!(
@@ -853,6 +849,73 @@ mod tests {
                 value: "storage".into()
             }
         );
+    }
+
+    #[test]
+    fn enter_preserves_untouched_tags_but_an_empty_draft_clears_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, host) = computer(&dir);
+        let mut i = Inspector::open("v".into(), host, core);
+        let save = || InspectorMessage::Save("tags".into());
+        let _ = i.update(InspectorMessage::Draft("tags".into(), "lab, nas".into()));
+        assert!(matches!(i.update(save()), Outcome::Changed));
+        assert!(matches!(i.update(save()), Outcome::Stay));
+        i.reload();
+        assert_eq!(
+            value(&i, "tags"),
+            FieldValue::Tags {
+                values: vec!["lab".into(), "nas".into()]
+            }
+        );
+        let _ = i.update(InspectorMessage::Draft("tags".into(), String::new()));
+        assert!(matches!(i.update(save()), Outcome::Changed));
+        assert_eq!(value(&i, "tags"), FieldValue::Tags { values: vec![] });
+    }
+
+    #[test]
+    fn saves_dotted_keys_and_resolution_parts_on_their_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, host) = computer(&dir);
+        let ssh = core.node(host.clone()).unwrap().endpoints[0].id.clone();
+        let rdp = core.add_endpoint(host.clone(), ProtocolTag::Rdp).unwrap();
+        let mut i = Inspector::open("v".into(), host.clone(), core);
+        let _ = i.update(InspectorMessage::Open(Target::Endpoint {
+            host: host.clone(),
+            endpoint: ssh,
+        }));
+        let _ = i.update(InspectorMessage::Draft("ssh.font_size".into(), "19".into()));
+        let _ = i.update(InspectorMessage::Save("ssh.font_size".into()));
+        assert_eq!(
+            value(&i, "ssh.font_size"),
+            FieldValue::Integer { value: 19 }
+        );
+
+        let _ = i.update(InspectorMessage::Open(Target::Endpoint {
+            host,
+            endpoint: rdp,
+        }));
+        let _ = i.update(InspectorMessage::Resolution(
+            "rdp.resolution".into(),
+            ResolutionMode::Fixed,
+        ));
+        let _ = i.update(InspectorMessage::Draft(
+            "rdp.resolution.width".into(),
+            "1600".into(),
+        ));
+        let _ = i.update(InspectorMessage::Draft(
+            "rdp.resolution.height".into(),
+            "900".into(),
+        ));
+        let _ = i.update(InspectorMessage::Save("rdp.resolution".into()));
+        assert_eq!(
+            value(&i, "rdp.resolution"),
+            FieldValue::Resolution {
+                mode: "fixed".into(),
+                width: 1600,
+                height: 900
+            }
+        );
+        assert!(i.drafts.is_empty());
     }
 
     #[test]

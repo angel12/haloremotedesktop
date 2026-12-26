@@ -8,12 +8,6 @@ struct TabsFile: Codable, Equatable {
         var vaultId: String?
         var hostId: String
         var endpointId: String
-
-        init(vaultId: String? = nil, hostId: String, endpointId: String) {
-            self.vaultId = vaultId
-            self.hostId = hostId
-            self.endpointId = endpointId
-        }
     }
 
     var tabs: [Entry]

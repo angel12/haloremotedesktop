@@ -32,16 +32,6 @@ fn tilde_key(n: u8, m: Modifiers) -> Vec<u8> {
     }
 }
 
-/// F1–F4: `ESC O x`, or `ESC [ 1 ; m x` with modifiers.
-fn ss3_key(letter: char, m: Modifiers) -> Vec<u8> {
-    let param = modifier_param(m);
-    if param > 1 {
-        format!("\x1b[1;{param}{letter}").into_bytes()
-    } else {
-        format!("\x1bO{letter}").into_bytes()
-    }
-}
-
 /// The control character Ctrl+`c` sends, if any.
 fn control(c: char) -> Option<u8> {
     match c.to_ascii_lowercase() {
@@ -86,10 +76,10 @@ pub fn encode(key: &Key, m: Modifiers, text: Option<&str>, mode: TermMode) -> Op
                 Named::Delete => tilde_key(3, m),
                 Named::PageUp => tilde_key(5, m),
                 Named::PageDown => tilde_key(6, m),
-                Named::F1 => ss3_key('P', m),
-                Named::F2 => ss3_key('Q', m),
-                Named::F3 => ss3_key('R', m),
-                Named::F4 => ss3_key('S', m),
+                Named::F1 => cursor_key('P', m, TermMode::APP_CURSOR),
+                Named::F2 => cursor_key('Q', m, TermMode::APP_CURSOR),
+                Named::F3 => cursor_key('R', m, TermMode::APP_CURSOR),
+                Named::F4 => cursor_key('S', m, TermMode::APP_CURSOR),
                 Named::F5 => tilde_key(15, m),
                 Named::F6 => tilde_key(17, m),
                 Named::F7 => tilde_key(18, m),
@@ -192,6 +182,10 @@ mod tests {
         assert_eq!(
             encode(&Key::Named(Named::F1), m, None, none),
             Some(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            encode(&Key::Named(Named::F4), Modifiers::CTRL, None, none),
+            Some(b"\x1b[1;5S".to_vec())
         );
         assert_eq!(
             encode(&Key::Named(Named::F12), m, None, none),

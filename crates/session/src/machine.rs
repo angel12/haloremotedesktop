@@ -18,6 +18,7 @@ pub(crate) enum Command {
     Resize(TermSize),
     Input(InputEvent),
     Clipboard(String),
+    RichClipboard(Vec<halo_proto_rdp::clipboard::ClipboardPart>),
     RequestSize(RemoteSize),
     Power(PowerAction),
     /// Skip the current backoff wait.
@@ -91,6 +92,7 @@ enum WriteOp {
     Resize(TermSize),
     Input(InputEvent),
     Clipboard(String),
+    RichClipboard(Vec<halo_proto_rdp::clipboard::ClipboardPart>),
     RequestSize(RemoteSize),
     Power(PowerAction),
     Close,
@@ -114,6 +116,7 @@ impl WriterTask {
                     WriteOp::Resize(size) => writer.resize(size).await,
                     WriteOp::Input(event) => writer.input(event).await,
                     WriteOp::Clipboard(text) => writer.send_clipboard(text).await,
+                    WriteOp::RichClipboard(parts) => writer.send_rich_clipboard(parts).await,
                     WriteOp::RequestSize(size) => writer.request_size(size).await,
                     WriteOp::Power(action) => writer.power(action).await,
                     WriteOp::Close => return writer.close().await,
@@ -162,6 +165,7 @@ impl Ctl<'_> {
             Command::Send(_)
             | Command::Input(_)
             | Command::Clipboard(_)
+            | Command::RichClipboard(_)
             | Command::Power(_)
             | Command::Reconnect
             | Command::Close => {}
@@ -252,13 +256,22 @@ pub(crate) async fn run<D: Driver>(
         };
         // A machine found off, by its reader or by a reconnect, isn't retried.
         let step = match step {
-            Step::Failed(ConnectError::GuestOff) => guest_off(&mut driver, &mut ctl).await,
-            other => other,
+            Step::Failed(ConnectError::GuestOff) => {
+                let started = guest_off(&mut driver, &mut ctl).await;
+                // Manual Start has the same retry budget as an initial connection.
+                reconnected_at = None;
+                quick_drops = 0;
+                episode = Episode::new();
+                started
+            }
+            other => {
+                reconnected_at = Some(Instant::now());
+                other
+            }
         };
         match step {
             Step::Ready(r, w) => {
                 (reader, writer) = (r, w);
-                reconnected_at = Some(Instant::now());
                 events.push(SessionEvent::Reconnected { at_ms: now_ms() });
                 events.push(SessionEvent::State(SessionState::Connected));
             }
@@ -372,6 +385,7 @@ async fn pump<R: Reader>(reader: &mut R, writer: &WriterTask, ctl: &mut Ctl<'_>)
                 }
                 Some(Command::Input(event)) => writer.send(WriteOp::Input(event)),
                 Some(Command::Clipboard(text)) => writer.send(WriteOp::Clipboard(text)),
+                Some(Command::RichClipboard(parts))=>writer.send(WriteOp::RichClipboard(parts)),
                 Some(Command::RequestSize(size)) => {
                     ctl.wanted = Some(size);
                     writer.send(WriteOp::RequestSize(size));
@@ -492,6 +506,7 @@ impl Command {
     pub(crate) fn cost(&self) -> usize {
         match self {
             Self::Send(b) => b.capacity(),
+            Self::RichClipboard(parts) => halo_proto_rdp::clipboard::cost(parts),
             Self::Clipboard(t) | Self::Input(InputEvent::Text { text: t }) => t.capacity(),
             _ => 0,
         }
@@ -501,6 +516,7 @@ impl WriteOp {
     fn cost(&self) -> usize {
         match self {
             Self::Write(b) => b.capacity(),
+            Self::RichClipboard(parts) => halo_proto_rdp::clipboard::cost(parts),
             Self::Clipboard(t) | Self::Input(InputEvent::Text { text: t }) => t.capacity(),
             _ => 0,
         }

@@ -129,15 +129,25 @@ impl Store {
     /// Moves an unreadable record aside. Never deletes the data.
     pub fn quarantine(&mut self, id: Uuid, reason: &str, now_ms: i64) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
+        Self::copy_to_quarantine(&tx, id, reason, now_ms)?;
+        tx.execute("DELETE FROM records WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn copy_to_quarantine(
+        tx: &rusqlite::Transaction<'_>,
+        id: Uuid,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
         tx.execute(
             "INSERT INTO quarantine (id, rtype, schema, envelope, deleted, version, reason, at)
              SELECT id, rtype, schema, envelope, deleted, version, ?2, ?3
              FROM records WHERE id = ?1",
             params![id, reason, now_ms],
         )?;
-        tx.execute("DELETE FROM records WHERE id = ?1", [id])?;
-        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
-        tx.commit()?;
         Ok(())
     }
 

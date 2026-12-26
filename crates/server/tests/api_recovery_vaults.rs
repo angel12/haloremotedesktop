@@ -8,30 +8,29 @@
 
 mod common;
 
-use std::collections::HashSet;
-
-use common::shared::{grant_keys, next_event, open_stream, Account, Socket};
-use common::{expect_error, keys_for, log_keys, sign_entry};
+use common::recovery::{
+    approve, assert_chain, create, drain, first_holder, new_keys, rows, sealed_for, statement,
+};
+use common::shared::{grant_keys, open_stream, Account};
+use common::{expect_error, log_keys, sign_entry};
 use halo_core_vault::{
-    open_escrow_cak, open_escrow_vault_key, seal_escrow_cak, seal_escrow_vault_key,
-    seal_recovery_seed, RecoverySeed, UserKeyPair, VaultKey,
+    open_escrow_cak, open_escrow_vault_key, seal_escrow_cak, seal_escrow_vault_key, RecoverySeed,
+    UserKeyPair, VaultKey,
 };
 use halo_server::admin;
 use halo_server::audit::AuditActor;
 use halo_server::store;
-use halo_server::store::audit::{self as audit_store, AuditFilter, AuditRow, Verification};
 use halo_server::store::recovery::EscrowRow;
 use halo_server::testing::TestServer;
 use halo_server_api::{
-    AppendLogRequest, AppendLogResponse, ApproveRequest, Blob, CommitRotationRequest, ErrorCode,
-    Escrow, GrantKeys, ManagerPendingRecover, MyRecoveryRequest, PendingRecover, PostSuccessor,
-    PushRequest, PushResponse, PushResult, PutEscrow, PutRecoveryKey, RecordIn, RecoverRequest,
-    RecoveryMaterial, RecoveryRequestBody, RequestVaultState, Role as ApiRole, ScopeSummary,
-    SealedCk, SealedSeed, StartRotationRequest, StartRotationResponse, StreamEvent,
+    AppendLogRequest, AppendLogResponse, Blob, CommitRotationRequest, ErrorCode, Escrow, GrantKeys,
+    ManagerPendingRecover, MyRecoveryRequest, PendingRecover, PostSuccessor, PushRequest,
+    PushResponse, PushResult, PutEscrow, RecordIn, RecoverRequest, RecoveryMaterial,
+    RequestVaultState, Role as ApiRole, ScopeSummary, SealedCk, SealedSeed, StartRotationRequest,
+    StartRotationResponse, StreamEvent,
 };
 use halo_vault_log::{
-    EntryBody, KeyResetStatement, LogEntry, PublicKeys, Role, Scope, SuccessorStatement,
-    RECOVERY_SIGNER,
+    EntryBody, LogEntry, PublicKeys, Role, Scope, SuccessorStatement, RECOVERY_SIGNER,
 };
 use reqwest::Response;
 use uuid::Uuid;
@@ -39,22 +38,6 @@ use uuid::Uuid;
 // ---------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------
-
-/// A flagged account that set up the server's key with `seed`.
-async fn first_holder(server: &TestServer, name: &str, seed: &RecoverySeed) -> Account {
-    let account = Account::new(server, name).await;
-    admin::change_recovery_admin(&server.state, &AuditActor::cli(), account.id(), true)
-        .await
-        .unwrap();
-    let public = seed.key_pair().public();
-    let body = PutRecoveryKey {
-        public_x25519: Blob(public.x25519.to_vec()),
-        public_ed25519: Blob(public.ed25519.to_vec()),
-        sealed_seed: Blob(seal_recovery_seed(&account.keys.public(), account.id(), seed).unwrap()),
-    };
-    assert_eq!(account.put("/recovery/key", &body).await.status(), 201);
-    account
-}
 
 /// The recovery key's public keys as the log names them.
 fn recovery_keys(seed: &RecoverySeed) -> PublicKeys {
@@ -173,59 +156,6 @@ async fn current_key_id(server: &TestServer) -> i64 {
         .id
 }
 
-async fn rows(server: &TestServer, event: &str) -> Vec<AuditRow> {
-    let filter = AuditFilter {
-        event_prefix: Some(event.to_string()),
-        ..AuditFilter::default()
-    };
-    let mut rows = server
-        .state
-        .db()
-        .run(move |conn| audit_store::query(conn, &filter, None, 1000))
-        .await
-        .unwrap();
-    rows.retain(|r| r.event == event);
-    rows.reverse();
-    rows
-}
-
-async fn assert_chain(server: &TestServer) {
-    let verified = server
-        .state
-        .db()
-        .run(|conn| audit_store::verify(conn))
-        .await
-        .unwrap();
-    assert!(
-        matches!(verified, Verification::Intact { .. }),
-        "{verified:?}"
-    );
-}
-
-/// Fresh keys for a recovery request.
-fn new_keys() -> UserKeyPair {
-    keys_for(Uuid::new_v4())
-}
-
-/// A `key_reset` statement signed by `seed`.
-fn statement(
-    seed: &RecoverySeed,
-    request: Uuid,
-    user: Uuid,
-    old: PublicKeys,
-    new: PublicKeys,
-) -> Blob {
-    let st = KeyResetStatement {
-        request_id: request,
-        user_id: user,
-        old,
-        new,
-        time: 1_700_000_200,
-    };
-    let signature = seed.key_pair().sign(&st.signing_message());
-    Blob(st.into_signed(signature).to_bytes())
-}
-
 /// `user` asks for recovery with fresh keys and `holder` approves it with a
 /// statement from `seed`. Returns the new keys and the statement.
 async fn recover_keys(
@@ -244,29 +174,9 @@ async fn recover_keys_from(
     old: PublicKeys,
 ) -> (UserKeyPair, Blob) {
     let keys = new_keys();
-    let public = keys.public();
-    let resp = user
-        .post(
-            "/me/recovery-request",
-            &RecoveryRequestBody {
-                public_x25519: Blob(public.x25519.to_vec()),
-                public_ed25519: Blob(public.ed25519.to_vec()),
-                wrapped_by_passphrase: Blob(vec![21; 100]),
-                wrapped_by_recovery: Blob(vec![22; 100]),
-            },
-        )
-        .await;
-    assert_eq!(resp.status(), 201, "{:?}", resp.text().await);
-    let made: MyRecoveryRequest = resp.json().await.unwrap();
+    let made = create(user, &keys).await;
     let st = statement(seed, made.id, user.id(), old, log_keys(&keys));
-    let resp = holder
-        .post(
-            &format!("/recovery/requests/{}/approve", made.id),
-            &ApproveRequest {
-                statement: st.clone(),
-            },
-        )
-        .await;
+    let resp = approve(holder, made.id, st.clone()).await;
     assert_eq!(resp.status(), 204, "{:?}", resp.text().await);
     (keys, st)
 }
@@ -338,6 +248,7 @@ fn rec(id: impl ToString, rtype: &str) -> RecordIn {
 }
 
 async fn push(account: &Account, vault: Uuid, records: Vec<RecordIn>) {
+    let count = records.len();
     let resp = account
         .post(
             &format!("/vaults/{vault}/records"),
@@ -346,25 +257,11 @@ async fn push(account: &Account, vault: Uuid, records: Vec<RecordIn>) {
         .await;
     assert_eq!(resp.status(), 200);
     let results = resp.json::<PushResponse>().await.unwrap().results;
+    assert_eq!(results.len(), count);
     assert!(
         results.iter().all(|r| matches!(r, PushResult::Ok { .. })),
         "{results:?}"
     );
-}
-
-/// Every event that arrives until the stream goes quiet, as JSON text.
-async fn drain(socket: &mut Socket) -> HashSet<String> {
-    let mut events = HashSet::new();
-    while let Ok(Some(event)) =
-        tokio::time::timeout(std::time::Duration::from_millis(500), next_event(socket)).await
-    {
-        events.insert(serde_json::to_string(&event).unwrap());
-    }
-    events
-}
-
-fn json(event: StreamEvent) -> String {
-    serde_json::to_string(&event).unwrap()
 }
 
 // ---------------------------------------------------------------------
@@ -519,7 +416,7 @@ async fn vaults_take_an_earlier_key_and_move_to_its_successor_through_put_escrow
         statement: Blob(st.into_signed(signature).to_bytes()),
         sealed_seeds: vec![SealedSeed {
             user_id: rex.id(),
-            sealed: Blob(seal_recovery_seed(&rex.keys.public(), rex.id(), &second).unwrap()),
+            sealed: sealed_for(&rex, &second),
         }],
     };
     assert_eq!(rex.post("/recovery/successor", &body).await.status(), 200);
@@ -801,9 +698,9 @@ async fn a_manager_re_adds_a_member_after_an_approved_reset() {
     let (keys, st) = recover_keys(&rex, &seed, &bob).await;
     // The approval reaches the Manager of the vault that needs one.
     let heard = drain(&mut ada_stream).await;
-    assert!(heard.contains(&json(StreamEvent::PendingRecovers {
+    assert!(heard.contains(&StreamEvent::PendingRecovers {
         pending_recovers: vault
-    })));
+    }));
 
     // Managers see who waits, only where holders don't handle it.
     let resp = ada.get(&format!("/vaults/{vault}/pending-recovers")).await;
@@ -900,9 +797,9 @@ async fn a_manager_re_adds_a_member_after_an_approved_reset() {
         log_keys(&keys)
     );
     let heard = drain(&mut ada_stream).await;
-    assert!(heard.contains(&json(StreamEvent::PendingRecovers {
+    assert!(heard.contains(&StreamEvent::PendingRecovers {
         pending_recovers: vault
-    })));
+    }));
     let resp = ada.get(&format!("/vaults/{vault}/pending-recovers")).await;
     assert!(resp
         .json::<Vec<ManagerPendingRecover>>()
@@ -1174,14 +1071,14 @@ async fn holders_recover_members_of_recoverable_vaults() {
     );
     assert!(drain(&mut ada_stream)
         .await
-        .contains(&json(StreamEvent::PendingRecovers {
+        .contains(&StreamEvent::PendingRecovers {
             pending_recovers: on
-        })));
+        }));
     assert!(drain(&mut rex_stream)
         .await
-        .contains(&json(StreamEvent::RecoveryRequests {
+        .contains(&StreamEvent::RecoveryRequests {
             recovery_requests: 0
-        })));
+        }));
 
     // Done: nothing left for holders, and the material is gone.
     let listed: Vec<PendingRecover> = rex.get("/recovery/pending").await.json().await.unwrap();
@@ -1235,12 +1132,12 @@ async fn a_vault_left_behind_by_a_second_recovery_goes_to_its_managers() {
     let mut ada_stream = open_stream(&server, &ada.session).await;
     let (second, _) = recover_keys_from(&rex, &seed, &bob, log_keys(&first)).await;
     let heard = drain(&mut ada_stream).await;
-    assert!(heard.contains(&json(StreamEvent::PendingRecovers {
+    assert!(heard.contains(&StreamEvent::PendingRecovers {
         pending_recovers: behind
-    })));
-    assert!(!heard.contains(&json(StreamEvent::PendingRecovers {
+    }));
+    assert!(!heard.contains(&StreamEvent::PendingRecovers {
         pending_recovers: kept
-    })));
+    }));
 
     // Holders see only `kept`, whose log holds B.
     let listed: Vec<PendingRecover> = rex.get("/recovery/pending").await.json().await.unwrap();
@@ -1379,14 +1276,6 @@ async fn material_needs_a_signed_reset_and_a_recoverable_vault() {
     assert_eq!(err.message, "no approved recovery for that member");
     assert!(pending(&server, vault, bob.id()).await);
 
-    // Recovery off: the Managers handle it.
-    ada.append_ok(vault, EntryBody::RecoveryOff, None).await;
-    expect_error(rex.get(&path).await, 404, ErrorCode::NoPendingRecover).await;
-    let listed: Vec<PendingRecover> = rex.get("/recovery/pending").await.json().await.unwrap();
-    assert!(listed.is_empty());
-    let resp = ada.get(&pending_path).await;
-    let waiting: Vec<ManagerPendingRecover> = resp.json().await.unwrap();
-    assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].key_reset, None);
 }
 
@@ -1407,7 +1296,18 @@ async fn holders_cant_recover_in_a_vault_with_recovery_off() {
     )
     .await;
     ada.append_ok(vault, EntryBody::RecoveryOff, None).await;
-    let (keys, _) = recover_keys(&rex, &seed, &bob).await;
+    let (keys, st) = recover_keys(&rex, &seed, &bob).await;
+    let path = format!("/recovery/vaults/{vault}/material?user={}", bob.id());
+    let pending_path = format!("/vaults/{vault}/pending-recovers");
+    // Recovery off: the Managers handle it.
+    expect_error(rex.get(&path).await, 404, ErrorCode::NoPendingRecover).await;
+    let listed: Vec<PendingRecover> = rex.get("/recovery/pending").await.json().await.unwrap();
+    assert!(listed.is_empty());
+    let resp = ada.get(&pending_path).await;
+    let waiting: Vec<ManagerPendingRecover> = resp.json().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].user_id, bob.id());
+    assert_eq!(waiting[0].key_reset, Some(st));
     // Signed on the state before recovery_off would have been the only way;
     // on the current head the log refuses the recovery signer.
     let entry = recovery_signed(&ada, &seed, vault, recover_body(bob.id(), &keys)).await;

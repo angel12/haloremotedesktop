@@ -5,8 +5,7 @@ use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 
-use crate::annexb::{nal_type, nal_units, ParameterSets, NAL_IDR, NAL_SLICE};
-use crate::sps::parse_sps;
+use crate::annexb::ParameterSets;
 use crate::yuv::{self, Planes};
 use crate::{DecodeError, DecodedFrame, H264Decoder};
 
@@ -95,33 +94,10 @@ impl H264Decoder for OpenH264Decoder {
         au: &[u8],
         f: &mut dyn FnMut(DecodedFrame<'_>),
     ) -> Result<bool, DecodeError> {
-        let nals = nal_units(au);
-        if nals.is_empty() {
-            return if au.is_empty() {
-                Ok(false)
-            } else {
-                Err(DecodeError::Corrupt("no Annex-B start code"))
-            };
+        if au.is_empty() {
+            return Ok(false);
         }
-        if self.params.update(&nals) {
-            if let Some(sps) = self.params.sps() {
-                parse_sps(sps)?;
-            }
-        }
-        let mut has_slice = false;
-        for nal in &nals {
-            match nal_type(nal) {
-                NAL_IDR => {
-                    self.seen_idr = true;
-                    has_slice = true;
-                }
-                NAL_SLICE if !self.seen_idr || self.params.sps().is_none() => {
-                    return Err(DecodeError::NeedKeyframe);
-                }
-                NAL_SLICE => has_slice = true,
-                _ => {}
-            }
-        }
+        let has_slice = self.params.validate_access_unit(au, &mut self.seen_idr)?;
         if !has_slice {
             // Parameter sets and the like: let OpenH264 learn them, but there's no picture.
             return match self.decoder.decode(au) {

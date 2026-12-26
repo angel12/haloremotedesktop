@@ -20,9 +20,6 @@ enum GroupRulePresentation {
         "People who are only in this vault through \(rule.groupName) lose access."
     }
 
-    /// A rule never makes a Manager.
-    static let roles: [MemberRole] = [.viewer, .editor]
-
     /// Directory-aware wording for errors of the group calls.
     static func message(_ error: Error, host: String) -> String {
         if let halo = error as? HaloError {
@@ -79,7 +76,6 @@ final class DirectoryGroupsModel {
         loaded = true
     }
 
-    /// Dismisses the error (the user moves on).
     func clearError() {
         error = nil
         errorFromChange = false

@@ -252,7 +252,6 @@ impl hs::ProxmoxEnvironment for ProxmoxEnv {
 
     fn guest_moved(&self, from: &hs::GuestRef, to: &hs::GuestRef) -> Result<(), EnvError> {
         let (host, endpoint) = (self.host, self.endpoint);
-        let (from, to) = (from.clone(), to.clone());
         self.core()?
             .write(move |repo, tree, _, now| {
                 // Only the guest this session opened: one the user has since
@@ -888,10 +887,19 @@ mod tests {
 
     /// The next event `pick` wants, within 10 s; others are skipped.
     async fn until<T>(s: &GraphicalSession, mut pick: impl FnMut(SessionEvent) -> Option<T>) -> T {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let e = tokio::time::timeout(Duration::from_secs(10), s.next_event())
+            let e = tokio::time::timeout_at(deadline, s.next_event())
                 .await
-                .expect("an event in time");
+                .expect("timed out waiting for the expected session event");
+            if let SessionEvent::Closed { reason } = e {
+                panic!("session closed before the expected event: {reason:?}");
+            }
+            // timeout_at may still return an immediately ready event past the deadline.
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the expected session event"
+            );
             if let Some(found) = pick(e) {
                 return found;
             }

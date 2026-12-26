@@ -29,10 +29,9 @@ final class RecoveryFlowTests: XCTestCase {
         bea.buttons["signInToServer"].tap()
         bea.signInToHaloServer(user: "bea")
         bea.setUpOrUnlockKeyPair(passphrase: Self.seededPassphrase)
-        bea.createServerVault(vaultName)
+        let header = bea.createServerVault(vaultName)
         bea.addComputer(computer, address: "192.0.2.20")
-        XCTAssertTrue(bea.buttons["node-\(computer)"].waitForExistence(timeout: 5))
-        let header = bea.element("vaultHeader-\(vaultName)")
+        XCTAssertTrue(bea.buttons["node-\(computer)"].waitForExistence(timeout: 30))
         XCTAssertTrue(header.waitForLabel(containing: "Synced", timeout: 30), header.label)
         openMembers(in: bea)
         let state = bea.labelled(containing: "Recoverable by admins")
@@ -80,7 +79,7 @@ final class RecoveryFlowTests: XCTestCase {
         cy.buttons["settingsButton"].tap()
         let account = cy.buttons["serverAccount-127.0.0.1"]
         account.scrollIntoView(in: cy)
-        XCTAssertTrue(account.waitForExistence(timeout: 5), cy.debugDescription)
+        XCTAssertTrue(account.waitForExistence(timeout: 30), cy.debugDescription)
         account.tap()
         XCTAssertTrue(cy.buttons["renameDevice"].waitForExistence(timeout: 10), cy.debugDescription)
         let recovery = cy.buttons["serverRecovery"]
@@ -134,7 +133,7 @@ final class RecoveryFlowTests: XCTestCase {
         back.buttons["settingsButton"].tap()
         let backAccount = back.buttons["serverAccount-127.0.0.1"]
         backAccount.scrollIntoView(in: back)
-        XCTAssertTrue(backAccount.waitForExistence(timeout: 5), back.debugDescription)
+        XCTAssertTrue(backAccount.waitForExistence(timeout: 30), back.debugDescription)
         backAccount.tap()
         XCTAssertTrue(back.buttons["renameDevice"].waitForExistence(timeout: 10), back.debugDescription)
         let activity = back.buttons["accountActivity"]
@@ -160,10 +159,14 @@ final class RecoveryFlowTests: XCTestCase {
         back.buttons["submitHaloPassphrase"].tap()
         XCTAssertTrue(old.waitForNonExistence(timeout: 60), back.debugDescription)
     }
+    #endif
+}
 
+#if os(iOS)
+extension XCTestCase {
     /// Settings ▸ Members… (a section header's context menu isn't reachable on iPhone).
     @MainActor
-    private func openMembers(in app: XCUIApplication) {
+    func openMembers(in app: XCUIApplication) {
         app.buttons["settingsButton"].tap()
         let members = app.buttons["settingsMembers"]
         members.scrollIntoView(in: app)
@@ -174,26 +177,30 @@ final class RecoveryFlowTests: XCTestCase {
 
     /// Closes the Members sheet and Settings.
     @MainActor
-    private func closeMembers(in app: XCUIApplication) {
+    func closeMembers(in app: XCUIApplication) {
         app.buttons["membersDone"].tap()
         let done = app.buttons["settingsDone"]
-        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        XCTAssertTrue(done.waitForExistence(timeout: 30))
         done.tap()
     }
-    #endif
 }
 
-#if os(iOS)
-private extension XCUIApplication {
+extension XCUIApplication {
     /// The server vault picker's New vault, after the key pair step.
-    func createServerVault(_ name: String) {
+    @discardableResult
+    func createServerVault(_ name: String, fieldTimeout: TimeInterval = 20,
+                           headerTimeout: TimeInterval = 30) -> XCUIElement {
         let field = textFields["newServerVaultName"]
-        XCTAssertTrue(field.waitForExistence(timeout: 20), debugDescription)
+        XCTAssertTrue(field.waitForExistence(timeout: fieldTimeout), debugDescription)
         field.tap(); field.typeText(name)
         buttons["createServerVault"].tap()
-        XCTAssertTrue(element("vaultHeader-\(name)").waitForExistence(timeout: 30), debugDescription)
+        let header = element("vaultHeader-\(name)")
+        XCTAssertTrue(header.waitForExistence(timeout: headerTimeout), debugDescription)
+        return header
     }
+}
 
+private extension XCUIApplication {
     /// Any element whose label contains `text` (combined rows, toggle captions).
     func labelled(containing text: String) -> XCUIElement {
         descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch

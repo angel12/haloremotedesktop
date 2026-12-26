@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::shared::{assert_quiet, grant_keys, next_event, open_stream, Account};
+use common::shared::{add, assert_quiet, grant_keys, next_event, open_stream, Account};
 use common::{create_vault_response, expect_error, genesis_for, keys_for, log_keys, sign_entry};
 use halo_core_vault::UserKeyPair;
 use halo_server::store;
@@ -25,18 +25,6 @@ async fn setup() -> (TestServer, Account, Account, Uuid) {
     let vault = Uuid::new_v4();
     ada.create_vault(&server, vault).await;
     (server, ada, bob, vault)
-}
-
-/// Ada adds `user` with the keys the scope needs (a CAK for All, a
-/// credential key per selected id).
-async fn add(ada: &Account, vault: Uuid, user: &Account, role: Role, scope: Scope) {
-    let grant = match &scope {
-        Scope::All => grant_keys(user.id(), true, &[]),
-        Scope::None => grant_keys(user.id(), false, &[]),
-        Scope::Selected(ids) => grant_keys(user.id(), false, ids),
-    };
-    let body = ada.add_body(vault, user, role, scope);
-    ada.append_ok(vault, body, Some(grant)).await;
 }
 
 /// A legacy (slice 2) vault of ada's with a genesis not yet posted.
@@ -241,6 +229,24 @@ async fn creating_the_same_vault_again_still_reports_it_exists() {
     let (server, ada, _, vault) = setup().await;
     let resp = create_vault_response(&server, &ada.session, vault).await;
     expect_error(resp, 409, ErrorCode::VaultExists).await;
+}
+
+#[tokio::test]
+async fn creation_retry_after_the_owner_loses_access_returns_no_vault() {
+    let (server, ada, bob, vault) = setup().await;
+    add(&ada, vault, &bob, Role::Manager, Scope::All).await;
+    halo_server::admin::remove_member(
+        &server.state,
+        &halo_server::audit::AuditActor::cli(),
+        vault,
+        ada.id(),
+    )
+    .await
+    .unwrap();
+
+    let resp = create_vault_response(&server, &ada.session, vault).await;
+    let err = expect_error(resp, 409, ErrorCode::VaultIdUnavailable).await;
+    assert!(err.vault.is_none());
 }
 
 // ---- GET /vaults/{v}/log and /members
@@ -679,6 +685,24 @@ async fn the_owner_starts_a_legacy_log_with_a_derived_cak_genesis() {
     assert!(ada.log(vault).await.is_empty());
 
     let genesis = genesis_for(ada.id(), vault, 1);
+    let resp = ada
+        .post(
+            &format!("/vaults/{vault}/log"),
+            &halo_server_api::AppendLogRequest {
+                entry: Blob(genesis.to_bytes().to_vec()),
+                grant: None,
+                escrow: Some(halo_server_api::Escrow {
+                    key_id: 1,
+                    cak_key_id: 1,
+                    sealed_vk: Blob(vec![1; 80]),
+                    sealed_cak: Blob(vec![2; 80]),
+                }),
+            },
+        )
+        .await;
+    expect_error(resp, 400, ErrorCode::EscrowInvalid).await;
+    assert!(ada.log(vault).await.is_empty());
+
     let done = ada
         .post_log(vault, &genesis, None)
         .await

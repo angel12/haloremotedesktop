@@ -559,7 +559,6 @@ impl Handshake {
         } else if self.uses_nla() {
             return Err(RdpError::AuthFailed(None));
         }
-        let public_key = self.certificate.public_key.clone();
         let deadline = Instant::now() + self.params.timeout;
         let outcome = timeout_at(
             deadline,
@@ -568,8 +567,8 @@ impl Handshake {
                 self.connector,
                 &mut self.framed,
                 &mut NoNetwork,
-                ServerName::new(self.params.host.clone()),
-                public_key,
+                ServerName::new(self.params.host),
+                self.certificate.public_key,
                 None::<KerberosConfig>,
             ),
         )

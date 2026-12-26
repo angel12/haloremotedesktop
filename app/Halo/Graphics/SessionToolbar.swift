@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #endif
@@ -117,15 +118,29 @@ struct SendKeysMenu: View {
     }
 }
 
-/// Sends the pasteboard's text to the remote clipboard. A system paste
+/// Sends the pasteboard to the remote clipboard. A system paste
 /// button, so iOS doesn't ask before Halo reads the pasteboard.
 struct PasteToRemoteButton: View {
     let tab: SessionTab
 
     var body: some View {
-        PasteButton(payloadType: String.self) { strings in
-            let text = strings.joined(separator: "\n")
-            Task { @MainActor in tab.graphics?.pasteToRemote(text) }
+        Group {
+            if tab.endpointProtocol == .rdp {
+                #if os(iOS)
+                PasteButton(supportedContentTypes: [.text, .html, .rtf, .url, .image, .data, .fileURL]) { providers in
+                    tab.graphics?.pasteProviders(providers, sendShortcut: false)
+                }
+                #else
+                PasteButton(supportedContentTypes: [.text, .html, .rtf, .image, .fileURL]) { _ in
+                    Task { @MainActor in tab.graphics?.pasteToRemoteFromToolbar() }
+                }
+                #endif
+            } else {
+                PasteButton(payloadType: String.self) { strings in
+                    let text = strings.joined(separator: "\n")
+                    Task { @MainActor in tab.graphics?.pasteToRemote(text) }
+                }
+            }
         }
         .toolbarPasteStyle()
         .help("Paste to Remote")
@@ -189,7 +204,7 @@ struct KeyboardButton: View {
 
     var body: some View {
         Button {
-            tab.graphics?.toggleKeyboard()
+            tab.graphics?.view.toggleKeyboard()
         } label: {
             Label("Keyboard", systemImage: tab.hasKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
         }

@@ -65,8 +65,7 @@ pub struct PushReport {
     pub stale_key: usize,
     /// The highest key generation the server named in a `stale_key` result.
     pub stale_key_id: Option<u32>,
-    /// Records the server refused because this member may not write them
-    /// (they stay pending; the engine was told).
+    /// Write refusals reported to the engine because this member lacks permission.
     pub forbidden: usize,
 }
 
@@ -177,7 +176,7 @@ pub async fn pull(
             state.cursor = page.next_cursor;
             engine.save_state(state.encode())?;
         }
-        if !page.more || page.records.is_empty() {
+        if !page.more {
             report.cursor = state.cursor;
             return Ok(report);
         }
@@ -188,7 +187,7 @@ pub async fn pull(
 /// 20 rounds), each with its own `key_id`. Conflicts are merged through the
 /// engine and sent again in a later round. `stale_key` and `forbidden` results
 /// are reported to the engine ([`Engine::stale_key`], [`Engine::forbidden`])
-/// and counted in the report; those records stay pending.
+/// and counted in the report. Later rounds of this push skip those records.
 pub async fn push(
     session: &Session,
     vault: Uuid,
@@ -250,8 +249,6 @@ pub async fn push(
                         engine.push_succeeded(&id, seq_to_version(seq), generation)?;
                     }
                 }
-                // The record stays pending. It is left out of this call's
-                // later rounds so a refusal isn't offered again at once.
                 PushResult::StaleKey { id, key_id } => {
                     report.stale_key += 1;
                     report.stale_key_id = report.stale_key_id.max(Some(key_id));

@@ -106,6 +106,20 @@ extension InsecureKind {
 }
 
 extension CloseReason {
+    /// Server messages and error details can include private session data.
+    var diagnosticName: String {
+        switch self {
+        case .network(let kind): "network(\(kind))"
+        case .authFailed: "authFailed"
+        case .trustRejected: "trustRejected"
+        case .hostKeyChanged: "hostKeyChanged"
+        case .unsupported: "unsupported"
+        case .remoteClosed: "remoteClosed"
+        case .userClosed: "userClosed"
+        case .internal: "internal"
+        }
+    }
+
     /// A plain-language sentence for the closed overlay (spec §8).
     /// `certificates`: the server proves itself with a certificate (RDP,
     /// Proxmox), not a host key. `explained`: an internal error carries a

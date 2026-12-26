@@ -46,12 +46,12 @@ enum TestServer {
     static func pvedLog() -> String { log(port: 8008) }
 
     /// Everything a log port sends before it closes.
-    private static func log(port: UInt16) -> String {
+    fileprivate static func log(port: UInt16, timeoutSeconds: Int = 30) -> String {
         let fd = connected(port)
         guard fd >= 0 else { return "" }
         defer { close(fd) }
         // A server that keeps the connection open can't hang the test.
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var out = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)

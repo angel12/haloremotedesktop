@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use halo_core_model::{Credential, Tree, VaultSettings};
-use halo_core_store::{Repository, Store, VaultKeys, SNAPSHOT_PREFIX};
+use halo_core_store::{Repository, Store, VaultKeys};
 use halo_core_vault::{
     create_vault_with_id, derive_cak, KdfParams, RecoveryKey, VaultError, VaultHeader, VaultKey,
     CAK_DERIVED_KEY_ID,
@@ -13,7 +13,7 @@ use halo_core_vault::{
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::backup::{format_stamp, PRE_RESTORE, SNAPSHOT_SUFFIX};
+use crate::backup::snapshot_before_restore;
 use crate::error::HaloError;
 
 const DB_FILE: &str = "halo.sqlite";
@@ -417,7 +417,7 @@ impl HaloCore {
                 Phase::Locked {
                     store,
                     header: current,
-                } if current.vault_id == header.vault_id => (store, current),
+                } if current == *header => (store, current),
                 other => {
                     inner.phase = other;
                     return Err(HaloError::invalid("The vault changed while unlocking."));
@@ -606,27 +606,10 @@ impl HaloCore {
             };
             // The vault stays what it is registered as: a server vault keeps
             // its grant and account, anything else gets no server state.
-            crate::server_vault::settle_restored_server_state(
-                &mut staged,
-                crate::server_vault::server_state_of(store),
-            )
-            .map_err(HaloError::from_store)?;
+            crate::server_vault::settle_restored_server_state(&mut staged, store)
+                .map_err(HaloError::from_store)?;
             if !matches!(inner.phase, Phase::NoVault { .. }) {
-                let mut at = now_ms;
-                let stamp = loop {
-                    let stamp = format!("{}{PRE_RESTORE}", format_stamp(at));
-                    if !self
-                        .snapshots_dir()
-                        .join(format!("{SNAPSHOT_PREFIX}{stamp}{SNAPSHOT_SUFFIX}"))
-                        .exists()
-                    {
-                        break stamp;
-                    }
-                    at += 1000;
-                };
-                store
-                    .snapshot_to(&self.snapshots_dir(), &stamp)
-                    .map_err(HaloError::from_store)?;
+                snapshot_before_restore(store, &self.snapshots_dir(), now_ms)?;
             }
             let old = std::mem::replace(&mut inner.phase, Phase::Swapping);
             let mut store = match old {
@@ -1054,6 +1037,24 @@ mod tests {
             }
         }
         c.unlock_with_passphrase("test password".into()).unwrap();
+    }
+
+    #[test]
+    fn a_same_id_restore_invalidates_an_unlock_in_progress() {
+        let (dir, core) = unlocked_test_core();
+        let path = dir.path().join("backup.sqlite");
+        core.export_backup(path.to_str().unwrap().into()).unwrap();
+        core.change_passphrase("pw".into(), "new".into()).unwrap();
+        core.lock();
+
+        // Pause after verification, before the unlock reacquires the phase lock.
+        let header = core.locked_header().unwrap();
+        let key = header.unlock_with_passphrase("new").unwrap();
+        core.restore_backup(path.to_str().unwrap().into()).unwrap();
+        assert_eq!(core.header_vault_id(), Some(header.vault_id));
+        assert_eq!(kind(core.install(&header, key)), ErrorKind::Invalid);
+        assert_eq!(core.state(), VaultState::Locked);
+        core.unlock_with_passphrase("pw".into()).unwrap();
     }
 
     #[test]

@@ -484,6 +484,12 @@ mod tests {
         )
         .unwrap());
 
+        // Restore selected keys so deletion must cascade to grant_cks.
+        assert!(update_grant(&conn, vault, bob, g.role, &g.scope, &g.keys).unwrap());
+        assert_eq!(
+            grant_for(&conn, vault, bob).unwrap().unwrap().wrapped_cks,
+            g.keys.wrapped_cks
+        );
         assert!(delete_grant(&conn, vault, bob).unwrap());
         assert!(!delete_grant(&conn, vault, bob).unwrap());
         assert!(grant_for(&conn, vault, bob).unwrap().is_none());

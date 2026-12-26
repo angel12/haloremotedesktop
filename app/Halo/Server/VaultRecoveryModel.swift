@@ -92,9 +92,6 @@ final class VaultRecoveryModel {
         loaded = true
     }
 
-    /// `pendingRecoversChanged` fired for this vault: read the list again.
-    func pendingRecoversChanged() async { await reloadPending() }
-
     /// Managers only (anyone else is refused with notAllowed). Of overlapping reads only the
     /// newest answer is kept.
     func reloadPending() async {

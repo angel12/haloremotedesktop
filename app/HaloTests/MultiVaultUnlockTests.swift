@@ -111,29 +111,47 @@ final class MultiVaultUnlockTests: XCTestCase {
         XCTAssertNotNil(keys.items[VaultKeyAccount.legacy])
     }
 
-    func testAFailedSaveKeepsTheLegacyItem() async throws {
-        let keys = SaveFailingKeyStore()
+    func testAStalePerVaultItemDoesNotCountAsALegacyRefusal() async throws {
+        let keys = EphemeralKeyStore()
+        let (store, halo, work, workKey) = try await legacyWithTwoVaults(keys)
+        keys.items[work.key.account] = Data(repeating: 7, count: 32)
+
+        await store.unlockWithBiometrics()
+        XCTAssertEqual(keys.items, [VaultKeyAccount.legacy: workKey])
+
+        await store.unlockWithBiometrics()
+        XCTAssertEqual(halo.phase, .locked)
+        XCTAssertEqual(work.phase, .unlocked)
+        XCTAssertEqual(keys.items, [work.key.account: workKey])
+    }
+
+    func testAFailedSaveKeepsTheLegacyItemAcrossRetries() async throws {
+        let good = EphemeralKeyStore()
         let root = URL(filePath: TestVault.freshDir())
-        let first = AppStore(root: root, keyStore: keys)
+        let first = AppStore(root: root, keyStore: good)
         await first.start()
         await first.createVault(passphrase: "pw")
         first.confirmRecoveryKeySaved()
-        let id = try XCTUnwrap(first.vaults.first?.id)
-        keys.inner.items = [:]
+        let owner = try XCTUnwrap(first.vaults.first)
+        let key = try XCTUnwrap(good.items[owner.key.account])
+        let (other, _, _) = try await first.addVault(kind: .local, name: "Work", passphrase: "second")
         first.lock()
-        // Recover the real key through a working store, then present it as the legacy item.
-        let good = EphemeralKeyStore()
-        let helper = AppStore(root: root, keyStore: good)
-        await helper.start()
-        _ = await helper.unlockWithPassphrase("pw")
-        keys.inner.items = [VaultKeyAccount.legacy: try XCTUnwrap(good.items[VaultKeyAccount.of(id)])]
-        helper.lock()
 
+        let keys = SaveFailingKeyStore()
+        keys.inner.items = [VaultKeyAccount.legacy: key]
         let second = AppStore(root: root, keyStore: keys)
         await second.start()
-        XCTAssertEqual(second.phase, .unlocked)
-        XCTAssertNotNil(keys.inner.items[VaultKeyAccount.legacy])
-        XCTAssertEqual(second.vaults.first?.message, AppStore.biometricsUnavailable)
+        XCTAssertEqual(second.vault(owner.id)?.phase, .unlocked)
+        XCTAssertEqual(second.vault(owner.id)?.message, AppStore.biometricsUnavailable)
+        XCTAssertEqual(second.vault(other.id)?.phase, .locked)
+        XCTAssertEqual(keys.inner.items[VaultKeyAccount.legacy], key)
+
+        // Retry from the remaining locked row while the owner is still open.
+        await second.unlockWithBiometrics()
+        XCTAssertEqual(keys.inner.items[VaultKeyAccount.legacy], key)
+        second.lock()
+        await second.unlockWithBiometrics()
+        XCTAssertEqual(second.vault(owner.id)?.phase, .unlocked)
     }
 }
 

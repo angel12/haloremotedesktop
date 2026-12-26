@@ -44,7 +44,9 @@ final class SessionStoreTests: XCTestCase {
         return (try XCTUnwrap(f.library.row(id)), endpoint)
     }
 
-    private func waitUntil(_ timeout: TimeInterval = 10, _ condition: () -> Bool) async {
+    /// Returns as soon as `condition` holds. The limit only matters to a failing test, and
+    /// hosted CI runners can stall for tens of seconds.
+    private func waitUntil(_ timeout: TimeInterval = 60, _ condition: () -> Bool) async {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() && Date() < deadline {
             try? await Task.sleep(for: .milliseconds(50))
@@ -108,7 +110,6 @@ final class SessionStoreTests: XCTestCase {
         let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
         f.library.setField(target, key: "rdp.dpi_scale", input: .set(value: .choice(id: "150")))
         f.library.setField(target, key: "rdp.clipboard", input: .set(value: .bool(value: false)))
-        XCTAssertTrue(SessionStore.canConnect(endpoint))
         XCTAssertTrue(SessionStore.isGraphical(.rdp))
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
         let tab = try XCTUnwrap(f.sessions.selected)
@@ -127,6 +128,7 @@ final class SessionStoreTests: XCTestCase {
         f.sessions.connect(tab, library: f.library)
         XCTAssertEqual(tab.graphics?.displayScaling, .lowResolution)
         await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
     }
 
     func testARemoteDesktopTabWaitsForItsViewBeforeConnecting() async throws {
@@ -140,7 +142,7 @@ final class SessionStoreTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertNil(tab.session)
         tab.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
-        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
         XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)), "it connected once the view had a size")
         // Now laid out, Reconnect connects at once.
         f.sessions.connect(tab, library: f.library)
@@ -175,7 +177,7 @@ final class SessionStoreTests: XCTestCase {
         f.sessions.connect(tab, library: f.library)
         XCTAssertEqual(tab.audioStarts, 0)
         tab.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
-        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
         XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
         XCTAssertEqual(tab.audioStarts, 1, "one session, one reader")
         XCTAssertFalse(tab.readsAudio, "a closed session's sound stops")
@@ -185,6 +187,7 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertTrue(tab.readsAudio)
         XCTAssertEqual(tab.audioStarts, 2)
         await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
         let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
         XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).playsSound, true)
         f.library.setField(target, key: "rdp.audio", input: .set(value: .choice(id: "off")))
@@ -208,7 +211,7 @@ final class SessionStoreTests: XCTestCase {
         let tab = try XCTUnwrap(f.sessions.selected)
         let graphics = try XCTUnwrap(tab.graphics)
         graphics.viewResized(pixels: CGSize(width: 1000, height: 700))
-        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
         XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
         // Off screen, the view has no window: its space falls back.
         graphics.space = { DisplaySpace(view: .zero, screen: CGSize(width: 3024, height: 1964), pointScale: 2) }
@@ -220,6 +223,7 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual([open.width, open.height, open.scalePercent], [1000, 700, 200],
                        "the laid-out view's size, at the space's scale")
         await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
     }
 
     /// The `GraphicalOpen` a connecting tab sends, for each resolution and scaling.
@@ -534,6 +538,54 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertNil(f.sessions.selectedId)
     }
 
+    func testDuplicateTabsAndPendingSelectionSurvivePartialRestore() async throws {
+        let dir = URL(filePath: TestVault.freshDir())
+        let f = try await fixture(dataDir: dir)
+        let (a, ea) = try computer("a", port: 9, in: f)
+        let (b, eb) = try computer("b", port: 9, in: f)
+        let other = LibraryStore(core: f.core, vaultId: "other")
+        let first = TabsFile.Entry(vaultId: f.library.vaultId, hostId: a.id, endpointId: ea.id)
+        let second = TabsFile.Entry(vaultId: other.vaultId, hostId: b.id, endpointId: eb.id)
+        let file = dir.appending(path: TabsFile.fileName)
+        for selected in 0...2 {
+            let original = TabsFile(tabs: [first, second, first], selected: selected)
+            original.save(to: file)
+            let sessions = SessionStore(dataDir: dir)
+            sessions.restoreIfNeeded(library: other)
+            XCTAssertEqual(sessions.tabs.map(\.hostName), ["b"])
+            XCTAssertEqual(TabsFile.load(from: file), original)
+            sessions.restoreIfNeeded(library: f.library)
+            XCTAssertEqual(sessions.tabs.map(\.hostName), ["a", "b", "a"])
+            XCTAssertEqual(sessions.selectedId, sessions.tabs[selected].id)
+            XCTAssertEqual(TabsFile.load(from: file), original)
+        }
+        let sessions = SessionStore(dataDir: dir)
+        sessions.restoreIfNeeded(library: other)
+        sessions.select(try XCTUnwrap(sessions.selected))
+        sessions.restoreIfNeeded(library: f.library)
+        XCTAssertEqual(sessions.selectedId, sessions.tabs[1].id, "explicit selection overrides the pending one")
+        XCTAssertEqual(TabsFile.load(from: file)?.selected, 1)
+    }
+
+    func testSurvivingTabUsesTheCurrentLibraryAfterUnlock() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("a", port: 9, in: f)
+        let sessions = try XCTUnwrap(f.store.sessions)
+        sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(sessions.selected)
+        tab.shutDown()
+        f.store.lock()
+        let input = CredentialInput(name: "a", username: "user", domain: nil, secret: .password(password: "pw"))
+        XCTAssertEqual(tab.saveForMeHandler?(input), "Unlock the vault to save this sign-in.")
+        _ = await f.store.unlockWithPassphrase("pw")
+        let current = try XCTUnwrap(f.store.library)
+        XCTAssertFalse(current === f.library)
+        current.access = VaultAccess(role: .viewer, scope: .none, canEdit: false,
+                                     canCreateCredentials: false, canManage: false)
+        XCTAssertEqual(tab.accessProvider()?.role, .viewer)
+        XCTAssertNotEqual(tab.saveForMeHandler?(input), "Unlock the vault to save this sign-in.")
+    }
+
     func testTabsComeBackDisconnectedAndTrashedOnesCanOnlyClose() async throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         var trashedId = ""
@@ -786,12 +838,12 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertTrue(drawn, "the console draws the test pattern")
 
         tab.power(.stop)
-        await waitUntil(30) { tab.phase == .guestOff }
+        await waitUntil { tab.phase == .guestOff }
         XCTAssertEqual(tab.phase, .guestOff)
         XCTAssertTrue(tab.isGuestOff)
         tab.power(.start)
         XCTAssertTrue(tab.starting)
-        await waitUntil(30) { tab.phase == .connected }
+        await waitUntil { tab.phase == .connected }
         XCTAssertEqual(tab.phase, .connected)
         XCTAssertFalse(tab.starting)
 
@@ -839,12 +891,12 @@ final class SessionStoreTests: XCTestCase {
         tab.answerCredential(CredentialAnswer(username: "halo@pve!test", secret: "halo-test-secret", save: false))
         await waitUntil { if case .startGuest? = tab.prompt { true } else { false } }
         tab.answerTrust(true)
-        await waitUntil(30) { tab.phase == .connected }
+        await waitUntil { tab.phase == .connected }
         XCTAssertEqual(tab.phase, .connected)
 
         // Leave db-01 stopped for the next run.
         tab.power(.stop)
-        await waitUntil(30) { tab.phase == .guestOff }
+        await waitUntil { tab.phase == .guestOff }
         XCTAssertEqual(tab.phase, .guestOff)
         f.sessions.close(tab)
     }

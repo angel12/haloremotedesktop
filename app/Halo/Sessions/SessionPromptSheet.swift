@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The sheet for whatever a session is asking. Dismissing it without an answer cancels.
+/// The sheet for whatever a session is asking.
 struct SessionPromptSheet: View {
     let tab: SessionTab
     let prompt: TabPrompt
