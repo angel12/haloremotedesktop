@@ -207,12 +207,28 @@ jobs:
         run: |
           # Folders from before the fixed checkout: one per run, never reused.
           rm -rf ~/Library/Developer/Xcode/DerivedData/Halo-*
-          # Nothing prunes target/ or DerivedData; start over when they get big.
-          for d in target "$HALO_DERIVED"; do
-            if [ -d "$d" ] && [ "$(du -sk "$d" | cut -f1)" -gt $((25 * 1024 * 1024)) ]; then
-              echo "clearing $d"; rm -rf "$d"
+          # Budget test builds separately so their growth doesn't evict the
+          # expensive release slices for all four XCFramework targets.
+          limit=$((25 * 1024 * 1024))
+          if [ -d target ]; then
+            total=$(du -sk target | cut -f1)
+            debug=0
+            if [ -d target/debug ]; then
+              debug=$(du -sk target/debug | cut -f1)
             fi
-          done
+            echo "Cargo cache (KiB): total=$total debug=$debug other=$((total - debug))"
+            if (( total - debug > limit )); then
+              echo "clearing target (non-debug budget exceeded)"
+              rm -rf target
+            elif (( debug > limit )); then
+              echo "clearing target/debug"
+              rm -rf target/debug
+            fi
+          fi
+          if [ -d "$HALO_DERIVED" ] && [ "$(du -sk "$HALO_DERIVED" | cut -f1)" -gt "$limit" ]; then
+            echo "clearing $HALO_DERIVED"
+            rm -rf "$HALO_DERIVED"
+          fi
           du -sh target "$HALO_DERIVED" 2>/dev/null || true
           df -h "$HOME" | tail -1
       - name: Simulator
@@ -255,6 +271,8 @@ jobs:
         run: |
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
           rustup show active-toolchain || rustup default stable
+          rustc -Vv
+          cargo -V
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin
           rustup component add clippy
       - name: XcodeGen
