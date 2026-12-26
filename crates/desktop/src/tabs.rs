@@ -1847,18 +1847,15 @@ pub(crate) mod tests {
         };
         let fb = screen.fb.clone();
         tokio::time::timeout(Duration::from_secs(20), async {
-            run_until(&mut tab, "halotest", |t| {
-                t.state == SessionState::Connected && fb.size() == (320, 200)
-            })
-            .await;
+            run_until(&mut tab, "halotest", |t| t.state == SessionState::Connected).await;
         })
         .await
         .expect("the session took too long");
 
-        // The test pattern arrives after the size: wait until not every pixel is the same.
+        // The pixel worker can resize and paint after the last session event.
         wait_for(
-            || patterned(&fb),
-            "the screen never showed the test pattern",
+            || fb.size() == (320, 200) && patterned(&fb),
+            "the VNC screen never showed the 320x200 test pattern",
         )
         .await;
 
