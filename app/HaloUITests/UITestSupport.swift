@@ -168,20 +168,24 @@ extension XCUIElement {
     }
 
     /// Whether this list draws a selection highlight behind `label`'s row: the row's
-    /// padding just above the label differs from the list's background at its left edge.
+    /// padding just above the label differs from the list's background at its right edge. A
+    /// hosted runner's small display can cut the window off, and a screenshot only covers
+    /// the part on screen.
     func drawsHighlight(at label: XCUIElement) -> Bool {
         guard let image = screenshot().image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data)
+              let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data),
+              let screen = NSScreen.main
         else { return false }
-        let scale = CGFloat(image.width) / frame.width
+        let shown = frame.intersection(CGRect(origin: .zero, size: screen.frame.size))
+        let scale = CGFloat(image.width) / shown.width
         func brightness(_ point: CGPoint) -> CGFloat {
-            let x = Int((point.x - frame.minX) * scale), y = Int((point.y - frame.minY) * scale)
+            let x = Int((point.x - shown.minX) * scale), y = Int((point.y - shown.minY) * scale)
             let i = y * image.bytesPerRow + x * image.bitsPerPixel / 8
             return (CGFloat(bytes[i]) + CGFloat(bytes[i + 1]) + CGFloat(bytes[i + 2])) / (3 * 255)
         }
         let y = label.frame.minY - 4
         let row = brightness(CGPoint(x: label.frame.minX + 4, y: y))
-        let background = brightness(CGPoint(x: frame.minX + 2, y: y))
+        let background = brightness(CGPoint(x: shown.maxX - 3, y: y))
         return abs(row - background) > 0.04
     }
     #endif

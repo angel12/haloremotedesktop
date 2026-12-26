@@ -293,6 +293,10 @@ fn a_break_glass_session_approves_and_re_grants_without_being_a_holder() {
     let core = d_bob.registry.core(entry.id.clone()).unwrap();
     add_credential(&core, "bob secret");
     let vault = core.header_vault_id().unwrap();
+    // The approval signs this device out, so what it hasn't sent by then is lost.
+    eventually("the credential reached the server", || {
+        core.clone().sync().status().unwrap().pending == 0
+    });
     let log_before = core.stored_trust().unwrap().log.len();
 
     // cy is no Recovery admin; the break-glass code lets her act as one.
