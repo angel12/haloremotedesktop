@@ -14,7 +14,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use ed25519_dalek::{Signature, VerifyingKey};
-use halo_core_vault::{fingerprint, UserPublicKeys};
+use halo_core_vault::UserPublicKeys;
 use halo_server_api::{
     AppendLogResponse, ApproveRequest, Blob, Challenge, ChallengeAnswer, ErrorCode, Escrow, Holder,
     HolderState as WireHolderState, ManagerPendingRecover, MyRecoveryRequest, MySeed, OpenRequest,
@@ -30,9 +30,7 @@ use uuid::Uuid;
 
 use super::auth::{check_wrapped, user_actor};
 use super::extract::{ApiJson, Authed, ClientIp};
-use super::members::{
-    decode_entry, forbidden, holders_can_act, replay_stored, role_from_log, run_append, Appender,
-};
+use super::members::{decode_entry, forbidden, holders_can_act, run_append, Appender};
 use super::vaults::{no_vault, vault_id};
 use super::Failure;
 use crate::audit::{self, AuditActor, AuditEvent};
@@ -103,15 +101,6 @@ fn sealed_seed(blob: &Blob) -> Result<&[u8], Failure> {
     Ok(blob.as_bytes())
 }
 
-/// The recovery fingerprint as six groups of five digits.
-fn fingerprint_text(keys: &PublicKeys) -> String {
-    fingerprint(&UserPublicKeys {
-        x25519: keys.x25519,
-        ed25519: keys.ed25519,
-    })
-    .display()
-}
-
 /// The current key and every successor statement, oldest first.
 fn key_info(conn: &Connection) -> Result<Option<RecoveryKeyInfo>, StoreError> {
     let chain = recovery_store::key_chain(conn)?;
@@ -164,7 +153,6 @@ impl HolderAccess {
 pub(crate) fn require_holder(
     conn: &Connection,
     auth: &Authed,
-    token_hash: &[u8; 32],
     now: i64,
 ) -> Result<HolderAccess, Failure> {
     let key = recovery_store::current_key(conn)?.ok_or_else(not_set_up)?;
@@ -176,7 +164,7 @@ pub(crate) fn require_holder(
             break_glass: false,
         });
     }
-    if recovery_store::proof_for(conn, token_hash, now)? == Some(key.id) {
+    if recovery_store::proof_for(conn, &auth.token_hash, now)? == Some(key.id) {
         return Ok(HolderAccess {
             key,
             break_glass: true,
@@ -248,7 +236,7 @@ pub async fn put_key(
                 audit::recovery::RECOVERY_KEY_CREATED,
             )
             .detail("key_id", id)
-            .detail("fingerprint", fingerprint_text(&public));
+            .detail("fingerprint", requests::fingerprint_text(&public));
             store::audit::append(&tx, &event, now)?;
             let info = key_info(&tx)?.ok_or_else(Failure::internal)?;
             let notice = notice(&tx, auth.user_id)?;
@@ -290,7 +278,7 @@ pub async fn successor(
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
-            let access = require_holder(&tx, &auth, &auth.token_hash, now)?;
+            let access = require_holder(&tx, &auth, now)?;
             let st = signed.statement;
             if st.old != access.key.public {
                 return Err(statement_invalid(
@@ -340,7 +328,7 @@ pub async fn successor(
             }
             let event = AuditEvent::new(actor, audit::recovery::RECOVERY_KEY_REPLACED)
                 .detail("key_id", id)
-                .detail("fingerprint", fingerprint_text(&new))
+                .detail("fingerprint", requests::fingerprint_text(&new))
                 .detail("holders_kept", keep.len());
             store::audit::append(&tx, &event, now)?;
             let info = key_info(&tx)?.ok_or_else(Failure::internal)?;
@@ -364,8 +352,9 @@ pub async fn holders(
     let rows = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
-            require_holder(conn, &auth, &auth.token_hash, now)?;
-            Ok(recovery_store::holders(conn)?)
+            let tx = conn.transaction().map_err(StoreError::from)?;
+            require_holder(&tx, &auth, now)?;
+            Ok(recovery_store::holders(&tx)?)
         })
         .await?;
     Ok(Json(
@@ -404,7 +393,7 @@ pub async fn share(
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
-            let access = require_holder(&tx, &auth, &auth.token_hash, now)?;
+            let access = require_holder(&tx, &auth, now)?;
             let target = store::get_user(&tx, user_id)?;
             let flagged = store::is_recovery_admin(&tx, user_id)?;
             let state = recovery_store::holder_state(&tx, user_id)?;
@@ -453,17 +442,17 @@ pub async fn seed(State(state): State<AppState>, auth: Authed) -> Result<Json<My
     let mine = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
-            let key = recovery_store::current_key(conn)?.ok_or_else(not_set_up)?;
-            if !store::is_recovery_admin(conn, auth.user_id)? {
+            let tx = conn.transaction().map_err(StoreError::from)?;
+            let key = recovery_store::current_key(&tx)?.ok_or_else(not_set_up)?;
+            if !store::is_recovery_admin(&tx, auth.user_id)? {
                 return Err(not_holder());
             }
-            let (sealed, _) =
-                recovery_store::holder_seed(conn, auth.user_id)?.ok_or_else(|| {
-                    Failure::new(
-                        ErrorCode::NotFound,
-                        "waiting for a Recovery admin to share the recovery key",
-                    )
-                })?;
+            let (sealed, _) = recovery_store::holder_seed(&tx, auth.user_id)?.ok_or_else(|| {
+                Failure::new(
+                    ErrorCode::NotFound,
+                    "waiting for a Recovery admin to share the recovery key",
+                )
+            })?;
             Ok(MySeed {
                 sealed_seed: Blob(sealed),
                 recovery_key_created_at: key.created_at,
@@ -577,13 +566,6 @@ fn no_request() -> Failure {
     Failure::new(ErrorCode::NoRequest, "there is no open recovery request")
 }
 
-/// Expires overdue requests before a request path reads or decides one
-/// ([`requests::sweep_and_announce`]).
-async fn sweep(state: &AppState, now: i64) -> Result<(), Failure> {
-    requests::sweep_and_announce(state, now).await?;
-    Ok(())
-}
-
 fn my_view(conn: &Connection, request: &RequestRow) -> Result<MyRecoveryRequest, StoreError> {
     Ok(MyRecoveryRequest {
         id: request.id,
@@ -611,7 +593,7 @@ pub async fn create_request(
     )?;
     check_wrapped(req.wrapped_by_recovery.as_bytes(), "wrapped_by_recovery")?;
     let now = state.now();
-    sweep(&state, now).await?;
+    requests::sweep_and_announce(&state, now).await?;
     let (view, notice) = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
@@ -667,14 +649,15 @@ pub async fn my_request(
     auth: Authed,
 ) -> Result<Json<MyRecoveryRequest>, Failure> {
     let now = state.now();
-    sweep(&state, now).await?;
+    requests::sweep_and_announce(&state, now).await?;
     let view = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
-            let request = recovery_store::latest_request(conn, auth.user_id)?.ok_or_else(|| {
+            let tx = conn.transaction().map_err(StoreError::from)?;
+            let request = recovery_store::latest_request(&tx, auth.user_id)?.ok_or_else(|| {
                 Failure::new(ErrorCode::NoRequest, "you have no recovery request")
             })?;
-            Ok(my_view(conn, &request)?)
+            Ok(my_view(&tx, &request)?)
         })
         .await?;
     Ok(Json(view))
@@ -688,7 +671,7 @@ pub async fn cancel_request(
     ClientIp(ip): ClientIp,
 ) -> Result<StatusCode, Failure> {
     let now = state.now();
-    sweep(&state, now).await?;
+    requests::sweep_and_announce(&state, now).await?;
     let notice = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
@@ -726,19 +709,20 @@ pub async fn requests(
     auth: Authed,
 ) -> Result<Json<Vec<OpenRequest>>, Failure> {
     let now = state.now();
-    sweep(&state, now).await?;
+    requests::sweep_and_announce(&state, now).await?;
     let list = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
-            require_holder(conn, &auth, &auth.token_hash, now)?;
+            let tx = conn.transaction().map_err(StoreError::from)?;
+            require_holder(&tx, &auth, now)?;
             let mut out = Vec::new();
-            for request in recovery_store::open_requests(conn)? {
-                let username = store::get_user(conn, request.user_id)?
+            for request in recovery_store::open_requests(&tx)? {
+                let username = store::get_user(&tx, request.user_id)?
                     .map(|u| u.username)
                     .unwrap_or_default();
-                let device_name = Some(requests::request_device_label(conn, &request)?);
-                let old = store::stored_public_keys(conn, request.user_id)?;
-                let vaults = recovery_store::logged_vaults(conn, request.user_id)?;
+                let device_name = Some(requests::request_device_label(&tx, &request)?);
+                let old = store::stored_public_keys(&tx, request.user_id)?;
+                let vaults = recovery_store::logged_vaults(&tx, request.user_id)?;
                 // An approval's statement resets `old`: a vault whose log
                 // still holds older keys goes to its Managers.
                 let recoverable = vaults
@@ -796,12 +780,12 @@ pub async fn approve(
 ) -> Result<StatusCode, Failure> {
     let id = Uuid::parse_str(&raw).map_err(|_| no_request())?;
     let now = state.now();
-    sweep(&state, now).await?;
+    requests::sweep_and_announce(&state, now).await?;
     let approval = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
-            let access = require_holder(&tx, &auth, &auth.token_hash, now)?;
+            let access = require_holder(&tx, &auth, now)?;
             let request = open_request(&tx, id)?;
             if request.user_id == auth.user_id {
                 return Err(Failure::new(
@@ -857,12 +841,12 @@ pub async fn deny(
 ) -> Result<StatusCode, Failure> {
     let id = Uuid::parse_str(&raw).map_err(|_| no_request())?;
     let now = state.now();
-    sweep(&state, now).await?;
+    requests::sweep_and_announce(&state, now).await?;
     let (user, notice) = state
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
-            let access = require_holder(&tx, &auth, &auth.token_hash, now)?;
+            let access = require_holder(&tx, &auth, now)?;
             let request = open_request(&tx, id)?;
             let actor = access.actor(&tx, &auth, ip)?;
             let notice = requests::deny(&tx, &request, Some(auth.user_id), &actor, now)?;
@@ -976,10 +960,10 @@ pub async fn pending(
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = conn.transaction().map_err(StoreError::from)?;
-            require_holder(&tx, &auth, &auth.token_hash, now)?;
+            require_holder(&tx, &auth, now)?;
             let mut out = Vec::new();
             for row in recovery_store::recoverable_pending(&tx)? {
-                let Some(log) = replay_stored(&tx, row.vault_id)? else {
+                let Some(log) = store::replay_stored(&tx, row.vault_id)? else {
                     continue;
                 };
                 let Some(member) = log.member(row.user_id) else {
@@ -996,7 +980,7 @@ pub async fn pending(
                     username: store::get_user(&tx, row.user_id)?
                         .map(|u| u.username)
                         .unwrap_or_default(),
-                    role: role_from_log(member.role),
+                    role: store::role_from_log(member.role),
                     scope_summary: scope_summary(&member.scope),
                 });
             }
@@ -1033,7 +1017,7 @@ pub async fn material(
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = conn.transaction().map_err(StoreError::from)?;
-            require_holder(&tx, &auth, &auth.token_hash, now)?;
+            require_holder(&tx, &auth, now)?;
             let recoverable = store::get_vault(&tx, id)?
                 .is_some_and(|v| v.deleted_at.is_none() && v.recovery == VaultRecovery::On);
             if !recoverable
@@ -1046,7 +1030,7 @@ pub async fn material(
                 store::key_reset_statement(&tx, user)?.ok_or_else(no_pending_recover)?;
             let keys = store::get_key_pair(&tx, user)?.ok_or_else(no_pending_recover)?;
             let escrow = recovery_store::get_escrow(&tx, id)?.ok_or_else(no_pending_recover)?;
-            let log = replay_stored(&tx, id)?.ok_or_else(no_pending_recover)?;
+            let log = store::replay_stored(&tx, id)?.ok_or_else(no_pending_recover)?;
             let member = log.member(user).ok_or_else(no_pending_recover)?;
             if !recovery_store::statement_resets(Some(&key_reset), &member.keys) {
                 return Err(no_pending_recover());
@@ -1144,7 +1128,7 @@ pub async fn manager_pending(
                 return Err(forbidden("only a manager sees who waits to be re-added"));
             }
             let vault = store::get_vault(&tx, id)?.ok_or_else(no_vault)?;
-            let log = replay_stored(&tx, id)?;
+            let log = store::replay_stored(&tx, id)?;
             let mut out = Vec::new();
             for row in recovery_store::pending_recovers_in(&tx, id)? {
                 // Those holders handle, and those whose keys an admin reset

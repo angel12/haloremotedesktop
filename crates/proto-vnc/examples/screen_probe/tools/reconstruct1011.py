@@ -23,7 +23,6 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import decode1011 as d  # noqa: E402
 
-PRECISION = (15, 25)  # bytes 1 and 2 of a full update's body after the first
 COS = [[math.cos((2 * x + 1) * u * math.pi / 16) * (math.sqrt(0.5) if u == 0 else 1) for x in range(8)]
        for u in range(8)]
 
@@ -46,7 +45,7 @@ def flat(colour):
     return tuple(tuple(p for _ in range(8)) for _ in range(8))
 
 
-def rebuild(data, runs):
+def rebuild(data, runs, precisions):
     """Each half's pixels, from part B and the runs, or raises."""
     b = d.Bits(data)
     out, at, recent, kind = [], 0, [], None
@@ -59,13 +58,10 @@ def rebuild(data, runs):
                 flag, dcb, dcr, blk = d.detail_entry(b)
                 py, pcb, pcr = py + blk[0], pcb + dcb, pcr + dcr
                 coef = [0.0] * 64
+                n = precisions[flag]
                 for k in range(1, 64):
                     y, x = d.ZIGZAG[k]
                     i = y * 8 + x
-                    # The header's third bit picks the precision n (byte 1 or
-                    # 2 of the body: 15 or 25); levels shift left 1 below n
-                    # and 3 from n (zdesk's notes; 3 and 4 when n < 15).
-                    n = PRECISION[flag]
                     shift = (1 if k < n else 3) if n >= 15 else (3 if k < n else 4)
                     coef[i] = blk[k] * (d.QY[i] << shift)
                 coef[0] = py * 12
@@ -141,11 +137,10 @@ def main():
         history.append((int(r["ms"]), bytes(frame)))
     times = [t for t, _ in history]
     total = [0, 0, 0, 0]
-    for r, name, data in d.full_screen_pieces():
-        offset = int.from_bytes(data[4:6], "big")
+    for r, name, part_a, part_b, precisions in d.full_screen_pieces():
         try:
-            runs, _, _ = d.parse_a(data[6:offset])
-            mine = rebuild(data[offset:], runs)
+            runs, _, _ = d.parse_a(part_a)
+            mine = rebuild(part_b, runs, precisions)
         except (d.Unknown, EOFError, IndexError) as e:
             print(f"{r['ms']:>7}: skipped ({e})")
             continue

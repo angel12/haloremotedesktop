@@ -28,15 +28,7 @@ use ironrdp_pdu::window::{
 };
 use zeroize::Zeroizing;
 
-fn env_file() -> std::collections::HashMap<String, String> {
-    let home = std::env::var("HOME").expect("HOME");
-    let text = std::fs::read_to_string(format!("{home}/.config/halo-spikes/.env"))
-        .expect("~/.config/halo-spikes/.env with HALO_RDP_USER and HALO_RDP_PASSWORD");
-    text.lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().trim_matches('"').to_owned()))
-        .collect()
-}
+mod common;
 
 /// Where a window is, from the orders seen so far.
 #[derive(Debug, Default, Clone)]
@@ -201,7 +193,8 @@ async fn main() {
         eprintln!("note: this file always uses RD Gateway; trying a direct connection anyway");
     }
 
-    let env = env_file();
+    let env =
+        common::env_file("~/.config/halo-spikes/.env with HALO_RDP_USER and HALO_RDP_PASSWORD");
     let get = |k: &str| {
         env.get(k)
             .cloned()
@@ -277,7 +270,11 @@ async fn main() {
             RdpEvent::RemoteApp(e) => eprintln!("[rail] {e:?}"),
             RdpEvent::Resized { width, height } => eprintln!("[surface] {width}x{height}"),
             RdpEvent::Cursor { .. } => cursors += 1,
-            RdpEvent::Clipboard(_) | RdpEvent::ReconnectCookie => {}
+            RdpEvent::ClipboardFiles(_)
+            | RdpEvent::RichClipboard(_)
+            | RdpEvent::ClipboardEcho
+            | RdpEvent::Clipboard(_)
+            | RdpEvent::ReconnectCookie => {}
             RdpEvent::Ended(m) => {
                 eprintln!("[ended] {m:?}");
                 break;

@@ -125,11 +125,15 @@ fn write(conn: &Connection, key: &str, value: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn optional_days(text: Option<String>, default: Option<u32>) -> Option<u32> {
+fn optional_days(
+    text: Option<String>,
+    default: Option<u32>,
+    range: RangeInclusive<u32>,
+) -> Option<u32> {
     match text.as_deref() {
         None => default,
         Some("never") | Some("off") => None,
-        Some(n) => n.parse().ok().or(default),
+        Some(n) => n.parse().ok().filter(|d| range.contains(d)).or(default),
     }
 }
 
@@ -174,10 +178,15 @@ pub fn get_settings(conn: &Connection) -> Result<ServerSettings, StoreError> {
             .and_then(|v| v.parse().ok())
             .filter(|v| ACCESS_TTL_RANGE_SECS.contains(v))
             .unwrap_or(defaults.access_ttl_secs),
-        idle_limit_days: optional_days(read(conn, "idle_limit_days")?, defaults.idle_limit_days),
+        idle_limit_days: optional_days(
+            read(conn, "idle_limit_days")?,
+            defaults.idle_limit_days,
+            IDLE_RANGE_DAYS,
+        ),
         passphrase_every_days: optional_days(
             read(conn, "passphrase_every_days")?,
             defaults.passphrase_every_days,
+            PASSPHRASE_RANGE_DAYS,
         ),
         directory_sync_secs: read(conn, "directory_sync_secs")?
             .and_then(|v| v.parse().ok())
@@ -319,6 +328,21 @@ pub fn put_ldap_settings(conn: &Connection, settings: &LdapSettings) -> Result<(
 mod tests {
     use super::*;
     use crate::store::test_conn;
+
+    #[test]
+    fn invalid_stored_day_limits_fall_back_to_valid_defaults() {
+        let conn = test_conn();
+        for (idle, passphrase) in [("0", "0"), ("3651", "366"), ("bad", "bad")] {
+            write(&conn, "idle_limit_days", idle).unwrap();
+            write(&conn, "passphrase_every_days", passphrase).unwrap();
+            assert_eq!(get_settings(&conn).unwrap(), ServerSettings::default());
+        }
+        write(&conn, "idle_limit_days", "3650").unwrap();
+        write(&conn, "passphrase_every_days", "365").unwrap();
+        let settings = get_settings(&conn).unwrap();
+        assert_eq!(settings.idle_limit_days, Some(3650));
+        assert_eq!(settings.passphrase_every_days, Some(365));
+    }
 
     #[test]
     fn defaults_until_set_then_round_trip() {

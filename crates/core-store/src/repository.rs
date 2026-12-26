@@ -18,6 +18,7 @@ use serde::Serialize;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::apply::is_vault_record;
 use crate::keyed_credential::{self, KeyedFrame};
 use crate::keys::VaultKeys;
 use crate::sync::{new_device_id, META_DEVICE_ID};
@@ -86,6 +87,8 @@ pub enum RepoError {
     /// Overlays are sealed under the Personal Key, which this device doesn't hold.
     #[error("no personal key")]
     NoPersonalKey,
+    #[error("record {0} was written by a newer version of Halo")]
+    NewerSchema(Uuid),
     /// A live record that can't be re-encrypted for a rotation (unknown type,
     /// newer schema, or sealed under a key this device lacks).
     #[error("record {0} can't be re-encrypted")]
@@ -153,6 +156,7 @@ pub(crate) fn quarantine_reason(e: &RepoError) -> String {
         RepoError::WrongVaultKey => "wrong vault key".to_owned(),
         RepoError::NeedsAllCredentials => "needs all credentials".to_owned(),
         RepoError::NoPersonalKey => "no personal key".to_owned(),
+        RepoError::NewerSchema(_) => "newer record schema".to_owned(),
         RepoError::Unresealable(_) => "unresealable".to_owned(),
     }
 }
@@ -167,13 +171,13 @@ pub enum NewRecord<'a> {
 }
 
 impl NewRecord<'_> {
-    fn parts(&self) -> Result<(Uuid, &'static str, serde_json::Value), RepoError> {
+    fn parts(&self) -> Result<(Uuid, &'static str, Payload), RepoError> {
         Ok(match self {
-            Self::Node(v) => (v.id, RTYPE_NODE, serde_json::to_value(v)?),
-            Self::Credential(v) => (v.id, RTYPE_CREDENTIAL, serde_json::to_value(v)?),
-            Self::KnownHost(v) => (v.id, RTYPE_KNOWN_HOST, serde_json::to_value(v)?),
-            Self::PinnedCert(v) => (v.id, RTYPE_PINNED_CERT, serde_json::to_value(v)?),
-            Self::InsecureAck(v) => (v.id, RTYPE_INSECURE_ACK, serde_json::to_value(v)?),
+            Self::Node(v) => (v.id, RTYPE_NODE, Payload::from_record(*v)?),
+            Self::Credential(v) => (v.id, RTYPE_CREDENTIAL, Payload::from_record(*v)?),
+            Self::KnownHost(v) => (v.id, RTYPE_KNOWN_HOST, Payload::from_record(*v)?),
+            Self::PinnedCert(v) => (v.id, RTYPE_PINNED_CERT, Payload::from_record(*v)?),
+            Self::InsecureAck(v) => (v.id, RTYPE_INSECURE_ACK, Payload::from_record(*v)?),
         })
     }
 }
@@ -323,7 +327,7 @@ impl Repository {
         }
     }
 
-    /// Saves the vault settings (field-wise clocks; unchanged saves write nothing).
+    /// Saves the vault settings (field-wise clocks; unchanged saves queue nothing).
     pub fn save_vault_settings(
         &mut self,
         settings: &VaultSettings,
@@ -564,7 +568,7 @@ impl Repository {
 
     /// Saves a local edit: stamps every unit that changed since the stored
     /// copy with one new clock reading, seals it and queues it. Saving an
-    /// unchanged record writes nothing.
+    /// unchanged record only advances the local clock.
     fn put<T: Serialize>(
         &mut self,
         id: Uuid,
@@ -572,7 +576,8 @@ impl Repository {
         value: &T,
         now_ms: i64,
     ) -> Result<(), RepoError> {
-        if let Some(row) = self.prepare_put(id, rtype, value, now_ms)? {
+        let payload = Payload::from_record(value)?;
+        if let Some(row) = self.prepare_put(id, rtype, payload, now_ms)? {
             self.store.put_local(&row, now_ms)?;
         }
         Ok(())
@@ -584,23 +589,27 @@ impl Repository {
     pub fn save_batch(&mut self, records: &[NewRecord<'_>], now_ms: i64) -> Result<(), RepoError> {
         let mut rows = Vec::with_capacity(records.len());
         for record in records {
-            let (id, rtype, value) = record.parts()?;
-            rows.extend(self.prepare_put(id, rtype, &value, now_ms)?);
+            let (id, rtype, payload) = record.parts()?;
+            rows.extend(self.prepare_put(id, rtype, payload, now_ms)?);
         }
         self.store.put_local_all(&rows, now_ms)?;
         Ok(())
     }
 
     /// The sealed row a local edit would write, or `None` if nothing changed.
-    fn prepare_put<T: Serialize>(
+    fn prepare_put(
         &mut self,
         id: Uuid,
         rtype: &str,
-        value: &T,
+        mut payload: Payload,
         now_ms: i64,
     ) -> Result<Option<RecordRow>, RepoError> {
-        let old = match self.store.get(id)? {
-            Some(row) if !row.deleted && row.schema <= SCHEMA_VERSION => {
+        let mut old = match self.store.get(id)? {
+            Some(row) if !row.deleted => {
+                // A skipped row can still be targeted by a fixed id, such as vault settings.
+                if row.schema > SCHEMA_VERSION {
+                    return Err(RepoError::NewerSchema(id));
+                }
                 match self.payload(&row) {
                     Ok(p) => Some(p),
                     // Never overwrite a keyed row this device can't open.
@@ -612,14 +621,21 @@ impl Repository {
             }
             _ => None,
         };
-        let r = serde_json::to_value(value)?;
-        let mut c = old.as_ref().map(|p| p.c.clone()).unwrap_or_default();
+        if let Some(previous) = &mut old {
+            payload.c = std::mem::take(&mut previous.c);
+        }
         let at = self.tick(now_ms)?;
-        let changed = stamp(rules_for(rtype), old.as_ref().map(|p| &p.r), &r, &mut c, at);
+        let changed = stamp(
+            rules_for(rtype),
+            old.as_ref().map(|p| &p.r),
+            &payload.r,
+            &mut payload.c,
+            at,
+        );
         if !changed && old.is_some() {
             return Ok(None);
         }
-        Ok(Some(self.seal_payload(id, rtype, &Payload { r, c })?))
+        Ok(Some(self.seal_payload(id, rtype, &payload)?))
     }
 
     /// Seals a payload as a row at the schema it needs (no version; the store keeps the old one).
@@ -887,7 +903,7 @@ impl Repository {
             {
                 continue;
             }
-            if row.schema > SCHEMA_VERSION || !is_resealable(&row.rtype) {
+            if row.schema > SCHEMA_VERSION || !is_vault_record(&row.rtype) {
                 return Err(RepoError::Unresealable(row.id));
             }
             let payload = match self.payload(&row) {
@@ -950,7 +966,7 @@ impl Repository {
             if row.deleted
                 || row.rtype == RTYPE_OVERLAY
                 || row.schema > SCHEMA_VERSION
-                || !is_resealable(&row.rtype)
+                || !is_vault_record(&row.rtype)
             {
                 continue;
             }
@@ -1175,19 +1191,6 @@ fn seal_row(
     })
 }
 
-/// The record types a rotation re-encrypts under the new Vault Key.
-fn is_resealable(rtype: &str) -> bool {
-    [
-        RTYPE_NODE,
-        RTYPE_CREDENTIAL,
-        RTYPE_KNOWN_HOST,
-        RTYPE_INSECURE_ACK,
-        RTYPE_PINNED_CERT,
-        RTYPE_VAULT_SETTINGS,
-    ]
-    .contains(&rtype)
-}
-
 /// The schema an app must have to know `protocol`.
 fn protocol_schema(protocol: Protocol) -> u32 {
     match protocol {
@@ -1204,7 +1207,7 @@ mod tests {
     use super::*;
     use halo_core_model::{CredentialSecret, Endpoint, Protocol, ProtocolSettings, SecretText};
 
-    fn repo() -> Repository {
+    pub(super) fn repo() -> Repository {
         Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
     }
 
@@ -1495,6 +1498,7 @@ mod tests {
         assert_eq!(schema(&r, folder.id), 3);
         assert_eq!(schema(&r, vnc.id), BASE_SCHEMA_VERSION);
         assert_eq!(schema(&r, pve.id), halo_core_model::PROXMOX_SCHEMA_VERSION);
+        assert!(schema(&r, pve.id) <= SCHEMA_VERSION);
     }
 
     #[test]
@@ -1633,17 +1637,31 @@ mod tests {
     }
 
     #[test]
-    fn a_proxmox_row_is_above_what_an_older_app_reads() {
-        // An app whose SCHEMA_VERSION is BASE_SCHEMA_VERSION takes the
-        // `row.schema > SCHEMA_VERSION` branch for this row (kept untouched,
-        // counted as newer, never opened); `newer_schema_records_are_left_alone`
-        // drives that branch with SCHEMA_VERSION + 1.
+    fn rename_preserves_newer_vault_settings_without_queuing_an_edit() {
         let mut r = repo();
-        let host = host_with(Protocol::Proxmox);
-        r.save_node(&host, 1).unwrap();
-        let row = r.store().get(host.id).unwrap().unwrap();
-        assert!(row.schema > BASE_SCHEMA_VERSION);
-        assert!(row.schema <= SCHEMA_VERSION);
+        let id = VAULT_SETTINGS_RECORD_ID;
+        let future = RecordRow {
+            id,
+            rtype: RTYPE_VAULT_SETTINGS.into(),
+            schema: SCHEMA_VERSION + 1,
+            envelope: vec![1, 2, 3],
+            deleted: false,
+            version: Some(b"future".to_vec()),
+        };
+        r.store_mut().put_remote(&future).unwrap();
+        assert_eq!(r.load_vault_settings().unwrap(), None);
+        let before = r.clock.last();
+        let renamed = VaultSettings {
+            name: "Renamed".into(),
+            moved_to: None,
+        };
+        assert!(matches!(
+            r.save_vault_settings(&renamed, 42),
+            Err(RepoError::NewerSchema(found)) if found == id
+        ));
+        assert_eq!(r.clock.last(), before);
+        assert_eq!(r.store().get(id).unwrap(), Some(future));
+        assert!(r.store().outbox_entry(id).unwrap().is_none());
     }
 
     #[test]
@@ -1793,22 +1811,14 @@ mod key_verification_tests {
         let loaded = r.load_tree(3).unwrap();
         assert_eq!(loaded.quarantined, 2);
     }
-
-    #[test]
-    fn into_store_returns_the_store() {
-        let r =
-            Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
-        let store = r.into_store();
-        assert_eq!(store.quarantine_count().unwrap(), 0);
-    }
 }
 
 #[cfg(test)]
-mod delete_and_credential_tests {
+pub(crate) mod delete_and_credential_tests {
     use super::*;
     use halo_core_model::{CredentialSecret, SecretText};
 
-    fn cred(name: &str) -> Credential {
+    pub(crate) fn cred(name: &str) -> Credential {
         Credential {
             id: Uuid::new_v4(),
             name: name.into(),
@@ -1818,6 +1828,23 @@ mod delete_and_credential_tests {
                 password: SecretText::new("pw"),
             },
         }
+    }
+
+    #[test]
+    fn batch_credential_edits_preserve_unchanged_secret_clocks() {
+        let mut r =
+            Repository::new_verified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
+        let mut c = cred("original");
+        r.save_credential(&c, 1).unwrap();
+        c.name = "renamed".into();
+        r.save_batch(&[NewRecord::Credential(&c)], 2).unwrap();
+        let row = r.store().get(c.id).unwrap().unwrap();
+        let payload = r.payload(&row).unwrap();
+        assert_eq!(payload.c["/secret"].wall_ms, 1);
+        assert_eq!(payload.c["/name"].wall_ms, 2);
+        r.save_batch(&[NewRecord::Credential(&c)], 3).unwrap();
+        assert_eq!(r.store().get(c.id).unwrap().unwrap().envelope, row.envelope);
+        assert_eq!(r.load_credential(c.id).unwrap(), Some(c));
     }
 
     #[test]
@@ -1920,11 +1947,8 @@ mod delete_and_credential_tests {
 
 #[cfg(test)]
 mod known_host_tests {
+    use super::tests::repo;
     use super::*;
-
-    fn repo() -> Repository {
-        Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
-    }
 
     #[test]
     fn known_hosts_are_found_replaced_and_forgotten() {
@@ -1964,11 +1988,8 @@ mod known_host_tests {
 
 #[cfg(test)]
 mod insecure_ack_tests {
+    use super::tests::repo;
     use super::*;
-
-    fn repo() -> Repository {
-        Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
-    }
 
     #[test]
     fn acks_are_found_by_kind_and_stored_once() {
@@ -2003,11 +2024,8 @@ mod insecure_ack_tests {
 
 #[cfg(test)]
 mod pinned_cert_tests {
+    use super::tests::repo;
     use super::*;
-
-    fn repo() -> Repository {
-        Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
-    }
 
     #[test]
     fn pins_are_found_and_replaced_in_place() {
@@ -2111,24 +2129,10 @@ mod pinned_cert_tests {
 
 #[cfg(test)]
 mod keyed_credential_tests {
+    use super::delete_and_credential_tests::cred;
+    use super::tests::repo;
     use super::*;
     use halo_core_model::{CredentialSecret, SecretText};
-
-    fn cred(name: &str) -> Credential {
-        Credential {
-            id: Uuid::new_v4(),
-            name: name.into(),
-            username: "admin".into(),
-            domain: None,
-            secret: CredentialSecret::Password {
-                password: SecretText::new("pw"),
-            },
-        }
-    }
-
-    fn repo() -> Repository {
-        Repository::new_unverified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1)
-    }
 
     fn vault() -> (VaultKey, Uuid) {
         (VaultKey::generate(), Uuid::new_v4())

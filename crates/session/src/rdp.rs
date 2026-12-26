@@ -18,7 +18,7 @@ use halo_proto_rdp::{
 
 pub use halo_proto_rdp::Audio;
 
-use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
+use crate::driver::{resolved_target, ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 use crate::events::{
     CertificateKind, CredentialPromptKind, InputEvent, MouseButton, NetworkKind, PromptReason,
     RemoteAppCommand, RemoteSize, RemoteWindow, SessionEvent, SessionState, TermSize,
@@ -152,28 +152,9 @@ impl<E: RdpEnvironment> RdpDriver<E> {
 
     /// `Ok(())` when the certificate is already trusted; otherwise how to ask.
     fn known(&mut self, target: &RdpTarget, cert: &CertInfo) -> Result<(), CertificateKind> {
-        let server = server_of(target);
-        let earlier = self.accepted.as_ref().filter(|(s, _)| *s == server);
-        if earlier.is_some_and(|(_, c)| c.sha256 == cert.sha256) {
-            return Ok(());
-        }
-        // A certificate that differs from one accepted earlier in this session
-        // is a change, whatever the vault says (it may be locked).
-        let session_change = earlier.map(|(_, old)| CertificateKind::Changed {
-            old_sha256: old.sha256.clone(),
-            old_not_after_ms: old.not_after_ms,
-        });
-        match self.env.pinned_cert(&target.host, target.port) {
-            Ok(Some(pin)) if pin.sha256 == cert.sha256 => {
-                self.accepted = Some((server, cert.clone()));
-                Ok(())
-            }
-            Ok(Some(pin)) => Err(CertificateKind::Changed {
-                old_sha256: pin.sha256,
-                old_not_after_ms: pin.not_after_ms,
-            }),
-            Ok(None) | Err(_) => Err(session_change.unwrap_or(CertificateKind::New)),
-        }
+        crate::trust::known_certificate(&mut self.accepted, &server_of(target), cert, || {
+            self.env.pinned_cert(&target.host, target.port)
+        })
     }
 
     /// A new connection whose certificate is already trusted.
@@ -270,16 +251,7 @@ impl<E: RdpEnvironment> Driver for RdpDriver<E> {
         &mut self,
         ctx: ConnectCtx<'_>,
     ) -> Result<(RdpSessionReader, RdpSessionWriter), ConnectError> {
-        let target = match self.env.resolve() {
-            Ok(target) => {
-                self.cached = Some(target.clone());
-                target
-            }
-            Err(e) => match &self.cached {
-                Some(target) => target.clone(),
-                None => return Err(ConnectError::Internal(e.to_string())),
-            },
-        };
+        let target = resolved_target(self.env.resolve(), &mut self.cached)?;
         let params = self.params(&target, ctx.wanted);
         let mut hs = Some(self.connect_trusted(&ctx, &params, &target).await?);
         if !ctx.reconnect {
@@ -415,6 +387,13 @@ impl Reader for RdpSessionReader {
                     hotspot_y,
                     rgba,
                 }),
+                RdpEvent::ClipboardEcho => ReadEvent::Event(SessionEvent::ClipboardEcho),
+                RdpEvent::ClipboardFiles(enabled) => {
+                    ReadEvent::Event(SessionEvent::ClipboardFiles { enabled })
+                }
+                RdpEvent::RichClipboard(parts) => {
+                    ReadEvent::Event(SessionEvent::RichClipboard { parts })
+                }
                 RdpEvent::Clipboard(text) => ReadEvent::Event(SessionEvent::Clipboard { text }),
                 RdpEvent::Windows(orders) => {
                     if !self.windows.apply(&orders) {
@@ -547,6 +526,11 @@ impl Writer for RdpSessionWriter {
         self.inner.input(events).await;
     }
 
+    async fn send_rich_clipboard(&mut self, parts: Vec<halo_proto_rdp::clipboard::ClipboardPart>) {
+        if self.clipboard {
+            self.inner.rich_clipboard(parts).await;
+        }
+    }
     async fn send_clipboard(&mut self, text: String) {
         if self.clipboard {
             self.inner.clipboard(text).await;

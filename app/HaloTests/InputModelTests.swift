@@ -1,4 +1,7 @@
 import XCTest
+#if os(macOS)
+import AppKit
+#endif
 @testable import Halo
 
 final class InputModelTests: XCTestCase {
@@ -128,6 +131,35 @@ final class InputModelTests: XCTestCase {
         XCTAssertTrue(instant.dy.isFinite && instant.dy < -2 * base, "a zero interval counts as a very short one")
     }
 
+    #if os(macOS)
+    @MainActor
+    func testPrimaryButtonReleaseUsesTheModifiersAtPress() throws {
+        let view = RemoteAppView(frame: .zero)
+        var events: [InputEvent] = []
+        view.onButton = { events.append(.button(button: $0, down: $1)) }
+        func mouse(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: flags,
+                                             timestamp: 0, windowNumber: 0, context: nil,
+                                             eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        view.mouseDown(with: try mouse(.leftMouseDown, .control))
+        view.mouseUp(with: try mouse(.leftMouseUp, []))
+        view.mouseDown(with: try mouse(.leftMouseDown, []))
+        view.mouseUp(with: try mouse(.leftMouseUp, .control))
+        view.mouseUp(with: try mouse(.leftMouseUp, []))
+        XCTAssertEqual(events, [.button(button: .right, down: true), .button(button: .right, down: false),
+                                .button(button: .left, down: true), .button(button: .left, down: false)])
+    }
+    #endif
+
+    func testOnlyFingerFlicksStartRemoteMomentum() {
+        let velocity = CGPoint(x: 300, y: -1000)
+        var glide = ScrollGlide.released(velocity: velocity, wheel: false)
+        XCTAssertEqual(glide?.step(dt: 0.1), CGVector(dx: -30, dy: 100))
+        XCTAssertNil(ScrollGlide.released(velocity: velocity, wheel: true))
+        XCTAssertNil(ScrollGlide.released(velocity: CGPoint(x: 20, y: 30), wheel: false))
+    }
+
     func testAScrollGlidesOnAndSlowsToAStop() {
         var glide = ScrollGlide(velocity: CGVector(dx: 0, dy: 1000))
         let first = glide.step(dt: 0.1)
@@ -169,6 +201,27 @@ final class InputModelTests: XCTestCase {
         sync.enabled = false
         XCTAssertFalse(sync.shouldSend(changeCount: 7))
         XCTAssertFalse(sync.shouldWrite(isFront: true))
+    }
+
+    func testRejectedClipboardChangeRetriesOnlyOnPaste() {
+        var sync = ClipboardSync(automatic: true)
+        XCTAssertTrue(sync.shouldSend(changeCount: 4))
+        sync.sendRejected(changeCount: 4)
+        XCTAssertFalse(sync.shouldSend(changeCount: 4))
+        XCTAssertTrue(sync.shouldSend(changeCount: 4, forPaste: true))
+        XCTAssertFalse(sync.shouldSend(changeCount: 4, forPaste: true))
+    }
+
+    func testDeferredFileSurvivesRepeatedMarkersOnlyAfterEcho() {
+        var sync = ClipboardSync(automatic: true)
+        sync.sent([.text(text: "A")], changeCount: 1)
+        XCTAssertTrue(sync.shouldSend(changeCount: 2))
+        sync.sendRejected(changeCount: 2)
+        sync.remoteOffer(changeCount: 2)
+        sync.remoteOffer(changeCount: 2)
+        XCTAssertFalse(sync.shouldSend(changeCount: 2, forPaste: true))
+        sync.receivedEcho(changeCount: 2)
+        XCTAssertTrue(sync.shouldSend(changeCount: 2, forPaste: true))
     }
 
     func testIOSSendsOnlyOnRequestAndTakesTextOnlyInFront() {

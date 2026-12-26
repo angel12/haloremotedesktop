@@ -856,26 +856,30 @@ async fn a_scripted_upgrade_failure_is_returned() {
 async fn a_ping_gets_a_pong_and_a_close_ends_the_console() {
     let server = started(Script::default()).await;
     let (ws, _) = open_console(&server, "qemu", 100, "websocket=1").await;
-    let mut ws = ws.unwrap();
-    ws.send(Message::Ping(Bytes::from_static(b"hi")))
+    let mut wire = Wire {
+        ws: ws.unwrap(),
+        buf: Vec::new(),
+    };
+    assert_eq!(wire.read(12).await, b"RFB 003.008\n");
+    wire.ws
+        .send(Message::Ping(Bytes::from_static(b"hi")))
         .await
         .unwrap();
-    // The first frames are the RFB banner and the pong, in either order.
-    let mut pong = false;
-    while !pong {
-        match tokio::time::timeout(Duration::from_secs(5), ws.next())
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), wire.ws.next())
             .await
+            .expect("a pong in time")
             .unwrap()
-        {
-            Some(Ok(Message::Pong(p))) => {
-                assert_eq!(&p[..], b"hi");
-                pong = true;
-            }
-            Some(Ok(Message::Binary(_))) => {}
-            other => panic!("{other:?}"),
-        }
-    }
-    ws.close(None).await.unwrap();
+            .unwrap(),
+        Message::Pong(Bytes::from_static(b"hi"))
+    );
+    wire.ws.close(None).await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), wire.ws.next())
+            .await
+            .expect("the peer to close in time"),
+        None | Some(Ok(Message::Close(_)))
+    ));
 }
 
 #[tokio::test]
@@ -887,9 +891,6 @@ async fn shutting_the_guest_down_cuts_its_console() {
         buf: Vec::new(),
     };
     assert_eq!(wire.sign_in(&password).await, 0);
-    post(&server, "/nodes/pve1/qemu/100/status/shutdown", "").await;
-    assert!(wire.ends().await);
-    // A console on another guest is untouched.
     let (ws, password) =
         open_console(&server, "lxc", 200, "websocket=1&width=320&height=200").await;
     let mut other = Wire {
@@ -897,6 +898,11 @@ async fn shutting_the_guest_down_cuts_its_console() {
         buf: Vec::new(),
     };
     assert_eq!(other.sign_in(&password).await, 0);
+
+    post(&server, "/nodes/pve1/qemu/100/status/shutdown", "").await;
+    assert!(wire.ends().await);
+    // The existing console on the other guest still answers ClientInit.
+    assert_eq!(other.desktop().await.2, "dns");
 }
 
 #[tokio::test]

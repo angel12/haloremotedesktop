@@ -10,17 +10,31 @@ struct MoveToServerSheet: View {
 
     /// Signed in and reconnected this launch (the upload needs the session).
     private var candidates: [ServerStore] { store.servers.filter { $0.resumed && !$0.isSignedOut } }
-    private var server: ServerStore? { store.server(serverId) ?? candidates.first }
+    private var server: ServerStore? { Self.destination(in: candidates, selected: serverId) }
+
+    static func destination(in candidates: [ServerStore], selected: String?) -> ServerStore? {
+        candidates.first { $0.id == selected } ?? candidates.first
+    }
+
     private var state: MoveState? { store.moves[vault.id] }
 
     var body: some View {
         NavigationStack {
-            Group {
+            VStack {
+                if candidates.count > 1 {
+                    Picker("Server", selection: Binding(get: { server?.id }, set: { serverId = $0 })) {
+                        ForEach(candidates) { Text("\($0.username) — \($0.host)").tag(Optional($0.id)) }
+                    }
+                    .disabled(state != nil)
+                    .padding(.horizontal)
+                    .accessibilityIdentifier("moveServerPicker")
+                }
                 if let server, !server.keyPairUnlocked, state == nil {
                     KeyPairUnlockStep(
                         server: server,
                         notice: "Unlock your account on \(server.host) to move \(vault.name) there.",
                         onCancel: { dismiss() }, onDone: {})
+                        .id(server.id)
                 } else {
                     form
                 }
@@ -52,12 +66,6 @@ struct MoveToServerSheet: View {
                 }
             } else {
                 Section {
-                    if candidates.count > 1 {
-                        Picker("Server", selection: $serverId) {
-                            ForEach(candidates) { Text($0.host).tag(Optional($0.id)) }
-                        }
-                        .disabled(state != nil)
-                    }
                     Text("Halo uploads \(vault.name) to \(server?.host ?? "the server") with the same key, then tells your other devices it moved. iCloud keeps its copy as a backup until you delete it.")
                 } footer: {
                     Text("Your other devices ask you to sign in to the server to keep using it.")

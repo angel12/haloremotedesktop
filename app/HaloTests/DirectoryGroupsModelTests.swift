@@ -147,7 +147,14 @@ final class DirectoryGroupsModelTests: XCTestCase {
         fake.groupRules = [rule("old")]
         let groups = model(fake)
         let first = Task { await groups.reload() }
-        while !fake.calls.contains("rules") { try await Task.sleep(for: .milliseconds(5)) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !fake.calls.contains("rules") {
+            guard ContinuousClock.now < deadline else {
+                first.cancel()
+                return XCTFail("The first reload never requested group rules.")
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
         fake.groupRules = [rule("new")]
         await groups.reload()
         await first.value

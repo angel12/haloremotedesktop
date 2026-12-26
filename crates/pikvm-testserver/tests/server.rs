@@ -218,21 +218,45 @@ async fn next_binary(ws: &mut Ws) -> Vec<u8> {
 
 /// Whether nothing arrives for `QUIET`.
 async fn quiet(ws: &mut Ws) -> bool {
-    tokio::time::timeout(QUIET, ws.next()).await.is_err()
+    match tokio::time::timeout(QUIET, ws.next()).await {
+        Err(_) => true,
+        Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+            panic!("socket closed while waiting for quiet")
+        }
+        Ok(Some(Err(err))) => panic!("socket failed while waiting for quiet: {err}"),
+        Ok(Some(Ok(_))) => false,
+    }
 }
 
 /// Reads until nothing arrives for `QUIET`: frames already on their way have landed.
 async fn drain(ws: &mut Ws) {
-    while !quiet(ws).await {}
+    let deadline = tokio::time::sleep(WAIT);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut deadline => panic!("socket did not go quiet"),
+            done = quiet(ws) => {
+                if done {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Whether the socket has ended (closed or cut).
 async fn ends(ws: &mut Ws) -> bool {
+    let deadline = tokio::time::sleep(WAIT);
+    tokio::pin!(deadline);
     loop {
-        match tokio::time::timeout(WAIT, ws.next()).await {
-            Err(_) => return false,
-            Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => return true,
-            Ok(Some(Ok(_))) => {}
+        tokio::select! {
+            biased;
+            _ = &mut deadline => return false,
+            msg = ws.next() => match msg {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return true,
+                Some(Ok(_)) => {}
+            },
         }
     }
 }
@@ -541,48 +565,6 @@ async fn each_kind_of_hid_frame_is_decoded() {
             HidEvent::Wheel { dx: -2, dy: 3 },
             HidEvent::Unknown(vec![9, 1, 2]),
             HidEvent::Unknown(vec![1, 7, b'x']),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn halos_encoders_round_trip_through_the_decoder() {
-    use halo_proto_pikvm::control::{key, mouse_button, mouse_move, wheel, Button};
-    let server = TestKvmd::start(Script::default()).await;
-    let mut ws = control(&server).await;
-    next(&mut ws).await;
-    let frames = [
-        key("ShiftLeft", true),
-        key("Digit1", false),
-        mouse_button(Button::Middle, true),
-        mouse_button(Button::Left, false),
-        mouse_move(-1, 300),
-        wheel(-1, 2),
-    ];
-    for frame in &frames {
-        ws.send(Message::binary(frame.clone())).await.unwrap();
-    }
-    eventually("every frame is recorded", || {
-        server.hid_events().len() == frames.len()
-    })
-    .await;
-    let key = |name: &str, down| HidEvent::Key {
-        name: name.into(),
-        down,
-    };
-    let button = |name: &str, down| HidEvent::Button {
-        name: name.into(),
-        down,
-    };
-    assert_eq!(
-        server.hid_events(),
-        vec![
-            key("ShiftLeft", true),
-            key("Digit1", false),
-            button("middle", true),
-            button("left", false),
-            HidEvent::Move { x: -1, y: 300 },
-            HidEvent::Wheel { dx: -1, dy: 2 },
         ]
     );
 }

@@ -1,7 +1,5 @@
-//! A decoder that paints solid frames at the SPS size, for platforms without a hardware
-//! decoder and for tests that need pictures without decoding anything.
+//! A stand-in decoder for tests that need pictures without decoding anything.
 use crate::annexb::{nal_type, nal_units, ParameterSets, NAL_IDR, NAL_SLICE};
-use crate::sps::parse_sps;
 use crate::{DecodeError, DecodedFrame, H264Decoder};
 
 /// The BGRA pixel every stand-in frame is filled with.
@@ -33,12 +31,8 @@ impl H264Decoder for StubDecoder {
         f: &mut dyn FnMut(DecodedFrame<'_>),
     ) -> Result<bool, DecodeError> {
         let nals = nal_units(au);
-        if self.params.update(&nals) {
-            self.size = None;
-            if let Some(sps) = self.params.sps() {
-                let info = parse_sps(sps)?;
-                self.size = Some((info.width, info.height));
-            }
+        if let Some(info) = self.params.update_checked(&nals)? {
+            self.size = Some((info.width, info.height));
         }
         let mut produced = false;
         for nal in &nals {

@@ -84,8 +84,9 @@ use std::sync::Mutex;
 
 use halo_core_store::VaultKeys;
 use halo_core_vault::{
-    commit_cak, commit_credential_key, commit_vault_key, derive_cak, open_cak, open_credential_key,
-    open_vault_key, seal_cak, seal_vault_key, UserKeyPair, VaultKey, CAK_DERIVED_KEY_ID,
+    commit_cak, commit_credential_key, commit_vault_key, derive_cak, fingerprint, open_cak,
+    open_credential_key, open_vault_key, seal_cak, seal_vault_key, Fingerprint, UserKeyPair,
+    UserPublicKeys, VaultKey, CAK_DERIVED_KEY_ID,
 };
 use halo_server_api::{
     AppendLogRequest, Blob, CreateVaultRequest, ErrorCode, Grant, Role as WireRole,
@@ -93,7 +94,7 @@ use halo_server_api::{
 };
 use halo_vault_log::{
     check_checkpoint, follow_successors, genesis_entry, replay, Checkpoint, EntryBody, LogEntry,
-    LogError, LogState, PublicKeys, Role, Scope, SignedKeyReset, RECOVERY_SIGNER,
+    LogError, LogState, PublicKeys, Role, Scope, SignedKeyReset, SignedSuccessor, RECOVERY_SIGNER,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -178,6 +179,12 @@ pub(crate) struct Pin {
     /// The keys pinned before that move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_from: Option<PinKeys>,
+}
+
+impl Pin {
+    fn matches(&self, keys: &PublicKeys) -> bool {
+        self.x25519.as_bytes() == keys.x25519 && self.ed25519.as_bytes() == keys.ed25519
+    }
 }
 
 /// What a pin says about keys just seen.
@@ -308,11 +315,7 @@ impl PinStore {
                     PinCheck::New
                 }
                 Some(pin) => {
-                    let pinned = PinKeys {
-                        x25519: pin.x25519.clone(),
-                        ed25519: pin.ed25519.clone(),
-                    };
-                    let check = if pinned.matches(keys) {
+                    let check = if pin.matches(keys) {
                         if pin.changed.take().is_some() {
                             dirty = true;
                         }
@@ -356,17 +359,8 @@ impl PinStore {
             .map(|(user, keys)| {
                 let check = match pins.and_then(|p| p.get(user)) {
                     None => PinCheck::New,
-                    Some(pin) => {
-                        let pinned = PinKeys {
-                            x25519: pin.x25519.clone(),
-                            ed25519: pin.ed25519.clone(),
-                        };
-                        if pinned.matches(keys) {
-                            PinCheck::Match
-                        } else {
-                            PinCheck::Changed
-                        }
-                    }
+                    Some(pin) if pin.matches(keys) => PinCheck::Match,
+                    Some(_) => PinCheck::Changed,
                 };
                 (*user, check)
             })
@@ -390,6 +384,17 @@ impl PinStore {
         user: Uuid,
         verified: bool,
     ) -> Result<SetVerified, HaloError> {
+        self.set_verified_if(user, verified, None)
+    }
+
+    /// Compare a scan under the same lock as the write. A reset can replace
+    /// the keys and clear the changed flag between two separate operations.
+    pub(crate) fn set_verified_if(
+        &self,
+        user: Uuid,
+        verified: bool,
+        scanned: Option<&Fingerprint>,
+    ) -> Result<SetVerified, HaloError> {
         let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = self.read()?;
         let Some(pin) = file
@@ -401,6 +406,16 @@ impl PinStore {
         };
         if pin.changed.is_some() {
             return Ok(SetVerified::Changed);
+        }
+        if let Some(expected) = scanned {
+            let Ok(keys) =
+                UserPublicKeys::from_slices(pin.x25519.as_bytes(), pin.ed25519.as_bytes())
+            else {
+                return Ok(SetVerified::Changed);
+            };
+            if &fingerprint(&keys) != expected {
+                return Ok(SetVerified::Changed);
+            }
         }
         if pin.verified != verified {
             pin.verified = verified;
@@ -617,9 +632,7 @@ pub(crate) fn head_of(log: &[LogEntry]) -> Option<Checkpoint> {
 
 // --- verification ----------------------------------------------------------------
 
-/// A log and grant that passed every check. `state`, `role` and `scope` are
-/// read by the members and access calls that build on this (tests only today).
-#[cfg_attr(not(test), allow(dead_code))]
+/// A log and grant that passed every check.
 pub(crate) struct Verified {
     pub state: LogState,
     /// What the grant opens: the VK, and by the member's scope in the log the
@@ -627,7 +640,6 @@ pub(crate) struct Verified {
     /// key pair (a server never supplies it).
     pub keys: VaultKeys,
     pub role: Role,
-    pub scope: Scope,
 }
 
 fn log_error(e: LogError) -> HaloError {
@@ -749,7 +761,15 @@ pub(crate) fn verify(
     grant: &Grant,
     names: &HashMap<Uuid, String>,
 ) -> Result<Verified, HaloError> {
-    verify_with(who, entries, checkpoint, grant, names, &|_| Ok(true))
+    verify_with(
+        who,
+        entries,
+        checkpoint,
+        grant,
+        names,
+        &|_| Ok(true),
+        || None,
+    )
 }
 
 /// [`verify`], where a grant may lack the keys of Selected credentials only
@@ -763,6 +783,7 @@ pub(crate) fn verify_with(
     grant: &Grant,
     names: &HashMap<Uuid, String>,
     gone: GoneCheck<'_>,
+    server_recovery: impl FnOnce() -> Option<(PublicKeys, Vec<SignedSuccessor>)>,
 ) -> Result<Verified, HaloError> {
     let Who {
         vault,
@@ -842,17 +863,28 @@ pub(crate) fn verify_with(
         }
     }
     pins.observe_all(&seen, names)?;
-    // The recovery key a Manager signed in is pinned on first sight
-    // (spec 2026-11-11 §3.3) when the server's own key couldn't be pinned
-    // first (`fetch_trust` asks for it online). A member accepts another key
-    // than the pin: the Manager vouched for it, and Managers check it before
-    // writing.
-    if let Some(recovery) = &state.recovery {
-        pins.pin_recovery(recovery)?;
+    // Only a verified vault can establish the first account-wide recovery
+    // pin. Prefer the server's current key if it agrees with the log or
+    // follows its key through signed successors. Offline, use the log.
+    let mut recovery = state.recovery;
+    if entries
+        .iter()
+        .any(|e| matches!(e.body(), EntryBody::RecoveryOn { .. }))
+        && pins.recovery_pin()?.is_none()
+    {
+        if let Some((served, chain)) = server_recovery() {
+            if recovery.is_none_or(|logged| {
+                logged == served || follow_successors(&logged, &chain).ok() == Some(served)
+            }) {
+                recovery = Some(served);
+            }
+        }
+    }
+    if let Some(key) = recovery {
+        pins.pin_recovery(&key)?;
     }
     Ok(Verified {
         role: member.role,
-        scope: member.scope.clone(),
         keys,
         state,
     })
@@ -1208,47 +1240,6 @@ impl ServerAccount {
         }
     }
 
-    /// Before a log naming a recovery key is verified on a device with no
-    /// recovery pin: the pin comes from the server's own key
-    /// (`GET /recovery/key`), the one a Manager would check, rather than from
-    /// whatever key the log names, but only when the vault's key is that key
-    /// or the server's successor chain leads from it to that key. A server
-    /// serving a key the vault's doesn't lead to (an older one, say) pins
-    /// nothing here: `verify` then pins the key the verified log names, as it
-    /// does offline. Best effort.
-    fn pin_recovery_key_first(
-        &self,
-        entries: &[LogEntry],
-        pins: &PinStore,
-    ) -> Result<(), HaloError> {
-        let names_one = entries
-            .iter()
-            .any(|e| matches!(e.body(), EntryBody::RecoveryOn { .. }));
-        if !names_one || pins.recovery_pin()?.is_some() {
-            return Ok(());
-        }
-        let Some(first) = entries.first() else {
-            return Ok(());
-        };
-        // Unverified yet: a log that doesn't replay is refused by `verify`.
-        let Ok(state) = replay(first.vault_id(), entries) else {
-            return Ok(());
-        };
-        let Ok(Some((served, chain))) = crate::server_recovery::fetch_server_key(self) else {
-            return Ok(());
-        };
-        let consistent = match state.recovery {
-            None => true,
-            Some(logged) => {
-                logged == served || follow_successors(&logged, &chain).ok() == Some(served)
-            }
-        };
-        if consistent {
-            crate::server_recovery::check_pin(pins, &served, &chain)?;
-        }
-        Ok(())
-    }
-
     /// Whether none of the credentials `ids` has a live record on the server
     /// (each deleted, or never there): reads the vault's records from the
     /// start. Only a grant that lacks some credential keys asks.
@@ -1266,7 +1257,9 @@ impl ServerAccount {
             if live {
                 return Ok(false);
             }
-            if !page.more || page.next_cursor <= cursor {
+            // ApiClient rejects non-advancing continuations. Only a completed
+            // scan establishes that every missing credential is gone.
+            if !page.more {
                 return Ok(true);
             }
             cursor = page.next_cursor;
@@ -1397,7 +1390,6 @@ impl ServerAccount {
             if entries.is_empty() {
                 entries = self.start_log(vault, &summary, core, me)?;
             }
-            self.pin_recovery_key_first(&entries, &pins)?;
             let names = self.member_names(vault, &entries, &pins);
             let who = Who {
                 vault,
@@ -1413,6 +1405,11 @@ impl ServerAccount {
                 &summary.grant,
                 &names,
                 &gone,
+                || {
+                    crate::server_recovery::fetch_server_key(self)
+                        .ok()
+                        .flatten()
+                },
             ) {
                 Ok(verified) => {
                     return Ok(Fetched {
@@ -1526,6 +1523,33 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_cannot_verify_a_replacement_pin_after_a_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = PinStore::new(dir.path(), "acct");
+        let user = Uuid::new_v4();
+        let original = UserKeyPair::generate();
+        let replacement = UserKeyPair::generate();
+        pins.observe_all(
+            &BTreeMap::from([(user, public(&original))]),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let scanned = fingerprint(&original.public());
+        pins.move_pin(user, &public(&replacement), 123).unwrap();
+        assert_eq!(
+            pins.set_verified_if(user, true, Some(&scanned)).unwrap(),
+            SetVerified::Changed
+        );
+        assert!(!pins.get(user).unwrap().unwrap().verified);
+        let current = fingerprint(&replacement.public());
+        assert_eq!(
+            pins.set_verified_if(user, true, Some(&current)).unwrap(),
+            SetVerified::Done
+        );
+        assert!(pins.get(user).unwrap().unwrap().verified);
+    }
+
+    #[test]
     fn verified_is_set_only_on_an_unchanged_pin() {
         let dir = tempfile::tempdir().unwrap();
         let store = PinStore::new(dir.path(), "acct");
@@ -1610,7 +1634,8 @@ mod tests {
         assert_eq!(ok.keys.vk.as_bytes(), vk.as_bytes());
         assert_eq!(ok.keys.cak.as_ref().unwrap().0, 2);
         assert_eq!(ok.keys.cak.as_ref().unwrap().1.as_bytes(), cak.as_bytes());
-        assert_eq!((ok.role, ok.scope), (Role::Manager, Scope::All));
+        assert_eq!(ok.role, Role::Manager);
+        assert_eq!(ok.state.member(user).unwrap().scope, Scope::All);
         // The Personal Key is derived from the key pair, not read from the grant.
         let derived = me.personal_key(vault, user);
         assert_eq!(ok.keys.pk.as_ref().unwrap().as_bytes(), derived.as_bytes());
@@ -1808,6 +1833,75 @@ mod tests {
             push(signer, *id, body.clone());
         }
         (vault, new, log)
+    }
+
+    #[test]
+    fn recovery_pin_requires_the_requested_vault_checkpoint_member_and_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = PinStore::new(dir.path(), "acct");
+        let me = UserKeyPair::generate();
+        let user = Uuid::new_v4();
+        let recovery = public(&UserKeyPair::generate());
+        let (vault, new, log) = with_bob(
+            &me,
+            user,
+            Uuid::new_v4(),
+            &UserKeyPair::generate(),
+            &[(&me, user, EntryBody::RecoveryOn { keys: recovery })],
+        );
+        let who = Who {
+            vault,
+            user,
+            me: &me,
+            pins: &pins,
+        };
+        let grant = &new.cache.grant;
+        let mut stale = grant.clone();
+        stale.key_id += 1;
+        let mut fork = head_of(&log).unwrap();
+        fork.hash[0] ^= 1;
+        let reject = |subject: &Who<'_>, checkpoint, supplied: &Grant| {
+            assert!(verify_with(
+                subject,
+                &log,
+                checkpoint,
+                supplied,
+                &HashMap::new(),
+                &|_| Ok(true),
+                || panic!("must not consult the server key for a rejected vault")
+            )
+            .is_err());
+            assert_eq!(pins.recovery_pin().unwrap(), None);
+        };
+        reject(
+            &Who {
+                vault: Uuid::new_v4(),
+                ..who
+            },
+            None,
+            grant,
+        );
+        reject(&who, Some(fork), grant);
+        reject(
+            &Who {
+                user: Uuid::new_v4(),
+                ..who
+            },
+            None,
+            grant,
+        );
+        reject(&who, None, &stale);
+        verify_with(
+            &who,
+            &log,
+            None,
+            grant,
+            &HashMap::new(),
+            &|_| Ok(true),
+            || Some((recovery, Vec::new())),
+        )
+        .unwrap();
+        assert_eq!(pins.recovery_pin().unwrap(), Some(recovery));
     }
 
     fn add_cy() -> EntryBody {
@@ -2088,7 +2182,7 @@ mod tests {
         };
         let names = HashMap::new();
         let gone_c2 = |ids: &[Uuid]| Ok(ids == [c2]);
-        let run = |g: &Grant| verify_with(&who, &log, None, g, &names, &gone_c2);
+        let run = |g: &Grant| verify_with(&who, &log, None, g, &names, &gone_c2, || None);
         // Whole, or missing only the gone one.
         assert!(run(&grant(vec![sealed(c1, &k1), sealed(c2, &k2)])).is_ok());
         let partial = run(&grant(vec![sealed(c1, &k1)])).unwrap();

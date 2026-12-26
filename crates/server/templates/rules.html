@@ -10,7 +10,7 @@
 <thead><tr><th>Vault</th><th>Owner</th><th>Group</th><th>Role</th><th>Scope</th><th>Matching users</th><th>Members via the rule</th><th>Actions</th></tr></thead>
 <tbody>
 {% for row in rows %}
-<tr id="rule-{{ row.rule.rule_id }}">
+<tr id="rule-{{ row.vault_id }}-{{ row.rule.rule_id }}">
 <td><a href="/admin/vaults/{{ row.vault_id }}"><code>{{ row.short_id }}</code></a></td>
 <td>{% if let Some(owner) = row.owner %}{{ owner }}{% else %}<span class="muted">deleted user</span>{% endif %}</td>
 <td>{{ row.rule.group_name }}<br><code>{{ row.rule.group_dn }}</code></td>

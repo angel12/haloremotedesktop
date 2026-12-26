@@ -152,6 +152,24 @@ async fn wrong_service_password_fails_the_bind_and_skips_the_rest() {
 }
 
 #[tokio::test]
+async fn a_filtered_user_base_fails_step_three() {
+    for p in PROFILES {
+        let td = TestDir::seeded(p);
+        let server = LdapTestServer::start(td.clone()).await.unwrap();
+        let settings = settings_for(p, &td, &server.url());
+        td.hide_entry(&settings.user_base);
+        let r = test_connection(&settings, Some("dana")).await;
+        assert_eq!(
+            statuses(&r),
+            vec![Pass, Pass, Failed, Skipped, Pass],
+            "{p:?}"
+        );
+        assert!(r.steps[2].detail.contains("no visible entry"));
+        assert!(!r.passed());
+    }
+}
+
+#[tokio::test]
 async fn bad_user_base_fails_step_three() {
     for p in PROFILES {
         let td = TestDir::seeded(p);

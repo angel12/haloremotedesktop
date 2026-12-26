@@ -19,6 +19,16 @@ pub struct Payload {
     pub c: Clocks,
 }
 
+impl Payload {
+    /// Serialize directly into a payload so the record is wiped on every return path.
+    pub fn from_record(record: &impl Serialize) -> serde_json::Result<Self> {
+        Ok(Self {
+            r: serde_json::to_value(record)?,
+            c: Clocks::new(),
+        })
+    }
+}
+
 impl std::fmt::Debug for Payload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Payload")

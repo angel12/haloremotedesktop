@@ -66,9 +66,9 @@ impl IntoResponse for Failure {
         let retry = self.0.retry_after;
         let mut response = (status, Json(self.0)).into_response();
         if let Some(secs) = retry {
-            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
-                response.headers_mut().insert("retry-after", value);
-            }
+            response
+                .headers_mut()
+                .insert("retry-after", HeaderValue::from(secs));
         }
         response
     }

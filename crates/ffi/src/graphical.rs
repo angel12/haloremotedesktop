@@ -120,6 +120,7 @@ impl From<RemoteAppCommand> for hs::RemoteAppCommand {
 /// What an RD Web `.rdp` file opens, for the app to show before connecting.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RemoteAppInfo {
+    pub clipboard: bool,
     /// The program's name for people, or the program itself.
     pub name: String,
     pub host: String,
@@ -138,6 +139,7 @@ fn remote_app_file(rdp_file: &[u8]) -> Result<RemoteAppFile, HaloError> {
 pub fn remote_app_info(rdp_file: Vec<u8>) -> Result<RemoteAppInfo, HaloError> {
     let file = remote_app_file(&rdp_file)?;
     Ok(RemoteAppInfo {
+        clipboard: file.clipboard,
         name: file.name.clone().unwrap_or_else(|| file.program.clone()),
         host: file.host,
         port: file.port,
@@ -292,6 +294,13 @@ impl GraphicalSession {
         self.handle.input(hs::InputEvent::RemoteApp(command.into()));
     }
 
+    pub fn send_rich_clipboard(
+        &self,
+        parts: Vec<halo_proto_rdp::clipboard::ClipboardPart>,
+    ) -> bool {
+        self.handle.send_rich_clipboard(parts)
+    }
+
     pub fn send_clipboard(&self, text: String) -> bool {
         self.handle.send_clipboard(text)
     }
@@ -395,6 +404,30 @@ fn resolve_target(
     ))
 }
 
+impl HaloCore {
+    pub(crate) fn save_endpoint_password(
+        &self,
+        host: Uuid,
+        endpoint: Uuid,
+        username: String,
+        password: Zeroizing<String>,
+    ) -> Result<(), EnvError> {
+        let typed = Typed::Password { username, password };
+        self.write(move |repo, tree, credentials, now| {
+            save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
+            Ok((
+                (),
+                ChangeSet {
+                    nodes: vec![host.to_string()],
+                    credentials: true,
+                    ..ChangeSet::default()
+                },
+            ))
+        })
+        .map_err(env_error)
+    }
+}
+
 /// The vault as one graphical session sees it.
 struct GraphicalEnv {
     core: Weak<HaloCore>,
@@ -453,24 +486,12 @@ impl VncEnvironment for GraphicalEnv {
     }
 
     fn save_typed(&self, typed: &VncCredential) -> Result<(), EnvError> {
-        let (host, endpoint) = (self.host, self.endpoint);
-        let typed = Typed::Password {
-            username: typed.username.clone(),
-            password: typed.password.clone(),
-        };
-        self.core()?
-            .write(move |repo, tree, credentials, now| {
-                save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
-                Ok((
-                    (),
-                    ChangeSet {
-                        nodes: vec![host.to_string()],
-                        credentials: true,
-                        ..ChangeSet::default()
-                    },
-                ))
-            })
-            .map_err(env_error)
+        self.core()?.save_endpoint_password(
+            self.host,
+            self.endpoint,
+            typed.username.clone(),
+            typed.password.clone(),
+        )
     }
 }
 

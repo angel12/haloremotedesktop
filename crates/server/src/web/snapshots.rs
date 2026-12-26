@@ -670,7 +670,7 @@ fn rules() {
                     Some("ada"),
                     rule_view(2, "halo-<b>", "Viewer", "1 credential", false),
                 ),
-                row(7, None, rule_view(3, "old-group", "Viewer", "None", true)),
+                row(7, None, rule_view(1, "old-group", "Viewer", "None", true)),
             ],
         },
     );
@@ -960,7 +960,7 @@ fn step(
     }
 }
 
-fn sync_view(outcome: &'static str, message: Option<&str>, paused: bool) -> SyncView {
+fn sync_view(outcome: &'static str, message: Option<&str>) -> SyncView {
     SyncView {
         outcome,
         class: if outcome == "Ok" {
@@ -976,7 +976,7 @@ fn sync_view(outcome: &'static str, message: Option<&str>, paused: bool) -> Sync
         pending: 0,
         removed: 0,
         message: message.map(str::to_string),
-        paused,
+        pause: None,
     }
 }
 
@@ -990,7 +990,7 @@ fn ldap_filled() {
     let mut page = ldap_page(filled_form());
     page.password_stored = true;
     page.directory_enabled = true;
-    page.sync = Some(sync_view("Ok", None, false));
+    page.sync = Some(sync_view("Ok", None));
     assert_snapshot("ldap_filled", &page);
 }
 
@@ -1003,11 +1003,7 @@ fn ldap_env_password_and_plain_banner() {
     });
     page.password_from_env = true;
     page.unencrypted = true;
-    page.sync = Some(sync_view(
-        "Ok",
-        Some("The last admin was kept enabled."),
-        false,
-    ));
+    page.sync = Some(sync_view("Ok", Some("The last admin was kept enabled.")));
     assert_snapshot("ldap_env_password", &page);
 }
 
@@ -1101,18 +1097,41 @@ fn ldap_test_report() {
     assert_snapshot("ldap_test_fail", &page);
 }
 
+fn paused_sync(gone: u32, disabled: u32) -> SyncView {
+    SyncView {
+        gone,
+        disabled,
+        enabled: 0,
+        pause: Some(Uuid::nil()),
+        message: Some(format!(
+            "{} users would be removed from Halo ({gone} gone from the directory, \
+             {disabled} disabled or outside the required group).",
+            gone + disabled
+        )),
+        ..sync_view("Paused", None)
+    }
+}
+
 #[test]
 fn ldap_sync_paused() {
     let mut page = ldap_page(filled_form());
     page.directory_enabled = true;
     page.password_stored = true;
-    page.sync = Some(sync_view(
-        "Paused",
-        Some("Paused: 40 users are gone from the directory and 5 would be newly disabled."),
-        true,
-    ));
+    page.sync = Some(paused_sync(40, 5));
     assert_snapshot("ldap_sync_paused", &page);
-    page.sync = Some(sync_view("Failed", Some("directory unreachable"), false));
+    page.sync = Some(paused_sync(0, 2));
+    let html = page.render().unwrap();
+    assert!(html.contains("Gone from the directory: 0. Disabled or outside the required group: 2."));
+    assert!(!html.contains("mark users gone"));
+    let failed = crate::store::SyncStatus {
+        started_at: None,
+        finished_at: Some(1_700_017_200),
+        outcome: crate::store::SyncOutcome::Failed,
+        counts: crate::store::SyncCounts::default(),
+        error: Some("directory unreachable".into()),
+        paused_gone: None,
+    };
+    page.sync = Some(SyncView::new(&failed, None));
     assert_snapshot("ldap_sync_failed", &page);
 }
 
@@ -1180,18 +1199,22 @@ fn audit() {
             export_query: String::new(),
         },
     );
+    let from = "2023-11-14";
+    let to = "2023-11-16";
+    let event = "user.";
+    let user = id(1);
     assert_snapshot(
         "audit_filtered",
         &AuditPage {
             nav: nav("audit"),
-            from: "2023-11-14".into(),
-            to: "2023-11-16".into(),
-            groups: groups("user."),
-            user: id(1).to_string(),
+            from: from.into(),
+            to: to.into(),
+            groups: groups(event),
+            user: user.to_string(),
             vault: String::new(),
             rows: audit_rows()[1..2].to_vec(),
             older: None,
-            export_query: "?from=2023-11-14&to=2023-11-16&event=user.".into(),
+            export_query: super::audit::snapshot_export_query(from, to, event, user),
         },
     );
     assert_snapshot(

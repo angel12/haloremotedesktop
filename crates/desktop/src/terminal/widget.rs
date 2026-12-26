@@ -76,7 +76,6 @@ struct State {
     dragging: bool,
     /// Wheel movement not yet worth a whole line.
     scroll_rest: f32,
-    modifiers: Modifiers,
 }
 
 fn font(flags: Flags) -> Font {
@@ -170,7 +169,6 @@ where
             reported: None,
             dragging: false,
             scroll_rest: 0.0,
-            modifiers: Modifiers::empty(),
         })
     }
 
@@ -274,7 +272,6 @@ where
                 }
                 shell.capture_event();
             }
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => state.modifiers = *m,
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
                 modifiers,

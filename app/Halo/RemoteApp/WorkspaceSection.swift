@@ -17,7 +17,7 @@ struct WorkspaceSection: View {
             ? workspace.apps
             : workspace.apps.filter { $0.title.localizedCaseInsensitiveContains(filter) }
         if filter.isEmpty || !apps.isEmpty {
-            Section(isExpanded: expanded) {
+            Section(isExpanded: store.workspace.isExpanded(key)) {
                 if let error = workspaces.errors[workspace.id] {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .font(.caption)
@@ -45,15 +45,6 @@ struct WorkspaceSection: View {
     }
 
     private var key: String { "workspace:\(workspace.id.uuidString)" }
-
-    private var expanded: Binding<Bool> {
-        Binding(
-            get: { !store.workspace.collapsed.contains(key) },
-            set: { open in
-                if open { store.workspace.collapsed.remove(key) } else { store.workspace.collapsed.insert(key) }
-            }
-        )
-    }
 }
 
 /// The section header: name and, while refreshing, a spinner. Its menu

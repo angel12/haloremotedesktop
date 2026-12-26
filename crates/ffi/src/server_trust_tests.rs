@@ -11,42 +11,15 @@ use halo_server_api::Blob;
 use halo_vault_log::Checkpoint;
 use uuid::Uuid;
 
+use crate::server_members_tests::{add_credential, credential_names, kind};
 use crate::server_testing::{eventually, Device, Harness};
 use crate::server_trust::{
     encode_checkpoint, head_of, test_vault, PinStore, META_SERVER_CHECKPOINT, META_SERVER_LOG,
 };
 use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
 use crate::sync_e2e::{fetch, send, Server as CloudZone};
-use crate::{
-    CredentialInput, ErrorKind, HaloCore, HaloError, SecretInput, ServerAccount, SyncEngine,
-    VaultState,
-};
+use crate::{ErrorKind, HaloCore, HaloError, ServerAccount, SyncEngine, VaultState};
 
-fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
-    r.err().expect("expected an error").kind()
-}
-
-fn add_credential(core: &HaloCore, name: &str) {
-    core.create_credential(CredentialInput {
-        name: name.into(),
-        username: "root".into(),
-        domain: None,
-        secret: SecretInput::Password {
-            password: "hunter2".into(),
-        },
-    })
-    .unwrap();
-}
-
-fn credential_names(core: &HaloCore) -> Vec<String> {
-    core.credentials()
-        .unwrap()
-        .into_iter()
-        .map(|c| c.name)
-        .collect()
-}
-
-/// The CAK generation the unlocked vault's repository holds.
 /// The Personal Key the unlocked vault holds.
 fn pk_of(core: &HaloCore) -> Option<Vec<u8>> {
     core.with_unlocked(|repo, _, _, _| Ok(repo.keys().pk.as_ref().map(|pk| pk.as_bytes().to_vec())))

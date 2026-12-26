@@ -107,9 +107,7 @@ pub trait SyncObserver: Send + Sync {
     /// A shared-vault event for `vault` (see [`VaultEvent`]). Delivered even
     /// when the vault isn't added to this [`ServerSync`]. The default does
     /// nothing.
-    fn vault_event(&self, vault: Uuid, event: VaultEvent) {
-        let _ = (vault, event);
-    }
+    fn vault_event(&self, _vault: Uuid, _event: VaultEvent) {}
     /// The stream became ready: on the first connect and after every
     /// reconnect. The server doesn't keep events for a stream that is down,
     /// so a [`VaultEvent`] sent meanwhile is lost; the driver pulls every
@@ -122,29 +120,19 @@ pub trait SyncObserver: Send + Sync {
     /// should fulfil them. Sent only to the vault's Managers' devices
     /// and not tied to a worker, like [`VaultEvent`]s.
     /// Not delivered for vaults reported gone. The default does nothing.
-    fn pending_grants(&self, vault: Uuid) {
-        let _ = vault;
-    }
+    fn pending_grants(&self, _vault: Uuid) {}
     /// `count` recovery requests are open (sent to confirmed Recovery
     /// holders' devices). The default does nothing.
-    fn recovery_requests(&self, count: u32) {
-        let _ = count;
-    }
+    fn recovery_requests(&self, _count: u32) {}
     /// `count` Recovery admins wait for the seed to be shared with them
     /// (sent to confirmed holders). The default does nothing.
-    fn recovery_holders(&self, count: u32) {
-        let _ = count;
-    }
+    fn recovery_holders(&self, _count: u32) {}
     /// `vault` has members approved for recovery whose grants a Manager's
     /// device should re-issue. The default does nothing.
-    fn pending_recovers(&self, vault: Uuid) {
-        let _ = vault;
-    }
+    fn pending_recovers(&self, _vault: Uuid) {}
     /// The caller's own recovery request reached `state`. The default does
     /// nothing.
-    fn recovery_request(&self, state: RequestState) {
-        let _ = state;
-    }
+    fn recovery_request(&self, _state: RequestState) {}
 }
 
 /// See [`Shared::key_wait`].
@@ -164,6 +152,12 @@ struct Worker {
     task: JoinHandle<()>,
 }
 
+fn save_error() -> SyncState {
+    SyncState::Error {
+        message: "Halo couldn't save the server sign-in on this device.".into(),
+    }
+}
+
 struct Shared {
     session: Arc<Session>,
     observer: Arc<dyn SyncObserver>,
@@ -174,6 +168,7 @@ struct Shared {
     /// Signed out or update required: no more network calls.
     halted: Mutex<Option<SyncState>>,
     server_state: Mutex<SyncState>,
+    stream_state: Mutex<SyncState>,
     vault_states: Mutex<HashMap<Uuid, SyncState>>,
     /// Vaults reported gone: later pokes for them are ignored.
     gone: Mutex<Vec<Uuid>>,
@@ -194,15 +189,29 @@ impl Shared {
     }
 
     fn set_server_state(&self, state: SyncState) {
-        let changed = {
+        *lock(&self.stream_state) = state;
+        self.report_server_state();
+    }
+
+    // A save can recover on any session call, without a new stream event.
+    // Recompute under the state lock so recovery never restores stale status.
+    fn report_server_state(&self) {
+        let state = {
             let mut current = lock(&self.server_state);
-            let changed = *current != state;
+            let state = if let Some(halted) = self.halted() {
+                halted
+            } else if *self.session.save_failed.borrow() {
+                save_error()
+            } else {
+                lock(&self.stream_state).clone()
+            };
+            if *current == state {
+                return;
+            }
             *current = state.clone();
-            changed
+            state
         };
-        if changed {
-            self.observer.server_state(state);
-        }
+        self.observer.server_state(state);
     }
 
     fn set_vault_state(&self, vault: Uuid, state: SyncState) {
@@ -261,9 +270,8 @@ impl Shared {
         }
     }
 
-    /// Pauses `vault` until its engine holds `key_id`. With `poke` the worker
-    /// re-checks at once (the engine may hold the key already).
-    fn await_key(&self, vault: Uuid, key_id: u32, poke: bool) {
+    /// Pauses `vault` until its engine holds `key_id`.
+    fn await_key(&self, vault: Uuid, key_id: u32) {
         if !lock(&self.workers).contains_key(&vault) {
             return;
         }
@@ -271,9 +279,6 @@ impl Shared {
             .entry(vault)
             .and_modify(|k| *k = (*k).max(key_id))
             .or_insert(key_id);
-        if poke {
-            self.poke(vault);
-        }
     }
 
     /// Where `vault` stands in a key wait. Once the engine holds the key the
@@ -317,7 +322,7 @@ impl Shared {
             SyncError::NewKey { key_id } => {
                 // Records under a key the engine lacks: pause like after a
                 // `rekeyed` event, and let the observer fetch the new keys.
-                self.await_key(vault, key_id, false);
+                self.await_key(vault, key_id);
                 self.observer
                     .vault_event(vault, VaultEvent::Rekeyed { key_id });
             }
@@ -339,11 +344,8 @@ impl Shared {
                 },
             ),
             SyncError::Client(ClientError::Persist(_)) => {
-                let state = SyncState::Error {
-                    message: "Halo couldn't save the server sign-in on this device.".into(),
-                };
-                self.set_server_state(state.clone());
-                self.set_vault_state(vault, state);
+                self.report_server_state();
+                self.set_vault_state(vault, save_error());
             }
             // A server error or a local storage problem: retried with backoff;
             // the last state stands.
@@ -392,9 +394,9 @@ impl Shared {
                 if let Some(key_id) = report.stale_key_id {
                     // Sealed under an old key: wait for the new one. No poke
                     // here (an engine that already holds it would spin).
+                    self.await_key(vault, key_id);
                     self.observer
                         .vault_event(vault, VaultEvent::StaleKey { key_id });
-                    self.await_key(vault, key_id, false);
                 }
                 self.set_vault_state(vault, SyncState::Synced);
                 true
@@ -431,8 +433,15 @@ async fn vault_worker(
             }
             _ = push_signal.notified() => {
                 // Wait for a quiet period: each new edit restarts it.
-                while timeout(timing.push_quiet, push_signal.notified()).await.is_ok() {}
-                shared.sync_vault(vault, engine.as_ref(), false).await
+                let pulling = loop {
+                    tokio::select! {
+                        biased;
+                        _ = pull_signal.notified() => break true,
+                        _ = push_signal.notified() => continue,
+                        _ = tokio::time::sleep(timing.push_quiet) => break false,
+                    }
+                };
+                shared.sync_vault(vault, engine.as_ref(), pulling).await
             }
             _ = tokio::time::sleep(wait), if retry.is_some() => {
                 shared.sync_vault(vault, engine.as_ref(), true).await
@@ -553,7 +562,7 @@ async fn stream_session(shared: &Shared, connected: &mut bool) -> StreamEnd {
             }
             StreamEvent::Rekeyed { rekeyed, key_id } => {
                 // Pause first: the observer may supply the key right away.
-                shared.await_key(rekeyed, key_id, false);
+                shared.await_key(rekeyed, key_id);
                 shared.vault_event(rekeyed, VaultEvent::Rekeyed { key_id });
                 shared.poke(rekeyed);
             }
@@ -669,12 +678,26 @@ impl ServerSync {
             workers: Mutex::new(HashMap::new()),
             halted: Mutex::new(None),
             server_state: Mutex::new(SyncState::Syncing),
+            stream_state: Mutex::new(SyncState::Syncing),
             vault_states: Mutex::new(HashMap::new()),
             gone: Mutex::new(Vec::new()),
             awaiting_key: Mutex::new(HashMap::new()),
             repull: Mutex::new(HashSet::new()),
         });
-        let stream = runtime.spawn(stream_loop(shared.clone()));
+        let stream = runtime.spawn({
+            let shared = shared.clone();
+            async move {
+                let mut saves = shared.session.save_failed.clone();
+                tokio::select! {
+                    _ = stream_loop(shared.clone()) => {}
+                    _ = async {
+                        while saves.changed().await.is_ok() {
+                            shared.report_server_state();
+                        }
+                    } => {}
+                }
+            }
+        });
         ServerSync { shared, stream }
     }
 

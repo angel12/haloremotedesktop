@@ -4,7 +4,7 @@
 mod common;
 
 use common::browser::Browser;
-use common::shared::{assert_quiet, grant_keys, next_event, open_stream, Account};
+use common::shared::{add, assert_quiet, next_event, open_stream, Account};
 use halo_core_vault::fingerprint;
 use halo_server::admin::{self, VaultDisposition};
 use halo_server::testing::TestServer;
@@ -22,17 +22,6 @@ async fn admin_browser(server: &TestServer) -> (Browser, String) {
     browser.sign_in(server, &root).await;
     let csrf = browser.csrf("/admin/users").await;
     (browser, csrf)
-}
-
-/// Ada adds `user` with the keys the scope needs.
-async fn add(ada: &Account, vault: Uuid, user: &Account, role: Role, scope: Scope) {
-    let grant = match &scope {
-        Scope::All => grant_keys(user.id(), true, &[]),
-        Scope::None => grant_keys(user.id(), false, &[]),
-        Scope::Selected(ids) => grant_keys(user.id(), false, ids),
-    };
-    let body = ada.add_body(vault, user, role, scope);
-    ada.append_ok(vault, body, Some(grant)).await;
 }
 
 /// Writes credential records straight into the store: `(id, deleted)`.
@@ -112,7 +101,7 @@ async fn the_vault_page_lists_members_and_remove_cuts_one_off() {
     page.assert_status(200)
         .assert_contains("Removed bob from vault")
         .assert_contains("Key rotation pending since")
-        .assert_contains("Removed by an admin, rotation pending");
+        .assert_contains("Access removed, rotation pending");
     assert!(bob.vaults().await.vaults.is_empty());
     assert_eq!(
         next_event(&mut bob_stream).await,
@@ -404,7 +393,7 @@ async fn the_vault_page_shows_a_deleted_member_as_departed() {
     let page = browser.get(&format!("/admin/vaults/{vault}")).await;
     page.assert_status(200)
         .assert_contains("<td>(deleted user)</td>")
-        .assert_contains("Removed by an admin, rotation pending")
+        .assert_contains("Access removed, rotation pending")
         .assert_contains("Key rotation pending since");
     assert!(!page.body.contains("data-confirm=\"Remove (deleted"));
     // The Members column counts only live members.

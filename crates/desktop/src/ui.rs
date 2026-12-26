@@ -730,7 +730,7 @@ pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> scrollable::Scro
 
 pub fn scroll_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let base = scrollable::default(theme, status);
-    let rail = |_: scrollable::Rail| scrollable::Rail {
+    let rail = || scrollable::Rail {
         background: None,
         border: Border::default(),
         scroller: scrollable::Scroller {
@@ -739,8 +739,8 @@ pub fn scroll_style(theme: &Theme, status: scrollable::Status) -> scrollable::St
         },
     };
     scrollable::Style {
-        vertical_rail: rail(base.vertical_rail),
-        horizontal_rail: rail(base.horizontal_rail),
+        vertical_rail: rail(),
+        horizontal_rail: rail(),
         ..base
     }
 }

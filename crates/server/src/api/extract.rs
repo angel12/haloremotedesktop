@@ -126,9 +126,8 @@ impl FromRequestParts<AppState> for Authed {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim)
-            .ok_or_else(Failure::unauthorized)?
-            .to_string();
-        authenticate_access(state, &token)
+            .ok_or_else(Failure::unauthorized)?;
+        authenticate_access(state, token)
             .await?
             .ok_or_else(Failure::unauthorized)
     }

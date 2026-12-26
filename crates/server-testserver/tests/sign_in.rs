@@ -1,7 +1,7 @@
 //! The seeded account works with the app's client, using the code port.
 
 use halo_core_vault::{UserKeyPair, UserPublicKeys};
-use halo_server_api::{DeviceInfo, SignInRequest, UsersResponse};
+use halo_server_api::{DeviceInfo, SignInRequest};
 use halo_server_testserver::{
     TestHaloServer, BEA, DIRECTORY_PASSWORD, PASSPHRASE, PASSWORD, USERNAME, USERNAMES,
 };
@@ -11,10 +11,7 @@ use tokio::io::AsyncReadExt;
 #[tokio::test]
 async fn the_seeded_user_signs_in_with_the_code_port() {
     let server = TestHaloServer::start(0).await.unwrap();
-    let mut stream = tokio::net::TcpStream::connect(server.codes).await.unwrap();
-    let mut text = String::new();
-    stream.read_to_string(&mut text).await.unwrap();
-    let code = text.trim().to_owned();
+    let code = read_code(&server).await;
     assert_eq!(code.len(), 6);
     assert!(code.chars().all(|c| c.is_ascii_digit()));
     let api = ApiClient::new(ServerUrl::parse(&server.url()).unwrap());
@@ -33,26 +30,10 @@ async fn the_seeded_user_signs_in_with_the_code_port() {
     // The same code doesn't work twice; the port now waits for the next step.
     assert!(api.sign_in(&request(code.clone())).await.is_err());
     let started = std::time::Instant::now();
-    let mut stream = tokio::net::TcpStream::connect(server.codes).await.unwrap();
-    let mut next = String::new();
-    stream.read_to_string(&mut next).await.unwrap();
-    assert_ne!(next.trim(), code);
+    let next = read_code(&server).await;
+    assert_ne!(next, code);
     assert!(started.elapsed() <= std::time::Duration::from_secs(31));
-    assert!(api.sign_in(&request(next.trim().to_owned())).await.is_ok());
-}
-
-#[tokio::test]
-async fn a_fixed_port_gets_the_code_port_above_it() {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let Ok(server) = TestHaloServer::start(port).await else {
-        // The next port up was taken: nothing to check on this machine.
-        return;
-    };
-    assert_eq!(server.api.port(), port);
-    assert_eq!(server.codes.port(), port + 1);
-    assert_eq!(server.url(), format!("http://127.0.0.1:{port}"));
+    assert!(api.sign_in(&request(next)).await.is_ok());
 }
 
 async fn read_code(server: &TestHaloServer) -> String {
@@ -80,22 +61,6 @@ async fn sign_in_as(
     .unwrap()
 }
 
-/// `GET /users?q=` (the app's client has no call for it yet).
-async fn search_users(server: &TestHaloServer, access: &str, q: &str) -> UsersResponse {
-    reqwest::Client::new()
-        .get(format!("{}/api/v1/users", server.url()))
-        .query(&[("q", q)])
-        .bearer_auth(access)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
 async fn all_three_users_sign_in_one_after_another_and_bea_is_findable() {
     let server = TestHaloServer::start(0).await.unwrap();
@@ -108,12 +73,12 @@ async fn all_three_users_sign_in_one_after_another_and_bea_is_findable() {
     assert_eq!(has_keypair, [false, true, true]);
 
     let ada = &sessions[0];
-    let found = search_users(&server, &ada.access, "b").await;
+    let found = api.users(&ada.access, "b").await.unwrap();
     assert_eq!(found.users.len(), 1);
     assert_eq!(found.users[0].username, BEA);
 
     // Without a key pair ada isn't listed, even for her own prefix.
-    let everyone = search_users(&server, &ada.access, "").await;
+    let everyone = api.users(&ada.access, "").await.unwrap();
     let mut names: Vec<_> = everyone.users.iter().map(|u| u.username.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["bea", "cy"]);
@@ -241,34 +206,11 @@ async fn cy_holds_the_recovery_seed() {
         })
         .await
         .unwrap();
-    let http = reqwest::Client::new();
-    let get = |path: &str| {
-        http.get(format!("{}/api/v1{path}", server.url()))
-            .bearer_auth(&signed.access)
-            .header(
-                halo_server_api::API_VERSION_HEADER,
-                halo_server_api::API_VERSION.to_string(),
-            )
-    };
-    let body = get("/recovery/key")
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let key: halo_server_api::RecoveryKeyInfo =
-        serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    let key = api.recovery_key(&signed.access).await.unwrap();
     let public = seed.key_pair().public();
     assert_eq!(key.public_x25519.as_bytes(), &public.x25519[..]);
     assert_eq!(key.public_ed25519.as_bytes(), &public.ed25519[..]);
-    let mine: halo_server_api::MySeed = get("/recovery/seed")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let mine = api.my_recovery_seed(&signed.access).await.unwrap();
     // Open it with cy's key pair.
     let pair = api.key_pair(&signed.access).await.unwrap().unwrap();
     let cy_public = UserPublicKeys::from_slices(

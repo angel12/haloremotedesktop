@@ -348,11 +348,16 @@ fn account_activity_pages_with_the_last_seq() {
     let first = account.account_activity(None).unwrap();
     let next = first.next.expect("more than one page");
     let second = account.account_activity(Some(next)).unwrap();
-    assert!(!second.items.is_empty());
-    let total = first.items.len() + second.items.len();
-    assert!(total > first.items.len());
-    assert!(second
+    assert_eq!(second.next, None);
+    assert_eq!(
+        second.items.last().map(|i| i.text.as_str()),
+        Some("Signed in")
+    );
+    let changes = first
         .items
         .iter()
-        .any(|i| i.text == "Signed in" || i.text == "Halo passphrase changed"));
+        .chain(&second.items)
+        .filter(|i| i.text == "Halo passphrase changed")
+        .count();
+    assert_eq!(changes, 60);
 }

@@ -1,8 +1,6 @@
 import XCTest
 
 final class LibraryFlowTests: XCTestCase {
-    // These flows drive the iPhone (compact) drill-down list. The regular-width layout
-    // (Mac, iPad sidebar + inspector) only has the Mac sidebar click test below.
     #if os(iOS)
     /// Flow 2: a folder's SSH port default is inherited by a computer's SSH connection.
     @MainActor
@@ -115,8 +113,6 @@ final class LibraryFlowTests: XCTestCase {
     func testInspectorCollapseButton() throws {
         #if os(iOS)
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPhone has no inspector column")
-        #endif
-        #if os(iOS)
         // Landscape shows the sidebar beside the screen and the inspector.
         XCUIDevice.shared.orientation = .landscapeLeft
         #endif

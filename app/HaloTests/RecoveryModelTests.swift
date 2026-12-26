@@ -287,7 +287,7 @@ final class RecoveryModelTests: XCTestCase {
         XCTAssertEqual(model.notice, "bob now holds the recovery key.")
     }
 
-    func testBadgeCount() async {
+    func testReportsOpenRequestsAndWaitingHolders() async {
         let fake = FakeRecoveryAccount()
         fake.status = status(.holder)
         fake.requests = [request("r1", "bea"), request("r2", "cy")]
@@ -296,15 +296,12 @@ final class RecoveryModelTests: XCTestCase {
         let counts = TestBox<[[UInt32]]>([])
         model.onCounts = { counts.value.append([$0, $1]) }
         await model.reload()
-        XCTAssertEqual(model.badgeCount, 3)
         XCTAssertEqual(counts.value.last, [2, 1])
         _ = await model.deny(id: "r2")
-        XCTAssertEqual(model.badgeCount, 2)
         XCTAssertEqual(counts.value.last, [1, 1])
 
         fake.status = status(.none)
         await model.reload()
-        XCTAssertEqual(model.badgeCount, 0)
         XCTAssertEqual(counts.value.last, [0, 0])
     }
 

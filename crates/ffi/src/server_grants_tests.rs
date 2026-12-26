@@ -513,8 +513,9 @@ fn routine_triggers_skip_a_vault_whose_log_did_not_move_but_an_event_always_runs
     request(&w.t.ada, w.vault(), Trigger::Event);
     eventually("the pass is over", || grants.idle(w.vault()));
     assert_eq!(runs(), before + 1);
-    // A new entry in the log makes the routine look again.
-    w.add_rule("halo-users", MemberRole::Viewer, all());
+    // The routine checks the cached log. Refresh it before triggering the pass.
+    let rule = w.add_rule("halo-users", MemberRole::Viewer, all());
+    assert!(w.state().rules.contains_key(&rule));
     request(&w.t.ada, w.vault(), Trigger::Routine);
     quiet(&w.t.ada, w.vault());
     assert!(runs() > before + 1);

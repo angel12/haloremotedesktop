@@ -99,7 +99,15 @@ impl FeedAddress {
             let (h, tail) = v6
                 .split_once(']')
                 .ok_or_else(|| FeedError::BadAddress("unclosed [".into()))?;
-            (h, tail.strip_prefix(':'))
+            let port = if tail.is_empty() {
+                None
+            } else {
+                Some(
+                    tail.strip_prefix(':')
+                        .ok_or_else(|| FeedError::BadAddress("unexpected text after ]".into()))?,
+                )
+            };
+            (h, port)
         } else {
             match authority.split_once(':') {
                 Some((h, p)) => (h, Some(p)),
@@ -111,8 +119,10 @@ impl FeedAddress {
         }
         let port = match port {
             Some(p) => p
-                .parse()
-                .map_err(|_| FeedError::BadAddress(format!("{p:?} isn't a port")))?,
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0 && p.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| FeedError::BadAddress(format!("{p:?} isn't a port")))?,
             None => 443,
         };
         let path = if path.is_empty() || path == "/" {
@@ -141,7 +151,7 @@ pub struct WorkspaceResource {
 #[derive(Debug, Clone)]
 pub struct Workspace {
     pub publisher: String,
-    /// The server's certificate, for pinning.
+    /// The certificate of the connection that delivered the feed, for pinning.
     pub certificate: Option<CertInfo>,
     pub resources: Vec<WorkspaceResource>,
 }
@@ -160,15 +170,17 @@ pub async fn load(
         address.port,
         pinned.map(str::to_owned),
     );
-    let feed = fetch_feed(&mut http, address, credential).await?;
+    let (feed, feed_path) = fetch_feed(&mut http, address, credential).await?;
+    // Optional downloads may reconnect with a different certificate.
+    let certificate = http.certificate.take();
     let mut resources = Vec::with_capacity(feed.resources.len());
     for resource in feed.resources {
         let rdp_file = match &resource.rdp_url {
-            Some(url) => download(&mut http, &address.path, url).await,
+            Some(url) => download(&mut http, &feed_path, url).await,
             None => None,
         };
         let icon = match &resource.icon_url {
-            Some(url) => download(&mut http, &address.path, url).await,
+            Some(url) => download(&mut http, &feed_path, url).await,
             None => None,
         };
         resources.push(WorkspaceResource {
@@ -179,7 +191,7 @@ pub async fn load(
     }
     Ok(Workspace {
         publisher: feed.publisher,
-        certificate: http.certificate.clone(),
+        certificate,
         resources,
     })
 }
@@ -195,7 +207,7 @@ async fn fetch_feed(
     http: &mut Http,
     address: &FeedAddress,
     credential: &FeedCredential,
-) -> Result<Feed, FeedError> {
+) -> Result<(Feed, String), FeedError> {
     let mut path = address.path.clone();
     let mut reply = http.get(&path, None, false).await?;
     let mut signed_in = false;
@@ -214,7 +226,7 @@ async fn fetch_feed(
                 path = address.path.clone();
                 reply = http.get(&path, None, false).await?;
             }
-            200 => return feed_from(&reply, &path),
+            200 => return Ok((feed_from(&reply, &path)?, path)),
             301 | 302 | 303 | 307 | 308 => {
                 let location = reply
                     .location
@@ -325,6 +337,13 @@ mod tests {
         assert_eq!((a.port, a.path.as_str()), (8443, DEFAULT_FEED_PATH));
         let a = FeedAddress::parse("https://[::1]:444/x").unwrap();
         assert_eq!((a.host.as_str(), a.port), ("::1", 444));
+        assert_eq!(FeedAddress::parse("[::1]").unwrap().port, 443);
+        for tail in ["extra", "extra:444", ":", ":0", ":+443", ":65536"] {
+            assert!(
+                FeedAddress::parse(&format!("https://[::1]{tail}/x")).is_err(),
+                "{tail}"
+            );
+        }
         assert!(FeedAddress::parse("http://ra.example.test").is_err());
         assert!(FeedAddress::parse("ftp://x").is_err());
         assert!(FeedAddress::parse("https://").is_err());

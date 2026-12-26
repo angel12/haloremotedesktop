@@ -2,7 +2,7 @@
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -14,12 +14,19 @@ use halo_proto_vnc::apple;
 use halo_proto_vnc::client::{MAX_BODY, MAX_CUT_TEXT};
 use halo_proto_vnc::messages::{self as m, PixelFormat};
 use halo_proto_vnc::{
-    connect, AppleFeatures, AppleQuality, ConnectParams, VncError, VncEvent, VncReader, VncWriter,
+    connect, AppleFeatures, AppleQuality, Authed, ConnectParams, VncError, VncEvent, VncReader,
+    VncWriter,
 };
 use halo_vnc_testserver::{TestVncConfig, TestVncServer};
 
 fn params(server: &TestVncServer) -> ConnectParams {
     ConnectParams::new("127.0.0.1", server.port())
+}
+
+async fn loopback(port: u16, apple: bool) -> Authed {
+    let mut params = ConnectParams::new("127.0.0.1", port);
+    params.apple = apple;
+    connect(&params).await.unwrap().auth_none().await.unwrap()
 }
 
 async fn open(server: &TestVncServer, fb: &Arc<Framebuffer>) -> (VncReader, VncWriter) {
@@ -61,6 +68,7 @@ async fn next_matching(reader: &mut VncReader, f: impl Fn(&VncEvent) -> bool) ->
             if f(&e) {
                 return e;
             }
+            assert!(!matches!(e, VncEvent::Lost(_)), "unexpected {e:?}");
         }
     })
     .await
@@ -361,9 +369,7 @@ async fn a_mac_is_asked_for_adaptive_tiles_and_they_are_drawn() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     let (_reader, _writer) = authed.start(fb.clone());
     let sent = sent_rx.await.unwrap();
     assert_eq!(count(&sent, &m::set_encodings(&m::ADAPTIVE_ENCODINGS)), 1);
@@ -400,9 +406,7 @@ async fn adaptive_sessions_arm_pushed_updates_and_stop_asking() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     assert!(authed.apple().is_some_and(|a| a.pushed));
     let (_reader, _writer) = authed.start(fb);
     let sent = sent_rx.await.unwrap();
@@ -446,9 +450,7 @@ async fn apple_cursor_shapes_are_shown_and_selected_again_by_id() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     let (mut reader, _writer) = authed.start(fb);
     let want = VncEvent::Cursor {
         width: 1,
@@ -489,9 +491,7 @@ async fn apple_cursor_shapes_that_do_not_decode_are_forgotten() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     let (mut reader, _writer) = authed.start(fb);
     let is_cursor = |e: &VncEvent| matches!(e, VncEvent::Cursor { .. });
     // The two good shapes show; the replays of 7 and 8 must not.
@@ -514,9 +514,7 @@ async fn a_resize_arms_pushed_updates_again_without_asking() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     let (_reader, _writer) = authed.start(fb);
     let sent = sent_rx.await.unwrap();
     assert_eq!(count(&sent, &apple::auto_framebuffer_update(0, 8, 8)), 1);
@@ -544,9 +542,7 @@ async fn an_unchanged_size_arms_pushed_updates_again() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     let (_reader, _writer) = authed.start(fb);
     let sent = sent_rx.await.unwrap();
     let arm = apple::auto_framebuffer_update(0, 8, 8);
@@ -580,9 +576,7 @@ async fn full_quality_keeps_zrle() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     let (_reader, _writer) = authed.with_apple_quality(AppleQuality::Full).start(fb);
     let sent = sent_rx.await.unwrap();
     assert_eq!(count(&sent, &m::set_encodings(&m::CLIENT_ENCODINGS)), 1);
@@ -600,9 +594,7 @@ async fn full_quality_arms_pushed_updates_too() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     let (_reader, _writer) = authed.with_apple_quality(AppleQuality::Full).start(fb);
     let sent = sent_rx.await.unwrap();
     assert_eq!(count(&sent, &apple::auto_framebuffer_update(0, 8, 8)), 1);
@@ -625,9 +617,7 @@ async fn lossless_pixels_after_adaptive_tiles_end_the_session() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     let (mut reader, _writer) = authed.start(fb);
     let lost = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
     assert!(
@@ -670,9 +660,7 @@ async fn unreadable_or_oversized_pasteboards_are_dropped_without_closing() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(1, 1));
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     assert_eq!(authed.name, "fake Mac");
     let (mut reader, _writer) = authed.start(fb);
     let clips: Vec<_> = stays_up(&mut reader)
@@ -695,10 +683,7 @@ async fn apples_messages_are_errors_on_3_8() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(1, 1));
-    let hs = connect(&ConnectParams::new("127.0.0.1", port))
-        .await
-        .unwrap();
-    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (mut reader, _writer) = loopback(port, false).await.start(fb);
     let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
     assert_eq!(
         e,
@@ -716,10 +701,7 @@ async fn a_pasteboard_message_is_an_error_on_3_8() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(1, 1));
-    let hs = connect(&ConnectParams::new("127.0.0.1", port))
-        .await
-        .unwrap();
-    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (mut reader, _writer) = loopback(port, false).await.start(fb);
     let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
     assert_eq!(
         e,
@@ -915,6 +897,8 @@ async fn a_dropped_connection_is_lost_and_close_ends_it() {
     let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
     assert_eq!(e, VncEvent::Lost(VncError::Lost));
 
+    server.fill(0, 0, 1, 1, [17, 29, 41]);
+    assert!(!shows(&fb, &server));
     let (mut reader, writer) = open(&server, &fb).await;
     until("the reconnect's frame", || shows(&fb, &server)).await;
     writer.close();
@@ -1004,10 +988,7 @@ async fn an_oversized_cursor_is_ignored() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(1, 1));
-    let hs = connect(&ConnectParams::new("127.0.0.1", port))
-        .await
-        .unwrap();
-    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (mut reader, _writer) = loopback(port, false).await.start(fb);
     let seen = stays_up(&mut reader).await;
     assert!(
         !seen.iter().any(|e| matches!(e, VncEvent::Cursor { .. })),
@@ -1031,16 +1012,49 @@ async fn oversized_clipboard_text_is_dropped_without_closing() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(1, 1));
-    let hs = connect(&ConnectParams::new("127.0.0.1", port))
-        .await
-        .unwrap();
-    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (mut reader, _writer) = loopback(port, false).await.start(fb);
     let clips: Vec<_> = stays_up(&mut reader)
         .await
         .into_iter()
         .filter(|e| matches!(e, VncEvent::ClipboardText(_)))
         .collect();
     assert_eq!(clips, vec![VncEvent::ClipboardText("short".into())]);
+}
+
+#[tokio::test]
+async fn latin1_clipboard_limit_counts_decoded_bytes() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let authed = hs.auth_vnc("secret12").await.unwrap();
+    let mut server = server.await.unwrap();
+    let (mut reader, _writer) = authed.start(Arc::new(Framebuffer::new(64, 48)));
+
+    // Both fit on the wire. Only the second fits after UTF-8 expansion.
+    let mut body = vec![b'a'; MAX_CUT_TEXT / 2];
+    body.resize(MAX_CUT_TEXT * 3 / 4, 0xe9);
+    for extra in [1, 0] {
+        server.write_all(&[m::S_CUT_TEXT, 0, 0, 0]).await.unwrap();
+        server.write_u32(body.len() as u32 + extra).await.unwrap();
+        server.write_all(&body).await.unwrap();
+        if extra == 1 {
+            server.write_u8(b'a').await.unwrap();
+        }
+        server.write_u8(m::S_BELL).await.unwrap();
+        let events = stays_up(&mut reader).await;
+        if extra == 1 {
+            assert!(events.is_empty());
+        } else {
+            let [VncEvent::ClipboardText(text)] = events.as_slice() else {
+                panic!("expected a single clipboard event");
+            };
+            assert_eq!(text.len(), MAX_CUT_TEXT);
+            assert_eq!(text.capacity(), MAX_CUT_TEXT);
+            assert!(text.ends_with('é'));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1055,10 +1069,7 @@ async fn clipboard_text_over_the_body_limit_is_a_protocol_error() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(1, 1));
-    let hs = connect(&ConnectParams::new("127.0.0.1", port))
-        .await
-        .unwrap();
-    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (mut reader, _writer) = loopback(port, false).await.start(fb);
     let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
     assert_eq!(
         e,
@@ -1087,10 +1098,7 @@ async fn the_next_request_goes_out_while_an_update_is_drawn_and_a_bad_one_still_
     })
     .await;
     let fb = Arc::new(Framebuffer::new(1, 1));
-    let hs = connect(&ConnectParams::new("127.0.0.1", port))
-        .await
-        .unwrap();
-    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (mut reader, _writer) = loopback(port, false).await.start(fb);
     // Nothing more comes from the server: the failed drawing alone ends the session.
     let e = next_matching(&mut reader, |e| matches!(e, VncEvent::Lost(_))).await;
     assert_ne!(
@@ -1118,10 +1126,7 @@ async fn the_next_request_goes_out_before_an_updates_pixels_arrive() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(1, 1));
-    let hs = connect(&ConnectParams::new("127.0.0.1", port))
-        .await
-        .unwrap();
-    let (_reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (_reader, _writer) = loopback(port, false).await.start(fb);
     let asked = tokio::time::timeout(Duration::from_secs(3), asked_rx).await;
     assert_eq!(
         asked,
@@ -1148,10 +1153,7 @@ async fn a_resize_asks_for_the_whole_new_desktop() {
     })
     .await;
     let fb = Arc::new(Framebuffer::new(1, 1));
-    let hs = connect(&ConnectParams::new("127.0.0.1", port))
-        .await
-        .unwrap();
-    let (_reader, _writer) = hs.auth_none().await.unwrap().start(fb);
+    let (_reader, _writer) = loopback(port, false).await.start(fb);
     let (early, full) = tokio::time::timeout(Duration::from_secs(3), asked_rx)
         .await
         .unwrap()
@@ -1207,10 +1209,17 @@ async fn the_handshake_runs_over_any_stream() {
     writer.close();
 }
 
+#[derive(Debug)]
+enum WriteFailure {
+    Write,
+    Flush,
+}
+
 /// A duplex stream that counts the flushes the client makes on it.
 struct CountingStream {
     inner: tokio::io::DuplexStream,
     flushes: Arc<AtomicUsize>,
+    failure: Arc<OnceLock<WriteFailure>>,
 }
 
 impl AsyncRead for CountingStream {
@@ -1229,10 +1238,16 @@ impl AsyncWrite for CountingStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if matches!(self.failure.get(), Some(WriteFailure::Write)) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
         Pin::new(&mut self.inner).poll_write(cx, data)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if matches!(self.failure.get(), Some(WriteFailure::Flush)) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
         self.flushes.fetch_add(1, Ordering::SeqCst);
         Pin::new(&mut self.inner).poll_flush(cx)
     }
@@ -1249,6 +1264,7 @@ async fn the_writer_flushes_each_message() {
     let client = CountingStream {
         inner: client,
         flushes: flushes.clone(),
+        failure: Arc::default(),
     };
     let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
     let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
@@ -1263,7 +1279,49 @@ async fn the_writer_flushes_each_message() {
         flushes.load(Ordering::SeqCst) > before_start
     })
     .await;
+    let before_key = flushes.load(Ordering::SeqCst);
+    writer.key(true, 0xffeb);
+    until("a flush after the key", || {
+        flushes.load(Ordering::SeqCst) > before_key
+    })
+    .await;
+    let before_pointer = flushes.load(Ordering::SeqCst);
+    writer.pointer(1, 5, 6);
+    until("a flush after the pointer", || {
+        flushes.load(Ordering::SeqCst) > before_pointer
+    })
+    .await;
     writer.close();
+}
+
+#[tokio::test]
+async fn writer_errors_end_an_idle_reader() {
+    for fault in [WriteFailure::Write, WriteFailure::Flush] {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let failure = Arc::new(OnceLock::new());
+        let client = CountingStream {
+            inner: client,
+            flushes: Arc::default(),
+            failure: failure.clone(),
+        };
+        let server = tokio::spawn(serve_vnc_auth(server, "secret12"));
+        let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let authed = hs.auth_vnc("secret12").await.unwrap();
+        let mut server = server.await.unwrap();
+        let (mut reader, writer) = authed.start(Arc::new(Framebuffer::new(64, 48)));
+        assert_eq!(server.read_u8().await.unwrap(), 0);
+        // Keep the peer open and silent while the next input fails.
+        failure.set(fault).unwrap();
+        writer.key(true, 65);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), reader.next())
+                .await
+                .expect("writer error should wake the reader"),
+            VncEvent::Lost(_)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -1353,11 +1411,8 @@ async fn oversized_area_is_rejected_at_handshake_and_resize() {
         s.write_all(&update).await.unwrap();
     })
     .await;
-    let hs = connect(&ConnectParams::new("127.0.0.1", port))
-        .await
-        .unwrap();
     let fb = Arc::new(Framebuffer::new(8, 8));
-    let (mut reader, _writer) = hs.auth_none().await.unwrap().start(fb.clone());
+    let (mut reader, _writer) = loopback(port, false).await.start(fb.clone());
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), reader.next())
             .await
@@ -1373,9 +1428,7 @@ async fn apple_stalled_clipboard_output_cancels_on_item_budget() {
         std::future::pending::<()>().await;
     })
     .await;
-    let mut p = ConnectParams::new("127.0.0.1", port);
-    p.apple = true;
-    let authed = connect(&p).await.unwrap().auth_none().await.unwrap();
+    let authed = loopback(port, true).await;
     let (mut reader, writer) = authed.start(Arc::new(Framebuffer::new(1, 1)));
     // No await: even highly compressible pastes must obey the item budget.
     for _ in 0..=halo_bounded_queue::MAX_ITEMS {
@@ -1434,14 +1487,8 @@ async fn advertised_messages_have_reader_coverage_and_unknown_types_are_fatal() 
             tokio::time::sleep(Duration::from_secs(5)).await;
         })
         .await;
-        let mut p = ConnectParams::new("127.0.0.1", port);
-        p.apple = true;
-        let (mut reader, _writer) = connect(&p)
+        let (mut reader, _writer) = loopback(port, true)
             .await
-            .unwrap()
-            .auth_none()
-            .await
-            .unwrap()
             .start(Arc::new(Framebuffer::new(1, 1)));
         let event = next_matching(&mut reader, |e| {
             matches!(e, VncEvent::Bell | VncEvent::Lost(_))
@@ -1470,14 +1517,8 @@ async fn truncated_pasteboard_network_frames_end_the_connection() {
             s.shutdown().await.unwrap();
         })
         .await;
-        let mut p = ConnectParams::new("127.0.0.1", port);
-        p.apple = true;
-        let (mut reader, _writer) = connect(&p)
+        let (mut reader, _writer) = loopback(port, true)
             .await
-            .unwrap()
-            .auth_none()
-            .await
-            .unwrap()
             .start(Arc::new(Framebuffer::new(1, 1)));
         let event = next_matching(&mut reader, |e| {
             matches!(e, VncEvent::Lost(_) | VncEvent::ClipboardText(_))

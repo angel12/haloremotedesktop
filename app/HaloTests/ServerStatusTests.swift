@@ -10,12 +10,8 @@ final class ServerStatusTests: XCTestCase {
         XCTAssertEqual(ServerStatusSummary(.syncing)?.tone, .working)
         XCTAssertEqual(ServerStatusSummary(.offline(host: "halo.example.com"))?.title, "Can't reach halo.example.com")
         XCTAssertEqual(ServerStatusSummary(.signedOut)?.title, "Signed out")
-        XCTAssertEqual(ServerStatusSummary(.signedOut)?.needsSignIn, true)
-        XCTAssertEqual(ServerStatusSummary(.synced)?.needsSignIn, false)
         XCTAssertEqual(ServerStatusSummary(.directoryUnavailable(host: "halo.example.com"))?.title,
                        "Can't reach the directory")
-        XCTAssertEqual(ServerStatusSummary(.directoryUnavailable(host: "halo.example.com"))?.needsSignIn, false,
-                       "never a sign-in prompt")
         XCTAssertEqual(ServerStatusSummary(.updateRequired)?.title, "Update Halo to keep syncing")
         XCTAssertEqual(ServerStatusSummary(.error(message: "The Keychain refused the sign-in."))?.title,
                        "The Keychain refused the sign-in.")

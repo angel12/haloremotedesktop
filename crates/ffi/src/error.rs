@@ -279,6 +279,11 @@ impl HaloError {
             RepoError::NoPersonalKey => Self::not_allowed(
                 "Your personal key for this vault isn't available on this device.",
             ),
+            RepoError::NewerSchema(_) => Self::new(
+                ErrorKind::UpdateRequired,
+                "Update Halo before editing this record.",
+                false,
+            ),
             RepoError::Unresealable(_) => Self::unexpected("A record couldn't be re-encrypted."),
         }
     }

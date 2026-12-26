@@ -225,18 +225,12 @@ final class ServerStore: Identifiable {
     @ObservationIgnored var onGroupGrantsProgress: ((String, UInt32, UInt64) -> Void)?
     @ObservationIgnored var onGroupGrantRefused: ((String, String, String) -> Void)?
     @ObservationIgnored var onMembersLeftGroups: ((String, [String]) -> Void)?
-    /// Recovery (slice 5), after `recovery` was updated: the admin's badge counts, the vaults a
-    /// Manager must re-add changed (entry), the user's own request moved on, a vault turned
-    /// recoverable by itself (entry), the server's recovery key changed to one this device can't
-    /// confirm (entry, fingerprint), a pass advanced (done, total), a background re-grant was
-    /// refused (SERVER vault id, message).
-    @ObservationIgnored var onRecoveryRequestsChanged: ((UInt32) -> Void)?
-    @ObservationIgnored var onRecoveryHoldersChanged: ((UInt32) -> Void)?
+    /// Recovery events that require action beyond updating the observed counts and progress.
     @ObservationIgnored var onPendingRecoversChanged: ((String) -> Void)?
     @ObservationIgnored var onRecoveryRequestChanged: ((RecoveryRequestState) -> Void)?
     @ObservationIgnored var onRecoveryTurnedOn: ((String) -> Void)?
     @ObservationIgnored var onRecoveryKeyChanged: ((String, String) -> Void)?
-    @ObservationIgnored var onRecoveryProgress: ((UInt32, UInt32) -> Void)?
+    /// Refusals identify the vault by server id.
     @ObservationIgnored var onRegrantRefused: ((String, String) -> Void)?
     /// Called after `refresh` found the key pair newly unlocked (an approved recovery hands
     /// over its private key on the next status read).
@@ -290,7 +284,7 @@ final class ServerStore: Identifiable {
                 Task { @MainActor in self?.onRecoveryKeyChanged?(entry, fingerprint) }
             },
             onRecoveryProgress: { [weak self] done, total, sequence in
-                Task { @MainActor in self?.recoveryProgress(done: done, total: total, sequence: sequence) }
+                Task { @MainActor in self?.recovery.progress(done: done, total: total, sequence: sequence) }
             },
             onRegrantRefused: { [weak self] vaultId, message in
                 Task { @MainActor in self?.onRegrantRefused?(vaultId, message) }
@@ -346,21 +340,15 @@ final class ServerStore: Identifiable {
 
     func recoveryRequestsChanged(_ count: UInt32) {
         recovery.requestCount = count
-        onRecoveryRequestsChanged?(count)
     }
 
     func recoveryHoldersChanged(_ count: UInt32) {
         recovery.waitingHolderCount = count
-        onRecoveryHoldersChanged?(count)
     }
 
     func recoveryRequestChanged(_ state: RecoveryRequestState) {
         recovery.requestState = state
         onRecoveryRequestChanged?(state)
-    }
-
-    func recoveryProgress(done: UInt32, total: UInt32, sequence: UInt64? = nil) {
-        if recovery.progress(done: done, total: total, sequence: sequence) { onRecoveryProgress?(done, total) }
     }
 
     /// A refused re-grant of a server vault this device doesn't have: shown on the account.

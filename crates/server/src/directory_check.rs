@@ -83,7 +83,8 @@ pub fn directory_event(found: bool, effect: &CheckEffect) -> Option<&'static str
 /// Applies the directory's answer for `user_id` (`None` = not found) in the
 /// caller's transaction: state, group cache, admin flag, and when the
 /// account was just disabled its devices are revoked and its admin sessions
-/// ended. Appends the [`directory_event`] (actor `directory`) in the same
+/// ended. Demotion also ends admin sessions. Appends the [`directory_event`]
+/// (actor `directory`) in the same
 /// transaction, so callers (sign-in, refresh re-check, the sync) never write
 /// it themselves, and likewise `user.admin_from_directory` /
 /// `user.admin_lost_directory` when the directory moved the admin flag.
@@ -125,6 +126,7 @@ pub fn apply_found(
             let name = if user.is_admin {
                 audit::directory::USER_ADMIN_FROM_DIRECTORY
             } else {
+                store::delete_admin_sessions_for(conn, user_id)?;
                 audit::directory::USER_ADMIN_LOST_DIRECTORY
             };
             let event =

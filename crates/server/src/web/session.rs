@@ -270,26 +270,31 @@ async fn live_session(
     state: &AppState,
     hash: TokenHash,
 ) -> Result<Option<(User, String)>, StoreError> {
-    let now = state.now();
+    let clock = state.clone();
     state
         .db()
         .run(move |conn| {
-            let Some(session) = store::get_admin_session(conn, &hash)? else {
+            // Serialize validation and refresh with sign-out and account changes.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = clock.now();
+            let Some(session) = store::get_admin_session(&tx, &hash)? else {
                 return Ok(None);
             };
-            let user = store::get_user(conn, session.user_id)?;
-            let live = now < session.expires_at && now < session.idle_at;
-            match user {
-                Some(user) if live && user.is_admin && !user.disabled => {
-                    let idle_at = (now + SESSION_IDLE_SECS).min(session.expires_at);
-                    store::touch_admin_session(conn, &hash, idle_at)?;
-                    Ok(Some((user, session.csrf)))
+            let user = store::get_user(&tx, session.user_id)?
+                .filter(|user| user.is_admin && !user.disabled);
+            let result = match user {
+                Some(user)
+                    if store::touch_admin_session(&tx, &hash, now, now + SESSION_IDLE_SECS)? =>
+                {
+                    Some((user, session.csrf))
                 }
                 _ => {
-                    store::delete_admin_session(conn, &hash)?;
-                    Ok(None)
+                    store::delete_admin_session(&tx, &hash)?;
+                    None
                 }
-            }
+            };
+            tx.commit()?;
+            Ok(result)
         })
         .await
 }

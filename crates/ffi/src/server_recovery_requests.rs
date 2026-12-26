@@ -8,7 +8,7 @@
 //! account's [`crate::server_recovery::RecoveryMemory`], but not as the
 //! account's keys: the old key pair stays live until a Recovery admin
 //! approves. Once the server reports the approval (the stream's
-//! `recovery_request` event, or [`status`]), [`adopt_if_approved`] checks
+//! `recovery_request` event, or [`status`]), [`refresh`] checks
 //! that `GET /me/keypair` now holds exactly the requested public keys and
 //! makes them the account's. Only then are the private bytes handed to
 //! Swift for the Keychain, once, in [`RecoveryRequestInfo::private_key`].
@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use halo_core_vault::{create_user_keys, fingerprint, UserKeyPair};
+use halo_core_vault::{create_user_keys, fingerprint, UserPublicKeys};
 use halo_server_api::{
     ApproveRequest, Blob, ErrorCode, MyRecoveryRequest, RecoveryRequestBody, RequestState,
     RequestVaultState as WireVaultState,
@@ -38,7 +38,7 @@ use uuid::Uuid;
 
 use crate::error::{ErrorKind, HaloError};
 use crate::halo_core::KeyHandoff;
-use crate::server_account::{from_client, RecoveryRequestState, ServerAccount};
+use crate::server_account::{from_client, RecoveryRequestState, RecoverySession, ServerAccount};
 use crate::server_recovery::{holder_call, to_user, usable_seed, wire_keys, ShownRequest};
 use crate::server_trust::now_secs;
 
@@ -126,6 +126,7 @@ pub struct RecoveryRequestView {
 
 /// [`ServerAccount::request_recovery`].
 pub(crate) fn request(account: &ServerAccount, passphrase: &str) -> Result<String, HaloError> {
+    let started = account.recovery_session()?;
     let kdf = account.registry()?.kdf();
     let new = create_user_keys(passphrase, kdf).map_err(HaloError::from_vault)?;
     let public = new.keys.public();
@@ -135,70 +136,116 @@ pub(crate) fn request(account: &ServerAccount, passphrase: &str) -> Result<Strin
         wrapped_by_passphrase: Blob(new.wrapped_by_passphrase.clone()),
         wrapped_by_recovery: Blob(new.wrapped_by_recovery.clone()),
     };
-    account.call(|api, access| {
+    let created = account.call(|api, access| {
         let body = body.clone();
         async move { api.create_recovery_request(&access, &body).await }
     })?;
-    account.with_recovery(|m| m.set_requested(new.keys));
-    account.update_flags(|f| f.recovery_request = Some(RequestState::Open));
+    account.with_current_request(&started, |m| {
+        m.set_requested(created.id, new.keys);
+        started
+            .session
+            .update_flags(|f| f.recovery_request = Some(RequestState::Open));
+    })?;
     Ok(new.recovery_key.display())
 }
 
 /// [`ServerAccount::recovery_request_status`].
 pub(crate) fn status(account: &ServerAccount) -> Result<Option<RecoveryRequestInfo>, HaloError> {
-    let Some(mine) = refresh(account)? else {
+    let started = account.recovery_session()?;
+    let Some(mine) = refresh(account, &started)? else {
         return Ok(None);
     };
-    let private_key = account
-        .with_recovery(|m| m.take_adopted())
-        .map(|keys| KeyHandoff {
-            bytes: keys.private_bytes().to_vec(),
-        });
-    Ok(Some(info_of(account, &mine, private_key)))
+    let (public, adopted) = account.with_current_request(&started, |m| {
+        if m.request_id != Some(mine.id) {
+            return (None, None);
+        }
+        match mine.state {
+            RequestState::Open => (m.requested_public(), None),
+            RequestState::Approved => (None, m.take_adopted()),
+            _ => (None, None),
+        }
+    })?;
+    let public = if mine.state == RequestState::Approved && started.request_id == Some(mine.id) {
+        account.keys_copy().ok().map(|k| k.public())
+    } else {
+        public
+    };
+    let private_key = adopted.map(|keys| KeyHandoff {
+        bytes: keys.private_bytes().to_vec(),
+    });
+    Ok(Some(info_of(account, &mine, public, private_key)))
 }
 
 /// `GET /me/recovery-request`: records where it stands and adopts the
 /// requested keys once approved. Hands nothing to Swift.
-fn refresh(account: &ServerAccount) -> Result<Option<MyRecoveryRequest>, HaloError> {
+fn refresh(
+    account: &ServerAccount,
+    started: &RecoverySession,
+) -> Result<Option<MyRecoveryRequest>, HaloError> {
     let mine = match account
         .call_raw(|api, access| async move { api.my_recovery_request(&access).await })?
     {
         Ok(mine) => mine,
         Err(e) if matches!(e.code(), Some(ErrorCode::NoRequest | ErrorCode::NotFound)) => {
-            account.with_recovery(|m| m.forget_requested(None));
+            record_decision(account, started, None, None)?;
             return Ok(None);
         }
         Err(e) => return Err(from_client(e, &account.host())),
     };
-    decided(account, mine.state);
-    if mine.state == RequestState::Approved {
-        adopt_if_approved(account)?;
+    if let Some(expected) = record_decision(account, started, Some(mine.id), Some(mine.state))? {
+        // Keep private material under the account lock. A failed fetch needs
+        // no rollback and a concurrent lock can still erase the pending keys.
+        let (_, server) = account.fetch_key_pair()?;
+        account.adopt_keys(started, expected, server)?;
     }
     Ok(Some(mine))
 }
 
-/// Records where the request stands, and forgets the requested key pair
-/// once it can never be approved.
+/// Stream notifications have no request id. Reflect the state immediately
+/// but confirm it via refresh before discarding this device's pending keys.
 pub(crate) fn decided(account: &ServerAccount, state: RequestState) {
-    account.update_flags(|f| f.recovery_request = Some(state));
-    if matches!(
-        state,
-        RequestState::Denied | RequestState::Cancelled | RequestState::Expired
-    ) {
-        account.with_recovery(|m| m.forget_requested(None));
+    if let Ok(started) = account.recovery_session() {
+        started
+            .session
+            .update_flags(|f| f.recovery_request = Some(state));
     }
+}
+
+/// Only a confirmed approval needs the public keys for adoption.
+fn record_decision(
+    account: &ServerAccount,
+    started: &RecoverySession,
+    id: Option<Uuid>,
+    state: Option<RequestState>,
+) -> Result<Option<UserPublicKeys>, HaloError> {
+    account.with_current_request(started, |m| {
+        let ours = id.is_some() && id == m.request_id;
+        if ours && state == Some(RequestState::Open) && !m.has_requested_keys() {
+            // An earlier poll finished after cancellation, denial or adoption.
+            return Err(HaloError::new(
+                ErrorKind::Unexpected,
+                "The recovery request changed. Check again.",
+                true,
+            ));
+        }
+        started.session.update_flags(|f| f.recovery_request = state);
+        match state {
+            Some(RequestState::Approved) if ours => Ok(m.requested_public()),
+            Some(RequestState::Open) if ours => Ok(None),
+            _ => {
+                m.forget_requested();
+                Ok(None)
+            }
+        }
+    })?
 }
 
 fn info_of(
     account: &ServerAccount,
     mine: &MyRecoveryRequest,
+    new_keys: Option<UserPublicKeys>,
     private_key: Option<KeyHandoff>,
 ) -> RecoveryRequestInfo {
-    let new_keys = account.with_recovery(|m| m.requested_public()).or_else(|| {
-        (mine.state == RequestState::Approved)
-            .then(|| account.keys_copy().ok().map(|k| k.public()))
-            .flatten()
-    });
     RecoveryRequestInfo {
         private_key,
         fingerprint: new_keys.map(|k| fingerprint(&k).display()),
@@ -217,46 +264,15 @@ fn info_of(
     }
 }
 
-/// After an approval: makes the requested key pair the account's, once the
-/// server's key pair is exactly it. True when adopted; false when no
-/// request's keys wait on this device. The keys are taken out first, so two
-/// callers never both adopt them.
-pub(crate) fn adopt_if_approved(account: &ServerAccount) -> Result<bool, HaloError> {
-    let Some(requested) = account.with_recovery(|m| m.take_requested()) else {
-        return Ok(false);
-    };
-    let server = match account.fetch_key_pair() {
-        Ok((_, server)) => server,
-        Err(e) => {
-            // Undecided: kept for the next try.
-            account.with_recovery(|m| m.restore_requested(requested));
-            return Err(e);
-        }
-    };
-    if server != requested.public() {
-        // The approval named these keys, so the server replaced them since
-        // (an administrator's reset) or is lying: they open nothing, and are
-        // dropped (taken out above).
-        return Err(HaloError::new(
-            ErrorKind::KeyChanged,
-            "Your account's keys on the server aren't the ones you asked for. \
-             Ask for recovery again.",
-            false,
-        ));
-    }
-    let copy = UserKeyPair::from_private_bytes(&requested.private_bytes())
-        .map_err(HaloError::from_vault)?;
-    account.with_recovery(|m| m.set_adopted(copy));
-    account.adopt_keys(requested);
-    Ok(true)
-}
-
 /// When this device waits for a decision on its own request: asks where it
 /// stands, and adopts the requested keys once approved, on a thread of its
 /// own (never the stream's). A failure is left to the next event or to
 /// [`ServerAccount::recovery_request_status`].
 pub(crate) fn check_in_background(account: &Arc<ServerAccount>) {
-    if account.with_recovery(|m| m.requested().is_none()) {
+    let Ok(started) = account.recovery_session() else {
+        return;
+    };
+    if !account.with_recovery(|m| m.has_requested_keys()) {
         return;
     }
     let account = account.clone();
@@ -264,12 +280,13 @@ pub(crate) fn check_in_background(account: &Arc<ServerAccount>) {
         .name("halo-recovery-adopt".to_owned())
         .spawn(move || {
             // The private bytes wait for `recovery_request_status`.
-            let _ = refresh(&account);
+            let _ = refresh(&account, &started);
         });
 }
 
 /// [`ServerAccount::cancel_recovery_request`].
 pub(crate) fn cancel(account: &ServerAccount) -> Result<(), HaloError> {
+    let started = account.recovery_session()?;
     match account
         .call_raw(|api, access| async move { api.cancel_recovery_request(&access).await })?
     {
@@ -283,14 +300,19 @@ pub(crate) fn cancel(account: &ServerAccount) -> Result<(), HaloError> {
         }
         Err(e) => return Err(from_client(e, &account.host())),
     }
-    decided(account, RequestState::Cancelled);
+    record_decision(
+        account,
+        &started,
+        started.request_id,
+        Some(RequestState::Cancelled),
+    )?;
     Ok(())
 }
 
 /// Whether this account has asked for recovery and waits for a decision
 /// (`setup_key_pair` is refused meanwhile).
 pub(crate) fn waiting(account: &ServerAccount) -> bool {
-    account.with_recovery(|m| m.requested().is_some())
+    account.with_recovery(|m| m.has_requested_keys())
         || account.flags().recovery_request == Some(RequestState::Open)
 }
 
@@ -298,6 +320,7 @@ pub(crate) fn waiting(account: &ServerAccount) -> bool {
 
 /// [`ServerAccount::recovery_requests`].
 pub(crate) fn list(account: &ServerAccount) -> Result<Vec<RecoveryRequestView>, HaloError> {
+    let started = account.recovery_session()?;
     let open = holder_call(account, |api, access| async move {
         api.recovery_requests(&access).await
     })?;
@@ -307,13 +330,14 @@ pub(crate) fn list(account: &ServerAccount) -> Result<Vec<RecoveryRequestView>, 
             Some((
                 r.id,
                 ShownRequest {
+                    user_id: r.user_id,
                     new: wire_keys(&r.public_x25519, &r.public_ed25519)?,
                     old: old_keys(r),
                 },
             ))
         })
         .collect();
-    account.with_recovery(|m| m.set_shown(shown));
+    account.with_current_recovery(&started, |m| m.set_shown(shown))?;
     Ok(open
         .into_iter()
         .map(|r| RecoveryRequestView {
@@ -341,7 +365,7 @@ fn old_keys(r: &halo_server_api::OpenRequest) -> Option<PublicKeys> {
 fn keys_changed_since_shown() -> HaloError {
     HaloError::new(
         ErrorKind::KeyChanged,
-        "This request's keys changed since Halo showed it. Nothing was approved; \
+        "The requester or their keys changed since Halo showed this request. Nothing was approved; \
          check the request again with the person.",
         false,
     )
@@ -354,7 +378,8 @@ fn request_id(id: &str) -> Result<Uuid, HaloError> {
 /// [`ServerAccount::approve_recovery_request`].
 pub(crate) fn approve(account: &ServerAccount, id: &str) -> Result<(), HaloError> {
     let id = request_id(id)?;
-    let Some(shown) = account.with_recovery(|m| m.shown(id)) else {
+    let started = account.recovery_session()?;
+    let Some(shown) = account.with_current_recovery(&started, |m| m.shown(id))? else {
         return Err(HaloError::new(
             ErrorKind::NotFound,
             "Halo hasn't shown that request. Look at the requests again.",
@@ -385,7 +410,7 @@ pub(crate) fn approve(account: &ServerAccount, id: &str) -> Result<(), HaloError
     let new = wire_keys(&request.public_x25519, &request.public_ed25519)
         .ok_or_else(keys_changed_since_shown)?;
     let old = old_keys(&request);
-    if new != shown.new || old != shown.old {
+    if request.user_id != shown.user_id || new != shown.new || old != shown.old {
         return Err(keys_changed_since_shown());
     }
     let old = old.ok_or_else(|| {
@@ -406,7 +431,12 @@ pub(crate) fn approve(account: &ServerAccount, id: &str) -> Result<(), HaloError
         new,
         time: u64::try_from(now_secs()).unwrap_or(0),
     };
-    let signature = current.seed.key_pair().sign(&statement.signing_message());
+    let signature = account.with_current_recovery(&started, |m| {
+        if m.shown(id) != Some(shown) {
+            return Err(keys_changed_since_shown());
+        }
+        Ok(current.seed.key_pair().sign(&statement.signing_message()))
+    })??;
     let approval = ApproveRequest {
         statement: Blob(statement.into_signed(signature).to_bytes()),
     };
@@ -427,4 +457,58 @@ pub(crate) fn deny(account: &ServerAccount, id: &str) -> Result<(), HaloError> {
     holder_call(account, |api, access| async move {
         api.deny_recovery_request(&access, id).await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server_testing::{Device, Harness};
+    use halo_core_vault::UserKeyPair;
+
+    #[test]
+    fn a_late_status_reply_cannot_discard_a_newer_requests_keys() {
+        let h = Harness::new();
+        let device = Device::new("Mac");
+        let account = h.sign_in(&device).account;
+        account.stop_sync_for_tests();
+        let before = account.recovery_session().unwrap();
+        account.with_recovery(|m| m.set_requested(Uuid::new_v4(), UserKeyPair::generate()));
+        let first = account.recovery_session().unwrap();
+        let newer = UserKeyPair::generate();
+        let public = newer.public();
+        account.with_recovery(|m| m.set_requested(Uuid::new_v4(), newer));
+        let current = account.recovery_session().unwrap();
+        record_decision(
+            &account,
+            &current,
+            current.request_id,
+            Some(RequestState::Open),
+        )
+        .unwrap();
+
+        for (started, reply) in [(&before, None), (&first, Some(RequestState::Denied))] {
+            assert!(record_decision(&account, started, started.request_id, reply).is_err());
+            assert_eq!(account.flags().recovery_request, Some(RequestState::Open));
+            assert_eq!(
+                account.with_recovery(|m| m.requested_public()),
+                Some(public)
+            );
+        }
+        record_decision(
+            &account,
+            &current,
+            current.request_id,
+            Some(RequestState::Denied),
+        )
+        .unwrap();
+        assert!(!account.with_recovery(|m| m.has_requested_keys()));
+        assert!(record_decision(
+            &account,
+            &current,
+            current.request_id,
+            Some(RequestState::Open)
+        )
+        .is_err());
+        assert_eq!(account.flags().recovery_request, Some(RequestState::Denied));
+    }
 }

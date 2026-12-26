@@ -1,7 +1,7 @@
 //! The test directory, driven by a real client (`ldap3`) over plain LDAP.
 
 use halo_ldap_testserver::{Directory, LdapTestServer, Profile, SEED_PASSWORD, SERVICE_PASSWORD};
-use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
+use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry, SearchResult};
 
 async fn connect(server: &LdapTestServer) -> Ldap {
     let (conn, ldap) = LdapConnAsync::new(&server.url()).await.expect("connect");
@@ -31,11 +31,10 @@ async fn find(
     filter: &str,
     attrs: Vec<&str>,
 ) -> (u32, Vec<SearchEntry>) {
-    let (rs, res) = ldap
+    let SearchResult(rs, res) = ldap
         .search(base, Scope::Subtree, filter, attrs)
         .await
-        .unwrap()
-        .success_or_partial();
+        .unwrap();
     (res.rc, rs.into_iter().map(SearchEntry::construct).collect())
 }
 
@@ -43,17 +42,6 @@ fn dns(entries: &[SearchEntry]) -> Vec<String> {
     let mut v: Vec<String> = entries.iter().map(|e| e.dn.to_lowercase()).collect();
     v.sort();
     v
-}
-
-// ldap3's `.success()` turns size-limit and refusals into errors; these tests
-// want the raw code, so a helper that never errors on the result code.
-trait Raw {
-    fn success_or_partial(self) -> (Vec<ldap3::ResultEntry>, ldap3::LdapResult);
-}
-impl Raw for ldap3::SearchResult {
-    fn success_or_partial(self) -> (Vec<ldap3::ResultEntry>, ldap3::LdapResult) {
-        (self.0, self.1)
-    }
 }
 
 #[tokio::test]
@@ -379,7 +367,7 @@ async fn size_limit_and_unsupported_filters() {
         .await
         .unwrap();
     let mut ldap = service(&server).await;
-    let (rs, res) = ldap
+    let SearchResult(rs, res) = ldap
         .with_search_options(ldap3::SearchOptions::new().sizelimit(2))
         .search(
             "ou=people,dc=halo,dc=test",
@@ -388,11 +376,10 @@ async fn size_limit_and_unsupported_filters() {
             vec!["uid"],
         )
         .await
-        .unwrap()
-        .success_or_partial();
+        .unwrap();
     assert_eq!((rs.len(), res.rc), (2, 4));
     // Exactly the limit and nothing more is a success.
-    let (rs, res) = ldap
+    let SearchResult(rs, res) = ldap
         .with_search_options(ldap3::SearchOptions::new().sizelimit(3))
         .search(
             "ou=people,dc=halo,dc=test",
@@ -401,8 +388,7 @@ async fn size_limit_and_unsupported_filters() {
             vec!["uid"],
         )
         .await
-        .unwrap()
-        .success_or_partial();
+        .unwrap();
     assert_eq!((rs.len(), res.rc), (3, 0));
 
     // Never a wrong answer: unsupported terms are refused, even inside a short circuit.
@@ -416,15 +402,14 @@ async fn size_limit_and_unsupported_filters() {
         "(userAccountControl:1.2.840.113556.1.4.803:=abc)",
         "(cn:dn:=dana)",
     ] {
-        let (rs, res) = ldap
+        let SearchResult(rs, res) = ldap
             .search("dc=halo,dc=test", Scope::Subtree, filter, vec!["1.1"])
             .await
-            .unwrap()
-            .success_or_partial();
+            .unwrap();
         assert_eq!((rs.len(), res.rc), (0, 53), "{filter}");
     }
     // Plain equality written as an extensible match is understood.
-    let (rs, res) = ldap
+    let SearchResult(rs, res) = ldap
         .search(
             "dc=halo,dc=test",
             Scope::Subtree,
@@ -432,8 +417,7 @@ async fn size_limit_and_unsupported_filters() {
             vec!["1.1"],
         )
         .await
-        .unwrap()
-        .success_or_partial();
+        .unwrap();
     assert_eq!((rs.len(), res.rc), (1, 0));
     // Other operations are refused, not ignored: whoami, add, delete.
     let who = ldap.extended(ldap3::exop::WhoAmI).await.unwrap();
@@ -780,7 +764,9 @@ async fn a_poisoned_directory_lock_does_not_break_the_server() {
         .await
         .unwrap();
     let dir = server.directory().clone();
-    let _ = std::thread::spawn(move || dir.set_password("nobody", "x")).join(); // panics: no such user
+    std::thread::spawn(move || dir.set_password("nobody", "x"))
+        .join()
+        .expect_err("setting an unknown user’s password should panic");
     let mut ldap = service(&server).await;
     assert_eq!(
         find(&mut ldap, "dc=halo,dc=test", "(uid=dana)", vec!["1.1"])

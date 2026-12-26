@@ -4,6 +4,7 @@ mod common;
 
 use std::time::Duration;
 
+use common::shared::{next_event, Socket};
 use common::{client, create_vault_response, sign_in};
 use futures_util::{SinkExt, StreamExt};
 use halo_server::testing::TestServer;
@@ -11,12 +12,8 @@ use halo_server_api::{
     Blob, ErrorCode, PushRequest, RecordIn, SignInResponse, SignOutReason, StreamEvent,
 };
 use serde_json::json;
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::tungstenite::{error::ProtocolError, Error, Message};
 use uuid::Uuid;
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -26,21 +23,6 @@ async fn connect(server: &TestServer) -> Socket {
         .unwrap();
     assert_eq!(response.headers()["halo-api"], "4.0");
     socket
-}
-
-/// The next text message as an event, skipping pings.
-async fn next_event(socket: &mut Socket) -> Option<StreamEvent> {
-    loop {
-        let message = tokio::time::timeout(WAIT, socket.next())
-            .await
-            .ok()??
-            .ok()?;
-        match message {
-            Message::Text(text) => return Some(serde_json::from_str(text.as_str()).unwrap()),
-            Message::Ping(_) | Message::Pong(_) => continue,
-            _ => return None,
-        }
-    }
 }
 
 async fn open_stream(server: &TestServer, session: &SignInResponse) -> Socket {
@@ -371,11 +353,17 @@ async fn a_silent_client_is_dropped_after_three_pings() {
     let ada = server.add_user("ada", "password-1").await;
     let session = sign_in(&server, &ada).await;
     let mut socket = open_stream(&server, &session).await;
-    // Not reading means not answering pings.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(next_event(&mut socket).await, None);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(server.state.hub().connection_count(), 0);
+    // Reading even one ping can send a pong, so wait for server-side removal first.
+    let hub = server.state.hub();
+    assert_eq!(hub.connection_count(), 1);
+    tokio::time::timeout(WAIT, async {
+        while hub.connection_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("silent client remained subscribed");
+    assert_disconnected(&mut socket).await;
 }
 
 #[tokio::test]
@@ -387,11 +375,60 @@ async fn oversized_messages_close_the_socket() {
     let huge = "x".repeat(8192);
     socket.send(Message::Text(huge.into())).await.unwrap();
     // Closed at once (a small message would just keep the stream alive).
-    let next = tokio::time::timeout(Duration::from_secs(2), socket.next())
-        .await
-        .expect("the server closes the socket");
-    assert!(
-        matches!(next, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
-        "{next:?}"
+    assert_disconnected(&mut socket).await;
+}
+
+/// A peer dropping the transport can reset it without a WebSocket close frame.
+/// Reading a queued ping may also try to write a pong after the peer has gone.
+async fn assert_disconnected(socket: &mut Socket) {
+    use std::io::ErrorKind;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Ping(_))) => continue,
+                None
+                | Some(
+                    Ok(Message::Close(_))
+                    | Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)),
+                ) => break,
+                Some(Err(Error::Io(e)))
+                    if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) =>
+                {
+                    break
+                }
+                other => panic!("expected a disconnect, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("server did not close the socket");
+}
+
+#[tokio::test]
+async fn control_frames_do_not_extend_the_auth_deadline() {
+    let server = TestServer::start().await;
+    let mut socket = connect(&server).await;
+    // Wait for each pong with real time so the paused clock cannot jump
+    // ahead while the loopback socket is waiting for I/O.
+    for _ in 0..2 {
+        socket
+            .send(Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(WAIT, socket.next()).await.unwrap(),
+            Some(Ok(Message::Pong(_)))
+        ));
+        tokio::time::pause();
+        tokio::time::advance(halo_server::api::stream::AUTH_TIMEOUT * 3 / 5).await;
+        tokio::time::resume();
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), next_event(&mut socket))
+            .await
+            .unwrap(),
+        Some(StreamEvent::SignedOut {
+            signed_out: SignOutReason::InvalidToken
+        })
     );
 }

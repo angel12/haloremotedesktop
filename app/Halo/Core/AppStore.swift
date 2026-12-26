@@ -19,7 +19,6 @@ enum AppPhase: Equatable {
     case failed(String)
 }
 
-/// What adding a backup did.
 enum BackupAddition {
     case added(VaultStore)
     /// A registered vault has the backup's vault id: Replace it or Keep Both.
@@ -419,7 +418,7 @@ final class AppStore {
         // The pre-multi-vault item is offered to each vault without its own item until one
         // accepts it; it goes only once saved under its owner, or when every vault refused it.
         var legacy = keys[VaultKeyAccount.legacy]
-        var legacyFailed = false
+        var legacyRefusals = Set<String>()
         var notices: [(VaultStore, String)] = []
         let unlockedServers = await resumeServers(waiting, keys: keys)
         // A resume may have finished a move Rust repaired: such a vault's store was replaced.
@@ -447,14 +446,17 @@ final class AppStore {
                     } else {
                         notices.append((vault, Self.biometricsUnavailable))
                     }
-                case .wrongKey: break
+                case .wrongKey: legacyRefusals.insert(vault.id)
                 case .failed(let text):
-                    legacyFailed = true
                     notices.append((vault, text))
                 }
             }
         }
-        let legacyRefused = legacy != nil && !legacyFailed
+        // A previous save may have failed while leaving the owner unlocked. Skipping it
+        // (or trying only its own item) tells us nothing about the legacy key.
+        let possibleOwners = vaults.filter { $0.serverAccountId == nil }
+        let legacyRefused = legacy != nil && !possibleOwners.isEmpty
+            && possibleOwners.allSatisfy { legacyRefusals.contains($0.id) }
         if legacyRefused { keyStore.delete(account: VaultKeyAccount.legacy) }
         derivePhase()
         if phase == .locked {
@@ -713,7 +715,6 @@ final class AppStore {
         return servers.first { $0.id == accountId }
     }
 
-    /// A server vault's account.
     func server(of vault: VaultStore?) -> ServerStore? {
         server(vault?.serverAccountId)
     }
@@ -877,7 +878,7 @@ final class AppStore {
         guard info.state == .approved else { return saved }
         server.refresh()
         guard server.keyPairUnlocked else { return saved }
-        let recovered = Set(info.vaults.filter { $0.state == .recovered }.compactMap(\.entryId))
+        let recovered = Set(info.recoveredEntries)
         for vault in vaults where recovered.contains(vault.id) && vault.serverAccountId == server.id
             && vault.phase == .locked {
             do {
@@ -1117,6 +1118,7 @@ final class AppStore {
     private func replace(_ vault: VaultStore, with entry: VaultEntry) {
         guard let registry, let index = vaults.firstIndex(where: { $0.id == vault.id }) else { return }
         let fresh = makeVault(entry, registry: registry)
+        workspace.cancelPendingSelection(in: vault.id)
         vaults[index] = fresh
         fresh.openLibraryIfUnlocked()
         server(entry.serverAccountId)?.refreshVault(entry.id)
@@ -1375,7 +1377,6 @@ final class AppStore {
         return vault
     }
 
-    /// Reads names and order back from the registry.
     private func refreshEntries() {
         guard let registry else { return }
         for entry in registry.vaults() { vault(entry.id)?.updateEntry(entry) }
@@ -1398,6 +1399,7 @@ final class AppStore {
             message = presentableMessage(error)
             return
         }
+        workspace.cancelPendingSelection(in: vault.id)
         sessions?.removeVault(vault.id)
         if workspace.selection?.vault == vault.id { workspace.selection = nil }
         if workspace.sheet?.vault == vault.id { workspace.sheet = nil }
@@ -1414,9 +1416,7 @@ final class AppStore {
     }
 
     private func unlock(_ id: String?, _ call: @escaping @Sendable (HaloCore) throws -> KeyHandoff) async -> Bool {
-        let target = vault(unlockTargetId).flatMap { $0.phase == .locked ? $0 : nil }
-        guard !busy, let vault = vault(id) ?? target ?? vaults.first(where: { $0.phase == .locked }),
-              vault.phase == .locked else { return false }
+        guard !busy, let vault = unlockCandidate(id), vault.phase == .locked else { return false }
         busy = true
         defer { busy = false }
         do {

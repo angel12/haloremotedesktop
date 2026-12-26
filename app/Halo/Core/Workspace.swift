@@ -20,7 +20,29 @@ struct VaultSheet: Identifiable {
 @MainActor
 @Observable
 final class Workspace {
-    var selection: VaultItem?
+    var selection: VaultItem? {
+        didSet { pendingSelection = nil }
+    }
+    @ObservationIgnored private var pendingSelection: VaultItem?
+
+    /// Wait for the Mac sidebar to insert the row before selecting it.
+    func selectCreated(_ id: String, in library: LibraryStore) {
+        guard selectsNewItems else { return }
+        let item = library.item(.node(id))
+        pendingSelection = item
+        Task { [weak self, weak library] in
+            guard let self, pendingSelection == item else { return }
+            pendingSelection = nil
+            guard selectsNewItems, let library, library.core.state() == .unlocked,
+                  library.row(id) != nil else { return }
+            selection = item
+        }
+    }
+
+    func cancelPendingSelection(in vault: String) {
+        if pendingSelection?.vault == vault { pendingSelection = nil }
+    }
+
     var searchText = ""
     var sheet: VaultSheet?
     /// Collapsed sidebar sections: vault ids, `workspace:<id>` (RD Web), and
@@ -67,13 +89,9 @@ struct ScreenLayout: Codable, Equatable {
     var collapsed: Set<String> = []
     var expandedFolders: [String: Set<String>] = [:]
     var inspectorHidden = false
+}
 
-    init(collapsed: Set<String>, expandedFolders: [String: Set<String>], inspectorHidden: Bool) {
-        self.collapsed = collapsed
-        self.expandedFolders = expandedFolders
-        self.inspectorHidden = inspectorHidden
-    }
-
+extension ScreenLayout {
     /// Fields a later version adds are missing from an older file: they take their defaults.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)

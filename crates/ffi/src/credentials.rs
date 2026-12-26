@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use halo_core_model::{CredRef, Credential, CredentialSecret, NodeKind, SecretText, Tree};
+use halo_core_model::{
+    CredRef, Credential, CredentialSecret, Defaults, NodeKind, SecretText, Tree,
+};
 use halo_core_store::RTYPE_CREDENTIAL;
 use uuid::Uuid;
 
@@ -137,6 +139,19 @@ fn clean_domain(domain: Option<String>) -> Option<String> {
         .filter(|d| !d.is_empty())
 }
 
+fn folder_credentials(d: &Defaults) -> impl Iterator<Item = CredRef> {
+    [
+        d.credential,
+        d.rdp.credential,
+        d.ssh.credential,
+        d.vnc.credential,
+        d.screen_sharing.credential,
+        d.proxmox.credential,
+        d.pikvm.credential,
+    ]
+    .into_iter()
+}
+
 /// Reuse requires one explicit slot and no other resolved connection, including
 /// connections in Trash. Counting nodes alone misses sibling endpoints.
 pub(crate) fn exclusive_to(tree: &Tree, id: Uuid, host: Uuid, endpoint: Uuid) -> bool {
@@ -145,18 +160,9 @@ pub(crate) fn exclusive_to(tree: &Tree, id: Uuid, host: Uuid, endpoint: Uuid) ->
     for node in tree.iter() {
         match &node.kind {
             NodeKind::Folder(f) => {
-                let d = &f.defaults;
-                slots += [
-                    d.credential,
-                    d.rdp.credential,
-                    d.ssh.credential,
-                    d.vnc.credential,
-                    d.screen_sharing.credential,
-                    d.proxmox.credential,
-                ]
-                .iter()
-                .filter(|&&c| c == wanted)
-                .count();
+                slots += folder_credentials(&f.defaults)
+                    .filter(|&c| c == wanted)
+                    .count();
             }
             NodeKind::Host(h) => {
                 slots += usize::from(h.credential == wanted);
@@ -183,18 +189,7 @@ fn users(tree: &Tree, id: Uuid) -> Vec<Uuid> {
     let mut out: Vec<Uuid> = tree
         .iter()
         .filter(|n| match &n.kind {
-            NodeKind::Folder(f) => {
-                let d = &f.defaults;
-                [
-                    d.credential,
-                    d.rdp.credential,
-                    d.ssh.credential,
-                    d.vnc.credential,
-                    d.screen_sharing.credential,
-                    d.proxmox.credential,
-                ]
-                .contains(&wanted)
-            }
+            NodeKind::Folder(f) => folder_credentials(&f.defaults).any(|c| c == wanted),
             NodeKind::Host(h) => {
                 h.credential == wanted || h.endpoints.values().any(|e| e.credential == wanted)
             }
@@ -259,6 +254,18 @@ fn existing(credentials: &BTreeMap<Uuid, Credential>, id: Uuid) -> Result<Creden
         .ok_or_else(HaloError::not_found)
 }
 
+impl HaloCore {
+    pub(crate) fn insert_credential(&self, credential: Credential) -> Result<String, HaloError> {
+        self.write(move |repo, _, credentials, now| {
+            repo.save_credential(&credential, now)
+                .map_err(HaloError::from_repo)?;
+            let id = credential.id;
+            credentials.insert(id, credential);
+            Ok((id.to_string(), credentials_changed()))
+        })
+    }
+}
+
 #[uniffi::export]
 impl HaloCore {
     pub fn credentials(&self) -> Result<Vec<CredentialRow>, HaloError> {
@@ -278,14 +285,7 @@ impl HaloCore {
     }
 
     pub fn create_credential(&self, input: CredentialInput) -> Result<String, HaloError> {
-        let credential = input.into_credential()?;
-        self.write(move |repo, _, credentials, now| {
-            repo.save_credential(&credential, now)
-                .map_err(HaloError::from_repo)?;
-            let id = credential.id;
-            credentials.insert(id, credential);
-            Ok((id.to_string(), credentials_changed()))
-        })
+        self.insert_credential(input.into_credential()?)
     }
 
     pub fn update_credential(&self, id: String, update: CredentialUpdate) -> Result<(), HaloError> {
@@ -564,6 +564,54 @@ mod tests {
         c.delete_credential(id.clone()).unwrap();
         assert!(c.credentials().unwrap().is_empty());
         assert_eq!(kind(c.delete_credential(id)), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn pikvm_folder_defaults_block_deletion_and_token_reuse() {
+        let (_d, core) = unlocked_test_core();
+        let id = core.create_credential(password("shared")).unwrap();
+        let folder = core
+            .create_folder(None, "Lab".into(), Position::End)
+            .unwrap();
+        let choice = CredChoice::Saved { id: id.clone() };
+        core.set_credential(
+            Target::FolderProtocol {
+                id: folder,
+                protocol: ProtocolTag::PiKvm,
+            },
+            choice.clone(),
+        )
+        .unwrap();
+        assert_eq!(core.credentials().unwrap()[0].used_by, 1);
+        assert_eq!(core.credential_users(id.clone()).unwrap()[0].name, "Lab");
+        assert_eq!(kind(core.delete_credential(id.clone())), ErrorKind::InUse);
+
+        let host = core
+            .create_host(
+                None,
+                "pve".into(),
+                "pve".into(),
+                vec![ProtocolTag::Proxmox],
+                Position::End,
+            )
+            .unwrap();
+        core.set_credential(Target::Node { id: host.clone() }, choice)
+            .unwrap();
+        let host = parse_id(&host).unwrap();
+        core.read(|tree, _| {
+            let endpoint = tree
+                .get(host)
+                .unwrap()
+                .as_host()
+                .unwrap()
+                .endpoints
+                .values()
+                .next()
+                .unwrap();
+            assert!(!exclusive_to(tree, parse_id(&id)?, host, endpoint.id));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

@@ -19,7 +19,7 @@
 //! Like the rest of the FFI these calls block (network included): call them
 //! off the main thread, and never from inside a listener callback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -168,7 +168,25 @@ fn read_accounts(root: &Path) -> Result<Vec<AccountRecord>, HaloError> {
             false,
         ));
     }
-    Ok(file.accounts)
+    let mut ids = HashSet::new();
+    let mut urls = HashSet::new();
+    let mut accounts = file.accounts;
+    for record in &mut accounts {
+        record.url = ServerUrl::parse(&record.url)
+            .map_err(|e| HaloError::invalid(&e.to_string()))?
+            .to_string();
+        if record.account_id != record.user_id.to_string()
+            || !ids.insert(record.user_id)
+            || !urls.insert(record.url.clone())
+        {
+            return Err(HaloError::new(
+                ErrorKind::Corrupt,
+                "Halo's list of servers has conflicting accounts.",
+                false,
+            ));
+        }
+    }
+    Ok(accounts)
 }
 
 /// Atomic write: temp file, fsync, rename.
@@ -704,11 +722,14 @@ pub(crate) fn from_client(e: ClientError, host: &str) -> HaloError {
     }
 }
 
-fn vault_error(e: halo_core_vault::VaultError) -> HaloError {
-    HaloError::from_vault(e)
-}
-
 // --- the account -------------------------------------------------------------------
+
+/// Identity of the session and lock interval that started a recovery call.
+pub(crate) struct RecoverySession {
+    pub(crate) session: Arc<Session>,
+    generation: u64,
+    pub(crate) request_id: Option<Uuid>,
+}
 
 struct Inner {
     record: AccountRecord,
@@ -723,11 +744,11 @@ struct Inner {
     /// Recovery seeds in memory: a break-glass session's and a pending
     /// set-up or replacement. Cleared with the key pair.
     recovery: RecoveryMemory,
+    lock_generation: u64,
 }
 
 pub(crate) struct Shared {
     registry: Weak<VaultRegistry>,
-    root: PathBuf,
     url: ServerUrl,
     api: ApiClient,
     inner: Mutex<Inner>,
@@ -890,7 +911,7 @@ impl SyncObserver for Observer {
         if let Some(l) = account.listener() {
             l.recovery_request_changed(state.into());
         }
-        if state == RequestState::Approved {
+        if state != RequestState::Open {
             crate::server_recovery_requests::check_in_background(&Arc::new(account));
         }
     }
@@ -1114,7 +1135,7 @@ impl Shared {
 
     fn keys_copy(&self) -> Result<UserKeyPair, HaloError> {
         let bytes = self.with_keys(|k| k.private_bytes())?;
-        UserKeyPair::from_private_bytes(&bytes).map_err(vault_error)
+        UserKeyPair::from_private_bytes(&bytes).map_err(HaloError::from_vault)
     }
 
     fn set_keys(&self, keys: UserKeyPair) -> KeyHandoff {
@@ -1151,7 +1172,7 @@ impl Shared {
             pair.public_x25519.as_bytes(),
             pair.public_ed25519.as_bytes(),
         )
-        .map_err(vault_error)?;
+        .map_err(HaloError::from_vault)?;
         Ok((pair, public))
     }
 }
@@ -1174,7 +1195,6 @@ impl ServerAccount {
         Ok(Arc::new(ServerAccount {
             shared: Arc::new(Shared {
                 registry: Arc::downgrade(registry),
-                root: registry.root().to_path_buf(),
                 api: ApiClient::new(url.clone()),
                 url,
                 inner: Mutex::new(Inner {
@@ -1185,22 +1205,13 @@ impl ServerAccount {
                     gone: Vec::new(),
                     vault_entries: HashMap::new(),
                     recovery: RecoveryMemory::default(),
+                    lock_generation: 0,
                 }),
                 listener: Mutex::new(None),
                 timing,
                 follow: Follow::default(),
             }),
         }))
-    }
-
-    fn save_record(&self) -> Result<(), HaloError> {
-        let record = lock(&self.shared.inner).record.clone();
-        let mut all = read_accounts(&self.shared.root)?;
-        match all.iter_mut().find(|a| a.account_id == record.account_id) {
-            Some(existing) => *existing = record,
-            None => all.push(record),
-        }
-        write_accounts(&self.shared.root, &all)
     }
 
     pub(crate) fn account_id(&self) -> String {
@@ -1362,27 +1373,100 @@ impl ServerAccount {
             .unwrap_or_default()
     }
 
-    /// Updates the recovery state `info()` reports.
-    pub(crate) fn update_flags(&self, f: impl FnOnce(&mut AccountFlags)) {
-        if let Some(session) = lock(&self.shared.inner).session.clone() {
-            session.update_flags(f);
-        }
-    }
-
     /// `GET /me/keypair` and its public keys.
     pub(crate) fn fetch_key_pair(&self) -> Result<(KeyPair, UserPublicKeys), HaloError> {
         self.shared.fetch_key_pair()
     }
 
-    /// Makes `keys` the account's key pair after an approved recovery: the
-    /// reset is over, and work waiting for the key pair goes on.
-    pub(crate) fn adopt_keys(&self, keys: UserKeyPair) {
-        self.shared.set_keys(keys);
-        self.update_flags(|f| f.keys_reset = false);
+    pub(crate) fn recovery_session(&self) -> Result<RecoverySession, HaloError> {
+        let inner = lock(&self.shared.inner);
+        Ok(RecoverySession {
+            session: inner
+                .session
+                .clone()
+                .ok_or_else(|| HaloError::new(ErrorKind::SignedOut, "Sign in again.", false))?,
+            generation: inner.lock_generation,
+            request_id: inner.recovery.request_id,
+        })
+    }
+
+    fn recovery_inner(
+        &self,
+        started: &RecoverySession,
+    ) -> Result<MutexGuard<'_, Inner>, HaloError> {
+        let inner = lock(&self.shared.inner);
+        if !inner
+            .session
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &started.session))
+        {
+            return Err(HaloError::new(
+                ErrorKind::SignedOut,
+                "The account session changed.",
+                false,
+            ));
+        }
+        if inner.lock_generation != started.generation {
+            return Err(locked_keys());
+        }
+        Ok(inner)
+    }
+
+    pub(crate) fn with_current_recovery<R>(
+        &self,
+        started: &RecoverySession,
+        f: impl FnOnce(&mut RecoveryMemory) -> R,
+    ) -> Result<R, HaloError> {
+        Ok(f(&mut self.recovery_inner(started)?.recovery))
+    }
+
+    /// Requester operations also have to match the request that was current
+    /// before the network call. Holder operations are independent of it.
+    pub(crate) fn with_current_request<R>(
+        &self,
+        started: &RecoverySession,
+        f: impl FnOnce(&mut RecoveryMemory) -> R,
+    ) -> Result<R, HaloError> {
+        let mut inner = self.recovery_inner(started)?;
+        if inner.recovery.request_id != started.request_id {
+            return Err(HaloError::new(
+                ErrorKind::RecoveryRequestPending,
+                "A newer recovery request was made. Check its status again.",
+                true,
+            ));
+        }
+        Ok(f(&mut inner.recovery))
+    }
+
+    /// Only the first caller still looking at the same pending keys can
+    /// install them. The Keychain handoff becomes available at the same time.
+    pub(crate) fn adopt_keys(
+        &self,
+        started: &RecoverySession,
+        expected: UserPublicKeys,
+        server: UserPublicKeys,
+    ) -> Result<(), HaloError> {
+        {
+            let mut inner = self.recovery_inner(started)?;
+            if inner.recovery.requested_public() != Some(expected) {
+                return Ok(());
+            }
+            if server != expected {
+                inner.recovery.forget_requested();
+                return Err(HaloError::new(
+                    ErrorKind::KeyChanged,
+                    "Your account's keys on the server aren't the ones you asked for. Ask for recovery again.",
+                    false,
+                ));
+            }
+            inner.keys = inner.recovery.adopt_requested()?;
+            started.session.update_flags(|f| f.keys_reset = false);
+        }
         self.keys_ready();
         if let Some(l) = self.shared.listener() {
             l.status_changed(self.shared.account_id());
         }
+        Ok(())
     }
 
     /// An authenticated call; errors mapped for Swift.
@@ -1535,7 +1619,7 @@ impl ServerAccount {
             ));
         }
         let kdf = self.shared.registry()?.kdf();
-        let new = create_user_keys(&passphrase, kdf).map_err(vault_error)?;
+        let new = create_user_keys(&passphrase, kdf).map_err(HaloError::from_vault)?;
         drop(passphrase);
         let public = new.keys.public();
         let pair = KeyPair {
@@ -1584,7 +1668,7 @@ impl ServerAccount {
             &passphrase,
             &public,
         )
-        .map_err(vault_error)?;
+        .map_err(HaloError::from_vault)?;
         let handoff = self.shared.set_keys(keys);
         self.keys_ready();
         Ok(handoff)
@@ -1593,7 +1677,7 @@ impl ServerAccount {
     /// "Use Recovery Key instead". Slow.
     pub fn unlock_key_pair_with_recovery(&self, code: String) -> Result<KeyHandoff, HaloError> {
         let code = Zeroizing::new(code);
-        let recovery = RecoveryKey::parse(&code).map_err(vault_error)?;
+        let recovery = RecoveryKey::parse(&code).map_err(HaloError::from_vault)?;
         drop(code);
         let (pair, public) = self.shared.fetch_key_pair()?;
         let keys = UserKeyPair::unwrap_with_recovery(
@@ -1601,7 +1685,7 @@ impl ServerAccount {
             &recovery,
             &public,
         )
-        .map_err(vault_error)?;
+        .map_err(HaloError::from_vault)?;
         let handoff = self.shared.set_keys(keys);
         self.keys_ready();
         Ok(handoff)
@@ -1619,8 +1703,10 @@ impl ServerAccount {
             &old,
             &public,
         )
-        .map_err(vault_error)?;
-        let wrapped = keys.wrap_with_passphrase(&new, kdf).map_err(vault_error)?;
+        .map_err(HaloError::from_vault)?;
+        let wrapped = keys
+            .wrap_with_passphrase(&new, kdf)
+            .map_err(HaloError::from_vault)?;
         let update = PassphraseUpdate {
             wrapped_by_passphrase: Blob(wrapped),
         };
@@ -1643,7 +1729,7 @@ impl ServerAccount {
         let kdf = self.shared.registry()?.kdf();
         let wrapped = keys
             .wrap_with_passphrase(&passphrase, kdf)
-            .map_err(vault_error)?;
+            .map_err(HaloError::from_vault)?;
         drop(passphrase);
         let update = PassphraseUpdate {
             wrapped_by_passphrase: Blob(wrapped),
@@ -1665,7 +1751,7 @@ impl ServerAccount {
         let recovery = RecoveryKey::generate();
         let wrapped = keys
             .wrap_with_recovery(&recovery, kdf)
-            .map_err(vault_error)?;
+            .map_err(HaloError::from_vault)?;
         let update = RecoveryKeyUpdate {
             wrapped_by_recovery: Blob(wrapped),
         };
@@ -1731,6 +1817,7 @@ impl ServerAccount {
     pub fn lock_key_pair(&self) {
         let (keys, recovery) = {
             let mut inner = lock(&self.shared.inner);
+            inner.lock_generation += 1;
             (inner.keys.take(), std::mem::take(&mut inner.recovery))
         };
         drop(keys);
@@ -2170,6 +2257,7 @@ impl ServerAccount {
 #[derive(Default)]
 pub(crate) struct Accounts {
     map: HashMap<String, Arc<ServerAccount>>,
+    changing: HashSet<String>,
     /// Enrolments `sign_in_to_server` handed out and not yet finished.
     enrolments: Vec<PendingEnrolment>,
 }
@@ -2242,7 +2330,87 @@ impl Accounts {
     }
 }
 
+/// Keep a second sign-in or removal from overtaking session replacement
+/// while the previous device is revoked. No mutex spans the network call.
+struct AccountChange<'a> {
+    registry: &'a VaultRegistry,
+    id: String,
+}
+
+impl Drop for AccountChange<'_> {
+    fn drop(&mut self) {
+        lock(self.registry.server_accounts_slot())
+            .changing
+            .remove(&self.id);
+    }
+}
+
 impl VaultRegistry {
+    fn begin_account_change(&self, id: &str) -> Result<AccountChange<'_>, HaloError> {
+        if !self.accounts()?.changing.insert(id.to_owned()) {
+            return Err(HaloError::in_use(
+                "This server account is being updated. Try again.".into(),
+            ));
+        }
+        Ok(AccountChange {
+            registry: self,
+            id: id.to_owned(),
+        })
+    }
+
+    /// Check both sides of the one-server-per-user mapping before reusing
+    /// a client or its unlocked keys. The file and cache may differ.
+    fn checked_account(
+        self: &Arc<Self>,
+        accounts: &Accounts,
+        record: &AccountRecord,
+    ) -> Result<Arc<ServerAccount>, HaloError> {
+        let url = ServerUrl::parse(&record.url).map_err(|e| HaloError::invalid(&e.to_string()))?;
+        for (id, account) in &accounts.map {
+            if (id == &record.account_id) != (account.shared.url == url) {
+                return Err(HaloError::invalid(
+                    "The server and account don't match the saved account.",
+                ));
+            }
+        }
+        match accounts.get(&record.account_id) {
+            Some(account) => Ok(account),
+            None => ServerAccount::new(self, record.clone(), self.server_timing()),
+        }
+    }
+
+    fn save_sign_in(
+        self: &Arc<Self>,
+        record: AccountRecord,
+    ) -> Result<Arc<ServerAccount>, HaloError> {
+        let mut accounts = self.accounts()?;
+        let mut all = read_accounts(self.root())?;
+        for other in &all {
+            if other.url == record.url && other.account_id != record.account_id {
+                return Err(HaloError::invalid(&format!(
+                    "This server already has an account on this Mac or iPhone ({}). Sign out of it and remove it first.",
+                    other.username
+                )));
+            }
+            if other.account_id == record.account_id && other.url != record.url {
+                return Err(HaloError::invalid(
+                    "This account ID is already used by a different server.",
+                ));
+            }
+        }
+        let account = self.checked_account(&accounts, &record)?;
+        match all.iter_mut().find(|a| a.account_id == record.account_id) {
+            Some(existing) => *existing = record.clone(),
+            None => all.push(record.clone()),
+        }
+        write_accounts(self.root(), &all)?;
+        accounts
+            .map
+            .insert(record.account_id.clone(), account.clone());
+        lock(&account.shared.inner).record = record;
+        Ok(account)
+    }
+
     /// Everything after the server accepted a sign-in: the account record,
     /// the new session, the old session's revocation, the sync driver.
     fn finish_sign_in(
@@ -2260,24 +2428,13 @@ impl VaultRegistry {
             device_id: resp.device_id,
             source: resp.source.into(),
         };
-        let existing = read_accounts(self.root())?;
-        if let Some(other) = existing
-            .iter()
-            .find(|a| a.url == record.url && a.account_id != record.account_id)
-        {
-            // Don't leave a registered device behind.
-            let _ = block_on(api.sign_out(&resp.access));
-            return Err(HaloError::invalid(&format!(
-                "This server already has an account on this Mac or iPhone ({}). Sign out of it and remove it first.",
-                other.username
-            )));
-        }
-        let account = {
-            let mut accounts = self.accounts()?;
-            self.account_from(&mut accounts, record.clone())?
-        };
-        lock(&account.shared.inner).record = record;
-        account.save_record()?;
+        let (_change, account) = self
+            .begin_account_change(&record.account_id)
+            .and_then(|change| self.save_sign_in(record).map(|account| (change, account)))
+            .inspect_err(|_| {
+                // A rejected sign-in already registered a device.
+                let _ = block_on(api.sign_out(&resp.access));
+            })?;
         let session = Arc::new(Session::signed_in(
             api,
             &resp,
@@ -2291,6 +2448,7 @@ impl VaultRegistry {
         // before that, so its own sign-out doesn't lock this account's vaults.
         let (old, driver) = {
             let mut inner = lock(&account.shared.inner);
+            inner.recovery.clear();
             (inner.session.take(), inner.sync.take())
         };
         if let Some(driver) = driver {
@@ -2312,10 +2470,7 @@ impl VaultRegistry {
         accounts: &mut Accounts,
         record: AccountRecord,
     ) -> Result<Arc<ServerAccount>, HaloError> {
-        if let Some(a) = accounts.map.get(&record.account_id) {
-            return Ok(a.clone());
-        }
-        let account = ServerAccount::new(self, record.clone(), self.server_timing())?;
+        let account = self.checked_account(accounts, &record)?;
         accounts.map.insert(record.account_id, account.clone());
         Ok(account)
     }
@@ -2325,8 +2480,8 @@ impl VaultRegistry {
 impl VaultRegistry {
     /// Every server account in `servers.json` (signed in or not).
     pub fn server_accounts(self: Arc<Self>) -> Result<Vec<Arc<ServerAccount>>, HaloError> {
-        let records = read_accounts(self.root())?;
         let mut accounts = self.accounts()?;
+        let records = read_accounts(self.root())?;
         records
             .into_iter()
             .map(|r| self.account_from(&mut accounts, r))
@@ -2337,11 +2492,11 @@ impl VaultRegistry {
         self: Arc<Self>,
         account_id: String,
     ) -> Result<Arc<ServerAccount>, HaloError> {
+        let mut accounts = self.accounts()?;
         let record = read_accounts(self.root())?
             .into_iter()
             .find(|r| r.account_id == account_id)
             .ok_or_else(HaloError::not_found)?;
-        let mut accounts = self.accounts()?;
         self.account_from(&mut accounts, record)
     }
 
@@ -2453,19 +2608,24 @@ impl VaultRegistry {
     /// revoked on the server first (best effort), so no live device is left
     /// behind.
     pub fn remove_server_account(&self, account_id: String) -> Result<(), HaloError> {
+        let _change = self.begin_account_change(&account_id)?;
         if !self.server_entries(&account_id).is_empty() {
             return Err(HaloError::in_use(
                 "Remove this server's vaults from this device first.".into(),
             ));
         }
-        let account = self.accounts()?.map.remove(&account_id);
+        let account = {
+            let mut accounts = self.accounts()?;
+            let mut all = read_accounts(self.root())?;
+            all.retain(|a| a.account_id != account_id);
+            write_accounts(self.root(), &all)?;
+            accounts.map.remove(&account_id)
+        };
         if let Some(account) = account {
             account.shared.revoke_on_server();
             account.shared.stop();
         }
-        let mut all = read_accounts(self.root())?;
-        all.retain(|a| a.account_id != account_id);
-        write_accounts(self.root(), &all)
+        Ok(())
     }
 }
 
@@ -2577,6 +2737,113 @@ mod tests {
             err.to_string(),
             "This account is disabled. Ask your server's admin."
         );
+    }
+
+    #[test]
+    fn another_server_cannot_reuse_a_saved_or_cached_account_id() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        let original = AccountRecord {
+            account_id: h.user.id.to_string(),
+            url: "https://other.example".into(),
+            username: "other".into(),
+            user_id: h.user.id,
+            device_id: Uuid::new_v4(),
+            source: AccountSource::Local,
+        };
+        let sign_in = || {
+            mac.registry
+                .clone()
+                .sign_in_to_server(h.sign_in_form("Mac"))
+        };
+        write_accounts(mac.dir.path(), std::slice::from_ref(&original)).unwrap();
+        assert_eq!(kind(sign_in()), ErrorKind::Invalid);
+        assert_eq!(
+            read_accounts(mac.dir.path()).unwrap(),
+            std::slice::from_ref(&original)
+        );
+
+        let cached = mac
+            .registry
+            .clone()
+            .server_account(original.account_id.clone())
+            .unwrap();
+        fs::remove_file(accounts_path(mac.dir.path())).unwrap();
+        assert_eq!(kind(sign_in()), ErrorKind::Invalid);
+        assert!(read_accounts(mac.dir.path()).unwrap().is_empty());
+        assert_eq!(cached.status(), ServerStatus::SignedOut);
+        assert_eq!(lock(&cached.shared.inner).record, original);
+    }
+
+    #[test]
+    fn concurrent_account_edits_keep_unrelated_records() {
+        let mac = Device::new("Mac");
+        let registry = &mac.registry;
+        let records = (0..8)
+            .map(|i| {
+                let user_id = Uuid::new_v4();
+                AccountRecord {
+                    account_id: user_id.to_string(),
+                    url: format!("https://server{i}.example"),
+                    username: "ada".into(),
+                    user_id,
+                    device_id: Uuid::new_v4(),
+                    source: AccountSource::Local,
+                }
+            })
+            .collect::<Vec<_>>();
+        write_accounts(mac.dir.path(), &records[..4]).unwrap();
+        let barrier = std::sync::Barrier::new(records.len());
+        std::thread::scope(|scope| {
+            for (i, record) in records.iter().enumerate() {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    if i < 4 {
+                        registry
+                            .remove_server_account(record.account_id.clone())
+                            .unwrap();
+                    } else {
+                        registry.save_sign_in(record.clone()).unwrap();
+                    }
+                });
+            }
+        });
+        let mut saved = read_accounts(mac.dir.path()).unwrap();
+        saved.sort_by(|a, b| a.url.cmp(&b.url));
+        assert_eq!(saved, records[4..]);
+        let id = &saved[0].account_id;
+        let _change = registry.begin_account_change(id).unwrap();
+        assert_eq!(
+            kind(registry.remove_server_account(id.clone())),
+            ErrorKind::InUse
+        );
+        assert_eq!(registry.clone().server_accounts().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn failed_registry_writes_preserve_the_cached_account() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        let account = h.sign_in(&mac).account;
+        let before = account.info();
+        fs::create_dir(mac.dir.path().join("servers.json.tmp")).unwrap();
+        assert!(mac
+            .registry
+            .clone()
+            .sign_in_to_server(h.sign_in_form("Mac"))
+            .is_err());
+        assert_eq!(account.info(), before);
+        assert!(mac
+            .registry
+            .remove_server_account(before.account_id.clone())
+            .is_err());
+        let listed = mac
+            .registry
+            .clone()
+            .server_account(before.account_id)
+            .unwrap();
+        assert!(Arc::ptr_eq(&listed, &account));
     }
 
     #[test]
@@ -2896,53 +3163,5 @@ mod tests {
             kind(account.resume(String::new(), None)),
             ErrorKind::SignedOut
         );
-    }
-}
-
-#[cfg(test)]
-mod swift_api_record {
-    /// The Swift API record S4 builds on names every server call.
-    #[test]
-    fn the_record_lists_every_server_call() {
-        let record = include_str!(
-            "../../../docs/superpowers/plans/2026-11-08-halo-ffi-server-swift-api.txt"
-        );
-        for name in [
-            "func attachVault(vaultId: String)",
-            "func changePassphrase(old: String, new: String)",
-            "func changePassword(current: String, new: String, totp: String)",
-            "func createVault(name: String)",
-            "func info()",
-            "func listVaults()",
-            "func resume(refreshToken: String, privateKey: Data?)",
-            "func setListener(listener: ServerAccountListener?)",
-            "func setupKeyPair(passphrase: String)",
-            "func signOut()  -> Bool",
-            "func renameDevice(name: String)",
-            "func lockKeyPair()",
-            "func pendingMoves()  -> [String]",
-            "case error(message: String",
-            "func status()",
-            "func syncNow()",
-            "func unlockKeyPair(passphrase: String)",
-            "func unlockKeyPairWithRecovery(code: String)",
-            "func unlockVault(entryId: String)",
-            "func vaultStatus(entryId: String)",
-            "func convertMovedVault(entryId: String)",
-            "func finishMoveToServer(entryId: String)",
-            "func moveVaultToServer(entryId: String)",
-            "func saveRefreshToken(accountId: String, token: String)",
-            "func signInToServer(request: ServerSignIn)",
-            "func serverAccounts()",
-            "func removeServerAccount(accountId: String)",
-            "func hasIcloudCopy()",
-            "func forgetIcloudCopy()",
-            "func movedTo()",
-            "public func serverInviteInfo(url: String, token: String)",
-            "case server(url: String, accountId: String",
-            "case keyPairExists",
-        ] {
-            assert!(record.contains(name), "missing {name}");
-        }
     }
 }

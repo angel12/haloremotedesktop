@@ -14,7 +14,7 @@ use iced::widget::{
     button, column, container, pick_list, row, scrollable, space, text, text_input,
 };
 use iced::{Element, Fill, Font, Subscription, Task};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::credentials::{self, CredentialsMessage, CredentialsPane};
 use crate::display::DisplaySettings;
@@ -72,7 +72,10 @@ pub struct App {
     registry: Option<Arc<VaultRegistry>>,
     vaults: Vec<Vault>,
     screen: Screen,
+    /// A lock interrupts the one-time display. Resume only after its owner unlocks.
+    pending_codes: HashMap<KeyOwner, Zeroizing<String>>,
     pane: Pane,
+    pane_generation: u64,
     tabs: Vec<Tab>,
     /// The window's size in logical pixels and its scale factor, for sizing a
     /// remote desktop before its tab is laid out.
@@ -202,14 +205,19 @@ impl Vault {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum KeyOwner {
+    Vault(String),
+    Account(String),
+    Backup { vault: String, path: String },
+}
+
 enum Screen {
     Loading,
     /// The root folder couldn't be opened.
     Fatal(String),
     Create(CreateForm),
-    RecoveryKey {
-        code: String,
-    },
+    RecoveryKey(KeyOwner),
     Main,
 }
 
@@ -332,12 +340,14 @@ pub enum Message {
     SignInServer,
     OpenServer(String),
     Server(ServerMessage),
+    /// Asynchronous pane result with the originating instance and account or vault.
+    PaneResult(u64, Option<String>, Box<Message>),
     /// A shared server vault's Members page.
     OpenMembers(String),
     Members(MembersMessage),
     Recovery(RecoveryMessage),
     /// An approved recovery was adopted: a notice, if any.
-    RecoveryAdopted(Result<Option<String>, String>),
+    RecoveryAdopted(String, Result<Option<String>, String>),
     /// Members of a vault (its entry id) whose keys an admin reset, waiting
     /// for a Manager to re-add or remove them.
     PendingRecovers(String, usize),
@@ -459,18 +469,20 @@ pub enum Message {
 }
 
 impl App {
-    pub fn new(root: PathBuf) -> (Self, Task<Message>) {
+    fn initial(root: PathBuf) -> Self {
         let settings = Settings::load(&root);
         let layout = Layout::load(&root);
         let keyring_available = KeyStore::available();
-        let app = Self {
-            root: root.clone(),
+        Self {
+            root,
             settings,
             keyring_available,
             registry: None,
             vaults: Vec::new(),
             screen: Screen::Loading,
+            pending_codes: HashMap::new(),
             pane: Pane::Empty,
+            pane_generation: 0,
             tabs: Vec::new(),
             window: iced::Size::new(1100.0, 720.0),
             scale: 1.0,
@@ -492,7 +504,11 @@ impl App {
             show_inspector: !layout.inspector_hidden,
             layout,
             laid_out: HashSet::new(),
-        };
+        }
+    }
+
+    pub fn new(root: PathBuf) -> (Self, Task<Message>) {
+        let app = Self::initial(root.clone());
         let (keys, events) = (app.keys(), app.events.clone());
         let load = Task::perform(
             blocking(move || open_all(&root, keys, &events)),
@@ -546,8 +562,7 @@ impl App {
             ) => Some(Message::Activity),
             _ => None,
         });
-        let any_unlocked = self.vaults.iter().any(|v| v.state == VaultState::Unlocked);
-        let ticks = (self.settings.auto_lock_minutes > 0 && any_unlocked)
+        let ticks = (self.settings.auto_lock_minutes > 0 && self.any_unlocked())
             .then(|| Subscription::run(ticks).map(|()| Message::Tick));
         let core_events =
             Subscription::run_with(self.events.clone(), Events::stream).map(Message::Core);
@@ -608,6 +623,7 @@ impl App {
             Pane::Recovery(p) => p.event(&event).map(Message::Recovery),
             _ => Task::none(),
         };
+        let pane = pane.map(self.pane_result());
         let mut task = Task::none();
         match event {
             E::Status(account) => {
@@ -680,16 +696,6 @@ impl App {
                     ));
                 }
             }
-            E::RecoveryRequests { account, count } => {
-                if let Some(s) = self.servers.iter_mut().find(|s| s.id() == account) {
-                    s.recovery_requests = count;
-                }
-            }
-            E::RecoveryHolders { account, count } => {
-                if let Some(s) = self.servers.iter_mut().find(|s| s.id() == account) {
-                    s.recovery_holders = count;
-                }
-            }
             E::RecoveryRequest { account, state } => {
                 let message = match state {
                     RecoveryRequestState::Open => None,
@@ -705,7 +711,8 @@ impl App {
                     self.notice = Some(m.into());
                 }
             }
-            E::RecoveryProgress { .. } => {}
+            E::RecoveryRequests { .. } | E::RecoveryHolders { .. } | E::RecoveryProgress { .. } => {
+            }
         }
         Task::batch([pane, task])
     }
@@ -718,10 +725,11 @@ impl App {
         ) else {
             return Task::none();
         };
+        let id = account.to_owned();
         let (server, keys) = (server.account.clone(), self.keys());
         Task::perform(
             blocking(move || recovery::adopt_approved(&registry, &server, keys)),
-            Message::RecoveryAdopted,
+            move |result| Message::RecoveryAdopted(id.clone(), result),
         )
     }
 
@@ -766,6 +774,82 @@ impl App {
             })
             .map(|status| server::status_label(&status))
             .unwrap_or_default()
+    }
+
+    fn any_unlocked(&self) -> bool {
+        self.vaults.iter().any(|v| v.state == VaultState::Unlocked)
+            || self.servers.iter().any(|s| s.info.key_pair_unlocked)
+            || matches!(&self.pane, Pane::Recovery(p) if p.showing_recovery_key())
+    }
+
+    fn keep_vault_code(&mut self, vault: String, key: vault::RecoveryKey) {
+        let owner = match key.backup {
+            Some(path) => KeyOwner::Backup { vault, path },
+            None => KeyOwner::Vault(vault),
+        };
+        self.pending_codes.insert(owner, key.code);
+    }
+
+    fn code_unlocked(&self, owner: &KeyOwner) -> bool {
+        let vault_open = |id: &str| {
+            self.vault(id)
+                .and_then(|v| v.core.as_ref())
+                .is_some_and(|core| core.state() == VaultState::Unlocked)
+        };
+        match owner {
+            KeyOwner::Vault(id) => vault_open(id),
+            KeyOwner::Account(id) => self
+                .servers
+                .iter()
+                .find(|s| s.id() == id)
+                .is_some_and(|s| s.account.info().key_pair_unlocked),
+            KeyOwner::Backup { vault, .. } => {
+                vault_open(vault)
+                    && self
+                        .server_of(vault)
+                        .is_some_and(|s| s.account.info().key_pair_unlocked)
+            }
+        }
+    }
+
+    // A worker may finish after its pane closed and the owner unlocked again.
+    fn available_code(&self) -> Option<&KeyOwner> {
+        self.pending_codes
+            .keys()
+            .find(|owner| self.code_unlocked(owner))
+    }
+
+    fn visible_code(&self) -> Option<&str> {
+        let Screen::RecoveryKey(owner) = &self.screen else {
+            return None;
+        };
+        self.pending_codes
+            .get(owner)
+            .filter(|_| self.code_unlocked(owner))
+            .map(|code| code.as_str())
+    }
+
+    fn resume_code(&mut self, owner: KeyOwner) {
+        let next = if self.pending_codes.contains_key(&owner) && self.code_unlocked(&owner) {
+            Some(owner)
+        } else if let KeyOwner::Account(id) = &owner {
+            // Unlocking the account also opens its server vaults. Each exported
+            // backup has a separate code, even for two files from the same vault.
+            self.pending_codes
+                .keys()
+                .find(|key| {
+                    matches!(key, KeyOwner::Backup { vault, .. }
+                    if self.server_of(vault).is_some_and(|s| s.id() == id))
+                        && self.code_unlocked(key)
+                })
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            self.show(Pane::Empty);
+            self.screen = Screen::RecoveryKey(next);
+        }
     }
 
     fn refresh_servers(&mut self) {
@@ -944,6 +1028,7 @@ impl App {
     /// Shows the Library with this pane. A sheet keeps the detail it covers;
     /// closing it (showing `Empty`) brings that detail back.
     fn show(&mut self, pane: Pane) {
+        self.pane_generation += 1;
         let old = std::mem::replace(&mut self.pane, pane);
         if self.pane.is_sheet() {
             if !old.is_sheet() {
@@ -1096,6 +1181,7 @@ impl App {
             .vault(vault_id)
             .is_none_or(|v| v.state != VaultState::Unlocked);
         if locked && self.pane.vault() == Some(vault_id) && !matches!(self.pane, Pane::Vault(_)) {
+            self.pane_generation += 1;
             self.pane = Pane::Empty;
         }
         self.after_refresh(vault_id);
@@ -1149,8 +1235,103 @@ impl App {
         task
     }
 
+    // A fresh instance matters even when the same vault is reopened.
+    fn pane_result(&self) -> impl Fn(Message) -> Message + use<> {
+        let generation = self.pane_generation;
+        let owner = match &self.pane {
+            Pane::Server(p) => p.account.clone(),
+            Pane::Recovery(p) => Some(p.account.clone()),
+            pane => pane.vault().map(str::to_owned),
+        };
+        move |msg| Message::PaneResult(generation, owner.clone(), Box::new(msg))
+    }
+
+    fn signed_out(&mut self, account: &str, revoked: bool) {
+        self.refresh_servers();
+        self.reload_vaults();
+        let host = self
+            .servers
+            .iter()
+            .find(|s| s.id() == account)
+            .map_or_else(String::new, |s| format!(" of {}", s.info.host));
+        let warning = if revoked {
+            ""
+        } else {
+            " The server couldn't be told. Remove this device in its web admin."
+        };
+        self.notice = Some(format!("Signed out{host}. Its vaults are locked.{warning}"));
+    }
+
+    /// An obsolete sheet cannot receive results, but a completed write still
+    /// belongs to the library. Never navigate or display a secret here.
+    fn reconcile_closed_pane(&mut self, owner: Option<String>, message: Message) {
+        match message {
+            Message::Server(ServerMessage::SignedOut { account, revoked }) => {
+                self.signed_out(&account, revoked);
+            }
+            Message::Server(ServerMessage::SignedIn(Ok(server::SignInStep::SignedIn(
+                account,
+                _,
+            )))) => {
+                let server = Server::listen(account, &self.events);
+                self.servers.retain(|s| s.id() != server.id());
+                self.servers.push(server);
+                self.reload_vaults();
+            }
+            Message::Server(
+                ServerMessage::KeyPairSetUp(Ok((code, _)))
+                | ServerMessage::RecoveryKeyMade(Ok(code)),
+            ) => {
+                if let Some(id) = owner {
+                    self.pending_codes
+                        .insert(KeyOwner::Account(id), Zeroizing::new(code));
+                }
+                self.refresh_servers();
+                self.reload_vaults();
+            }
+            Message::Recovery(RecoveryMessage::Asked(recovery::Asked::Code(code))) => {
+                if let Some(id) = owner {
+                    self.pending_codes
+                        .insert(KeyOwner::Account(id), Zeroizing::new(code.into_string()));
+                }
+            }
+            Message::Server(
+                ServerMessage::VaultAdded(Ok(_)) | ServerMessage::KeyPairDone(Ok(_)),
+            )
+            | Message::Recovery(RecoveryMessage::RequestRead(Ok(_))) => {
+                self.refresh_servers();
+                self.reload_vaults();
+            }
+            Message::Members(MembersMessage::Changed(change, Ok(()))) => {
+                if let Some(id) = owner {
+                    if matches!(change, members::Change::TrustKey) {
+                        if let Some(v) = self.vault_mut(&id) {
+                            v.recovery_key = None;
+                        }
+                    }
+                    self.refresh_keeping_pane(&id);
+                }
+            }
+            Message::VaultPane(VaultMessage::Finished(Ok(result))) => {
+                if let Some(id) = owner {
+                    if let vault::Finish::RecoveryKey(code) = result {
+                        self.keep_vault_code(id.clone(), code);
+                    }
+                    self.refresh_keeping_pane(&id);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::PaneResult(generation, owner, message) => {
+                if generation == self.pane_generation {
+                    return self.handle(*message);
+                }
+                self.reconcile_closed_pane(owner, *message);
+            }
             Message::Appearance(mode) => {
                 if mode != iced::theme::Mode::None {
                     self.mode = mode;
@@ -1182,7 +1363,7 @@ impl App {
                     };
                     self.vaults.push(vault);
                 }
-                self.screen = if self.vaults.is_empty() {
+                self.screen = if self.vaults.is_empty() && self.servers.is_empty() {
                     Screen::Create(CreateForm::new("Halo", false))
                 } else {
                     Screen::Main
@@ -1259,20 +1440,41 @@ impl App {
                         if let Some(e) = &created.key_error {
                             self.notice = Some(key_not_saved(e));
                         }
+                        let id = created.entry.id.clone();
+                        created
+                            .core
+                            .set_listener(Some(self.events.core_listener(id.clone())));
                         self.vaults
                             .push(Vault::new(created.entry, Some(created.core), None));
-                        self.show(Pane::Empty);
-                        self.screen = Screen::RecoveryKey { code: created.code };
+                        let owner = KeyOwner::Vault(id);
+                        self.pending_codes
+                            .insert(owner.clone(), Zeroizing::new(created.code));
+                        self.resume_code(owner);
                     }
                     Err(e) => self.notice = Some(e),
                 }
             }
             Message::CopyRecoveryKey => {
-                if let Screen::RecoveryKey { code } = &self.screen {
-                    return iced::clipboard::write(code.clone());
+                if let Some(code) = self.visible_code() {
+                    return iced::clipboard::write(code.to_owned());
                 }
             }
-            Message::RecoveryKeySaved => self.screen = Screen::Main,
+            Message::RecoveryKeySaved => {
+                if let (Screen::RecoveryKey(owner), Some(_)) = (&self.screen, self.visible_code()) {
+                    let account = match owner {
+                        KeyOwner::Account(id) => Some(id.clone()),
+                        KeyOwner::Backup { vault, .. } => {
+                            self.server_of(vault).map(|s| s.id().to_owned())
+                        }
+                        KeyOwner::Vault(_) => None,
+                    };
+                    self.pending_codes.remove(owner);
+                    self.screen = Screen::Main;
+                    if let Some(id) = account {
+                        self.resume_code(KeyOwner::Account(id));
+                    }
+                }
+            }
 
             Message::VaultClicked(id) => {
                 let Some(vault) = self.vault_mut(&id) else {
@@ -1299,20 +1501,10 @@ impl App {
                 self.refresh(&vault);
             }
             Message::SelectNode { vault, id } => {
-                let row = self
-                    .vault(&vault)
-                    .and_then(|v| v.rows.values().flatten().find(|r| r.id == id))
-                    .cloned();
-                let core = self.vault(&vault).and_then(|v| v.unlocked_core().cloned());
-                if let (Some(row), Some(core)) = (row, core) {
-                    let endpoints = endpoint_info(&core, &row);
-                    self.behind = None;
-                    self.show(Pane::Node {
-                        vault,
-                        row,
-                        endpoints,
-                    });
-                }
+                // Search and Favorites include children of collapsed folders,
+                // which aren't in the visible row cache.
+                self.behind = None;
+                self.select_node(vault, id);
             }
             Message::EditNode { vault, id } => {
                 self.show_inspector = true;
@@ -1337,6 +1529,11 @@ impl App {
                     }
                 }
                 MenuCommand::Settings => return self.update(Message::OpenSettings),
+                MenuCommand::UnsavedKey => {
+                    if let Some(owner) = self.available_code().cloned() {
+                        self.resume_code(owner);
+                    }
+                }
                 MenuCommand::Lock => return self.update(Message::LockAll),
                 MenuCommand::Inspector => return self.update(Message::ToggleInspector),
             },
@@ -1398,9 +1595,8 @@ impl App {
                 let Some(pane) = &mut self.inspector else {
                     return Task::none();
                 };
-                let (task, outcome) = pane.update(message);
-                let (vault, node) = (pane.vault.clone(), pane.node.clone());
-                match outcome {
+                let vault = pane.vault.clone();
+                match pane.update(message) {
                     inspector::Outcome::Stay => {}
                     inspector::Outcome::Changed => self.refresh(&vault),
                     inspector::Outcome::ChooseGuest { host, endpoint } => {
@@ -1410,16 +1606,7 @@ impl App {
                             endpoint,
                         });
                     }
-                    inspector::Outcome::Close => {
-                        if self
-                            .selected()
-                            .is_none_or(|(v, r)| v != vault || r.id != node)
-                        {
-                            self.select_node(vault, node);
-                        }
-                    }
                 }
-                return task.map(Message::Inspector);
             }
             Message::Credentials(message) => {
                 let Pane::Credentials(pane) = &mut self.pane else {
@@ -1438,22 +1625,19 @@ impl App {
                 let Pane::Trash(pane) = &mut self.pane else {
                     return Task::none();
                 };
-                let (task, outcome) = pane.update(message);
                 let vault = pane.vault.clone();
-                match outcome {
+                match pane.update(message) {
                     library::Outcome::Changed => self.refresh_keeping_pane(&vault),
                     library::Outcome::Close => self.show(Pane::Empty),
                     library::Outcome::Stay | library::Outcome::Moved { .. } => {}
                 }
-                return task.map(Message::TrashPane);
             }
             Message::Move(message) => {
                 let Pane::Move(pane) = &mut self.pane else {
                     return Task::none();
                 };
-                let (task, outcome) = pane.update(message);
                 let from = pane.vault.clone();
-                match outcome {
+                match pane.update(message) {
                     library::Outcome::Moved { vault, selected } => {
                         self.refresh(&from);
                         self.refresh(&vault);
@@ -1479,7 +1663,6 @@ impl App {
                     library::Outcome::Close => self.show(Pane::Empty),
                     library::Outcome::Changed | library::Outcome::Stay => {}
                 }
-                return task.map(Message::Move);
             }
             Message::VaultPane(message) => {
                 let Pane::Vault(pane) = &mut self.pane else {
@@ -1512,14 +1695,16 @@ impl App {
                     }
                     vault::Outcome::Removed => {
                         self.vaults.retain(|v| v.entry.id != vault);
+                        self.pending_codes.retain(|owner, _| !matches!(owner,
+                            KeyOwner::Vault(id) | KeyOwner::Backup { vault: id, .. } if id == &vault));
                         self.show(Pane::Empty);
-                        if self.vaults.is_empty() {
+                        if self.vaults.is_empty() && self.servers.is_empty() {
                             self.screen = Screen::Create(CreateForm::new("Halo", false));
                         }
                     }
                     vault::Outcome::Close => self.show(Pane::Empty),
                 }
-                return task.map(Message::VaultPane);
+                return task.map(Message::VaultPane).map(self.pane_result());
             }
             Message::AutoLock(minutes) => {
                 let before = self.settings;
@@ -1534,8 +1719,7 @@ impl App {
             Message::Tick => {
                 let minutes = self.settings.auto_lock_minutes;
                 let idle = self.last_activity.elapsed().as_secs();
-                let any_unlocked = self.vaults.iter().any(|v| v.state == VaultState::Unlocked);
-                if minutes > 0 && any_unlocked && idle >= u64::from(minutes) * 60 {
+                if minutes > 0 && self.any_unlocked() && idle >= u64::from(minutes) * 60 {
                     self.notice = Some(format!(
                         "Locked after {minutes} minute{} without use.",
                         if minutes == 1 { "" } else { "s" }
@@ -1590,6 +1774,39 @@ impl App {
                 });
             }
             Message::LockAll => {
+                let account_code = match &mut self.pane {
+                    Pane::Server(pane) => pane.take_recovery_key(),
+                    Pane::Recovery(pane) => pane
+                        .take_recovery_key()
+                        .map(|code| (pane.account.clone(), code)),
+                    Pane::Vault(pane) => {
+                        if let Some(key) = pane.take_recovery_key() {
+                            let id = pane.vault.clone();
+                            self.keep_vault_code(id, key);
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some((id, code)) = account_code {
+                    self.pending_codes
+                        .insert(KeyOwner::Account(id), Zeroizing::new(code));
+                }
+                if matches!(self.screen, Screen::RecoveryKey(_)) {
+                    self.screen = Screen::Main;
+                }
+                if !self.pending_codes.is_empty() {
+                    self.notice = Some(
+                        "Halo is locked. Unlock the vault or open its server in Settings to see your unsaved Recovery Key again.".into(),
+                    );
+                }
+                for server in &mut self.servers {
+                    server.account.lock_key_pair();
+                    server.refresh();
+                }
+                self.search.clear();
+                self.hits.clear();
+                self.behind = None;
                 // Open sessions keep running on their own connections, as on the Mac.
                 for vault in &mut self.vaults {
                     if let Some(core) = &vault.core {
@@ -1611,9 +1828,12 @@ impl App {
                 }
                 if !on {
                     // Forget every key already saved, not just future ones.
-                    let ids: Vec<String> = self.vaults.iter().map(|v| v.entry.id.clone()).collect();
+                    let vaults: Vec<_> = self.vaults.iter().map(|v| v.entry.id.clone()).collect();
+                    let accounts: Vec<_> = self.servers.iter().map(|s| s.id().to_owned()).collect();
                     return Task::perform(
-                        blocking(move || ids.iter().try_for_each(|id| KeyStore::delete(id))),
+                        blocking(move || {
+                            crate::keys::forget_keys(vaults, accounts, KeyStore::delete_item)
+                        }),
                         Message::KeysForgotten,
                     );
                 }
@@ -1708,7 +1928,11 @@ impl App {
                             self.refresh(&id);
                         }
                         self.refresh_servers();
-                        let _ = vault;
+                        let owner = match self.server_of(&vault) {
+                            Some(server) => KeyOwner::Account(server.id().to_owned()),
+                            None => KeyOwner::Vault(vault),
+                        };
+                        self.resume_code(owner);
                     }
                     Err(e) => self.notice = Some(e),
                 }
@@ -1730,7 +1954,7 @@ impl App {
                     v.recovery_key.clone(),
                 );
                 self.show(Pane::Members(pane));
-                return task.map(Message::Members);
+                return task.map(Message::Members).map(self.pane_result());
             }
             Message::Members(message) => {
                 let Pane::Members(pane) = &mut self.pane else {
@@ -1760,13 +1984,17 @@ impl App {
                         self.refresh_keeping_pane(&vault);
                     }
                 }
-                return task.map(Message::Members);
+                return task.map(Message::Members).map(self.pane_result());
             }
             Message::Recovery(message) => {
                 let Pane::Recovery(pane) = &mut self.pane else {
                     return Task::none();
                 };
+                let previous = pane.section();
                 let (task, outcome) = pane.update(message);
+                if pane.section() != previous {
+                    self.pane_generation += 1;
+                }
                 match outcome {
                     recovery::Outcome::Stay => {}
                     recovery::Outcome::Close => self.show(Pane::Settings),
@@ -1775,7 +2003,7 @@ impl App {
                         self.reload_vaults();
                     }
                 }
-                return task.map(Message::Recovery);
+                return task.map(Message::Recovery).map(self.pane_result());
             }
             Message::Ignore => {}
             Message::PendingRecovers(vault, count) => {
@@ -1791,7 +2019,7 @@ impl App {
                     }
                 }
             }
-            Message::RecoveryAdopted(result) => {
+            Message::RecoveryAdopted(account, result) => {
                 match result {
                     Ok(notice) => {
                         if notice.is_some() {
@@ -1802,6 +2030,9 @@ impl App {
                 }
                 self.refresh_servers();
                 self.reload_vaults();
+                if matches!(self.screen, Screen::Main) && !self.pane.is_sheet() {
+                    self.resume_code(KeyOwner::Account(account));
+                }
             }
             Message::SignInServer => {
                 if let Some(registry) = self.registry.clone() {
@@ -1819,11 +2050,15 @@ impl App {
                 let (pane, task) =
                     ServerPane::open(registry, self.events.clone(), self.keys(), server);
                 self.show(Pane::Server(pane));
-                return task.map(Message::Server);
+                return task.map(Message::Server).map(self.pane_result());
             }
             Message::Server(message) => {
                 let Pane::Server(pane) = &mut self.pane else {
                     return Task::none();
+                };
+                let unlocked = match &message {
+                    ServerMessage::KeyPairDone(Ok(_)) => pane.account.clone(),
+                    _ => None,
                 };
                 let (task, outcome) = pane.update(message);
                 match outcome {
@@ -1836,19 +2071,17 @@ impl App {
                     server::Outcome::VaultsChanged => {
                         self.reload_vaults();
                         self.refresh_servers();
+                        if let Some(id) = unlocked {
+                            self.resume_code(KeyOwner::Account(id));
+                        }
                     }
-                    server::Outcome::SignedOut(account) => {
-                        self.refresh_servers();
-                        self.reload_vaults();
-                        let host = self
-                            .servers
-                            .iter()
-                            .find(|s| s.id() == account)
-                            .map_or_else(String::new, |s| format!(" of {}", s.info.host));
-                        self.notice = Some(format!("Signed out{host}. Its vaults are locked."));
+                    server::Outcome::SignedOut { account, revoked } => {
+                        self.signed_out(&account, revoked);
+                        self.show(Pane::Settings);
                     }
                     server::Outcome::Removed(id) => {
                         self.servers.retain(|s| s.id() != id);
+                        self.pending_codes.remove(&KeyOwner::Account(id));
                         self.show(Pane::Settings);
                     }
                     server::Outcome::Close => self.show(Pane::Settings),
@@ -1857,7 +2090,7 @@ impl App {
                             self.registry.clone(),
                             self.servers.iter().find(|s| s.id() == account),
                         ) else {
-                            return task.map(Message::Server);
+                            return task.map(Message::Server).map(self.pane_result());
                         };
                         let (pane, open) = RecoveryPane::open(
                             registry,
@@ -1865,14 +2098,15 @@ impl App {
                             self.keys(),
                             section,
                         );
+                        let previous = task.map(Message::Server).map(self.pane_result());
                         self.show(Pane::Recovery(pane));
                         return Task::batch([
-                            task.map(Message::Server),
-                            open.map(Message::Recovery),
+                            previous,
+                            open.map(Message::Recovery).map(self.pane_result()),
                         ]);
                     }
                 }
-                return task.map(Message::Server);
+                return task.map(Message::Server).map(self.pane_result());
             }
 
             Message::FormName(s) => match &mut self.pane {
@@ -2129,7 +2363,9 @@ impl App {
                 .align_x(iced::Center),
             ),
             Screen::Create(form) => self.create_view(form),
-            Screen::RecoveryKey { code } => recovery_view(code),
+            Screen::RecoveryKey(owner) => self
+                .visible_code()
+                .map_or_else(|| self.main_window(), |code| recovery_view(owner, code)),
             Screen::Main if self.full_screen && self.active.is_some() => {
                 column![self.toolbar(), ui::hr(), self.detail()].into()
             }
@@ -2205,7 +2441,10 @@ impl App {
             entries.push(entry("Credentials", MenuCommand::Credentials));
         }
         entries.push(entry("Settings", MenuCommand::Settings));
-        if self.vaults.iter().any(|v| v.state == VaultState::Unlocked) {
+        if self.available_code().is_some() {
+            entries.push(entry("Show Unsaved Recovery Key", MenuCommand::UnsavedKey));
+        }
+        if self.any_unlocked() {
             entries.push(entry("Lock", MenuCommand::Lock));
         }
         entries.push(entry(
@@ -2319,7 +2558,6 @@ impl App {
                     .spacing(6)
                     .align_y(iced::Center),
                 )
-                .padding([3, 4])
                 .padding(iced::Padding::from([3, 4]).left(10))
                 .style(ui::tab(selected))
                 .on_press(Message::SelectTab(Some(tab.id))),
@@ -2390,6 +2628,11 @@ impl App {
                 Icon::Monitor,
                 "Select a computer",
                 Some("Choose a computer in the sidebar to see its connections."),
+            ),
+            _ if self.vaults.is_empty() && !self.servers.is_empty() => ui::unavailable(
+                Icon::Server,
+                "No vaults on this device",
+                Some("Open a server in Settings to add a vault."),
             ),
             _ => ui::unavailable(
                 Icon::Lock,
@@ -3005,9 +3248,9 @@ impl App {
         let keys_note = if !self.keyring_available {
             "The system keyring isn't available, so Halo asks for your passphrase each time."
         } else {
-            "Keeps each vault's key in the system keyring, so vaults unlock by themselves \
-             when Halo starts. Anyone using your account could then open your vaults. When \
-             this is off, Halo asks for your passphrase each time and keeps no keys."
+            "Keeps vault and server account keys in the system keyring, so vaults unlock \
+             when Halo starts. Anyone using your device account could then open your vaults. \
+             Turning this off removes those keys and keeps servers signed in."
         };
         let keys = ui::section(
             Some("Vault Keys"),
@@ -3094,16 +3337,28 @@ pub(crate) fn protocol_icon(p: ProtocolTag) -> Icon {
     }
 }
 
-fn recovery_view(code: &str) -> Element<'_, Message> {
+fn recovery_view<'a>(owner: &KeyOwner, code: &'a str) -> Element<'a, Message> {
+    let (title, note) = match owner {
+        KeyOwner::Vault(_) => (
+            "Your Vault Recovery Key",
+            "Use this key if you forget the vault passphrase.".to_owned(),
+        ),
+        KeyOwner::Account(_) => (
+            "Your Account Recovery Key",
+            "Use this key if you forget your Halo account passphrase.".to_owned(),
+        ),
+        KeyOwner::Backup { path, .. } => (
+            "Backup Recovery Key",
+            format!("This key unlocks only the backup at {path}."),
+        ),
+    };
     ui::screen(
         column![
             ui::tinted_icon(Icon::KeyRound, 48.0),
-            ui::large_title("Your Recovery Key"),
-            ui::body(
-                "If you forget your passphrase, this key is the only way back into your \
-                 vault. Halo doesn't keep a copy: write it down or save it in a password \
-                 manager now. It won't be shown again."
-            )
+            ui::large_title(title),
+            ui::body(format!(
+                "{note} Save it now. Halo won't show it again after you confirm."
+            ))
             .align_x(iced::Center),
             container(text(code).font(Font::MONOSPACE).size(17))
                 .padding([12, 16])
@@ -3481,7 +3736,7 @@ fn create_vault(
     registry: &VaultRegistry,
     keys: KeyStore,
     name: String,
-    mut passphrase: String,
+    passphrase: String,
 ) -> Result<Created, String> {
     let entry = registry.create_local(name).map_err(|e| e.to_string())?;
     let core = match registry.core(entry.id.clone()) {
@@ -3491,9 +3746,7 @@ fn create_vault(
             return Err(e.to_string());
         }
     };
-    let result = core.create_vault(passphrase.clone());
-    passphrase.zeroize();
-    match result {
+    match core.create_vault(passphrase) {
         Ok(mut info) => {
             // The encrypted name, so a backup or another device gets it too.
             let _ = core.set_vault_name(entry.name.clone());
@@ -3521,16 +3774,15 @@ fn unlock(
     core: &HaloCore,
     keys: KeyStore,
     vault_id: &str,
-    mut secret: String,
+    secret: String,
     recovery: bool,
 ) -> Result<Option<String>, String> {
-    let result = if recovery {
-        core.unlock_with_recovery(secret.clone())
+    let mut handoff = if recovery {
+        core.unlock_with_recovery(secret)
     } else {
-        core.unlock_with_passphrase(secret.clone())
-    };
-    secret.zeroize();
-    let mut handoff = result.map_err(|e| e.to_string())?;
+        core.unlock_with_passphrase(secret)
+    }
+    .map_err(|e| e.to_string())?;
     let _ = core.snapshot_if_due();
     let saved = keys.save(vault_id, &handoff.bytes);
     handoff.zeroize();
@@ -3544,6 +3796,7 @@ enum MenuCommand {
     Session(tabs::ToolbarAction),
     Credentials,
     Settings,
+    UnsavedKey,
     Lock,
     Inspector,
 }
@@ -3566,6 +3819,399 @@ mod tests {
     use super::*;
 
     const PASSPHRASE: &str = "correct horse battery staple 42";
+
+    fn idle_tick(app: &mut App) {
+        app.settings.auto_lock_minutes = 1;
+        app.last_activity = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        let _ = app.handle(Message::Tick);
+    }
+
+    #[test]
+    fn collapsed_hosts_can_be_selected_and_restored_after_guest_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::initial(dir.path().to_owned());
+        let loaded = open_all(dir.path(), KeyStore::Off, &app.events).unwrap();
+        let created = create_vault(
+            &loaded.registry,
+            KeyStore::Off,
+            "Home".into(),
+            PASSPHRASE.into(),
+        )
+        .unwrap();
+        let vault = created.entry.id.clone();
+        let core = &created.core;
+        let folder = core
+            .create_folder(None, "Lab".into(), Position::End)
+            .unwrap();
+        let host = core
+            .create_host(
+                Some(folder.clone()),
+                "cluster".into(),
+                "10.0.0.2".into(),
+                vec![ProtocolTag::Proxmox],
+                Position::End,
+            )
+            .unwrap();
+        let endpoint = core.node(host.clone()).unwrap().endpoints[0].id.clone();
+        core.set_favorite(vec![host.clone()], true).unwrap();
+        let _ = app.handle(Message::Loaded(Ok(loaded)));
+        let _ = app.handle(Message::Created(Ok(created)));
+        let _ = app.handle(Message::RecoveryKeySaved);
+        let v = app.vault(&vault).unwrap();
+        assert!(!v.rows.contains_key(&Some(folder)));
+        let favorite = v.favorites[0].id.clone();
+        let _ = app.handle(Message::SelectNode {
+            vault: vault.clone(),
+            id: favorite,
+        });
+        assert_eq!(app.selected().unwrap().1.id, host);
+        let _ = app.handle(Message::SelectNode {
+            vault: vault.clone(),
+            id: "missing".into(),
+        });
+        assert!(app.selected().is_none());
+        let _ = app.handle(Message::Search("cluster".into()));
+        let id = app.hits[0].1.row.id.clone();
+        let _ = app.handle(Message::SelectNode {
+            vault: vault.clone(),
+            id,
+        });
+        assert_eq!(app.selected().unwrap().1.id, host);
+        let _ = app.handle(Message::ChooseGuest {
+            vault,
+            host: host.clone(),
+            endpoint,
+        });
+        assert!(matches!(app.pane, Pane::Guests(_)));
+        let _ = app.handle(Message::Guests(GuestMessage::Cancel));
+        assert!(matches!(app.pane, Pane::Node { .. }));
+        assert_eq!(app.selected().unwrap().1.id, host);
+    }
+
+    #[test]
+    fn sign_out_returns_to_settings_and_keeps_revocation_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::initial(dir.path().to_owned());
+        app.registry =
+            Some(VaultRegistry::open(dir.path().to_string_lossy().into_owned()).unwrap());
+        let _ = app.handle(Message::SignInServer);
+        let _ = app.handle(Message::Server(ServerMessage::SignOut));
+        let result = app.pane_result();
+        let done = || {
+            result(Message::Server(ServerMessage::SignedOut {
+                account: "account".into(),
+                revoked: false,
+            }))
+        };
+        let _ = app.handle(done());
+        assert!(matches!(app.pane, Pane::Settings));
+        assert!(app
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("Remove this device"));
+        let _ = app.handle(Message::SignInServer);
+        app.notice = None;
+        let _ = app.handle(done());
+        assert!(matches!(app.pane, Pane::Server(_)));
+        assert!(app
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("Remove this device"));
+    }
+
+    #[test]
+    fn a_late_completion_cannot_navigate_a_reopened_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::initial(dir.path().to_owned());
+        let registry = VaultRegistry::open(dir.path().to_string_lossy().into_owned()).unwrap();
+        let id = registry.create_local("Home".into()).unwrap().id;
+        app.registry = Some(registry);
+        app.reload_vaults();
+        let _ = app.handle(Message::OpenVault(id.clone()));
+        let old = app.pane_result();
+        let _ = app.handle(Message::LockAll);
+        let _ = app.handle(Message::OpenVault(id.clone()));
+        let current = app.pane_result();
+        let finished = |result| Message::VaultPane(VaultMessage::Finished(Ok(result)));
+        let _ = app.handle(old(vault_code("unsaved", None)));
+        assert_eq!(
+            app.pending_codes
+                .get(&KeyOwner::Vault(id.clone()))
+                .unwrap()
+                .as_str(),
+            "unsaved"
+        );
+        let _ = app.handle(old(finished(vault::Finish::Restored)));
+        assert!(matches!(app.pane, Pane::Vault(_)));
+        let _ = app.handle(current(finished(vault::Finish::Restored)));
+        assert!(matches!(&app.pane, Pane::Unlock { vault, .. } if vault == &id));
+    }
+
+    #[test]
+    fn lock_hides_the_code_until_unlock_and_discards_search_and_covered_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::initial(dir.path().to_owned());
+        let loaded = open_all(dir.path(), KeyStore::Off, &app.events).unwrap();
+        let created = create_vault(
+            &loaded.registry,
+            KeyStore::Off,
+            "Home".into(),
+            PASSPHRASE.into(),
+        )
+        .unwrap();
+        let id = created.entry.id.clone();
+        let code = created.code.clone();
+        let core = created.core.clone();
+        let _ = app.handle(Message::Loaded(Ok(loaded)));
+        let _ = app.handle(Message::Created(Ok(created)));
+        assert_eq!(app.visible_code(), Some(code.as_str()));
+        idle_tick(&mut app);
+        assert_eq!(core.state(), VaultState::Locked);
+        assert!(app.visible_code().is_none());
+        assert_eq!(app.handle(Message::CopyRecoveryKey).units(), 0);
+        let _ = app.handle(Message::RecoveryKeySaved);
+        let _ = app.handle(Message::Unlocked {
+            vault: id.clone(),
+            result: Err("wrong".into()),
+        });
+        assert!(app.visible_code().is_none());
+        let result = unlock(&core, KeyStore::Off, &id, PASSPHRASE.into(), false);
+        let _ = app.handle(Message::Unlocked {
+            vault: id.clone(),
+            result,
+        });
+        assert_eq!(app.visible_code(), Some(code.as_str()));
+        let _ = app.handle(Message::RecoveryKeySaved);
+        assert!(app.pending_codes.is_empty());
+
+        core.create_host(
+            None,
+            "private".into(),
+            "10.0.0.2".into(),
+            vec![ProtocolTag::Ssh],
+            Position::End,
+        )
+        .unwrap();
+        let _ = app.handle(Message::Search("private".into()));
+        assert!(!app.hits.is_empty());
+        app.show(Pane::Trash(TrashPane::open(id, core)));
+        app.show(Pane::Settings);
+        assert!(matches!(app.behind, Some(Pane::Trash(_))));
+        let _ = app.handle(Message::LockAll);
+        assert!(app.search.is_empty() && app.hits.is_empty());
+        assert!(matches!(app.pane, Pane::Empty) && app.behind.is_none());
+    }
+
+    #[test]
+    fn locking_a_vault_pane_keeps_the_regenerated_key_until_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::initial(dir.path().to_owned());
+        let loaded = open_all(dir.path(), KeyStore::Off, &app.events).unwrap();
+        let created = create_vault(
+            &loaded.registry,
+            KeyStore::Off,
+            "Home".into(),
+            PASSPHRASE.into(),
+        )
+        .unwrap();
+        let id = created.entry.id.clone();
+        let core = created.core.clone();
+        let _ = app.handle(Message::Loaded(Ok(loaded)));
+        let _ = app.handle(Message::Created(Ok(created)));
+        let _ = app.handle(Message::RecoveryKeySaved);
+        let _ = app.handle(Message::OpenVault(id.clone()));
+        let late = app.pane_result();
+        let code = core.regenerate_recovery_key(PASSPHRASE.into()).unwrap();
+        let _ = app.handle(vault_code(&code, None));
+        idle_tick(&mut app);
+        assert!(app.visible_code().is_none());
+        assert_eq!(
+            app.handle(Message::VaultPane(VaultMessage::Copy)).units(),
+            0
+        );
+        let result = unlock(&core, KeyStore::Off, &id, PASSPHRASE.into(), false);
+        let _ = app.handle(Message::Unlocked { vault: id, result });
+        assert_eq!(app.visible_code(), Some(code.as_str()));
+        let _ = app.handle(Message::RecoveryKeySaved);
+        assert!(app.pending_codes.is_empty());
+
+        let _ = app.handle(late(vault_code("late", None)));
+        assert!(matches!(app.screen, Screen::Main));
+        let entry = app
+            .menu_entries()
+            .into_iter()
+            .find(|e| e.command == MenuCommand::UnsavedKey)
+            .unwrap();
+        let _ = app.handle(Message::TopMenu(entry));
+        assert_eq!(app.visible_code(), Some("late"));
+    }
+
+    fn vault_code(code: &str, backup: Option<&str>) -> Message {
+        Message::VaultPane(VaultMessage::Finished(Ok(vault::Finish::RecoveryKey(
+            vault::RecoveryKey {
+                code: Zeroizing::new(code.into()),
+                backup: backup.map(str::to_owned),
+            },
+        ))))
+    }
+
+    async fn app_with_account(
+        dir: &tempfile::TempDir,
+        server: &halo_server_testserver::TestHaloServer,
+    ) -> (App, String) {
+        use halo_server_testserver::{next_code, PASSWORD, USERNAME};
+        let mut app = App::initial(dir.path().to_owned());
+        app.keyring_available = false;
+        let registry = VaultRegistry::open(dir.path().to_string_lossy().into_owned()).unwrap();
+        app.registry = Some(registry.clone());
+        app.busy = false;
+        app.screen = Screen::Main;
+        let request = halo_ffi::ServerSignIn {
+            url: server.url(),
+            username: USERNAME.into(),
+            password: PASSWORD.into(),
+            totp: next_code(&server.state).await,
+            device_name: "test".into(),
+            platform: "Linux".into(),
+        };
+        let r = registry.clone();
+        let signed_in = blocking(move || server::sign_in(r, request, false)).await;
+        let _ = app.handle(Message::SignInServer);
+        let _ = app.handle(Message::Server(ServerMessage::SignedIn(signed_in)));
+        let account = app.servers[0].account.clone();
+        let a = account.clone();
+        let setup = blocking(move || server::set_up_key_pair(&a, KeyStore::Off, PASSPHRASE.into()))
+            .await
+            .unwrap();
+        let code = setup.0.clone();
+        let result = app.pane_result();
+        let _ = app.handle(result(Message::Server(ServerMessage::KeyPairSetUp(Ok(
+            setup,
+        )))));
+        (app, code)
+    }
+
+    async fn unlock_account(app: &mut App) {
+        let registry = app.registry.clone().unwrap();
+        let account = app.servers[0].account.clone();
+        let _ = app.handle(Message::OpenServer(account.info().account_id));
+        let result = blocking(move || {
+            server::unlock_key_pair(&registry, &account, KeyStore::Off, PASSPHRASE.into(), false)
+        })
+        .await;
+        let _ = app.handle(Message::Server(ServerMessage::KeyPairDone(result)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn account_without_vaults_can_lock_and_resume_its_recovery_key() {
+        let server = halo_server_testserver::TestHaloServer::start(0)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, code) = app_with_account(&dir, &server).await;
+        let account = app.servers[0].account.clone();
+        assert!(app.vaults.is_empty());
+        assert!(app
+            .menu_entries()
+            .iter()
+            .any(|e| e.command == MenuCommand::Lock));
+        idle_tick(&mut app);
+        assert!(!account.info().key_pair_unlocked);
+        assert!(!app.any_unlocked());
+        assert!(!app
+            .menu_entries()
+            .iter()
+            .any(|e| e.command == MenuCommand::Lock));
+        assert!(matches!(app.pane, Pane::Empty));
+        assert!(app.visible_code().is_none());
+        unlock_account(&mut app).await;
+        assert_eq!(app.visible_code(), Some(code.as_str()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lock_keeps_a_lost_account_key_shown_or_still_in_flight() {
+        let server = halo_server_testserver::TestHaloServer::start(0)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = app_with_account(&dir, &server).await;
+        for (late, code) in [(false, "shown"), (true, "in flight")] {
+            app.servers[0].account.lock_key_pair();
+            app.refresh_servers();
+            assert!(!app.any_unlocked());
+            let (pane, _) = RecoveryPane::open(
+                app.registry.clone().unwrap(),
+                app.servers[0].account.clone(),
+                KeyStore::Off,
+                recovery::Section::LostKeys,
+            );
+            app.show(Pane::Recovery(pane));
+            let finish = app.pane_result();
+            let asked = finish(Message::Recovery(RecoveryMessage::Asked(
+                recovery::Asked::Code(recovery::Secret::for_test(code)),
+            )));
+            if late {
+                let _ = app.handle(Message::LockAll);
+                let _ = app.handle(asked);
+            } else {
+                let _ = app.handle(asked);
+                assert!(app.any_unlocked());
+                idle_tick(&mut app);
+            }
+            assert!(matches!(app.pane, Pane::Empty));
+            assert!(app.visible_code().is_none());
+            assert_eq!(app.handle(Message::CopyRecoveryKey).units(), 0);
+            unlock_account(&mut app).await;
+            assert_eq!(app.visible_code(), Some(code));
+            let _ = app.handle(Message::RecoveryKeySaved);
+            assert!(app.pending_codes.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_unlock_resumes_the_account_key_and_each_backup_separately() {
+        let server = halo_server_testserver::TestHaloServer::start(0)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, account_code) = app_with_account(&dir, &server).await;
+        let account = app.servers[0].account.clone();
+        let entry = blocking(move || account.create_vault("Shared".into()))
+            .await
+            .unwrap();
+        app.reload_vaults();
+        let account_result = app.pane_result();
+        let _ = app.handle(Message::OpenVault(entry.id.clone()));
+        let vault_result = app.pane_result();
+        let _ = app.handle(vault_result(vault_code("first", Some("one.halobackup"))));
+        let _ = app.handle(Message::LockAll);
+        let _ = app.handle(vault_result(vault_code("second", Some("two.halobackup"))));
+        let _ = app.handle(account_result(Message::Server(
+            ServerMessage::RecoveryKeyMade(Ok(account_code.clone())),
+        )));
+        assert_eq!(app.pending_codes.len(), 3);
+        assert!(app.visible_code().is_none());
+        unlock_account(&mut app).await;
+        assert_eq!(app.visible_code(), Some(account_code.as_str()));
+        let _ = app.handle(Message::RecoveryKeySaved);
+        for _ in 0..2 {
+            let Screen::RecoveryKey(KeyOwner::Backup { vault, path }) = &app.screen else {
+                panic!("expected a backup key");
+            };
+            assert_eq!(vault, &entry.id);
+            let expected = match path.as_str() {
+                "one.halobackup" => "first",
+                "two.halobackup" => "second",
+                _ => panic!("wrong backup"),
+            };
+            assert_eq!(app.visible_code(), Some(expected));
+            let _ = app.handle(Message::RecoveryKeySaved);
+        }
+        assert!(app.pending_codes.is_empty());
+        assert!(matches!(app.screen, Screen::Main));
+    }
 
     #[test]
     fn a_created_vault_reopens_locked_and_unlocks_with_its_passphrase_or_recovery_key() {

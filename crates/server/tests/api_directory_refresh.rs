@@ -3,11 +3,10 @@
 
 mod common;
 
+use common::directory::{env, save};
 use common::shared::{next_event, open_stream};
 use common::{client, expect_error};
-use halo_ldap_testserver::{
-    Directory as TestDir, LdapTestServer, Profile, SEED_PASSWORD, SERVICE_PASSWORD,
-};
+use halo_ldap_testserver::SEED_PASSWORD;
 use halo_server::store;
 use halo_server::testing::TestServer;
 use halo_server_api::{
@@ -16,41 +15,6 @@ use halo_server_api::{
 };
 use halo_server_ldap::{LdapSettings, Preset};
 use reqwest::StatusCode;
-
-struct Env {
-    server: TestServer,
-    ldap: LdapTestServer,
-    dir: TestDir,
-}
-
-async fn env(tweak: impl FnOnce(&mut LdapSettings, &TestDir)) -> Env {
-    let server = TestServer::start().await;
-    let dir = TestDir::seeded(Profile::ActiveDirectory);
-    let ldap = LdapTestServer::start(dir.clone()).await.unwrap();
-    let mut s = LdapSettings::preset_defaults(Preset::ActiveDirectory);
-    s.enabled = true;
-    s.urls = vec![ldap.url()];
-    s.allow_unencrypted = true;
-    s.bind_dn = dir.service_dn();
-    s.bind_password = SERVICE_PASSWORD.to_string();
-    s.user_base = format!("ou=people,{}", dir.base_dn());
-    s.group_base = format!("ou=groups,{}", dir.base_dn());
-    s.require_totp = false;
-    tweak(&mut s, &dir);
-    save(&server, &s).await;
-    Env { server, ldap, dir }
-}
-
-async fn save(server: &TestServer, s: &LdapSettings) {
-    let s = s.clone();
-    server
-        .state
-        .db()
-        .run(move |conn| store::put_ldap_settings(conn, &s))
-        .await
-        .unwrap();
-    server.state.reload_directory().await.unwrap();
-}
 
 async fn sign_in(server: &TestServer, username: &str, password: &str) -> SignInResponse {
     let resp = client()
@@ -404,11 +368,38 @@ async fn the_admin_group_sets_and_clears_the_flag_on_refresh() {
     let next = refreshed(&e.server, &session.refresh).await;
     let dana = user_named(&e.server, "dana").await;
     assert!(dana.is_admin && dana.admin_from_directory);
+    let hash = halo_server_auth::hash_token("dana-admin");
+    let admin_session = store::AdminSession {
+        user_id: dana.id,
+        csrf: "csrf".into(),
+        expires_at: i64::MAX,
+        idle_at: i64::MAX,
+    };
+    e.server
+        .state
+        .db()
+        .run(move |conn| store::create_admin_session(conn, &hash, &admin_session))
+        .await
+        .unwrap();
     e.dir.remove_member("halo-admins", &dn);
     e.server.clock.advance(STALE);
-    refreshed(&e.server, &next.refresh).await;
+    let next = refreshed(&e.server, &next.refresh).await;
     let dana = user_named(&e.server, "dana").await;
     assert!(!dana.is_admin && !dana.admin_from_directory);
+
+    // Re-promotion before the browser's next request must not revive its cookie.
+    e.dir.add_member("halo-admins", &dn);
+    e.server.clock.advance(STALE);
+    refreshed(&e.server, &next.refresh).await;
+    assert!(user_named(&e.server, "dana").await.is_admin);
+    assert!(e
+        .server
+        .state
+        .db()
+        .run(move |conn| store::get_admin_session(conn, &hash))
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

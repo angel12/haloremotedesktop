@@ -36,55 +36,8 @@ async fn env() -> Env {
 }
 
 impl Env {
-    /// The form's fields for the test directory; `tweak` edits them by name.
-    fn fields(&self, tweak: &[(&str, &str)]) -> Vec<(String, String)> {
-        let base = self.dir.base_dn();
-        let mut fields: Vec<(String, String)> = [
-            ("csrf", self.csrf.clone()),
-            ("enabled", "on".into()),
-            ("preset", "active_directory".into()),
-            ("urls", self.ldap.url()),
-            ("allow_unencrypted", "on".into()),
-            ("bind_dn", self.dir.service_dn()),
-            ("bind_password", SERVICE_PASSWORD.into()),
-            ("user_base", format!("ou=people,{base}")),
-            (
-                "user_filter",
-                "(&(objectCategory=person)(objectClass=user))".into(),
-            ),
-            ("username_attr", "sAMAccountName".into()),
-            ("id_attr", "objectGUID".into()),
-            (
-                "disabled_filter",
-                "(userAccountControl:1.2.840.113556.1.4.803:=2)".into(),
-            ),
-            ("group_base", format!("ou=groups,{base}")),
-            (
-                "membership_filter",
-                "(&(objectClass=group)(member:1.2.840.113556.1.4.1941:={user_dn}))".into(),
-            ),
-            ("group_name_attr", "cn".into()),
-            ("provisioning", "automatic".into()),
-            ("require_totp", "on".into()),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-        for (name, value) in tweak {
-            fields.retain(|(k, _)| k != name);
-            if !value.is_empty() || *name == "bind_password" {
-                fields.push((name.to_string(), value.to_string()));
-            }
-        }
-        fields
-    }
-
-    async fn post(&mut self, path: &str, fields: Vec<(String, String)>) -> common::browser::Page {
-        let refs: Vec<(&str, &str)> = fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        self.browser.post(path, &refs).await
+    fn fields(&self, tweak: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+        common::ldap::fields(&self.dir, &self.csrf, self.ldap.url(), tweak)
     }
 
     async fn stored(&self) -> Option<LdapSettings> {
@@ -127,6 +80,7 @@ async fn every_post_needs_the_csrf_token() {
         "/admin/ldap/preset",
         "/admin/ldap/sync",
         "/admin/ldap/sync/apply",
+        "/admin/ldap/sync/keep",
     ] {
         e.browser.post(path, &[]).await.assert_status(403);
         e.browser
@@ -141,7 +95,7 @@ async fn every_post_needs_the_csrf_token() {
 async fn saving_enables_the_directory_and_never_shows_the_password() {
     let mut e = env().await;
     let fields = e.fields(&[]);
-    let page = e.post("/admin/ldap", fields).await;
+    let page = e.browser.post_owned("/admin/ldap", &fields).await;
     assert_eq!(page.status, 303, "{}", page.body);
     let page = e.browser.get(page.location()).await;
     page.assert_status(200)
@@ -156,7 +110,7 @@ async fn saving_enables_the_directory_and_never_shows_the_password() {
 
     // An empty password field keeps the stored one.
     let fields = e.fields(&[("bind_password", ""), ("require_totp", "")]);
-    let page = e.post("/admin/ldap", fields).await;
+    let page = e.browser.post_owned("/admin/ldap", &fields).await;
     assert_eq!(page.status, 303);
     let stored = e.stored().await.unwrap();
     assert_eq!(stored.bind_password, SERVICE_PASSWORD);
@@ -167,7 +121,7 @@ async fn saving_enables_the_directory_and_never_shows_the_password() {
 async fn enabling_is_refused_when_the_connection_test_fails() {
     let mut e = env().await;
     let fields = e.fields(&[("bind_password", "wrong-password"), ("bind_dn", "cn=halo")]);
-    let page = e.post("/admin/ldap", fields).await;
+    let page = e.browser.post_owned("/admin/ldap", &fields).await;
     page.assert_status(422)
         .assert_contains("The connection test failed, so the directory was not enabled.")
         .assert_contains("Connect and TLS")
@@ -183,13 +137,13 @@ async fn enabling_is_refused_when_the_connection_test_fails() {
 
     // Unreachable directory: fails fast and still re-renders.
     let fields = e.fields(&[("urls", "ldap://127.0.0.1:1")]);
-    let page = e.post("/admin/ldap", fields).await;
+    let page = e.browser.post_owned("/admin/ldap", &fields).await;
     page.assert_status(422);
     assert!(e.stored().await.is_none());
 
     // Saving with Enabled off needs no passing test.
     let fields = e.fields(&[("urls", "ldap://127.0.0.1:1"), ("enabled", "")]);
-    let page = e.post("/admin/ldap", fields).await;
+    let page = e.browser.post_owned("/admin/ldap", &fields).await;
     assert_eq!(page.status, 303);
     assert!(!e.stored().await.unwrap().enabled);
 }
@@ -198,7 +152,7 @@ async fn enabling_is_refused_when_the_connection_test_fails() {
 async fn invalid_settings_are_rejected_with_the_form_kept() {
     let mut e = env().await;
     let fields = e.fields(&[("membership_filter", "(member={x})"), ("enabled", "")]);
-    let page = e.post("/admin/ldap", fields).await;
+    let page = e.browser.post_owned("/admin/ldap", &fields).await;
     page.assert_status(400)
         .assert_contains("The membership filter must contain {user_dn}.");
     assert_eq!(page.field("membership_filter"), "(member={x})");
@@ -209,7 +163,7 @@ async fn invalid_settings_are_rejected_with_the_form_kept() {
 async fn test_connection_renders_the_report_and_saves_nothing() {
     let mut e = env().await;
     let fields = e.fields(&[("test_username", "dana")]);
-    let page = e.post("/admin/ldap/test", fields).await;
+    let page = e.browser.post_owned("/admin/ldap/test", &fields).await;
     page.assert_status(200)
         .assert_contains("Connection test: passed")
         .assert_contains("Connect and TLS")
@@ -222,12 +176,13 @@ async fn test_connection_renders_the_report_and_saves_nothing() {
     assert!(e.stored().await.is_none());
 
     // A failing test is shown as a failure.
-    let fields = e.fields(&[("bind_password", "nope")]);
-    let page = e.post("/admin/ldap/test", fields).await;
+    let password = "invalid-service-password-3728";
+    let fields = e.fields(&[("bind_password", password)]);
+    let page = e.browser.post_owned("/admin/ldap/test", &fields).await;
     page.assert_status(200)
         .assert_contains("Connection test: failed")
         .assert_contains("The connection test failed. Nothing was saved.");
-    assert!(!page.body.contains("nope</"));
+    page.assert_not_contains(password);
     assert!(e.stored().await.is_none());
 }
 
@@ -237,7 +192,7 @@ async fn a_test_user_with_an_invalid_halo_username_is_flagged() {
     e.dir
         .add_user("bad name", halo_ldap_testserver::SEED_PASSWORD);
     let fields = e.fields(&[("test_username", "bad name")]);
-    let page = e.post("/admin/ldap/test", fields).await;
+    let page = e.browser.post_owned("/admin/ldap/test", &fields).await;
     page.assert_status(200)
         .assert_contains("Connection test: failed")
         .assert_contains("Can&#39;t sign in: the directory username isn&#39;t valid in Halo");
@@ -247,9 +202,12 @@ async fn a_test_user_with_an_invalid_halo_username_is_flagged() {
 async fn test_connection_uses_the_stored_password_when_the_field_is_empty() {
     let mut e = env().await;
     let fields = e.fields(&[]);
-    assert_eq!(e.post("/admin/ldap", fields).await.status, 303);
+    assert_eq!(
+        e.browser.post_owned("/admin/ldap", &fields).await.status,
+        303
+    );
     let fields = e.fields(&[("bind_password", "")]);
-    let page = e.post("/admin/ldap/test", fields).await;
+    let page = e.browser.post_owned("/admin/ldap/test", &fields).await;
     page.assert_status(200)
         .assert_contains("Connection test: passed");
 }
@@ -258,8 +216,8 @@ async fn test_connection_uses_the_stored_password_when_the_field_is_empty() {
 async fn preset_buttons_fill_the_fields_unsaved() {
     let mut e = env().await;
     let mut fields = e.fields(&[("username_attr", "x"), ("bind_dn", "cn=typed")]);
-    fields.push(("fill".into(), "generic".into()));
-    let page = e.post("/admin/ldap/preset", fields).await;
+    fields.push(("fill", "generic".into()));
+    let page = e.browser.post_owned("/admin/ldap/preset", &fields).await;
     page.assert_status(200).assert_contains("Preset filled in.");
     assert_eq!(page.field("username_attr"), "uid");
     assert_eq!(page.field("id_attr"), "entryUUID");
@@ -268,8 +226,8 @@ async fn preset_buttons_fill_the_fields_unsaved() {
     assert!(e.stored().await.is_none());
 
     let mut fields = e.fields(&[("username_attr", "x")]);
-    fields.push(("fill".into(), "active_directory".into()));
-    let page = e.post("/admin/ldap/preset", fields).await;
+    fields.push(("fill", "active_directory".into()));
+    let page = e.browser.post_owned("/admin/ldap/preset", &fields).await;
     assert_eq!(page.field("username_attr"), "sAMAccountName");
 }
 
@@ -277,12 +235,12 @@ async fn preset_buttons_fill_the_fields_unsaved() {
 async fn plain_ldap_shows_a_red_banner() {
     let mut e = env().await;
     let fields = e.fields(&[("enabled", "")]);
-    let page = e.post("/admin/ldap", fields).await;
+    let page = e.browser.post_owned("/admin/ldap", &fields).await;
     assert_eq!(page.status, 303);
     let page = e.browser.get("/admin/ldap").await;
     page.assert_contains("Plain ldap:// is allowed");
     let fields = e.fields(&[("enabled", ""), ("allow_unencrypted", "")]);
-    e.post("/admin/ldap", fields).await;
+    e.browser.post_owned("/admin/ldap", &fields).await;
     let page = e.browser.get("/admin/ldap").await;
     assert!(!page.body.contains("Plain ldap:// is allowed"));
 }
@@ -291,26 +249,7 @@ async fn put_status(e: &Env, status: SyncStatus) {
     e.server
         .state
         .db()
-        .run(move |conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO ldap_sync (id, started_at, finished_at, outcome, counts, error, paused_gone)
-                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![
-                    status.started_at,
-                    status.finished_at,
-                    match status.outcome {
-                        SyncOutcome::Ok => "ok",
-                        SyncOutcome::Failed => "failed",
-                        SyncOutcome::Paused => "paused",
-                    },
-                    serde_json::to_string(&status.counts).unwrap(),
-                    status.error,
-                    status.paused_gone,
-                ],
-            )
-            .map(|_| ())
-            .map_err(halo_server::StoreError::from)
-        })
+        .run(move |conn| store::put_sync_status(conn, &status))
         .await
         .unwrap();
 }
@@ -334,7 +273,10 @@ fn status(outcome: SyncOutcome, error: Option<&str>) -> SyncStatus {
 async fn sync_panel_shows_each_outcome() {
     let mut e = env().await;
     let fields = e.fields(&[]);
-    assert_eq!(e.post("/admin/ldap", fields).await.status, 303);
+    assert_eq!(
+        e.browser.post_owned("/admin/ldap", &fields).await.status,
+        303
+    );
 
     put_status(&e, status(SyncOutcome::Ok, None)).await;
     let page = e.browser.get("/admin/ldap").await;
@@ -370,10 +312,13 @@ async fn sync_panel_shows_each_outcome() {
     );
     paused.paused_gone = Some(0);
     put_status(&e, paused).await;
+    let old = e.browser.get("/admin/ldap").await;
+    old.assert_contains("Paused: 40 users are gone and 2 would be newly disabled.");
+    assert!(!old.body.contains("Apply anyway"));
+    common::pause_directory_sync(&e.server).await;
     e.browser
         .get("/admin/ldap")
         .await
-        .assert_contains("Paused: 40 users are gone and 2 would be newly disabled.")
         .assert_contains("Apply anyway")
         .assert_contains("Keep paused")
         .assert_contains("action=\"/admin/ldap/sync/apply\"");
@@ -388,12 +333,38 @@ async fn sync_buttons_request_runs() {
         .submit("/admin/ldap/sync", &[("csrf", &csrf)])
         .await;
     page.assert_status(200).assert_contains("Sync requested.");
+    let fields = e.fields(&[]);
+    e.browser
+        .post_owned("/admin/ldap", &fields)
+        .await
+        .assert_status(303);
+    common::pause_directory_sync(&e.server).await;
+    let pause = e.browser.get("/admin/ldap").await.field("pause");
     let page = e
         .browser
-        .submit("/admin/ldap/sync/apply", &[("csrf", &csrf)])
+        .submit(
+            "/admin/ldap/sync/apply",
+            &[("csrf", &csrf), ("pause", &pause)],
+        )
         .await;
     page.assert_status(200)
         .assert_contains("Applying the paused sync.");
+    // A later pause and settings reload make the reviewed page obsolete.
+    halo_server::directory_sync::run_once(&e.server.state, false)
+        .await
+        .unwrap();
+    let stale = e.browser.get("/admin/ldap").await.field("pause");
+    e.server.state.reload_directory().await.unwrap();
+    halo_server::directory_sync::run_once(&e.server.state, false)
+        .await
+        .unwrap();
+    e.browser
+        .submit(
+            "/admin/ldap/sync/apply",
+            &[("csrf", &csrf), ("pause", &stale)],
+        )
+        .await
+        .assert_contains("This paused sync is no longer current.");
 }
 
 #[tokio::test]
@@ -440,7 +411,10 @@ const REENTER: &str = "Re-enter the service account password to use a different 
 
 async fn save_stored(e: &mut Env) {
     let fields = e.fields(&[]);
-    assert_eq!(e.post("/admin/ldap", fields).await.status, 303);
+    assert_eq!(
+        e.browser.post_owned("/admin/ldap", &fields).await.status,
+        303
+    );
 }
 
 #[tokio::test]
@@ -454,11 +428,13 @@ async fn the_stored_password_is_never_sent_to_a_changed_target() {
 
     // New URL, empty password field: refused, no network call.
     let fields = e.fields(&[("urls", &other.url()), ("bind_password", "")]);
-    e.post("/admin/ldap/test", fields.clone())
+    e.browser
+        .post_owned("/admin/ldap/test", &fields)
         .await
         .assert_status(400)
         .assert_contains(REENTER);
-    e.post("/admin/ldap", fields)
+    e.browser
+        .post_owned("/admin/ldap", &fields)
         .await
         .assert_status(422)
         .assert_contains(REENTER);
@@ -472,7 +448,8 @@ async fn the_stored_password_is_never_sent_to_a_changed_target() {
         ("bind_dn", "cn=someone-else,dc=halo,dc=test"),
         ("bind_password", ""),
     ]);
-    e.post("/admin/ldap/test", fields)
+    e.browser
+        .post_owned("/admin/ldap/test", &fields)
         .await
         .assert_status(400)
         .assert_contains(REENTER);
@@ -480,12 +457,16 @@ async fn the_stored_password_is_never_sent_to_a_changed_target() {
 
     // A typed password works against the new server.
     let fields = e.fields(&[("urls", &other.url())]);
-    e.post("/admin/ldap/test", fields.clone())
+    e.browser
+        .post_owned("/admin/ldap/test", &fields)
         .await
         .assert_status(200)
         .assert_contains("Connection test: passed");
     assert!(other.directory().bind_count() > before);
-    assert_eq!(e.post("/admin/ldap", fields).await.status, 303);
+    assert_eq!(
+        e.browser.post_owned("/admin/ldap", &fields).await.status,
+        303
+    );
     let stored = e.stored().await.unwrap();
     assert_eq!(stored.urls, vec![other.url()]);
     assert_eq!(stored.bind_password, SERVICE_PASSWORD);
@@ -500,7 +481,10 @@ async fn a_changed_target_saved_disabled_stores_an_empty_password() {
         ("bind_password", ""),
         ("enabled", ""),
     ]);
-    assert_eq!(e.post("/admin/ldap", fields).await.status, 303);
+    assert_eq!(
+        e.browser.post_owned("/admin/ldap", &fields).await.status,
+        303
+    );
     let stored = e.stored().await.unwrap();
     assert!(!stored.enabled);
     assert_eq!(stored.bind_password, "");
@@ -511,7 +495,7 @@ async fn directory_text_is_escaped_in_the_report() {
     let e0 = env().await;
     let mut e = e0;
     let fields = e.fields(&[("test_username", "<script>alert(1)</script>")]);
-    let page = e.post("/admin/ldap/test", fields).await;
+    let page = e.browser.post_owned("/admin/ldap/test", &fields).await;
     page.assert_status(200);
     assert!(!page.body.contains("<script>alert"));
     page.assert_contains("&#60;script&#62;alert(1)&#60;/script&#62;");

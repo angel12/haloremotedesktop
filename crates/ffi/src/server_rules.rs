@@ -11,7 +11,7 @@
 //! the key commitments.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use halo_server_api::{AppendLogRequest, Blob};
 use halo_vault_log::{
@@ -26,6 +26,7 @@ use crate::server_members::{
     RotationReason, Step, VaultMembers,
 };
 use crate::server_trust::now_secs;
+use crate::server_vault::PassGuard;
 
 /// One group rule of a vault.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -66,37 +67,22 @@ pub(crate) fn via_groups(names: &HashMap<Uuid, String>, via_rules: &[Uuid]) -> V
         .iter()
         .filter_map(|id| names.get(id).cloned())
         .collect();
-    out.sort_by_key(|n| n.to_lowercase());
+    out.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
     out.dedup();
     out
 }
 
 /// Vaults with an admin-removal pass under way (at most one per vault).
-fn passes() -> &'static Mutex<HashSet<Uuid>> {
-    static PASSES: OnceLock<Mutex<HashSet<Uuid>>> = OnceLock::new();
-    PASSES.get_or_init(Mutex::default)
-}
-
-struct PassGuard(Uuid);
-
-impl PassGuard {
-    fn claim(vault: Uuid) -> Option<PassGuard> {
-        let mut held = passes().lock().unwrap_or_else(|e| e.into_inner());
-        held.insert(vault).then(|| PassGuard(vault))
-    }
-}
-
-impl Drop for PassGuard {
-    fn drop(&mut self) {
-        let mut held = passes().lock().unwrap_or_else(|e| e.into_inner());
-        held.remove(&self.0);
-    }
-}
+static PASSES: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Mutex::default);
 
 /// Holds a vault's pass as a running one would (tests).
 #[cfg(test)]
 pub(crate) fn claim_for_tests(vault: Uuid) -> impl Drop {
-    PassGuard::claim(vault).expect("no pass was running")
+    PassGuard::claim(&PASSES, vault).expect("no pass was running")
 }
 
 /// A DN compared loosely. The same algorithm as
@@ -245,7 +231,7 @@ pub(crate) fn sign_admin_removed_in_background(account: &Arc<ServerAccount>, ent
         return;
     }
     // One pass per vault: a second unlock meanwhile starts none.
-    let Some(pass) = PassGuard::claim(vault) else {
+    let Some(pass) = PassGuard::claim(&PASSES, vault) else {
         return;
     };
     let (account, entry_id) = (account.clone(), entry_id.to_owned());

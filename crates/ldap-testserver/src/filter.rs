@@ -110,17 +110,15 @@ pub(crate) fn matches(state: &State, entry: &Entry, f: &LdapFilter) -> bool {
             match m.matching_rule.as_deref() {
                 Some(IN_CHAIN) if ty.eq_ignore_ascii_case("member") => {
                     // The entry is a group whose transitive members include the value.
-                    state.is_group(&entry.dn)
-                        && state
-                            .member_closure(&entry.dn)
-                            .contains(&norm_dn(&m.match_value))
+                    state
+                        .member_closure(&entry.dn)
+                        .contains(&norm_dn(&m.match_value))
                 }
                 Some(IN_CHAIN) => {
                     // memberOf: the value is a group whose transitive members include the entry.
-                    state.is_group(&m.match_value)
-                        && state
-                            .member_closure(&m.match_value)
-                            .contains(&norm_dn(&entry.dn))
+                    state
+                        .member_closure(&m.match_value)
+                        .contains(&norm_dn(&entry.dn))
                 }
                 Some(BIT_AND) => {
                     let mask: i64 = m.match_value.parse().unwrap_or(0);

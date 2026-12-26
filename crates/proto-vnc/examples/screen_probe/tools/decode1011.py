@@ -8,10 +8,10 @@ Run it inside a `screen_probe --capture` folder: `python3 -I decode1011.py`.
 For every distinct full-screen 1011 rectangle it parses part A (the layout)
 into runs of 8x8 halves (two to each 16x8 cell), then checks each against the
 halves ZRLE showed: a white half must be white, an "above" half must repeat
-the half above, a mask must have two colours, a "same" run must repeat the
-half before it, and so on. It then reads part B's entries in order (flat
-colours, masks and detail halves' DCT blocks) and compares them with the
-screen; for a detail block it checks the DC. It stops a frame at the first
+the half above, a mask must have two colours, a "same" run repeats the previous
+half except for independently coded detail blocks. It then reads part B's
+entries in order (flat colours, masks and detail halves' DCT blocks) and
+compares them with the screen; for a detail block it checks the DC. It stops a frame at the first
 code it doesn't know and says where.
 
 Pass -v to print each frame's runs.
@@ -19,6 +19,7 @@ Pass -v to print each frame's runs.
 import bisect
 import csv
 import sys
+from pathlib import Path
 
 W, H = 1920, 1080
 CW, CH = 16, 8
@@ -59,7 +60,7 @@ class Unknown(Exception):
 def parse_a(data):
     """Part A as [(half code, halves)]. Each 16x8 cell is two 8x8 halves in
     scan order; each half has a code (a bit, then 3 bits; see the spike
-    note). "same" repeats the half before it, for a count of halves coded with
+    note). "same" repeats the previous kind, for a count of halves coded with
     the run code: nothing for 1; 1kkk for m = k + 2; 1111 10 and 6 bits for
     m - 9; 1111 11, a 6-bit r, a half bit x and an 8-bit q for
     m = 64q + r + 9. A count of m covers 2m - 1 halves (+ x)."""
@@ -105,7 +106,6 @@ def parse_a(data):
             raise Unknown(f"half code {code:03b} at bit {at}, after {total} halves")
         runs.append((code, 1))
         total, flag_next, prev = total + 1, True, code
-        prev = code
     return runs, total, b.i
 
 
@@ -128,9 +128,17 @@ def colours(half):
 
 def check(runs, halves):
     """Problems with the runs against the screen's halves."""
-    problems, at = [], 0
+    problems, at, kind = [], 0, None
     for code, count in runs:
+        if code != H_SAME:
+            kind = code
         for h in range(at, min(at + count, HALVES)):
+            if code == H_SAME:
+                if kind is None:
+                    problems.append(f"half {h}: same without a previous half")
+                elif kind != H_DETAIL and halves[h] != halves[at - 1]:
+                    problems.append(f"half {h}: same as half {at - 1} but differs")
+                continue
             cols = colours(halves[h])
             if code == H_WHITE and cols != {(255, 255, 255)}:
                 problems.append(f"half {h}: white but {sorted(cols)[:2]}")
@@ -140,8 +148,6 @@ def check(runs, halves):
                 problems.append(f"half {h}: as above but differs")
             elif code == H_MASK and len(cols) != 2:
                 problems.append(f"half {h}: mask but {len(cols)} colours")
-            elif code == H_SAME and at > 0 and colours(halves[h]) != colours(halves[at - 1]):
-                problems.append(f"half {h}: same as half {at - 1} but differs")
         at += count
     return problems
 
@@ -234,7 +240,7 @@ def luma_block(b):
 
 def detail_entry(b):
     """One detail half: 0, then a bit that is 1 when the chroma DCs are
-    unchanged, then a bit of unknown meaning; the Cb and Cr DC differences
+    unchanged, then the precision selector; the Cb and Cr DC differences
     unless unchanged; then the luma block. Returns (flag, dCb, dCr, block)."""
     h = b.take(3)
     if h & 4:
@@ -343,16 +349,27 @@ def colours_in_b(data, runs, halves):
 
 
 def full_screen_pieces():
-    """(row, name, data) for each distinct full-screen 1011 rectangle."""
+    """Yield each distinct full-screen full update with its two streams and precisions."""
     previous = None
-    for r in csv.DictReader(open("index.tsv"), delimiter="\t"):
-        if r["encoding"] != "1011" or r["w"] != "1920" or r["h"] != "1080":
-            continue
-        name = "%05d_1011_0_0_1920x1080.bin" % int(r["piece"])
-        data = open(name, "rb").read()
-        if data != previous:
-            yield r, name, data
-        previous = data
+    with open("index.tsv") as index:
+        for r in csv.DictReader(index, delimiter="\t"):
+            if (r["encoding"], r["x"], r["y"], r["w"], r["h"]) != ("1011", "0", "0", str(W), str(H)):
+                continue
+            name = f"{int(r['piece']):05d}_1011_0_0_{W}x{H}.bin"
+            data = Path(name).read_bytes()
+            if data == previous:
+                continue
+            previous = data
+            if data and data[0] != 0:
+                continue  # Partial updates can also cover the whole screen.
+            if len(data) < 6:
+                print(f"{name}: skipped (short full update header)", file=sys.stderr)
+                continue
+            offset = int.from_bytes(data[3:6], "big")
+            if not 6 <= offset <= len(data):
+                print(f"{name}: skipped (invalid part B offset {offset})", file=sys.stderr)
+                continue
+            yield r, name, data[6:offset], data[offset:], data[1:3]
 
 
 def main():
@@ -368,29 +385,21 @@ def main():
         history.append((int(r["ms"]), bytes(frame)))
     times = [t for t, _ in history]
 
-    previous, tally = None, {"parsed": 0, "layout ok": 0, "values ok": 0, "unknown": 0}
-    for r in csv.DictReader(open("index.tsv"), delimiter="\t"):
-        if r["encoding"] != "1011" or r["w"] != "1920" or r["h"] != "1080":
-            continue
-        name = "%05d_1011_0_0_1920x1080.bin" % int(r["piece"])
-        data = open(name, "rb").read()
-        if data == previous:
-            continue
-        previous = data
-        offset = int.from_bytes(data[4:6], "big")
+    tally = {"parsed": 0, "layout ok": 0, "values ok": 0, "unknown": 0}
+    for r, name, part_a, part_b, _ in full_screen_pieces():
         # ZRLE trails 1011 slightly: take its latest update within 300 ms
         # after, which may be the next screen if it changes that fast.
         i = max(0, bisect.bisect_right(times, int(r["ms"]) + 300) - 1)
         halves = screen_halves(history[i][1])
         try:
-            runs, total, used = parse_a(data[6:offset])
+            runs, total, used = parse_a(part_a)
         except (Unknown, EOFError) as e:
             tally["unknown"] += 1
             print(f"{r['ms']:>6} {name}: stopped: {e}")
             continue
         tally["parsed"] += 1
         problems = check(runs, halves)
-        left = (offset - 6) * 8 - used
+        left = len(part_a) * 8 - used
         status = "layout ok" if not problems else f"{len(problems)} problems, first: {problems[0]}"
         if not problems:
             tally["layout ok"] += 1
@@ -400,7 +409,7 @@ def main():
             for code, count in runs:
                 print(f"     half {at:>5}+{count:<5} {NAMES[code]}")
                 at += count
-        lines, ok = colours_in_b(data[offset:], runs, halves)
+        lines, ok = colours_in_b(part_b, runs, halves)
         if ok:
             tally["values ok"] += 1
         if verbose or not ok:

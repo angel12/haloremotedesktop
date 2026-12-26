@@ -85,14 +85,6 @@ impl Api {
         self
     }
 
-    pub(crate) fn host(&self) -> &str {
-        &self.host
-    }
-
-    pub(crate) fn port(&self) -> u16 {
-        self.port
-    }
-
     pub(crate) fn token(&self) -> &ApiToken {
         &self.token
     }
@@ -114,7 +106,7 @@ impl Api {
     }
 
     /// The `Host` header value: the name, with brackets round an IPv6 address.
-    fn host_header(&self) -> String {
+    pub(crate) fn host_header(&self) -> String {
         if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]:{}", self.host, self.port)
         } else {
@@ -131,19 +123,12 @@ impl Api {
         form: Option<String>,
     ) -> Result<Vec<u8>, ProxmoxError> {
         let deadline = Instant::now() + self.timeout;
-        tokio::time::timeout_at(deadline, self.call_once(method, path, form))
-            .await
-            .map_err(|_| ProxmoxError::Timeout)?
-    }
-
-    async fn call_once(
-        &self,
-        method: Method,
-        path: &str,
-        form: Option<String>,
-    ) -> Result<Vec<u8>, ProxmoxError> {
-        let tls = self.connect().await?;
-        self.exchange(tls, method, path, form).await
+        tokio::time::timeout_at(deadline, async {
+            let tls = self.connect().await?;
+            self.exchange(tls, method, path, form).await
+        })
+        .await
+        .map_err(|_| ProxmoxError::Timeout)?
     }
 
     async fn exchange<S>(
@@ -294,7 +279,7 @@ impl Api {
 }
 
 /// `/nodes/{node}/{type}/{vmid}`.
-fn guest_path(guest: &GuestRef) -> String {
+pub(crate) fn guest_path(guest: &GuestRef) -> String {
     format!(
         "/nodes/{}/{}/{}",
         encode(&guest.node),

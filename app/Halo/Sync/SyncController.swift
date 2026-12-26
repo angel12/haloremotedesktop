@@ -16,7 +16,6 @@ final class SyncBridge: SyncListener {
     func statusChanged() { onStatus() }
 }
 
-/// What joining found.
 enum JoinResult: Equatable {
     /// iCloud's vault arrived; the vault is now locked until its passphrase is entered.
     case joined
@@ -267,10 +266,6 @@ final class SyncController {
     }
 
     // MARK: Two vaults (spec §5)
-
-    func keepLocalOnly() async {
-        await turnOff()
-    }
 
     /// Replaces this device's vault with iCloud's (snapshotted first). The
     /// vault locks; the old vault's key leaves the Keychain.

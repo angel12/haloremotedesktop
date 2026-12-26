@@ -238,10 +238,24 @@ where
     }
 }
 
+async fn auth_step<T>(
+    slot: &mut Option<Transport>,
+    timeout: Duration,
+    operation: impl Future<Output = Result<T, SshError>>,
+) -> Result<T, SshError> {
+    // Cancellation or failure drops the pump. A rejected login is still a
+    // completed exchange, so the caller can try another credential.
+    let transport = slot.take().ok_or(SshError::Lost)?;
+    let result = tokio::time::timeout(timeout, operation)
+        .await
+        .map_err(|_| SshError::Timeout)??;
+    *slot = Some(transport);
+    Ok(result)
+}
+
 impl Connection {
     pub async fn auth_password(&mut self, user: &str, password: &str) -> Result<bool, SshError> {
-        let transport = self.transport.take().ok_or(SshError::Lost)?;
-        let result = tokio::time::timeout(self.timeout, async {
+        auth_step(&mut self.transport, self.timeout, async {
             Ok(self
                 .handle
                 .authenticate_password(user, password)
@@ -249,16 +263,10 @@ impl Connection {
                 .success())
         })
         .await
-        .map_err(|_| SshError::Timeout)?;
-        if result.is_ok() {
-            self.transport = Some(transport);
-        }
-        result
     }
 
     pub async fn auth_key(&mut self, user: &str, key: PrivateKey) -> Result<bool, SshError> {
-        let transport = self.transport.take().ok_or(SshError::Lost)?;
-        let result = tokio::time::timeout(self.timeout, async {
+        auth_step(&mut self.transport, self.timeout, async {
             // No server-sig-algs extension: assume a modern server (rsa-sha2-256).
             let hash = self
                 .handle
@@ -273,16 +281,10 @@ impl Connection {
                 .success())
         })
         .await
-        .map_err(|_| SshError::Timeout)?;
-        if result.is_ok() {
-            self.transport = Some(transport);
-        }
-        result
     }
 
     pub async fn kbd_start(&mut self, user: &str) -> Result<KbdStep, SshError> {
-        let transport = self.transport.take().ok_or(SshError::Lost)?;
-        let result = tokio::time::timeout(self.timeout, async {
+        auth_step(&mut self.transport, self.timeout, async {
             Ok(self
                 .handle
                 .authenticate_keyboard_interactive_start(user, None)
@@ -290,16 +292,10 @@ impl Connection {
                 .into())
         })
         .await
-        .map_err(|_| SshError::Timeout)?;
-        if result.is_ok() {
-            self.transport = Some(transport);
-        }
-        result
     }
 
     pub async fn kbd_respond(&mut self, answers: Vec<String>) -> Result<KbdStep, SshError> {
-        let transport = self.transport.take().ok_or(SshError::Lost)?;
-        let result = tokio::time::timeout(self.timeout, async {
+        auth_step(&mut self.transport, self.timeout, async {
             Ok(self
                 .handle
                 .authenticate_keyboard_interactive_respond(answers)
@@ -307,11 +303,6 @@ impl Connection {
                 .into())
         })
         .await
-        .map_err(|_| SshError::Timeout)?;
-        if result.is_ok() {
-            self.transport = Some(transport);
-        }
-        result
     }
 
     /// Requests a PTY and a shell. Call only after signing in.

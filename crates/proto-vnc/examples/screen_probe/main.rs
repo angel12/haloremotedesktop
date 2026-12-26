@@ -21,7 +21,8 @@
 //! - `--depth 16`: ask for 16-bit colour (RGB565) instead of 24.
 //! - `--pipeline N`: keep N update requests outstanding instead of Halo's one.
 //! - `--early`: ask for the next update as soon as an update's header
-//!   arrives, before reading its pixels.
+//!   arrives, before reading its pixels, as Halo does for ordinary polling.
+//!   The probe defaults to requesting after the pixels arrive.
 //! - `--auto US`: as Apple's viewer does, arm the Mac's server-driven
 //!   updates (`AutoFrameBufferUpdate`, at most one every US microseconds; 0
 //!   for as fast as it captures) after the first request, and send no more
@@ -53,17 +54,21 @@
 //! updates. 1000 inflates to one bit per pixel, rows padded to a byte: a
 //! dithered black-and-white picture.
 
+#[path = "../common/mod.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::{mpsc as std_mpsc, Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use flate2::{Decompress, FlushDecompress};
+use halo_proto_vnc::client::{MAX_BODY, MAX_DIMENSION, MAX_PIXEL_BYTES};
 use halo_proto_vnc::decode::ZrleDecoder;
 use halo_proto_vnc::messages as m;
 use halo_proto_vnc::{apple, connect, AppleFeatures, ConnectParams, VncStream};
@@ -143,7 +148,7 @@ struct Setup {
 }
 
 impl Setup {
-    fn halo(name: &str) -> Self {
+    fn baseline(name: &str) -> Self {
         Self {
             name: name.into(),
             prefer: vec![m::ENC_ZRLE],
@@ -152,6 +157,20 @@ impl Setup {
             early: false,
             auto: None,
         }
+    }
+
+    fn prefer_apple(&mut self) {
+        self.prefer = APPLE_PIXEL.to_vec();
+        self.prefer.push(m::ENC_ZRLE);
+        self.prefer.extend(APPLE_META);
+    }
+
+    fn for_capture(&self) -> Self {
+        let mut setup = self.clone();
+        if setup.prefer == [m::ENC_ZRLE] {
+            setup.prefer_apple();
+        }
+        setup
     }
 
     fn encodings(&self) -> Vec<i32> {
@@ -173,31 +192,15 @@ impl Setup {
     }
 }
 
-/// Apple's `AutoFrameBufferUpdate` (client message 9): the Mac pushes the
-/// screen's changes over `size` without being asked, at most one update every
-/// `interval_us` (0: as fast as it captures; all ones: stop). Sixteen bytes:
-/// type, pad, version 1, the interval, then x, y, w, h. Layout from zdesk's
-/// `src/vnc_apple.rs` (MIT); see the spike note.
-fn auto_framebuffer_update(interval_us: u32, (w, h): (u16, u16)) -> Vec<u8> {
-    let mut msg = vec![9, 0];
-    msg.extend_from_slice(&1u16.to_be_bytes());
-    msg.extend_from_slice(&interval_us.to_be_bytes());
-    for v in [0, 0, w, h] {
-        msg.extend_from_slice(&v.to_be_bytes());
-    }
-    msg
-}
-
 /// The setups `--sweep` runs, in order.
 fn sweep() -> Vec<Setup> {
-    let halo = Setup::halo;
     let with = |name: &str, f: &dyn Fn(&mut Setup)| {
-        let mut s = halo(name);
+        let mut s = Setup::baseline(name);
         f(&mut s);
         s
     };
     vec![
-        halo("halo today (ZRLE, 1 request)"),
+        Setup::baseline("ZRLE, 1 late request"),
         with("ZRLE, early request", &|s| s.early = true),
         with("ZRLE, 2 requests", &|s| s.pipeline = 2),
         with("ZRLE, 4 requests", &|s| s.pipeline = 4),
@@ -236,12 +239,7 @@ fn sweep() -> Vec<Setup> {
             s.prefer = vec![APPLE_1002, m::ENC_ZRLE];
             s.prefer.extend(APPLE_META);
         }),
-        // Kept last: the capture test and --capture's default look for it.
-        with("Apple encodings first", &|s| {
-            s.prefer = APPLE_PIXEL.to_vec();
-            s.prefer.push(m::ENC_ZRLE);
-            s.prefer.extend(APPLE_META);
-        }),
+        with("Apple encodings first", &Setup::prefer_apple),
     ]
 }
 
@@ -255,16 +253,15 @@ struct Opts {
     capture: Option<PathBuf>,
 }
 
-fn parse_args(args: impl Iterator<Item = String>) -> Opts {
+fn parse_args(mut args: impl Iterator<Item = String>) -> Opts {
     let mut opts = Opts {
         sweep: false,
-        setup: Setup::halo("command line"),
+        setup: Setup::baseline("command line"),
         apple889: false,
         seconds: 10,
         env: None,
         capture: None,
     };
-    let mut args = args.peekable();
     while let Some(arg) = args.next() {
         let mut value = |what: &str| args.next().unwrap_or_else(|| panic!("{arg} needs {what}"));
         match arg.as_str() {
@@ -309,23 +306,6 @@ fn parse_args(args: impl Iterator<Item = String>) -> Opts {
     opts
 }
 
-fn env_file(path: Option<&PathBuf>) -> BTreeMap<String, String> {
-    let path = path.cloned().unwrap_or_else(|| {
-        let home = std::env::var("HOME").expect("HOME");
-        format!("{home}/.config/halo-spikes/.env").into()
-    });
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        panic!(
-            "{} with HALO_VNC_HOST (see the probe's doc)",
-            path.display()
-        )
-    });
-    text.lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().trim_matches('"').to_owned()))
-        .collect()
-}
-
 struct Target {
     host: String,
     port: u16,
@@ -337,7 +317,7 @@ struct Target {
 #[tokio::main]
 async fn main() {
     let opts = parse_args(std::env::args().skip(1));
-    let env = env_file(opts.env.as_ref());
+    let env = common::env_file(opts.env.as_ref());
     let target = Target {
         host: env
             .get("HALO_VNC_HOST")
@@ -415,16 +395,9 @@ async fn capture(target: &Target, dir: &Path, setup: &Setup, length: Duration) {
     let zrle_dir = dir.join("zrle");
     std::fs::create_dir_all(&zrle_dir).expect("create the capture folder");
     capture_ms();
-    let setup = if setup.prefer == [m::ENC_ZRLE] {
-        sweep()
-            .into_iter()
-            .find(|s| s.prefer.first() == Some(&APPLE_1000))
-            .expect("the sweep has an Apple setup")
-    } else {
-        setup.clone()
-    };
+    let setup = setup.for_capture();
     let (truth, size, truth_apple) = sign_in(target, true).await;
-    let (stream, _, apple) = sign_in(target, false).await;
+    let (stream, probe_size, apple) = sign_in(target, false).await;
     println!(
         "\ncapturing {}: encodings {:?}, with ZRLE alongside",
         setup.name,
@@ -432,13 +405,31 @@ async fn capture(target: &Target, dir: &Path, setup: &Setup, length: Duration) {
     );
     let (recorded, stats) = tokio::join!(
         record_zrle(truth, size, truth_apple, &zrle_dir, length),
-        run(stream, size, &setup, apple, length, Some(dir)),
+        run(stream, probe_size, &setup, apple, length, Some(dir)),
     );
     match recorded {
         Ok(n) => println!("  saved {n} ZRLE updates in {}", zrle_dir.display()),
         Err(e) => println!("  the ZRLE recording stopped: {e}"),
     }
     println!("{}", stats.detail());
+}
+
+fn check_rect((sw, sh): (u16, u16), x: u16, y: u16, w: u16, h: u16) -> Result<(), String> {
+    if u32::from(x) + u32::from(w) > u32::from(sw)
+        || u32::from(y) + u32::from(h) > u32::from(sh)
+        || !halo_framebuffer::desktop_fits(sw.into(), sh.into())
+    {
+        return Err("rectangle outside the desktop or desktop too large".into());
+    }
+    Ok(())
+}
+
+async fn compressed_len(rd: &mut Rd) -> Result<usize, String> {
+    let len = rd.read_u32().await.map_err(rerr)? as usize;
+    if len > MAX_BODY {
+        return Err(format!("compressed body too large: {len} bytes"));
+    }
+    Ok(len)
 }
 
 /// Records every ZRLE update for `length`: each rectangle as BGRX rows in
@@ -503,10 +494,12 @@ async fn record_zrle(
                 let be = |i: usize| u16::from_be_bytes([head[i], head[i + 1]]);
                 let (x, y, rw, rh) = (be(0), be(2), be(4), be(6));
                 let enc = i32::from_be_bytes([head[8], head[9], head[10], head[11]]);
+                check_rect((w, h), x, y, rw, rh)?;
                 let (uw, uh) = (usize::from(rw), usize::from(rh));
                 let pixels = match enc {
                     m::ENC_ZRLE => {
-                        let len = rd.read_u32().await.map_err(rerr)? as usize;
+                        let len = compressed_len(&mut rd).await?;
+                        ZrleDecoder::working_bytes(uw, uh, len).map_err(|e| e.to_string())?;
                         let mut body = vec![0u8; len];
                         rd.read_exact(&mut body).await.map_err(rerr)?;
                         decoder.decode(uw, uh, &body).map_err(|e| e.to_string())?
@@ -544,7 +537,7 @@ async fn sign_in(
     let mut params = ConnectParams::new(t.host.clone(), t.port);
     params.apple = t.apple889;
     let hs = connect(&params).await.expect("connect");
-    let offered = hs.offered().to_vec();
+    let offered = hs.offered();
     let authed = match &t.user {
         Some(user) if offered.contains(&m::SEC_ARD) => hs.auth_ard(user, &t.password).await,
         _ if offered.contains(&m::SEC_VNC) && !t.password.is_empty() => {
@@ -578,6 +571,7 @@ struct Counting {
     read: Arc<AtomicU64>,
     /// With `--capture`, every byte read also goes here (`raw.bin`).
     tee: Option<std::fs::File>,
+    tee_error: Arc<OnceLock<io::Error>>,
 }
 
 impl AsyncRead for Counting {
@@ -594,7 +588,8 @@ impl AsyncRead for Counting {
             let this = &mut *self;
             if let Some(tee) = &mut this.tee {
                 use std::io::Write as _;
-                if tee.write_all(&buf.filled()[before..]).is_err() {
+                if let Err(e) = tee.write_all(&buf.filled()[before..]) {
+                    let _ = this.tee_error.set(e);
                     this.tee = None;
                 }
             }
@@ -688,7 +683,10 @@ impl Stats {
     }
 
     fn decode_ms(&self) -> Option<f64> {
-        (self.decoded > 0).then(|| self.decode_time.as_secs_f64() * 1e3 / self.decoded as f64)
+        if self.decoded == 0 {
+            return None;
+        }
+        Some(self.decode_time.as_secs_f64() * 1e3 / self.decoded as f64)
     }
 
     fn detail(&self) -> String {
@@ -778,6 +776,7 @@ fn table(results: &[(String, Stats)]) -> String {
 
 /// One ZRLE rectangle for the decode thread.
 struct DecodeJob {
+    _permit: tokio::sync::OwnedSemaphorePermit,
     w: usize,
     h: usize,
     body: Vec<u8>,
@@ -819,10 +818,19 @@ async fn run(
     capture: Option<&Path>,
 ) -> Stats {
     let read = Arc::new(AtomicU64::new(0));
+    let tee_error = Arc::new(OnceLock::new());
+    let tee = capture.and_then(|dir| match std::fs::File::create(dir.join("raw.bin")) {
+        Ok(file) => Some(file),
+        Err(e) => {
+            let _ = tee_error.set(e);
+            None
+        }
+    });
     let stream: Box<dyn VncStream> = Box::new(Counting {
         inner: stream,
         read: read.clone(),
-        tee: capture.and_then(|dir| std::fs::File::create(dir.join("raw.bin")).ok()),
+        tee,
+        tee_error: tee_error.clone(),
     });
     let (rd, mut wr) = tokio::io::split(stream);
     let mut rd = BufReader::with_capacity(256 * 1024, rd);
@@ -846,7 +854,7 @@ async fn run(
     msg.extend(m::set_encodings(&setup.encodings()));
     msg.extend(m::update_request(false, 0, 0, size.0, size.1));
     if let Some(us) = setup.auto {
-        msg.extend(auto_framebuffer_update(us, size));
+        msg.extend(apple::auto_framebuffer_update(us, size.0, size.1));
     }
     let started = Instant::now();
     let mut cx = RunCtx {
@@ -858,6 +866,7 @@ async fn run(
         read: &read,
         started,
         jobs,
+        budget: Arc::new(tokio::sync::Semaphore::new(MAX_PIXEL_BYTES)),
         last_header: None,
         first_done: None,
         capture: capture.map(|dir| Capture {
@@ -869,22 +878,37 @@ async fn run(
         update_no: 0,
         layout: false,
     };
-    let end = match cx.wr.write_all(&msg).await {
-        Err(e) => format!("write failed: {e}"),
+    let (mut end, mut partial) = match cx.wr.write_all(&msg).await {
+        Err(e) => (format!("write failed: {e}"), true),
         Ok(()) => match tokio::time::timeout(length, cx.read_loop()).await {
-            Err(_) => "time is up".into(),
-            Ok(Ok(())) => "the server closed the connection".into(),
-            Ok(Err(e)) => e,
+            Err(_) => ("time is up".into(), false),
+            Ok(Ok(())) => ("the server closed the connection".into(), false),
+            Ok(Err(e)) => (e, true),
         },
     };
     let first_done = cx.first_done;
     if let Some(c) = &cx.capture {
-        let _ = std::fs::write(c.dir.join("index.tsv"), &c.index);
-        println!(
-            "  saved {} pieces in Apple encodings in {}",
-            c.pieces,
-            c.dir.display()
-        );
+        if let Some(e) = tee_error.get() {
+            partial = true;
+            end.push_str(&format!("; raw.bin: {e}"));
+        }
+        if let Err(e) = std::fs::write(c.dir.join("index.tsv"), &c.index) {
+            partial = true;
+            end.push_str(&format!("; index.tsv: {e}"));
+        }
+        if !partial {
+            println!(
+                "  saved {} pieces in Apple encodings in {}",
+                c.pieces,
+                c.dir.display()
+            );
+        } else {
+            end = format!(
+                "partial capture ({} pieces written in {}): {end}",
+                c.pieces,
+                c.dir.display()
+            );
+        }
     }
     drop(cx);
     stats.end = end;
@@ -910,6 +934,7 @@ struct RunCtx<'a> {
     read: &'a AtomicU64,
     started: Instant,
     jobs: Option<std_mpsc::SyncSender<DecodeJob>>,
+    budget: Arc<tokio::sync::Semaphore>,
     last_header: Option<Instant>,
     first_done: Option<Instant>,
     capture: Option<Capture>,
@@ -1029,19 +1054,16 @@ impl RunCtx<'_> {
             let (covered, size) = self.rect().await?;
             pixels += covered;
             if let Some(size) = size {
+                let (w, h) = (u32::from(size.0), u32::from(size.1));
+                if w > MAX_DIMENSION || h > MAX_DIMENSION || !halo_framebuffer::desktop_fits(w, h) {
+                    return Err("desktop too large".into());
+                }
+                if size == self.size && !pushed {
+                    continue;
+                }
                 self.size = size;
                 self.stats.screen = size;
                 resized = true;
-            }
-        }
-        if std::mem::take(&mut self.layout) && !resized {
-            if let Some(us) = self.setup.auto {
-                // A layout clears the arming; the Mac sends one first thing.
-                let msg = auto_framebuffer_update(us, self.size);
-                self.wr
-                    .write_all(&msg)
-                    .await
-                    .map_err(|e| format!("write failed: {e}"))?;
             }
         }
         let done = Instant::now();
@@ -1049,31 +1071,33 @@ impl RunCtx<'_> {
             self.first_done = Some(done);
             self.stats.first = Some(done - self.started);
             self.stats.first_bytes = self.read.load(Ordering::Relaxed);
-            // One request per update, plus the extra ones kept outstanding.
-            if !pushed {
-                self.request(true, self.setup.pipeline).await?;
-            }
-            return Ok(());
+        } else {
+            self.stats.updates += 1;
+            self.stats.pixels += pixels;
+            self.stats.reads.push(done - header);
         }
-        self.stats.updates += 1;
-        self.stats.pixels += pixels;
-        self.stats.reads.push(done - header);
+        let layout = std::mem::take(&mut self.layout);
         if resized {
             self.request(false, 1).await?;
-            if let Some(us) = self.setup.auto {
-                // A new layout clears the arming.
-                let msg = auto_framebuffer_update(us, self.size);
+        }
+        if let Some(us) = self.setup.auto {
+            if resized || layout {
+                let msg = apple::auto_framebuffer_update(us, self.size.0, self.size.1);
                 self.wr
                     .write_all(&msg)
                     .await
                     .map_err(|e| format!("write failed: {e}"))?;
             }
-            Ok(())
-        } else if early || pushed {
-            Ok(())
-        } else {
-            self.request(true, 1).await
+        } else if first {
+            self.request(
+                true,
+                self.setup.pipeline.saturating_sub(usize::from(resized)),
+            )
+            .await?;
+        } else if !early && !resized {
+            self.request(true, 1).await?;
         }
+        Ok(())
     }
 
     /// Reads a u32 length and that much zlib data: one encoding-1000 piece.
@@ -1103,10 +1127,11 @@ impl RunCtx<'_> {
                 .or_insert_with(|| Decompress::new(true));
             inflate_piece(d, body)?
         };
-        c.pieces += 1;
+        let piece = c.pieces + 1;
         let [x, y, w, h] = rect;
-        let file = format!("{:05}_{enc}_{x}_{y}_{w}x{h}.bin", c.pieces);
+        let file = format!("{piece:05}_{enc}_{x}_{y}_{w}x{h}.bin");
         std::fs::write(c.dir.join(&file), &inflated).map_err(|e| format!("{file}: {e}"))?;
+        c.pieces = piece;
         let start: String = inflated
             .iter()
             .take(24)
@@ -1152,6 +1177,9 @@ impl RunCtx<'_> {
         let area = w64 * h64;
         let bpp = u64::from(self.setup.format().bits_per_pixel / 8);
         let rd = &mut *self.rd;
+        if matches!(enc, m::ENC_RAW | m::ENC_ZRLE) {
+            check_rect(self.size, x, y, w, h)?;
+        }
         match enc {
             m::ENC_RAW => {
                 skip(rd, area * bpp).await?;
@@ -1164,12 +1192,17 @@ impl RunCtx<'_> {
                 Ok((0, None))
             }
             m::ENC_ZRLE | ENC_ZLIB => {
-                let len = rd.read_u32().await.map_err(rerr)?;
+                let len = compressed_len(rd).await?;
                 match &self.jobs {
                     Some(jobs) if enc == m::ENC_ZRLE => {
-                        let mut body = vec![0u8; len as usize];
+                        let cost = ZrleDecoder::working_bytes(w.into(), h.into(), len)
+                            .map_err(|e| e.to_string())?;
+                        let permit = self.budget.clone().acquire_many_owned(cost as u32).await
+                            .map_err(|e| e.to_string())?;
+                        let mut body = vec![0u8; len];
                         rd.read_exact(&mut body).await.map_err(rerr)?;
                         let job = DecodeJob {
+                            _permit: permit,
                             w: usize::from(w),
                             h: usize::from(h),
                             body,
@@ -1180,7 +1213,7 @@ impl RunCtx<'_> {
                             self.stats.not_decoded += 1;
                         }
                     }
-                    _ => skip(rd, u64::from(len)).await?,
+                    _ => skip(rd, len as u64).await?,
                 }
                 self.count(name(enc));
                 Ok((area, None))
@@ -1216,7 +1249,7 @@ impl RunCtx<'_> {
                 skip(rd, 3 + u64::from(screens) * 16).await?;
                 self.count(name(enc));
                 // y is the status: 0 is a size that took effect.
-                Ok((0, (y == 0 && (w, h) != self.size).then_some((w, h))))
+                Ok((0, (y == 0).then_some((w, h))))
             }
             APPLE_USER => {
                 let n = rd.read_u16().await.map_err(rerr)?;
@@ -1417,6 +1450,118 @@ mod tests {
     }
 
     #[test]
+    fn capture_changes_only_default_preferences() {
+        let mut setup = Setup {
+            depth: 16,
+            pipeline: 3,
+            early: true,
+            auto: Some(123),
+            ..Setup::baseline("custom")
+        };
+        let capture = setup.for_capture();
+        assert_eq!(capture.prefer[0], APPLE_1000);
+        setup.prefer = capture.prefer.clone();
+        assert_eq!(capture, setup);
+        setup.prefer = vec![ENC_TIGHT];
+        assert_eq!(setup.for_capture(), setup);
+    }
+
+    async fn probe_wire(wire: &[u8], setup: &Setup, dir: Option<&Path>) -> (Stats, Vec<u8>) {
+        let (ours, mut theirs) = tokio::io::duplex(4096);
+        theirs.write_all(wire).await.unwrap();
+        theirs.shutdown().await.unwrap();
+        let stats = run(
+            Box::new(ours),
+            (80, 60),
+            setup,
+            None,
+            Duration::from_secs(1),
+            dir,
+        )
+        .await;
+        let mut sent = Vec::new();
+        theirs.read_to_end(&mut sent).await.unwrap();
+        (stats, sent)
+    }
+
+    #[tokio::test]
+    async fn first_pushed_resize_requests_full_screen_and_rearms() {
+        let mut setup = Setup::baseline("pushed");
+        setup.auto = Some(123);
+        for (enc, w) in [
+            (m::ENC_DESKTOP_SIZE, 90),
+            (m::ENC_EXTENDED_DESKTOP_SIZE, 80),
+        ] {
+            let mut wire = m::update_header(1);
+            wire.extend(m::rect_header(0, 0, w, 60, enc));
+            if enc == m::ENC_EXTENDED_DESKTOP_SIZE {
+                wire.extend([0; 4]);
+            }
+            let (stats, sent) = probe_wire(&wire, &setup, None).await;
+            assert_eq!(stats.screen, (w, 60));
+            let mut expected = m::set_pixel_format(&setup.format());
+            expected.extend(m::set_encodings(&setup.encodings()));
+            for width in [80, w] {
+                expected.extend(m::update_request(false, 0, 0, width, 60));
+                expected.extend(apple::auto_framebuffer_update(123, width, 60));
+            }
+            assert_eq!(sent, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_rectangles_fail_before_reading_the_body() {
+        for (enc, width, reason) in [
+            (m::ENC_RAW, u16::MAX, "outside the desktop"),
+            (m::ENC_ZRLE, 80, "body too large"),
+        ] {
+            let mut wire = m::update_header(1);
+            wire.extend(m::rect_header(0, 0, width, 60, enc));
+            wire.extend((MAX_BODY as u32 + 1).to_be_bytes());
+            let (stats, _) = probe_wire(&wire, &Setup::baseline("limits"), None).await;
+            assert!(stats.end.contains(reason), "{}", stats.end);
+            let (ours, mut theirs) = tokio::io::duplex(4096);
+            theirs.write_all(&wire).await.unwrap();
+            theirs.shutdown().await.unwrap();
+            let dir = std::env::temp_dir().join(format!("probe-limits-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let error = record_zrle(Box::new(ours), (80, 60), None, &dir, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_reports_both_missing_outputs() {
+        let dir = std::env::temp_dir().join(format!("probe-output-{}", std::process::id()));
+        for file in ["raw.bin", "index.tsv"] {
+            std::fs::create_dir_all(dir.join(file)).unwrap();
+        }
+        let (stats, _) = probe_wire(&[m::S_BELL], &Setup::baseline("capture"), Some(&dir)).await;
+        std::fs::remove_dir_all(dir).unwrap();
+        for detail in ["partial capture", "raw.bin", "index.tsv"] {
+            assert!(stats.end.contains(detail), "{}", stats.end);
+        }
+    }
+
+    #[tokio::test]
+    async fn tee_write_failure_is_retained_without_losing_input() {
+        let (ours, mut theirs) = tokio::io::duplex(16);
+        theirs.write_all(&[m::S_BELL]).await.unwrap();
+        let mut stream = Counting {
+            inner: Box::new(ours),
+            read: Arc::new(AtomicU64::new(0)),
+            tee: Some(std::fs::File::open(std::env::current_exe().unwrap()).unwrap()),
+            tee_error: Arc::new(OnceLock::new()),
+        };
+        assert_eq!(stream.read_u8().await.unwrap(), m::S_BELL);
+        assert!(stream.tee_error.get().is_some());
+        assert!(stream.tee.is_none());
+    }
+
+    #[test]
     fn options_build_a_setup() {
         let args = [
             "--encodings",
@@ -1438,12 +1583,13 @@ mod tests {
             (3, true, 4)
         );
         assert!(!opts.sweep);
-        assert_eq!(Setup::halo("x").encodings(), m::CLIENT_ENCODINGS);
+        assert_eq!(Setup::baseline("x").encodings(), m::CLIENT_ENCODINGS);
     }
 
     #[test]
     fn pushed_updates_are_armed_with_sixteen_bytes() {
-        let msg = auto_framebuffer_update(33_333, (1920, 1080));
+        // Apple message 9 layout from zdesk’s src/vnc_apple.rs (MIT), see the spike note.
+        let msg = apple::auto_framebuffer_update(33_333, 1920, 1080);
         assert_eq!(
             msg,
             [9, 0, 0, 1, 0, 0, 0x82, 0x35, 0, 0, 0, 0, 0x07, 0x80, 0x04, 0x38]
@@ -1453,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sweep_starts_with_what_halo_does_today() {
+    fn the_sweep_starts_with_one_late_zrle_request() {
         let s = sweep();
         assert_eq!(s[0].encodings(), m::CLIENT_ENCODINGS);
         assert_eq!((s[0].depth, s[0].pipeline, s[0].early), (24, 1, false));
@@ -1530,7 +1676,7 @@ mod tests {
 
     #[tokio::test]
     async fn measures_updates_from_the_test_server() {
-        let stats = measure(Setup::halo("halo")).await;
+        let stats = measure(Setup::baseline("baseline")).await;
         assert_eq!(stats.end, "time is up", "{}", stats.detail());
         assert!(stats.first.is_some(), "{}", stats.detail());
         assert!(stats.updates >= 5, "{}", stats.detail());
@@ -1542,17 +1688,52 @@ mod tests {
             stats.detail()
         );
         assert!(stats.coverage() > 50.0, "{}", stats.detail());
-        assert!(table(&[("halo".into(), stats)]).contains("ZRLE×"));
+        assert!(table(&[("baseline".into(), stats)]).contains("ZRLE×"));
     }
 
     #[tokio::test]
     async fn keeps_several_requests_outstanding() {
-        let mut setup = Setup::halo("pipelined");
+        let mut setup = Setup::baseline("pipelined");
         setup.pipeline = 3;
         setup.early = true;
-        let stats = measure(setup).await;
-        assert_eq!(stats.end, "time is up", "{}", stats.detail());
-        assert!(stats.updates >= 5, "{}", stats.detail());
+        let (ours, mut peer) = tokio::io::duplex(4096);
+        let probe = run(
+            Box::new(ours),
+            (80, 60),
+            &setup,
+            None,
+            Duration::from_secs(2),
+            None,
+        );
+        let server = async {
+            let mut initial = m::set_pixel_format(&setup.format());
+            initial.extend(m::set_encodings(&setup.encodings()));
+            initial.extend(m::update_request(false, 0, 0, 80, 60));
+            let mut received = vec![0; initial.len()];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, initial);
+            peer.write_all(&m::update_header(0)).await.unwrap();
+
+            // Withhold the next update until all three requests are on the wire.
+            let request = m::update_request(true, 0, 0, 80, 60);
+            received.resize(request.len(), 0);
+            for _ in 0..3 {
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, request);
+            }
+            peer.write_all(&m::update_header(1)).await.unwrap();
+            // Early polling replenishes the pipeline before the rectangle arrives.
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            peer.write_all(&m::rect_header(0, 0, 1, 1, m::ENC_RAW))
+                .await
+                .unwrap();
+            peer.write_all(&[0; 4]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert_eq!(peer.read(&mut received).await.unwrap(), 0, "extra requests");
+        };
+        let (stats, ()) = tokio::join!(probe, server);
+        assert_eq!(stats.updates, 1, "{}", stats.detail());
     }
 
     /// What a Mac on macOS 26 sent after an encoding-1000 rectangle header

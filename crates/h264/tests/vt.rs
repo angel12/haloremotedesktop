@@ -124,3 +124,12 @@ fn the_platform_decoder_decodes_real_colours() {
     );
     assert!(near(shot.centre, RED), "{shot:?}");
 }
+
+#[test]
+fn repeated_invalid_parameter_sets_do_not_count_as_a_successful_update() {
+    let mut decoder = VtDecoder::new();
+    let invalid = [0, 0, 1, 0x67, 0, 0, 1, 0x68];
+    for _ in 0..2 {
+        assert!(decode_one(&mut decoder, &invalid).is_err());
+    }
+}

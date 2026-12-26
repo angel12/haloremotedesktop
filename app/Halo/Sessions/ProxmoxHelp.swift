@@ -18,13 +18,6 @@ enum ProxmoxHelp {
     static let footnote = "Without VM.PowerMgmt the console works, but the power menu's actions are refused."
 }
 
-struct ProxmoxHelpView: View {
-    var body: some View {
-        SetupHelpView(title: ProxmoxHelp.title, steps: ProxmoxHelp.steps, footnote: ProxmoxHelp.footnote,
-                      doneIdentifier: "proxmoxHelpDone")
-    }
-}
-
 /// "How to Make a Token…": opens the setup help in a sheet.
 struct ProxmoxHelpButton: View {
     @State private var showing = false
@@ -32,6 +25,9 @@ struct ProxmoxHelpButton: View {
     var body: some View {
         Button("How to Make a Token…", systemImage: "questionmark.circle") { showing = true }
             .accessibilityIdentifier("proxmoxHelp")
-            .sheet(isPresented: $showing) { ProxmoxHelpView() }
+            .sheet(isPresented: $showing) {
+                SetupHelpView(title: ProxmoxHelp.title, steps: ProxmoxHelp.steps, footnote: ProxmoxHelp.footnote,
+                              doneIdentifier: "proxmoxHelpDone")
+            }
     }
 }

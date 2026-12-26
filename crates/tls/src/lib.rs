@@ -58,6 +58,21 @@ pub struct Presented {
     pub chain: Vec<CertificateDer<'static>>,
 }
 
+/// Whether this device authorizes the server for `host`: SAN identity and
+/// successful platform verification. The OS gets `SYSTEM_TRUST_LIMIT`; no answer
+/// is false. A CA-authorized renewal may supersede a previous manual pin.
+pub fn check_system_trust(
+    presented: &Presented,
+    host: &str,
+) -> impl std::future::Future<Output = bool> + Send + 'static {
+    let leaf = presented.leaf.clone();
+    let chain = presented.chain.clone();
+    let host = host.to_owned();
+    within(SYSTEM_TRUST_LIMIT, move || {
+        system_trust_for_host(&leaf, &chain, &host, Vec::new())
+    })
+}
+
 /// Runs a blocking `check` off the runtime; false if it takes longer than
 /// `limit` or fails. (A check that outlives the limit is left to finish on
 /// its own blocking thread.)

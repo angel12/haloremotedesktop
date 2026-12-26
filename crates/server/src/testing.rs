@@ -25,6 +25,14 @@ use crate::{api, serve, store, web, AppState, Config, DataDir, Db, ManualClock, 
 /// Where [`TestServer`]'s clock starts (2023-11-14).
 pub const TEST_EPOCH: i64 = 1_700_000_000;
 
+/// Pick a well-formed code outside all three accepted time steps.
+pub fn wrong_totp(secret: &[u8], now: i64) -> String {
+    (0..4)
+        .map(|n| format!("{n:06}"))
+        .find(|code| halo_server_auth::verify_totp(secret, code, now.try_into().unwrap()).is_none())
+        .unwrap()
+}
+
 /// A user created directly in the store with password and TOTP set.
 #[derive(Debug, Clone)]
 pub struct TestUser {
@@ -223,13 +231,7 @@ impl TestServer {
 
     /// Stops the server and waits for it.
     pub async fn stop(mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
-        if let Some(task) = self.task.take() {
-            task.abort();
-            let _ = task.await;
-        }
+        self.pause().await;
     }
 }
 

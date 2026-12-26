@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use halo_core_model::{InsecureAck, KnownHost, PinnedCert, SCHEMA_VERSION};
-use halo_core_sync::{cycle_breaks, merge, stamp, Payload};
+use halo_core_sync::{cycle_breaks, merge, stamp};
 use halo_core_vault::{VaultError, VaultKey};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::repository::quarantine_reason;
+use crate::sync::MergeOutbox;
 use crate::{
     rules_for, InboxRow, RecordRow, RepoError, Repository, RTYPE_DELETED_MARKER,
     RTYPE_INSECURE_ACK, RTYPE_KNOWN_HOST, RTYPE_NODE, RTYPE_PINNED_CERT,
@@ -51,16 +52,7 @@ impl Repository {
     /// remote records"). The remote version is kept in every case, so the
     /// next push carries the server's change tag.
     pub fn merge_remote(&mut self, remote: &InboxRow, now_ms: i64) -> Result<Merged, RepoError> {
-        let remote_row = RecordRow {
-            id: remote.id,
-            rtype: remote.rtype.clone(),
-            schema: remote.schema,
-            envelope: remote.envelope.clone(),
-            deleted: false,
-            version: Some(remote.version.clone()),
-        };
         let local = self.store().get(remote.id)?;
-        let dirty = self.store().outbox_entry(remote.id)?;
 
         if local
             .as_ref()
@@ -70,17 +62,27 @@ impl Repository {
             // fetch): nothing to merge; any local edit stays queued.
             return Ok(Merged::Unchanged);
         }
+        let remote_row = RecordRow {
+            id: remote.id,
+            rtype: remote.rtype.clone(),
+            schema: remote.schema,
+            envelope: remote.envelope.clone(),
+            deleted: false,
+            version: Some(remote.version.clone()),
+        };
+        let dirty = self.store().outbox_entry(remote.id)?;
         if remote.schema > SCHEMA_VERSION {
             // Written by a newer app: keep it untouched (read-only here).
             // An unpushed local edit is set aside first, never overwritten.
             if local.is_some() && dirty.is_some() {
-                self.store_mut().quarantine(
-                    remote.id,
-                    "superseded by a newer version of Halo",
+                self.store_mut().put_merged(
+                    &remote_row,
+                    MergeOutbox::Quarantine("superseded by a newer version of Halo"),
                     now_ms,
                 )?;
+            } else {
+                self.store_mut().put_remote(&remote_row)?;
             }
-            self.store_mut().put_remote(&remote_row)?;
             return Ok(Merged::Changed);
         }
         let theirs = match self.payload(&remote_row) {
@@ -89,13 +91,14 @@ impl Repository {
                 // Sealed under a key this device lacks: keep it untouched, as
                 // for a newer schema, rather than quarantining it.
                 if local.is_some() && dirty.is_some() {
-                    self.store_mut().quarantine(
-                        remote.id,
-                        "superseded by a copy this device can't open yet",
+                    self.store_mut().put_merged(
+                        &remote_row,
+                        MergeOutbox::Quarantine("superseded by a copy this device can't open yet"),
                         now_ms,
                     )?;
+                } else {
+                    self.store_mut().put_remote(&remote_row)?;
                 }
-                self.store_mut().put_remote(&remote_row)?;
                 return Ok(Merged::Changed);
             }
             Err(e) => {
@@ -129,8 +132,11 @@ impl Repository {
             Ok(p) => p,
             Err(e) => {
                 let reason = quarantine_reason(&e);
-                self.store_mut().quarantine(remote.id, &reason, now_ms)?;
-                self.store_mut().put_remote(&remote_row)?;
+                self.store_mut().put_merged(
+                    &remote_row,
+                    MergeOutbox::Quarantine(&reason),
+                    now_ms,
+                )?;
                 return Ok(Merged::Changed);
             }
         };
@@ -148,8 +154,11 @@ impl Repository {
         };
         let merged = merge(rules_for(&remote.rtype), &ours, &theirs);
         if merged == theirs {
-            self.store_mut().put_remote(&remote_row)?;
-            self.store_mut().drop_outbox(remote.id, entry.generation)?;
+            self.store_mut().put_merged(
+                &remote_row,
+                MergeOutbox::Clear(entry.generation),
+                now_ms,
+            )?;
             return Ok(if ours == theirs {
                 Merged::Unchanged
             } else {
@@ -157,9 +166,9 @@ impl Repository {
             });
         }
         let mut row = self.seal_merged(&remote_row, &merged)?;
-        row.version = Some(remote.version.clone());
-        self.store_mut().put_remote(&row)?;
-        self.store_mut().requeue(remote.id, now_ms)?;
+        row.version = remote_row.version;
+        self.store_mut()
+            .put_merged(&row, MergeOutbox::Renew, now_ms)?;
         Ok(Merged::Requeued)
     }
 
@@ -168,10 +177,9 @@ impl Repository {
     /// trust records.
     pub fn drain_inbox(&mut self, now_ms: i64) -> Result<DrainReport, RepoError> {
         const PENDING_REPORT: &str = "sync_pending_drain_report";
-        let recovering = self.store().meta_get(PENDING_REPORT)?.is_some();
-        let mut report: DrainReport = self
-            .store()
-            .meta_get(PENDING_REPORT)?
+        let pending = self.store().meta_get(PENDING_REPORT)?;
+        let recovering = pending.is_some();
+        let mut report: DrainReport = pending
             .map(|bytes| serde_json::from_slice(&bytes))
             .transpose()?
             .unwrap_or_default();
@@ -220,13 +228,9 @@ impl Repository {
                     continue;
                 }
                 match self.merge_remote(entry, now_ms)? {
-                    Merged::Unchanged => {
+                    Merged::Changed | Merged::Unchanged => {
                         // A previous attempt may have committed this row but failed
                         // before the caller refreshed its in-memory view.
-                        report.changed.push(entry.id);
-                        report.types.insert(entry.rtype.clone());
-                    }
-                    Merged::Changed => {
                         report.changed.push(entry.id);
                         report.types.insert(entry.rtype.clone());
                     }
@@ -370,6 +374,10 @@ impl Repository {
                 continue;
             };
             let (host, port, kind, added, id) = key(&item);
+            if id != row.id {
+                // Leave quarantine to load_rows. This id may belong to another record.
+                continue;
+            }
             let slot = newest.entry((host, port, kind)).or_insert((added, id));
             if (added, id) > *slot {
                 *slot = (added, id);
@@ -471,7 +479,7 @@ impl Repository {
                 }
                 continue;
             }
-            let old = match self.payload(&row) {
+            let mut payload = match self.payload(&row) {
                 Ok(p) => p,
                 Err(RepoError::Vault(VaultError::CredentialKeyUnavailable(_))) => {
                     // Unreadable only for lack of a key we may get later: carry
@@ -498,12 +506,8 @@ impl Repository {
                     continue;
                 }
             };
-            let mut c = Default::default();
-            stamp(rules_for(&row.rtype), None, &old.r, &mut c, at);
-            let payload = Payload {
-                r: old.r.clone(),
-                c,
-            };
+            payload.c.clear();
+            stamp(rules_for(&row.rtype), None, &payload.r, &mut payload.c, at);
             let sealed = sealer
                 .as_ref()
                 .unwrap_or(self)
@@ -529,7 +533,7 @@ fn is_synced_record(rtype: &str) -> bool {
 
 /// Records that belong to the vault (not the header). Overlays are the
 /// member's own, so a vault copy or restore carries them over unchanged.
-fn is_vault_record(rtype: &str) -> bool {
+pub(crate) fn is_vault_record(rtype: &str) -> bool {
     [
         RTYPE_NODE,
         crate::RTYPE_CREDENTIAL,
@@ -546,6 +550,7 @@ mod tests {
     use super::*;
     use crate::Store;
     use halo_core_model::{Node, Protocol};
+    use halo_core_sync::Payload;
 
     fn device(key: &VaultKey) -> Repository {
         Repository::new_verified(Store::open_in_memory().unwrap(), key.clone(), 1)
@@ -802,6 +807,113 @@ mod tests {
     }
 
     #[test]
+    fn failed_outbox_mutation_rolls_back_the_merge_until_retry() {
+        for (operation, keep_local_edit) in [("DELETE", false), ("UPDATE", true)] {
+            let key = VaultKey::generate();
+            let (mut source, mut target) = (device(&key), device(&key));
+            let mut folder = Node::new_folder("Prod", None, "V");
+            let id = folder.id;
+            source.save_node(&folder, 1_000).unwrap();
+            target
+                .merge_remote(&sent(&source, id, b"v1"), 1_500)
+                .unwrap();
+            let mut local = folder.clone();
+            if keep_local_edit {
+                local.notes = "local notes".into();
+            } else {
+                local.name = "old name".into();
+            }
+            target.save_node(&local, 2_000).unwrap();
+            folder.name = "server name".into();
+            source.save_node(&folder, 3_000).unwrap();
+            target
+                .store_mut()
+                .inbox_put(&sent(&source, id, b"v2"))
+                .unwrap();
+            let original = target.store().get(id).unwrap().unwrap();
+            let pending = target.store().outbox_entry(id).unwrap().unwrap();
+
+            target
+                .store()
+                .conn
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail_outbox BEFORE {operation} ON outbox
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+                ))
+                .unwrap();
+            assert!(target.drain_inbox(4_000).is_err());
+            assert_eq!(target.store().get(id).unwrap(), Some(original));
+            assert_eq!(target.store().outbox_entry(id).unwrap(), Some(pending));
+            assert_eq!(target.store().inbox().unwrap().len(), 1);
+
+            target
+                .store()
+                .conn
+                .execute_batch("DROP TRIGGER fail_outbox")
+                .unwrap();
+            let mut target = Repository::new_verified(target.into_store(), key, 1);
+            let report = target.drain_inbox(5_000).unwrap();
+            assert_eq!(
+                target.store().get(id).unwrap().unwrap().version.as_deref(),
+                Some(&b"v2"[..])
+            );
+            assert!(target.store().inbox().unwrap().is_empty());
+            let after = target.store().outbox_entry(id).unwrap();
+            if keep_local_edit {
+                folder.notes = local.notes;
+                assert!(after.unwrap().generation > pending.generation);
+                assert_eq!(report.queued, vec![id]);
+            } else {
+                assert_eq!(after, None);
+                assert!(report.queued.is_empty());
+            }
+            assert_eq!(node(&mut target, id), folder);
+        }
+    }
+
+    #[test]
+    fn failed_remote_replacement_keeps_the_dirty_record_out_of_quarantine() {
+        let mut target = device(&VaultKey::generate());
+        let folder = Node::new_folder("Local", None, "V");
+        target.save_node(&folder, 1_000).unwrap();
+        let mut remote = sent(&target, folder.id, b"v2");
+        remote.schema = SCHEMA_VERSION + 1;
+        let original = target.store().get(folder.id).unwrap().unwrap();
+        let pending = target.store().outbox_entry(folder.id).unwrap().unwrap();
+        target
+            .store()
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_replace BEFORE INSERT ON records
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        assert!(target.merge_remote(&remote, 2_000).is_err());
+        assert_eq!(target.store().get(folder.id).unwrap(), Some(original));
+        assert_eq!(
+            target.store().outbox_entry(folder.id).unwrap(),
+            Some(pending)
+        );
+        assert_eq!(target.store().quarantine_count().unwrap(), 0);
+
+        target
+            .store()
+            .conn
+            .execute_batch("DROP TRIGGER fail_replace")
+            .unwrap();
+        assert_eq!(
+            target.merge_remote(&remote, 3_000).unwrap(),
+            Merged::Changed
+        );
+        assert_eq!(
+            target.store().get(folder.id).unwrap().unwrap().schema,
+            remote.schema
+        );
+        assert_eq!(target.store().outbox_entry(folder.id).unwrap(), None);
+        assert_eq!(target.store().quarantine_count().unwrap(), 1);
+    }
+
+    #[test]
     fn an_unreadable_remote_copy_is_quarantined_and_the_local_kept() {
         let key = VaultKey::generate();
         let mut mac = device(&key);
@@ -935,6 +1047,49 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert!(kept.iter().any(|a| a.id == newer.id));
         assert!(kept.iter().any(|a| a.id == other.id));
+    }
+
+    #[test]
+    fn mismatched_trust_id_cannot_remove_an_unrelated_node_or_valid_host() {
+        let key = VaultKey::generate();
+        let (mut source, mut target) = (device(&key), device(&key));
+        let folder = Node::new_folder("unrelated", None, "V");
+        target.save_node(&folder, 1).unwrap();
+        let host = target
+            .trust_host("db01", 22, "ssh-ed25519", "SHA256:valid", 2_000)
+            .unwrap();
+        // A malformed loser would delete the folder. A malformed winner would
+        // instead cause the real host to be removed.
+        for added in [1_000, 3_000] {
+            let mut bad = KnownHost::new("db01", 22, "ssh-ed25519", "SHA256:bad", added);
+            let row_id = bad.id;
+            bad.id = folder.id;
+            let payload = Payload {
+                r: serde_json::to_value(bad).unwrap(),
+                c: Default::default(),
+            };
+            let row = source
+                .seal_payload(row_id, RTYPE_KNOWN_HOST, &payload)
+                .unwrap();
+            source.store_mut().put_remote(&row).unwrap();
+            target
+                .store_mut()
+                .inbox_put(&sent(&source, row_id, b"v"))
+                .unwrap();
+            let report = target.drain_inbox(4_000).unwrap();
+            assert!(report.queued.is_empty());
+            assert_eq!(node(&mut target, folder.id), folder);
+            assert_eq!(
+                target.load_known_hosts(4_000).unwrap(),
+                std::slice::from_ref(&host)
+            );
+            assert!(target
+                .store()
+                .quarantined()
+                .unwrap()
+                .iter()
+                .any(|q| q.id == row_id));
+        }
     }
 
     #[test]
@@ -1176,7 +1331,6 @@ mod tests {
 
     #[test]
     fn an_old_format_dirty_credential_merges_with_a_keyed_remote_and_reseals_keyed() {
-        use crate::RTYPE_CREDENTIAL;
         use halo_core_model::{Credential, CredentialSecret, SecretText};
         let vk = VaultKey::generate();
         let vid = Uuid::new_v4();
@@ -1194,35 +1348,20 @@ mod tests {
         // The local device saved the credential in the old format and has it queued.
         let mut local = device(&vk);
         local.save_credential(&c, 1).unwrap();
-        let mut local = Repository::new_verified(local.into_store(), vk.clone(), 1).with_cak(cak);
         // The other device edits the username later and syncs keyed.
         remote_dev
             .store_mut()
             .put_remote(&local.store().get(c.id).unwrap().unwrap())
             .unwrap();
+        let mut mine = c.clone();
         c.username = "remote-user".into();
         remote_dev.save_credential(&c, 5_000).unwrap();
-        // Meanwhile the local device edits the name after migrating nothing.
-        let mut mine = c.clone();
-        mine.username = "u".into();
+        // The local device edits the name while still writing the old format.
         mine.name = "local-name".into();
         local.save_credential(&mine, 6_000).unwrap();
-        let schema_before = local.store().get(c.id).unwrap().unwrap().schema;
-        assert_eq!(
-            schema_before,
-            halo_core_model::CREDENTIAL_KEYED_SCHEMA_VERSION
-        );
-        // Force the dirty local row back to the old format to exercise the cross-format merge.
-        let old_payload = local
-            .payload(&local.store().get(c.id).unwrap().unwrap())
-            .unwrap();
-        let plain = Repository::new_verified(Store::open_in_memory().unwrap(), vk.clone(), 1);
-        let old_row = plain
-            .seal_payload(c.id, RTYPE_CREDENTIAL, &old_payload)
-            .unwrap();
-        local.store_mut().put_local(&old_row, 6_001).unwrap();
         assert_eq!(local.store().get(c.id).unwrap().unwrap().schema, 2);
 
+        let mut local = local.with_cak(cak);
         let incoming = sent(&remote_dev, c.id, b"v2");
         assert_eq!(
             incoming.schema,

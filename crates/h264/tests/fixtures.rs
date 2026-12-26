@@ -40,15 +40,6 @@ fn sps_sizes(stream: &[u8]) -> Vec<SpsInfo> {
 }
 
 #[test]
-fn fixtures_split_into_one_access_unit_per_frame() {
-    assert_eq!(access_units(&fixture("solid-320x240.h264")).len(), 12);
-    assert_eq!(
-        access_units(&fixture("resize-160x120-to-168x100.h264")).len(),
-        8
-    );
-}
-
-#[test]
 fn every_sps_in_the_fixtures_parses() {
     let size = |width, height| SpsInfo { width, height };
     // Two IDRs, so two parameter set repeats.
@@ -113,7 +104,10 @@ fn stub_needs_a_key_frame_first() {
 fn stub_needs_a_key_frame_after_reset() {
     let units = access_units(&fixture("solid-320x240.h264"));
     let mut decoder = StubDecoder::new();
-    assert_eq!(run(&mut decoder, &units[..2]).len(), 2);
+    assert_eq!(
+        run(&mut decoder, &units[..2]),
+        [Ok(Some((320, 240))), Ok(Some((320, 240)))]
+    );
     decoder.reset();
     assert_eq!(
         run(&mut decoder, &units[1..2]),

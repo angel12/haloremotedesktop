@@ -17,8 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
 
-use crate::annexb::{nal_type, nal_units, ParameterSets, NAL_IDR, NAL_SLICE};
-use crate::sps::parse_sps;
+use crate::annexb::ParameterSets;
 use crate::yuv::{self, Planes};
 use crate::{DecodeError, DecodedFrame, H264Decoder};
 
@@ -279,10 +278,8 @@ impl FfmpegDecoder {
         if width == 0 || height == 0 || head.data[..3].iter().any(|p| p.is_null()) {
             return Err(DecodeError::Corrupt("FFmpeg returned an empty picture"));
         }
-        let strides: Vec<usize> = head.linesize[..3]
-            .iter()
-            .map(|&s| usize::try_from(s).unwrap_or(0))
-            .collect();
+        let strides: [usize; 3] =
+            std::array::from_fn(|i| usize::try_from(head.linesize[i]).unwrap_or(0));
         let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
         if strides[0] < width || strides[1] < cw || strides[2] < cw {
             return Err(DecodeError::Corrupt("FFmpeg returned unexpected strides"));
@@ -305,9 +302,7 @@ impl FfmpegDecoder {
         };
         self.pixels.resize(width * height * 4, 0);
         yuv::to_bgra(&planes, &mut self.pixels);
-        let size =
-            |n: usize| u32::try_from(n).map_err(|_| DecodeError::Corrupt("picture too large"));
-        Ok((size(width)?, size(height)?))
+        Ok((width as u32, height as u32))
     }
 }
 
@@ -317,33 +312,10 @@ impl H264Decoder for FfmpegDecoder {
         au: &[u8],
         f: &mut dyn FnMut(DecodedFrame<'_>),
     ) -> Result<bool, DecodeError> {
-        let nals = nal_units(au);
-        if nals.is_empty() {
-            return if au.is_empty() {
-                Ok(false)
-            } else {
-                Err(DecodeError::Corrupt("no Annex-B start code"))
-            };
+        if au.is_empty() {
+            return Ok(false);
         }
-        if self.params.update(&nals) {
-            if let Some(sps) = self.params.sps() {
-                parse_sps(sps)?;
-            }
-        }
-        let mut has_slice = false;
-        for nal in &nals {
-            match nal_type(nal) {
-                NAL_IDR => {
-                    self.seen_idr = true;
-                    has_slice = true;
-                }
-                NAL_SLICE if !self.seen_idr || self.params.sps().is_none() => {
-                    return Err(DecodeError::NeedKeyframe);
-                }
-                NAL_SLICE => has_slice = true,
-                _ => {}
-            }
-        }
+        let has_slice = self.params.validate_access_unit(au, &mut self.seen_idr)?;
         if !self.send(au)? {
             self.seen_idr = false;
             return Err(DecodeError::Corrupt("FFmpeg rejected the data"));

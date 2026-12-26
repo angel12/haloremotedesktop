@@ -8,6 +8,8 @@ struct HaloApp: App {
     #endif
 
     init() {
+        // Clear any private clipboard staging left by a previous process.
+        try? FileManager.default.removeItem(at: RDPClipboard.stagingRoot)
         #if DEBUG && os(iOS)
         // UI tests: XCUITest waits for animations to finish after every step. On a busy
         // CI runner, closing the sign-in sheet as a session connected sometimes left one

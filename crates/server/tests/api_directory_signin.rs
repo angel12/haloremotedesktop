@@ -4,70 +4,21 @@
 mod common;
 
 use common::browser::Browser;
+use common::directory::{env, env_with, save, settings};
 use common::{client, expect_error};
-use halo_ldap_testserver::{
-    Directory as TestDir, LdapTestServer, Profile, TestCa, SEED_PASSWORD, SERVICE_PASSWORD,
-};
+use halo_ldap_testserver::{Directory as TestDir, LdapTestServer, Profile, TestCa, SEED_PASSWORD};
 use halo_server::store;
-use halo_server::testing::TestServer;
+use halo_server::testing::{wrong_totp, TestServer};
 use halo_server_api::{
     AccountSource, ApiError, DeviceInfo, EnrolTotpRequest, ErrorCode, RefreshRequest,
     RefreshResponse, SignInRequest, SignInResponse,
 };
 use halo_server_auth::{totp_at, TotpSecret};
-use halo_server_ldap::{LdapSettings, Preset, Provisioning};
+use halo_server_ldap::Provisioning;
 use reqwest::StatusCode;
-
-struct Env {
-    server: TestServer,
-    ldap: LdapTestServer,
-    dir: TestDir,
-}
-
-fn settings(profile: Profile, td: &TestDir, url: &str) -> LdapSettings {
-    let preset = match profile {
-        Profile::ActiveDirectory => Preset::ActiveDirectory,
-        Profile::Generic => Preset::Generic,
-    };
-    let mut s = LdapSettings::preset_defaults(preset);
-    s.enabled = true;
-    s.urls = vec![url.to_string()];
-    s.allow_unencrypted = true;
-    s.bind_dn = td.service_dn();
-    s.bind_password = SERVICE_PASSWORD.to_string();
-    s.user_base = format!("ou=people,{}", td.base_dn());
-    s.group_base = format!("ou=groups,{}", td.base_dn());
-    s.require_totp = false;
-    s
-}
 
 fn group_dn(td: &TestDir, name: &str) -> String {
     format!("cn={name},ou=groups,{}", td.base_dn())
-}
-
-async fn env_with(profile: Profile, tweak: impl FnOnce(&mut LdapSettings, &TestDir)) -> Env {
-    let server = TestServer::start().await;
-    let dir = TestDir::seeded(profile);
-    let ldap = LdapTestServer::start(dir.clone()).await.unwrap();
-    let mut s = settings(profile, &dir, &ldap.url());
-    tweak(&mut s, &dir);
-    save(&server, &s).await;
-    Env { server, ldap, dir }
-}
-
-async fn env(tweak: impl FnOnce(&mut LdapSettings, &TestDir)) -> Env {
-    env_with(Profile::ActiveDirectory, tweak).await
-}
-
-async fn save(server: &TestServer, s: &LdapSettings) {
-    let s = s.clone();
-    server
-        .state
-        .db()
-        .run(move |conn| store::put_ldap_settings(conn, &s))
-        .await
-        .unwrap();
-    server.state.reload_directory().await.unwrap();
 }
 
 fn request(username: &str, password: &str, totp: &str) -> SignInRequest {
@@ -105,8 +56,9 @@ fn code(server: &TestServer, secret_base32: &str) -> String {
     )
 }
 
-fn wrong(code: &str) -> String {
-    format!("{:06}", (code.parse::<u32>().unwrap() + 3) % 1_000_000)
+fn wrong(server: &TestServer, secret_base32: &str) -> String {
+    let secret = TotpSecret::from_base32(secret_base32).unwrap();
+    wrong_totp(secret.as_bytes(), server.state.now())
 }
 
 /// Starts an enrolment for `username` and returns `(token, secret_base32)`.
@@ -336,7 +288,11 @@ async fn totp_on_enrols_in_the_app_then_asks_for_codes() {
     expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
     e.server.clock.advance(30);
     let good = code(&e.server, &secret);
-    let resp = post_signin(&e.server, &request("dana", SEED_PASSWORD, &wrong(&good))).await;
+    let resp = post_signin(
+        &e.server,
+        &request("dana", SEED_PASSWORD, &wrong(&e.server, &secret)),
+    )
+    .await;
     expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
     e.server.clock.advance(2);
     let resp = post_signin(&e.server, &request("dana", SEED_PASSWORD, &good)).await;
@@ -395,7 +351,7 @@ async fn enrolment_tokens_are_single_use_and_expire() {
 async fn a_wrong_code_leaves_the_enrolment_so_the_right_one_still_works() {
     let e = env(|s, _| s.require_totp = true).await;
     let (token, secret) = start_enrolment(&e.server, "dana").await;
-    let resp = enrol(&e.server, &token, &wrong(&code(&e.server, &secret))).await;
+    let resp = enrol(&e.server, &token, &wrong(&e.server, &secret)).await;
     expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
     assert!(!user_named(&e.server, "dana").await.unwrap().has_totp);
     let resp = enrol(&e.server, &token, &code(&e.server, &secret)).await;
@@ -410,7 +366,7 @@ async fn five_wrong_codes_spend_the_enrolment() {
     for _ in 0..5 {
         // Past the address throttle's backoff between tries.
         e.server.clock.advance(20);
-        let resp = enrol(&e.server, &token, &wrong(&code(&e.server, &secret))).await;
+        let resp = enrol(&e.server, &token, &wrong(&e.server, &secret)).await;
         expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
     }
     e.server.clock.advance(20);
@@ -422,12 +378,12 @@ async fn five_wrong_codes_spend_the_enrolment() {
 #[tokio::test]
 async fn wrong_codes_count_against_the_address_throttle() {
     let e = env(|s, _| s.require_totp = true).await;
-    let (token, _) = start_enrolment(&e.server, "dana").await;
+    let (token, secret) = start_enrolment(&e.server, "dana").await;
     for _ in 0..4 {
-        let resp = enrol(&e.server, &token, "000000").await;
+        let resp = enrol(&e.server, &token, &wrong(&e.server, &secret)).await;
         expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
     }
-    let resp = enrol(&e.server, &token, "000000").await;
+    let resp = enrol(&e.server, &token, &wrong(&e.server, &secret)).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
@@ -494,19 +450,11 @@ async fn enrolment_attempts_are_throttled_by_address() {
     }
     // Unknown tokens aren't counted, but wrong codes are: spend four.
     for _ in 0..4 {
-        let (token, _) = start_enrolment(&e.server, "dana").await;
-        let resp = enrol(&e.server, &token, "000000").await;
+        let (token, secret) = start_enrolment(&e.server, "dana").await;
+        let resp = enrol(&e.server, &token, &wrong(&e.server, &secret)).await;
         expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
     }
-    let resp = client()
-        .post(e.server.api("/auth/signin/enrol"))
-        .json(&serde_json::json!({
-            "enrolment_token": "x", "totp": "000000",
-            "device": {"name": "n", "platform": "p"}
-        }))
-        .send()
-        .await
-        .unwrap();
+    let resp = enrol(&e.server, "x", "000000").await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
@@ -615,7 +563,19 @@ async fn a_directory_admin_enrols_on_the_web_page_and_signs_in() {
     // Require TOTP is off for the app; the web admin needs a code anyway.
     let e = env(|s, d| s.admin_group = Some(group_dn(d, "halo-admins"))).await;
     let mut browser = Browser::new(&e.server);
-    let csrf = web_signin_form(&mut browser).await;
+    let form = browser.get("/admin/signin").await;
+    let code_input = form
+        .body
+        .split("<input")
+        .filter_map(|tag| tag.split_once('>'))
+        .map(|(attributes, _)| attributes)
+        .find(|args| args.contains(r#"name="code""#))
+        .expect("authenticator input");
+    assert!(
+        !code_input.contains("required"),
+        "first enrolment has no code yet"
+    );
+    let csrf = form.field("csrf");
     let page = browser
         .post(
             "/admin/signin",
@@ -641,7 +601,7 @@ async fn a_directory_admin_enrols_on_the_web_page_and_signs_in() {
             &[
                 ("csrf", &csrf),
                 ("token", &token),
-                ("code", &wrong(&code(&e.server, &secret))),
+                ("code", &wrong(&e.server, &secret)),
             ],
         )
         .await;

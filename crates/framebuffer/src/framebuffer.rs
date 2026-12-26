@@ -37,8 +37,8 @@ pub struct Frame<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Holder {
     Free,
-    /// A `write` batch or a `resize`; released only by that call itself.
-    Writer,
+    /// A `read`, `write` or `resize`, released only by its private guard.
+    Scoped,
     /// The UI, between `lock` and `unlock`.
     Ui,
 }
@@ -73,10 +73,10 @@ pub struct Framebuffer {
     cond: Condvar,
 }
 
-/// Frees a writer's hold when dropped (including during a panic).
-struct WriterHold<'a>(&'a Framebuffer);
+/// Frees a scoped hold when dropped (including during a panic).
+struct ScopedHold<'a>(&'a Framebuffer);
 
-impl Drop for WriterHold<'_> {
+impl Drop for ScopedHold<'_> {
     fn drop(&mut self) {
         self.0.state().holder = Holder::Free;
         self.0.cond.notify_all();
@@ -105,45 +105,32 @@ impl PixelsMut<'_> {
     /// Copies tightly packed BGRX rows (`rect.w * 4` bytes each) into `rect`,
     /// forcing alpha opaque. Parts outside the frame are skipped.
     pub fn put_bgrx(&mut self, rect: Rect, src: &[u8]) {
-        let clip = rect.clipped(self.width, self.height);
-        if clip.is_empty() {
-            return;
+        if let Some(stride) = (rect.w as usize).checked_mul(4) {
+            self.copy_bgrx(rect, src, stride, (0, 0));
         }
-        let src_stride = rect.w as usize * 4;
-        for row in 0..clip.h as usize {
-            let sy = (clip.y - rect.y) as usize + row;
-            let sx = (clip.x - rect.x) as usize * 4;
-            let Some(src_row) =
-                src.get(sy * src_stride + sx..sy * src_stride + sx + clip.w as usize * 4)
-            else {
-                break;
-            };
-            let dst_start = (clip.y as usize + row) * self.stride + clip.x as usize * 4;
-            let dst = &mut self.bytes[dst_start..dst_start + clip.w as usize * 4];
-            for (d, s) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src_row.as_chunks::<4>().0)
-            {
-                *d = [s[0], s[1], s[2], 255];
-            }
-        }
-        self.damage.push(clip);
     }
 
     /// Copies `rect` from a BGRX image laid out like this frame (same
     /// coordinates; rows `stride` bytes apart), forcing alpha opaque. Parts
     /// outside either one are skipped.
     pub fn put_bgrx_from(&mut self, rect: Rect, image: &[u8], stride: usize) {
+        self.copy_bgrx(rect, image, stride, (rect.x, rect.y));
+    }
+
+    fn copy_bgrx(&mut self, rect: Rect, image: &[u8], stride: usize, (src_x, src_y): (u32, u32)) {
         let clip = rect.clipped(self.width, self.height);
         if clip.is_empty() {
             return;
         }
         let row_bytes = clip.w as usize * 4;
-        for row in clip.y..clip.bottom() {
-            let src_start = row as usize * stride + clip.x as usize * 4;
-            let Some(src_row) = image.get(src_start..src_start + row_bytes) else {
+        for offset in 0..clip.h {
+            let row = clip.y + offset;
+            let Some(src_row) = ((src_y + offset) as usize)
+                .checked_mul(stride)
+                .and_then(|start| start.checked_add(src_x as usize * 4))
+                .and_then(|start| image.get(start..))
+                .and_then(|row| row.get(..row_bytes))
+            else {
                 break;
             };
             let dst_start = row as usize * self.stride + clip.x as usize * 4;
@@ -183,22 +170,16 @@ impl PixelsMut<'_> {
     pub fn copy_rect(&mut self, src_x: u32, src_y: u32, dst: Rect) {
         let src = Rect::new(src_x, src_y, dst.w, dst.h).clipped(self.width, self.height);
         let dst = Rect::new(dst.x, dst.y, src.w, src.h).clipped(self.width, self.height);
-        let (w, h) = (dst.w.min(src.w) as usize, dst.h.min(src.h) as usize);
-        if w == 0 || h == 0 {
+        if dst.is_empty() {
             return;
         }
-        let rows: Box<dyn Iterator<Item = usize>> = if dst.y > src.y {
-            Box::new((0..h).rev())
-        } else {
-            Box::new(0..h)
-        };
-        for row in rows {
+        for i in 0..dst.h {
+            let row = if dst.y > src.y { dst.h - 1 - i } else { i } as usize;
             let from = (src.y as usize + row) * self.stride + src.x as usize * 4;
             let to = (dst.y as usize + row) * self.stride + dst.x as usize * 4;
-            self.bytes.copy_within(from..from + w * 4, to);
+            self.bytes.copy_within(from..from + dst.w as usize * 4, to);
         }
-        self.damage
-            .push(Rect::new(dst.x, dst.y, w as u32, h as u32));
+        self.damage.push(dst);
     }
 
     /// The BGRA bytes of one pixel (for tests and cursor sampling).
@@ -271,10 +252,10 @@ impl Framebuffer {
         state
     }
 
-    /// Takes the lock for a writer; the returned guard frees it, even on unwind.
-    fn writer_hold(&self) -> WriterHold<'_> {
-        drop(self.acquire(Holder::Writer));
-        WriterHold(self)
+    /// Takes exclusive access until the guard drops, even on unwind.
+    fn scoped_hold(&self) -> (ScopedHold<'_>, MutexGuard<'_, State>) {
+        let state = self.acquire(Holder::Scoped);
+        (ScopedHold(self), state)
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -289,12 +270,11 @@ impl Framebuffer {
     /// Runs `f` with write access to the pixels, then records its damage.
     /// Decoders call this briefly per batch, never across network reads.
     pub fn write<R>(&self, f: impl FnOnce(&mut PixelsMut<'_>) -> R) -> R {
-        let _hold = self.writer_hold();
-        let state = self.state();
+        let (_hold, state) = self.scoped_hold();
         let b = &state.current;
         let (width, height, stride, ptr, len) = (b.width, b.height, b.stride, b.ptr(), b.len());
         drop(state);
-        // SAFETY: `_hold` makes us the Writer holder. `unlock` releases only a Ui
+        // SAFETY: `_hold` makes us the Scoped holder. `unlock` releases only a Ui
         // hold, and `lock`, `resize` and other writers wait for Free, so until
         // `_hold` drops no one touches these pixels or replaces/frees `current`.
         let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
@@ -328,23 +308,19 @@ impl Framebuffer {
         if !crate::desktop_fits(width, height) {
             return false;
         }
-        let _hold = self.writer_hold();
-        {
-            let state = self.state();
-            // Reserve a full frame before allocation; the UI may still own old epochs.
-            if !storage_fits(
-                state
-                    .retired
-                    .iter()
-                    .map(Buffer::len)
-                    .chain([state.current.len(), crate::MAX_FRAME_BYTES]),
-            ) {
-                return false;
-            }
+        let (_hold, state) = self.scoped_hold();
+        // Reserve a full frame before allocation; the UI may still own old epochs.
+        if !storage_fits(
+            state
+                .retired
+                .iter()
+                .map(Buffer::len)
+                .chain([state.current.len(), crate::MAX_FRAME_BYTES]),
+        ) {
+            return false;
         }
-        // As the Writer holder no one else can resize, so the epoch can't
-        // change while the new buffer is allocated outside the mutex.
-        let epoch = self.state().current.epoch + 1;
+        let epoch = state.current.epoch + 1;
+        drop(state);
         let Some(new) = Buffer::try_new(width, height, epoch) else {
             return false;
         };
@@ -388,18 +364,11 @@ impl Framebuffer {
 
     /// The safe counterpart of [`lock`](Self::lock) and [`unlock`](Self::unlock)
     /// for a reader that copies the pixels before it returns (an upload that
-    /// finishes inside `f`). Takes the UI's lock for the call and the damage
+    /// finishes inside `f`). Takes an exclusive hold for the call and the damage
     /// as `lock` does; the pixels can't outlive `f`, so there is no epoch to
     /// acknowledge. Don't call it from inside `f` or between `lock` and `unlock`.
     pub fn read<R>(&self, max: usize, f: impl FnOnce(Frame<'_>) -> R) -> R {
-        struct UiHold<'a>(&'a Framebuffer);
-        impl Drop for UiHold<'_> {
-            fn drop(&mut self) {
-                self.0.unlock();
-            }
-        }
-        let mut state = self.acquire(Holder::Ui);
-        let hold = UiHold(self);
+        let (_hold, mut state) = self.scoped_hold();
         let mut damage = std::mem::take(&mut state.damage);
         if damage.len() > max.max(1) {
             let bounds = damage.iter().skip(1).fold(damage[0], |a, r| a.union(r));
@@ -409,25 +378,24 @@ impl Framebuffer {
         let (width, height, stride, epoch, ptr, len) =
             (b.width, b.height, b.stride, b.epoch, b.ptr(), b.len());
         drop(state);
-        // SAFETY: `hold` keeps us the Ui holder until this function returns.
+        // SAFETY: only `_hold` can release this scoped read, even if another
+        // thread calls `unlock` while the callback is running.
         // Writers and `resize` wait for Free, so `current` is neither written,
         // replaced nor freed while `pixels` is borrowed, and the borrow can't
         // escape `f`.
         let pixels = unsafe { std::slice::from_raw_parts(ptr.cast_const(), len) };
-        let result = f(Frame {
+        f(Frame {
             width,
             height,
             stride,
             epoch,
             pixels,
             damage,
-        });
-        drop(hold);
-        result
+        })
     }
 
     /// Ends the UI's lock. Callable from any thread. Does nothing unless the UI
-    /// holds the lock, so a stray call cannot release a writer's hold.
+    /// holds the lock, so a stray call cannot release a scoped read or write.
     pub fn unlock(&self) {
         let mut state = self.state();
         if state.holder == Holder::Ui {
@@ -579,6 +547,18 @@ mod tests {
     }
 
     #[test]
+    fn oversized_source_offsets_do_not_wrap_into_the_image() {
+        let fb = Framebuffer::new(2, 3);
+        fb.write(|px| {
+            px.put_bgrx(Rect::new(2, 0, u32::MAX, 1), &[9; 8]);
+            px.put_bgrx_from(Rect::new(1, 1, 1, 1), &[9; 8], usize::MAX);
+            px.put_bgrx_from(Rect::new(0, 2, 1, 1), &[9; 8], usize::MAX / 2 + 1);
+            assert_eq!(px.pixel(1, 1), [0, 0, 0, 255]);
+            assert_eq!(px.pixel(0, 2), [0, 0, 0, 255]);
+        });
+    }
+
+    #[test]
     fn put_bgrx_from_copies_a_rect_of_a_strided_image() {
         let fb = Framebuffer::new(4, 3);
         // A 4×3 image with 2 bytes of padding per row; pixel (x, y) = [x, y, 9, 0].
@@ -662,11 +642,13 @@ mod tests {
         let fb = Framebuffer::new(10, 10);
         let _ = fb.lock(32);
         fb.unlock();
-        fb.write(|px| px.put_bgrx(Rect::new(8, 8, 4, 4), &bgrx(4, 4, 9)));
+        let mut image = bgrx(4, 4, 9);
+        image[20..24].copy_from_slice(&[1, 2, 3, 0]);
+        fb.write(|px| px.put_bgrx(Rect::new(8, 8, 4, 4), &image));
         let (_, damage) = fb.lock(32);
         fb.unlock();
         assert_eq!(damage, vec![Rect::new(8, 8, 2, 2)]);
-        fb.write(|px| assert_eq!(px.pixel(9, 9), [9, 9, 9, 255]));
+        fb.write(|px| assert_eq!(px.pixel(9, 9), [1, 2, 3, 255]));
     }
 
     #[test]
@@ -733,6 +715,20 @@ mod tests {
         fb.resize(60, 60);
         fb.resize(70, 70);
         assert_eq!(fb.retired_count(), 1);
+    }
+
+    #[test]
+    fn a_stray_unlock_does_not_release_a_scoped_reader() {
+        let fb = Framebuffer::new(2, 2);
+        fb.read(1, |frame| {
+            fb.unlock();
+            assert!(
+                fb.state().holder != Holder::Free,
+                "pixels are still borrowed"
+            );
+            assert_eq!(&frame.pixels[..4], &[0, 0, 0, 255]);
+        });
+        assert!(fb.state().holder == Holder::Free);
     }
 
     #[test]

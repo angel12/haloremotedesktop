@@ -215,7 +215,10 @@ mod tests {
     #[test]
     fn resizing_rewraps_to_the_new_width() {
         let mut t = Terminal::new(10, 3);
+        t.feed(b"hello world");
+        assert_eq!(t.screen_text(), "hello worl\nd");
         t.resize(40, 5, (8.0, 17.0));
         assert_eq!(t.size(), (40, 5));
+        assert_eq!(t.screen_text(), "hello world");
     }
 }

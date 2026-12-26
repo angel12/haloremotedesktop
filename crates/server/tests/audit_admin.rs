@@ -218,8 +218,15 @@ async fn revoking_a_device_writes_device_revoked_by_admin() {
     let mut e = env().await;
     let ada = e.server.add_user("ada", "password-1").await;
     let session = sign_in(&e.server, &ada).await;
-    e.act(&format!("/admin/devices/{}/revoke", session.device_id), &[])
-        .await;
+    let path = format!("/admin/devices/{}/revoke", session.device_id);
+    let hub = e.server.state.hub().clone();
+    let _first = hub.subscribe(ada.id, session.device_id);
+    e.act(&path, &[]).await;
+    assert_eq!(hub.connection_count(), 0);
+    // A new listener makes a duplicate sign-out observable.
+    let _second = hub.subscribe(ada.id, session.device_id);
+    e.act(&path, &[]).await;
+    assert_eq!(hub.connection_count(), 1);
     let row = e.one("device.revoked").await;
     assert_eq!(row.target_kind.as_deref(), Some("user"));
     assert_eq!(row.target_id, Some(ada.id));
@@ -396,55 +403,9 @@ impl Ldap {
         Ldap { e, ldap, dir }
     }
 
-    fn fields(&self, tweak: &[(&str, &str)]) -> Vec<(String, String)> {
-        let base = self.dir.base_dn();
-        let mut fields: Vec<(String, String)> = [
-            ("enabled", "on".to_string()),
-            ("preset", "active_directory".into()),
-            ("urls", self.ldap.url()),
-            ("allow_unencrypted", "on".into()),
-            ("bind_dn", self.dir.service_dn()),
-            ("bind_password", SERVICE_PASSWORD.into()),
-            ("user_base", format!("ou=people,{base}")),
-            (
-                "user_filter",
-                "(&(objectCategory=person)(objectClass=user))".into(),
-            ),
-            ("username_attr", "sAMAccountName".into()),
-            ("id_attr", "objectGUID".into()),
-            (
-                "disabled_filter",
-                "(userAccountControl:1.2.840.113556.1.4.803:=2)".into(),
-            ),
-            ("group_base", format!("ou=groups,{base}")),
-            (
-                "membership_filter",
-                "(&(objectClass=group)(member:1.2.840.113556.1.4.1941:={user_dn}))".into(),
-            ),
-            ("group_name_attr", "cn".into()),
-            ("provisioning", "automatic".into()),
-            ("require_totp", "on".into()),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-        for (name, value) in tweak {
-            fields.retain(|(k, _)| k != name);
-            if !value.is_empty() || *name == "bind_password" {
-                fields.push((name.to_string(), value.to_string()));
-            }
-        }
-        fields
-    }
-
-    async fn post(&mut self, path: &str, tweak: &[(&str, &str)]) -> common::browser::Page {
-        let mut fields = self.fields(tweak);
-        fields.push(("csrf".into(), self.e.csrf.clone()));
-        let refs: Vec<(&str, &str)> = fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        self.e.browser.post(path, &refs).await
+    async fn post(&mut self, path: &str, tweak: &[(&'static str, &str)]) -> common::browser::Page {
+        let fields = common::ldap::fields(&self.dir, &self.e.csrf, self.ldap.url(), tweak);
+        self.e.browser.post_owned(path, &fields).await
     }
 }
 
@@ -502,7 +463,11 @@ async fn ldap_test_sync_and_brake_actions_write_events() {
 
     l.e.act("/admin/ldap/sync", &[]).await;
     l.e.one("ldap.sync_requested").await;
-    l.e.act("/admin/ldap/sync/apply", &[]).await;
+    l.post("/admin/ldap", &[]).await.assert_status(303);
+    common::pause_directory_sync(&l.e.server).await;
+    let pause = l.e.browser.get("/admin/ldap").await.field("pause");
+    l.e.act("/admin/ldap/sync/apply", &[("pause", &pause)])
+        .await;
     l.e.one("ldap.brake_applied").await;
     l.e.act("/admin/ldap/sync/keep", &[]).await;
     l.e.one("ldap.brake_kept").await;

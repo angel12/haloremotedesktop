@@ -53,7 +53,6 @@ final class LibraryStore {
     /// A shared server vault's role and scope for this member (nil: full access). Set by
     /// the `VaultStore` that owns this library.
     var access: VaultAccess?
-    /// Sidebar folders shown expanded.
     /// Open folders in the sidebar, kept with the screen's layout.
     var expandedFolders: Set<String> {
         get { workspace.expandedFolders[vaultId] ?? [] }
@@ -446,9 +445,7 @@ final class LibraryStore {
             expandedFolders.insert(folder)
             next = (try? core.node(id: folder))?.parentId
         }
-        // Selected a turn later, once the sidebar has the row: selecting it in the same update
-        // as an empty folder gains it left the Mac sidebar drawing it as selected for good.
-        if workspace.selectsNewItems { Task { self.selection = .node(id) } }
+        workspace.selectCreated(id, in: self)
         return id
     }
 
