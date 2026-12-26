@@ -2,13 +2,10 @@ import SwiftUI
 
 /// One tab's terminal or remote desktop, its status overlay and its prompt sheets.
 struct SessionContentView: View {
-    @Environment(SessionStore.self) private var sessions
-    @Environment(LibraryStore.self) private var library
     @Environment(\.colorScheme) private var colorScheme
     let tab: SessionTab
 
     var body: some View {
-        @Bindable var tab = tab
         ZStack {
             if let terminal = tab.terminal {
                 TerminalHostView(terminal: terminal, focused: tab.phase == .connected && tab.prompt == nil)

@@ -357,8 +357,6 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertNil(store.workspace.selection)
     }
 
-    // MARK: Final review fixes
-
     /// The name is in the encrypted record from the start, so a backup comes back named.
     func testAKeepBothCopyOfANewLocalVaultComesBackWithItsName() async throws {
         let (store, _, work) = try await twoVaults()

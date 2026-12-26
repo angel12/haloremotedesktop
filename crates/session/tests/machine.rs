@@ -919,6 +919,43 @@ async fn a_reconnect_that_finds_the_guest_off_waits_instead_of_closing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_quick_loss_after_manual_start_gets_a_fresh_retry_budget() {
+    let m = manager();
+    let world = World::new(&[
+        Attempt::Ok,
+        Attempt::Fail(ConnectError::GuestOff),
+        Attempt::Ok,
+        Attempt::Ok,
+    ]);
+    let h = open(&m, &world);
+    assert_eq!(next_state(&h).await, connecting());
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::Lost);
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::State(SessionState::Reconnecting { .. })
+    ));
+    assert_eq!(next_state(&h).await, guest_off());
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    h.power(PowerAction::Start);
+    assert_eq!(next_state(&h).await, connecting());
+    assert!(matches!(
+        next_state(&h).await,
+        SessionEvent::Reconnected { .. }
+    ));
+    assert_eq!(next_state(&h).await, connected());
+    world.feed(ReadEvent::Lost);
+    assert_eq!(
+        next_state(&h).await,
+        SessionEvent::State(SessionState::Reconnecting {
+            attempt: 1,
+            next_retry_secs: 1,
+        })
+    );
+    h.close();
+}
+
+#[tokio::test(start_paused = true)]
 async fn start_from_the_off_state_reconnects_with_start_set() {
     let m = manager();
     let world = World::new(&[Attempt::Ok, Attempt::Ok]);

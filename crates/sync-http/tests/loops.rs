@@ -261,3 +261,89 @@ async fn a_new_store_epoch_restarts_a_device_whose_cursor_looks_fine() {
     assert_eq!(got.saved, 4);
     assert_eq!(c.envelope("m1").unwrap(), b"only on the mac");
 }
+
+/// The first scan consumes only hidden records. Script the second cursor
+/// so the same fixture can also exercise malformed continuations.
+async fn filtered_pages(next_cursor: u64, more: bool) -> halo_sync_http::ApiClient {
+    use halo_server_api::{API_VERSION, API_VERSION_HEADER};
+    use halo_sync_http::{ApiClient, ServerUrl};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let hidden = serde_json::json!({
+            "records": [], "next_cursor": 4, "more": true, "head": 6
+        });
+        let visible = serde_json::json!({
+            "records": [{"id":"host", "rtype":"node", "schema":1, "seq":5,
+                         "envelope":"b25l", "deleted":false, "key_id":1}],
+            "next_cursor": next_cursor, "more": more, "head": 6
+        });
+        for (cursor, body) in [(0, hidden), (4, visible)] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            assert!(request.contains(&format!("/changes?cursor={cursor}&")));
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = body.to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{API_VERSION_HEADER}: {API_VERSION}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    ApiClient::new(ServerUrl::parse(&url).unwrap())
+}
+
+#[tokio::test]
+async fn pull_follows_empty_pages_and_rejects_bad_continuations_before_applying_them() {
+    use halo_sync_http::{ClientError, Session};
+    use std::sync::Arc;
+
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    let resp = common::sign_in(&server, &ada, "Mac").await;
+    let vault = uuid::Uuid::new_v4();
+    for (next, more) in [(6, false), (4, true), (3, true)] {
+        let api = filtered_pages(next, more).await;
+        let session = Session::signed_in(api, &resp, Arc::new(common::Sink::default()));
+        let engine = FakeEngine::default();
+        let result = pull(&session, vault, &engine).await;
+        let state = ServerState::decode(engine.inner.lock().unwrap().state.as_deref());
+        if more {
+            assert!(matches!(
+                result,
+                Err(SyncError::Client(ClientError::Protocol(_)))
+            ));
+            assert!(engine.applied().is_empty());
+            assert_eq!(state.cursor, 4);
+        } else {
+            let report = result.unwrap();
+            assert_eq!((report.saved, report.cursor, state.cursor), (1, 6, 6));
+            assert_eq!(engine.envelope("host").unwrap(), b"one");
+        }
+    }
+}
+
+// Credential verification reads changes directly, bypassing pull and its engine.
+#[tokio::test]
+async fn changes_rejects_incomplete_scans_for_direct_callers() {
+    let vault = uuid::Uuid::new_v4();
+    for next in [4, 3] {
+        let api = filtered_pages(next, true).await;
+        let first = api.changes("token", vault, 0, 500).await.unwrap();
+        assert!(first.more && first.records.is_empty());
+        assert!(matches!(
+            api.changes("token", vault, first.next_cursor, 500).await,
+            Err(halo_sync_http::ClientError::Protocol(_))
+        ));
+    }
+}

@@ -298,7 +298,21 @@ fn parse_checkpoint(details: &str) -> Option<Checkpoint> {
 /// start. Every row's hash is recomputed, and every later row's `prev_hash`
 /// must be the hash before it. A row that can't be read is broken too.
 pub fn verify(conn: &Connection) -> Result<Verification, StoreError> {
+    verify_after_checkpoint(conn, || {})
+}
+
+fn verify_after_checkpoint(
+    conn: &Connection,
+    after_checkpoint: impl FnOnce(),
+) -> Result<Verification, StoreError> {
+    // A prune can replace the checkpoint and delete the prefix between
+    // queries. Reuse the caller's transaction when it already owns a snapshot.
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| Transaction::new_unchecked(conn, TransactionBehavior::Deferred))
+        .transpose()?;
     let checkpoint = latest_checkpoint(conn)?;
+    after_checkpoint();
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM audit_log ORDER BY seq"))?;
     let mut rows = stmt.query([])?;
     let mut previous: Option<[u8; 32]> = None;

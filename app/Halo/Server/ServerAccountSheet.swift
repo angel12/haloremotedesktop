@@ -290,6 +290,17 @@ struct ChangeServerPasswordView: View {
     }
 }
 
+@ViewBuilder
+private func passphraseFooter(new: String, confirmation: String, host: String) -> some View {
+    if !new.isEmpty && new.count < 12 {
+        Text("Longer is stronger: use at least 12 characters or a few unrelated words.")
+    } else if !confirmation.isEmpty && new != confirmation {
+        Text("The passphrases don't match.")
+    } else {
+        Text("Every device signed in to \(host) uses the new passphrase. Your Recovery Key still works.")
+    }
+}
+
 /// Change Halo Passphrase: re-wraps the key pair on the server; vaults are unchanged.
 struct ChangeHaloPassphraseView: View {
     @Environment(AppStore.self) private var store
@@ -308,13 +319,7 @@ struct ChangeHaloPassphraseView: View {
                 SecureField("Confirm new Halo passphrase", text: $confirmation)
                     .accessibilityIdentifier("confirmHaloPassphrase")
             } footer: {
-                if !new.isEmpty && new.count < 12 {
-                    Text("Longer is stronger: use at least 12 characters or a few unrelated words.")
-                } else if !confirmation.isEmpty && new != confirmation {
-                    Text("The passphrases don't match.")
-                } else {
-                    Text("Every device signed in to \(server.host) uses the new passphrase. Your Recovery Key still works.")
-                }
+                passphraseFooter(new: new, confirmation: confirmation, host: server.host)
             }
             AsyncActionButton(title: "Change Passphrase", identifier: "submitHaloPassphrase",
                               disabled: old.isEmpty || new.isEmpty || new != confirmation, error: $error) {
@@ -345,13 +350,7 @@ struct SetNewPassphraseView: View {
                 SecureField("Confirm new Halo passphrase", text: $confirmation)
                     .accessibilityIdentifier("setNewPassphraseConfirm")
             } footer: {
-                if !new.isEmpty && new.count < 12 {
-                    Text("Longer is stronger: use at least 12 characters or a few unrelated words.")
-                } else if !confirmation.isEmpty && new != confirmation {
-                    Text("The passphrases don't match.")
-                } else {
-                    Text("Every device signed in to \(server.host) uses the new passphrase. Your Recovery Key still works.")
-                }
+                passphraseFooter(new: new, confirmation: confirmation, host: server.host)
             }
             AsyncActionButton(title: "Set Passphrase", identifier: "submitSetNewPassphrase",
                               disabled: new.isEmpty || new != confirmation, error: $error) {

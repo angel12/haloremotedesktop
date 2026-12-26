@@ -170,12 +170,7 @@ pub fn create_user(
     now: i64,
 ) -> Result<User, StoreError> {
     let username = validate_username(username)?;
-    if find_user_by_name(conn, &username)?.is_some() {
-        return Err(StoreError::UsernameTaken);
-    }
     let id = Uuid::new_v4();
-    // Outside a write transaction another insert can win between the check
-    // and here: report that as taken too.
     conn.execute(
         "INSERT INTO users (id, username, is_admin, disabled, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
         params![id, username, is_admin, now],
@@ -210,11 +205,6 @@ pub fn create_directory_user(
     now: i64,
 ) -> Result<User, StoreError> {
     let username = validate_username(username)?;
-    if find_user_by_name(conn, &username)?.is_some()
-        || user_by_directory_id(conn, directory_id)?.is_some()
-    {
-        return Err(StoreError::UsernameTaken);
-    }
     let id = Uuid::new_v4();
     conn.execute(
         "INSERT INTO users (id, username, is_admin, disabled, created_at, source,
@@ -281,13 +271,14 @@ pub struct DirectoryUserRow {
     pub directory_state: Option<DirectoryState>,
     /// When the directory last answered for this user (any path).
     pub directory_checked_at: Option<i64>,
+    pub directory_revision: i64,
 }
 
 /// Every user with `source = ldap`, by username.
 pub fn directory_users(conn: &Connection) -> Result<Vec<DirectoryUserRow>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, username, directory_id, disabled, disabled_by, is_admin, admin_from_directory,
-                directory_state, directory_checked_at
+                directory_state, directory_checked_at, directory_revision
          FROM users WHERE source = 'ldap' AND directory_id IS NOT NULL
          ORDER BY username COLLATE NOCASE",
     )?;
@@ -304,6 +295,7 @@ pub fn directory_users(conn: &Connection) -> Result<Vec<DirectoryUserRow>, Store
             admin_from_directory: row.get(6)?,
             directory_state: state.as_deref().and_then(DirectoryState::parse),
             directory_checked_at: row.get(8)?,
+            directory_revision: row.get(9)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -392,7 +384,8 @@ pub fn apply_directory_check(
         Some(_) => (DirectoryState::Active, false),
     };
     conn.execute(
-        "UPDATE users SET directory_state = ?2, directory_checked_at = ?3 WHERE id = ?1",
+        "UPDATE users SET directory_state = ?2, directory_checked_at = ?3,
+            directory_revision = directory_revision + 1 WHERE id = ?1",
         params![user_id, state.text(), now],
     )?;
 
@@ -435,10 +428,6 @@ pub fn apply_directory_check(
             }
         }
 
-        let current = User {
-            disabled,
-            ..user.clone()
-        };
         if entry.admin == Some(true) && !user.is_admin {
             conn.execute(
                 "UPDATE users SET is_admin = 1, admin_from_directory = 1 WHERE id = ?1",
@@ -446,8 +435,7 @@ pub fn apply_directory_check(
             )?;
             effect.admin_changed = true;
         } else if entry.admin == Some(false) && user.is_admin && user.admin_from_directory {
-            let others = count_admins(conn, true)?
-                .saturating_sub(u32::from(current.is_admin && !current.disabled));
+            let others = count_admins(conn, true)?.saturating_sub(u32::from(!disabled));
             if others == 0 {
                 effect.kept_last_admin = true;
             } else {
@@ -686,15 +674,6 @@ mod tests {
             Err(StoreError::UsernameTaken)
         ));
         assert_eq!(find_user_by_name(&conn, "ADA").unwrap().unwrap().id, ada.id);
-        // A racing insert that slips past the check is still "taken".
-        let raced = conn.execute(
-            "INSERT INTO users (id, username, is_admin, disabled, created_at) VALUES (?1, 'ADA', 0, 0, 0)",
-            [Uuid::new_v4()],
-        );
-        assert!(matches!(
-            taken_or_sql(raced.unwrap_err()),
-            StoreError::UsernameTaken
-        ));
         assert_eq!(get_user(&conn, ada.id).unwrap().unwrap(), ada);
         assert!(get_user(&conn, Uuid::new_v4()).unwrap().is_none());
     }

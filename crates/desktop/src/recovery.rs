@@ -3,12 +3,6 @@
 //! for recovery after losing the passphrase and Recovery Key, and the
 //! account's activity.
 //!
-//! Interface the app relies on (keep these signatures):
-//! - [`RecoveryPane::open`] starts loading in the background.
-//! - [`RecoveryPane::event`] gets every core event; it acts on its account's.
-//! - [`RecoveryPane::update`] returns an [`Outcome`] for the app.
-//! - [`adopt_approved`] runs off the UI thread when a request was approved.
-//!
 //! Every core call but `info()` blocks on the network, so each runs on a worker
 //! thread. Passphrases, typed codes and the codes shown once are zeroized when
 //! the screen that holds them goes away.
@@ -68,6 +62,17 @@ pub enum Section {
 /// when dropped.
 #[derive(Clone)]
 pub struct Secret(String);
+
+impl Secret {
+    pub fn into_string(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+
+    #[cfg(test)]
+    pub fn for_test(code: &str) -> Self {
+        Self(code.into())
+    }
+}
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -270,10 +275,6 @@ pub enum Outcome {
     Changed,
 }
 
-fn failed(e: &HaloError) -> String {
-    e.to_string()
-}
-
 impl RecoveryPane {
     pub fn open(
         registry: Arc<VaultRegistry>,
@@ -319,8 +320,30 @@ impl RecoveryPane {
         (pane, task)
     }
 
+    pub fn showing_recovery_key(&self) -> bool {
+        matches!(self.mode, Mode::RecoveryKey(_))
+    }
+
+    pub fn take_recovery_key(&mut self) -> Option<String> {
+        let Mode::RecoveryKey(code) = &mut self.mode else {
+            return None;
+        };
+        Some(std::mem::take(code))
+    }
+
+    pub fn section(&self) -> Section {
+        self.section
+    }
+
     /// Switches to `section` and loads it.
     fn enter(&mut self, section: Section) -> Task<RecoveryMessage> {
+        // App invalidates the previous section's asynchronous results.
+        if self.section != section {
+            self.loading_admin = false;
+            self.loading_activity = false;
+            self.loading_request = false;
+            self.poll_armed = false;
+        }
         self.section = section;
         self.error = None;
         self.warning = None;
@@ -351,7 +374,7 @@ impl RecoveryPane {
                     Section::Activity => Task::none(),
                 }
             }
-            Event::RecoveryRequests { account, .. } | Event::RecoveryHolders { account, .. }
+            Event::RecoveryRequests { account } | Event::RecoveryHolders { account }
                 if *account == self.account && self.section == Section::Admin =>
             {
                 self.reload_admin()
@@ -379,6 +402,7 @@ impl RecoveryPane {
         self.info = self.server.info();
         let mut outcome = Outcome::Stay;
         let task = match message {
+            RecoveryMessage::Close if self.busy => Task::none(),
             RecoveryMessage::Close => return (Task::none(), Outcome::Close),
             RecoveryMessage::Show(section) => {
                 if self.busy || matches!(self.mode, Mode::RecoveryKey(_)) {
@@ -502,7 +526,7 @@ impl RecoveryPane {
             }
             RecoveryMessage::MakeHolder => {
                 let server = self.server.clone();
-                self.run(move || server.make_me_a_holder().map_err(|e| failed(&e)))
+                self.run(move || server.make_me_a_holder().map_err(|e| e.to_string()))
                     .map(RecoveryMessage::HolderMade)
             }
             RecoveryMessage::HolderMade(result) => {
@@ -519,7 +543,7 @@ impl RecoveryPane {
             RecoveryMessage::Share(user) => {
                 let server = self.server.clone();
                 let who = user.clone();
-                self.run(move || server.share_recovery_key(who).map_err(|e| failed(&e)))
+                self.run(move || server.share_recovery_key(who).map_err(|e| e.to_string()))
                     .map(move |result| RecoveryMessage::Shared(user.clone(), result))
             }
             RecoveryMessage::Shared(user, result) => {
@@ -616,9 +640,9 @@ impl RecoveryPane {
             RecoveryMessage::Asked(asked) => {
                 self.busy = false;
                 match asked {
-                    Asked::Code(mut code) => {
+                    Asked::Code(code) => {
                         self.error = None;
-                        self.mode = Mode::RecoveryKey(std::mem::take(&mut code.0));
+                        self.mode = Mode::RecoveryKey(code.into_string());
                         Task::none()
                     }
                     // One is open already: its status is the answer.
@@ -744,7 +768,7 @@ impl RecoveryPane {
                     let mut typed = typed;
                     let result = server
                         .confirm_break_glass_code(typed.clone())
-                        .map_err(|e| failed(&e));
+                        .map_err(|e| e.to_string());
                     typed.zeroize();
                     result
                 })
@@ -759,7 +783,7 @@ impl RecoveryPane {
                     let mut code = code;
                     let result = server
                         .use_break_glass_code(code.clone())
-                        .map_err(|e| failed(&e));
+                        .map_err(|e| e.to_string());
                     code.zeroize();
                     result
                 })
@@ -778,12 +802,16 @@ impl RecoveryPane {
                 self.progress = None;
                 self.warning = None;
                 let again = id.clone();
-                self.run(move || server.approve_recovery_request(id).map_err(|e| failed(&e)))
-                    .map(move |result| RecoveryMessage::Decided {
-                        id: again.clone(),
-                        approved: true,
-                        result,
-                    })
+                self.run(move || {
+                    server
+                        .approve_recovery_request(id)
+                        .map_err(|e| e.to_string())
+                })
+                .map(move |result| RecoveryMessage::Decided {
+                    id: again.clone(),
+                    approved: true,
+                    result,
+                })
             }
             Mode::ConfirmDeny(id) => {
                 let id = id.clone();
@@ -793,7 +821,7 @@ impl RecoveryPane {
                     return self.catch_up();
                 }
                 let again = id.clone();
-                self.run(move || server.deny_recovery_request(id).map_err(|e| failed(&e)))
+                self.run(move || server.deny_recovery_request(id).map_err(|e| e.to_string()))
                     .map(move |result| RecoveryMessage::Decided {
                         id: again.clone(),
                         approved: false,
@@ -801,7 +829,7 @@ impl RecoveryPane {
                     })
             }
             Mode::ConfirmCancel => self
-                .run(move || server.cancel_recovery_request().map_err(|e| failed(&e)))
+                .run(move || server.cancel_recovery_request().map_err(|e| e.to_string()))
                 .map(RecoveryMessage::Cancelled),
             Mode::NewPassphrase {
                 passphrase,
@@ -832,7 +860,7 @@ impl RecoveryPane {
             } else {
                 server.set_up_recovery()
             };
-            code.map(Secret).map_err(|e| failed(&e))
+            code.map(Secret).map_err(|e| e.to_string())
         })
         .map(move |result| RecoveryMessage::CodeMade(replacing, result))
     }
@@ -984,7 +1012,7 @@ impl RecoveryPane {
         if !is_modal {
             body = body.push(ui::dialog_buttons(
                 None,
-                ui::primary_button("Done", Some(RecoveryMessage::Close)),
+                ui::primary_button("Done", (!self.busy).then_some(RecoveryMessage::Close)),
             ));
         }
         body.into()
@@ -1633,10 +1661,10 @@ fn left<'a>(b: iced::widget::Button<'a, RecoveryMessage>) -> Element<'a, Recover
 }
 
 /// A red inline action.
-fn danger_link<'a>(
+pub(crate) fn danger_link<'a, M: Clone + 'a>(
     label: &'static str,
-    on_press: Option<RecoveryMessage>,
-) -> iced::widget::Button<'a, RecoveryMessage> {
+    on_press: Option<M>,
+) -> iced::widget::Button<'a, M> {
     button(text(label).size(ui::CALLOUT))
         .padding(0)
         .style(|theme: &Theme, status| button::Style {
@@ -1650,7 +1678,7 @@ fn danger_link<'a>(
 }
 
 /// A caution line: a warning triangle and the text.
-fn warning_row<'a>(s: String) -> Element<'a, RecoveryMessage> {
+pub(crate) fn warning_row<'a, M: 'a>(s: String) -> Element<'a, M> {
     row![
         ui::icon(Icon::TriangleAlert, ui::CALLOUT).style(|t: &Theme| text::Style {
             color: Some(ui::tone_color(t, ui::Tone::Attention)),
@@ -1663,24 +1691,22 @@ fn warning_row<'a>(s: String) -> Element<'a, RecoveryMessage> {
 }
 
 /// A key or code in a monospaced box.
-fn mono<'a>(s: &str, size: f32) -> Element<'a, RecoveryMessage> {
-    container(text(s.to_owned()).size(size).font(Font::MONOSPACE))
+pub(crate) fn mono<'a, M: 'a>(s: impl text::IntoFragment<'a>, size: f32) -> Element<'a, M> {
+    container(text(s).size(size).font(Font::MONOSPACE))
         .padding([4, 8])
         .style(ui::code_style)
         .into()
 }
 
-/// Asks for recovery with the new passphrase (which is wiped here).
-fn ask(server: &ServerAccount, mut passphrase: String) -> Asked {
-    let result = server.request_recovery(passphrase.clone());
-    passphrase.zeroize();
-    match result {
+/// The core wipes the new passphrase after requesting recovery.
+fn ask(server: &ServerAccount, passphrase: String) -> Asked {
+    match server.request_recovery(passphrase) {
         Ok(code) => Asked::Code(Secret(code)),
         Err(HaloError::Failed {
             kind: ErrorKind::RecoveryRequestPending,
             ..
         }) => Asked::Pending,
-        Err(e) => Asked::Failed(failed(&e)),
+        Err(e) => Asked::Failed(e.to_string()),
     }
 }
 
@@ -1690,16 +1716,16 @@ fn read_activity(server: &ServerAccount, before: Option<u64>) -> Result<Page, St
     server
         .account_activity(before)
         .map(|page| (page.items, page.next))
-        .map_err(|e| failed(&e))
+        .map_err(|e| e.to_string())
 }
 
 fn read_admin(server: &ServerAccount) -> Result<AdminRead, String> {
-    let status = server.recovery_status().map_err(|e| failed(&e))?;
+    let status = server.recovery_status().map_err(|e| e.to_string())?;
     let holds_key = matches!(status.role, RecoveryRole::Holder | RecoveryRole::BreakGlass);
     let (requests, holders) = if status.set_up && holds_key {
         (
-            server.recovery_requests().map_err(|e| failed(&e))?,
-            server.waiting_holders().map_err(|e| failed(&e))?,
+            server.recovery_requests().map_err(|e| e.to_string())?,
+            server.waiting_holders().map_err(|e| e.to_string())?,
         )
     } else {
         (Vec::new(), Vec::new())
@@ -1719,7 +1745,9 @@ fn read_and_adopt(
     server: &ServerAccount,
     keys: KeyStore,
 ) -> Result<Read, String> {
-    let mut info = server.recovery_request_status().map_err(|e| failed(&e))?;
+    let mut info = server
+        .recovery_request_status()
+        .map_err(|e| e.to_string())?;
     let mut changed = false;
     let mut saved = true;
     if let Some(handoff) = info.as_mut().and_then(|i| i.private_key.take()) {
@@ -1843,12 +1871,7 @@ mod tests {
 
     use super::*;
     use crate::server::{sign_in, unlock_key_pair, SignInStep};
-
-    /// Runs blocking FFI work on a plain thread, as the app's tasks do (not a
-    /// Tokio blocking thread: the core refuses server calls from inside a runtime).
-    async fn off<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        blocking(f).await
-    }
+    use crate::worker::blocking as off;
 
     /// One user's device: its own registry, signed in with the key pair open.
     struct Device {
@@ -2001,7 +2024,7 @@ mod tests {
         let a = cy.account.clone();
         let wrong = off(move || {
             a.use_break_glass_code("WRONG-CODE".into())
-                .map_err(|e| failed(&e))
+                .map_err(|e| e.to_string())
         })
         .await;
         let _ = pane.update(RecoveryMessage::BreakGlassUsed(wrong));
@@ -2014,7 +2037,7 @@ mod tests {
         let _ = pane.update(RecoveryMessage::Submit);
         let a = cy.account.clone();
         let code = break_glass_code();
-        let used = off(move || a.use_break_glass_code(code).map_err(|e| failed(&e))).await;
+        let used = off(move || a.use_break_glass_code(code).map_err(|e| e.to_string())).await;
         let _ = pane.update(RecoveryMessage::BreakGlassUsed(used));
         assert!(matches!(pane.mode, Mode::None));
         assert!(pane.notice.is_some());
@@ -2078,7 +2101,7 @@ mod tests {
         let _ = admin.update(RecoveryMessage::Submit);
         assert_eq!(admin.approving.as_deref(), Some(request.id.as_str()));
         let (a, id) = (cy.account.clone(), request.id.clone());
-        let approved = off(move || a.approve_recovery_request(id).map_err(|e| failed(&e))).await;
+        let approved = off(move || a.approve_recovery_request(id).map_err(|e| e.to_string())).await;
         assert_eq!(approved, Ok(()), "approved");
         let _ = admin.update(RecoveryMessage::Decided {
             id: request.id.clone(),
@@ -2138,7 +2161,7 @@ mod tests {
         let _ = mine.update(RecoveryMessage::Submit);
         assert!(mine.busy);
         let a = bea.account.clone();
-        let cancelled = off(move || a.cancel_recovery_request().map_err(|e| failed(&e))).await;
+        let cancelled = off(move || a.cancel_recovery_request().map_err(|e| e.to_string())).await;
         assert_eq!(cancelled, Ok(()));
         let _ = mine.update(RecoveryMessage::Cancelled(cancelled));
         assert!(!mine.busy);
@@ -2166,7 +2189,7 @@ mod tests {
         let _ = admin.update(RecoveryMessage::AskDeny(id.clone()));
         let _ = admin.update(RecoveryMessage::Submit);
         let (a, i) = (cy.account.clone(), id.clone());
-        let denied = off(move || a.deny_recovery_request(i).map_err(|e| failed(&e))).await;
+        let denied = off(move || a.deny_recovery_request(i).map_err(|e| e.to_string())).await;
         let _ = admin.update(RecoveryMessage::Decided {
             id,
             approved: false,

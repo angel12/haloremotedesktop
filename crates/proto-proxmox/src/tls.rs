@@ -3,11 +3,11 @@
 
 use std::time::Duration;
 
-use halo_tls::{system_trust_for_host, within, CertInfo, Presented, SYSTEM_TRUST_LIMIT};
+use halo_tls::{CertInfo, Presented};
 
 use crate::ProxmoxError;
 
-pub use halo_tls::TlsStream;
+pub use halo_tls::{check_system_trust, TlsStream};
 
 impl From<halo_tls::OpenError> for ProxmoxError {
     fn from(e: halo_tls::OpenError) -> Self {
@@ -54,19 +54,4 @@ pub async fn open_presented(
     expect: Option<&str>,
 ) -> Result<(TlsStream, CertInfo, Presented), ProxmoxError> {
     Ok(halo_tls::open_presented(host, port, timeout, expect, &[b"http/1.1"]).await?)
-}
-
-/// Whether this device authorizes the server for `host`: SAN identity and
-/// successful platform verification. The OS gets `SYSTEM_TRUST_LIMIT`; no answer
-/// is false. A CA-authorized renewal may supersede a previous manual pin.
-pub fn check_system_trust(
-    presented: &Presented,
-    host: &str,
-) -> impl std::future::Future<Output = bool> + Send + 'static {
-    let leaf = presented.leaf.clone();
-    let chain = presented.chain.clone();
-    let host = host.to_owned();
-    within(SYSTEM_TRUST_LIMIT, move || {
-        system_trust_for_host(&leaf, &chain, &host, Vec::new())
-    })
 }

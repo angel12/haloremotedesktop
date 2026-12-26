@@ -47,6 +47,7 @@ pub use keys::{
     StoredKeyPair,
 };
 pub use log::{append_log, load_log, load_log_after, log_head, log_len, StoredHead};
+pub(crate) use log::{replay_stored, role_from_log};
 pub use members::{
     admin_removed_members, delete_grant, delete_overlays, insert_grant, list_members,
     mark_admin_removed, mark_departed, replace_grant_keys, replace_grants, set_grant_role,

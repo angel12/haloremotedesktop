@@ -1,6 +1,5 @@
-//! The certificate decision shared by the drivers that connect over TLS with
-//! their own handshake (Proxmox, GL.iNet / PiKVM): the OS's trust, a pin, or
-//! the certificate prompt, and what a session has already accepted.
+//! Certificate lookup for RDP, Proxmox and GL.iNet / PiKVM. The latter two
+//! also share the system trust and prompt decisions below.
 
 use std::future::Future;
 
@@ -20,37 +19,37 @@ pub(crate) struct CertTrust {
     accepted: Option<(Server, CertInfo)>,
 }
 
-impl CertTrust {
-    /// `Ok(())` when the certificate is already trusted; otherwise how to ask.
-    fn known(
-        &mut self,
-        server: &Server,
-        cert: &CertInfo,
-        pinned: impl FnOnce() -> Result<Option<PinnedCertInfo>, EnvError>,
-    ) -> Result<(), CertificateKind> {
-        let earlier = self.accepted.as_ref().filter(|(s, _)| s == server);
-        if earlier.is_some_and(|(_, c)| c.sha256 == cert.sha256) {
-            return Ok(());
-        }
-        // A certificate that differs from one accepted earlier in this session
-        // is a change, whatever the vault says (it may be locked).
-        let session_change = earlier.map(|(_, old)| CertificateKind::Changed {
-            old_sha256: old.sha256.clone(),
-            old_not_after_ms: old.not_after_ms,
-        });
-        match pinned() {
-            Ok(Some(pin)) if pin.sha256 == cert.sha256 => {
-                self.accepted = Some((server.clone(), cert.clone()));
-                Ok(())
-            }
-            Ok(Some(pin)) => Err(CertificateKind::Changed {
-                old_sha256: pin.sha256,
-                old_not_after_ms: pin.not_after_ms,
-            }),
-            Ok(None) | Err(_) => Err(session_change.unwrap_or(CertificateKind::New)),
-        }
+/// `Ok(())` when the certificate is already trusted; otherwise how to ask.
+pub(crate) fn known_certificate(
+    accepted: &mut Option<(Server, CertInfo)>,
+    server: &Server,
+    cert: &CertInfo,
+    pinned: impl FnOnce() -> Result<Option<PinnedCertInfo>, EnvError>,
+) -> Result<(), CertificateKind> {
+    let earlier = accepted.as_ref().filter(|(s, _)| s == server);
+    if earlier.is_some_and(|(_, c)| c.sha256 == cert.sha256) {
+        return Ok(());
     }
+    // A certificate that differs from one accepted earlier in this session
+    // is a change, whatever the vault says (it may be locked).
+    let session_change = earlier.map(|(_, old)| CertificateKind::Changed {
+        old_sha256: old.sha256.clone(),
+        old_not_after_ms: old.not_after_ms,
+    });
+    match pinned() {
+        Ok(Some(pin)) if pin.sha256 == cert.sha256 => {
+            *accepted = Some((server.clone(), cert.clone()));
+            Ok(())
+        }
+        Ok(Some(pin)) => Err(CertificateKind::Changed {
+            old_sha256: pin.sha256,
+            old_not_after_ms: pin.not_after_ms,
+        }),
+        Ok(None) | Err(_) => Err(session_change.unwrap_or(CertificateKind::New)),
+    }
+}
 
+impl CertTrust {
     /// Makes sure `cert` is trusted, asking if needed. `pinned` reads the
     /// vault's pin (called only when the session hasn't accepted this
     /// certificate), `system_trust` asks the OS (called only when the pin
@@ -66,7 +65,7 @@ impl CertTrust {
         pin: impl FnOnce(&CertInfo) -> Result<(), EnvError>,
     ) -> Result<(), ConnectError> {
         let server = (host.to_owned(), port);
-        let kind = match self.known(&server, cert, pinned) {
+        let kind = match known_certificate(&mut self.accepted, &server, cert, pinned) {
             Ok(()) => return Ok(()),
             Err(kind) => kind,
         };

@@ -53,7 +53,7 @@ async fn password_shell_echo_resize_and_exit_status() {
     channel.request_shell(true).await.unwrap();
     let (mut read, write) = channel.split();
     write.window_change(100, 30, 0, 0).await.unwrap();
-    write.data_bytes(&b"hi\rexit 3\r"[..]).await.unwrap();
+    write.data_bytes(&b"hi\rexit7\rexit 3\r"[..]).await.unwrap();
 
     let mut out = Vec::new();
     let mut status = None;
@@ -65,7 +65,10 @@ async fn password_shell_echo_resize_and_exit_status() {
             _ => {}
         }
     }
-    assert_eq!(String::from_utf8_lossy(&out), "welcome\r\nhi\rexit 3\r");
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "welcome\r\nhi\rexit7\rexit 3\r"
+    );
     assert_eq!(status, Some(3));
     let log = server.log();
     assert_eq!(log.terms, vec!["xterm-256color".to_owned()]);

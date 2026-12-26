@@ -68,10 +68,6 @@ impl AudioBacklog {
         self.bytes -= chunk.pcm.len();
         Some(chunk)
     }
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
-    }
 }
 
 impl AudioQueue {
@@ -238,13 +234,9 @@ mod tests {
         s.wave(&FORMATS[1], 0, Cow::Borrowed(&[0; 8]));
         let c = q.lock().pop_front().unwrap();
         assert_eq!((c.sample_rate, c.channels, c.pcm.len()), (44_100, 2, 8));
-        assert!(q.lock().is_empty());
+        assert!(q.lock().chunks.is_empty());
     }
-}
 
-#[cfg(test)]
-mod budget_tests {
-    use super::*;
     #[tokio::test]
     async fn tiny_packets_and_invalid_formats_are_bounded() {
         let q = AudioQueue::default();

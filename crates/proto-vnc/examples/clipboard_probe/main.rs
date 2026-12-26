@@ -5,8 +5,9 @@
 //!
 //! It signs in, asks for screen updates like Halo does, sends a marker as
 //! ClientCutText, and logs every message the server sends. Updates are only
-//! counted; clipboard text is printed in full; a message or encoding the probe
-//! doesn't know is dumped in hex, and the probe stops there, since it can't
+//! counted. The log shows up to 4096 bytes per ServerCutText message and
+//! 4096 characters per Apple pasteboard text flavour. On an unknown message
+//! or encoding the probe dumps a hex prefix and stops because it can't
 //! tell where that message ends.
 //!
 //! While it runs, copy text on the remote Mac to see whether anything arrives,
@@ -33,6 +34,9 @@
 //! Apple Remote Desktop (type 30); without one, with the VNC password (type 2),
 //! or with none (type 1). No secret is typed or printed. Clipboard text from
 //! the remote is printed, so copy nothing secret there while it runs.
+
+#[path = "../common/mod.rs"]
+mod common;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -86,9 +90,8 @@ impl Default for Opts {
     }
 }
 
-fn parse_args(args: impl Iterator<Item = String>) -> Opts {
+fn parse_args(mut args: impl Iterator<Item = String>) -> Opts {
     let mut opts = Opts::default();
-    let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--apple" => opts.extra.extend(APPLE_ENCODINGS),
@@ -118,30 +121,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Opts {
     opts
 }
 
-fn env_file(path: Option<&PathBuf>) -> BTreeMap<String, String> {
-    let path = path.cloned().unwrap_or_else(|| {
-        let home = std::env::var("HOME").expect("HOME");
-        format!("{home}/.config/halo-spikes/.env").into()
-    });
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        panic!(
-            "{} with HALO_VNC_HOST (see the probe's doc)",
-            path.display()
-        )
-    });
-    text.lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().trim_matches('"').to_owned()))
-        .collect()
-}
-
 /// Where log lines go: stdout from `main`, a buffer in the test.
 type Log = Arc<dyn Fn(String) + Send + Sync>;
 
 #[tokio::main]
 async fn main() {
     let opts = parse_args(std::env::args().skip(1));
-    let env = env_file(opts.env.as_ref());
+    let env = common::env_file(opts.env.as_ref());
     let host = env
         .get("HALO_VNC_HOST")
         .expect("HALO_VNC_HOST missing from the .env");
@@ -180,7 +166,7 @@ async fn sign_in(
     let mut params = ConnectParams::new(host.to_owned(), port);
     params.apple = apple;
     let hs = connect(&params).await.expect("connect");
-    let offered = hs.offered().to_vec();
+    let offered = hs.offered();
     log(format!(
         "connected to {host}:{port}; security types offered {offered:?}"
     ));

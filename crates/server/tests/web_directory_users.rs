@@ -24,7 +24,7 @@ use uuid::Uuid;
 struct World {
     server: TestServer,
     dir: TestDir,
-    _ldap: LdapTestServer,
+    ldap: LdapTestServer,
     browser: Browser,
     csrf: String,
 }
@@ -63,7 +63,7 @@ async fn world(provisioning: Provisioning) -> World {
     World {
         server,
         dir,
-        _ldap: ldap,
+        ldap,
         browser,
         csrf,
     }
@@ -82,15 +82,9 @@ impl World {
         self.server
             .state
             .db()
-            .run(move |conn| {
-                Ok::<_, halo_server::StoreError>(
-                    store::list_users(conn)?
-                        .into_iter()
-                        .find(|u| u.username == name)
-                        .unwrap(),
-                )
-            })
+            .run(move |conn| store::find_user_by_name(conn, &name))
             .await
+            .unwrap()
             .unwrap()
     }
 
@@ -127,7 +121,8 @@ async fn the_users_page_shows_the_source_and_directory_badges() {
     let dana = w.sign_in_directory("dana", false).await;
     let eli = w.sign_in_directory("eli", false).await;
     let fay = w.sign_in_directory("fay", false).await;
-    w.server.add_user("ada", "password-1").await;
+    let ada = w.server.add_user("ada", "password-1").await;
+    let dana_id = dana.id();
     w.server
         .state
         .db()
@@ -139,7 +134,7 @@ async fn the_users_page_shows_the_source_and_directory_badges() {
             )?;
             conn.execute(
                 "UPDATE users SET is_admin = 1, admin_from_directory = 1 WHERE id = ?1",
-                [dana.id()],
+                [dana_id],
             )?;
             Ok::<_, halo_server::StoreError>(())
         })
@@ -155,14 +150,14 @@ async fn the_users_page_shows_the_source_and_directory_badges() {
         .assert_contains("Gone from directory")
         .assert_contains("/reset-totp");
     // A directory row has no invite action; the local one does.
-    let dana_row = page
-        .body
-        .split("id=\"user-")
-        .find(|r| r.contains(">dana<"))
-        .unwrap();
+    let dana_row = page.row(&format!("user-{dana_id}"));
     assert!(!dana_row.contains("/invite"));
     assert!(dana_row.contains("Make admin by hand"));
-    assert!(page.body.contains("Re-issue invite"), "ada is local");
+    assert!(
+        page.row(&format!("user-{}", ada.id))
+            .contains("Re-issue invite"),
+        "ada is local"
+    );
 }
 
 #[tokio::test]
@@ -261,14 +256,8 @@ async fn adding_is_only_for_admin_added_provisioning_with_the_directory_on() {
 #[tokio::test]
 async fn a_directory_error_is_shown_as_a_message() {
     let mut w = world(Provisioning::AdminAdded).await;
-    let mut broken = LdapSettings::preset_defaults(Preset::ActiveDirectory);
-    broken.enabled = true;
+    let mut broken = settings(&w.ldap, &w.dir, Provisioning::AdminAdded);
     broken.urls = vec!["ldap://127.0.0.1:1".into()];
-    broken.allow_unencrypted = true;
-    broken.bind_dn = w.dir.service_dn();
-    broken.bind_password = SERVICE_PASSWORD.to_string();
-    broken.user_base = format!("ou=people,{}", w.dir.base_dn());
-    broken.provisioning = Provisioning::AdminAdded;
     w.server
         .state
         .set_directory(Some(Directory::new(broken).unwrap()));
@@ -289,13 +278,12 @@ async fn csrf_is_required_on_every_new_post() {
     ];
     for path in paths {
         let page = w.browser.post(&path, &[("username", "dana")]).await;
-        assert_ne!(page.status, 303, "{path}");
-        assert!(page.status.is_client_error(), "{path}: {}", page.status);
+        assert_eq!(page.status, 403, "{path}: {}", page.body);
         let page = w
             .browser
             .post(&path, &[("csrf", "wrong"), ("username", "dana")])
             .await;
-        assert!(page.status.is_client_error(), "{path}: {}", page.status);
+        assert_eq!(page.status, 403, "{path}: {}", page.body);
     }
 }
 
@@ -341,7 +329,7 @@ async fn reset_totp_is_not_for_yourself_or_local_users() {
     let page = w
         .submit(&format!("/admin/users/{}/reset-totp", ada.id), &[])
         .await;
-    page.assert_contains("class=\"error\"");
+    page.assert_contains("Only directory users can have their authenticator reset here.");
 }
 
 #[tokio::test]
@@ -374,7 +362,7 @@ async fn making_a_directory_admin_admin_by_hand_clears_admin_from_directory() {
     assert!(dana.is_admin);
     assert!(!dana.admin_from_directory);
 
-    // Remove admin works; the last-admin rule still holds.
+    // Removing a different admin works, but self-demotion is refused.
     w.submit(&format!("/admin/users/{id}/remove-admin"), &[])
         .await;
     assert!(!w.user("dana").await.is_admin);
@@ -382,7 +370,7 @@ async fn making_a_directory_admin_admin_by_hand_clears_admin_from_directory() {
     let page = w
         .submit(&format!("/admin/users/{}/remove-admin", root.id), &[])
         .await;
-    page.assert_contains("class=\"error\"");
+    page.assert_contains("You can&#39;t do that to your own account here; ask another admin.");
     assert!(w.user("root").await.is_admin);
 }
 
@@ -461,11 +449,8 @@ async fn the_rules_page_lists_rules_and_the_vault_page_shows_via_groups() {
         .assert_contains("via halo-ops")
         .assert_contains("<h2>Group rules</h2>");
     // Ada is a manual member: no "via" under her name.
-    let ada_row = page
-        .body
-        .split("id=\"member-")
-        .find(|r| r.contains(">ada"))
-        .unwrap();
+    let ada_row = page.row(&format!("member-{}", v.ada.id()));
+    assert!(ada_row.contains("<td>ada</td>"), "{ada_row}");
     assert!(!ada_row.contains("via "));
 }
 
@@ -534,11 +519,7 @@ async fn a_directory_admin_cant_be_demoted_until_made_admin_by_hand() {
 
     // The pages say so and offer no Remove admin for her.
     let page = w.browser.get("/admin/users").await;
-    let row = page
-        .body
-        .split("id=\"user-")
-        .find(|r| r.contains(">dana<"))
-        .unwrap();
+    let row = page.row(&format!("user-{}", dana.id));
     assert!(!row.contains("/remove-admin"));
     assert!(row.contains("Admin from cn=halo-admins"));
     assert!(row.contains("remove them from that group to remove admin"));

@@ -132,7 +132,20 @@ pub fn to_latin1(text: &str) -> Vec<u8> {
 }
 
 pub fn from_latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| char::from(b)).collect()
+    from_latin1_limited(bytes, usize::MAX)
+        .expect("Latin-1 expands to at most two bytes per character")
+}
+
+pub(crate) fn from_latin1_limited(bytes: &[u8], limit: usize) -> Option<String> {
+    // The event queue charges capacity, so avoid geometric growth even for
+    // text that fits the limit exactly.
+    let len = bytes.len() + bytes.iter().filter(|b| !b.is_ascii()).count();
+    if len > limit {
+        return None;
+    }
+    let mut text = String::with_capacity(len);
+    text.extend(bytes.iter().copied().map(char::from));
+    Some(text)
 }
 
 // ---------- client → server ----------

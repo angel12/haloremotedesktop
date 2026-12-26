@@ -5,7 +5,7 @@
 //! - `HALO_DATA_DIR`: the root folder (holds `vaults.json` and one folder per vault).
 //! - `HALO_NO_KEYRING`: never touch the system keyring, whatever the settings say.
 //! - `HALO_MUTE`: don't play RDP sound (`test-rdpd` plays a test tone).
-//! - `HALO_DEBUG_EVENTS`: print session events and prompt answers to stderr.
+//! - `HALO_DEBUG_EVENTS`: print session event names, lengths and prompt acceptance to stderr.
 
 #![forbid(unsafe_code)]
 
@@ -57,6 +57,7 @@ fn main() -> iced::Result {
 
 /// The app's ID: the Wayland app ID, matching `com.spencermcguire.halord.desktop`,
 /// so the desktop shows the right name and icon. The Mac app's bundle ID.
+#[cfg(target_os = "linux")]
 const APP_ID: &str = "com.spencermcguire.halord";
 
 /// The 64×64 icon as raw RGBA, for X11 and Windows title bars (Wayland takes

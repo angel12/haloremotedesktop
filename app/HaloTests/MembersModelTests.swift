@@ -1,3 +1,4 @@
+import CoreImage
 import XCTest
 @testable import Halo
 
@@ -35,7 +36,9 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
         lock.withLock { _queries.append(query) }
         return candidates.filter { $0.username.hasPrefix(query) }
     }
+    var onShare: (@Sendable () -> Void)?
     func setCredentialSharing(credentialId: String, userIds: [String]) throws {
+        onShare?()
         try record("share \(credentialId) \(userIds)")
     }
     var groupRules: [GroupRuleInfo] = []
@@ -43,8 +46,8 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
     /// The first `rules()` answers late, with what it saw when it was asked (a test hook).
     var firstRulesAnswerIsSlow = false
     func rules() throws -> [GroupRuleInfo] {
-        try record("rules")
         let seen = lock.withLock { groupRules }
+        try record("rules")
         if firstRulesAnswerIsSlow, calls.filter({ $0 == "rules" }).count == 1 { Thread.sleep(forTimeInterval: 0.3) }
         return seen
     }
@@ -71,7 +74,11 @@ final class FakeMembers: VaultMembersProtocol, @unchecked Sendable {
     func readd(userId: String) throws { try record("readd \(userId)") }
     func recovery() throws -> VaultRecovery { try record("recovery"); return vaultRecovery }
     func removeInstead(userId: String) throws { try record("removeInstead \(userId)") }
-    func setRecovery(on: Bool) throws { try record("setRecovery \(on)") }
+    var setRecoveryError: HaloError?
+    func setRecovery(on: Bool) throws {
+        if let setRecoveryError { throw setRecoveryError }
+        try record("setRecovery \(on)")
+    }
     func trustNewRecoveryKey(fingerprint: String) throws { try record("trustNewRecoveryKey \(fingerprint)") }
 }
 
@@ -111,7 +118,6 @@ final class MembersModelTests: XCTestCase {
         let badge = MemberPresentation.badge(for: member("bob", trust: .keysReset(at: 1_800_000_000)))
         XCTAssertEqual(badge, .keysReset(at))
         XCTAssertEqual(badge.title, "Keys reset \(at.formatted(date: .abbreviated, time: .omitted))")
-        XCTAssertTrue(badge.title.hasPrefix("Keys reset "))
         XCTAssertFalse(badge.isWarning)
         XCTAssertEqual(MemberPresentation.badge(for: .keysReset(at: 0)), .keysReset(Date(timeIntervalSince1970: 0)))
         XCTAssertEqual(MemberPresentation.badge(for: member("bob", trust: .keysReset(at: 5), departed: true)),
@@ -181,11 +187,10 @@ final class MembersModelTests: XCTestCase {
         await model.reload()
         XCTAssertTrue(model.loaded)
         XCTAssertTrue(model.isManager)
-        var draft = MemberDraft(role: .editor, scope: .all)
+        let draft = MemberDraft(role: .editor, scope: .all)
         let added = await model.add(userId: "u1", draft: draft)
         XCTAssertTrue(added)
         XCTAssertEqual(fake.calls.suffix(2), ["add u1 editor all", "list"])
-        draft.role = .manager
         fake.failing = HaloError.Failed(kind: .lastManager, message: "raw", retryable: false)
         var reported: Error?
         model.onError = { reported = $0 }
@@ -210,10 +215,11 @@ final class MembersModelTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(image.width, (21 + 8) * 6)
         let longer = try XCTUnwrap(FingerprintQR.image(for: payload + payload, scale: 6))
         XCTAssertGreaterThan(longer.width, image.width, "more data, more modules")
-        if let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: nil),
-           let decoded = detector.features(in: CIImage(cgImage: image)).first as? CIQRCodeFeature {
-            XCTAssertEqual(decoded.messageString, payload)
+        guard let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: nil) else {
+            throw XCTSkip("Core Image QR detection is unavailable.")
         }
+        let decoded = try XCTUnwrap(detector.features(in: CIImage(cgImage: image)).first as? CIQRCodeFeature)
+        XCTAssertEqual(decoded.messageString, payload)
     }
 
     func testThePayloadNamesItsUser() {

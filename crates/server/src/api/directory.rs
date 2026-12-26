@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::auth::DIRECTORY_RETRY_SECS;
 use super::extract::Authed;
-use super::members::{forbidden, role_from_log, scope_from_log};
+use super::members::{forbidden, scope_from_log};
 use super::vaults::{no_vault, vault_id};
 use super::Failure;
 use crate::store;
@@ -40,24 +40,36 @@ pub async fn groups(
             "only a vault manager can search directory groups",
         ));
     }
-    let directory = state
-        .directory()
-        .ok_or_else(|| Failure::new(ErrorCode::NoDirectory, "no directory is configured"))?;
+    let unavailable = || {
+        Failure::retry_after(
+            ErrorCode::DirectoryUnavailable,
+            "can't reach the directory; try again later",
+            DIRECTORY_RETRY_SECS,
+        )
+    };
+    let Some(directory) = state.directory() else {
+        let settings = state
+            .db()
+            .run(|conn| store::get_ldap_settings(conn))
+            .await?;
+        if settings.is_some_and(|settings| settings.enabled) {
+            return Err(unavailable());
+        }
+        return Err(Failure::new(
+            ErrorCode::NoDirectory,
+            "no directory is configured",
+        ));
+    };
     let found = directory
         .search_groups(query.q.trim(), MAX_GROUPS)
         .await
         .map_err(|err| {
             tracing::warn!("directory group search failed: {err}");
-            Failure::retry_after(
-                ErrorCode::DirectoryUnavailable,
-                "can't reach the directory; try again later",
-                DIRECTORY_RETRY_SECS,
-            )
+            unavailable()
         })?;
     Ok(Json(api::GroupsResponse {
         groups: found
             .into_iter()
-            .take(MAX_GROUPS)
             .map(|g| api::GroupOut {
                 dn: g.dn,
                 name: g.name,
@@ -89,7 +101,7 @@ pub async fn rules(
                     matching_users: store::count_active_users_in_group(&tx, &rule.group_dn)?,
                     group_dn: rule.group_dn,
                     group_name: rule.group_name,
-                    role: role_from_log(rule.role),
+                    role: store::role_from_log(rule.role),
                     scope: scope_from_log(&rule.scope),
                     admin_removed: rule.admin_removed_at.is_some(),
                 });
@@ -133,7 +145,7 @@ pub async fn pending_grants(
                     username: account.username,
                     public_x25519: keys.public_x25519.into(),
                     public_ed25519: keys.public_ed25519.into(),
-                    role: role_from_log(row.role),
+                    role: store::role_from_log(row.role),
                     scope: scope_from_log(&row.scope),
                     rule_ids: row.rule_ids,
                 });

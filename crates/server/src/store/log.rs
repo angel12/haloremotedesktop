@@ -2,7 +2,7 @@
 //! `halo-vault-log`) in `seq` order, and the head kept on the vault row.
 
 use halo_server_api::{MAX_LOG_BYTES, MAX_LOG_ENTRIES};
-use halo_vault_log::{EntryBody, Hash, LogEntry, GENESIS_PREV_HASH};
+use halo_vault_log::{EntryBody, Hash, LogEntry, LogState, GENESIS_PREV_HASH};
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
@@ -74,6 +74,41 @@ fn log_bytes(conn: &Connection, vault_id: Uuid) -> Result<u64, StoreError> {
     Ok(u64::try_from(bytes).unwrap_or(0))
 }
 
+/// Convert a membership log role to the role used by grants and API responses.
+pub(crate) fn role_from_log(role: halo_vault_log::Role) -> halo_server_api::Role {
+    use halo_vault_log::Role;
+    match role {
+        Role::Viewer => halo_server_api::Role::Viewer,
+        Role::Editor => halo_server_api::Role::Editor,
+        Role::Manager => halo_server_api::Role::Manager,
+    }
+}
+
+/// An empty stored log has no state. Invalid stored entries are
+/// database corruption, distinct from invalid entries submitted by clients.
+pub(crate) fn replay_stored(
+    conn: &Connection,
+    vault_id: Uuid,
+) -> Result<Option<LogState>, StoreError> {
+    let entries: Vec<LogEntry> = load_log(conn, vault_id)?
+        .iter()
+        .map(|bytes| LogEntry::from_bytes(bytes))
+        .collect::<Result<_, _>>()
+        .map_err(|err| {
+            tracing::error!("stored log of {vault_id} doesn't decode: {err}");
+            StoreError::Corrupt("membership log")
+        })?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    halo_vault_log::replay(vault_id, &entries)
+        .map(Some)
+        .map_err(|err| {
+            tracing::error!("stored log of {vault_id} doesn't replay: {err}");
+            StoreError::Corrupt("membership log")
+        })
+}
+
 /// Every entry of the vault's log, oldest first.
 pub fn load_log(conn: &Connection, vault_id: Uuid) -> Result<Vec<Vec<u8>>, StoreError> {
     load_log_after(conn, vault_id, None)
@@ -94,16 +129,8 @@ pub fn load_log_after(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The audit events for one appended entry (spec §6.2): `add` →
-/// `member.added`, `change` → `member.changed`, `remove` → `member.left` when
-/// the signer is the subject and `member.removed` otherwise, `rule_add` /
-/// `rule_remove` → `rule.added` / `rule.removed`, `recovery_on` / `recovery_off`
-/// → `recovery.enabled` / `recovery.disabled`, `recover` → `member.recovered`.
-/// A `genesis` (`vault.created` covers it) and a `rotate` (the commit writes
-/// `rotation.committed`) write none. An `add` or `change` with `via_rules`
-/// also writes `pending_grant.fulfilled`. Member events target the subject
-/// user and carry `seq`, and for add and change `role`, `scope` and the
-/// `via_rules` count.
+/// Genesis and rotation have their own audit events outside this function.
+/// Adding or changing a member via rules also records pending grant fulfillment.
 fn audit_entry(
     conn: &Connection,
     vault_id: Uuid,
@@ -152,9 +179,8 @@ fn audit_entry(
                 .detail("via_rules", via_rules.len());
             super::audit::append(conn, &event, now)?;
             if !via_rules.is_empty() {
-                let mut fulfilled = event.clone();
-                fulfilled.event = audit::directory::PENDING_GRANT_FULFILLED;
-                super::audit::append(conn, &fulfilled, now)?;
+                event.event = audit::directory::PENDING_GRANT_FULFILLED;
+                super::audit::append(conn, &event, now)?;
             }
             return Ok(());
         }
@@ -181,9 +207,8 @@ fn audit_entry(
 /// This is the storage invariant only: callers replay the entries first.
 /// Run inside the transaction that also changes the grants.
 ///
-/// Appends one audit event per entry in the same transaction (spec §6.2,
-/// see `audit_entry`), by `actor`; the caller calls
-/// [`crate::AppState::audit_written`] after the commit.
+/// Records the applicable audit events for `actor` in the same transaction.
+/// Call [`crate::AppState::audit_written`] after the commit.
 pub fn append_log(
     conn: &Connection,
     vault_id: Uuid,

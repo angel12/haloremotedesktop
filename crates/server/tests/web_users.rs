@@ -6,7 +6,7 @@ mod common;
 use common::browser::Browser;
 use common::{client, create_vault_response, sign_in};
 use halo_server::admin;
-use halo_server::testing::{TestServer, TestUser};
+use halo_server::testing::{wrong_totp, TestServer, TestUser};
 use halo_server_api::SignInResponse;
 use halo_server_auth::{totp_at, TotpSecret};
 use uuid::Uuid;
@@ -140,7 +140,10 @@ async fn adding_a_user_shows_an_invite_link_that_works_end_to_end() {
         .assert_contains("<svg xmlns=");
     let (csrf_g, secret) = (page.field("csrf"), page.field("secret"));
     let code = code_for(&server, &secret);
-    let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
+    let wrong = wrong_totp(
+        TotpSecret::from_base32(&secret).unwrap().as_bytes(),
+        server.state.now(),
+    );
     let form = |confirm: &str, code: &str| {
         vec![
             ("csrf", csrf_g.clone()),
@@ -195,10 +198,9 @@ async fn adding_a_user_shows_an_invite_link_that_works_end_to_end() {
         totp_secret: TotpSecret::from_base32(&secret).unwrap(),
     };
     sign_in(&server, &ada).await;
-    admin_browser
-        .get("/admin/users")
-        .await
-        .assert_contains("<td>Active</td>");
+    let page = admin_browser.get("/admin/users").await;
+    let ada_row = page.row(&format!("user-{}", ada.id));
+    assert!(ada_row.contains("<td>Active</td>"), "{ada_row}");
 }
 
 #[tokio::test]
@@ -228,7 +230,8 @@ async fn bad_input_is_shown_on_the_page() {
     browser
         .submit(&unknown, &[("csrf", &csrf)])
         .await
-        .assert_status(200);
+        .assert_status(200)
+        .assert_contains("No such user.");
 }
 
 #[tokio::test]
@@ -289,7 +292,7 @@ async fn admins_cannot_lock_themselves_out() {
     // A second admin, so the last-admin rule isn't what refuses these.
     let ada = server.add_admin("ada", "password-2").await;
     let page = browser.get("/admin/users").await;
-    for action in ["invite", "disable", "remove-admin", "delete"] {
+    for action in ["invite", "disable", "remove-admin"] {
         assert!(
             !page
                 .body
@@ -298,11 +301,12 @@ async fn admins_cannot_lock_themselves_out() {
         );
         assert!(
             page.body
-                .contains(&format!("action=\"/admin/users/{}/{action}\"", ada.id))
-                || action == "delete",
+                .contains(&format!("action=\"/admin/users/{}/{action}\"", ada.id)),
             "{action} offered for others"
         );
     }
+    page.assert_not_contains(&format!(r#"href="/admin/users/{}/delete""#, root.id))
+        .assert_contains(&format!(r#"href="/admin/users/{}/delete""#, ada.id));
     assert!(page.body.contains("(you)"));
     for action in ["invite", "disable", "remove-admin", "delete"] {
         browser
@@ -391,6 +395,45 @@ async fn reissuing_the_last_enabled_admins_invite_is_refused() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn individual_actions_do_not_load_unrelated_user_rows() {
+    let server = TestServer::start().await;
+    let (_, mut browser, csrf) = signed_in_admin(&server).await;
+    let ada = server.add_user("ada", "password-1").await;
+    let bob = server.add_user("bob", "password-2").await;
+    // An unreadable timestamp makes any accidental full list lookup fail.
+    server
+        .state
+        .db()
+        .run(move |conn| {
+            conn.execute(
+                "UPDATE users SET created_at = 'invalid' WHERE id = ?1",
+                [bob.id],
+            )?;
+            Ok::<_, halo_server::StoreError>(())
+        })
+        .await
+        .unwrap();
+    assert!(admin::list_users(&server.state).await.is_err());
+    let base = format!("/admin/users/{}", ada.id);
+    browser
+        .get(&format!("{base}/delete"))
+        .await
+        .assert_status(200);
+    browser
+        .post(&format!("{base}/disable"), &[("csrf", &csrf)])
+        .await
+        .assert_status(303);
+    let user = server
+        .state
+        .db()
+        .run(move |conn| halo_server::store::get_user(conn, ada.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(user.disabled);
 }
 
 #[tokio::test]

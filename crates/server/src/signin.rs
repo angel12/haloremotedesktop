@@ -601,17 +601,12 @@ pub async fn check_sign_in(
             Reserved::Refused(check) => {
                 // Refusals aren't rows; they're counted and summarised
                 // (spec §6.2). The user's key, or the address when no name.
-                if matches!(
-                    check,
-                    SignInCheck::Throttled { .. } | SignInCheck::TotpLocked { .. }
-                ) {
-                    let key = if username.trim().is_empty() {
-                        ip_key(ip)
-                    } else {
-                        user_key(&username)
-                    };
-                    state.throttle_summary().note(&key, now);
-                }
+                let key = if username.trim().is_empty() {
+                    ip_key(ip)
+                } else {
+                    user_key(&username)
+                };
+                state.throttle_summary().note(&key, now);
                 return Ok(check);
             }
             Reserved::Go(reservation, secrets) => (reservation, secrets),
@@ -845,10 +840,7 @@ mod tests {
         }
 
         fn wrong_code(&self, now: i64) -> String {
-            format!(
-                "{:06}",
-                (totp_at(self.secret.as_bytes(), now as u64) + 1) % 1_000_000
-            )
+            crate::testing::wrong_totp(self.secret.as_bytes(), now)
         }
     }
 

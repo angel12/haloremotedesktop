@@ -7,9 +7,9 @@ update dependencies merely to change the minimum. The separate stable job keeps
 formatting, Clippy, tests and rustdoc coverage on the current development compiler.
 `rust-toolchain.toml` intentionally remains stable.
 
-All 16 members inherit the root lint policy. The initial set checks ignored must-use results, unsafe API safety documentation
-and broken rustdoc
-links. CI promotes warnings to errors. `scripts/check-rust-policy.py` checks member
+All workspace members inherit the root lint policy. The initial set checks ignored
+must-use results, unsafe API safety documentation and broken rustdoc links.
+CI promotes warnings to errors. `scripts/check-rust-policy.py` checks member
 inheritance and the CI/MSRV agreement, including the server Dockerfile's `rust:` builder image. Add lints only after resolving their findings;
 do not enable all of pedantic or suppress it wholesale. `unsafe_op_in_unsafe_fn`
 is deferred: enabling it exposes eight existing raw-pointer operations in the FFI

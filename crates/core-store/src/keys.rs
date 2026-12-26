@@ -62,27 +62,16 @@ impl VaultKeys {
 mod tests {
     use std::collections::HashMap;
 
-    use halo_core_model::{Credential, CredentialSecret, Node, SecretText, VaultSettings};
+    use halo_core_model::{Credential, Node, VaultSettings};
     use halo_core_vault::{derive_cak, Envelope, VaultError};
     use uuid::Uuid;
 
     use super::*;
     use crate::keyed_credential::KeyedFrame;
+    use crate::repository::delete_and_credential_tests::cred;
     use crate::{
         rules_for, InboxRow, RepoError, Repository, Store, RTYPE_CREDENTIAL, RTYPE_OVERLAY,
     };
-
-    fn cred(name: &str) -> Credential {
-        Credential {
-            id: Uuid::new_v4(),
-            name: name.into(),
-            username: "admin".into(),
-            domain: None,
-            secret: CredentialSecret::Password {
-                password: SecretText::new("pw"),
-            },
-        }
-    }
 
     fn full_keys(vk: &VaultKey, key_id: u32, vault: Uuid) -> VaultKeys {
         VaultKeys::new(vk.clone(), key_id).with_derived_cak(derive_cak(vk, vault))

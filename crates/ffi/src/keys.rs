@@ -7,7 +7,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::HaloError;
-use crate::halo_core::{ChangeSet, HaloCore};
+use crate::halo_core::HaloCore;
 use crate::tree::{clean, parse_id};
 
 /// A key credential's public half, for `authorized_keys`.
@@ -89,19 +89,7 @@ impl HaloCore {
                 passphrase: passphrase.map(|p| SecretText::new(p.as_str())),
             },
         };
-        self.write(move |repo, _, credentials, now| {
-            repo.save_credential(&credential, now)
-                .map_err(HaloError::from_repo)?;
-            let id = credential.id;
-            credentials.insert(id, credential);
-            Ok((
-                id.to_string(),
-                ChangeSet {
-                    credentials: true,
-                    ..ChangeSet::default()
-                },
-            ))
-        })
+        self.insert_credential(credential)
     }
 }
 

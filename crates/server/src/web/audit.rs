@@ -72,18 +72,13 @@ const COLUMNS: [&str; 16] = [
 
 /// The filters as typed in the URL; empty means unset.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct AuditQuery {
-    #[serde(default)]
     from: String,
-    #[serde(default)]
     to: String,
-    #[serde(default)]
     event: String,
-    #[serde(default)]
     user: String,
-    #[serde(default)]
     vault: String,
-    #[serde(default)]
     before: String,
 }
 
@@ -182,6 +177,19 @@ impl AuditQuery {
         }
         parsed
     }
+}
+
+#[cfg(test)]
+pub(super) fn snapshot_export_query(from: &str, to: &str, event: &str, user: Uuid) -> String {
+    AuditQuery {
+        from: from.into(),
+        to: to.into(),
+        event: event.into(),
+        user: user.to_string(),
+        ..AuditQuery::default()
+    }
+    .parse()
+    .query_string(None)
 }
 
 impl Parsed {

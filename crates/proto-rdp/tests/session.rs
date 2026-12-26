@@ -166,6 +166,18 @@ async fn a_resize_reactivates_at_the_new_size_and_scale() {
 }
 
 #[tokio::test]
+async fn polite_close_drains_input_before_reader_teardown() {
+    let s = start(TestRdpConfig::default(), |_| {}).await;
+    shows_pattern(&s.fb, 640, 480).await;
+    let a = usage_to_scancode(0x04).unwrap();
+    s.writer.input(vec![key(a, true), key(a, false)]).await;
+    s.writer.close().await;
+    drop(s.reader);
+    let log = log_until(&s.server, |l| l.keys.len() >= 2).await;
+    assert_eq!(log.keys, [(true, 0x1e, false), (false, 0x1e, false)]);
+}
+
+#[tokio::test]
 async fn keys_text_and_pointer_reach_the_server() {
     let s = start(TestRdpConfig::default(), |_| {}).await;
     shows_pattern(&s.fb, 640, 480).await;

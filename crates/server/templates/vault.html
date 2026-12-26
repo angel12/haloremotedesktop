@@ -36,7 +36,7 @@
 <td>{{ member.added }}</td>
 <td class="actions">
 {% if member.admin_removed %}
-<span class="muted">Removed by an admin, rotation pending</span>
+<span class="muted">Access removed, rotation pending</span>
 {% else %}
 <form method="post" action="/admin/vaults/{{ id }}/members/{{ member.user_id }}/remove" data-confirm="Remove {{ member.username }} from vault {{ short_id }}? They lose access at once and the vault's keys must be rotated.">
 <input type="hidden" name="csrf" value="{{ nav.csrf }}">

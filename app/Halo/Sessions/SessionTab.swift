@@ -280,7 +280,7 @@ final class SessionTab: Identifiable {
 
     /// The tab is going away: also stops its display link.
     func shutDown() {
-        graphics?.stop()
+        graphics?.view.stopDisplayLink()
         detach()
     }
 
@@ -342,7 +342,7 @@ final class SessionTab: Identifiable {
             // Only RemoteApp sessions send these, and they aren't tabs.
             break
         case .closed(let reason):
-            sessionLog.notice("\(self.hostId, privacy: .public): closed, \(String(describing: reason), privacy: .public)")
+            sessionLog.notice("\(self.hostId, privacy: .public): closed, \(reason.diagnosticName, privacy: .public)")
             prompt = nil
             videoSignal = true
             session = nil

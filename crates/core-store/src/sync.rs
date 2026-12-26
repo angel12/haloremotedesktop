@@ -91,6 +91,29 @@ pub(crate) fn enqueue(tx: &Transaction<'_>, id: Uuid, now_ms: i64) -> Result<u64
     Ok(generation)
 }
 
+pub(crate) enum MergeOutbox<'a> {
+    Clear(u64),
+    Renew,
+    Quarantine(&'a str),
+}
+
+fn write_remote(conn: &Connection, row: &RecordRow) -> Result<(), StoreError> {
+    conn.execute(
+        &format!(
+            "INSERT OR REPLACE INTO records ({RECORD_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+        ),
+        params![
+            row.id,
+            row.rtype,
+            row.schema,
+            row.envelope,
+            row.deleted,
+            row.version
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// A new generation from the same never-repeating counter the outbox
     /// uses (the vault header's dirty generation takes one too).
@@ -100,19 +123,34 @@ impl Store {
 
     /// Writes a record that came from (or now matches) the server. Never queues it.
     pub fn put_remote(&mut self, row: &RecordRow) -> Result<(), StoreError> {
-        self.conn.execute(
-            &format!(
-                "INSERT OR REPLACE INTO records ({RECORD_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-            ),
-            params![
-                row.id,
-                row.rtype,
-                row.schema,
-                row.envelope,
-                row.deleted,
-                row.version
-            ],
-        )?;
+        write_remote(&self.conn, row)
+    }
+
+    /// A retry skips a version already stored, so its outbox action must
+    /// commit with the row, including any displaced local copy.
+    pub(crate) fn put_merged(
+        &mut self,
+        row: &RecordRow,
+        action: MergeOutbox<'_>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        if let MergeOutbox::Quarantine(reason) = action {
+            Self::copy_to_quarantine(&tx, row.id, reason, now_ms)?;
+        }
+        write_remote(&tx, row)?;
+        match action {
+            MergeOutbox::Clear(generation) => {
+                clear_if_current(&tx, row.id, generation)?;
+            }
+            MergeOutbox::Renew => {
+                enqueue(&tx, row.id, now_ms)?;
+            }
+            MergeOutbox::Quarantine(_) => {
+                tx.execute("DELETE FROM outbox WHERE id = ?1", [row.id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -318,19 +356,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         for row in rows {
-            tx.execute(
-                &format!(
-                    "INSERT OR REPLACE INTO records ({RECORD_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-                ),
-                params![
-                    row.id,
-                    row.rtype,
-                    row.schema,
-                    row.envelope,
-                    row.deleted,
-                    row.version
-                ],
-            )?;
+            write_remote(&tx, row)?;
         }
         apply_meta(&tx, meta)?;
         tx.commit()?;
@@ -478,12 +504,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         for (id, reason) in quarantine {
-            tx.execute(
-                "INSERT INTO quarantine (id, rtype, schema, envelope, deleted, version, reason, at)
-                 SELECT id, rtype, schema, envelope, deleted, version, ?2, ?3
-                 FROM records WHERE id = ?1",
-                params![id, reason, now_ms],
-            )?;
+            Self::copy_to_quarantine(&tx, *id, reason, now_ms)?;
         }
         tx.execute_batch("DELETE FROM records; DELETE FROM outbox;")?;
         for row in rows {

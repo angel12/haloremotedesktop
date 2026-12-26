@@ -121,6 +121,9 @@ pub(crate) struct RecoveryMemory {
     /// The key pair of the user's own open recovery request, adopted once a
     /// Recovery admin approves it ([`crate::server_recovery_requests`]).
     requested: Option<UserKeyPair>,
+    /// Last request started here, retained through adoption and cancellation
+    /// so an older in-flight status call cannot affect its replacement.
+    pub(crate) request_id: Option<Uuid>,
     /// The requested key pair once adopted, until Swift is handed its
     /// private bytes for the Keychain (once).
     adopted: Option<UserKeyPair>,
@@ -132,6 +135,7 @@ pub(crate) struct RecoveryMemory {
 /// The keys of a recovery request as this device showed them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ShownRequest {
+    pub(crate) user_id: Uuid,
     pub(crate) new: PublicKeys,
     pub(crate) old: Option<PublicKeys>,
 }
@@ -148,14 +152,14 @@ impl RecoveryMemory {
     }
 
     /// Keeps the key pair of a recovery request just made.
-    pub(crate) fn set_requested(&mut self, keys: UserKeyPair) {
+    pub(crate) fn set_requested(&mut self, id: Uuid, keys: UserKeyPair) {
+        self.request_id = Some(id);
+        self.adopted = None;
         self.requested = Some(keys);
     }
 
-    /// A copy of the requested key pair, if one waits for approval.
-    pub(crate) fn requested(&self) -> Option<UserKeyPair> {
-        let bytes = self.requested.as_ref()?.private_bytes();
-        UserKeyPair::from_private_bytes(&bytes).ok()
+    pub(crate) fn has_requested_keys(&self) -> bool {
+        self.requested.is_some()
     }
 
     /// The public keys of the requested key pair, if one waits for approval.
@@ -163,22 +167,16 @@ impl RecoveryMemory {
         self.requested.as_ref().map(UserKeyPair::public)
     }
 
-    /// Takes the requested key pair out, so only one caller adopts it.
-    pub(crate) fn take_requested(&mut self) -> Option<UserKeyPair> {
-        self.requested.take()
-    }
-
-    /// Puts back a requested key pair whose adoption couldn't be decided
-    /// (the server couldn't be asked), unless another took its place.
-    pub(crate) fn restore_requested(&mut self, keys: UserKeyPair) {
-        if self.requested.is_none() {
-            self.requested = Some(keys);
-        }
-    }
-
-    /// Keeps an adopted key pair until Swift is handed it.
-    pub(crate) fn set_adopted(&mut self, keys: UserKeyPair) {
-        self.adopted = Some(keys);
+    /// Retain one copy for the Keychain handoff and return the active keys.
+    pub(crate) fn adopt_requested(&mut self) -> Result<Option<UserKeyPair>, HaloError> {
+        let Some(keys) = &self.requested else {
+            return Ok(None);
+        };
+        self.adopted = Some(
+            UserKeyPair::from_private_bytes(&keys.private_bytes())
+                .map_err(HaloError::from_vault)?,
+        );
+        Ok(self.requested.take())
     }
 
     /// The adopted key pair not yet handed to Swift; handed out once.
@@ -196,17 +194,8 @@ impl RecoveryMemory {
         self.shown.get(&id).copied()
     }
 
-    /// Forgets the requested key pair if it is still `keys` (any one when
-    /// `keys` is `None`).
-    pub(crate) fn forget_requested(&mut self, keys: Option<&UserKeyPair>) {
-        let same = match (&self.requested, keys) {
-            (Some(held), Some(keys)) => held.public() == keys.public(),
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if same {
-            self.requested = None;
-        }
+    pub(crate) fn forget_requested(&mut self) {
+        self.requested = None;
     }
 }
 

@@ -148,6 +148,50 @@ async fn an_expired_access_token_is_refreshed_and_retried() {
 }
 
 #[tokio::test]
+async fn a_refused_retry_ends_the_session_only_for_terminal_codes() {
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    for code in [ErrorCode::Unauthorized, ErrorCode::DeviceRevoked] {
+        let resp = sign_in(&server, &ada).await;
+        let sink = Arc::new(Sink::default());
+        let session = Session::signed_in(client(&server), &resp, sink.clone());
+        let calls = std::cell::Cell::new(0);
+        let err = session
+            .call(|_| {
+                let n = calls.get();
+                calls.set(n + 1);
+                let code = if n == 0 {
+                    ErrorCode::Unauthorized
+                } else {
+                    code
+                };
+                async move {
+                    Err::<(), _>(ClientError::Api {
+                        status: 401,
+                        error: halo_server_api::ApiError::new(code, "refused"),
+                    })
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(sink.saved.lock().unwrap().len(), 1);
+        assert_eq!(
+            session.is_signed_out().await,
+            code == ErrorCode::DeviceRevoked
+        );
+        if code == ErrorCode::Unauthorized {
+            assert_eq!(err.code(), Some(code));
+        } else {
+            assert!(matches!(
+                err,
+                ClientError::SignedOut(Some(ErrorCode::DeviceRevoked))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_revoked_device_is_signed_out() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;

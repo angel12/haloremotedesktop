@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Add Vault → Server… (server spec §5.1): sign in, then set up the key pair (first
 /// device: a Halo passphrase and its Recovery Key) or unlock it (later devices), then pick
@@ -226,7 +225,7 @@ struct ServerSignInForm: View {
     var body: some View {
         Group {
             if let model {
-                ServerSignInContent(model: model, request: request, onCancel: onCancel)
+                ServerSignInContent(model: model, onCancel: onCancel)
             } else {
                 // A view of its own, so onAppear fires and creates the model.
                 Color.clear
@@ -263,26 +262,23 @@ struct ServerSignInForm: View {
 
 private struct ServerSignInContent: View {
     @Bindable var model: ServerSignInModel<AppStoreSignInBackend>
-    let request: ServerSignInRequest
     let onCancel: () -> Void
-    @State private var inviteError: String?
-    @State private var lookingUp = false
 
     private var check: ServerAddress.Check { ServerAddress.check(model.url) }
-    private var invite: ServerLink? {
-        if case .invite = ServerLink.parse(model.url) { return ServerLink.parse(model.url) }
-        return nil
+    private var isInvite: Bool {
+        if case .invite = ServerLink.parse(model.url) { return true }
+        return false
     }
 
     private var address: String? {
-        guard case .ok(let address, _) = check, invite == nil else { return nil }
+        guard case .ok(let address, _) = check, !isInvite else { return nil }
         return address
     }
 
     var body: some View {
         switch model.step {
         case .form: form
-        case .enrolment(let info): enrolment(info)
+        case .enrolment(let info, _): enrolment(info)
         }
     }
 
@@ -296,9 +292,9 @@ private struct ServerSignInContent: View {
                     .keyboardType(.URL)
                     #endif
                     .accessibilityIdentifier("serverURL")
-                if case .invite(let server, let token) = invite {
-                    Button("Use Invite Link") { lookUp(server: server, token: token) }
-                        .disabled(model.working || lookingUp)
+                if isInvite {
+                    Button("Use Invite Link", action: lookUp)
+                        .disabled(model.working)
                         .accessibilityIdentifier("serverUseInvite")
                 }
             } header: {
@@ -309,7 +305,7 @@ private struct ServerSignInContent: View {
                     Text(warning)
                         .foregroundStyle(.orange)
                         .accessibilityIdentifier("serverPlainHttpWarning")
-                case .refused(let text) where !model.url.isEmpty && invite == nil:
+                case .refused(let text) where !model.url.isEmpty && !isInvite:
                     Text(text).foregroundStyle(.red)
                 default:
                     EmptyView()
@@ -341,7 +337,7 @@ private struct ServerSignInContent: View {
             } footer: {
                 Text("This device signs in as \u{201C}\(DeviceIdentity.name)\u{201D}.")
             }
-            if let error = model.error ?? inviteError {
+            if let error = model.error {
                 Text(error)
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("serverError")
@@ -375,7 +371,7 @@ private struct ServerSignInContent: View {
                     .font(.system(.body, design: .monospaced))
                     .textSelection(.enabled)
                     .accessibilityIdentifier("server.enrol.secret")
-                Button("Copy Secret") { copyToPasteboard(info.secretBase32) }
+                Button("Copy Secret") { SecretPasteboard.copy(info.secretBase32) }
                     .accessibilityIdentifier("server.enrol.copy")
             } header: {
                 Text("Set Up Two-Factor")
@@ -400,7 +396,7 @@ private struct ServerSignInContent: View {
                 Button(action: submitEnrolment) {
                     if model.working { ProgressView() } else { Text(model.directoryDown ? "Try Again" : "Continue") }
                 }
-                .disabled(address == nil || !model.canContinueEnrolment)
+                .disabled(!model.canContinueEnrolment)
                 .accessibilityIdentifier("server.enrol.continue")
                 Button("Cancel", role: .cancel, action: onCancel)
             }
@@ -415,35 +411,16 @@ private struct ServerSignInContent: View {
     }
 
     private func submitEnrolment() {
-        guard let address else { return }
-        Task { await model.submitEnrolment(address: address) }
+        Task { await model.submitEnrolment() }
     }
 
-    private func lookUp(server: String, token: String) {
-        lookingUp = true
-        inviteError = nil
+    private func lookUp() {
         Task {
-            defer { lookingUp = false }
-            do {
-                let invite = try await Task.detached { try serverInviteInfo(url: server, token: token) }.value
-                model.url = invite.server
-                model.username = invite.username
-            } catch {
-                inviteError = presentableMessage(error)
+            await model.lookUpInvite { server, token in
+                try await Task.detached { try serverInviteInfo(url: server, token: token) }.value
             }
         }
     }
-}
-
-private func copyToPasteboard(_ text: String) {
-    #if os(macOS)
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(text, forType: .string)
-    #else
-    UIPasteboard.general.setItems([[UTType.plainText.identifier: text]], options: [
-        .expirationDate: Date().addingTimeInterval(120), .localOnly: true,
-    ])
-    #endif
 }
 
 /// First device: a new Halo passphrase for the key pair (the new-vault screen's fields).

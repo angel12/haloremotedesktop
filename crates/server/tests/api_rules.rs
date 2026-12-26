@@ -545,10 +545,9 @@ async fn leaving_the_group_cuts_off_a_rule_managed_member_but_not_a_manual_one()
         &w.ada.keys,
         state.next_entry(w.ada.id(), 1_700_000_200, rotate(&state)),
     );
-    let grants = [
+    let grants = vec![
         grant_keys(w.ada.id(), true, &[]),
         grant_keys(eli.id(), true, &[]),
-        grant_keys(dana.id(), true, &[]),
     ];
     let resp = w
         .ada
@@ -557,7 +556,7 @@ async fn leaving_the_group_cuts_off_a_rule_managed_member_but_not_a_manual_one()
             &CommitRotationRequest {
                 escrow: None,
                 entries: vec![Blob(entry.to_bytes().to_vec())],
-                grants: grants[..2].to_vec(),
+                grants: grants.clone(),
             },
         )
         .await;
@@ -584,7 +583,7 @@ async fn leaving_the_group_cuts_off_a_rule_managed_member_but_not_a_manual_one()
             &CommitRotationRequest {
                 escrow: None,
                 entries,
-                grants: grants[..2].to_vec(),
+                grants,
             },
         )
         .await;
@@ -592,20 +591,6 @@ async fn leaving_the_group_cuts_off_a_rule_managed_member_but_not_a_manual_one()
     let members = w.ada.members(w.vault).await;
     assert!(!members.rotation_due);
     assert!(members.members.iter().all(|m| m.user_id != dana.id()));
-}
-
-/// `Some(true)` for an accepted push, `Some(false)` for a forbidden one.
-trait PushResultExt {
-    fn is_ok_or_forbidden(&self) -> Option<bool>;
-}
-impl PushResultExt for PushResult {
-    fn is_ok_or_forbidden(&self) -> Option<bool> {
-        match self {
-            PushResult::Ok { .. } => Some(true),
-            PushResult::Forbidden { .. } => Some(false),
-            _ => None,
-        }
-    }
 }
 
 #[tokio::test]
@@ -670,12 +655,10 @@ async fn a_role_that_narrows_alone_updates_the_grant_and_waits_for_a_change() {
             .status(),
         200
     );
-    assert_eq!(
-        push(&dana, w.vault, rec("n1", "node"))
-            .await
-            .is_ok_or_forbidden(),
-        Some(true)
-    );
+    assert!(matches!(
+        push(&dana, w.vault, rec("n1", "node")).await,
+        PushResult::Ok { .. }
+    ));
 
     let mut dana_stream = open_stream(&w.server, &dana.session).await;
     w.remove_from("halo-ops", "dana");
@@ -688,11 +671,11 @@ async fn a_role_that_narrows_alone_updates_the_grant_and_waits_for_a_change() {
     assert_eq!(row.role, api::Role::Viewer);
     assert_eq!(row.removed_reason, None);
     assert!(!w.ada.members(w.vault).await.rotation_due);
-    assert_eq!(
-        push(&dana, w.vault, rec("n2", "node"))
-            .await
-            .is_ok_or_forbidden(),
-        Some(false),
+    assert!(
+        matches!(
+            push(&dana, w.vault, rec("n2", "node")).await,
+            PushResult::Forbidden { .. }
+        ),
         "a Viewer can't write nodes"
     );
     expect_event(&mut dana_stream, |e| {
@@ -837,6 +820,19 @@ async fn the_group_search_is_for_managers_and_needs_a_directory() {
         ErrorCode::DirectoryUnavailable,
     )
     .await;
+}
+
+#[tokio::test]
+async fn group_search_retries_while_the_enabled_directory_is_rebuilding() {
+    let w = world().await;
+    w.server.state.set_directory(None);
+    let error = expect_error(
+        w.ada.get("/directory/groups?q=halo").await,
+        503,
+        ErrorCode::DirectoryUnavailable,
+    )
+    .await;
+    assert_eq!(error.retry_after, Some(60));
 }
 
 #[tokio::test]
@@ -1003,59 +999,7 @@ async fn a_rotation_removing_a_narrowed_member_keeps_her_pending_grant() {
     w.remove_rule(1).await; // narrows: departed + pending Viewer/None
     assert_eq!(w.pending_users().await, ["dana"]);
 
-    let rotation = w
-        .ada
-        .post(
-            &format!("/vaults/{}/rotations", w.vault),
-            &StartRotationRequest {
-                new_key_id: 2,
-                base_seq: w.ada.state(w.vault).await.head_seq,
-            },
-        )
-        .await
-        .json::<StartRotationResponse>()
-        .await
-        .unwrap()
-        .rotation_id;
-    let mut state = w.ada.state(w.vault).await;
-    let remove = sign_entry(
-        &w.ada.keys,
-        state.next_entry(
-            w.ada.id(),
-            1_700_000_201,
-            EntryBody::Remove { user: dana.id() },
-        ),
-    );
-    state.apply(&remove).unwrap();
-    let rotate = sign_entry(
-        &w.ada.keys,
-        state.next_entry(
-            w.ada.id(),
-            1_700_000_202,
-            EntryBody::Rotate {
-                key_id: state.key_id + 1,
-                vk_commit: [21; 32],
-                cak_key_id: state.cak_key_id + 1,
-                cak_commit: [22; 32],
-                members: Vec::new(),
-            },
-        ),
-    );
-    let resp = w
-        .ada
-        .post(
-            &format!("/vaults/{}/rotations/{rotation}/commit", w.vault),
-            &CommitRotationRequest {
-                escrow: None,
-                entries: vec![
-                    Blob(remove.to_bytes().to_vec()),
-                    Blob(rotate.to_bytes().to_vec()),
-                ],
-                grants: vec![grant_keys(w.ada.id(), true, &[])],
-            },
-        )
-        .await;
-    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    rotate_removing(&w, dana.id()).await;
     // Cut off by the directory, not removed by hand: she is offered again.
     assert_eq!(w.pending_users().await, ["dana"]);
     let resp = w.fulfil(&dana, Role::Viewer, Scope::None, &[2]).await;
@@ -1073,9 +1017,8 @@ async fn excluded(w: &World) -> Vec<Uuid> {
         .unwrap()
 }
 
-/// Starts a rotation and commits it removing `user` (a departed member),
-/// leaving `keep` (all scope All) and `ada`.
-async fn rotate_removing(w: &World, user: Uuid, keep: &[Uuid]) {
+/// Removes a departed member in a rotation that leaves Ada as the sole member.
+async fn rotate_removing(w: &World, user: Uuid) {
     let rotation = w
         .ada
         .post(
@@ -1110,8 +1053,6 @@ async fn rotate_removing(w: &World, user: Uuid, keep: &[Uuid]) {
             },
         ),
     );
-    let mut grants = vec![grant_keys(w.ada.id(), true, &[])];
-    grants.extend(keep.iter().map(|u| grant_keys(*u, true, &[])));
     let resp = w
         .ada
         .post(
@@ -1122,7 +1063,7 @@ async fn rotate_removing(w: &World, user: Uuid, keep: &[Uuid]) {
                     Blob(remove.to_bytes().to_vec()),
                     Blob(rotate.to_bytes().to_vec()),
                 ],
-                grants,
+                grants: vec![grant_keys(w.ada.id(), true, &[])],
             },
         )
         .await;
@@ -1150,7 +1091,7 @@ async fn an_admin_removal_sticks_like_a_managers() {
     .await
     .unwrap();
     assert!(w.pending_users().await.is_empty());
-    rotate_removing(&w, dana.id(), &[]).await;
+    rotate_removing(&w, dana.id()).await;
     w.sync().await;
     assert!(w.pending_users().await.is_empty(), "still in the group");
     w.remove_from("halo-ops", "dana");

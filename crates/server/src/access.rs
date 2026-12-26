@@ -62,12 +62,6 @@ pub struct ExistingRow {
     pub owner_id: Option<Uuid>,
 }
 
-impl ExistingRow {
-    fn live(&self) -> bool {
-        !self.deleted
-    }
-}
-
 /// The part of a pushed record the rules look at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Incoming<'a> {
@@ -119,7 +113,6 @@ pub fn check_write(
     existing: Option<&ExistingRow>,
     incoming: &Incoming<'_>,
 ) -> WriteDecision {
-    let live = existing.filter(|row| row.live());
     // Whose rules apply: a delete takes those of the row it deletes.
     let rtype = match existing {
         Some(row) if incoming.deleted => row.rtype.as_str(),
@@ -149,11 +142,12 @@ pub fn check_write(
     }
     // Re-typing a record, live or deleted, is Manager only: a tombstone's
     // type is what other members see of the delete.
-    if existing.is_some_and(|row| row.rtype != rtype) && !manages(caller) {
+    if existing.is_some_and(|row| row.rtype != rtype) && caller.role != Role::Manager {
         return WriteDecision::Forbidden;
     }
 
-    if !role_allows(caller, rtype, incoming.id, live.is_some(), incoming.deleted) {
+    let live = existing.is_some_and(|row| !row.deleted);
+    if !role_allows(caller, rtype, incoming.id, live, incoming.deleted) {
         return WriteDecision::Forbidden;
     }
     match incoming.key_id.cmp(&vault_key_id) {
@@ -161,10 +155,6 @@ pub fn check_write(
         std::cmp::Ordering::Less => WriteDecision::StaleKey(vault_key_id),
         std::cmp::Ordering::Greater => WriteDecision::Forbidden,
     }
-}
-
-fn manages(caller: &Caller) -> bool {
-    caller.role == Role::Manager
 }
 
 /// The role table for a non-overlay record of type `rtype`; `exists` is

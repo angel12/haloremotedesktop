@@ -235,9 +235,12 @@ final class SyncTests: XCTestCase {
         let store = try await TestVault.unlockedStore(kind: .icloud)
         let sync = try XCTUnwrap(store.sync)
         XCTAssertTrue(sync.hasVault)
-        // A vault is here: leaving Join never turns sync off on its behalf.
+        let engine = try XCTUnwrap(store.vaults.first(where: \.isICloud)?.core).sync()
+        try engine.enable(account: "_account")
+        sync.refresh()
+        XCTAssertEqual(sync.status?.phase, .awaitingFirstFetch)
         await sync.abandonJoin()
-        XCTAssertEqual(sync.status?.phase, .off)
+        XCTAssertEqual(try engine.status().phase, .awaitingFirstFetch)
     }
 
     func testAbandoningAJoinWithNoVaultTurnsSyncOff() async throws {

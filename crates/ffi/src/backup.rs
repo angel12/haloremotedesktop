@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use halo_core_store::{
-    check_backup, list_snapshots, prune_daily_snapshots, snapshot_stamp, sync_keys,
+    check_backup, list_snapshots, prune_daily_snapshots, snapshot_stamp, sync_keys, SNAPSHOT_PREFIX,
 };
 use halo_core_vault::{derive_cak, VaultHeader, CAK_DERIVED_KEY_ID};
 use zeroize::Zeroizing;
@@ -29,8 +29,8 @@ use crate::server_vault::{META_SERVER_GRANT, META_SERVER_USER};
 use crate::sync::{META_MOVED_TO, META_SERVER_MOVE};
 
 const KEEP_SNAPSHOTS: usize = 7;
-pub(crate) const SNAPSHOT_SUFFIX: &str = ".sqlite";
-pub(crate) const PRE_RESTORE: &str = "-pre-restore";
+const SNAPSHOT_SUFFIX: &str = ".sqlite";
+const PRE_RESTORE: &str = "-pre-restore";
 const MS_PER_DAY: i64 = 86_400_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -65,7 +65,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 /// `YYYYMMDDTHHMMSSZ` in UTC.
-pub(crate) fn format_stamp(ms: i64) -> String {
+fn format_stamp(ms: i64) -> String {
     let days = ms.div_euclid(MS_PER_DAY);
     let secs = ms.rem_euclid(MS_PER_DAY) / 1000;
     let (y, mo, d) = civil_from_days(days);
@@ -220,6 +220,26 @@ impl HaloCore {
     }
 }
 
+pub(crate) fn snapshot_before_restore(
+    store: &halo_core_store::Store,
+    dir: &Path,
+    mut at: i64,
+) -> Result<(), HaloError> {
+    loop {
+        let stamp = format!("{}{PRE_RESTORE}", format_stamp(at));
+        if !dir
+            .join(format!("{SNAPSHOT_PREFIX}{stamp}{SNAPSHOT_SUFFIX}"))
+            .exists()
+        {
+            store
+                .snapshot_to(dir, &stamp)
+                .map_err(HaloError::from_store)?;
+            return Ok(());
+        }
+        at += 1000;
+    }
+}
+
 /// Repairs a vault whose header prevents opening HaloCore. No core or other
 /// database user may be alive for this directory. Preserves the damaged database.
 /// The caller must obtain replacement consent: validation is structural and does
@@ -237,25 +257,9 @@ pub fn recover_backup(data_dir: String, path: String) -> Result<(), HaloError> {
     VaultHeader::from_json(&header).map_err(|_| not_a_backup())?;
     let mut live =
         halo_core_store::Store::open(&dir.join("halo.sqlite")).map_err(HaloError::from_store)?;
-    crate::server_vault::settle_restored_server_state(
-        &mut staged,
-        crate::server_vault::server_state_of(&live),
-    )
-    .map_err(HaloError::from_store)?;
-    let snapshots = dir.join("snapshots");
-    let mut at = now_ms();
-    let stamp = loop {
-        let stamp = format!("{}{PRE_RESTORE}", format_stamp(at));
-        if !snapshots
-            .join(format!("halo-snapshot-{stamp}.sqlite"))
-            .exists()
-        {
-            break stamp;
-        }
-        at += 1000;
-    };
-    live.snapshot_to(&snapshots, &stamp)
+    crate::server_vault::settle_restored_server_state(&mut staged, &live)
         .map_err(HaloError::from_store)?;
+    snapshot_before_restore(&live, &dir.join("snapshots"), now_ms())?;
     live.replace_from_prepared(&staged)
         .map_err(HaloError::from_store)
 }
@@ -296,74 +300,7 @@ impl HaloCore {
         path: String,
         passphrase: String,
     ) -> Result<String, HaloError> {
-        let passphrase = Zeroizing::new(passphrase);
-        self.reject_live_path(Path::new(&path))?;
-        let (header, key, kdf, reframed) = {
-            let inner = self.lock_inner()?;
-            match &inner.phase {
-                Phase::Unlocked { repo, header, .. } => {
-                    // A shared vault's credentials are framed under its
-                    // random CAK, which a Local vault opened with the vault
-                    // key alone doesn't have: the copy gets them re-framed
-                    // under the derived CAK, as every Local vault has.
-                    let reframed = match &repo.keys().cak {
-                        Some((id, cak)) if *id != CAK_DERIVED_KEY_ID => repo
-                            .reframed_credentials(
-                                (*id, cak),
-                                (CAK_DERIVED_KEY_ID, &derive_cak(repo.key(), header.vault_id)),
-                            )
-                            .map_err(HaloError::from_repo)?,
-                        _ => Vec::new(),
-                    };
-                    (header.clone(), repo.key().clone(), inner.kdf, reframed)
-                }
-                Phase::Locked { .. } => {
-                    return Err(HaloError::invalid("Unlock the vault to export it."))
-                }
-                Phase::NoVault { .. } => {
-                    return Err(HaloError::invalid("There is no vault to back up yet."))
-                }
-                Phase::Swapping => {
-                    return Err(HaloError::unexpected("The vault is changing state."))
-                }
-            }
-        };
-        if header.has_secret_wraps() {
-            return Err(HaloError::invalid(
-                "This vault opens with its own passphrase: export it without one.",
-            ));
-        }
-        let (backup, recovery) = header
-            .with_secret_wraps(&key, &passphrase, kdf)
-            .map_err(HaloError::from_vault)?;
-        drop(key);
-        let json = backup.to_json();
-        self.with_vault_store(|store| {
-            if stored_header(store)? != header {
-                return Err(HaloError::invalid("The vault changed. Export it again."));
-            }
-            let mut changes: Vec<(&str, Option<&[u8]>)> = vec![
-                (META_HEADER, Some(&json)),
-                (sync_keys::PHASE, Some(sync_keys::PHASE_OFF)),
-            ];
-            changes.extend(SERVER_ONLY_META.iter().map(|key| (*key, None)));
-            store
-                .copy_to_with_meta(Path::new(&path), &changes)
-                .map_err(HaloError::from_store)?;
-            if reframed.is_empty() {
-                return Ok(());
-            }
-            let write = || -> Result<(), halo_core_store::StoreError> {
-                let mut copy = halo_core_store::Store::open(Path::new(&path))?;
-                reframed.iter().try_for_each(|row| copy.put_remote(row))
-            };
-            write().map_err(|e| {
-                let _ = std::fs::remove_file(&path);
-                HaloError::from_store(e)
-            })
-        })?
-        .ok_or_else(|| HaloError::invalid("There is no vault to back up yet."))?;
-        Ok(recovery.display())
+        self.export_backup_with_passphrase_using(path, passphrase, || {})
     }
 
     /// Replaces the vault with the backup at `path` and leaves it locked.
@@ -410,12 +347,92 @@ impl HaloCore {
     }
 }
 
+impl HaloCore {
+    pub(crate) fn export_backup_with_passphrase_using(
+        &self,
+        path: String,
+        passphrase: String,
+        before_copy: impl FnOnce(),
+    ) -> Result<String, HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
+        self.reject_live_path(Path::new(&path))?;
+        let (header, key, kdf) = {
+            let inner = self.lock_inner()?;
+            match &inner.phase {
+                Phase::Unlocked { repo, header, .. } => {
+                    (header.clone(), repo.key().clone(), inner.kdf)
+                }
+                Phase::Locked { .. } => {
+                    return Err(HaloError::invalid("Unlock the vault to export it."))
+                }
+                Phase::NoVault { .. } => {
+                    return Err(HaloError::invalid("There is no vault to back up yet."))
+                }
+                Phase::Swapping => {
+                    return Err(HaloError::unexpected("The vault is changing state."))
+                }
+            }
+        };
+        if header.has_secret_wraps() {
+            return Err(HaloError::invalid(
+                "This vault opens with its own passphrase: export it without one.",
+            ));
+        }
+        let (backup, recovery) = header
+            .with_secret_wraps(&key, &passphrase, kdf)
+            .map_err(HaloError::from_vault)?;
+        drop(key);
+        let json = backup.to_json();
+        before_copy();
+        self.with_unlocked(|repo, _, _, _| {
+            let store = repo.store();
+            if stored_header(store)? != header {
+                return Err(HaloError::invalid("The vault changed. Export it again."));
+            }
+            // Derivation released the lock. Reframe the same rows we copy,
+            // including edits made while the header stayed unchanged.
+            let derived = derive_cak(repo.key(), header.vault_id);
+            let to = (CAK_DERIVED_KEY_ID, &derived);
+            // Selected grants have no CAK. Derived frames already need no
+            // work, so all other frames use only the individual CKs we hold.
+            let from = repo
+                .keys()
+                .cak
+                .as_ref()
+                .map(|(id, cak)| (*id, cak))
+                .unwrap_or(to);
+            let reframed = repo
+                .reframed_credentials(from, to)
+                .map_err(HaloError::from_repo)?;
+            let mut changes: Vec<(&str, Option<&[u8]>)> = vec![
+                (META_HEADER, Some(&json)),
+                (sync_keys::PHASE, Some(sync_keys::PHASE_OFF)),
+            ];
+            changes.extend(SERVER_ONLY_META.iter().map(|key| (*key, None)));
+            store
+                .copy_to_with_meta(Path::new(&path), &changes)
+                .map_err(HaloError::from_store)?;
+            if reframed.is_empty() {
+                return Ok(());
+            }
+            let write = || -> Result<(), halo_core_store::StoreError> {
+                let mut copy = halo_core_store::Store::open(Path::new(&path))?;
+                reframed.iter().try_for_each(|row| copy.put_remote(row))
+            };
+            write().map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                HaloError::from_store(e)
+            })
+        })?;
+        Ok(recovery.display())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::halo_core::unlocked_test_core;
     use crate::{Position, VaultState};
-    use halo_core_store::SNAPSHOT_PREFIX;
     use halo_core_vault::KdfParams;
 
     const DAY: i64 = MS_PER_DAY;
@@ -800,7 +817,7 @@ mod tests {
         let snaps = c.list_snapshots().unwrap();
         let daily = snaps
             .iter()
-            .filter(|s| !s.path.contains('-') || s.path.matches('-').count() == 2)
+            .filter(|s| is_daily(Path::new(&s.path)))
             .count();
         assert_eq!(daily, 7);
         assert!(snaps

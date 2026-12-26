@@ -6,16 +6,15 @@ use std::sync::{Arc, Weak};
 
 use halo_core_model::{CredRef, EffectiveSettings, Protocol, Tree};
 use halo_proto_pikvm::input::{normalize_newlines, untypable};
-use halo_proto_ssh::Typed;
 use halo_session as hs;
-use halo_session::{EnvError, SaveOffer};
+use halo_session::EnvError;
 use uuid::Uuid;
 
 use crate::error::HaloError;
 use crate::graphical::vnc_credential;
-use crate::halo_core::{ChangeSet, Creds, HaloCore};
+use crate::halo_core::{Creds, HaloCore};
 use crate::rdp::{find_pin, store_pin};
-use crate::session::{env_error, is_password, openable, own_credential, save_typed};
+use crate::session::{endpoint_password_offer, env_error, openable};
 
 /// Resolves one GL.iNet / PiKVM connection. Runs under the core lock. Like
 /// RDP, the web login is the resolved credential, inherited or not.
@@ -36,17 +35,12 @@ pub(crate) fn resolve_pikvm(
         _ => None,
     }
     .or_else(|| credentials.overlay(host).as_ref().and_then(vnc_credential));
-    let own = own_credential(eff.credential.origin, eff.credential.value)
-        .and_then(|id| credentials.get(&id));
     Ok(hs::PiKvmTarget {
         host: address,
         port: eff.port.value,
         view_only: p.view_only.value,
         credential,
-        save: SaveOffer {
-            can_save: true,
-            replaces: is_password(own),
-        },
+        save: endpoint_password_offer(&eff, credentials),
     })
 }
 
@@ -80,24 +74,12 @@ impl hs::PiKvmEnvironment for PiKvmEnv {
     }
 
     fn save_typed(&self, typed: &hs::PiKvmCredential) -> Result<(), EnvError> {
-        let (host, endpoint) = (self.host, self.endpoint);
-        let typed = Typed::Password {
-            username: typed.username.clone(),
-            password: typed.password.clone(),
-        };
-        self.core()?
-            .write(move |repo, tree, credentials, now| {
-                save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
-                Ok((
-                    (),
-                    ChangeSet {
-                        nodes: vec![host.to_string()],
-                        credentials: true,
-                        ..ChangeSet::default()
-                    },
-                ))
-            })
-            .map_err(env_error)
+        self.core()?.save_endpoint_password(
+            self.host,
+            self.endpoint,
+            typed.username.clone(),
+            typed.password.clone(),
+        )
     }
 }
 
@@ -120,7 +102,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::halo_core::unlocked_test_core;
+    use crate::halo_core::{unlocked_test_core, ChangeSet};
 
     fn password(name: &str) -> Credential {
         Credential {
@@ -169,7 +151,7 @@ mod tests {
             (login.username.as_str(), login.password.as_str()),
             ("admin", "s3cret")
         );
-        assert!(target.save.can_save && target.save.replaces);
+        assert!(target.save.can_save && !target.save.replaces);
     }
 
     #[test]

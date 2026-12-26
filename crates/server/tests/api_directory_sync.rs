@@ -5,51 +5,14 @@ mod common;
 use std::time::Duration;
 
 use common::client;
+use common::directory::{env, save};
 use common::shared::{next_event, open_stream};
-use halo_ldap_testserver::{
-    Directory as TestDir, LdapTestServer, Profile, SEED_PASSWORD, SERVICE_PASSWORD,
-};
+use halo_ldap_testserver::SEED_PASSWORD;
 use halo_server::directory_sync::{self, RunResult, Timing};
-use halo_server::store::SyncCounts;
 use halo_server::store::{self, DirectoryState, SyncOutcome, SyncStatus};
 use halo_server::testing::TestServer;
 use halo_server_api::{DeviceInfo, SignInRequest, SignInResponse, SignOutReason, StreamEvent};
-use halo_server_ldap::{LdapSettings, Preset};
-
-struct Env {
-    server: TestServer,
-    ldap: LdapTestServer,
-    dir: TestDir,
-}
-
-async fn env(tweak: impl FnOnce(&mut LdapSettings, &TestDir)) -> Env {
-    let server = TestServer::start().await;
-    let dir = TestDir::seeded(Profile::ActiveDirectory);
-    let ldap = LdapTestServer::start(dir.clone()).await.unwrap();
-    let mut s = LdapSettings::preset_defaults(Preset::ActiveDirectory);
-    s.enabled = true;
-    s.urls = vec![ldap.url()];
-    s.allow_unencrypted = true;
-    s.bind_dn = dir.service_dn();
-    s.bind_password = SERVICE_PASSWORD.to_string();
-    s.user_base = format!("ou=people,{}", dir.base_dn());
-    s.group_base = format!("ou=groups,{}", dir.base_dn());
-    s.require_totp = false;
-    tweak(&mut s, &dir);
-    save(&server, &s).await;
-    Env { server, ldap, dir }
-}
-
-async fn save(server: &TestServer, s: &LdapSettings) {
-    let s = s.clone();
-    server
-        .state
-        .db()
-        .run(move |conn| store::put_ldap_settings(conn, &s))
-        .await
-        .unwrap();
-    server.state.reload_directory().await.unwrap();
-}
+use halo_server_ldap::LdapSettings;
 
 async fn sign_in(server: &TestServer, username: &str) -> SignInResponse {
     let resp = client()
@@ -149,6 +112,15 @@ async fn disabling_signs_streams_out_and_revokes_devices() {
             signed_out: SignOutReason::Disabled
         })
     );
+    let device = e
+        .server
+        .state
+        .db()
+        .run(move |conn| store::get_device(conn, session.device_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(device.revoked_at.is_some());
 }
 
 #[tokio::test]
@@ -359,23 +331,24 @@ async fn the_scheduler_leaves_the_status_alone_while_the_source_is_off() {
     e.server.state.request_directory_sync(false);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(status(&e.server).await, None);
-    assert_eq!(
-        directory_sync::run_once(&e.server.state, false)
-            .await
-            .unwrap(),
-        RunResult::NoDirectory
-    );
+
+    // The same scheduler must start producing results when LDAP is enabled.
+    let mut settings = store_settings(&e.server).await;
+    settings.enabled = true;
+    save(&e.server, &settings).await;
+    eventually(|| async { status(&e.server).await.is_some() }).await;
+    assert_eq!(status(&e.server).await.unwrap().outcome, SyncOutcome::Ok);
     task.abort();
 }
 
 #[tokio::test]
 async fn a_panicking_run_is_recorded_and_the_caller_survives() {
     let e = env(|_, _| {}).await;
-    directory_sync::run_guarded(&e.server.state, false, |_, _| async move {
-        if true {
+    directory_sync::run_guarded(&e.server.state, false, |state, apply| async move {
+        directory_sync::run_hooked(&state, apply, directory_sync::RUN_TIMEOUT, async {
             panic!("boom");
-        }
-        Ok(RunResult::NoDirectory)
+        })
+        .await
     })
     .await;
     let st = status(&e.server).await.expect("a status");
@@ -407,6 +380,65 @@ async fn settings_reloaded_mid_run_discard_the_run() {
 }
 
 #[tokio::test]
+async fn stale_failures_and_pauses_leave_the_previous_result_intact() {
+    let e = env(|_, _| {}).await;
+    for name in ["dana", "eli", "fay"] {
+        sign_in(&e.server, name).await;
+    }
+    let previous = sync(&e.server, false).await;
+    for name in ["dana", "eli", "fay"] {
+        e.dir.delete_user(name);
+    }
+    let state = &e.server.state;
+    for unreachable in [false, true] {
+        e.ldap.set_unreachable(unreachable);
+        let result = directory_sync::run_hooked(state, false, directory_sync::RUN_TIMEOUT, async {
+            state.reload_directory().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, RunResult::Discarded);
+        assert_eq!(status(&e.server).await.as_ref(), Some(&previous));
+    }
+}
+
+#[tokio::test]
+async fn queued_and_discarded_approvals_do_not_survive_reload() {
+    for queued in [true, false] {
+        let e = env(|_, _| {}).await;
+        for name in ["dana", "eli", "fay"] {
+            sign_in(&e.server, name).await;
+            e.dir.delete_user(name);
+        }
+        let state = &e.server.state;
+        if queued {
+            state.request_directory_sync(true);
+            state.reload_directory().await.unwrap();
+            state.request_directory_sync(false);
+        } else {
+            let result =
+                directory_sync::run_hooked(state, true, directory_sync::RUN_TIMEOUT, async {
+                    state.reload_directory().await.unwrap();
+                })
+                .await
+                .unwrap();
+            assert_eq!(result, RunResult::Discarded);
+        }
+        let task = tokio::spawn(directory_sync::scheduler(
+            state.clone(),
+            Timing::production(),
+        ));
+        eventually(|| async { status(&e.server).await.is_some() }).await;
+        task.abort();
+        assert_eq!(
+            status(&e.server).await.unwrap().outcome,
+            SyncOutcome::Paused
+        );
+        assert!(!user_named(&e.server, "dana").await.disabled);
+    }
+}
+
+#[tokio::test]
 async fn a_user_rechecked_mid_run_keeps_the_newer_answer() {
     let e = env(|_, _| {}).await;
     sign_in(&e.server, "dana").await;
@@ -416,7 +448,7 @@ async fn a_user_rechecked_mid_run_keeps_the_newer_answer() {
             // The directory changed and a sign-in re-checked dana after the
             // lookup began.
             e.dir.set_disabled("dana", false);
-            e.server.clock.advance(30);
+            // Both checks happen in the same second.
             sign_in(&e.server, "dana").await;
         })
         .await
@@ -490,5 +522,27 @@ async fn a_wrong_required_group_is_braked_like_a_wrong_user_base() {
     let st = sync(&e.server, true).await;
     assert_eq!(st.outcome, SyncOutcome::Ok);
     assert_eq!(st.counts.disabled, 3);
-    let _: SyncCounts = st.counts;
+}
+
+#[tokio::test]
+async fn cancelling_the_scheduler_drops_the_active_lookup() {
+    let server = TestServer::start().await;
+    let state = server.state.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (keep_alive, dropped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        directory_sync::run_guarded(&state, false, move |_, _| async move {
+            let _guard = keep_alive;
+            started.send(()).unwrap();
+            std::future::pending().await
+        })
+        .await;
+    });
+    ready.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(3), dropped)
+        .await
+        .expect("the lookup was detached")
+        .unwrap_err();
 }

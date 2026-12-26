@@ -62,7 +62,7 @@ async fn authenticate_ok_reads_id_username_and_groups() {
 }
 
 #[tokio::test]
-async fn authenticate_wrong_unknown_and_ambiguous_are_wrong_credentials() {
+async fn authenticate_rejects_wrong_password_unknown_user_and_literal_wildcards() {
     for p in PROFILES {
         let (_td, _s, dir) = plain(p).await;
         assert_eq!(
@@ -535,6 +535,33 @@ async fn referrals_in_the_answer_are_skipped() {
 }
 
 #[tokio::test]
+async fn ambiguous_username_is_rejected_with_and_without_a_server_size_limit() {
+    for p in PROFILES {
+        let td = TestDir::new(p, "dc=halo,dc=test");
+        td.add_user("first", SEED_PASSWORD);
+        td.add_user("second", SEED_PASSWORD);
+        let server = LdapTestServer::start(td.clone()).await.unwrap();
+        let mut settings = settings_for(p, &td, &server.url());
+        // Both entries match "person" and either would accept the password.
+        settings.username_attr = "objectClass".to_string();
+        let dir = Directory::new(settings).unwrap();
+        assert_eq!(
+            dir.authenticate("person", SEED_PASSWORD).await.unwrap(),
+            BindOutcome::WrongCredentials
+        );
+        assert!(dir.find_by_username("person").await.unwrap().is_none());
+        assert_eq!(td.bind_count(), 1, "only the service account should bind");
+
+        td.set_server_size_limit(1);
+        let err = dir.authenticate("person", SEED_PASSWORD).await.unwrap_err();
+        assert!(matches!(err, DirectoryError::Protocol(m) if m.contains("size limit")));
+        assert_eq!(td.bind_count(), 1, "only the service account should bind");
+        let err = dir.find_by_username("person").await.unwrap_err();
+        assert!(matches!(err, DirectoryError::Protocol(m) if m.contains("size limit")));
+    }
+}
+
+#[tokio::test]
 async fn a_server_side_size_limit_is_an_error_never_a_partial_answer() {
     for p in PROFILES {
         let (td, _s, dir) = plain(p).await;
@@ -552,7 +579,9 @@ async fn a_server_side_size_limit_is_an_error_never_a_partial_answer() {
         // Groups: dana is in several; the membership search has no limit of its own.
         let err = dir.find_by_username("dana").await.unwrap_err();
         assert!(matches!(err, DirectoryError::Protocol(_)), "{err:?}");
-        // A caller-supplied limit stays fine.
+        // Suggestions tolerate a server cap below the requested limit.
+        assert_eq!(dir.search_users("", 2).await.unwrap().len(), 1);
+        assert_eq!(dir.search_groups("halo-", 2).await.unwrap().len(), 1);
         assert_eq!(dir.search_groups("halo-", 1).await.unwrap().len(), 1);
     }
 }

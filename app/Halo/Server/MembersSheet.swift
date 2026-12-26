@@ -197,7 +197,7 @@ private struct MembersContent: View {
         .disabled(model.working && !model.loaded)
         .onAppear(perform: loadSavedSignIns)
         .onChange(of: vault.pendingRecoversNotices) {
-            Task { await recovery.pendingRecoversChanged() }
+            Task { await recovery.reloadPending() }
         }
         .sheet(isPresented: $adding) { AddMemberSheet(model: model) }
         .sheet(isPresented: $addingGroupRule) { AddGroupRuleSheet(model: model, groups: groups) }

@@ -1,10 +1,5 @@
-//! Services behind the web admin (plan S2) and the CLI: users and invites,
-//! devices, vaults, session settings, first-run setup and `reset-admin`.
-//!
-//! Every function takes the [`AppState`], runs its database work in one
-//! transaction on the blocking pool, and pokes the WebSocket hub where a
-//! change affects open streams. None of them check who is asking: the
-//! admin UI's session and CSRF checks (S2) come first.
+//! Services behind the web admin and CLI. Web callers must check the
+//! administrator's session and CSRF token before invoking these services.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -13,7 +8,7 @@ use halo_core_vault::{fingerprint, UserPublicKeys};
 use halo_server_api::{AccountSource, Role, Scope, SignOutReason};
 use halo_server_auth::{
     check_password_strength, hash_token, invite_is_usable, new_token, verify_totp, AuthError,
-    TotpSecret, INVITE_TTL_SECS,
+    TokenHash, TotpSecret, INVITE_TTL_SECS,
 };
 use halo_server_ldap::Provisioning;
 use halo_vault_log as vlog;
@@ -67,8 +62,10 @@ pub enum AdminError {
     PasswordTooLong,
     #[error("a username is required")]
     UsernameRequired,
-    #[error("that user signs in with the directory; there is no authenticator to reset here")]
+    #[error("only directory users can have their authenticator reset here")]
     NotDirectoryUser,
+    #[error("only local accounts can use password setup links")]
+    NotLocalUser,
     /// Adding or looking up a directory user failed; the text says why.
     #[error("{0}")]
     Directory(String),
@@ -389,11 +386,12 @@ pub async fn reissue_invite(
     let link = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
+        if user.source != AccountSource::Local {
+            return Err(AdminError::NotLocalUser);
+        }
         // Clearing the last enabled admin's credentials would leave no one
         // able to sign in to the admin.
-        if user.is_admin && !user.disabled && store::count_admins(&tx, true)? <= 1 {
-            return Err(AdminError::LastAdmin);
-        }
+        guard_last_admin(&tx, &user)?;
         store::set_credentials(&tx, user_id, None, None)?;
         store::revoke_user_devices(&tx, user_id, now)?;
         store::delete_admin_sessions_for(&tx, user_id)?;
@@ -605,20 +603,35 @@ pub async fn reset_keys(
     actor: &AuditActor,
     user_id: Uuid,
 ) -> Result<(), AdminError> {
+    reset_keys_checked(state, actor, user_id, None).await?;
+    Ok(())
+}
+
+/// Check the web form against the current name under the same write lock
+/// as the reset. Directory sync can rename the account.
+pub(crate) async fn reset_keys_checked(
+    state: &AppState,
+    actor: &AuditActor,
+    user_id: Uuid,
+    confirmation: Option<String>,
+) -> Result<String, AdminError> {
     let (now, actor) = (state.now(), actor.clone());
-    let reset = db(state, move |conn| {
+    let (reset, name) = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let user = require_user(&tx, user_id)?;
+        if confirmation.is_some_and(|name| name.trim() != user.username) {
+            return Err(AdminError::ConfirmUsername);
+        }
         let reset =
             crate::recovery::reset_keys(&tx, user_id, &actor, now)?.ok_or(AdminError::NoKeyPair)?;
         tx.commit()?;
         tracing::info!(user = %user.username, "keys reset by an admin");
-        Ok(reset)
+        Ok((reset, user.username))
     })
     .await?;
     state.audit_written();
     reset.announce(state);
-    Ok(())
+    Ok(name)
 }
 
 /// `user_id`'s open request `request_id`, after expiring overdue ones;
@@ -727,11 +740,7 @@ pub async fn recovery_status(state: &AppState) -> Result<RecoveryStatus, AdminEr
         };
         let key = match key {
             Some(key) => Some(RecoveryKeySummary {
-                fingerprint: fingerprint(&UserPublicKeys {
-                    x25519: key.public.x25519,
-                    ed25519: key.public.ed25519,
-                })
-                .display(),
+                fingerprint: crate::recovery::fingerprint_text(&key.public),
                 created_by: store::get_user(conn, key.created_by)?.map(|u| u.username),
                 created_at: key.created_at,
             }),
@@ -963,10 +972,7 @@ fn remove_in_tx(
     if others.is_empty() {
         return Err(AdminError::OnlyMember);
     }
-    if target.role == Role::Manager
-        && !others.is_empty()
-        && !others.iter().any(|m| m.role == Role::Manager)
-    {
+    if target.role == Role::Manager && !others.iter().any(|m| m.role == Role::Manager) {
         return Err(AdminError::LastManager);
     }
     store::mark_admin_removed(conn, vault_id, user_id, now)?;
@@ -1084,48 +1090,77 @@ pub async fn delete_user(
     Ok(())
 }
 
+pub(crate) async fn username(state: &AppState, id: Uuid) -> Result<String, AdminError> {
+    db(state, move |conn| Ok(require_user(conn, id)?.username)).await
+}
+
+fn summarize_user(
+    conn: &Connection,
+    user: User,
+    now: i64,
+    recovery: Option<HolderState>,
+) -> Result<UserSummary, AdminError> {
+    let (live_devices, owned_vaults, solo_vaults, invite_pending, recovery_requested, keys_reset): (u32, u32, u32, bool, bool, bool) = conn.query_row(
+        "SELECT
+            (SELECT COUNT(*) FROM devices WHERE user_id = ?1 AND revoked_at IS NULL),
+            (SELECT COUNT(*) FROM vaults WHERE owner_id = ?1 AND deleted_at IS NULL),
+            (SELECT COUNT(*) FROM grants g JOIN vaults v ON v.id = g.vault_id
+             WHERE g.user_id = ?1 AND g.admin_removed_at IS NULL AND v.deleted_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM grants o
+                               WHERE o.vault_id = g.vault_id AND o.user_id <> g.user_id
+                                 AND o.admin_removed_at IS NULL)),
+            EXISTS (SELECT 1 FROM invites WHERE user_id = ?1 AND used_at IS NULL AND expires_at > ?2),
+            EXISTS (SELECT 1 FROM recovery_requests
+                    WHERE user_id = ?1 AND state = 'open' AND expires_at > ?2),
+            EXISTS (SELECT 1 FROM user_keys WHERE user_id = ?1 AND reset_at IS NOT NULL)",
+        rusqlite::params![user.id, now],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    )?;
+    Ok(UserSummary {
+        user,
+        live_devices,
+        owned_vaults,
+        solo_vaults,
+        invite_pending,
+        recovery,
+        recovery_requested,
+        keys_reset,
+    })
+}
+
 /// Every user with device and vault counts, by username.
 pub async fn list_users(state: &AppState) -> Result<Vec<UserSummary>, AdminError> {
     let now = state.now();
     db(state, move |conn| {
-            let users = store::list_users(conn)?;
-            let mut out = Vec::with_capacity(users.len());
-            for user in users {
-                let (live_devices, owned_vaults, solo_vaults, invite_pending, recovery_requested, keys_reset): (u32, u32, u32, bool, bool, bool) = conn.query_row(
-                    "SELECT
-                        (SELECT COUNT(*) FROM devices WHERE user_id = ?1 AND revoked_at IS NULL),
-                        (SELECT COUNT(*) FROM vaults WHERE owner_id = ?1 AND deleted_at IS NULL),
-                        (SELECT COUNT(*) FROM grants g JOIN vaults v ON v.id = g.vault_id
-                         WHERE g.user_id = ?1 AND g.admin_removed_at IS NULL AND v.deleted_at IS NULL
-                           AND NOT EXISTS (SELECT 1 FROM grants o
-                                           WHERE o.vault_id = g.vault_id AND o.user_id <> g.user_id
-                                             AND o.admin_removed_at IS NULL)),
-                        EXISTS (SELECT 1 FROM invites WHERE user_id = ?1 AND used_at IS NULL AND expires_at > ?2),
-                        EXISTS (SELECT 1 FROM recovery_requests
-                                WHERE user_id = ?1 AND state = 'open' AND expires_at > ?2),
-                        EXISTS (SELECT 1 FROM user_keys WHERE user_id = ?1 AND reset_at IS NOT NULL)",
-                    rusqlite::params![user.id, now],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-                )?;
-                out.push(UserSummary {
-                    user,
-                    live_devices,
-                    owned_vaults,
-                    solo_vaults,
-                    invite_pending,
-                    recovery: None,
-                    recovery_requested,
-                    keys_reset,
-                });
-            }
-            for holder in recovery_store::holders(conn)? {
-                if let Some(row) = out.iter_mut().find(|s| s.user.id == holder.user_id) {
-                    row.recovery = Some(holder.state);
-                }
-            }
-            Ok(out)
-        })
-        .await
+        let holders: std::collections::HashMap<_, _> = recovery_store::holders(conn)?
+            .into_iter()
+            .map(|h| (h.user_id, h.state))
+            .collect();
+        store::list_users(conn)?
+            .into_iter()
+            .map(|user| {
+                let recovery = holders.get(&user.id).copied();
+                summarize_user(conn, user, now, recovery)
+            })
+            .collect()
+    })
+    .await
+}
+
+pub(crate) async fn deletion_info(state: &AppState, id: Uuid) -> Result<(String, u32), AdminError> {
+    let now = state.now();
+    db(state, move |conn| {
+        let summary = summarize_user(conn, require_user(conn, id)?, now, None)?;
+        Ok((summary.user.username, summary.solo_vaults))
+    })
+    .await
+}
+
+pub(crate) async fn last_holder(state: &AppState, id: Uuid) -> Result<bool, AdminError> {
+    db(state, move |conn| {
+        Ok(recovery_store::confirmed_holders(conn)? == [id])
+    })
+    .await
 }
 
 /// Every device, newest first, with its user's name.
@@ -1153,10 +1188,13 @@ pub async fn revoke_device(
     device_id: Uuid,
 ) -> Result<(), AdminError> {
     let (now, actor) = (state.now(), actor.clone());
-    db(state, move |conn| {
+    let changed = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let device = store::get_device(&tx, device_id)?.ok_or(AdminError::NoSuchDevice)?;
-        store::revoke_device(&tx, device_id, now)?;
+        if !store::revoke_device(&tx, device_id, now)? {
+            tx.commit()?;
+            return Ok(false);
+        }
         // The owner is the target, so the revoke shows in their account
         // activity; the device is named in the details.
         let owner = store::get_user(&tx, device.user_id)?
@@ -1169,11 +1207,13 @@ pub async fn revoke_device(
             .detail("device_name", device.name);
         log(&tx, event, now)?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     })
     .await?;
-    state.audit_written();
-    state.device_signed_out(device_id, SignOutReason::Revoked);
+    if changed {
+        state.audit_written();
+        state.device_signed_out(device_id, SignOutReason::Revoked);
+    }
     Ok(())
 }
 
@@ -1182,37 +1222,12 @@ pub async fn list_vaults(state: &AppState) -> Result<Vec<VaultStats>, AdminError
     db(state, |conn| Ok(store::vault_stats(conn)?)).await
 }
 
-/// The members of the vault's replayed membership log (empty without a log).
-fn log_members(
-    conn: &Connection,
-    vault_id: Uuid,
-) -> Result<std::collections::BTreeMap<Uuid, vlog::Member>, AdminError> {
-    let corrupt = |_| AdminError::Store(StoreError::Corrupt("membership log"));
-    let entries = store::load_log(conn, vault_id)?
-        .iter()
-        .map(|bytes| vlog::LogEntry::from_bytes(bytes))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(corrupt)?;
-    if entries.is_empty() {
-        return Ok(Default::default());
-    }
-    Ok(vlog::replay(vault_id, &entries).map_err(corrupt)?.members)
-}
-
 fn scope_text(scope: &vlog::Scope) -> String {
     match scope {
         vlog::Scope::All => "All".to_string(),
         vlog::Scope::None => "None".to_string(),
         vlog::Scope::Selected(ids) if ids.len() == 1 => "1 credential".to_string(),
         vlog::Scope::Selected(ids) => format!("{} credentials", ids.len()),
-    }
-}
-
-fn api_role(role: vlog::Role) -> Role {
-    match role {
-        vlog::Role::Viewer => Role::Viewer,
-        vlog::Role::Editor => Role::Editor,
-        vlog::Role::Manager => Role::Manager,
     }
 }
 
@@ -1238,7 +1253,7 @@ fn rule_details(
                     store::count_active_users_in_group(conn, &rule.group_dn)?
                 },
                 rule_id: rule.rule_id,
-                role: api_role(rule.role),
+                role: store::role_from_log(rule.role),
                 scope: scope_text(&rule.scope),
                 admin_removed: rule.admin_removed_at.is_some(),
                 group_name: rule.group_name,
@@ -1340,7 +1355,9 @@ pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetai
                 admin_removed: m.admin_removed,
             })
             .collect();
-        let logged = log_members(conn, vault_id)?;
+        let logged = store::replay_stored(conn, vault_id)?
+            .map(|state| state.members)
+            .unwrap_or_default();
         let no_manager =
             vault.recovery != store::VaultRecovery::On && no_manager_left(conn, vault_id, &logged)?;
         // Log members with no grant row: their user was deleted.
@@ -1351,11 +1368,7 @@ pub async fn vault_detail(state: &AppState, vault_id: Uuid) -> Result<VaultDetai
             members.push(MemberDetail {
                 user_id: user,
                 username: store::get_user(conn, user)?.map(|u| u.username),
-                role: match member.role {
-                    vlog::Role::Viewer => Role::Viewer,
-                    vlog::Role::Editor => Role::Editor,
-                    vlog::Role::Manager => Role::Manager,
-                },
+                role: store::role_from_log(member.role),
                 scope: match &member.scope {
                     vlog::Scope::All => ScopeView::All,
                     vlog::Scope::None => ScopeView::None,
@@ -1466,10 +1479,21 @@ pub async fn set_settings(
     actor: &AuditActor,
     settings: ServerSettings,
 ) -> Result<(), AdminError> {
+    update_settings(state, actor, move |current| *current = settings).await
+}
+
+/// Apply only the submitted fields after acquiring the write transaction.
+pub(crate) async fn update_settings(
+    state: &AppState,
+    actor: &AuditActor,
+    edit: impl FnOnce(&mut ServerSettings) + Send + 'static,
+) -> Result<(), AdminError> {
     let (now, actor) = (state.now(), actor.clone());
     let wrote = db(state, move |conn| {
         let tx = write_tx(conn)?;
         let old = store::get_settings(&tx)?;
+        let mut settings = old;
+        edit(&mut settings);
         store::set_settings(&tx, &settings)?;
         let changes = store::settings_changes(&old, &settings);
         let wrote = !changes.is_empty();
@@ -1488,9 +1512,8 @@ pub async fn set_settings(
     Ok(())
 }
 
-/// Stores the directory settings as given (the caller validated them) and
-/// audits what changed; the bind password only as `"changed"`. Nothing is
-/// written when nothing changed.
+/// Stores the validated directory settings and audits only changes.
+/// The audit records a changed bind password as `"changed"`.
 pub async fn put_ldap_settings(
     state: &AppState,
     actor: &AuditActor,
@@ -1524,12 +1547,11 @@ pub async fn ensure_setup_link(state: &AppState) -> Result<Option<Link>, AdminEr
     let url = state.public_url().to_string();
     db(state, move |conn| {
         let tx = write_tx(conn)?;
+        store::delete_first_admin_setup_tokens(&tx)?;
         if store::count_admins(&tx, false)? > 0 {
-            store::delete_first_admin_setup_tokens(&tx)?;
             tx.commit()?;
             return Ok(None);
         }
-        store::delete_first_admin_setup_tokens(&tx)?;
         let token = new_token();
         store::create_setup_token(&tx, &token.hash, None, None)?;
         tx.commit()?;
@@ -1554,6 +1576,9 @@ pub fn reset_admin_link_blocking(
     let user = store::find_user_by_name(&tx, username)?.ok_or(AdminError::NoSuchUser)?;
     if !user.is_admin {
         return Err(AdminError::NotAdmin(user.username));
+    }
+    if user.source != AccountSource::Local {
+        return Err(AdminError::NotLocalUser);
     }
     let token = new_token();
     let expires_at = now + RESET_LINK_TTL_SECS;
@@ -1600,8 +1625,7 @@ fn setup_target(conn: &Connection, token: &str, now: i64) -> Result<SetupTarget,
         None => Ok(SetupTarget::FirstAdmin),
         Some(user_id) => {
             let user = require_user(conn, user_id).map_err(|_| AdminError::InvalidLink)?;
-            // Demoted since the link was made: it no longer applies.
-            if !user.is_admin {
+            if !user.is_admin || user.source != AccountSource::Local {
                 return Err(AdminError::InvalidLink);
             }
             Ok(SetupTarget::ResetAdmin {
@@ -1695,16 +1719,19 @@ pub async fn complete_setup(
     Ok(user)
 }
 
+fn usable_invite_user(conn: &Connection, hash: &TokenHash, now: i64) -> Result<User, AdminError> {
+    let invite = store::find_invite(conn, hash)?
+        .filter(|i| invite_is_usable(i.expires_at, i.used_at, now))
+        .ok_or(AdminError::InvalidLink)?;
+    store::get_user(conn, invite.user_id)?
+        .filter(|user| user.source == AccountSource::Local)
+        .ok_or(AdminError::InvalidLink)
+}
+
 /// The user an invite link is for, if it's usable (for the invite page's GET).
 pub async fn invite_target(state: &AppState, token: &str) -> Result<User, AdminError> {
     let (hash, now) = (hash_token(token), state.now());
-    db(state, move |conn| {
-        let invite = store::find_invite(conn, &hash)?
-            .filter(|i| invite_is_usable(i.expires_at, i.used_at, now))
-            .ok_or(AdminError::InvalidLink)?;
-        require_user(conn, invite.user_id).map_err(|_| AdminError::InvalidLink)
-    })
-    .await
+    db(state, move |conn| usable_invite_user(conn, &hash, now)).await
 }
 
 /// Completes an invite: sets the password and TOTP secret (confirmed by
@@ -1721,15 +1748,13 @@ pub async fn complete_invite(
     let (token_hash, secret) = (hash_token(token), totp_secret.as_bytes().to_vec());
     db(state, move |conn| {
         let tx = write_tx(conn)?;
-        let invite = store::find_invite(&tx, &token_hash)?
-            .filter(|i| invite_is_usable(i.expires_at, i.used_at, now))
-            .ok_or(AdminError::InvalidLink)?;
+        let user_id = usable_invite_user(&tx, &token_hash, now)?.id;
         if !store::mark_invite_used(&tx, &token_hash, now)? {
             return Err(AdminError::InvalidLink);
         }
-        store::set_credentials(&tx, invite.user_id, Some(&hash), Some(&secret))?;
-        store::accept_totp_step(&tx, invite.user_id, step)?;
-        let user = require_user(&tx, invite.user_id)?;
+        store::set_credentials(&tx, user_id, Some(&hash), Some(&secret))?;
+        store::accept_totp_step(&tx, user_id, step)?;
+        let user = require_user(&tx, user_id)?;
         tx.commit()?;
         tracing::info!(user = %user.username, "invite completed");
         Ok(user)

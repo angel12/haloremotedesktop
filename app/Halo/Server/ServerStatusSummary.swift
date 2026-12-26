@@ -6,8 +6,6 @@ struct ServerStatusSummary: Equatable {
     let title: String
     let symbol: String
     let tone: SyncSummary.Tone
-    /// Signed out: the section offers Sign In Again.
-    let needsSignIn: Bool
 
     /// Nil before the account was resumed (its vaults are locked and nothing syncs yet).
     init?(_ status: ServerStatus?) {
@@ -22,7 +20,7 @@ struct ServerStatusSummary: Equatable {
         case .directoryUnavailable:
             self.init("Can't reach the directory", "person.2.slash", .attention)
         case .signedOut:
-            self.init("Signed out", "person.crop.circle.badge.xmark", .problem, needsSignIn: true)
+            self.init("Signed out", "person.crop.circle.badge.xmark", .problem)
         case .updateRequired:
             self.init("Update Halo to keep syncing", "arrow.up.circle", .attention)
         case .error(let message):
@@ -30,11 +28,10 @@ struct ServerStatusSummary: Equatable {
         }
     }
 
-    private init(_ title: String, _ symbol: String, _ tone: SyncSummary.Tone, needsSignIn: Bool = false) {
+    private init(_ title: String, _ symbol: String, _ tone: SyncSummary.Tone) {
         self.title = title
         self.symbol = symbol
         self.tone = tone
-        self.needsSignIn = needsSignIn
     }
 }
 

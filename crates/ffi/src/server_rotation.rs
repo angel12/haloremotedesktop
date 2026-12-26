@@ -1420,20 +1420,20 @@ impl ServerAccount {
     /// holds the vault's key lock): the same keys are just cached, other keys
     /// of the same generation (a credential key added or taken away) replace
     /// the held ones, and the coverage is settled. A newer generation isn't
-    /// touched ([`Adopted::Newer`]): the follow pass takes it with the rows.
+    /// touched. The follow pass takes it with the rows.
     pub(crate) fn adopt_current(
         &self,
         core: &HaloCore,
         vault: Uuid,
         keys: VaultKeys,
         cache: &crate::server_trust::TrustCache,
-    ) -> Result<Adopted, HaloError> {
+    ) -> Result<(), HaloError> {
         let held = core.server_keys()?;
         if keys.key_id < held.key_id {
             return Err(HaloError::log_mismatch());
         }
         if keys.key_id > held.key_id {
-            return Ok(Adopted::Newer);
+            return Ok(());
         }
         let user = self.user_id();
         if same_keys(&held, &keys) {
@@ -1442,17 +1442,8 @@ impl ServerAccount {
             core.update_server_keys(keys, cache, user)?;
         }
         self.settle_coverage(core, vault);
-        Ok(Adopted::Current)
+        Ok(())
     }
-}
-
-/// What [`ServerAccount::adopt_current`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Adopted {
-    /// The keys are the vault's current generation and were stored.
-    Current,
-    /// The server is on a newer generation than this device holds.
-    Newer,
 }
 
 #[cfg(test)]

@@ -231,29 +231,13 @@ struct Shared {
     config: TestRdpConfig,
     identity: Mutex<Identity>,
     log: Mutex<RdpLog>,
-    size: Mutex<(u16, u16)>,
-    updates: Mutex<Option<mpsc::UnboundedSender<DisplayUpdate>>>,
+    last_size: Mutex<(u16, u16)>,
     /// Text the server offers on its clipboard.
     clipboard: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-impl Shared {
-    fn full_frame(&self) -> DisplayUpdate {
-        let (w, h) = *lock(&self.size);
-        DisplayUpdate::Bitmap(BitmapUpdate {
-            x: 0,
-            y: 0,
-            width: NonZeroU16::new(w).expect("non-zero width"),
-            height: NonZeroU16::new(h).expect("non-zero height"),
-            format: PixelFormat::BgrA32,
-            data: pattern(w, h).into(),
-            stride: NonZeroUsize::new(usize::from(w) * 4).expect("non-zero stride"),
-        })
-    }
 }
 
 pub struct TestRdpServer {
@@ -281,11 +265,10 @@ impl TestRdpServer {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
-            size: Mutex::new((config.width, config.height)),
+            last_size: Mutex::new((config.width, config.height)),
             config,
             identity: Mutex::new(new_identity()),
             log: Mutex::new(RdpLog::default()),
-            updates: Mutex::new(None),
             clipboard: Mutex::new(None),
         });
         let (control, commands) = mpsc::unbounded_channel();
@@ -318,9 +301,9 @@ impl TestRdpServer {
         *lock(&self.shared.identity) = new_identity();
     }
 
-    /// The desktop size now.
+    /// The last size set by any connection, or the configured default.
     pub fn size(&self) -> (u16, u16) {
-        *lock(&self.shared.size)
+        *lock(&self.shared.last_size)
     }
 
     /// Ends every connection without a word, like a network drop.
@@ -476,7 +459,7 @@ fn build_server(shared: &Arc<Shared>) -> Option<RdpServer> {
     let sender = Arc::new(Mutex::new(None));
     let mut server = builder
         .with_input_handler(Input(shared.clone()))
-        .with_display_handler(Display(shared.clone()))
+        .with_display_handler(Display::new(shared.clone()))
         .with_cliprdr_factory(Some(Box::new(Clipboard {
             shared: shared.clone(),
             sender: sender.clone(),
@@ -549,7 +532,56 @@ impl RdpServerInputHandler for Input {
     }
 }
 
-struct Display(Arc<Shared>);
+struct Display {
+    shared: Arc<Shared>,
+    size: (u16, u16),
+    updates: Option<mpsc::UnboundedSender<DisplayUpdate>>,
+}
+
+impl Display {
+    fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            size: (shared.config.width, shared.config.height),
+            shared,
+            updates: None,
+        }
+    }
+
+    fn set_size(&mut self, width: u16, height: u16) {
+        self.size = (width, height);
+        *lock(&self.shared.last_size) = self.size;
+    }
+
+    fn full_frame(&self) -> DisplayUpdate {
+        let (w, h) = self.size;
+        DisplayUpdate::Bitmap(BitmapUpdate {
+            x: 0,
+            y: 0,
+            width: NonZeroU16::new(w).expect("non-zero width"),
+            height: NonZeroU16::new(h).expect("non-zero height"),
+            format: PixelFormat::BgrA32,
+            data: pattern(w, h).into(),
+            stride: NonZeroUsize::new(usize::from(w) * 4).expect("non-zero stride"),
+        })
+    }
+
+    fn subscribe(&mut self) -> Updates {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let side = usize::from(POINTER_SIZE);
+        let _ = tx.send(DisplayUpdate::RGBAPointer(RGBAPointer {
+            cache_index: 0,
+            width: POINTER_SIZE,
+            height: POINTER_SIZE,
+            hot_x: POINTER_HOTSPOT.0,
+            hot_y: POINTER_HOTSPOT.1,
+            // Despite the type's name, the bytes go on the wire as BGRA.
+            data: [0x00, 0x00, 0xff, 0xff].repeat(side * side),
+        }));
+        let _ = tx.send(self.full_frame());
+        self.updates = Some(tx);
+        Updates(rx)
+    }
+}
 
 struct Updates(mpsc::UnboundedReceiver<DisplayUpdate>);
 
@@ -563,16 +595,16 @@ impl RdpServerDisplayUpdates for Updates {
 #[async_trait::async_trait]
 impl RdpServerDisplay for Display {
     async fn size(&mut self) -> DesktopSize {
-        let (width, height) = *lock(&self.0.size);
+        let (width, height) = self.size;
         DesktopSize { width, height }
     }
 
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
-        lock(&self.0.log)
+        lock(&self.shared.log)
             .initial_sizes
             .push((client_size.width, client_size.height));
         if client_size.width > 0 && client_size.height > 0 {
-            *lock(&self.0.size) = (client_size.width, client_size.height);
+            self.set_size(client_size.width, client_size.height);
         }
         self.size().await
     }
@@ -581,20 +613,7 @@ impl RdpServerDisplay for Display {
         &mut self,
         _ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let side = usize::from(POINTER_SIZE);
-        let _ = tx.send(DisplayUpdate::RGBAPointer(RGBAPointer {
-            cache_index: 0,
-            width: POINTER_SIZE,
-            height: POINTER_SIZE,
-            hot_x: POINTER_HOTSPOT.0,
-            hot_y: POINTER_HOTSPOT.1,
-            // Despite the type's name, the bytes go on the wire as BGRA.
-            data: [0x00, 0x00, 0xff, 0xff].repeat(side * side),
-        }));
-        let _ = tx.send(self.0.full_frame());
-        *lock(&self.0.updates) = Some(tx);
-        Ok(Box::new(Updates(rx)))
+        Ok(Box::new(self.subscribe()))
     }
 
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
@@ -602,16 +621,16 @@ impl RdpServerDisplay for Display {
             return;
         };
         let (w, h) = primary.dimensions();
-        lock(&self.0.log)
+        lock(&self.shared.log)
             .layouts
             .push((w, h, primary.desktop_scale_factor()));
         let (Ok(width), Ok(height)) = (u16::try_from(w), u16::try_from(h)) else {
             return;
         };
-        *lock(&self.0.size) = (width, height);
-        if let Some(tx) = lock(&self.0.updates).as_ref() {
+        self.set_size(width, height);
+        if let Some(tx) = &self.updates {
             let _ = tx.send(DisplayUpdate::Resize(DesktopSize { width, height }));
-            let _ = tx.send(self.0.full_frame());
+            let _ = tx.send(self.full_frame());
         }
     }
 }
@@ -825,6 +844,50 @@ impl Drop for Tone {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn simultaneous_displays_keep_their_sizes_and_updates() {
+        let server = TestRdpServer::start(TestRdpConfig::default()).await;
+        let mut first = Display::new(server.shared.clone());
+        first
+            .request_initial_size(DesktopSize {
+                width: 320,
+                height: 240,
+            })
+            .await;
+        let mut second = Display::new(server.shared.clone());
+        assert_eq!(second.size().await.width, 1024);
+        second
+            .request_initial_size(DesktopSize {
+                width: 400,
+                height: 300,
+            })
+            .await;
+        let mut a = first.subscribe().0;
+        let mut b = second.subscribe().0;
+        for (rx, expected) in [(&mut a, (320, 240)), (&mut b, (400, 300))] {
+            assert!(matches!(rx.try_recv(), Ok(DisplayUpdate::RGBAPointer(_))));
+            let DisplayUpdate::Bitmap(frame) = rx.try_recv().unwrap() else {
+                panic!("expected initial frame")
+            };
+            assert_eq!((frame.width.get(), frame.height.get()), expected);
+        }
+        first.request_layout(
+            DisplayControlMonitorLayout::new_single_primary_monitor(640, 480, None, None).unwrap(),
+        );
+        assert!(
+            matches!(a.try_recv(), Ok(DisplayUpdate::Resize(size)) if (size.width, size.height) == (640, 480))
+        );
+        assert!(
+            matches!(a.try_recv(), Ok(DisplayUpdate::Bitmap(frame)) if (frame.width.get(), frame.height.get()) == (640, 480))
+        );
+        assert!(matches!(
+            b.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(second.size().await.width, 400);
+        assert_eq!(server.log().initial_sizes, [(320, 240), (400, 300)]);
+    }
+
     #[test]
     fn the_pattern_encodes_coordinates() {
         let px = pattern(300, 2);
@@ -872,6 +935,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!server.certificate().is_empty());
+        // Keep the channel open so only Stop can end the accept loop.
+        let control = server.control.clone();
+        assert!(!control.is_closed());
         drop(server);
+        tokio::time::timeout(std::time::Duration::from_secs(2), control.closed())
+            .await
+            .expect("RDP accept loop did not stop");
     }
 }

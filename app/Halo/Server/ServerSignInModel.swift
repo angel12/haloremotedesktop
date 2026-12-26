@@ -25,14 +25,16 @@ protocol ServerSignInBackend: Sendable {
 final class ServerSignInModel<Backend: ServerSignInBackend> {
     enum Step: Equatable {
         case form
-        case enrolment(TotpEnrolmentInfo)
+        case enrolment(TotpEnrolmentInfo, address: String)
     }
 
     /// The text `enrolTotpOnServer` throws when the enrolment token is spent or unknown.
     static var expiryMessagePrefix: String { "The authenticator setup expired" }
 
-    var url = ""
-    var username = ""
+    // Even editing away and back invalidates an outstanding lookup.
+    @ObservationIgnored private var inviteRevision = 0
+    var url = "" { didSet { if oldValue != url { inviteRevision += 1 } } }
+    var username = "" { didSet { if oldValue != username { inviteRevision += 1 } } }
     var password = ""
     /// The authenticator code of the form's second round, and of the enrolment step.
     var code = ""
@@ -54,7 +56,7 @@ final class ServerSignInModel<Backend: ServerSignInBackend> {
 
     /// The enrolment secret in groups of four ("ABCD EFGH …").
     var groupedSecret: String {
-        guard case .enrolment(let info) = step else { return "" }
+        guard case .enrolment(let info, _) = step else { return "" }
         return Self.grouped(info.secretBase32)
     }
 
@@ -77,6 +79,26 @@ final class ServerSignInModel<Backend: ServerSignInBackend> {
 
     var canContinueEnrolment: Bool { code.count >= 6 && !working }
 
+    func lookUpInvite(using lookup: (String, String) async throws -> ServerInvite) async {
+        guard !working, case .form = step, case .invite(let server, let token) = ServerLink.parse(url) else { return }
+        let revision = inviteRevision
+        working = true
+        defer { working = false }
+        error = nil
+        directoryDown = false
+        do {
+            let invite = try await lookup(server, token)
+            guard revision == inviteRevision else { return }
+            clearSecrets()
+            showsCode = false
+            url = invite.server
+            username = invite.username
+        } catch {
+            guard revision == inviteRevision else { return }
+            self.error = presentableMessage(error)
+        }
+    }
+
     /// Submits the form; `address` is the checked server address.
     func submitForm(address: String) async {
         guard canSubmitForm, case .form = step else { return }
@@ -94,7 +116,7 @@ final class ServerSignInModel<Backend: ServerSignInBackend> {
                 code = ""
             case .totpEnrolment(let info):
                 code = ""
-                step = .enrolment(info)
+                step = .enrolment(info, address: address)
             }
         } catch {
             fail(error, host: Self.host(of: address))
@@ -105,8 +127,8 @@ final class ServerSignInModel<Backend: ServerSignInBackend> {
 
     /// Submits the first code of the enrolment step. A wrong code or a network failure
     /// keeps the step (same token, same QR); only the expiry message goes back to the form.
-    func submitEnrolment(address: String) async {
-        guard canContinueEnrolment, case .enrolment(let info) = step else { return }
+    func submitEnrolment() async {
+        guard canContinueEnrolment, case .enrolment(let info, let address) = step else { return }
         working = true
         error = nil
         directoryDown = false
@@ -131,6 +153,7 @@ final class ServerSignInModel<Backend: ServerSignInBackend> {
 
     /// The sheet closed (or the person backed out): nothing secret stays in view state.
     func close() {
+        inviteRevision += 1
         clearSecrets()
         step = .form
         showsCode = false

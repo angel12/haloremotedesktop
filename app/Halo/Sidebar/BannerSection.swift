@@ -22,7 +22,7 @@ struct VaultBanners: View {
                 MovedVaultBanner(vault: vault, server: movedTo)
             }
             if let move = store.moves[vault.id], move.showsInSection {
-                MoveProgressRow(vault: vault, state: move)
+                MoveProgressRow(state: move)
             }
             if status.quarantined > 0 {
                 HStack {

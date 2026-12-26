@@ -254,7 +254,6 @@ impl CredentialsPane {
     }
 
     pub fn update(&mut self, message: CredentialsMessage) -> (Task<CredentialsMessage>, Outcome) {
-        let edit_field = |mode: &mut Mode, f: &mut dyn FnMut(&mut Mode)| f(mode);
         let outcome = match message {
             CredentialsMessage::New(kind) => {
                 self.error = None;
@@ -299,19 +298,17 @@ impl CredentialsPane {
                 Outcome::Stay
             }
             CredentialsMessage::Name(s) => {
-                edit_field(&mut self.mode, &mut |m| match m {
-                    Mode::Edit { name, .. } | Mode::Generate { name, .. } => *name = s.clone(),
-                    _ => {}
-                });
+                if let Mode::Edit { name, .. } | Mode::Generate { name, .. } = &mut self.mode {
+                    *name = s;
+                }
                 Outcome::Stay
             }
             CredentialsMessage::Username(s) => {
-                edit_field(&mut self.mode, &mut |m| match m {
-                    Mode::Edit { username, .. } | Mode::Generate { username, .. } => {
-                        *username = s.clone();
-                    }
-                    _ => {}
-                });
+                if let Mode::Edit { username, .. } | Mode::Generate { username, .. } =
+                    &mut self.mode
+                {
+                    *username = s;
+                }
                 Outcome::Stay
             }
             CredentialsMessage::Domain(s) => {
@@ -669,7 +666,7 @@ impl CredentialsPane {
                                 .on_press(CredentialsMessage::Delete(r.id.clone())),
                         );
                     }
-                    line.spacing(ui::SPACE_M).into()
+                    line.into()
                 })
                 .collect();
             list = list.push(ui::section(None, rows, None));
@@ -798,7 +795,6 @@ mod tests {
         assert!(info.fingerprint.starts_with("SHA256:"));
 
         // Import a key file: an OpenSSH private key made the same way.
-        let public = info.line.clone();
         let file = dir.path().join("id_test");
         let key = halo_ssh_testserver::random_key()
             .to_openssh(russh::keys::ssh_key::LineEnding::LF)
@@ -821,6 +817,5 @@ mod tests {
             .map(|c| c.name)
             .collect();
         assert!(names.contains(&"imported".to_owned()) && names.contains(&"laptop".to_owned()));
-        assert!(!public.is_empty());
     }
 }

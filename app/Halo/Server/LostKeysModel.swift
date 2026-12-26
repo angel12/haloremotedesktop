@@ -11,6 +11,13 @@ protocol LostKeysAccount: AnyObject, Sendable {
 
 extension ServerAccount: LostKeysAccount {}
 
+extension RecoveryRequestInfo {
+    /// Recovered vaults already attached on this device.
+    var recoveredEntries: [String] {
+        vaults.compactMap { $0.state == .recovered ? $0.entryId : nil }
+    }
+}
+
 /// Where the key pair step starts once an account is signed in: an open recovery request
 /// shows the waiting screen, an account whose keys an administrator reset goes straight to the
 /// lost-keys step (spec §5.6), otherwise the passphrase (or a new one on the first device).
@@ -174,12 +181,6 @@ final class LostKeysModel {
             return VaultRow(id: vault.vaultId, shortId: shortId, name: named, status: status,
                             recovered: vault.state == .recovered)
         }
-    }
-
-    /// Entries on this device whose vault came back: they open from their new grant.
-    var recoveredEntries: [String] {
-        guard info?.state == .approved else { return [] }
-        return (info?.vaults ?? []).filter { $0.state == .recovered }.compactMap(\.entryId)
     }
 
     /// Makes the new key pair under `passphrase` and asks for approval.

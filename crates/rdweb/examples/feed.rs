@@ -7,6 +7,9 @@
 //! `HALO_RDP_PASSWORD`), so no secret is typed or printed. With `out-dir`,
 //! each resource's `.rdp` file and icon are saved there.
 
+use std::io::{self, Write};
+use std::path::Path;
+
 use halo_proto_rdp::rdpfile::RdpFile;
 use halo_rdweb::{load, FeedAddress, FeedCredential, FeedError};
 use zeroize::Zeroizing;
@@ -22,7 +25,7 @@ fn env_file() -> std::collections::HashMap<String, String> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let address = args.next().expect("usage: feed <address> [out-dir]");
     let out = args.next().map(std::path::PathBuf::from);
@@ -64,9 +67,9 @@ async fn main() {
         workspace.resources.len()
     );
     if let Some(dir) = &out {
-        std::fs::create_dir_all(dir).expect("out dir");
+        std::fs::create_dir_all(dir)?;
     }
-    for r in &workspace.resources {
+    for (index, r) in workspace.resources.iter().enumerate() {
         let f = &r.resource;
         let program = r
             .rdp_file
@@ -87,13 +90,52 @@ async fn main() {
             program.unwrap_or_else(|| "(not a RemoteApp file)".into()),
         );
         if let Some(dir) = &out {
-            if let Some(b) = &r.rdp_file {
-                let _ = std::fs::write(dir.join(format!("{}.rdp", f.id)), b);
-            }
-            if let (Some(b), Some(url)) = (&r.icon, &f.icon_url) {
-                let ext = url.rsplit('.').next().unwrap_or("bin");
-                let _ = std::fs::write(dir.join(format!("{}.{ext}", f.id)), b);
-            }
+            export(dir, index, r.rdp_file.as_deref(), r.icon.as_deref())?;
         }
+    }
+    Ok(())
+}
+
+// Feed identifiers and URLs are display data. Only local numbering and
+// fixed extensions determine paths, even for repeated resource IDs.
+fn export(dir: &Path, index: usize, rdp: Option<&[u8]>, icon: Option<&[u8]>) -> io::Result<()> {
+    let icon_ext = match icon {
+        Some(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => "png",
+        Some([0, 0, 1, 0, ..]) => "ico",
+        _ => "bin",
+    };
+    for (ext, bytes) in [("rdp", rdp), (icon_ext, icon)] {
+        let Some(bytes) = bytes else { continue };
+        let path = dir.join(format!("resource-{index:04}.{ext}"));
+        std::fs::File::create_new(&path)
+            .and_then(|mut file| file.write_all(bytes))
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        eprintln!("    saved {}", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_use_distinct_local_names_and_refuse_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        export(root, 0, Some(b"first"), Some(b"\x89PNG\r\n\x1a\n")).unwrap();
+        export(root, 1, Some(b"second"), Some(&[0, 0, 1, 0])).unwrap();
+        assert!(root.join("resource-0000.png").is_file());
+        assert!(root.join("resource-0001.ico").is_file());
+        let error = export(root, 0, Some(b"replacement"), None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(root.join("resource-0000.rdp")).unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            std::fs::read(root.join("resource-0001.rdp")).unwrap(),
+            b"second"
+        );
     }
 }

@@ -140,6 +140,6 @@ typed, printed or put on a command line. Until then the golden test passes with 
 - [ ] Follow E1 Task 10 Step 5 (`docs/superpowers/plans/2026-10-27-halo-rdp-plan-e1.md`): record
       `win11-32bpp.hrdpcap` (RemoteFX) and `win11-16bpp.hrdpcap` (interleaved and planar) into
       `crates/proto-rdp/tests/fixtures`, then write each one's `.sha256` with the `replay` example.
-- [ ] `cargo test -p halo-proto-rdp --test golden -- --nocapture` prints `2 golden recordings checked`.
+- [ ] `HALO_RDP_REQUIRE_RECORDINGS=1 cargo test -p halo-proto-rdp --test golden -- --nocapture` prints `2 golden recordings checked`.
 - [ ] The 32 bpp recording is clearly smaller than the 16 bpp one; if not, Windows didn't use
       RemoteFX (spec §12, first risk). Note both sizes here.

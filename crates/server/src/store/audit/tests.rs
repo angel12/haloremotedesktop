@@ -50,6 +50,32 @@ fn appended_events_chain_and_verify() {
 }
 
 #[test]
+fn verification_sees_one_snapshot_across_a_concurrent_prune() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let mut writer = Connection::open(&path).unwrap();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    crate::db::migrate(&mut writer).unwrap();
+    for n in 1..=4 {
+        write(&mut writer, &simple(n), n);
+    }
+    let reader = Connection::open(&path).unwrap();
+    let verdict = verify_after_checkpoint(&reader, || {
+        assert_eq!(prune(&writer, 3, 5).unwrap(), 2);
+    })
+    .unwrap();
+    assert!(matches!(verdict, Verification::Intact { events: 4 }));
+    assert!(reader.is_autocommit());
+
+    let tx = reader.unchecked_transaction().unwrap();
+    assert!(matches!(
+        verify(&tx).unwrap(),
+        Verification::Intact { events: 3 }
+    ));
+    tx.commit().unwrap();
+}
+
+#[test]
 fn a_changed_row_breaks_the_chain_at_that_row() {
     let mut conn = test_conn();
     for n in 1..=4 {
@@ -192,14 +218,7 @@ fn pruning_keeps_a_contiguous_tail_when_times_go_backwards() {
 #[test]
 fn pruning_works_in_batches() {
     let mut conn = test_conn();
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .unwrap();
-    for n in 1..=12_001 {
-        append(&tx, &simple(n), 1).unwrap();
-    }
-    tx.commit().unwrap();
-    write(&mut conn, &simple(0), 50);
+    many_old_rows(&mut conn);
     assert_eq!(prune(&conn, 10, 100).unwrap(), 12_001);
     assert!(matches!(
         verify(&conn).unwrap(),

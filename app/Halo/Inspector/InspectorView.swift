@@ -48,7 +48,7 @@ extension View {
     }
 }
 
-/// Renders whatever `InspectorModel` Rust returns; no protocol knowledge here.
+/// Renders whatever `InspectorModel` Rust returns.
 struct InspectorView: View {
     @Environment(LibraryStore.self) private var library
     let target: Target

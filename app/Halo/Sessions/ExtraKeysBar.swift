@@ -46,6 +46,10 @@ final class ExtraKeysBar: UIInputView {
         ]
     }
 
+    isolated deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
+    }
+
     required init?(coder: NSCoder) { nil }
 
     /// Shows the bar only without a hardware keyboard.

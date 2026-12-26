@@ -2,6 +2,10 @@
 //! saying so, when this machine has no FFmpeg with H.264.
 #![cfg(target_os = "linux")]
 mod common;
+#[path = "common/software.rs"]
+mod software;
+
+use software::{decode, pictures};
 
 use common::{access_units, fixture};
 use halo_h264::{DecodeError, FfmpegDecoder, H264Decoder, OpenH264Decoder};
@@ -16,28 +20,14 @@ fn ffmpeg() -> Option<FfmpegDecoder> {
     }
 }
 
-/// Every picture of a fixture, as (width, height, BGRA rows without padding).
-fn pictures(decoder: &mut dyn H264Decoder, name: &str) -> Vec<(u32, u32, Vec<u8>)> {
-    let mut out = Vec::new();
-    for au in access_units(&fixture(name)) {
-        decoder
-            .decode(&au, &mut |f| {
-                let row = f.width as usize * 4;
-                let pixels = f
-                    .bgra
-                    .chunks(f.stride)
-                    .flat_map(|r| &r[..row])
-                    .copied()
-                    .collect();
-                out.push((f.width, f.height, pixels));
-            })
-            .unwrap();
+#[test]
+fn repeated_truncated_sps_is_always_rejected() {
+    let Some(mut decoder) = ffmpeg() else { return };
+    let truncated = [0, 0, 1, 0x67];
+    let expected = halo_h264::parse_sps(&truncated[3..]).unwrap_err();
+    for _ in 0..2 {
+        assert_eq!(decode(&mut decoder, &truncated), Err(expected.clone()));
     }
-    out
-}
-
-fn decode(decoder: &mut FfmpegDecoder, au: &[u8]) -> Result<bool, DecodeError> {
-    decoder.decode(au, &mut |_| {})
 }
 
 #[test]
@@ -101,13 +91,10 @@ fn garbage_is_an_error_not_a_panic() {
 
 #[test]
 fn the_platform_decoder_agrees_with_ffmpeg() {
-    if ffmpeg().is_none() {
-        return;
-    }
+    let Some(mut ours) = ffmpeg() else { return };
     // The pixels can't tell FFmpeg from OpenH264 (they agree exactly); this checks
     // the platform decoder, FFmpeg here, decodes the fixture the same way.
     let mut platform = halo_h264::platform_decoder();
-    let mut ours = ffmpeg().unwrap();
     let name = "solid-320x240.h264";
     assert_eq!(pictures(&mut *platform, name), pictures(&mut ours, name));
 }

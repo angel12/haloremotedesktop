@@ -256,13 +256,22 @@ pub(crate) async fn run<D: Driver>(
         };
         // A machine found off, by its reader or by a reconnect, isn't retried.
         let step = match step {
-            Step::Failed(ConnectError::GuestOff) => guest_off(&mut driver, &mut ctl).await,
-            other => other,
+            Step::Failed(ConnectError::GuestOff) => {
+                let started = guest_off(&mut driver, &mut ctl).await;
+                // Manual Start has the same retry budget as an initial connection.
+                reconnected_at = None;
+                quick_drops = 0;
+                episode = Episode::new();
+                started
+            }
+            other => {
+                reconnected_at = Some(Instant::now());
+                other
+            }
         };
         match step {
             Step::Ready(r, w) => {
                 (reader, writer) = (r, w);
-                reconnected_at = Some(Instant::now());
                 events.push(SessionEvent::Reconnected { at_ms: now_ms() });
                 events.push(SessionEvent::State(SessionState::Connected));
             }

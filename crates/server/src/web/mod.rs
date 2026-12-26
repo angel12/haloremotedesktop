@@ -331,6 +331,7 @@ pub(crate) fn error_status(err: &AdminError) -> StatusCode {
         | AdminError::RecoveryKeyExists
         | AdminError::RequesterSignedOut
         | AdminError::ConfirmUsername
+        | AdminError::NotLocalUser
         | AdminError::NotDirectoryUser
         | AdminError::NoKeyPair
         | AdminError::DirectoryAdmin

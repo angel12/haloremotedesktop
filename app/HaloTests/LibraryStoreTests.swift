@@ -203,6 +203,28 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(lib.children(of: a).map(\.name), ["B"])
     }
 
+    func testDeferredSelectionCannotOverrideTrashAnotherSelectionOrLock() async throws {
+        let (store, lib) = try await unlockedLibrary()
+        let trashed = try XCTUnwrap(lib.newFolder(name: "Trash me", parent: nil))
+        lib.trash([trashed])
+        await Task.yield()
+        XCTAssertNil(lib.selection)
+
+        let first = try XCTUnwrap(lib.newFolder(name: "First", parent: nil))
+        let second = try XCTUnwrap(lib.newFolder(name: "Second", parent: nil))
+        await Task.yield()
+        XCTAssertEqual(lib.selection, .node(second))
+        _ = lib.newFolder(name: "Third", parent: nil)
+        lib.selection = .node(first)
+        await Task.yield()
+        XCTAssertEqual(lib.selection, .node(first))
+
+        _ = lib.newFolder(name: "Fourth", parent: nil)
+        store.lock()
+        await Task.yield()
+        XCTAssertNil(lib.workspace.selection)
+    }
+
     func testNewItemsAreSelectedAndParentExpanded() async throws {
         let (_, lib) = try await unlockedLibrary()
         let a = try XCTUnwrap(lib.newFolder(name: "A", parent: nil))

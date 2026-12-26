@@ -284,7 +284,7 @@ impl server::Handler for Handler {
         let Some(u) = self.user(user).cloned() else {
             return Ok(Auth::reject());
         };
-        let Some(password) = u.password.clone() else {
+        let Some(password) = u.password else {
             return Ok(Auth::reject());
         };
         if self.kbd_round == 0 {
@@ -390,8 +390,10 @@ impl server::Handler for Handler {
             line.clear();
             let status = match text.strip_prefix("exit") {
                 Some("") => Some(0),
-                Some(rest) => rest.trim().parse::<u32>().ok(),
-                None => None,
+                Some(rest) if rest.starts_with(char::is_whitespace) => {
+                    rest.trim().parse::<u32>().ok()
+                }
+                _ => None,
             };
             if let Some(status) = status {
                 session.exit_status_request(channel, status)?;

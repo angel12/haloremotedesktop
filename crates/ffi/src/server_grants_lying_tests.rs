@@ -304,7 +304,6 @@ fn a_user_the_device_has_never_seen_gets_at_most_the_rule_the_server_cites() {
     assert_eq!(member.role, Role::Editor);
     assert_eq!(member.scope, Scope::All);
     assert_eq!(member.via_rules, [editor]);
-    assert_ne!(member.role, Role::Manager);
     assert_eq!(w.kinds().last(), Some(&"add"));
     assert!(pins(&w, &[&fay])[0].is_some());
 

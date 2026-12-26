@@ -141,7 +141,16 @@ enum Lenient {
 }
 
 impl Lenient {
-    fn as_u64(&self) -> Option<u64> {
+    // Keep identifiers out of the lossy conversion used for uptime.
+    fn integer(&self) -> Option<u32> {
+        match self {
+            Self::Int(n) => u32::try_from(*n).ok(),
+            Self::Text(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn uptime_secs(&self) -> Option<u64> {
         match self {
             Lenient::Int(n) => u64::try_from(*n).ok(),
             Lenient::Float(f) if *f >= 0.0 && *f <= u64::MAX as f64 => Some(*f as u64),
@@ -210,7 +219,7 @@ pub fn parse_status(body: &[u8]) -> Result<GuestStatus, ProxmoxError> {
     Ok(GuestStatus {
         state,
         name: raw.name.filter(|n| !n.is_empty()),
-        uptime_secs: raw.uptime.and_then(|u| u.as_u64()).unwrap_or(0),
+        uptime_secs: raw.uptime.and_then(|u| u.uptime_secs()).unwrap_or(0),
     })
 }
 
@@ -267,7 +276,7 @@ pub fn parse_vncproxy(body: &[u8]) -> Result<VncProxy, ProxmoxError> {
         .ok_or_else(|| bad_reply(WHAT))?;
     let port = raw
         .port
-        .and_then(|p| p.as_u64())
+        .and_then(|p| p.integer())
         .filter(|p| (5900..=5999).contains(p))
         .ok_or_else(|| ProxmoxError::Protocol("the console port is out of range".into()))?;
     if ticket.len() > MAX_TICKET {
@@ -306,7 +315,7 @@ pub fn parse_resources(body: &[u8]) -> Result<Vec<GuestSummary>, ProxmoxError> {
             }
             Some(GuestSummary {
                 node: r.node.filter(|n| !n.is_empty())?,
-                vmid: u32::try_from(r.vmid?.as_u64()?).ok()?,
+                vmid: r.vmid?.integer()?,
                 kind,
                 name: r.name.filter(|n| !n.is_empty()),
                 state: state_of(r.status.as_deref().unwrap_or("unknown")),
@@ -479,6 +488,18 @@ mod tests {
         assert!(parse_task(br#"{"data":{"status":"weird"}}"#).is_err());
     }
 
+    #[test]
+    fn fractional_vmids_are_skipped_without_losing_integer_strings() {
+        let body = br#"{"data":[
+            {"type":"qemu","node":"pve","vmid":100.9},
+            {"type":"qemu","node":"pve","vmid":"101.5"},
+            {"type":"qemu","node":"pve","vmid":"102"}
+        ]}"#;
+        let guests = parse_resources(body).unwrap();
+        assert_eq!(guests.len(), 1);
+        assert_eq!(guests[0].vmid, 102);
+    }
+
     const PROXY: &str = r#"{"data":{"user":"halo@pve!test","ticket":"PVEVNC:6543210F::dGlja2V0c2lnbmF0dXJl","password":"aB3$kLm9","cert":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n","port":5900,"upid":"UPID:pve1:000A1B2C:0123ABCD:6543210F:vncproxy:100:halo@pve!test:"}}"#;
 
     #[test]
@@ -515,7 +536,16 @@ mod tests {
 
     #[test]
     fn a_console_port_outside_the_vnc_range_is_refused() {
-        for port in ["5899", "6000", "0", "-1", "\"x\"", "null"] {
+        for port in [
+            "5900.5",
+            "\"5900.5\"",
+            "5899",
+            "6000",
+            "0",
+            "-1",
+            "\"x\"",
+            "null",
+        ] {
             let body = PROXY.replace(r#""port":5900"#, &format!(r#""port":{port}"#));
             assert!(
                 matches!(

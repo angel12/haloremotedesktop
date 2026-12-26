@@ -38,23 +38,8 @@ final class SessionFlowTests: XCTestCase {
         let trust = app.buttons["trustConnect"]
         XCTAssertTrue(trust.waitForExistence(timeout: 10), app.debugDescription)
         trust.tap()
-        let user = app.textFields["promptUser"]
-        XCTAssertTrue(user.waitForExistence(timeout: 10))
-        user.tap(); user.typeText("halo")
-        let secret = app.secureTextFields["promptSecret"]
-        secret.tap(); secret.typeText("halo-test")
-        if save {
-            // Tap the switch itself: a tap on the row's centre can land on the label.
-            let toggle = app.switches["promptSave"]
-            toggle.switches.firstMatch.tap()
-            XCTAssertEqual(toggle.value as? String, "1", "Save should be on")
-        }
-        app.buttons["promptConnect"].tap()
-        let tab = app.descendants(matching: .any)["tab-\(name)"]
-        XCTAssertTrue(tab.waitForExistence(timeout: 10))
-        let connected = NSPredicate(format: "value == 'connected'")
-        expectation(for: connected, evaluatedWith: tab)
-        waitForExpectations(timeout: 15)
+        answerSignInPrompt(save: save, in: app)
+        waitUntilConnected(name, in: app)
     }
 
     /// Leaving a focused connection field must not strand an animation transaction.

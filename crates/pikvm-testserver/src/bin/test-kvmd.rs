@@ -16,7 +16,6 @@
 //! Once it is listening it prints one line:
 //! `test-kvmd listening on 127.0.0.1:<port>, log on <port+1>, signal on <port+2>, certificate sha256 <AB:CD:…>`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use halo_pikvm_testserver::{Script, TestKvmd};
@@ -67,12 +66,11 @@ async fn main() {
         .expect("bind the signal port");
     let switching = server.clone();
     tokio::spawn(async move {
-        let online = AtomicBool::new(true);
+        let mut online = true;
         while let Ok((mut stream, _)) = signals.accept().await {
-            // `fetch_xor` returns the old state; the new one is its opposite.
-            let now = !online.fetch_xor(true, Ordering::SeqCst);
-            switching.set_signal(now);
-            let answer: &[u8] = if now { b"online\n" } else { b"offline\n" };
+            online = !online;
+            switching.set_signal(online);
+            let answer: &[u8] = if online { b"online\n" } else { b"offline\n" };
             let _ = stream.write_all(answer).await;
             let _ = stream.shutdown().await;
         }

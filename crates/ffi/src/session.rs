@@ -171,7 +171,7 @@ impl From<hs::RemoteWindow> for RemoteWindow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SessionEvent {
     State {
         state: SessionState,
@@ -282,6 +282,36 @@ pub enum SessionEvent {
         windows: Vec<RemoteWindow>,
         active: Option<u32>,
     },
+}
+
+/// Desktop event tracing uses Debug. Keep all session content out of diagnostics,
+/// including server messages, window titles, terminal output and clipboard data.
+impl fmt::Debug for SessionEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::State { .. } => f.write_str("State"),
+            Self::Output { bytes } => write!(f, "Output ({} bytes)", bytes.len()),
+            Self::Reconnected { .. } => f.write_str("Reconnected"),
+            Self::TrustPrompt { .. } => f.write_str("TrustPrompt"),
+            Self::CredentialPrompt { .. } => f.write_str("CredentialPrompt"),
+            Self::KbdInteractivePrompt { .. } => f.write_str("KbdInteractivePrompt"),
+            Self::Closed { .. } => f.write_str("Closed"),
+            Self::Notice { .. } => f.write_str("Notice"),
+            Self::CertificatePrompt { .. } => f.write_str("CertificatePrompt"),
+            Self::InsecurePrompt { .. } => f.write_str("InsecurePrompt"),
+            Self::StartGuestPrompt { .. } => f.write_str("StartGuestPrompt"),
+            Self::GuestStatus { .. } => f.write_str("GuestStatus"),
+            Self::DesktopResized { .. } => f.write_str("DesktopResized"),
+            Self::Cursor { .. } => f.write_str("Cursor"),
+            Self::ClipboardEcho => f.write_str("ClipboardEcho"),
+            Self::ClipboardFiles { .. } => f.write_str("ClipboardFiles"),
+            Self::RichClipboard { parts } => write!(f, "RichClipboard (parts={})", parts.len()),
+            Self::Clipboard { text } => write!(f, "Clipboard ({} bytes)", text.len()),
+            Self::Bell => f.write_str("Bell"),
+            Self::VideoSignal { .. } => f.write_str("VideoSignal"),
+            Self::RemoteWindows { .. } => f.write_str("RemoteWindows"),
+        }
+    }
 }
 
 /// The user's answer to a credential prompt. For a key passphrase, `username` is ignored.
@@ -625,6 +655,20 @@ pub(crate) fn own_credential(origin: Origin, cred: CredRef) -> Option<Uuid> {
     }
 }
 
+/// Endpoint-only password saves leave the host and folder bindings intact.
+pub(crate) fn endpoint_password_offer(
+    eff: &EffectiveConnection,
+    credentials: &Creds<'_>,
+) -> SaveOffer {
+    let own = own_credential(eff.credential.origin, eff.credential.value)
+        .filter(|_| eff.credential.origin == Origin::Own)
+        .and_then(|id| credentials.get(&id));
+    SaveOffer {
+        can_save: true,
+        replaces: is_password(own),
+    }
+}
+
 pub(crate) fn is_password(c: Option<&Credential>) -> bool {
     matches!(
         c.map(|c| &c.secret),
@@ -939,6 +983,31 @@ impl HaloCore {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn event_debug_only_reports_names_and_lengths() {
+        use super::{ClipboardPart, SessionEvent};
+
+        let output = SessionEvent::Output {
+            bytes: b"secret".to_vec(),
+        };
+        let clipboard = SessionEvent::Clipboard {
+            text: "private".into(),
+        };
+        let rich = SessionEvent::RichClipboard {
+            parts: vec![ClipboardPart::File {
+                name: "private.txt".into(),
+                data: b"secret".to_vec(),
+            }],
+        };
+        let notice = SessionEvent::Notice {
+            message: "private.local".into(),
+        };
+        assert_eq!(format!("{output:?}"), "Output (6 bytes)");
+        assert_eq!(format!("{clipboard:?}"), "Clipboard (7 bytes)");
+        assert_eq!(format!("{rich:?}"), "RichClipboard (parts=1)");
+        assert_eq!(format!("{notice:?}"), "Notice");
+    }
+
+    #[test]
     fn a_notice_converts_with_its_message() {
         let e: super::SessionEvent = super::hs::SessionEvent::Notice {
             message: "hi.".into(),
@@ -1071,6 +1140,75 @@ mod tests {
     fn host_credential(core: &HaloCore, host: Uuid) -> CredRef {
         core.read(|tree, _| Ok(tree.get(host).unwrap().as_host().unwrap().credential))
             .unwrap()
+    }
+
+    #[test]
+    fn endpoint_password_offers_match_the_saved_binding() {
+        use hs::{PiKvmEnvironment, RdpEnvironment};
+
+        for (protocol, port) in [(Protocol::PiKvm, 443), (Protocol::Rdp, 3389)] {
+            let (_d, core) = unlocked_test_core();
+            let original = password_credential("host", "admin", "original");
+            let id = original.id;
+            let Fixture { host, endpoint } = add_host(
+                &core,
+                port,
+                protocol,
+                CredRef::Saved(id),
+                None,
+                vec![original],
+            );
+            let weak = Arc::downgrade(&core);
+            let password = Zeroizing::new("updated".to_owned());
+            match protocol {
+                Protocol::PiKvm => {
+                    let env = crate::pikvm::PiKvmEnv {
+                        core: weak,
+                        host,
+                        endpoint,
+                    };
+                    let offer = env.resolve().unwrap().save;
+                    assert!(offer.can_save && !offer.replaces);
+                    env.save_typed(&hs::PiKvmCredential {
+                        username: "admin".into(),
+                        password,
+                    })
+                    .unwrap();
+                    assert!(env.resolve().unwrap().save.replaces);
+                }
+                Protocol::Rdp => {
+                    let env = crate::rdp::RdpEnv {
+                        core: weak,
+                        host,
+                        endpoint,
+                        phone: false,
+                    };
+                    let offer = env.resolve().unwrap().save;
+                    assert!(offer.can_save && !offer.replaces);
+                    env.save_typed(&hs::RdpCredential::new("admin", "", password))
+                        .unwrap();
+                    assert!(env.resolve().unwrap().save.replaces);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(host_credential(&core, host), CredRef::Saved(id));
+            core.read(|tree, creds| {
+                let binding = tree.resolve(host, endpoint).unwrap().credential;
+                assert_eq!(binding.origin, Origin::Own);
+                let CredRef::Saved(saved) = binding.value else {
+                    panic!("missing endpoint password")
+                };
+                assert_ne!(saved, id);
+                for (key, expected) in [(id, "original"), (saved, "updated")] {
+                    let CredentialSecret::Password { password } = &creds[&key].secret else {
+                        panic!("expected password")
+                    };
+                    assert_eq!(password.expose(), expected);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 
     #[test]

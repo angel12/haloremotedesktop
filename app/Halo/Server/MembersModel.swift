@@ -259,8 +259,6 @@ final class SearchModel<Item: Sendable> {
     /// How a failure reads (the default is the app-wide wording).
     @ObservationIgnored private let describe: (Error) -> String
     @ObservationIgnored private var task: Task<Void, Never>?
-    /// Calls to the server so far (a test hook).
-    @ObservationIgnored private(set) var searchCount = 0
 
     init(debounce: Duration = .milliseconds(300),
          describe: @escaping (Error) -> String = { presentableMessage($0) },
@@ -292,7 +290,6 @@ final class SearchModel<Item: Sendable> {
     func settled() async { await task?.value }
 
     private func run(_ query: String) async {
-        searchCount += 1
         do {
             let found = try await search(query)
             guard !Task.isCancelled else { return }
@@ -341,8 +338,8 @@ final class CredentialSharingModel {
     /// Members with scope Selected (the ones this screen can share with or take away from).
     private(set) var selectable: [MemberInfo] = []
     /// Their ids ticked now.
-    var shared: Set<String> = []
-    @ObservationIgnored private var original: Set<String> = []
+    private(set) var shared: Set<String> = []
+    private var original: Set<String> = []
     @ObservationIgnored let members: any VaultMembersProtocol
     @ObservationIgnored let credentialId: String
 
@@ -356,7 +353,7 @@ final class CredentialSharingModel {
     var changed: Bool { shared != original }
 
     /// "All-access members", then the Selected members holding it, by name.
-    var summary: String { Self.summary(allAccess: allAccess, sharedWith: selectable.filter { shared.contains($0.userId) }) }
+    var summary: String { Self.summary(allAccess: allAccess, sharedWith: selectable.filter { original.contains($0.userId) }) }
 
     static func summary(allAccess: [MemberInfo], sharedWith: [MemberInfo]) -> String {
         var parts: [String] = []
@@ -384,14 +381,26 @@ final class CredentialSharingModel {
         loaded = true
     }
 
+    func setShared(_ enabled: Bool, for userId: String) {
+        guard !saving else { return }
+        if enabled { shared.insert(userId) } else { shared.remove(userId) }
+    }
+
+    func discardChanges() {
+        guard !saving else { return }
+        shared = original
+        error = nil
+    }
+
     /// Posts one change per member affected. True when it went through.
     func save() async -> Bool {
+        guard !saving, changed else { return false }
         let (members, id, ids) = (members, credentialId, shared.sorted())
         saving = true
         defer { saving = false }
         do {
             try await Task.detached { try members.setCredentialSharing(credentialId: id, userIds: ids) }.value
-            original = shared
+            original = Set(ids)
             error = nil
             return true
         } catch {

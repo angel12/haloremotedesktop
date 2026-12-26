@@ -292,8 +292,9 @@ async fn serve_connection(
             }
         };
         for r in replies {
-            if framed.send(r).await.is_err() {
-                return;
+            tokio::select! {
+                _ = down.wait_for(|d| *d) => return,
+                sent = framed.send(r) => if sent.is_err() { return; },
             }
         }
         if upgrade_now {
@@ -382,8 +383,7 @@ fn refuse_op(msgid: i32, op: &LdapOp, code: LdapResultCode, why: &str) -> LdapMs
             res: r,
             saslcreds: None,
         }),
-        // Extended requests (whoami, password modify, and StartTLS until Task 3)
-        // and anything else.
+        // Fall back to an extended response for other operations.
         _ => LdapOp::ExtendedResponse(LdapExtendedResponse {
             res: r,
             name: None,
@@ -517,6 +517,7 @@ fn search(
     for e in entries
         .iter()
         .filter(|e| in_scope(&e.dn, &req.base, &req.scope))
+        .filter(|e| s.hidden_dn.as_ref().is_none_or(|dn| *dn != norm_dn(&e.dn)))
         .filter(|e| filter::matches(&s, e, &req.filter))
     {
         if limit > 0 && out.len() >= limit {
@@ -566,5 +567,53 @@ fn project(e: &Entry, wanted: &[String], types_only: bool) -> LdapSearchResultEn
     LdapSearchResultEntry {
         dn: e.dn.clone(),
         attributes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn blocked_reply_stops_on_outage_or_server_drop() {
+        for outage in [true, false] {
+            let (client, server) = tokio::io::duplex(1);
+            let (down, rx) = watch::channel(false);
+            let task = tokio::spawn(serve_connection(
+                Box::new(server),
+                Directory::new(Profile::Generic, "dc=test"),
+                rx,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            ));
+            let mut client = Framed::new(client, crate::codec::Codec::default());
+            client
+                .send(reply(
+                    1,
+                    LdapOp::BindRequest(LdapBindRequest {
+                        version: 3,
+                        dn: String::new(),
+                        cred: LdapBindCred::Simple(String::new()),
+                    }),
+                ))
+                .await
+                .unwrap();
+            // Reading one byte proves the reply started. The rest cannot fit.
+            timeout(Duration::from_secs(2), client.get_mut().read_u8())
+                .await
+                .unwrap()
+                .unwrap();
+            if outage {
+                down.send(true).unwrap();
+            } else {
+                drop(down);
+            }
+            timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 }

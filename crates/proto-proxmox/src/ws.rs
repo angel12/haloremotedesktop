@@ -15,12 +15,13 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message};
 use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 use zeroize::Zeroizing;
 
-use crate::api::Api;
+use crate::api::{guest_path, Api};
 use crate::model::{GuestRef, VncProxy};
 use crate::tls::TlsStream;
 use crate::ProxmoxError;
 
-/// Largest WebSocket message or frame accepted, matching `proto-vnc`'s `MAX_BODY`.
+/// Largest WebSocket message or frame accepted. RFB bodies can span messages
+/// and have a separate limit in `proto-vnc`.
 pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
 /// The WebSocket limits for a console connection.
@@ -89,9 +90,6 @@ where
                 return Poll::Ready(Ok(()));
             }
             match Pin::new(&mut this.inner).poll_next(cx) {
-                // A queued pong is sent by tungstenite's own `read`, which flushes
-                // it first and wakes both slots. Flushing here with the reader's
-                // context would take over the writer's waker slot.
                 // A queued pong is sent by tungstenite's own `read`, which flushes
                 // it first and wakes both slots. Flushing here with the reader's
                 // context would take over the writer's waker slot.
@@ -186,19 +184,11 @@ pub async fn connect_console(
         query.append_pair("vncticket", proxy.ticket.as_str());
         query.finish()
     });
-    let host = api.host();
-    let host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
     // The ticket is in the URL, so the URL is never put in an error or a log.
     let uri = Zeroizing::new(format!(
-        "wss://{host}:{}/api2/json/nodes/{}/{}/{}/vncwebsocket?{}",
-        api.port(),
-        form_urlencoded::byte_serialize(guest.node.as_bytes()).collect::<String>(),
-        guest.kind.path_segment(),
-        guest.vmid,
+        "wss://{}/api2/json{}/vncwebsocket?{}",
+        api.host_header(),
+        guest_path(guest),
         query.as_str()
     ));
     let mut request = uri

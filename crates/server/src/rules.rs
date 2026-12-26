@@ -42,7 +42,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use halo_server_api::{AccountSource, RemovedReason};
-use halo_vault_log::{self as vlog, rule_result, LogEntry, LogState, Rule};
+use halo_vault_log::{self as vlog, rule_result, Rule};
 use rusqlite::Connection;
 use uuid::Uuid;
 
@@ -170,32 +170,6 @@ pub async fn admin_delete_rule(
     }
 }
 
-fn replay(conn: &Connection, vault_id: Uuid) -> Result<Option<LogState>, StoreError> {
-    let entries: Vec<LogEntry> = store::load_log(conn, vault_id)?
-        .iter()
-        .map(|bytes| LogEntry::from_bytes(bytes))
-        .collect::<Result<_, _>>()
-        .map_err(|err| {
-            tracing::error!("stored log of {vault_id} doesn't decode: {err}");
-            StoreError::Corrupt("membership log")
-        })?;
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    vlog::replay(vault_id, &entries).map(Some).map_err(|err| {
-        tracing::error!("stored log of {vault_id} doesn't replay: {err}");
-        StoreError::Corrupt("membership log")
-    })
-}
-
-fn api_role(role: vlog::Role) -> halo_server_api::Role {
-    match role {
-        vlog::Role::Viewer => halo_server_api::Role::Viewer,
-        vlog::Role::Editor => halo_server_api::Role::Editor,
-        vlog::Role::Manager => halo_server_api::Role::Manager,
-    }
-}
-
 /// Whether the user may be given a pending grant: a directory user, enabled,
 /// with a key pair.
 fn eligible(conn: &Connection, user: Uuid) -> Result<bool, StoreError> {
@@ -256,7 +230,7 @@ pub fn recompute(
     let Some(_vault) = store::get_vault(conn, vault_id)?.filter(|v| v.deleted_at.is_none()) else {
         return Ok(effect);
     };
-    let Some(state) = replay(conn, vault_id)? else {
+    let Some(state) = store::replay_stored(conn, vault_id)? else {
         return Ok(effect);
     };
     let all_rules = store::vault_rules(conn, vault_id)?;
@@ -364,10 +338,10 @@ pub fn recompute(
                 want_pending(conn)?;
             }
             Some((role, scope)) => {
-                let effective = api_role((*role).min(member.role));
+                let effective = store::role_from_log((*role).min(member.role));
                 if effective != grant.role {
                     store::set_grant_role(conn, vault_id, user, effective)?;
-                    if effective != api_role(member.role) {
+                    if effective != store::role_from_log(member.role) {
                         effect.role_narrowed.push(user);
                     }
                 }
@@ -378,7 +352,6 @@ pub fn recompute(
         }
     }
 
-    pending.sort_by_key(|p| p.user_id);
     let before = store::pending_grants(conn, vault_id)?;
     let same = |a: &PendingGrantRow, b: &PendingGrantRow| {
         (a.user_id, a.role, &a.scope, &a.rule_ids) == (b.user_id, b.role, &b.scope, &b.rule_ids)

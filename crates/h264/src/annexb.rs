@@ -87,6 +87,54 @@ impl ParameterSets {
         changed
     }
 
+    /// Validate every changed SPS before committing any part of the access unit.
+    /// A rejected SPS must still be checked if the sender repeats it.
+    pub(crate) fn update_checked(
+        &mut self,
+        nals: &[&[u8]],
+    ) -> Result<Option<crate::SpsInfo>, crate::DecodeError> {
+        let mut info = None;
+        let mut previous = self.sps();
+        for &nal in nals {
+            if nal_type(nal) == NAL_SPS && previous != Some(nal) {
+                info = Some(crate::parse_sps(nal)?);
+                previous = Some(nal);
+            }
+        }
+        self.update(nals);
+        Ok(info)
+    }
+
+    /// Tracks a nonempty software decoder input. Parameter sets still need
+    /// to reach the backend even when there is no slice to display.
+    #[cfg(not(target_vendor = "apple"))]
+    pub(crate) fn validate_access_unit(
+        &mut self,
+        au: &[u8],
+        seen_idr: &mut bool,
+    ) -> Result<bool, crate::DecodeError> {
+        let nals = nal_units(au);
+        if nals.is_empty() {
+            return Err(crate::DecodeError::Corrupt("no Annex-B start code"));
+        }
+        self.update_checked(&nals)?;
+        let mut has_slice = false;
+        for nal in nals {
+            match nal_type(nal) {
+                NAL_IDR => {
+                    *seen_idr = true;
+                    has_slice = true;
+                }
+                NAL_SLICE if !*seen_idr || self.sps().is_none() => {
+                    return Err(crate::DecodeError::NeedKeyframe);
+                }
+                NAL_SLICE => has_slice = true,
+                _ => {}
+            }
+        }
+        Ok(has_slice)
+    }
+
     /// The latest SPS NAL unit, header byte included.
     pub fn sps(&self) -> Option<&[u8]> {
         self.sps.as_deref()
@@ -150,6 +198,23 @@ mod tests {
         let out = to_length_prefixed(&[&[0x65, 1, 2], &[0x41]]);
         assert_eq!(out, [0, 0, 0, 3, 0x65, 1, 2, 0, 0, 0, 1, 0x41]);
         assert!(to_length_prefixed(&[]).is_empty());
+    }
+
+    #[test]
+    fn rejected_sps_never_commits_even_on_retry() {
+        let mut sets = ParameterSets::new();
+        let stream = include_bytes!("../tests/fixtures/solid-320x240.h264");
+        let nals = nal_units(stream);
+        sets.update_checked(&nals).unwrap();
+        let original = sets.clone();
+        for _ in 0..2 {
+            assert!(matches!(
+                sets.update_checked(&[&[0x68, 9], &[0x67], original.sps().unwrap()]),
+                Err(crate::DecodeError::Corrupt(_))
+            ));
+            assert_eq!(sets.sps(), original.sps());
+            assert_eq!(sets.pps(), original.pps());
+        }
     }
 
     #[test]

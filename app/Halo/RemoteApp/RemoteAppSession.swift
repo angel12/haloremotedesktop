@@ -33,7 +33,6 @@ final class RemoteAppSession {
     private var keys = HeldKeys()
     private(set) var cursor: NSCursor = .arrow
     private var clipboard = ClipboardSync.platform
-    private var closed = false
 
     // MARK: Opening
 
@@ -56,7 +55,7 @@ final class RemoteAppSession {
                                        origin: CGPoint(x: frame.minX, y: frame.maxY))
             app.clipboard.enabled = info.clipboard
             sessions.append(app)
-            remoteAppLog.notice("opening \(info.name, privacy: .public) on \(info.host, privacy: .private)")
+            remoteAppLog.notice("opening RemoteApp")
             app.start()
         } catch {
             alert("Couldn't open the RemoteApp.", presentableMessage(error))
@@ -90,22 +89,18 @@ final class RemoteAppSession {
         self.timer = timer
     }
 
-    /// Disconnects and closes every window.
-    func close() {
-        session.close()
-    }
-
     // MARK: Events
 
     private func apply(_ event: SessionEvent) {
         switch event {
         case .remoteWindows(let list, let active):
             update(list, active: active)
-        case .certificatePrompt(let id, let host, _, let sha256, let subject, let issuer, _, _,
-                                let trustedBySystem, let nameMatches, let kind):
-            session.answerTrust(promptId: id, trust: askTrust(
-                host: host, sha256: sha256, subject: subject, issuer: issuer,
-                trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind))
+        case .certificatePrompt(let id, let host, let port, let sha256, let subject, let issuer, let notBeforeMs,
+                                let notAfterMs, let trustedBySystem, let nameMatches, let kind):
+            let details = CertificateDetails(host: host, port: port, sha256: sha256, subject: subject, issuer: issuer,
+                                             notBeforeMs: notBeforeMs, notAfterMs: notAfterMs,
+                                             trustedBySystem: trustedBySystem, nameMatches: nameMatches, kind: kind)
+            session.answerTrust(promptId: id, trust: Self.askTrust(details) { $0.runModal() })
         case .credentialPrompt(let id, _, let reason, _, _, let message):
             session.answerCredential(promptId: id, answer: askCredential(reason: reason, message: message))
         case .cursor(let width, let height, let hotspotX, let hotspotY, let rgba):
@@ -136,7 +131,7 @@ final class RemoteAppSession {
         case .notice(let message):
             Self.alert(name, message)
         case .state(let state):
-            remoteAppLog.notice("\(self.name, privacy: .public): \(String(describing: state), privacy: .public)")
+            remoteAppLog.notice("RemoteApp: \(String(describing: state), privacy: .public)")
         case .closed(let reason):
             finish(reason)
         case .trustPrompt(let id, _, _, _, _, _), .insecurePrompt(let id, _, _, _),
@@ -150,9 +145,7 @@ final class RemoteAppSession {
     }
 
     private func finish(_ reason: CloseReason) {
-        guard !closed else { return }
-        closed = true
-        remoteAppLog.notice("\(self.name, privacy: .public): closed, \(String(describing: reason), privacy: .public)")
+        remoteAppLog.notice("RemoteApp: closed, \(reason.diagnosticName, privacy: .public)")
         timer?.invalidate()
         timer = nil
         for window in windows.values { window.dismiss() }
@@ -375,22 +368,27 @@ final class RemoteAppSession {
 
     // MARK: Prompts
 
-    private func askTrust(host: String, sha256: String, subject: String, issuer: String,
-                          trustedBySystem: Bool, nameMatches: Bool, kind: CertificateKind) -> Bool {
+    static func askTrust(_ details: CertificateDetails, present: (NSAlert) -> NSApplication.ModalResponse) -> Bool {
+        let wording = details.wording(now: .now)
         let alert = NSAlert()
-        if case .changed(_, _) = kind {
-            alert.alertStyle = .critical
-            alert.messageText = "The certificate for \(host) has changed."
-        } else {
-            alert.messageText = "Trust the certificate for \(host)?"
-        }
-        var lines = ["Subject: \(subject)", "Issuer: \(issuer)", "SHA-256: \(sha256)"]
-        lines.append(trustedBySystem ? "This Mac trusts the issuer." : "This Mac doesn't trust the issuer.")
-        if !nameMatches { lines.append("The name doesn't match \(host).") }
+        alert.messageText = details.isChanged ? wording.headline : "Trust the certificate for \(wording.server)?"
+        var lines = [String]()
+        if let warning = wording.warning { lines.append(warning) }
+        lines += ["Subject: \(details.subject)", "Issuer: \(details.issuer)", "Valid: \(wording.validity)",
+                  "SHA-256: \(details.sha256)", wording.authority]
+        if let name = wording.name { lines.append(name) }
+        if let previous = wording.previous { lines.append("Previous SHA-256: \(previous)") }
+        if let expiry = wording.previousExpiry { lines.append("Previous expiry: \(expiry)") }
         alert.informativeText = lines.joined(separator: "\n")
+        if details.isChanged {
+            alert.alertStyle = .critical
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+            alert.addButton(withTitle: "Trust").keyEquivalent = ""
+            return present(alert) == .alertSecondButtonReturn
+        }
         alert.addButton(withTitle: "Trust")
         alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        return present(alert) == .alertFirstButtonReturn
     }
 
     private func askCredential(reason: PromptReason, message: String?) -> CredentialAnswer? {
@@ -492,9 +490,14 @@ final class RemoteAppWindow: NSWindow, NSWindowDelegate {
 @MainActor
 final class RemoteAppView: NSView {
     private weak var owner: RemoteAppWindow?
+    private var primaryButton: MouseButton?
+    var onButton: ((MouseButton, Bool) -> Void)?
 
     func attach(to owner: RemoteAppWindow) {
         self.owner = owner
+        onButton = { [weak owner] button, down in
+            owner?.session?.send(.button(button: button, down: down))
+        }
         wantsLayer = true
         layer?.contentsGravity = .resize
         layer?.magnificationFilter = .nearest
@@ -527,7 +530,7 @@ final class RemoteAppView: NSView {
 
     private func button(_ event: NSEvent, _ button: MouseButton, down: Bool) {
         move(event)
-        owner?.session?.send(.button(button: button, down: down))
+        onButton?(button, down)
     }
 
     private static func other(_ number: Int) -> MouseButton? {
@@ -546,12 +549,16 @@ final class RemoteAppView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        // ⌃-click is a right click, as on the Mac.
-        button(event, event.modifierFlags.contains(.control) ? .right : .left, down: true)
+        // Control can change during a drag. Release the button we pressed.
+        let pressed: MouseButton = event.modifierFlags.contains(.control) ? .right : .left
+        primaryButton = pressed
+        button(event, pressed, down: true)
     }
 
     override func mouseUp(with event: NSEvent) {
-        button(event, event.modifierFlags.contains(.control) ? .right : .left, down: false)
+        guard let pressed = primaryButton else { return }
+        primaryButton = nil
+        button(event, pressed, down: false)
     }
 
     override func rightMouseDown(with event: NSEvent) { button(event, .right, down: true) }

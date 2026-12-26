@@ -33,9 +33,10 @@ final class RDPClipboardTests: XCTestCase {
         XCTAssertTrue(board.writeRDP([.png(data: Data([0])), .dib(data: Data(bmp.dropFirst(14)))]))
         XCTAssertNotNil(native.data(forType: .png))
 
-        native.clearContents()
-        native.setString("hidden", forType: .string)
-        native.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        SecretPasteboard.copy("hidden", to: native)
+        XCTAssertEqual(native.string(forType: .string), "hidden")
+        XCTAssertNil(board.string)
+        XCTAssertEqual(try board.readRDP(includeFiles: false), [])
         XCTAssertEqual(try board.readRDP(includeFiles: true), [])
     }
     #else
@@ -68,13 +69,16 @@ final class RDPClipboardTests: XCTestCase {
         context.fill(CGRect(x: 0, y: 0, width: 5, height: 3))
         let parts = try RDPClipboard.parts(text: nil, html: nil, rtf: nil, image: context.makeImage())
         XCTAssertEqual(parts.count, 2)
+        var png: Data?
+        var bitmap: Data?
         for part in parts {
-            let raw: Data
             switch part {
-            case .png(let data): raw = data
-            case .dib(let data), .dibV5(let data): raw = try XCTUnwrap(RDPClipboard.bitmap(data))
+            case .png(let data): png = data
+            case .dib(let data), .dibV5(let data): bitmap = try XCTUnwrap(RDPClipboard.bitmap(data))
             default: return XCTFail("Unexpected format")
             }
+        }
+        for raw in [try XCTUnwrap(png, "Missing PNG"), try XCTUnwrap(bitmap, "Missing DIB or DIBV5")] {
             let decoded = try XCTUnwrap(RDPClipboard.image(raw))
             XCTAssertEqual(decoded.width, 5)
             XCTAssertEqual(decoded.height, 3)

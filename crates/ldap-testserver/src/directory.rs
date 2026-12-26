@@ -51,6 +51,7 @@ pub(crate) struct State {
     pub bind_count: u64,
     pub referrals: Vec<(String, String)>,
     pub server_size_limit: usize,
+    pub hidden_dn: Option<String>,
 }
 
 /// One directory entry as a search sees it.
@@ -100,6 +101,7 @@ impl Directory {
                 bind_count: 0,
                 referrals: Vec::new(),
                 server_size_limit: 0,
+                hidden_dn: None,
             })),
         }
     }
@@ -113,11 +115,10 @@ impl Directory {
         let dana = d.add_user("dana", SEED_PASSWORD);
         let eli = d.add_user("eli", SEED_PASSWORD);
         let fay = d.add_user("fay", SEED_PASSWORD);
-        let users = d.add_group("halo-users");
-        let ops = d.add_group("halo-ops");
+        d.add_group("halo-users");
+        d.add_group("halo-ops");
         let inner = d.add_group("ops-inner");
-        let admins = d.add_group("halo-admins");
-        let _ = users;
+        d.add_group("halo-admins");
         for u in [&dana, &eli, &fay] {
             d.add_member("halo-users", &u.dn);
         }
@@ -125,7 +126,6 @@ impl Directory {
         d.add_member("halo-ops", &inner);
         d.add_member("ops-inner", &eli.dn);
         d.add_member("halo-admins", &fay.dn);
-        let _ = (ops, admins);
         d
     }
 
@@ -176,8 +176,7 @@ impl Directory {
             password: password.to_string(),
             disabled: false,
         });
-        let rec = s.users.last().expect("just pushed").clone();
-        dir_user(&s, &rec)
+        dir_user(&s, s.users.last().expect("just pushed"))
     }
 
     /// Changes a user's password.
@@ -278,6 +277,11 @@ impl Directory {
         self.lock()
             .referrals
             .push((base_dn.to_string(), url.to_string()));
+    }
+
+    /// Hides one entry from search results while keeping it a valid search base.
+    pub fn hide_entry(&self, dn: &str) {
+        self.lock().hidden_dn = Some(norm_dn(dn));
     }
 
     /// A server-side size limit applied to every search (0 = none), like AD's
@@ -487,12 +491,5 @@ impl State {
             }
         }
         members
-    }
-
-    pub fn is_group(&self, dn: &str) -> bool {
-        let n = norm_dn(dn);
-        self.groups
-            .iter()
-            .any(|r| norm_dn(&group_dn(&self.base, &r.name)) == n)
     }
 }

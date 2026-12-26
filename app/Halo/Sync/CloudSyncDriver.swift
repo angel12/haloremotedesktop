@@ -156,17 +156,15 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         await stopped?.cancelOperations()
     }
 
-    var isRunning: Bool { engine != nil }
-
     /// Tells the engine about every change Rust has queued. Adding a change
     /// the engine already has is harmless.
     /// `includingFailed` is true for new local edits and at start (another chance
     /// for records that failed for good), false after a send (no retry loop).
     func registerPending(includingFailed: Bool = true) {
         if includingFailed { failedPermanently.removeAll() }
-        guard let engine, let changes = try? sync.pendingChangesExcluding(limit: 5000, excluded: Array(failedPermanently)) else { return }
-        let wanted = changes.filter { includingFailed || !failedPermanently.contains($0.id) }
-        guard !wanted.isEmpty else { return }
+        guard let engine,
+              let wanted = try? sync.pendingChangesExcluding(limit: 5000, excluded: Array(failedPermanently)),
+              !wanted.isEmpty else { return }
         engine.state.add(pendingRecordZoneChanges: wanted.map { change in
             let id = CloudRecords.recordID(change.id)
             return change.delete ? .deleteRecord(id) : .saveRecord(id)
@@ -199,9 +197,7 @@ actor CloudSyncDriver: CKSyncEngineDelegate {
         case .accountChange(let change):
             // Rust pauses or resumes right away; the controller re-checks afterwards.
             switch change.changeType {
-            case .signIn(let currentUser):
-                _ = try? sync.accountChanged(account: currentUser.recordName)
-            case .switchAccounts(_, let currentUser):
+            case .signIn(let currentUser), .switchAccounts(_, let currentUser):
                 _ = try? sync.accountChanged(account: currentUser.recordName)
             case .signOut:
                 _ = try? sync.accountChanged(account: nil)

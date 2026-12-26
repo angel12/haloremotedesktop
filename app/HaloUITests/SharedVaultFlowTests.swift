@@ -10,26 +10,6 @@ final class SharedVaultFlowTests: XCTestCase {
     #if os(iOS)
     private static let beaPassphrase = "halo-test-passphrase"
 
-    /// Settings ▸ Members… (a section header's context menu isn't reachable on iPhone).
-    @MainActor
-    private func openMembers(in app: XCUIApplication) {
-        app.buttons["settingsButton"].tap()
-        let members = app.buttons["settingsMembers"]
-        members.scrollIntoView(in: app)
-        XCTAssertTrue(members.waitForExistence(timeout: 10), app.debugDescription)
-        members.tap()
-        XCTAssertTrue(app.element("membersList").waitForExistence(timeout: 30), app.debugDescription)
-    }
-
-    /// Closes the Members sheet and Settings.
-    @MainActor
-    private func closeMembers(in app: XCUIApplication) {
-        app.buttons["membersDone"].tap()
-        let done = app.buttons["settingsDone"]
-        XCTAssertTrue(done.waitForExistence(timeout: 5))
-        done.tap()
-    }
-
     /// A computer at 127.0.0.1 whose SSH connection uses port 2222 (`test-sshd`).
     @MainActor
     private func addSshComputer(_ name: String, in app: XCUIApplication) {
@@ -69,12 +49,7 @@ final class SharedVaultFlowTests: XCTestCase {
         ada.buttons["signInToServer"].tap()
         ada.signInToHaloServer()
         ada.setUpOrUnlockKeyPair()
-        let name = ada.textFields["newServerVaultName"]
-        XCTAssertTrue(name.waitForExistence(timeout: 20), ada.debugDescription)
-        name.tap(); name.typeText(vaultName)
-        ada.buttons["createServerVault"].tap()
-        let adaHeader = ada.element("vaultHeader-\(vaultName)")
-        XCTAssertTrue(adaHeader.waitForExistence(timeout: 20), ada.debugDescription)
+        let adaHeader = ada.createServerVault(vaultName, headerTimeout: 20)
         addSshComputer(computer, in: ada)
         XCTAssertTrue(adaHeader.waitForLabel(containing: "Synced", timeout: 30), adaHeader.label)
 

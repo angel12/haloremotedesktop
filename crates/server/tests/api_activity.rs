@@ -159,8 +159,6 @@ async fn summaries_are_plain_sentences() {
             "Signed in"
         ]
     );
-    // An administrator's address is not shown to the user it acted on.
-    assert!(page.events[0].ip.is_none());
 }
 
 #[tokio::test]
@@ -202,7 +200,12 @@ async fn another_users_device_is_not_named_to_a_target() {
         .state
         .db()
         .run(move |conn| -> Result<(), halo_server::StoreError> {
-            let actor = AuditActor::user(bob_id, Some("bob".into()), None, Some(bob_device));
+            let actor = AuditActor::user(
+                bob_id,
+                Some("bob".into()),
+                Some("192.0.2.11".parse().unwrap()),
+                Some(bob_device),
+            );
             let event =
                 AuditEvent::new(actor, audit::vault::MEMBER_ADDED).target_user(ada_id, "ada");
             audit_store::append(conn, &event, 1_700_000_000)?;

@@ -117,9 +117,6 @@ final class RecoveryModel {
         return shown
     }
 
-    /// Open requests plus Recovery admins waiting for the key.
-    var badgeCount: UInt32 { UInt32(requests.count + holders.count) }
-
     /// The vaults of the approval running now, done of total.
     var progress: VaultStore.RotationProgress? { approvingId == nil ? nil : progressSource() }
 

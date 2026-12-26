@@ -13,10 +13,9 @@ fn clock(c: &Clocks, path: &str) -> Hlc {
 
 /// Merges two copies of one record unit by unit: the newer clock wins.
 ///
-/// Commutative and idempotent, so a device merging with the server's copy in
-/// any order ends where the server does. Equal clocks only happen for
-/// schema-1 data (no clocks); then the larger value wins, so both sides still
-/// agree.
+/// The pairwise merge is commutative and idempotent. Equal clocks use a
+/// deterministic tie-breaker. With three or more copies, a delete and an
+/// edit can give different results depending on the order of merges.
 pub fn merge(rules: &Rules, a: &Payload, b: &Payload) -> Payload {
     let mut c = a.c.clone();
     for (k, v) in &b.c {

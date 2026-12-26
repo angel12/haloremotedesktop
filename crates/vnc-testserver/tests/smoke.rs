@@ -142,6 +142,7 @@ async fn the_first_update_has_the_cursor_the_screen_layout_and_the_pattern() {
         .decode(usize::from(w), usize::from(h), &body)
         .unwrap();
     let expected = pattern(w, h);
+    assert_eq!(pixels.len(), expected.len());
     for (got, want) in pixels.chunks(4).zip(expected.chunks(4)) {
         assert_eq!(got[..3], want[..3]);
     }
@@ -216,4 +217,83 @@ async fn dropped_connections_end_the_stream() {
         .await
         .unwrap();
     assert_eq!(s.read(&mut buf).await.unwrap_or(0), 0);
+}
+
+#[tokio::test]
+async fn client_eof_closes_an_idle_writer() {
+    let server = TestVncServer::start(TestVncConfig::default()).await;
+    let (mut s, _) = greet(&server).await;
+    assert_eq!(sign_in_vnc(&mut s, "halotest").await, 0);
+    init(&mut s).await;
+    s.shutdown().await.unwrap();
+    let mut byte = [0];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), s.read(&mut byte))
+        .await
+        .expect("server kept the writer alive after EOF")
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn incremental_copies_use_only_advertised_encodings() {
+    for encoding in [m::ENC_RAW, m::ENC_ZRLE, m::ENC_COPYRECT] {
+        let server = TestVncServer::start(TestVncConfig {
+            width: 8,
+            height: 4,
+            ..TestVncConfig::default()
+        })
+        .await;
+        let (mut s, _) = greet(&server).await;
+        assert_eq!(sign_in_vnc(&mut s, "halotest").await, 0);
+        let (w, h) = init(&mut s).await;
+        s.write_all(&m::update_request(false, 0, 0, w, h))
+            .await
+            .unwrap();
+        let mut initial = vec![0; 4 + 12 + 8 * 4 * 4];
+        s.read_exact(&mut initial).await.unwrap();
+
+        s.write_all(&m::set_encodings(&[encoding])).await.unwrap();
+        s.write_all(&m::update_request(true, 0, 0, w, h))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), s.read_u8())
+                .await
+                .is_err()
+        );
+        server.copy(0, 0, 4, 2, 2, 1);
+        let mut header = [0; 4];
+        tokio::time::timeout(std::time::Duration::from_secs(2), s.read_exact(&mut header))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.as_slice(), m::update_header(1));
+        if encoding == m::ENC_COPYRECT {
+            assert_eq!(rect(&mut s).await, (4, 2, 2, 1, encoding));
+            assert_eq!(s.read_u32().await.unwrap(), 0);
+            continue;
+        }
+        assert_eq!(rect(&mut s).await, (0, 0, w, h, encoding));
+        let expected = server.frame().2;
+        let pixels = if encoding == m::ENC_ZRLE {
+            let mut body = vec![0; s.read_u32().await.unwrap() as usize];
+            s.read_exact(&mut body).await.unwrap();
+            ZrleDecoder::default()
+                .decode(usize::from(w), usize::from(h), &body)
+                .unwrap()
+        } else {
+            let mut raw = vec![0; expected.len()];
+            s.read_exact(&mut raw).await.unwrap();
+            raw
+        };
+        assert_eq!(pixels.len(), expected.len());
+        for (got, want) in pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+        {
+            assert_eq!(got[..3], want[..3]);
+        }
+    }
 }

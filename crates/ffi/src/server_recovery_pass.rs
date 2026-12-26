@@ -407,7 +407,7 @@ fn recover_request(
         .map(|b| LogEntry::from_bytes(b.as_bytes()))
         .collect::<Result<_, _>>()
         .map_err(|_| HaloError::log_mismatch())?;
-    let state = replay(vault, &entries).map_err(|_| HaloError::log_mismatch())?;
+    let mut state = replay(vault, &entries).map_err(|_| HaloError::log_mismatch())?;
     if state.recovery != Some(current.keys) {
         return Err(HaloError::new(
             ErrorKind::RecoveryKeyChanged,
@@ -520,8 +520,7 @@ fn recover_request(
         ),
     )?;
     // Never posted unless the log itself would take it.
-    let mut after = state.clone();
-    after.apply(&entry).map_err(|_| HaloError::log_mismatch())?;
+    state.apply(&entry).map_err(|_| HaloError::log_mismatch())?;
     Ok(Some(RecoverRequest {
         entry: Blob(entry.to_bytes().to_vec()),
         grant,

@@ -22,8 +22,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 [dev-dependencies]
-# The client side of the tests: hyper over rustls, and Halo's own encoders for one round trip.
-halo-proto-pikvm.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
 
 [[bin]]

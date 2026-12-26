@@ -9,9 +9,8 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BATCH_RECORDS: usize = 200;
 /// Largest `limit` for `GET /vaults/{v}/changes` (larger values are clamped).
 pub const MAX_CHANGES_LIMIT: u32 = 500;
-/// A `/changes` page also stops once its envelopes reach about this many
-/// bytes (it always holds at least one record), so a page of large records
-/// stays well under what clients read.
+/// Envelope byte budget for a `/changes` page. The first visible record may
+/// exceed it. A page that scans only hidden records can be empty.
 pub const MAX_CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// A member's role in a vault.
@@ -147,9 +146,11 @@ pub struct RecordOut {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangesResponse {
     pub records: Vec<RecordOut>,
-    /// Pass as `cursor` next time (the last record's `seq`, or the old cursor).
+    /// The last scanned `seq`, including records hidden from the caller, or
+    /// the requested cursor if nothing was scanned. Pass as `cursor` next time.
     pub next_cursor: u64,
-    /// More records wait past `next_cursor`.
+    /// When true, `next_cursor` must exceed the requested cursor. Continue
+    /// scanning even if this page contains no visible records.
     pub more: bool,
     /// The vault's latest `seq` (0 if it never had a record).
     pub head: u64,

@@ -9,7 +9,7 @@ use halo_proto_vnc::messages::{SEC_ARD, SEC_NONE, SEC_VNC};
 use halo_proto_vnc::{connect, Authed, ConnectParams, Handshake, VncError, VncEvent};
 use zeroize::Zeroizing;
 
-use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
+use crate::driver::{resolved_target, ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 use crate::events::{
     CredentialPromptKind, InputEvent, InsecureKind, MouseButton, NetworkKind, PromptReason,
     RemoteSize, SessionEvent, SessionState, TermSize,
@@ -249,16 +249,7 @@ impl<E: VncEnvironment> Driver for VncDriver<E> {
         &mut self,
         ctx: ConnectCtx<'_>,
     ) -> Result<(VncSessionReader, VncSessionWriter), ConnectError> {
-        let target = match self.env.resolve() {
-            Ok(target) => {
-                self.cached = Some(target.clone());
-                target
-            }
-            Err(e) => match &self.cached {
-                Some(target) => target.clone(),
-                None => return Err(ConnectError::Internal(e.to_string())),
-            },
-        };
+        let target = resolved_target(self.env.resolve(), &mut self.cached)?;
         // Before anything is sent: the session isn't encrypted.
         self.approve(&ctx, &target, InsecureKind::Unencrypted)
             .await?;

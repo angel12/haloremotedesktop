@@ -6,63 +6,30 @@
 use std::time::Duration;
 
 use halo_core_vault::{
-    commit_cak, commit_vault_key, fingerprint, open_escrow_cak, open_escrow_vault_key,
-    RecoverySeed, UserPublicKeys,
+    commit_cak, commit_vault_key, open_escrow_cak, open_escrow_vault_key, RecoverySeed,
 };
-use halo_server::admin;
-use halo_server::audit::AuditActor;
 use halo_server::store::recovery::{get_escrow, replace_key, EscrowRow};
 use halo_vault_log::{replay, PublicKeys};
 use uuid::Uuid;
 
 use crate::server_members_tests::{all, kind, trio, Trio};
-use crate::server_rotation_tests::wait_rotated;
+use crate::server_recovery_admin_tests::{digits, flag, public_of};
+use crate::server_rotation_tests::{log_kinds as kinds, wait_rotated};
 use crate::server_testing::eventually;
 use crate::server_trust_tests::{sql_err, tamper};
 use crate::{ErrorKind, HaloCore, MemberRole, VaultRecovery, VaultRecoveryState};
 
-fn public_of(seed: &RecoverySeed) -> PublicKeys {
-    let p = seed.key_pair().public();
-    PublicKeys {
-        x25519: p.x25519,
-        ed25519: p.ed25519,
-    }
-}
-
-fn digits(keys: &PublicKeys) -> String {
-    fingerprint(&UserPublicKeys {
-        x25519: keys.x25519,
-        ed25519: keys.ed25519,
-    })
-    .display()
-}
-
 /// Ada (the trio's Manager) becomes a Recovery admin and sets up the
 /// server's recovery key; returns its seed.
-fn set_up(t: &Trio) -> RecoverySeed {
-    t.h.admin(admin::change_recovery_admin(
-        &t.h.server.state,
-        &AuditActor::cli(),
-        t.h.user.id,
-        true,
-    ))
-    .unwrap();
+pub(crate) fn set_up(t: &Trio) -> RecoverySeed {
+    flag(&t.h, &t.h.user);
     let code = t.ada.set_up_recovery().unwrap();
     t.ada.confirm_break_glass_code(code.clone()).unwrap();
     RecoverySeed::parse_break_glass_code(&code).unwrap()
 }
 
-fn vault_of(core: &HaloCore) -> Uuid {
+pub(crate) fn vault_of(core: &HaloCore) -> Uuid {
     core.header_vault_id().unwrap()
-}
-
-fn kinds(core: &HaloCore) -> Vec<&'static str> {
-    core.stored_trust()
-        .unwrap()
-        .log
-        .iter()
-        .map(|e| e.body().kind_name())
-        .collect()
 }
 
 fn escrow(t: &Trio, vault: Uuid) -> Option<EscrowRow> {

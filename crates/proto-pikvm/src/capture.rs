@@ -158,10 +158,7 @@ impl Allowlist {
             let mut parts = p.split('.');
             path.iter().all(|k| parts.next() == Some(k.as_str()))
         };
-        self.keeps_value(path)
-            || self.is_flag(path)
-            || Self::is(self.flags, path)
-            || Self::is(self.present, path)
+        self.is_flag(path)
             || self
                 .values
                 .iter()
@@ -541,11 +538,6 @@ mod tests {
         serde_json::from_str(&redact_info(json.as_bytes()).unwrap()).unwrap()
     }
 
-    /// The whole text of `value`, to look for something that must not be there.
-    fn text(value: &Value) -> String {
-        value.to_string()
-    }
-
     #[test]
     fn the_version_and_kernel_survive_and_the_host_name_does_not() {
         let out = redacted(
@@ -561,8 +553,9 @@ mod tests {
         assert_eq!(r["system"]["kernel"]["release"], "5.10.160");
         assert_eq!(r["system"]["kernel"]["machine"], "armv7l");
         assert_eq!(r["system"]["streamer"]["features"]["h264"], true);
-        assert!(!text(&out).contains("glkvm-1234"));
-        assert!(!text(&out).contains("abc"));
+        let all = out.to_string();
+        assert!(!all.contains("glkvm-1234"));
+        assert!(!all.contains("abc"));
         assert_eq!(r["system"]["kernel"]["node"], Value::Null);
     }
 
@@ -577,8 +570,9 @@ mod tests {
         assert_eq!(features["jpeg"], Value::Null);
         assert_eq!(features["owner"], REDACTED);
         assert_eq!(features["port"], REDACTED);
-        assert!(!text(&out).contains("glkvm"));
-        assert!(!text(&out).contains("8443"));
+        let all = out.to_string();
+        assert!(!all.contains("glkvm"));
+        assert!(!all.contains("8443"));
     }
 
     #[test]
@@ -597,7 +591,7 @@ mod tests {
                 "10.99.1.149":{"role":"gateway"},
                 "list":[{"hostname":"x"},"y",7]}}"#,
         );
-        let all = text(&out);
+        let all = out.to_string();
         for leak in [
             "fe80",
             "10.99.1",
@@ -624,14 +618,16 @@ mod tests {
             .unwrap()
             .keys()
             .all(|k| k.starts_with("<redacted")));
-        let users = out["result"]
+        let objects: Vec<_> = out["result"]
             .as_object()
             .unwrap()
             .values()
-            .filter(|v| v.is_object())
-            .count();
-        assert_eq!(users, 2);
-        assert!(all.contains("true"));
+            .filter_map(Value::as_object)
+            .collect();
+        assert_eq!(objects.len(), 2);
+        assert!(objects
+            .iter()
+            .any(|users| users.values().any(|v| matches!(v, Value::Bool(true)))));
     }
 
     #[test]
@@ -680,9 +676,10 @@ mod tests {
         assert_eq!(out["event_type"], "media");
         assert_eq!(out["event"]["video"]["h264"]["profile_level_id"], "42E01F");
         assert!(out["event"]["video"]["jpeg"].is_object());
-        assert!(!text(&out).contains("kvm.home.arpa"));
-        assert!(!text(&out).contains("10.0.0.2"));
-        assert!(!text(&out).contains("80"));
+        let all = out.to_string();
+        assert!(!all.contains("kvm.home.arpa"));
+        assert!(!all.contains("10.0.0.2"));
+        assert!(!all.contains("80"));
         assert_eq!(out["event"]["video"]["h264"].as_object().unwrap().len(), 2);
         assert_eq!(out["event"].as_object().unwrap().len(), 2);
     }
@@ -709,7 +706,7 @@ mod tests {
         assert_eq!(s["encoder"]["type"], "M2M-VIDEO");
         assert_eq!(s["h264"]["gop"], 30);
         assert_eq!(out["event"]["features"]["h264"], true);
-        let all = text(&out);
+        let all = out.to_string();
         for leak in ["abc-123", "203.0.113.9", "clients_stat"] {
             assert!(!all.contains(leak), "{leak} leaked");
         }

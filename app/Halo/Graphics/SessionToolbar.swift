@@ -204,7 +204,7 @@ struct KeyboardButton: View {
 
     var body: some View {
         Button {
-            tab.graphics?.toggleKeyboard()
+            tab.graphics?.view.toggleKeyboard()
         } label: {
             Label("Keyboard", systemImage: tab.hasKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
         }

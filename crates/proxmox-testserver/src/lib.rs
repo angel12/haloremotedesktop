@@ -297,12 +297,23 @@ struct Task {
     exit_status: Option<String>,
 }
 
+const TICKET_TTL: Duration = Duration::from_secs(60);
+
 struct Ticket {
     kind: Kind,
     vmid: u32,
     port: u16,
-    /// Kept alive until the console bridge takes it.
-    vnc: TestVncServer,
+    expires_at: Instant,
+    config: TestVncConfig,
+}
+
+impl Ticket {
+    fn matches(&self, kind: Kind, vmid: u32, port: u16) -> bool {
+        self.expires_at > Instant::now()
+            && self.kind == kind
+            && self.vmid == vmid
+            && self.port == port
+    }
 }
 
 struct State {
@@ -359,7 +370,18 @@ impl TestPveServer {
         });
         let accept_state = state.clone();
         let accept_loop = tokio::spawn(async move {
-            while let Ok((tcp, _)) = listener.accept().await {
+            let mut cleanup = tokio::time::interval(TICKET_TTL);
+            loop {
+                let tcp = tokio::select! {
+                    result = listener.accept() => match result {
+                        Ok((tcp, _)) => tcp,
+                        Err(_) => break,
+                    },
+                    _ = cleanup.tick() => {
+                        accept_state.prune_tickets();
+                        continue;
+                    }
+                };
                 let _ = tcp.set_nodelay(true);
                 lock(&accept_state.log).connections += 1;
                 let conn_state = accept_state.clone();
@@ -481,6 +503,11 @@ impl TestPveServer {
 }
 
 impl State {
+    fn prune_tickets(&self) {
+        let now = Instant::now();
+        lock(&self.tickets).retain(|_, t| t.expires_at > now);
+    }
+
     fn drop_sockets(&self, kind: Kind, vmid: u32) {
         lock(&self.sockets).retain(|(k, id, socket)| {
             let hit = *k == kind && *id == vmid;
@@ -696,7 +723,7 @@ async fn route(
                     if let Some(reply) = scripted_failure(state, Step::VncProxy) {
                         return reply;
                     }
-                    vncproxy(state, node, kind, vmid, params, &caller.id).await
+                    vncproxy(state, node, kind, vmid, params, &caller.id)
                 }
                 ("GET", ["vncwebsocket"]) => {
                     if let Some(reply) = scripted_failure(state, Step::VncWebSocket) {
@@ -975,7 +1002,7 @@ struct Job {
 impl Job {
     fn finish(self) {
         let state = &self.state;
-        let exit = self.script.task_exit_status.clone();
+        let exit = self.script.task_exit_status;
         if exit.is_none() {
             let mut stopped = false;
             let mut gap = false;
@@ -1037,7 +1064,7 @@ fn generate_password() -> String {
         .collect()
 }
 
-async fn vncproxy(
+fn vncproxy(
     state: &Arc<State>,
     node: &str,
     kind: Kind,
@@ -1110,15 +1137,14 @@ async fn vncproxy(
     }
     let omit_password = lock(&state.script).omit_password;
     let password = generate_password();
-    let vnc = TestVncServer::start(TestVncConfig {
+    let config = TestVncConfig {
         security: vec![2],
         vnc_password: password.clone(),
         width: size[0],
         height: size[1],
         name: name.to_owned(),
         ..TestVncConfig::default()
-    })
-    .await;
+    };
     let id = state.next_id();
     let port = 5900 + (id % 100) as u16;
     let ticket = if omit_password {
@@ -1132,7 +1158,8 @@ async fn vncproxy(
             kind,
             vmid,
             port,
-            vnc,
+            expires_at: Instant::now() + TICKET_TTL,
+            config,
         },
     );
     let mut body = json!({
@@ -1217,25 +1244,28 @@ fn websocket(
         .iter()
         .any(|g| g.node == node && g.vmid == vmid && g.kind == kind && g.power != Power::Stopped);
     // A ticket works once, for the guest and port it was issued for.
-    let vnc = {
+    let config = {
         let mut tickets = lock(&state.tickets);
         match tickets.get(ticket) {
-            Some(t) if t.kind == kind && t.vmid == vmid && t.port == port => {
+            Some(t) if t.matches(kind, vmid, port) => {
                 if !running {
                     return failure(500, &format!("{} {vmid} not running", label(kind)));
                 }
-                tickets.remove(ticket).map(|t| t.vnc)
+                tickets.remove(ticket).map(|t| t.config)
             }
             _ => None,
         }
     };
-    let Some(vnc) = vnc else {
+    let Some(config) = config else {
         return json_reply(401, &json!({ "data": null, "message": "invalid ticket" }));
     };
     lock(&state.log).websockets += 1;
     let upgraded = hyper::upgrade::on(req);
     let task = tokio::spawn(async move {
         let Ok(upgraded) = upgraded.await else {
+            return;
+        };
+        let Ok(vnc) = TestVncServer::start_on("127.0.0.1:0", config).await else {
             return;
         };
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
@@ -1278,7 +1308,12 @@ where
                             break;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Close(_))) => {
+                        // Reading Close queues the reply. Flush it before dropping the socket.
+                        let _ = ws.flush().await;
+                        return;
+                    }
+                    Some(Err(_)) | None => break,
                     Some(Ok(_)) => {}
                 }
                 // Pongs for pings are queued by the read; send them.
@@ -1299,4 +1334,45 @@ where
         }
     }
     let _ = ws.close(None).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abandoned_tickets_hold_only_config_and_expire_before_cleanup() {
+        let server = TestPveServer::start(Script::default()).await;
+        let state = &server.state;
+        for _ in 0..2 {
+            let reply = vncproxy(
+                state,
+                "pve1",
+                Kind::Lxc,
+                CT_RUNNING,
+                &[
+                    ("websocket".into(), "1".into()),
+                    ("width".into(), "4096".into()),
+                    ("height".into(), "2160".into()),
+                ],
+                "halo@pve",
+            );
+            assert_eq!(reply.status(), StatusCode::OK);
+        }
+        {
+            let mut tickets = lock(&state.tickets);
+            assert_eq!(tickets.len(), 2);
+            let ticket = tickets.values_mut().next().unwrap();
+            assert_eq!((ticket.config.width, ticket.config.height), (4096, 2160));
+            assert!(ticket.config.picture.is_none());
+            assert!(ticket.matches(Kind::Lxc, CT_RUNNING, ticket.port));
+            ticket.expires_at = Instant::now();
+            assert!(!ticket.matches(Kind::Lxc, CT_RUNNING, ticket.port));
+        }
+        state.prune_tickets();
+        let tickets = lock(&state.tickets);
+        assert_eq!(tickets.len(), 1);
+        let live = tickets.values().next().unwrap();
+        assert!(live.matches(Kind::Lxc, CT_RUNNING, live.port));
+    }
 }

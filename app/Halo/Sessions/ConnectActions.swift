@@ -35,8 +35,7 @@ extension SessionStore {
     }
 
     func canConnectSelection(library: LibraryStore) -> Bool {
-        guard let (_, endpoint) = target(for: library.selection, library: library) else { return false }
-        return Self.canConnect(endpoint)
+        target(for: library.selection, library: library) != nil
     }
 }
 
@@ -49,7 +48,7 @@ struct CompactHostRow: View {
     let row: NodeRow
 
     var body: some View {
-        if let endpoint = SessionStore.defaultEndpoint(of: row), SessionStore.canConnect(endpoint) {
+        if SessionStore.defaultEndpoint(of: row) != nil {
             Button {
                 sessions.open(host: row, library: library)
                 sessions.showingSessions = true

@@ -15,7 +15,6 @@ use uuid::Uuid;
 
 struct Client {
     server_api: String,
-    access: String,
     session: SignInResponse,
 }
 
@@ -24,7 +23,6 @@ impl Client {
         let session = sign_in(server, user).await;
         Client {
             server_api: server.api(""),
-            access: session.access.clone(),
             session,
         }
     }
@@ -36,7 +34,7 @@ impl Client {
     async fn list(&self) -> VaultList {
         client()
             .get(format!("{}/vaults", self.server_api))
-            .bearer_auth(&self.access)
+            .bearer_auth(&self.session.access)
             .send()
             .await
             .unwrap()
@@ -48,7 +46,7 @@ impl Client {
     async fn push(&self, vault: Uuid, records: Vec<RecordIn>) -> reqwest::Response {
         client()
             .post(format!("{}/vaults/{vault}/records", self.server_api))
-            .bearer_auth(&self.access)
+            .bearer_auth(&self.session.access)
             .json(&PushRequest { records })
             .send()
             .await
@@ -64,7 +62,7 @@ impl Client {
     async fn changes(&self, vault: Uuid, query: &str) -> reqwest::Response {
         client()
             .get(format!("{}/vaults/{vault}/changes{query}", self.server_api))
-            .bearer_auth(&self.access)
+            .bearer_auth(&self.session.access)
             .send()
             .await
             .unwrap()
@@ -79,7 +77,7 @@ impl Client {
     async fn delete(&self, vault: &str) -> reqwest::Response {
         client()
             .delete(format!("{}/vaults/{vault}", self.server_api))
-            .bearer_auth(&self.access)
+            .bearer_auth(&self.session.access)
             .send()
             .await
             .unwrap()
@@ -107,6 +105,21 @@ async fn two_users(server: &TestServer) -> (Client, Client) {
     )
 }
 
+fn assert_no_records(server: &TestServer, vault: Uuid) {
+    let left: i64 = server
+        .state
+        .db()
+        .run_blocking(move |conn| -> Result<i64, StoreError> {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM records WHERE vault_id = ?1",
+                [vault],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
 #[tokio::test]
 async fn create_lists_my_vault_with_an_owner_grant() {
     let server = TestServer::start().await;
@@ -129,7 +142,7 @@ async fn create_lists_my_vault_with_an_owner_grant() {
     assert!(err.vault.is_none());
     let resp = client()
         .post(server.api("/vaults"))
-        .bearer_auth(&ada.access)
+        .bearer_auth(&ada.session.access)
         .json(&CreateVaultRequest {
             id: Uuid::new_v4(),
             genesis: Blob(Vec::new()),
@@ -331,13 +344,7 @@ async fn other_users_see_nothing_and_only_the_owner_deletes() {
     expect_error(ada.delete("not-a-uuid").await, 404, ErrorCode::NotFound).await;
 
     // Give bob a viewer grant (slice 3 does this through the API).
-    let bob_id = server
-        .state
-        .db()
-        .run_blocking(|conn| halo_server::store::find_user_by_name(conn, "bob"))
-        .unwrap()
-        .unwrap()
-        .id;
+    let bob_id = bob.session.user_id;
     server
         .state
         .db()
@@ -382,18 +389,7 @@ async fn deleting_a_vault_erases_it_and_only_its_owner_can_recreate_it() {
         ErrorCode::NotFound,
     )
     .await;
-    let left: i64 = server
-        .state
-        .db()
-        .run_blocking(move |conn| -> Result<i64, StoreError> {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM records WHERE vault_id = ?1",
-                [vault],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(left, 0);
+    assert_no_records(&server, vault);
 
     // Someone else can't take the id over.
     expect_error(bob.create(vault).await, 409, ErrorCode::VaultIdUnavailable).await;
@@ -500,18 +496,7 @@ async fn a_delete_racing_pushes_leaves_nothing_behind() {
         let status = push.await.unwrap();
         assert!(status == 200 || status == 404, "{status}");
     }
-    let left: i64 = server
-        .state
-        .db()
-        .run_blocking(move |conn| -> Result<i64, StoreError> {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM records WHERE vault_id = ?1",
-                [vault],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(left, 0);
+    assert_no_records(&server, vault);
     expect_error(ada.changes(vault, "").await, 404, ErrorCode::NotFound).await;
 }
 

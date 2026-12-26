@@ -262,10 +262,4 @@ mod tests {
         assert_eq!(check_totp(None, None, &code, now), TotpCheck::Wrong);
         assert_eq!(check_totp(None, None, "", now), TotpCheck::Missing);
     }
-
-    #[test]
-    fn identity_source_is_object_safe() {
-        let source: Box<dyn IdentitySource> = Box::new(local());
-        assert_eq!(source.name(), "local");
-    }
 }

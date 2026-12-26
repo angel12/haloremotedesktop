@@ -8,15 +8,14 @@ use halo_core_model::{
     Protocol, Resolution, Tree,
 };
 use halo_proto_rdp::rdpfile::RemoteAppFile;
-use halo_proto_ssh::Typed;
 use halo_session as hs;
 use halo_session::{EnvError, SaveOffer};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::HaloError;
-use crate::halo_core::{ChangeSet, Creds, HaloCore};
-use crate::session::{env_error, is_password, openable, own_credential, save_typed};
+use crate::halo_core::{Creds, HaloCore};
+use crate::session::{endpoint_password_offer, env_error, openable};
 
 fn rdp_credential(c: &Credential) -> Option<hs::RdpCredential> {
     match &c.secret {
@@ -49,8 +48,6 @@ pub(crate) fn resolve_rdp(
         _ => None,
     }
     .or_else(|| credentials.overlay(host).as_ref().and_then(rdp_credential));
-    let own = own_credential(eff.credential.origin, eff.credential.value)
-        .and_then(|id| credentials.get(&id));
     let resolution = if phone {
         r.phone_resolution.value.or(r.resolution.value)
     } else {
@@ -66,10 +63,7 @@ pub(crate) fn resolve_rdp(
         port: eff.port.value,
         nla: r.nla.value,
         credential,
-        save: SaveOffer {
-            can_save: true,
-            replaces: is_password(own),
-        },
+        save: endpoint_password_offer(&eff, credentials),
         color_depth: match r.color_depth.value {
             ColorDepth::Bpp16 => 16,
             ColorDepth::Bpp24 => 24,
@@ -224,24 +218,12 @@ impl hs::RdpEnvironment for RdpEnv {
     }
 
     fn save_typed(&self, typed: &hs::RdpCredential) -> Result<(), EnvError> {
-        let (host, endpoint) = (self.host, self.endpoint);
-        let typed = Typed::Password {
-            username: vault_username(typed),
-            password: typed.password.clone(),
-        };
-        self.core()?
-            .write(move |repo, tree, credentials, now| {
-                save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
-                Ok((
-                    (),
-                    ChangeSet {
-                        nodes: vec![host.to_string()],
-                        credentials: true,
-                        ..ChangeSet::default()
-                    },
-                ))
-            })
-            .map_err(env_error)
+        self.core()?.save_endpoint_password(
+            self.host,
+            self.endpoint,
+            vault_username(typed),
+            typed.password.clone(),
+        )
     }
 }
 
