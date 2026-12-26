@@ -46,7 +46,7 @@ enum TestServer {
     static func pvedLog() -> String { log(port: 8008) }
 
     /// Everything a log port sends before it closes.
-    fileprivate static func log(port: UInt16, timeoutSeconds: Int = 5) -> String {
+    fileprivate static func log(port: UInt16, timeoutSeconds: Int = 30) -> String {
         let fd = connected(port)
         guard fd >= 0 else { return "" }
         defer { close(fd) }

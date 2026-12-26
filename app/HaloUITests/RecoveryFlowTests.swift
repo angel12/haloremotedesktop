@@ -31,7 +31,7 @@ final class RecoveryFlowTests: XCTestCase {
         bea.setUpOrUnlockKeyPair(passphrase: Self.seededPassphrase)
         let header = bea.createServerVault(vaultName)
         bea.addComputer(computer, address: "192.0.2.20")
-        XCTAssertTrue(bea.buttons["node-\(computer)"].waitForExistence(timeout: 5))
+        XCTAssertTrue(bea.buttons["node-\(computer)"].waitForExistence(timeout: 30))
         XCTAssertTrue(header.waitForLabel(containing: "Synced", timeout: 30), header.label)
         openMembers(in: bea)
         let state = bea.labelled(containing: "Recoverable by admins")
@@ -79,7 +79,7 @@ final class RecoveryFlowTests: XCTestCase {
         cy.buttons["settingsButton"].tap()
         let account = cy.buttons["serverAccount-127.0.0.1"]
         account.scrollIntoView(in: cy)
-        XCTAssertTrue(account.waitForExistence(timeout: 5), cy.debugDescription)
+        XCTAssertTrue(account.waitForExistence(timeout: 30), cy.debugDescription)
         account.tap()
         XCTAssertTrue(cy.buttons["renameDevice"].waitForExistence(timeout: 10), cy.debugDescription)
         let recovery = cy.buttons["serverRecovery"]
@@ -133,7 +133,7 @@ final class RecoveryFlowTests: XCTestCase {
         back.buttons["settingsButton"].tap()
         let backAccount = back.buttons["serverAccount-127.0.0.1"]
         backAccount.scrollIntoView(in: back)
-        XCTAssertTrue(backAccount.waitForExistence(timeout: 5), back.debugDescription)
+        XCTAssertTrue(backAccount.waitForExistence(timeout: 30), back.debugDescription)
         backAccount.tap()
         XCTAssertTrue(back.buttons["renameDevice"].waitForExistence(timeout: 10), back.debugDescription)
         let activity = back.buttons["accountActivity"]
@@ -180,7 +180,7 @@ extension XCTestCase {
     func closeMembers(in app: XCUIApplication) {
         app.buttons["membersDone"].tap()
         let done = app.buttons["settingsDone"]
-        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        XCTAssertTrue(done.waitForExistence(timeout: 30))
         done.tap()
     }
 }

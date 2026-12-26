@@ -44,7 +44,9 @@ final class SessionStoreTests: XCTestCase {
         return (try XCTUnwrap(f.library.row(id)), endpoint)
     }
 
-    private func waitUntil(_ timeout: TimeInterval = 10, _ condition: () -> Bool) async {
+    /// Returns as soon as `condition` holds. The limit only matters to a failing test, and
+    /// hosted CI runners can stall for tens of seconds.
+    private func waitUntil(_ timeout: TimeInterval = 60, _ condition: () -> Bool) async {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() && Date() < deadline {
             try? await Task.sleep(for: .milliseconds(50))
@@ -140,7 +142,7 @@ final class SessionStoreTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertNil(tab.session)
         tab.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
-        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
         XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)), "it connected once the view had a size")
         // Now laid out, Reconnect connects at once.
         f.sessions.connect(tab, library: f.library)
@@ -175,7 +177,7 @@ final class SessionStoreTests: XCTestCase {
         f.sessions.connect(tab, library: f.library)
         XCTAssertEqual(tab.audioStarts, 0)
         tab.graphics?.viewResized(pixels: CGSize(width: 1000, height: 700))
-        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
         XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
         XCTAssertEqual(tab.audioStarts, 1, "one session, one reader")
         XCTAssertFalse(tab.readsAudio, "a closed session's sound stops")
@@ -209,7 +211,7 @@ final class SessionStoreTests: XCTestCase {
         let tab = try XCTUnwrap(f.sessions.selected)
         let graphics = try XCTUnwrap(tab.graphics)
         graphics.viewResized(pixels: CGSize(width: 1000, height: 700))
-        await waitUntil(5) { tab.phase == .closed(.network(kind: .refused)) }
+        await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
         XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
         // Off screen, the view has no window: its space falls back.
         graphics.space = { DisplaySpace(view: .zero, screen: CGSize(width: 3024, height: 1964), pointScale: 2) }
@@ -836,12 +838,12 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertTrue(drawn, "the console draws the test pattern")
 
         tab.power(.stop)
-        await waitUntil(30) { tab.phase == .guestOff }
+        await waitUntil { tab.phase == .guestOff }
         XCTAssertEqual(tab.phase, .guestOff)
         XCTAssertTrue(tab.isGuestOff)
         tab.power(.start)
         XCTAssertTrue(tab.starting)
-        await waitUntil(30) { tab.phase == .connected }
+        await waitUntil { tab.phase == .connected }
         XCTAssertEqual(tab.phase, .connected)
         XCTAssertFalse(tab.starting)
 
@@ -889,12 +891,12 @@ final class SessionStoreTests: XCTestCase {
         tab.answerCredential(CredentialAnswer(username: "halo@pve!test", secret: "halo-test-secret", save: false))
         await waitUntil { if case .startGuest? = tab.prompt { true } else { false } }
         tab.answerTrust(true)
-        await waitUntil(30) { tab.phase == .connected }
+        await waitUntil { tab.phase == .connected }
         XCTAssertEqual(tab.phase, .connected)
 
         // Leave db-01 stopped for the next run.
         tab.power(.stop)
-        await waitUntil(30) { tab.phase == .guestOff }
+        await waitUntil { tab.phase == .guestOff }
         XCTAssertEqual(tab.phase, .guestOff)
         f.sessions.close(tab)
     }

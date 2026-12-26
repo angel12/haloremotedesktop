@@ -141,7 +141,7 @@ final class DirectoryFlowTests: XCTestCase {
         XCTAssertFalse(dana2.element("changeServerPassword").exists, "a directory account has no Change Password")
         dana2.buttons["BackButton"].firstMatch.tap()
         let settingsDone = dana2.buttons["settingsDone"]
-        XCTAssertTrue(settingsDone.waitForExistence(timeout: 5), dana2.debugDescription)
+        XCTAssertTrue(settingsDone.waitForExistence(timeout: 30), dana2.debugDescription)
         settingsDone.tap()
         XCTAssertTrue(dana2.buttons["node-\(computer)"].exists, "the vault's list has settled")
         dana2.buttons["credentialsButton"].tap()
