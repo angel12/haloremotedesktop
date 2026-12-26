@@ -9,8 +9,11 @@ use halo_proto_rdp::capture::{image_hash, replay};
 #[test]
 fn recordings_replay_to_their_golden_hashes() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return; // No recordings yet.
+    let required = std::env::var_os("HALO_RDP_REQUIRE_RECORDINGS").is_some();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("cannot read {}: {e}", dir.display()),
     };
     let mut checked = 0;
     for entry in entries {
@@ -24,6 +27,11 @@ fn recordings_replay_to_their_golden_hashes() {
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(image_hash(&px), want.trim(), "{}", path.display());
         checked += 1;
+    }
+    if required {
+        for name in ["win11-16bpp.hrdpcap", "win11-32bpp.hrdpcap"] {
+            assert!(dir.join(name).is_file(), "missing golden recording {name}");
+        }
     }
     eprintln!("{checked} golden recordings checked");
 }

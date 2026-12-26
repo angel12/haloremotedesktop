@@ -4,10 +4,12 @@ mod common;
 
 use common::browser::Browser;
 use common::{client, expect_error, sign_in};
-use halo_server::store::audit::{self as audit_store, AuditFilter, AuditRow, Verification};
+use halo_server::store::audit::{self as audit_store, AuditFilter, AuditRow};
 use halo_server::store::{self};
-use halo_server::testing::{TestServer, TestUser};
-use halo_server_api::{Blob, DeviceInfo, ErrorCode, KeyPair, RefreshResponse, SignInRequest};
+use halo_server::testing::{wrong_totp, TestServer, TestUser};
+use halo_server_api::{
+    Blob, DeviceInfo, ErrorCode, KeyPair, RefreshResponse, SignInRequest, SignInResponse,
+};
 use serde_json::{json, Value};
 
 async fn audit_events(server: &TestServer) -> Vec<AuditRow> {
@@ -33,26 +35,30 @@ fn details(row: &AuditRow) -> Value {
 async fn assert_clean(server: &TestServer, secrets: &[&str]) {
     let rows = audit_events(server).await;
     for row in &rows {
-        let text = format!("{row:?}");
-        for secret in secrets {
-            assert!(!text.contains(secret), "{secret} leaked into {text}");
+        let fields = [
+            Some(row.actor_kind.as_str()),
+            row.actor_name.as_deref(),
+            row.ip.as_deref(),
+            Some(row.event.as_str()),
+            row.target_kind.as_deref(),
+            row.target_name.as_deref(),
+            Some(row.details.as_str()),
+        ];
+        for text in fields.into_iter().flatten() {
+            for secret in secrets {
+                assert!(
+                    !text.contains(secret),
+                    "secret leaked in audit row {}",
+                    row.seq
+                );
+            }
         }
     }
-    let verdict = server
-        .state
-        .db()
-        .run(|conn| audit_store::verify(conn))
-        .await
-        .unwrap();
-    assert!(
-        matches!(verdict, Verification::Intact { .. }),
-        "{verdict:?}"
-    );
+    common::recovery::assert_chain(server).await;
 }
 
 fn wrong_code(server: &TestServer, user: &TestUser) -> String {
-    let good: u32 = server.totp(user).parse().unwrap();
-    format!("{:06}", (good + 1) % 1_000_000)
+    wrong_totp(user.totp_secret.as_bytes(), server.state.now())
 }
 
 async fn raw_sign_in(
@@ -91,7 +97,10 @@ async fn refresh(server: &TestServer, token: &str) -> reqwest::Response {
 async fn a_good_sign_in_writes_signin_ok() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
-    let session = sign_in(&server, &ada).await;
+    let code = server.totp(&ada);
+    let resp = raw_sign_in(&server, &ada.username, &ada.password, &code).await;
+    assert_eq!(resp.status(), 200);
+    let session: SignInResponse = resp.json().await.unwrap();
     let rows = audit_events(&server).await;
     let ok = named(&rows, "signin.ok");
     assert_eq!(ok.len(), 1);
@@ -104,12 +113,7 @@ async fn a_good_sign_in_writes_signin_ok() {
     assert_eq!(row.target_id, Some(ada.id));
     assert_clean(
         &server,
-        &[
-            "password-1",
-            &session.refresh,
-            &session.access,
-            &server.totp(&ada),
-        ],
+        &["password-1", &session.refresh, &session.access, &code],
     )
     .await;
 }

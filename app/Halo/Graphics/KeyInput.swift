@@ -9,7 +9,6 @@ enum HIDUsage {
     static let q: UInt32 = 0x14
     static let r: UInt32 = 0x15
     static let v: UInt32 = 0x19
-    static let returnKey: UInt32 = 0x28
     static let escape: UInt32 = 0x29
     static let deleteBackward: UInt32 = 0x2a
     static let tab: UInt32 = 0x2b

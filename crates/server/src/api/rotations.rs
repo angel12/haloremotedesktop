@@ -26,7 +26,7 @@ use super::auth::user_actor;
 use super::extract::{ApiJson, Authed, ClientIp};
 use super::members::{
     apply_entry, decode_entry, departed_members, forbidden, fresh_grant, holders_can_act,
-    log_conflict, replay_stored, PendingNotice,
+    log_conflict, PendingNotice,
 };
 use super::recovery::checked_escrow;
 use super::vaults::{check_id_and_type, no_vault, vault_id};
@@ -41,7 +41,7 @@ fn rotation_id(raw: &str) -> Result<Uuid, Failure> {
 }
 
 /// The error for a rotation that doesn't exist (any more): never opened,
-/// committed, abandoned by its owner or by idling for [`store::ROTATION_IDLE_SECS`].
+/// committed, abandoned by a Manager or idle for [`store::ROTATION_IDLE_SECS`].
 fn no_rotation() -> Failure {
     Failure::new(ErrorCode::NotFound, "no such open rotation")
 }
@@ -130,12 +130,12 @@ pub async fn start(
     let id = vault_id(&raw)?;
     let now = state.now();
     let rotation = Uuid::new_v4();
-    let started = state
+    state
         .db()
         .run(move |conn| -> Result<(), Failure> {
             let tx = immediate(conn)?;
             let vault = vault_for_manager(&tx, id, auth.user_id)?;
-            let log = replay_stored(&tx, id)?.ok_or_else(|| {
+            let log = store::replay_stored(&tx, id)?.ok_or_else(|| {
                 Failure::new(
                     ErrorCode::LogMissing,
                     "this vault has no membership log yet; post its genesis first",
@@ -186,12 +186,8 @@ pub async fn start(
             tx.commit().map_err(StoreError::from)?;
             Ok(())
         })
-        .await;
-    // A refused start rolls its transaction back, a lazy abandonment with
-    // it, so only a started rotation has written audit rows; poking the
-    // tailer after a refusal finds nothing new.
+        .await?;
     state.audit_written();
-    started?;
     Ok((
         StatusCode::CREATED,
         Json(api::StartRotationResponse {
@@ -358,7 +354,7 @@ fn check_entry_shape(entries: &[LogEntry], new_key_id: u32) -> Result<(), Failur
     if before.iter().any(|e| {
         matches!(
             e.body(),
-            EntryBody::Add { via_rules, .. } | EntryBody::Change { via_rules, .. }
+            EntryBody::Change { via_rules, .. }
                 if !via_rules.is_empty()
         )
     }) {
@@ -412,7 +408,7 @@ fn commit_rotation(
     now: i64,
 ) -> Result<Committed, Failure> {
     let vault_id = vault.id;
-    let mut state = replay_stored(conn, vault_id)?
+    let mut state = store::replay_stored(conn, vault_id)?
         .ok_or_else(|| Failure::new(ErrorCode::LogMissing, "this vault has no membership log"))?;
     if state.head_seq != rotation.base_seq {
         return Err(log_conflict(StoredHead {
@@ -426,15 +422,13 @@ fn commit_rotation(
         .map(decode_entry)
         .collect::<Result<Vec<_>, _>>()?;
     check_entry_shape(&entries, rotation.new_key_id)?;
-    let mut before = store::vault_members(conn, vault_id)?;
-    let live_before = before.clone();
+    let live_before = store::vault_members(conn, vault_id)?;
     let admin_removed: Vec<Uuid> = store::list_members(conn, vault_id)?
         .into_iter()
         .filter(|m| m.removed_reason == Some(api::RemovedReason::Admin))
         .map(|m| m.user_id)
         .collect();
-    let departed = departed_members(conn, &state)?;
-    before.extend(&departed);
+    let departed = departed_members(&state, &live_before);
     // The keys the log held for each member before the rotation, for
     // whether holders could act on a pending recover that ends.
     let keys_before: Vec<(Uuid, PublicKeys)> = state
@@ -448,12 +442,7 @@ fn commit_rotation(
         }
         apply_entry(conn, &mut state, entry)?;
     }
-    if state.key_id != rotation.new_key_id {
-        return Err(Failure::new(
-            ErrorCode::LogInvalid,
-            "the rotate entry's key_id is not the rotation's",
-        ));
-    }
+    debug_assert_eq!(state.key_id, rotation.new_key_id);
     if let Some(kept) = departed
         .iter()
         .find(|user| state.members.contains_key(user))
@@ -501,8 +490,10 @@ fn commit_rotation(
     if let Some(escrow) = &escrow {
         recovery_store::put_escrow(conn, vault_id, escrow)?;
     }
-    let departed: Vec<Uuid> = before
-        .into_iter()
+    let departed: Vec<Uuid> = live_before
+        .iter()
+        .copied()
+        .chain(departed)
         .filter(|user| !state.members.contains_key(user))
         .collect();
     // Pending recovers that ended, and whether holders could act on one.
@@ -517,9 +508,8 @@ fn commit_rotation(
             let holders = holders_can_act(conn, vault.recovery, *user, keys)?;
             ended_recovers = Some(ended_recovers.unwrap_or(false) || holders);
         }
-        // A Manager removing a member with live access sticks (like `/log`);
-        // removing one the directory or an administrator already cut off
-        // is only the log catching up.
+        // Live and administrator removals stick. For directory departures
+        // the log is only catching up, so rules may offer access again.
         if live_before.contains(user) || admin_removed.contains(user) {
             store::add_exclusion(conn, vault_id, *user, now)?;
         }
@@ -577,27 +567,16 @@ pub async fn commit(
     let done = state
         .db()
         .run(move |conn| -> Result<Committed, Failure> {
-            let mut tx = immediate(conn)?;
+            let tx = immediate(conn)?;
             let vault = vault_for_manager(&tx, id, auth.user_id)?;
             let Some(rotation) = live_rotation(&tx, id, rotation_id, now)? else {
                 tx.commit().map_err(StoreError::from)?;
                 return Err(no_rotation());
             };
-            // The commit runs in a savepoint so a refusal undoes all of it
-            // (a refused commit isn't activity on the rotation); a lazy
-            // abandonment above still sticks.
             let actor = user_actor(&tx, &auth, ip)?;
-            let mut work = tx.savepoint().map_err(StoreError::from)?;
-            let outcome =
-                commit_rotation(&work, &vault, &rotation, auth.user_id, &actor, &req, now);
-            if outcome.is_ok() {
-                work.commit().map_err(StoreError::from)?;
-            } else {
-                work.rollback().map_err(StoreError::from)?;
-                work.commit().map_err(StoreError::from)?;
-            }
+            let outcome = commit_rotation(&tx, &vault, &rotation, auth.user_id, &actor, &req, now)?;
             tx.commit().map_err(StoreError::from)?;
-            outcome
+            Ok(outcome)
         })
         .await;
     state.audit_written();

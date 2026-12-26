@@ -9,24 +9,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use halo_core_vault::{RecoverySeed, UserKeyPair};
-use halo_server::admin;
-use halo_server::audit::AuditActor;
 use halo_server::store::recovery::{get_escrow, put_escrow, replace_key};
 use halo_vault_log::{PublicKeys, SignedKeyReset};
-use uuid::Uuid;
 
 use crate::server_members_tests::{all, kind, trio, Trio};
+use crate::server_recovery_admin_tests::public_of;
+use crate::server_recovery_vault_tests::{set_up, vault_of};
+use crate::server_rotation_tests::log_kinds as kinds;
 use crate::server_testing::{eventually, Device};
 use crate::server_trust_tests::{sql_err, tamper};
-use crate::{ErrorKind, HaloCore, KeyTrust, MemberRole, ServerAccount, VaultRecoveryState};
-
-fn public_of(seed: &RecoverySeed) -> PublicKeys {
-    let p = seed.key_pair().public();
-    PublicKeys {
-        x25519: p.x25519,
-        ed25519: p.ed25519,
-    }
-}
+use crate::{ErrorKind, KeyTrust, MemberRole, ServerAccount, VaultRecoveryState};
 
 fn log_keys(keys: &UserKeyPair) -> PublicKeys {
     let p = keys.public();
@@ -34,33 +26,6 @@ fn log_keys(keys: &UserKeyPair) -> PublicKeys {
         x25519: p.x25519,
         ed25519: p.ed25519,
     }
-}
-
-/// Ada becomes a Recovery admin and sets up the server's recovery key.
-fn set_up(t: &Trio) -> RecoverySeed {
-    t.h.admin(admin::change_recovery_admin(
-        &t.h.server.state,
-        &AuditActor::cli(),
-        t.h.user.id,
-        true,
-    ))
-    .unwrap();
-    let code = t.ada.set_up_recovery().unwrap();
-    t.ada.confirm_break_glass_code(code.clone()).unwrap();
-    RecoverySeed::parse_break_glass_code(&code).unwrap()
-}
-
-fn vault_of(core: &HaloCore) -> Uuid {
-    core.header_vault_id().unwrap()
-}
-
-fn kinds(core: &HaloCore) -> Vec<&'static str> {
-    core.stored_trust()
-        .unwrap()
-        .log
-        .iter()
-        .map(|e| e.body().kind_name())
-        .collect()
 }
 
 /// bob asks for recovery on a new device.

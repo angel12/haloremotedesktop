@@ -1,9 +1,4 @@
 import SwiftUI
-#if os(macOS)
-import AppKit
-#else
-import UIKit
-#endif
 
 /// An SSH key credential's public key: the `authorized_keys` line, its fingerprint,
 /// Copy and Share.
@@ -34,7 +29,7 @@ struct PublicKeySection: View {
                 }
                 HStack {
                     Button(copied ? "Copied" : "Copy", systemImage: "doc.on.doc") {
-                        copy(info.line)
+                        SystemPasteboard.shared.setString(info.line)
                         copied = true
                     }
                     .accessibilityIdentifier("copyPublicKey")
@@ -64,15 +59,6 @@ struct PublicKeySection: View {
                 loadedRequest = started
             }
         }
-    }
-
-    private func copy(_ text: String) {
-        #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #else
-        UIPasteboard.general.string = text
-        #endif
     }
 }
 

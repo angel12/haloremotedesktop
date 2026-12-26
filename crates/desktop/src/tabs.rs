@@ -24,9 +24,8 @@ use crate::terminal::{self, Effect, Terminal, TerminalView};
 use crate::ui::{self, Icon};
 use crate::worker::blocking;
 
-/// `HALO_DEBUG_EVENTS` prints every session event and prompt answer to stderr.
-/// They never carry secrets: passwords travel only in answers, which print
-/// as accept or cancel.
+/// `HALO_DEBUG_EVENTS` prints session event names, lengths and prompt acceptance.
+/// Events can contain secrets, so rely on SessionEvent's redacted Debug output.
 fn debug_events() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HALO_DEBUG_EVENTS").is_some())
@@ -532,7 +531,7 @@ impl Tab {
         if self.closed.is_some() {
             return;
         }
-        let Some(g) = self.graphical().cloned() else {
+        let Session::Graphical(g) = &self.session else {
             return;
         };
         if let (InputEvent::Key { usage, down }, Body::Screen(s)) = (&input, &mut self.body) {
@@ -737,8 +736,7 @@ impl Tab {
                 let mut open = s.open.clone();
                 // The view may have changed since the first session opened.
                 if let Some((view, scale)) = s.view {
-                    let (w, h, percent) = self.settings.first(self.protocol, view, None, scale);
-                    (open.width, open.height, open.scale_percent) = (w, h, percent);
+                    self.settings.reopen(self.protocol, view, scale, &mut open);
                 }
                 open
             }
@@ -1806,6 +1804,11 @@ pub(crate) mod tests {
                 t.state == SessionState::Connected
             })
             .await;
+            // Keep the transport live so the server would record a leak through the closed-tab guard.
+            tab.closed = Some("Session ended.".into());
+            let input = terminal::Action::Input(b"ignored\r".to_vec());
+            let _ = tab.update(TabMessage::Terminal(input), 1.0);
+            tab.closed = None;
             let input = terminal::Action::Input(b"hello halo\r".to_vec());
             let _ = tab.update(TabMessage::Terminal(input), 1.0);
             run_until(&mut tab, "halo-test", |t| screen(t).contains("hello halo")).await;
@@ -1821,10 +1824,7 @@ pub(crate) mod tests {
             panic!("an SSH tab has a terminal");
         };
         assert_eq!(term.size(), (60, 10));
-        // Typing into a closed session goes nowhere.
-        let input = terminal::Action::Input(b"ignored".to_vec());
-        let _ = tab.update(TabMessage::Terminal(input), 1.0);
-        assert!(!screen(&tab).contains("ignored"));
+        assert_eq!(server.log().received, b"hello halo\rexit\r");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1847,33 +1847,17 @@ pub(crate) mod tests {
         };
         let fb = screen.fb.clone();
         tokio::time::timeout(Duration::from_secs(20), async {
-            run_until(&mut tab, "halotest", |t| {
-                t.state == SessionState::Connected && fb.size() == (320, 200)
-            })
-            .await;
+            run_until(&mut tab, "halotest", |t| t.state == SessionState::Connected).await;
         })
         .await
         .expect("the session took too long");
 
-        // The test pattern arrives after the size: wait until not every pixel is the same.
-        let patterned = |fb: &Framebuffer| {
-            fb.read(1, |f| {
-                let first = &f.pixels[..4];
-                (0..f.height as usize).any(|y| {
-                    f.pixels[y * f.stride..y * f.stride + f.width as usize * 4]
-                        .chunks(4)
-                        .any(|p| p != first)
-                })
-            })
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !patterned(&fb) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the screen never showed the test pattern"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        // The pixel worker can resize and paint after the last session event.
+        wait_for(
+            || fb.size() == (320, 200) && patterned(&fb),
+            "the VNC screen never showed the 320x200 test pattern",
+        )
+        .await;
 
         // A click that takes focus, a key, and the release when focus goes.
         let click = InputEvent::Button {
@@ -2183,7 +2167,6 @@ pub(crate) mod tests {
         tab.close();
     }
 
-    /// Not every pixel of the framebuffer is the same.
     /// The labels of a tab's menu entries.
     fn labels(tab: &Tab) -> Vec<String> {
         tab.menu_items(false).into_iter().map(|i| i.label).collect()
@@ -2194,13 +2177,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn menu_entries_lists_display_keys_and_full_screen() {
-        // Mac keys differ from the rest; the order is power, display, keys, full screen.
-        let keys = key_items(false);
-        assert_eq!(keys[0].label, "Ctrl+Alt+Del");
-        assert_eq!(keys.len(), 7 + 12);
+    fn key_menu_lists_platform_shortcuts_then_function_keys() {
+        for (mac, first, count) in [(false, "Ctrl+Alt+Del", 7), (true, "⌘Q", 4)] {
+            let keys = key_items(mac);
+            assert_eq!(keys[0].label, first);
+            assert_eq!(keys.len(), count + 12);
+            assert_eq!(keys[count].label, "F1");
+            assert_eq!(keys[count + 11].label, "F12");
+        }
     }
 
+    /// Not every pixel of the framebuffer is the same.
     fn patterned(fb: &Framebuffer) -> bool {
         fb.read(1, |f| {
             let first = &f.pixels[..4];

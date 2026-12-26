@@ -88,3 +88,61 @@ pub fn server_refresh(account_id: &str) -> String {
 pub fn server_key(account_id: &str) -> String {
     format!("server-key.{account_id}")
 }
+
+/// Refresh tokens keep sync signed in independently of remembered decryption keys.
+pub fn forget_keys(
+    vaults: Vec<String>,
+    accounts: Vec<String>,
+    mut delete: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let items = vaults
+        .iter()
+        .map(|id| account(id))
+        .chain(accounts.iter().map(|id| server_key(id)));
+    let mut errors = Vec::new();
+    for item in items {
+        if let Err(error) = delete(&item) {
+            errors.push(format!("{item}: {error}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_keys_attempts_every_item_and_preserves_refresh_tokens() {
+        let mut attempts = Vec::new();
+        let result = forget_keys(
+            vec!["one".into(), "two".into()],
+            vec!["three".into(), "four".into()],
+            |item| {
+                attempts.push(item.to_owned());
+                match item {
+                    "vault-key.one" => Err("denied".into()),
+                    "server-key.three" => Err("busy".into()),
+                    _ => Ok(()),
+                }
+            },
+        );
+        assert_eq!(
+            attempts,
+            [
+                "vault-key.one",
+                "vault-key.two",
+                "server-key.three",
+                "server-key.four"
+            ]
+        );
+        assert_eq!(
+            result,
+            Err("vault-key.one: denied; server-key.three: busy".into())
+        );
+    }
+}

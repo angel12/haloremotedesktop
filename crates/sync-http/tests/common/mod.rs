@@ -57,7 +57,6 @@ pub struct Inner {
     pub forbidden: Vec<String>,
     /// Every id given to `apply_remote`, in order.
     pub applied: Vec<String>,
-    pub rtype: Option<String>,
     /// Every state given to `save_state`, in order.
     pub saved: Vec<Vec<u8>>,
 }
@@ -114,11 +113,6 @@ impl FakeEngine {
         self.inner.lock().unwrap().held = Some(key_id);
     }
 
-    /// Pushes records as this `rtype` (default `node`).
-    pub fn set_rtype(&self, rtype: &str) {
-        self.inner.lock().unwrap().rtype = Some(rtype.to_owned());
-    }
-
     pub fn applied(&self) -> Vec<String> {
         self.inner.lock().unwrap().applied.clone()
     }
@@ -163,7 +157,7 @@ impl Engine for FakeEngine {
         };
         Ok(Some(Outgoing {
             id: id.to_owned(),
-            rtype: i.rtype.clone().unwrap_or_else(|| "node".into()),
+            rtype: "node".into(),
             schema: 2,
             version: r.version.clone(),
             envelope: r.envelope.clone(),

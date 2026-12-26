@@ -2,7 +2,6 @@
 //! and scope can do, saved sign-ins across devices and members, how connecting
 //! picks a sign-in, and what happens to a change the server refuses.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use halo_core_model::Credential;
@@ -10,7 +9,6 @@ use halo_core_store::{RepoError, VaultKeys, RTYPE_OVERLAY};
 use halo_core_vault::{UserKeyPair, VaultKey};
 use uuid::Uuid;
 
-use crate::halo_core::Creds;
 use crate::server_members_tests::{add_credential, all, kind, selected, trio, Trio};
 use crate::server_testing::{eventually, Device};
 use crate::server_trust::{test_vault, PinStore};
@@ -622,12 +620,6 @@ fn a_viewer_leaves_old_trash_alone_on_unlock() {
     assert!(t.d_bob.listener.forbidden.lock().unwrap().is_empty());
     assert_eq!(bob.access().map(|a| a.can_manage), Some(false));
     assert_eq!(t.ada_core.access().map(|a| a.can_manage), Some(true));
-}
-
-#[test]
-fn a_plain_credential_map_has_no_saved_sign_ins() {
-    let map: BTreeMap<Uuid, Credential> = BTreeMap::new();
-    assert!(Creds::of(&map).overlay(Uuid::new_v4()).is_none());
 }
 
 #[test]

@@ -108,7 +108,6 @@ final class SessionStoreTests: XCTestCase {
         let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
         f.library.setField(target, key: "rdp.dpi_scale", input: .set(value: .choice(id: "150")))
         f.library.setField(target, key: "rdp.clipboard", input: .set(value: .bool(value: false)))
-        XCTAssertTrue(SessionStore.canConnect(endpoint))
         XCTAssertTrue(SessionStore.isGraphical(.rdp))
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
         let tab = try XCTUnwrap(f.sessions.selected)
@@ -127,6 +126,7 @@ final class SessionStoreTests: XCTestCase {
         f.sessions.connect(tab, library: f.library)
         XCTAssertEqual(tab.graphics?.displayScaling, .lowResolution)
         await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
     }
 
     func testARemoteDesktopTabWaitsForItsViewBeforeConnecting() async throws {
@@ -185,6 +185,7 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertTrue(tab.readsAudio)
         XCTAssertEqual(tab.audioStarts, 2)
         await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
         let target = Target.endpoint(host: host.id, endpoint: endpoint.id)
         XCTAssertEqual(GraphicalSettings(model: f.library.inspector(target), protocol: .rdp).playsSound, true)
         f.library.setField(target, key: "rdp.audio", input: .set(value: .choice(id: "off")))
@@ -220,6 +221,7 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual([open.width, open.height, open.scalePercent], [1000, 700, 200],
                        "the laid-out view's size, at the space's scale")
         await waitUntil { tab.phase == .closed(.network(kind: .refused)) }
+        XCTAssertEqual(tab.phase, .closed(.network(kind: .refused)))
     }
 
     /// The `GraphicalOpen` a connecting tab sends, for each resolution and scaling.
@@ -532,6 +534,54 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertNil(f.sessions.pendingClose, "the setting turns the question off")
         XCTAssertTrue(f.sessions.tabs.isEmpty)
         XCTAssertNil(f.sessions.selectedId)
+    }
+
+    func testDuplicateTabsAndPendingSelectionSurvivePartialRestore() async throws {
+        let dir = URL(filePath: TestVault.freshDir())
+        let f = try await fixture(dataDir: dir)
+        let (a, ea) = try computer("a", port: 9, in: f)
+        let (b, eb) = try computer("b", port: 9, in: f)
+        let other = LibraryStore(core: f.core, vaultId: "other")
+        let first = TabsFile.Entry(vaultId: f.library.vaultId, hostId: a.id, endpointId: ea.id)
+        let second = TabsFile.Entry(vaultId: other.vaultId, hostId: b.id, endpointId: eb.id)
+        let file = dir.appending(path: TabsFile.fileName)
+        for selected in 0...2 {
+            let original = TabsFile(tabs: [first, second, first], selected: selected)
+            original.save(to: file)
+            let sessions = SessionStore(dataDir: dir)
+            sessions.restoreIfNeeded(library: other)
+            XCTAssertEqual(sessions.tabs.map(\.hostName), ["b"])
+            XCTAssertEqual(TabsFile.load(from: file), original)
+            sessions.restoreIfNeeded(library: f.library)
+            XCTAssertEqual(sessions.tabs.map(\.hostName), ["a", "b", "a"])
+            XCTAssertEqual(sessions.selectedId, sessions.tabs[selected].id)
+            XCTAssertEqual(TabsFile.load(from: file), original)
+        }
+        let sessions = SessionStore(dataDir: dir)
+        sessions.restoreIfNeeded(library: other)
+        sessions.select(try XCTUnwrap(sessions.selected))
+        sessions.restoreIfNeeded(library: f.library)
+        XCTAssertEqual(sessions.selectedId, sessions.tabs[1].id, "explicit selection overrides the pending one")
+        XCTAssertEqual(TabsFile.load(from: file)?.selected, 1)
+    }
+
+    func testSurvivingTabUsesTheCurrentLibraryAfterUnlock() async throws {
+        let f = try await fixture()
+        let (host, endpoint) = try computer("a", port: 9, in: f)
+        let sessions = try XCTUnwrap(f.store.sessions)
+        sessions.open(host: host, endpoint: endpoint, library: f.library)
+        let tab = try XCTUnwrap(sessions.selected)
+        tab.shutDown()
+        f.store.lock()
+        let input = CredentialInput(name: "a", username: "user", domain: nil, secret: .password(password: "pw"))
+        XCTAssertEqual(tab.saveForMeHandler?(input), "Unlock the vault to save this sign-in.")
+        _ = await f.store.unlockWithPassphrase("pw")
+        let current = try XCTUnwrap(f.store.library)
+        XCTAssertFalse(current === f.library)
+        current.access = VaultAccess(role: .viewer, scope: .none, canEdit: false,
+                                     canCreateCredentials: false, canManage: false)
+        XCTAssertEqual(tab.accessProvider()?.role, .viewer)
+        XCTAssertNotEqual(tab.saveForMeHandler?(input), "Unlock the vault to save this sign-in.")
     }
 
     func testTabsComeBackDisconnectedAndTrashedOnesCanOnlyClose() async throws {

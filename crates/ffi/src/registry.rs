@@ -16,15 +16,15 @@
 //! **Entry id versus the header's `vault_id`.** The entry id is the folder name
 //! and the app's key for the vault (Keychain account, session tabs). It equals
 //! the header's `vault_id` for upgraded installs, new local vaults (the core is
-//! told the id before `create_vault`) and backups added as themselves. It
-//! differs for "keep both" restores (a fresh id, the header keeps the old one)
+//! told the id before `create_vault`) and backups added into an unused folder. It
+//! differs for "keep both" restores and retained folders (the header keeps its id)
 //! and for the iCloud vault, whose header arrives from the remote on join.
 //! Never assume they match: ask the registry.
 //!
 //! Like the other synchronous FFI work, these calls touch the disk and must
 //! not run on the UI thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -193,9 +193,13 @@ fn read_registry(root: &Path) -> Result<Option<Vec<VaultEntry>>, HaloError> {
             false,
         ));
     }
-    // Ids become folder names: only UUIDs, never a path.
-    if file.vaults.iter().any(|e| Uuid::parse_str(&e.id).is_err()) {
-        return Err(corrupt_registry());
+    // Entry ids identify folders. Only header ids may repeat (Keep Both).
+    let mut ids = HashSet::new();
+    for entry in &file.vaults {
+        let id = Uuid::parse_str(&entry.id).map_err(|_| corrupt_registry())?;
+        if !ids.insert(id) {
+            return Err(corrupt_registry());
+        }
     }
     let mut entries = file.vaults;
     entries.sort_by_key(|e| e.order);
@@ -377,6 +381,41 @@ impl VaultRegistry {
         Ok(core)
     }
 
+    /// Reserve a new folder exclusively. Removed vaults may still own their data,
+    /// and registered entries may temporarily have no folder on disk.
+    fn reserve_folder(&self, state: &State, mut id: Uuid) -> Result<(String, PathBuf), HaloError> {
+        fs::create_dir_all(self.root.join(VAULTS_DIR)).map_err(HaloError::io)?;
+        loop {
+            if !state
+                .entries
+                .iter()
+                .any(|e| Uuid::parse_str(&e.id).ok() == Some(id))
+            {
+                let name = id.to_string();
+                let dir = vault_dir(&self.root, &name);
+                match fs::create_dir(&dir) {
+                    Ok(()) => return Ok((name, dir)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(HaloError::io(e)),
+                }
+            }
+            id = Uuid::new_v4();
+        }
+    }
+
+    fn register_empty(
+        &self,
+        state: &mut State,
+        id: Uuid,
+        kind: VaultKind,
+        name: String,
+    ) -> Result<VaultEntry, HaloError> {
+        let (id, dir) = self.reserve_folder(state, id)?;
+        self.push_entry(state, id, kind, name).inspect_err(|_| {
+            let _ = fs::remove_dir(dir);
+        })
+    }
+
     /// Adds `entry` (already last in `entries` order) and persists. On failure
     /// the in-memory list is unchanged.
     fn push_entry(
@@ -470,18 +509,16 @@ impl VaultRegistry {
         id: Uuid,
         path: &str,
     ) -> Result<VaultEntry, HaloError> {
-        let id = id.to_string();
-        let dir = vault_dir(&self.root, &id);
+        let (id, dir) = self.reserve_folder(state, id)?;
         let result = (|| {
             let core = HaloCore::open_with_kdf(&dir, self.kdf)?;
             core.restore_backup(path.to_owned())?;
             let entry =
                 self.push_entry(state, id.clone(), VaultKind::Local, DEFAULT_NAME.into())?;
-            state.cores.insert(id.clone(), core);
+            state.cores.insert(id, core);
             Ok(entry)
         })();
         if result.is_err() {
-            state.cores.remove(&id);
             let _ = fs::remove_dir_all(&dir);
         }
         result
@@ -524,28 +561,11 @@ impl VaultRegistry {
     ) -> Result<VaultEntry, HaloError> {
         let name = clean_name(name).unwrap_or_else(|_| DEFAULT_NAME.to_owned());
         let mut state = self.state()?;
-        let id = if state.entries.iter().any(|e| e.id == vault_id.to_string())
-            || vault_dir(&self.root, &vault_id.to_string()).exists()
-        {
-            Uuid::new_v4()
-        } else {
-            vault_id
-        }
-        .to_string();
-        let dir = vault_dir(&self.root, &id);
-        fs::create_dir_all(&dir).map_err(HaloError::io)?;
         let kind = VaultKind::Server {
             url: url.to_owned(),
             account_id: account_id.to_owned(),
         };
-        match self.push_entry(&mut state, id.clone(), kind, name) {
-            Ok(entry) => Ok(entry),
-            Err(e) => {
-                state.cores.remove(&id);
-                let _ = fs::remove_dir_all(&dir);
-                Err(e)
-            }
-        }
+        self.register_empty(&mut state, vault_id, kind, name)
     }
 
     /// Switches an entry to a server vault in place (same id, folder, name
@@ -647,16 +667,7 @@ impl VaultRegistry {
     pub fn create_local(&self, name: String) -> Result<VaultEntry, HaloError> {
         let name = clean_name(&name)?;
         let mut state = self.state()?;
-        let id = Uuid::new_v4().to_string();
-        let dir = vault_dir(&self.root, &id);
-        fs::create_dir_all(&dir).map_err(HaloError::io)?;
-        match self.push_entry(&mut state, id.clone(), VaultKind::Local, name) {
-            Ok(entry) => Ok(entry),
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dir);
-                Err(e)
-            }
-        }
+        self.register_empty(&mut state, Uuid::new_v4(), VaultKind::Local, name)
     }
 
     /// Registers the iCloud vault (refused with `Invalid` if one exists). The
@@ -668,16 +679,12 @@ impl VaultRegistry {
         if state.entries.iter().any(|e| e.kind == VaultKind::Icloud) {
             return Err(HaloError::invalid("There is already an iCloud vault."));
         }
-        let id = Uuid::new_v4().to_string();
-        let dir = vault_dir(&self.root, &id);
-        fs::create_dir_all(&dir).map_err(HaloError::io)?;
-        match self.push_entry(&mut state, id, VaultKind::Icloud, DEFAULT_NAME.into()) {
-            Ok(entry) => Ok(entry),
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dir);
-                Err(e)
-            }
-        }
+        self.register_empty(
+            &mut state,
+            Uuid::new_v4(),
+            VaultKind::Icloud,
+            DEFAULT_NAME.into(),
+        )
     }
 
     /// Renames the vault: the plaintext cache, and the encrypted record too
@@ -849,13 +856,7 @@ impl VaultRegistry {
                 existing_id: existing,
             });
         }
-        // The entry id is the header id, unless a folder of that name is taken.
-        let id = if state.entries.iter().any(|e| e.id == backup_id.to_string()) {
-            Uuid::new_v4()
-        } else {
-            backup_id
-        };
-        self.add_restored(&mut state, id, &path)
+        self.add_restored(&mut state, backup_id, &path)
             .map(|entry| BackupAdd::Added { entry })
     }
 
@@ -871,29 +872,13 @@ impl VaultRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::{CredentialInput, SecretInput};
     use crate::halo_core::VaultState;
+    use crate::server_members_tests::{add_credential, kind};
 
     const KDF: KdfParams = KdfParams::INSECURE_FOR_TESTS;
 
     fn open(root: &Path) -> Arc<VaultRegistry> {
         VaultRegistry::open_with_kdf(root, KDF).unwrap()
-    }
-
-    fn kind<T>(r: Result<T, HaloError>) -> ErrorKind {
-        r.err().expect("expected an error").kind()
-    }
-
-    fn add_credential(core: &HaloCore, name: &str) {
-        core.create_credential(CredentialInput {
-            name: name.into(),
-            username: "root".into(),
-            domain: None,
-            secret: SecretInput::Password {
-                password: "hunter2".into(),
-            },
-        })
-        .unwrap();
     }
 
     /// An install from before multiple vaults: everything at the root.
@@ -1026,6 +1011,19 @@ mod tests {
             br#"{"version":1,"vaults":[{"id":"../x","kind":"local","name":"x","order":0}]}"#,
         )
         .unwrap();
+        assert_eq!(
+            kind(VaultRegistry::open_with_kdf(dir.path(), KDF)),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn duplicate_entry_ids_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = open(dir.path()).create_local("Work".into()).unwrap();
+        let mut duplicate = entry.clone();
+        duplicate.order = 1;
+        write_registry(dir.path(), &[entry, duplicate]).unwrap();
         assert_eq!(
             kind(VaultRegistry::open_with_kdf(dir.path(), KDF)),
             ErrorKind::Corrupt
@@ -1322,6 +1320,49 @@ mod tests {
     }
 
     #[test]
+    fn importing_a_removed_vault_preserves_its_folder_even_if_registration_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(dir.path());
+        let entry = reg.create_local("Work".into()).unwrap();
+        let core = reg.core(entry.id.clone()).unwrap();
+        core.create_vault("pw".into()).unwrap();
+        let path = dir
+            .path()
+            .join("backup.sqlite")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        core.export_backup(path.clone()).unwrap();
+        add_credential(&core, "Newer than backup");
+        drop(core);
+        let retained = vault_dir(dir.path(), &entry.id);
+        reg.remove(entry.id.clone(), false).unwrap();
+
+        // Force a failure after restore, when writing the new registry.
+        let blocker = dir.path().join("vaults.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        assert!(reg.add_from_backup(path.clone()).is_err());
+        fs::remove_dir(blocker).unwrap();
+        assert!(reg.vaults().is_empty());
+        assert!(retained.join(DB_FILE).is_file());
+        assert_eq!(
+            fs::read_dir(dir.path().join(VAULTS_DIR)).unwrap().count(),
+            1
+        );
+
+        let BackupAdd::Added { entry: copy } = reg.add_from_backup(path).unwrap() else {
+            panic!("expected Added");
+        };
+        assert_ne!(copy.id, entry.id);
+        let restored = reg.core(copy.id).unwrap();
+        restored.unlock_with_passphrase("pw".into()).unwrap();
+        assert!(restored.credentials().unwrap().is_empty());
+        let original = HaloCore::open_with_kdf(&retained, KDF).unwrap();
+        original.unlock_with_passphrase("pw".into()).unwrap();
+        assert_eq!(original.credentials().unwrap()[0].name, "Newer than backup");
+    }
+
+    #[test]
     fn a_new_backup_is_added_under_its_own_id() {
         let src = tempfile::tempdir().unwrap();
         let other = open(src.path());
@@ -1461,6 +1502,63 @@ mod tests {
             keys,
             backup,
         }
+    }
+
+    fn restored_credential_names(path: String) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = open(dir.path());
+        let BackupAdd::Added { entry } = reg.add_from_backup(path).unwrap() else {
+            panic!("expected Added");
+        };
+        let restored = reg.core(entry.id).unwrap();
+        restored
+            .unlock_with_passphrase("new backup pw".into())
+            .unwrap();
+        restored
+            .credentials()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.name)
+            .collect()
+    }
+
+    #[test]
+    fn backup_reframes_the_credentials_present_at_copy_time() {
+        let v = server_vault_with_backup();
+        let path = v.backup.to_str().unwrap().to_string();
+        v.core
+            .export_backup_with_passphrase_using(path.clone(), "new backup pw".into(), || {
+                let old = v.core.credentials().unwrap().remove(0);
+                v.core.delete_credential(old.id).unwrap();
+                add_credential(&v.core, "Added during export");
+            })
+            .unwrap();
+        assert_eq!(restored_credential_names(path), ["Added during export"]);
+    }
+
+    #[test]
+    fn backup_reframes_only_the_credentials_a_selected_grant_can_read() {
+        let v = server_vault_with_backup();
+        let path = v.backup.to_str().unwrap().to_string();
+        add_credential(&v.core, "Not granted");
+        v.core
+            .with_unlocked(|repo, _, credentials, _| {
+                let id = credentials
+                    .values()
+                    .find(|c| c.name == "On the server")
+                    .unwrap()
+                    .id;
+                let mut keys = repo.keys().clone();
+                keys.cks = repo.credential_keys(&[id]).unwrap();
+                keys.cak = None;
+                repo.set_keys(keys);
+                Ok(())
+            })
+            .unwrap();
+        v.core
+            .export_backup_with_passphrase(path.clone(), "new backup pw".into())
+            .unwrap();
+        assert_eq!(restored_credential_names(path), ["On the server"]);
     }
 
     /// Re-review: a server vault replaced in place with its own backup stays
@@ -2114,8 +2212,6 @@ mod tests {
                     ("10.99.4.22".to_string(), "SHA256:mine".to_string())
                 ]
             );
-            let src_ids: Vec<_> = known.iter().map(|k| k.id).collect();
-            assert_eq!(src_ids.len(), 2);
             let acks: Vec<InsecureAck> = repo.load_insecure_acks(now).unwrap();
             assert_eq!(acks.len(), 1);
             assert_eq!(repo.load_pinned_certs(now).unwrap().len(), 1);

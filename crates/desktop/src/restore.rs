@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 const FILE: &str = "session-tabs.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SavedTab {
     #[serde(rename = "vaultId")]
     pub vault: String,

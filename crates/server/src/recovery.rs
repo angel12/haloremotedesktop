@@ -427,16 +427,20 @@ pub struct Reset {
     pub holders: Option<(Vec<Uuid>, u32)>,
     /// Directory rules recomputed (their pending grants go).
     pub rules: crate::rules::SyncRulesEffect,
-    /// The open request the reset denied, if any, with the holders' notice.
-    pub denied: Option<RequestsNotice>,
+    /// Whether the reset denied a still-open request.
+    pub denied: bool,
+    /// Updated count after expiry or denial.
+    pub requests: Option<RequestsNotice>,
 }
 
 impl Reset {
     /// Tells the user a denied request was denied, signs out their streams,
     /// and tells the holders.
     pub fn announce(&self, state: &AppState) {
-        if let Some(notice) = &self.denied {
+        if self.denied {
             state.recovery_request_decided(self.user_id, RequestState::Denied);
+        }
+        if let Some(notice) = &self.requests {
             notice.announce(state);
         }
         state.user_signed_out(self.user_id, SignOutReason::Revoked);
@@ -470,24 +474,17 @@ pub fn reset_keys(
         .target_user(user, name.clone())
         .detail("devices", devices.len());
     store::audit::append(conn, &event, now)?;
-    let denied = match recovery_store::open_request_for(conn, user)? {
-        Some(request) => {
-            recovery_store::close_request(
-                conn,
-                request.id,
-                RequestState::Denied,
-                actor.id,
-                None,
-                now,
-            )?;
-            let event = AuditEvent::new(actor.clone(), audit::recovery::RECOVERY_REQUEST_DENIED)
-                .target_user(user, name.clone())
-                .detail("request_id", request.id.to_string())
-                .detail("reason", "keys_reset");
-            store::audit::append(conn, &event, now)?;
-            Some(RequestsNotice::read(conn)?)
-        }
-        None => None,
+    let expired = sweep_expired(conn, now)?;
+    let denied = if let Some(request) = recovery_store::open_request_for(conn, user)? {
+        recovery_store::close_request(conn, request.id, RequestState::Denied, actor.id, None, now)?;
+        let event = AuditEvent::new(actor.clone(), audit::recovery::RECOVERY_REQUEST_DENIED)
+            .target_user(user, name.clone())
+            .detail("request_id", request.id.to_string())
+            .detail("reason", "keys_reset");
+        store::audit::append(conn, &event, now)?;
+        true
+    } else {
+        false
     };
     let was_confirmed = is_confirmed(conn, user)?;
     let holders = unconfirm_holder(conn, actor, user, &name, was_confirmed, now)?;
@@ -496,5 +493,10 @@ pub fn reset_keys(
         holders,
         rules: recompute_rules(conn, user, now)?,
         denied,
+        requests: if denied || expired > 0 {
+            Some(RequestsNotice::read(conn)?)
+        } else {
+            None
+        },
     }))
 }

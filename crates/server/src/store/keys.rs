@@ -218,7 +218,7 @@ mod tests {
         assert!(insert_key_pair(&conn, user.id, &pair, 5).unwrap());
         let other = StoredKeyPair {
             public_x25519: vec![9; 32],
-            ..pair.clone()
+            ..pair
         };
         assert!(!insert_key_pair(&conn, user.id, &other, 6).unwrap());
         let stored = get_key_pair(&conn, user.id).unwrap().unwrap();

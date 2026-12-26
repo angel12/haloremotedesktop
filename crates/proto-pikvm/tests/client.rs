@@ -22,11 +22,8 @@ async fn signed_in(server: &TestKvmd) -> (Kvm, AuthToken) {
 
 /// An Annex-B SPS NAL unit (type 7) starts a key frame's data.
 fn has_sps(data: &[u8]) -> bool {
-    data.windows(5)
-        .any(|w| w[..4] == [0, 0, 0, 1] && w[4] & 0x1f == 7)
-        || data
-            .windows(4)
-            .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7)
+    data.windows(4)
+        .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7)
 }
 
 #[tokio::test]
@@ -171,11 +168,21 @@ async fn control_input_reaches_the_target_unchanged() {
     tx.send(control::mouse_button(Button::Left, true))
         .await
         .unwrap();
+    tx.send(control::mouse_button(Button::Middle, true))
+        .await
+        .unwrap();
+    tx.send(control::mouse_button(Button::Left, false))
+        .await
+        .unwrap();
     tx.send(control::mouse_move(-100, 20000)).await.unwrap();
     tx.send(control::wheel(-3, 4)).await.unwrap();
     // A pong shows the server has read everything sent before the ping.
     tx.send(control::PING.to_vec()).await.unwrap();
-    while rx.next().await.unwrap() != ControlIn::Pong {}
+    timeout(WAIT, async {
+        while rx.next().await.unwrap() != ControlIn::Pong {}
+    })
+    .await
+    .expect("server did not acknowledge the input");
     assert_eq!(
         server.hid_events(),
         vec![
@@ -190,6 +197,14 @@ async fn control_input_reaches_the_target_unchanged() {
             HidEvent::Button {
                 name: "left".into(),
                 down: true
+            },
+            HidEvent::Button {
+                name: "middle".into(),
+                down: true
+            },
+            HidEvent::Button {
+                name: "left".into(),
+                down: false
             },
             HidEvent::Move { x: -100, y: 20000 },
             HidEvent::Wheel { dx: -3, dy: 4 },
@@ -296,13 +311,20 @@ async fn next_is_cancel_safe() {
     let (_info, _tx, mut rx) = open_media(&kvm, &token).await.unwrap();
     let mut frames = 0;
     let mut cancelled = 0;
-    while frames < 6 {
+    let mut next_tag = None;
+    while frames < 9 {
         match timeout(Duration::from_millis(1), rx.next()).await {
             Err(_) => cancelled += 1,
             Ok(Ok(MediaEvent::Video(frame))) => {
                 // Whole, never a torn or repeated piece.
                 assert_eq!(frame.data.len(), 5 + 200_000);
-                assert!(frame.data[5..].iter().all(|b| *b == frame.data[5]));
+                let tag = frame.data[5];
+                assert!(tag < 8);
+                assert!(frame.data[5..].iter().all(|b| *b == tag));
+                if let Some(expected) = next_tag {
+                    assert_eq!(tag, expected);
+                }
+                next_tag = Some((tag + 1) % 8);
                 frames += 1;
             }
             Ok(other) => panic!("unexpected {other:?}"),

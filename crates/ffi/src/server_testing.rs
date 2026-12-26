@@ -60,14 +60,7 @@ impl Harness {
     }
 
     pub(crate) fn sign_in(&self, device: &Device) -> ServerSignedIn {
-        let signed = device
-            .registry
-            .clone()
-            .sign_in_to_server(self.sign_in_form(&device.name))
-            .unwrap()
-            .signed_in();
-        signed.account.set_listener(Some(device.listener.clone()));
-        signed
+        self.sign_in_as(&self.user, device)
     }
 
     pub(crate) fn admin<F: std::future::Future>(&self, f: F) -> F::Output {

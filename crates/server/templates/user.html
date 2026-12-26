@@ -65,7 +65,7 @@
 <form method="post" action="/admin/users/{{ id }}/remove-recovery-admin" data-confirm="Remove {{ username }} as a Recovery admin? Their copy of the recovery key is deleted from the server.{% if last_holder %} Only the break-glass code will remain.{% endif %}"><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Remove Recovery admin</button></form>
 {% elif fingerprint.is_some() %}
 <form method="post" action="/admin/users/{{ id }}/make-recovery-admin" data-confirm="Make {{ username }} a Recovery admin? A Recovery admin shares the recovery key with them in their Halo app."><input type="hidden" name="csrf" value="{{ nav.csrf }}"><button class="small secondary" type="submit">Make Recovery admin</button></form>
-{% else %}
+{% elif !keys_reset %}
 <p class="muted">A Recovery admin needs a key pair; {{ username }} sets one up when they first sign in to Halo.</p>
 {% endif %}
 </section>

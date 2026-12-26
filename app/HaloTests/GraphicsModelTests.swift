@@ -143,17 +143,18 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(arrow.hotspotX, 0)
     }
 
+    private func inspector(_ fields: [(String, FieldValue)], section: String = "Screen Sharing") -> InspectorModel {
+        InspectorModel(title: "t", sections: [InspectorSection(
+            id: "s", title: section,
+            fields: fields.map { key, value in
+                FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
+                           inheritable: true, overridden: true)
+            })], links: [])
+    }
+
     func testSettingsComeFromTheInspectorModel() {
-        func model(_ fields: [(String, FieldValue)]) -> InspectorModel {
-            InspectorModel(title: "t", sections: [InspectorSection(
-                id: "s", title: "Screen Sharing",
-                fields: fields.map { key, value in
-                    FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
-                               inheritable: true, overridden: true)
-                })], links: [])
-        }
         XCTAssertEqual(GraphicalSettings(model: nil, protocol: .vnc), .standard)
-        let s = GraphicalSettings(model: model([
+        let s = GraphicalSettings(model: inspector([
             ("screen_sharing.scaling", .choice(id: "actual_size")),
             ("screen_sharing.resize_to_window", .bool(value: false)),
             ("screen_sharing.clipboard", .bool(value: false)),
@@ -163,9 +164,9 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertFalse(s.resizeToWindow)
         XCTAssertFalse(s.clipboard)
         XCTAssertFalse(s.viewOnly)
-        XCTAssertTrue(GraphicalSettings(model: model([("vnc.view_only", .bool(value: true))]), protocol: .vnc)
+        XCTAssertTrue(GraphicalSettings(model: inspector([("vnc.view_only", .bool(value: true))]), protocol: .vnc)
             .viewOnly)
-        XCTAssertEqual(GraphicalSettings(model: model([("vnc.scaling", .choice(id: "stretch"))]), protocol: .vnc)
+        XCTAssertEqual(GraphicalSettings(model: inspector([("vnc.scaling", .choice(id: "stretch"))]), protocol: .vnc)
             .scaling, .smartSizing, "unknown ids fall back")
         XCTAssertEqual(GraphicalSettings.scalingKey(for: .vnc), "vnc.scaling")
         XCTAssertEqual(GraphicalSettings.scalingKey(for: .rdp), "rdp.scaling")
@@ -180,12 +181,7 @@ final class GraphicsModelTests: XCTestCase {
             ("rdp.clipboard", .bool(value: false)),
             ("rdp.keyboard_layout", .text(value: "de-CH")),
         ]
-        let model = InspectorModel(title: "t", sections: [InspectorSection(
-            id: "s", title: "Remote Desktop",
-            fields: fields.map { key, value in
-                FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
-                           inheritable: true, overridden: true)
-            })], links: [])
+        let model = inspector(fields, section: "Remote Desktop")
         let s = GraphicalSettings(model: model, protocol: .rdp)
         XCTAssertEqual(s.rdp, RdpDisplay(resolution: .fixed(width: 1280, height: 720), scaling: .lowResolution))
         XCTAssertEqual(s.scaling, .actualSize)
@@ -204,16 +200,10 @@ final class GraphicsModelTests: XCTestCase {
     /// An iPhone uses Resolution on iPhone unless it's Same as Resolution; nothing else does.
     func testAnIPhoneUsesItsOwnResolution() {
         func model(_ phone: FieldValue) -> InspectorModel {
-            let fields: [(String, FieldValue)] = [
+            inspector([
                 ("rdp.resolution", .resolution(mode: "fit_window", width: 0, height: 0)),
                 ("rdp.phone_resolution", phone),
-            ]
-            return InspectorModel(title: "t", sections: [InspectorSection(
-                id: "s", title: "Remote Desktop",
-                fields: fields.map { key, value in
-                    FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
-                               inheritable: true, overridden: true)
-                })], links: [])
+            ], section: "Remote Desktop")
         }
         let hd = model(.resolution(mode: "fixed", width: 1920, height: 1080))
         XCTAssertEqual(GraphicalSettings(model: hd, protocol: .rdp, phone: true).rdp?.resolution,
@@ -232,12 +222,7 @@ final class GraphicsModelTests: XCTestCase {
             ("proxmox.view_only", .bool(value: true)),
             ("proxmox.clipboard", .bool(value: false)),
         ]
-        let model = InspectorModel(title: "t", sections: [InspectorSection(
-            id: "s", title: "Proxmox Console",
-            fields: fields.map { key, value in
-                FieldModel(key: key, label: key, kind: .toggle, value: value, origin: .own,
-                           inheritable: true, overridden: true)
-            })], links: [])
+        let model = inspector(fields, section: "Proxmox Console")
         let s = GraphicalSettings(model: model, protocol: .proxmox)
         XCTAssertEqual(s.scaling, .actualSize)
         XCTAssertFalse(s.resizeToWindow)

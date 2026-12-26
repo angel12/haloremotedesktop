@@ -15,6 +15,8 @@ struct SavedWorkspace: Codable, Identifiable, Equatable {
     var pinnedSha256: String?
     var apps: [SavedApp] = []
     var refreshed: Date?
+    /// Older lists stored files directly under the workspace ID.
+    var filesID: UUID?
 }
 
 struct SavedApp: Codable, Identifiable, Equatable, Hashable {
@@ -24,6 +26,19 @@ struct SavedApp: Codable, Identifiable, Equatable, Hashable {
     /// File names in the workspace's folder.
     var rdpFile: String?
     var iconFile: String?
+}
+
+protocol WorkspaceFeed: Sendable {
+    func loadWorkspace(address: String, username: String, password: String, pinnedSha256: String?) async throws -> WorkspaceLoad
+}
+
+extension HaloCore: WorkspaceFeed {}
+
+@MainActor
+protocol WorkspacePasswordStore {
+    func save(_ password: String, for id: UUID) throws
+    func load(_ id: UUID) -> String?
+    func delete(_ id: UUID)
 }
 
 /// The workspaces on this Mac, kept outside the vault (Application Support
@@ -43,7 +58,11 @@ final class WorkspaceStore {
     @ObservationIgnored private let dir: URL
     @ObservationIgnored private var listURL: URL { dir.appending(path: "workspaces.json") }
 
-    init(dir: URL = LaunchConfig.dataDirectory.appending(path: "workspaces", directoryHint: .isDirectory)) {
+    @ObservationIgnored private let passwords: any WorkspacePasswordStore
+
+    init(dir: URL = LaunchConfig.dataDirectory.appending(path: "workspaces", directoryHint: .isDirectory),
+         passwords: any WorkspacePasswordStore = WorkspacePasswords()) {
+        self.passwords = passwords
         self.dir = dir
         if let data = try? Data(contentsOf: listURL),
            let list = try? JSONDecoder().decode([SavedWorkspace].self, from: data) {
@@ -51,62 +70,56 @@ final class WorkspaceStore {
         }
     }
 
-    private func folder(_ id: UUID) -> URL { dir.appending(path: id.uuidString, directoryHint: .isDirectory) }
+    private func folder(_ workspace: SavedWorkspace) -> URL {
+        dir.appending(path: (workspace.filesID ?? workspace.id).uuidString, directoryHint: .isDirectory)
+    }
 
-    private func save() {
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    private func save(_ list: [SavedWorkspace]) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(workspaces) {
-            try? data.write(to: listURL, options: .atomic)
-        }
+        try encoder.encode(list).write(to: listURL, options: .atomic)
+        workspaces = list
     }
 
     // MARK: Adding, refreshing, removing
 
     /// Loads the feed once before keeping it, so a typo or a wrong password
     /// shows at once. `nil` on success, otherwise what went wrong.
-    func add(address: String, username: String, password: String, core: HaloCore) async -> String? {
-        var workspace = SavedWorkspace(address: address.trimmingCharacters(in: .whitespaces),
+    func add(address: String, username: String, password: String, core: any WorkspaceFeed) async -> String? {
+        let workspace = SavedWorkspace(address: address.trimmingCharacters(in: .whitespaces),
                                        username: username.trimmingCharacters(in: .whitespaces),
                                        name: address)
-        switch await load(&workspace, password: password, core: core) {
-        case .some(let message): return message
-        case .none:
-            WorkspacePasswords.save(password, for: workspace.id)
-            workspaces.append(workspace)
-            save()
-            return nil
-        }
+        return await load(workspace, password: password, adding: true, core: core)
     }
 
-    func refresh(_ id: UUID, core: HaloCore) async {
-        guard var workspace = workspaces.first(where: { $0.id == id }) else { return }
-        guard let password = WorkspacePasswords.load(workspace.id) else {
+    func refresh(_ id: UUID, core: any WorkspaceFeed) async {
+        guard let workspace = workspaces.first(where: { $0.id == id }), !loading.contains(id) else { return }
+        guard let password = passwords.load(id) else {
             errors[id] = "Halo doesn't have the password for this workspace. Remove it and add it again."
             return
         }
         loading.insert(id)
         defer { loading.remove(id) }
-        let message = await load(&workspace, password: password, core: core)
-        errors[id] = message
-        if message == nil, let i = workspaces.firstIndex(where: { $0.id == id }) {
-            workspaces[i] = workspace
-            save()
-        }
+        let message = await load(workspace, password: password, adding: false, core: core)
+        if workspaces.contains(where: { $0.id == id }) { errors[id] = message }
     }
 
     func remove(_ id: UUID) {
-        workspaces.removeAll { $0.id == id }
-        errors[id] = nil
-        WorkspacePasswords.delete(id)
-        try? FileManager.default.removeItem(at: folder(id))
-        save()
+        guard let workspace = workspaces.first(where: { $0.id == id }) else { return }
+        do {
+            try save(workspaces.filter { $0.id != id })
+            errors[id] = nil
+            passwords.delete(id)
+            try? FileManager.default.removeItem(at: folder(workspace))
+        } catch {
+            errors[id] = presentableMessage(error)
+        }
     }
 
     /// Fetches the feed into `workspace` (its apps and their files), asking
     /// about an untrusted certificate. `nil` on success.
-    private func load(_ workspace: inout SavedWorkspace, password: String, core: HaloCore) async -> String? {
+    private func load(_ original: SavedWorkspace, password: String, adding: Bool, core: any WorkspaceFeed) async -> String? {
+        var workspace = original
         do {
             var pinned = workspace.pinnedSha256
             for _ in 0..<2 {
@@ -119,8 +132,7 @@ final class WorkspaceStore {
                 case .loaded(let publisher, let certificateSha256, let apps):
                     if pinned != nil { workspace.pinnedSha256 = certificateSha256 }
                     workspace.name = publisher.isEmpty ? workspace.address : publisher
-                    workspace.apps = try store(apps, in: workspace.id)
-                    workspace.refreshed = .now
+                    try commit(workspace, apps: apps, newPassword: adding ? password : nil)
                     return nil
                 }
             }
@@ -130,11 +142,40 @@ final class WorkspaceStore {
         }
     }
 
-    /// Writes each app's files, replacing the folder's old ones.
-    private func store(_ apps: [WorkspaceApp], in id: UUID) throws -> [SavedApp] {
-        let folder = folder(id)
-        try? FileManager.default.removeItem(at: folder)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    /// Publish the new folder by atomically switching the list to it. Until
+    /// then the previous list and all files it references remain usable.
+    private func commit(_ updated: SavedWorkspace, apps: [WorkspaceApp], newPassword: String?) throws {
+        var list = workspaces
+        let index = list.firstIndex { $0.id == updated.id }
+        // The workspace may have been removed while the feed was loading.
+        guard index != nil || newPassword != nil else { return }
+        var workspace = updated
+        workspace.filesID = UUID()
+        let staging = folder(workspace)
+        let files = FileManager.default
+        try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        try files.createDirectory(at: staging, withIntermediateDirectories: false)
+        var savedPassword = false
+        do {
+            workspace.apps = try store(apps, in: staging)
+            workspace.refreshed = .now
+            if let index {
+                list[index] = workspace
+            } else if let newPassword {
+                try passwords.save(newPassword, for: workspace.id)
+                savedPassword = true
+                list.append(workspace)
+            }
+            try save(list)
+        } catch {
+            if savedPassword { passwords.delete(workspace.id) }
+            try? files.removeItem(at: staging)
+            throw error
+        }
+        if index != nil { try? files.removeItem(at: folder(updated)) }
+    }
+
+    private func store(_ apps: [WorkspaceApp], in folder: URL) throws -> [SavedApp] {
         return try apps.map { app in
             // Feed IDs are hashes; keep only safe characters in file names anyway.
             let base = String(app.id.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "-" })
@@ -156,18 +197,18 @@ final class WorkspaceStore {
 
     func icon(_ app: SavedApp, in workspace: SavedWorkspace) -> NSImage? {
         guard let file = app.iconFile else { return nil }
-        return NSImage(contentsOf: folder(workspace.id).appending(path: file))
+        return NSImage(contentsOf: folder(workspace).appending(path: file))
     }
 
     /// Opens the app as a RemoteApp, signed in as the workspace's user.
     func open(_ app: SavedApp, in workspace: SavedWorkspace, core: HaloCore) {
         guard let file = app.rdpFile,
-              let data = try? Data(contentsOf: folder(workspace.id).appending(path: file)) else {
+              let data = try? Data(contentsOf: folder(workspace).appending(path: file)) else {
             RemoteAppSession.alert("Couldn't open \(app.title).", "Refresh the workspace and try again.")
             return
         }
         RemoteAppSession.open(core: core, rdpFile: data, username: workspace.username,
-                              password: WorkspacePasswords.load(workspace.id))
+                              password: passwords.load(workspace.id))
     }
 
     private static func askTrust(_ cert: WorkspaceCertificate) -> Bool {
@@ -186,10 +227,11 @@ final class WorkspaceStore {
 /// Workspace passwords in the Keychain, on this Mac only. Tries the data
 /// protection Keychain first, then the login keychain (builds without the
 /// Keychain entitlement).
-enum WorkspacePasswords {
-    private static let service = "com.spencermcguire.halord.workspace"
+struct WorkspacePasswords: WorkspacePasswordStore {
+    var addItem: ([String: Any]) -> OSStatus = { SecItemAdd($0 as CFDictionary, nil) }
+    private let service = "com.spencermcguire.halord.workspace"
 
-    private static func query(_ id: UUID, protected: Bool) -> [String: Any] {
+    private func query(_ id: UUID, protected: Bool) -> [String: Any] {
         var q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -199,17 +241,20 @@ enum WorkspacePasswords {
         return q
     }
 
-    static func save(_ password: String, for id: UUID) {
-        delete(id)
+    func save(_ password: String, for id: UUID) throws {
+        var status = errSecNotAvailable
         for protected in [true, false] {
             var q = query(id, protected: protected)
             q[kSecValueData as String] = Data(password.utf8)
             q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            if SecItemAdd(q as CFDictionary, nil) == errSecSuccess { return }
+            status = addItem(q)
+            if status == errSecSuccess { return }
         }
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(status),
+                      userInfo: [NSLocalizedDescriptionKey: "Couldn't save the workspace password in the Keychain."])
     }
 
-    static func load(_ id: UUID) -> String? {
+    func load(_ id: UUID) -> String? {
         for protected in [true, false] {
             var q = query(id, protected: protected)
             q[kSecReturnData as String] = true
@@ -222,7 +267,7 @@ enum WorkspacePasswords {
         return nil
     }
 
-    static func delete(_ id: UUID) {
+    func delete(_ id: UUID) {
         for protected in [true, false] { SecItemDelete(query(id, protected: protected) as CFDictionary) }
     }
 }

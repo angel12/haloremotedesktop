@@ -13,7 +13,7 @@ use halo_vault_log::LogEntry;
 use rusqlite::TransactionBehavior;
 use uuid::Uuid;
 
-use super::auth::{user_actor, MAX_WRAPPED_KEY};
+use super::auth::{check_wrapped, user_actor};
 use super::extract::{ApiJson, Authed, ClientIp};
 use super::members::check_genesis;
 use super::Failure;
@@ -78,7 +78,8 @@ pub async fn list(State(state): State<AppState>, auth: Authed) -> Result<Json<Va
 /// `POST /vaults`: creates the vault with my self-grant (Manager, All), or
 /// re-creates one of my deleted vaults under the same id. 409
 /// `vault_exists` (with my vault in the body) if I already have it live,
-/// 409 `vault_id_unavailable` if the id is someone else's. The genesis must
+/// 409 `vault_id_unavailable` if the id is someone else's or my grant
+/// was removed. The genesis must
 /// be the caller's, for this vault, `key_id` 1 and `cak_key_id` 2, signed,
 /// with the caller's own public keys (409 `key_mismatch` otherwise).
 pub async fn create(
@@ -87,16 +88,8 @@ pub async fn create(
     ClientIp(ip): ClientIp,
     ApiJson(req): ApiJson<CreateVaultRequest>,
 ) -> Result<(StatusCode, Json<VaultSummary>), Failure> {
-    if req.wrapped_vk.is_empty() || req.wrapped_vk.len() > MAX_WRAPPED_KEY {
-        return Err(Failure::bad_request(format!(
-            "wrapped_vk must be 1-{MAX_WRAPPED_KEY} bytes"
-        )));
-    }
-    if req.wrapped_cak.is_empty() || req.wrapped_cak.len() > MAX_WRAPPED_KEY {
-        return Err(Failure::bad_request(format!(
-            "wrapped_cak must be 1-{MAX_WRAPPED_KEY} bytes"
-        )));
-    }
+    check_wrapped(req.wrapped_vk.as_bytes(), "wrapped_vk")?;
+    check_wrapped(req.wrapped_cak.as_bytes(), "wrapped_cak")?;
     let genesis = LogEntry::from_bytes(req.genesis.as_bytes())
         .map_err(|err| Failure::new(ErrorCode::LogInvalid, err.to_string()))?;
     let now = state.now();
@@ -137,7 +130,7 @@ pub async fn create(
             vault: Some(Box::new(mine)),
             ..ApiError::new(ErrorCode::VaultExists, "you already have this vault")
         })),
-        (CreateVault::Unavailable, _) => Err(Failure::new(
+        (CreateVault::Unavailable, _) | (CreateVault::ExistsLive, None) => Err(Failure::new(
             ErrorCode::VaultIdUnavailable,
             "this vault id is taken; use a new one",
         )),

@@ -1,16 +1,26 @@
 //! The OpenH264 decoder against real x264 streams (non-Apple targets only).
 #![cfg(not(target_vendor = "apple"))]
 mod common;
+#[path = "common/software.rs"]
+mod software;
+
+use software::{decode, pictures};
 
 use common::{access_units, fixture};
 use halo_h264::{nal_type, nal_units, DecodeError, H264Decoder, Library, OpenH264Decoder};
 
-fn decode(decoder: &mut OpenH264Decoder, au: &[u8]) -> Result<bool, DecodeError> {
-    decoder.decode(au, &mut |_| {})
-}
-
 fn solid() -> Vec<Vec<u8>> {
     access_units(&fixture("solid-320x240.h264"))
+}
+
+#[test]
+fn repeated_truncated_sps_is_always_rejected() {
+    let mut decoder = OpenH264Decoder::new().unwrap();
+    let truncated = [0, 0, 1, 0x67];
+    let expected = halo_h264::parse_sps(&truncated[3..]).unwrap_err();
+    for _ in 0..2 {
+        assert_eq!(decode(&mut decoder, &truncated), Err(expected.clone()));
+    }
 }
 
 #[test]
@@ -98,26 +108,6 @@ fn cisco() -> Option<Library> {
         }
         cisco => Some(cisco),
     }
-}
-
-/// Every picture of a fixture, as (width, height, BGRA rows without padding).
-fn pictures(decoder: &mut OpenH264Decoder, name: &str) -> Vec<(u32, u32, Vec<u8>)> {
-    let mut out = Vec::new();
-    for au in access_units(&fixture(name)) {
-        decoder
-            .decode(&au, &mut |f| {
-                let row = f.width as usize * 4;
-                let pixels = f
-                    .bgra
-                    .chunks(f.stride)
-                    .flat_map(|r| &r[..row])
-                    .copied()
-                    .collect();
-                out.push((f.width, f.height, pixels));
-            })
-            .unwrap();
-    }
-    out
 }
 
 #[test]

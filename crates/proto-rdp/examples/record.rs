@@ -14,16 +14,7 @@ use halo_proto_rdp::display::DisplayRequest;
 use halo_proto_rdp::{connect, Audio, ConnectParams, RdpCredential};
 use zeroize::Zeroizing;
 
-fn env_file() -> std::collections::HashMap<String, String> {
-    let home = std::env::var("HOME").expect("HOME");
-    let text = std::fs::read_to_string(format!("{home}/.config/halo-spikes/.env")).expect(
-        "~/.config/halo-spikes/.env with HALO_RDP_HOST, HALO_RDP_USER and HALO_RDP_PASSWORD",
-    );
-    text.lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().trim_matches('"').to_owned()))
-        .collect()
-}
+mod common;
 
 #[tokio::main]
 async fn main() {
@@ -36,7 +27,9 @@ async fn main() {
         .and_then(|b| b.parse().ok())
         .expect("bpp: 16 or 32");
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(5);
-    let env = env_file();
+    let env = common::env_file(
+        "~/.config/halo-spikes/.env with HALO_RDP_HOST, HALO_RDP_USER and HALO_RDP_PASSWORD",
+    );
     let get = |k: &str| {
         env.get(k)
             .cloned()

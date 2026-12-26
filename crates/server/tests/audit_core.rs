@@ -169,15 +169,7 @@ async fn the_tailer_prints_ids_hyphenated_and_polls_without_a_wake() {
         })
         .await
         .unwrap();
-    let mut lines = Vec::new();
-    for _ in 0..150 {
-        // Up to 3 s: one poll interval and then some.
-        lines = out.lines();
-        if !lines.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let lines = wait_lines(&out, 1).await;
     let audit = &lines[0]["halo_audit"];
     assert_eq!(audit["actor_id"], user.hyphenated().to_string());
     assert_eq!(audit["device_id"], device.hyphenated().to_string());

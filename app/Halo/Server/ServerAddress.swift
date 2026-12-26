@@ -109,13 +109,9 @@ struct ServerSignInRequest: Identifiable, Equatable {
     var url = ""
     var username = ""
     var purpose = Purpose.addVault
+}
 
-    init(url: String = "", username: String = "", purpose: Purpose = .addVault) {
-        self.url = url
-        self.username = username
-        self.purpose = purpose
-    }
-
+extension ServerSignInRequest {
     /// A halo://server link's prefill; an invite link leaves the URL field holding it.
     init(link: ServerLink) {
         switch link {

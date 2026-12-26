@@ -78,11 +78,7 @@ impl ZrleDecoder {
     }
 
     /// Compressed input, inflated storage (including the overflow sentinel), and output.
-    pub(crate) fn working_bytes(
-        w: usize,
-        h: usize,
-        compressed: usize,
-    ) -> Result<usize, DecodeError> {
+    pub fn working_bytes(w: usize, h: usize, compressed: usize) -> Result<usize, DecodeError> {
         let output = w
             .checked_mul(h)
             .and_then(|n| n.checked_mul(4))
@@ -105,9 +101,6 @@ impl ZrleDecoder {
             .map_err(|_| DecodeError::Corrupt("pixel allocation failed"))?;
         let mut used = 0usize;
         loop {
-            if out.len() > limit {
-                return Err(DecodeError::Corrupt("ZRLE data too large"));
-            }
             if out.len() == out.capacity() {
                 out.try_reserve_exact((64 * 1024).min(limit + 1 - out.len()))
                     .map_err(|_| DecodeError::Corrupt("pixel allocation failed"))?;
@@ -145,10 +138,7 @@ impl ZrleDecoder {
         Self::working_bytes(w, h, compressed.len())?;
         let data = self.inflate(compressed, Self::max_inflated(w, h))?;
         let mut cur = Cursor { data: &data, at: 0 };
-        let len = w
-            .checked_mul(h)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(DecodeError::Corrupt("ZRLE dimensions overflow"))?;
+        let len = w * h * 4; // Checked by working_bytes above.
         let mut out = Vec::new();
         out.try_reserve_exact(len)
             .map_err(|_| DecodeError::Corrupt("pixel allocation failed"))?;

@@ -19,12 +19,7 @@ final class ServerFlowTests: XCTestCase {
         a.buttons["signInToServer"].tap()
         a.signInToHaloServer()
         a.setUpOrUnlockKeyPair()
-        let name = a.textFields["newServerVaultName"]
-        XCTAssertTrue(name.waitForExistence(timeout: 20), a.debugDescription)
-        name.tap(); name.typeText(vaultName)
-        a.buttons["createServerVault"].tap()
-        let header = a.element("vaultHeader-\(vaultName)")
-        XCTAssertTrue(header.waitForExistence(timeout: 20), a.debugDescription)
+        let header = a.createServerVault(vaultName, headerTimeout: 20)
         a.addComputer("srv-a\(tag)", address: "192.0.2.10")
         XCTAssertTrue(a.buttons["node-srv-a\(tag)"].waitForExistence(timeout: 5))
         XCTAssertTrue(header.waitForLabel(containing: "Synced", timeout: 30), header.label)

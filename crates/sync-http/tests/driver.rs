@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use common::{
@@ -306,38 +306,119 @@ async fn a_failed_sync_is_retried_without_a_poke() {
     eventually("retried", || a.pending_count() == 0).await;
 }
 
-/// A sink that always fails.
-struct BrokenSink;
+#[tokio::test]
+async fn a_repull_interrupts_continuous_edits() {
+    use std::time::Duration;
+
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    let (mac, resp) = session(&server, &ada, "Mac").await;
+    let vault = create_vault(&server, &resp).await;
+    let engine = Arc::new(FakeEngine::default());
+    let mut timing = quick();
+    timing.push_quiet = Duration::from_secs(30);
+    let sync = ServerSync::start(
+        &Handle::current(),
+        mac,
+        Arc::new(Observer::default()),
+        timing,
+    );
+    eventually("stream ready", || sync.state() == SyncState::Synced).await;
+    sync.add_vault(vault, engine.clone());
+    eventually("initial pull complete", || {
+        sync.vault_state(vault) == Some(SyncState::Synced)
+    })
+    .await;
+    engine.inner.lock().unwrap().saved.clear();
+    engine.edit("draft", b"first");
+    sync.local_change(vault);
+    tokio::task::yield_now().await;
+    assert!(sync.repull(vault));
+    eventually("cursor reset while edits continue", || {
+        engine.edit("draft", b"editing");
+        sync.local_change(vault);
+        !engine.inner.lock().unwrap().saved.is_empty()
+    })
+    .await;
+}
+
+struct BrokenSink(AtomicBool);
 impl halo_sync_http::TokenSink for BrokenSink {
     fn save_refresh_token(&self, _: &str) -> Result<(), String> {
-        Err("keychain unavailable".into())
+        if self.0.load(Ordering::SeqCst) {
+            return Err("keychain unavailable".into());
+        }
+        Ok(())
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_token_that_cant_be_saved_shows_as_an_error() {
+async fn a_token_save_retry_clears_the_error_without_reconnecting() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
     let resp = sign_in(&server, &ada, "Mac").await;
     let vault = create_vault(&server, &resp).await;
+    let sink = Arc::new(BrokenSink(AtomicBool::new(true)));
     let mac = Arc::new(Session::signed_in(
         common::client(&server),
         &resp,
-        Arc::new(BrokenSink),
+        sink.clone(),
     ));
-    // The access token has expired on the server: the next call refreshes.
-    server.clock.advance(2 * 3600);
     let oa = Arc::new(Observer::default());
-    let sa = start(mac, &oa);
+    let sa = start(mac.clone(), &oa);
+    eventually("stream ready", || sa.state() == SyncState::Synced).await;
+    assert!(matches!(
+        mac.refresh_after(&resp.access).await,
+        Err(halo_sync_http::ClientError::Persist(_))
+    ));
     sa.add_vault(vault, Arc::new(FakeEngine::default()));
     eventually("error shown", || {
         matches!(sa.vault_state(vault), Some(SyncState::Error { .. }))
+            && matches!(sa.state(), SyncState::Error { .. })
     })
     .await;
-    assert!(oa
-        .server
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|s| matches!(s, SyncState::Error { .. })));
+    sink.0.store(false, Ordering::SeqCst);
+    eventually("saved on worker retry", || {
+        sa.vault_state(vault) == Some(SyncState::Synced)
+            && sa.state() == SyncState::Synced
+            && oa.last_server() == Some(SyncState::Synced)
+    })
+    .await;
+    assert_eq!(oa.ready.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saving_a_pending_token_does_not_mark_a_disconnected_stream_synced() {
+    let server = TestServer::start().await;
+    let ada = server.add_user("ada", "password-1").await;
+    let proxy = Proxy::start(server.addr).await;
+    let resp = sign_in(&server, &ada, "Mac").await;
+    let sink = Arc::new(BrokenSink(AtomicBool::new(true)));
+    let mac = Arc::new(Session::signed_in(
+        ApiClient::new(ServerUrl::parse(&proxy.url).unwrap()),
+        &resp,
+        sink.clone(),
+    ));
+    let observer = Arc::new(Observer::default());
+    let sync = start(mac.clone(), &observer);
+    eventually("stream ready", || sync.state() == SyncState::Synced).await;
+    proxy.cut_streams();
+    eventually("offline", || {
+        matches!(sync.state(), SyncState::Offline { .. })
+    })
+    .await;
+    assert!(matches!(
+        mac.refresh_after(&resp.access).await,
+        Err(halo_sync_http::ClientError::Persist(_))
+    ));
+    eventually("save failed", || {
+        matches!(sync.state(), SyncState::Error { .. })
+    })
+    .await;
+    sink.0.store(false, Ordering::SeqCst);
+    mac.access().await.unwrap();
+    eventually("still offline", || {
+        matches!(sync.state(), SyncState::Offline { .. })
+    })
+    .await;
 }

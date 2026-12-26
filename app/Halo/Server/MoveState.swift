@@ -29,7 +29,6 @@ extension HaloError {
 
 /// A move in progress, in the vault's section.
 struct MoveProgressRow: View {
-    let vault: VaultStore
     let state: MoveState
 
     var body: some View {

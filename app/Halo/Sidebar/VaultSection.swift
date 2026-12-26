@@ -8,7 +8,7 @@ struct VaultSection: View {
     let navigates: Bool
 
     var body: some View {
-        Section(isExpanded: expanded) {
+        Section(isExpanded: store.workspace.isExpanded(vault.id)) {
             VaultBanners(vault: vault)
             switch vault.phase {
             case .unlocked:
@@ -31,12 +31,14 @@ struct VaultSection: View {
             VaultHeader(vault: vault)
         }
     }
+}
 
-    private var expanded: Binding<Bool> {
+extension Workspace {
+    func isExpanded(_ key: String) -> Binding<Bool> {
         Binding(
-            get: { !store.workspace.collapsed.contains(vault.id) },
+            get: { !self.collapsed.contains(key) },
             set: { open in
-                if open { store.workspace.collapsed.remove(vault.id) } else { store.workspace.collapsed.insert(vault.id) }
+                if open { self.collapsed.remove(key) } else { self.collapsed.insert(key) }
             }
         )
     }
@@ -52,14 +54,7 @@ struct VaultContents: View {
 
     /// A group's open state, kept with the screen's layout.
     private func open(_ group: String) -> Binding<Bool> {
-        let key = "\(group):\(library.vaultId)"
-        let workspace = library.workspace
-        return Binding(
-            get: { !workspace.collapsed.contains(key) },
-            set: { open in
-                if open { workspace.collapsed.remove(key) } else { workspace.collapsed.insert(key) }
-            }
-        )
+        library.workspace.isExpanded("\(group):\(library.vaultId)")
     }
 
     var body: some View {

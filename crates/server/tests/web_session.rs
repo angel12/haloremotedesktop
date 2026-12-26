@@ -5,11 +5,10 @@ mod common;
 
 use common::browser::{field, Browser};
 use halo_server::admin;
-use halo_server::store;
-use halo_server::testing::{TestServer, TestUser};
+use halo_server::testing::{wrong_totp, TestServer, TestUser};
 use halo_server::web::{SESSION_IDLE_SECS, SESSION_MAX_SECS};
 use halo_server::StoreError;
-use halo_server_auth::{hash_token, totp_at, TotpSecret};
+use halo_server_auth::{totp_at, TotpSecret};
 
 fn code_for(server: &TestServer, secret: &str) -> String {
     let secret = TotpSecret::from_base32(secret).unwrap();
@@ -19,26 +18,9 @@ fn code_for(server: &TestServer, secret: &str) -> String {
     )
 }
 
-fn wrong(code: &str) -> String {
-    format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000)
-}
-
 fn path_of(url: &str) -> String {
     url.split_once("://")
         .and_then(|(_, rest)| rest.find('/').map(|i| rest[i..].to_string()))
-        .unwrap()
-}
-
-/// The CSRF token of the browser's admin session, straight from the store.
-async fn session_csrf(server: &TestServer, browser: &Browser) -> String {
-    let hash = hash_token(&browser.cookies["halo_admin"]);
-    server
-        .state
-        .db()
-        .run(move |conn| -> Result<String, StoreError> {
-            Ok(store::get_admin_session(conn, &hash)?.unwrap().csrf)
-        })
-        .await
         .unwrap()
 }
 
@@ -77,7 +59,12 @@ async fn first_run_setup_creates_the_admin_and_signs_in() {
         page.field("secret"),
     );
     assert_eq!(csrf, browser.cookies["halo_form"]);
-    assert!(page.body.contains(&secret[..4]), "key shown as text");
+    let grouped = (0..secret.len())
+        .step_by(4)
+        .map(|i| &secret[i..i + 4])
+        .collect::<Vec<_>>()
+        .join(" ");
+    page.assert_contains(&format!("<code>{grouped}</code>"));
 
     let form = |password2: &str, code: String| {
         vec![
@@ -98,7 +85,13 @@ async fn first_run_setup_creates_the_admin_and_signs_in() {
         .await
         .assert_status(400)
         .assert_contains("The passwords don&#39;t match.");
-    let bad_code = form("password-1", wrong(&code_for(&server, &secret)));
+    let bad_code = form(
+        "password-1",
+        wrong_totp(
+            TotpSecret::from_base32(&secret).unwrap().as_bytes(),
+            server.state.now(),
+        ),
+    );
     let page = browser.post_owned("/admin/setup", &bad_code).await;
     page.assert_status(400)
         .assert_contains("That code is wrong; check the time on your phone.");
@@ -196,7 +189,11 @@ async fn sign_in_needs_password_and_totp_and_an_admin() {
     assert_eq!(page.field("username"), "root", "username kept");
     // A wrong code and a wrong password are refused the same way.
     for fields in [
-        attempt(&root, "password-1", wrong(&server.totp(&root))),
+        attempt(
+            &root,
+            "password-1",
+            wrong_totp(root.totp_secret.as_bytes(), server.state.now()),
+        ),
         attempt(&root, "password-x", server.totp(&root)),
     ] {
         let page = post(&mut browser, fields).await;
@@ -304,7 +301,7 @@ async fn posts_without_the_right_csrf_token_are_refused() {
         .assert_status(403);
     assert!(is_signed_in(&mut browser).await);
 
-    let csrf = session_csrf(&server, &browser).await;
+    let csrf = browser.csrf("/admin/users").await;
     let cookie = browser.cookies["halo_admin"].clone();
     let page = browser.post("/admin/signout", &[("csrf", &csrf)]).await;
     page.assert_status(303);
@@ -316,6 +313,28 @@ async fn posts_without_the_right_csrf_token_are_refused() {
     assert!(!is_signed_in(&mut browser).await);
     // The old cookie no longer works either.
     browser.cookies.insert("halo_admin".into(), cookie);
+    assert!(!is_signed_in(&mut browser).await);
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_be_refreshed_does_not_authenticate() {
+    let server = TestServer::start().await;
+    let root = server.add_admin("root", "password-1").await;
+    let mut browser = Browser::new(&server);
+    browser.sign_in(&server, &root).await;
+    // Force a zero-row refresh even though the session lookup succeeded.
+    server
+        .state
+        .db()
+        .run(|conn| -> Result<(), StoreError> {
+            conn.execute_batch(
+                "CREATE TRIGGER skip_refresh BEFORE UPDATE ON admin_sessions
+             BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     assert!(!is_signed_in(&mut browser).await);
 }
 

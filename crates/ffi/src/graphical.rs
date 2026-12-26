@@ -404,6 +404,30 @@ fn resolve_target(
     ))
 }
 
+impl HaloCore {
+    pub(crate) fn save_endpoint_password(
+        &self,
+        host: Uuid,
+        endpoint: Uuid,
+        username: String,
+        password: Zeroizing<String>,
+    ) -> Result<(), EnvError> {
+        let typed = Typed::Password { username, password };
+        self.write(move |repo, tree, credentials, now| {
+            save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
+            Ok((
+                (),
+                ChangeSet {
+                    nodes: vec![host.to_string()],
+                    credentials: true,
+                    ..ChangeSet::default()
+                },
+            ))
+        })
+        .map_err(env_error)
+    }
+}
+
 /// The vault as one graphical session sees it.
 struct GraphicalEnv {
     core: Weak<HaloCore>,
@@ -462,24 +486,12 @@ impl VncEnvironment for GraphicalEnv {
     }
 
     fn save_typed(&self, typed: &VncCredential) -> Result<(), EnvError> {
-        let (host, endpoint) = (self.host, self.endpoint);
-        let typed = Typed::Password {
-            username: typed.username.clone(),
-            password: typed.password.clone(),
-        };
-        self.core()?
-            .write(move |repo, tree, credentials, now| {
-                save_typed(repo, tree, credentials, host, endpoint, true, typed, now)?;
-                Ok((
-                    (),
-                    ChangeSet {
-                        nodes: vec![host.to_string()],
-                        credentials: true,
-                        ..ChangeSet::default()
-                    },
-                ))
-            })
-            .map_err(env_error)
+        self.core()?.save_endpoint_password(
+            self.host,
+            self.endpoint,
+            typed.username.clone(),
+            typed.password.clone(),
+        )
     }
 }
 

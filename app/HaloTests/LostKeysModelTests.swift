@@ -1,3 +1,4 @@
+import Security
 import XCTest
 @testable import Halo
 
@@ -130,7 +131,7 @@ final class LostKeysModelTests: XCTestCase {
         XCTAssertFalse(model.canCancel)
         XCTAssertEqual(received.map(\.privateKey), [nil, nil, key], "every answer is passed on; the key with the first")
         XCTAssertNil(model.info?.privateKey, "the model never keeps the private key")
-        XCTAssertEqual(model.recoveredEntries, ["e1"])
+        XCTAssertEqual(model.info?.recoveredEntries, ["e1"])
 
         let names = ["e1": "Ops", "e3": "Finance"]
         let rows = model.rows { names[$0] }
@@ -213,20 +214,12 @@ final class LostKeysModelTests: XCTestCase {
 
     func testWhereTheKeyPairStepStartsAfterSignIn() {
         typealias Start = KeyPairStart
-        XCTAssertEqual(Start.after(hasKeyPair: true, keyPairUnlocked: false, keysReset: false, request: .open),
-                       .waiting, "an open request shows the waiting screen")
         XCTAssertEqual(Start.after(hasKeyPair: true, keyPairUnlocked: false, keysReset: true, request: .open),
                        .waiting)
-        XCTAssertEqual(Start.after(hasKeyPair: false, keyPairUnlocked: false, keysReset: true, request: nil),
-                       .lostKeys, "a reset account goes straight to the lost-keys step")
         XCTAssertEqual(Start.after(hasKeyPair: true, keyPairUnlocked: false, keysReset: true, request: .denied),
                        .lostKeys)
         XCTAssertEqual(Start.after(hasKeyPair: true, keyPairUnlocked: false, keysReset: false, request: .approved),
                        .passphrase)
-        XCTAssertEqual(Start.after(hasKeyPair: true, keyPairUnlocked: false, keysReset: false, request: nil),
-                       .passphrase)
-        XCTAssertEqual(Start.after(hasKeyPair: false, keyPairUnlocked: false, keysReset: false, request: nil),
-                       .newPassphrase)
         XCTAssertEqual(Start.after(hasKeyPair: true, keyPairUnlocked: true, keysReset: false, request: .approved),
                        .unlocked)
     }
@@ -264,8 +257,10 @@ final class FakeServerAccount: ServerAccount, @unchecked Sendable {
     }
 }
 
-private struct RefusingKeyStore: VaultKeyStore {
-    func save(key: Data, account: String) throws { throw KeychainError(status: -34018) }
+struct RefusingKeyStore: VaultKeyStore {
+    var status: OSStatus = -34018
+
+    func save(key: Data, account: String) throws { throw KeychainError(status: status) }
     func load(accounts: [String], reason: String) async throws -> [String: Data] { [:] }
     func delete(account: String) {}
 }

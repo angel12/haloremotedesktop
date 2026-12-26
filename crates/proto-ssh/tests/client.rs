@@ -104,21 +104,25 @@ async fn a_cut_connection_is_lost() {
 #[tokio::test]
 async fn closing_disconnects() {
     let server = alice().await;
-    let mut conn = connect(&params(server.port()), Recorder::new(true))
-        .await
-        .unwrap();
+    // Observe both ends of the connection while the writer still owns it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (mut pipe, peer) = tokio::io::duplex(64 * 1024);
+    server.serve(peer);
+    let disconnected = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        tokio::io::copy_bidirectional(&mut socket, &mut pipe).await
+    });
+    let mut conn = connect(&params(port), Recorder::new(true)).await.unwrap();
     assert!(conn.auth_password("alice", "pw").await.unwrap());
     let (mut reader, writer) = conn.open_shell("xterm", 80, 24).await.unwrap();
-    writer.close().await;
-    loop {
-        match reader.next().await {
-            ShellEvent::Data(_) => continue,
-            end => {
-                assert!(matches!(end, ShellEvent::Closed { .. } | ShellEvent::Lost));
-                break;
-            }
-        }
-    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        writer.close().await;
+        while matches!(reader.next().await, ShellEvent::Data(_)) {}
+        disconnected.await.unwrap().expect("SSH relay failed");
+    })
+    .await
+    .expect("closing the shell did not disconnect the server");
 }
 
 #[tokio::test]

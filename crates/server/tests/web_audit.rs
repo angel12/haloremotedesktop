@@ -346,8 +346,13 @@ async fn pages_need_an_admin_session() {
         assert!(page.location().starts_with("/admin/signin"), "{path}");
     }
     let page = anon.post("/admin/audit/verify", &[]).await;
-    assert_ne!(page.status, 200);
-    assert!(e.rows().await.iter().all(|r| r.event != "audit.exported"));
+    page.assert_status(303);
+    assert_eq!(page.location(), "/admin/signin");
+    assert!(e
+        .rows()
+        .await
+        .iter()
+        .all(|r| !matches!(r.event.as_str(), "audit.exported" | "audit.verified")));
 }
 
 #[tokio::test]
@@ -356,22 +361,27 @@ async fn retention_setting_is_validated_and_saved() {
     let page = e.browser.get("/admin/settings").await;
     page.assert_status(200).assert_contains("Keep events for");
     assert_eq!(page.field("audit_retention_days"), "365");
-    let csrf = e.csrf.clone();
-    let post = |days: &'static str| {
-        let csrf = csrf.clone();
-        async move { vec![("csrf", csrf), ("audit_retention_days", days.to_string())] }
-    };
     for bad in ["10", "50000", "soon"] {
-        let fields = post(bad).await;
-        let page = e.browser.post_owned("/admin/settings/audit", &fields).await;
+        let page = e
+            .browser
+            .post(
+                "/admin/settings/audit",
+                &[("csrf", &e.csrf), ("audit_retention_days", bad)],
+            )
+            .await;
         assert_eq!(page.status, 303);
         let page = e.browser.get(page.location()).await;
         page.assert_contains("class=\"error\"");
         let kept = admin::get_settings(&e.server.state).await.unwrap();
         assert_eq!(kept.audit_retention_days, Some(365), "{bad}");
     }
-    let fields = post("90").await;
-    let page = e.browser.post_owned("/admin/settings/audit", &fields).await;
+    let page = e
+        .browser
+        .post(
+            "/admin/settings/audit",
+            &[("csrf", &e.csrf), ("audit_retention_days", "90")],
+        )
+        .await;
     let page = e.browser.get(page.location()).await;
     page.assert_contains("Saved.");
     assert_eq!(page.field("audit_retention_days"), "90");
@@ -383,8 +393,13 @@ async fn retention_setting_is_validated_and_saved() {
         Some(90)
     );
     // Empty is Forever, stored as 0.
-    let fields = post("").await;
-    let page = e.browser.post_owned("/admin/settings/audit", &fields).await;
+    let page = e
+        .browser
+        .post(
+            "/admin/settings/audit",
+            &[("csrf", &e.csrf), ("audit_retention_days", "")],
+        )
+        .await;
     let page = e.browser.get(page.location()).await;
     page.assert_contains("Saved.");
     assert_eq!(page.field("audit_retention_days"), "");
@@ -532,4 +547,35 @@ async fn a_bad_paging_position_is_reported() {
         .get("/admin/audit/export.csv?before=abc")
         .await
         .assert_status(400);
+}
+
+#[tokio::test]
+async fn audit_downloads_preserve_combined_filters() {
+    let mut e = env().await;
+    let user = Uuid::new_v4();
+    for target in [user, Uuid::new_v4()] {
+        e.append(
+            AuditEvent::new(
+                AuditActor::admin(Uuid::new_v4(), "root".into(), None),
+                audit::admin::USER_CREATED,
+            )
+            .target_user(target, "Ada"),
+            T1,
+        )
+        .await;
+    }
+
+    let query = format!("from=2023-11-14&to=2023-11-16&event=user.&user={user}");
+    let page = e.browser.get(&format!("/admin/audit?{query}")).await;
+    page.assert_status(200);
+    assert_eq!(row_count(&page), 1);
+    for extension in ["csv", "jsonl"] {
+        let path = format!("/admin/audit/export.{extension}?{query}");
+        page.assert_contains(&format!("href=\"{}\"", path.replace('&', "&#38;")));
+        let download = e.browser.get(&path).await;
+        download
+            .assert_status(200)
+            .assert_contains(&user.to_string());
+        assert_eq!(download.body.matches("user.created").count(), 1);
+    }
 }

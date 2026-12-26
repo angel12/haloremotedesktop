@@ -154,12 +154,22 @@ pub async fn run_hooked(
     timeout: Duration,
     after_lookup: impl std::future::Future<Output = ()>,
 ) -> Result<RunResult, StoreError> {
+    let approval = apply_anyway.then(|| state.directory_generation());
+    run_approved(state, approval, timeout, after_lookup).await
+}
+
+async fn run_approved(
+    state: &AppState,
+    approval: Option<u64>,
+    timeout: Duration,
+    after_lookup: impl std::future::Future<Output = ()>,
+) -> Result<RunResult, StoreError> {
     let Ok(_running) = state.directory_sync_guard().try_lock() else {
         return Ok(RunResult::AlreadyRunning);
     };
-    // Generation first: a save in between only makes the run look stale.
-    let generation = state.directory_generation();
-    let Some(directory) = state.directory() else {
+    let (generation, client) = state.directory_snapshot();
+    let apply_anyway = approval == Some(generation);
+    let Some(directory) = client else {
         return Ok(RunResult::NoDirectory);
     };
     let started_at = state.now();
@@ -167,26 +177,31 @@ pub async fn run_hooked(
         Ok(users) => users,
         Err(err) => {
             let message = format!("loading the directory users failed: {err}");
-            return finish(state, failed(started_at, state.now(), message)).await;
+            return finish(state, generation, failed(started_at, state.now(), message)).await;
         }
     };
     let ids: Vec<String> = users.iter().map(|u| u.directory_id.clone()).collect();
 
     let lookup = tokio::time::timeout(timeout, directory.find_by_ids(&ids)).await;
+    after_lookup.await;
     let found = match lookup {
         Ok(Ok(found)) => found,
         Ok(Err(err)) => {
-            return finish(state, failed(started_at, state.now(), err.to_string())).await;
+            return finish(
+                state,
+                generation,
+                failed(started_at, state.now(), err.to_string()),
+            )
+            .await;
         }
         Err(_) => {
             let message = format!(
                 "the sync was abandoned after {} minutes",
                 timeout.as_secs() / 60
             );
-            return finish(state, failed(started_at, state.now(), message)).await;
+            return finish(state, generation, failed(started_at, state.now(), message)).await;
         }
     };
-    after_lookup.await;
 
     let settings = directory.settings().clone();
     let (gone, newly_disabled) = newly_affected(&users, &found, &settings);
@@ -208,10 +223,11 @@ pub async fn run_hooked(
             )),
             paused_gone: Some(u32::try_from(gone).unwrap_or(u32::MAX)),
         };
-        return discard_if_stale(state, generation, apply_anyway, status).await;
+        return finish(state, generation, status).await;
     }
 
     let now = state.now();
+    let snapshots: HashMap<_, _> = users.into_iter().map(|u| (u.id, u)).collect();
     let tx_state = state.clone();
     let applied = state
         .db()
@@ -226,15 +242,13 @@ pub async fn run_hooked(
             let mut kept_last_admin = 0u32;
             let mut signed_out: Vec<Uuid> = Vec::new();
             for user in current {
-                let Some(snap) = users
-                    .iter()
-                    .find(|u| u.id == user.id && u.directory_id == user.directory_id)
-                else {
+                let Some(snap) = snapshots.get(&user.id) else {
                     continue;
                 };
-                // A sign-in or refresh re-checked this user after the
-                // lookup began: its answer is newer than ours.
-                if user.directory_checked_at.is_some_and(|at| at > started_at) {
+                // A recheck can have the exact same timestamp as the snapshot.
+                if user.directory_id != snap.directory_id
+                    || user.directory_revision != snap.directory_revision
+                {
                     continue;
                 }
                 let entry = found.get(&user.directory_id);
@@ -267,7 +281,9 @@ pub async fn run_hooked(
             };
             store::put_sync_status(&tx, &status)?;
             audit_sync(&tx, &status, now)?;
-            tx.commit()?;
+            if !tx_state.commit_directory_sync(generation, tx, false)? {
+                return Ok(None);
+            }
             Ok(Some((status, signed_out, rules_effect)))
         })
         .await;
@@ -281,30 +297,20 @@ pub async fn run_hooked(
             Ok(RunResult::Finished(status))
         }
         Ok(None) => {
-            state.request_directory_sync(apply_anyway);
+            state.request_directory_sync(false);
             Ok(RunResult::Discarded)
         }
         // Nothing was committed; say so on the LDAP page.
         Err(err) => {
             tracing::error!("directory sync failed: {err}");
-            finish(state, failed(started_at, state.now(), err.to_string())).await
+            finish(
+                state,
+                generation,
+                failed(started_at, state.now(), err.to_string()),
+            )
+            .await
         }
     }
-}
-
-/// Stores `status` unless the directory settings changed since the run began
-/// (then the run is discarded and another requested).
-async fn discard_if_stale(
-    state: &AppState,
-    generation: u64,
-    apply_anyway: bool,
-    status: SyncStatus,
-) -> Result<RunResult, StoreError> {
-    if state.directory_generation() != generation {
-        state.request_directory_sync(apply_anyway);
-        return Ok(RunResult::Discarded);
-    }
-    finish(state, status).await
 }
 
 fn failed(started_at: i64, finished_at: i64, error: String) -> SyncStatus {
@@ -318,19 +324,34 @@ fn failed(started_at: i64, finished_at: i64, error: String) -> SyncStatus {
     }
 }
 
-async fn finish(state: &AppState, status: SyncStatus) -> Result<RunResult, StoreError> {
-    let stored = status.clone();
+async fn finish(
+    state: &AppState,
+    generation: u64,
+    status: SyncStatus,
+) -> Result<RunResult, StoreError> {
     let now = state.now();
-    state
+    let tx_state = state.clone();
+    let committed = state
         .db()
-        .run(move |conn| -> Result<(), StoreError> {
+        .run(move |conn| -> Result<Option<SyncStatus>, StoreError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            store::put_sync_status(&tx, &stored)?;
-            audit_sync(&tx, &stored, now)?;
-            tx.commit()?;
-            Ok(())
+            if tx_state.directory_generation() != generation {
+                return Ok(None);
+            }
+            store::put_sync_status(&tx, &status)?;
+            audit_sync(&tx, &status, now)?;
+            let committed = tx_state.commit_directory_sync(
+                generation,
+                tx,
+                status.outcome == SyncOutcome::Paused,
+            )?;
+            Ok(committed.then_some(status))
         })
         .await?;
+    let Some(status) = committed else {
+        state.request_directory_sync(false);
+        return Ok(RunResult::Discarded);
+    };
     state.audit_written();
     Ok(RunResult::Finished(status))
 }
@@ -378,7 +399,18 @@ where
     F: FnOnce(AppState, bool) -> Fut,
     Fut: std::future::Future<Output = Result<RunResult, StoreError>> + Send + 'static,
 {
-    match tokio::spawn(run(state.clone(), apply_anyway)).await {
+    guard_run(state, run(state.clone(), apply_anyway)).await;
+}
+
+async fn guard_run(
+    state: &AppState,
+    run: impl std::future::Future<Output = Result<RunResult, StoreError>> + Send + 'static,
+) {
+    let generation = state.directory_generation();
+    // Dropping the scheduler must also cancel a lookup already in flight.
+    let mut runs = tokio::task::JoinSet::new();
+    runs.spawn(run);
+    match runs.join_next().await.expect("one directory run") {
         Ok(Ok(RunResult::Finished(status))) => {
             tracing::info!(outcome = ?status.outcome, counts = ?status.counts, "directory sync finished");
         }
@@ -388,7 +420,7 @@ where
             tracing::error!("directory sync run ended abnormally: {join}");
             let now = state.now();
             let status = failed(now, now, "sync run panicked".to_string());
-            if let Err(err) = finish(state, status).await {
+            if let Err(err) = finish(state, generation, status).await {
                 tracing::error!("directory sync could not record its status: {err}");
             }
         }
@@ -402,12 +434,13 @@ where
 pub async fn scheduler(state: AppState, timing: Timing) {
     let mut wait = timing.first_delay;
     loop {
-        let apply_anyway = tokio::select! {
-            () = tokio::time::sleep(wait) => false,
+        let approval = tokio::select! {
+            () = tokio::time::sleep(wait) => None,
             apply = state.directory_sync_requested() => apply,
         };
-        run_guarded(&state, apply_anyway, |state, apply| async move {
-            run_once(&state, apply).await
+        let worker = state.clone();
+        guard_run(&state, async move {
+            run_approved(&worker, approval, RUN_TIMEOUT, async {}).await
         })
         .await;
         wait = match timing.interval {
@@ -437,6 +470,7 @@ mod tests {
             admin_from_directory: false,
             directory_state: state,
             directory_checked_at: None,
+            directory_revision: 0,
         }
     }
 

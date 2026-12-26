@@ -377,6 +377,8 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE users ADD COLUMN recovery_admin INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE vaults ADD COLUMN recovery TEXT NOT NULL DEFAULT 'never';
     "#,
+    // v8: distinguish directory checks even within one clock tick.
+    "ALTER TABLE users ADD COLUMN directory_revision INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version that created `audit_log`.
@@ -538,7 +540,7 @@ struct DbInner {
     pool: Mutex<Pool>,
     returned: Condvar,
     /// Slots for [`Db::run`]: waiting here holds no thread.
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
     /// The first `server.migrated` or `server.restored` row [`Db::open`]
     /// wrote, if it wrote one.
     migrated_seq: Option<i64>,
@@ -588,7 +590,7 @@ impl Db {
                     open: 1,
                 }),
                 returned: Condvar::new(),
-                slots: Semaphore::new(MAX_CONNECTIONS),
+                slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
                 migrated_seq,
             }),
         })
@@ -680,21 +682,47 @@ impl Db {
         let permit = self
             .inner
             .slots
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|e| E::from(StoreError::Worker(e.to_string())))?;
         let db = self.clone();
-        let result = tokio::task::spawn_blocking(move || db.run_blocking(f))
-            .await
-            .map_err(|e| E::from(StoreError::Worker(e.to_string())))?;
-        drop(permit);
-        result
+        tokio::task::spawn_blocking(move || {
+            // Cancellation of the caller cannot stop a running blocking job.
+            let _permit = permit;
+            db.run_blocking(f)
+        })
+        .await
+        .map_err(|e| E::from(StoreError::Worker(e.to_string())))?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_request_keeps_db_slot_until_worker_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("halo.db")).unwrap();
+        let slots = db.inner.slots.clone();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let caller = tokio::spawn(async move {
+            db.run(move |_| {
+                started.send(()).unwrap();
+                let _ = wait.blocking_recv();
+                Ok::<_, StoreError>(())
+            })
+            .await
+        });
+        running.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert_eq!(slots.available_permits(), MAX_CONNECTIONS - 1);
+        release.send(()).unwrap();
+        let _all = slots.acquire_many(MAX_CONNECTIONS as u32).await.unwrap();
+    }
 
     /// `halo.db` holds password hashes and TOTP secrets, like the backups:
     /// a fresh database and SQLite's sidecars are owner-only.
@@ -815,13 +843,8 @@ mod tests {
                 [uuid::Uuid::new_v4()],
             )
             .unwrap();
-            let version: u32 = conn
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .unwrap();
-            assert_eq!(version, 1);
         }
-        // A second process (the CLI) migrating at the same time finds the
-        // work done; reopening keeps the data.
+        // Migrate the v1 database, then reopen it and check the original data.
         let mut other = open_connection(&path).unwrap();
         assert_eq!(migrate(&mut other).unwrap(), MIGRATIONS.len() as u32);
         let db = Db::open(&path).unwrap();
@@ -964,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v6_database_migrates_to_v7_keeping_users_and_vaults() {
+    fn a_v6_database_migrates_to_current_keeping_users_and_vaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("halo.db");
         let (ada, vault) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
@@ -997,13 +1020,15 @@ mod tests {
         db.run_blocking(|conn| -> Result<(), StoreError> {
             let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(version, MIGRATIONS.len() as u32);
-            assert_eq!(version, 7);
             let (name, admin, recovery_admin): (String, i64, i64) = conn.query_row(
                 "SELECT username, is_admin, recovery_admin FROM users",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             assert_eq!((name.as_str(), admin, recovery_admin), ("ada", 1, 0));
+            let revision: i64 =
+                conn.query_row("SELECT directory_revision FROM users", [], |r| r.get(0))?;
+            assert_eq!(revision, 0);
             let recovery: String =
                 conn.query_row("SELECT recovery FROM vaults", [], |r| r.get(0))?;
             assert_eq!(recovery, "never");
@@ -1038,7 +1063,10 @@ mod tests {
         assert_eq!(rows[0].event, "server.migrated");
         assert_eq!(rows[0].actor_kind, "system");
         let details: serde_json::Value = serde_json::from_str(&rows[0].details).unwrap();
-        assert_eq!(details, serde_json::json!({ "from": 6, "to": 7 }));
+        assert_eq!(
+            details,
+            serde_json::json!({ "from": 6, "to": MIGRATIONS.len() })
+        );
         assert_eq!(db.migrated_audit_seq(), Some(1));
         drop(db);
         // Reopening at the current version records nothing more.

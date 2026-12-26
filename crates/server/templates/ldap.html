@@ -80,10 +80,11 @@
 <p>Last sync: <strong class="{{ sync.class }}">{{ sync.outcome }}</strong>, {{ sync.finished }}.</p>
 <p class="muted">Checked {{ sync.checked }}, disabled {{ sync.disabled }}, re-enabled {{ sync.enabled }}, gone {{ sync.gone }}, pending {{ sync.pending }}, removed {{ sync.removed }}.</p>
 {% if let Some(message) = sync.message %}<div class="{% if sync.outcome == "Ok" %}notice{% else %}error{% endif %}" role="alert">{{ message }}</div>{% endif %}
-{% if sync.paused %}
-<p>The sync is paused: applying it would mark users gone. Nothing was changed.</p>
-<form method="post" action="/admin/ldap/sync/apply" data-confirm="Apply the paused sync and mark these users gone?">
+{% if let Some(pause) = sync.pause %}
+<p>The sync is paused. Nothing was changed.</p>
+<form method="post" action="/admin/ldap/sync/apply" data-confirm="Apply the paused sync? Gone from the directory: {{ sync.gone }}. Disabled or outside the required group: {{ sync.disabled }}.">
 <input type="hidden" name="csrf" value="{{ nav.csrf }}">
+<input type="hidden" name="pause" value="{{ pause }}">
 <button class="danger" type="submit">Apply anyway</button>
 </form>
 <form method="post" action="/admin/ldap/sync/keep">

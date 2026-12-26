@@ -333,10 +333,11 @@ enum TestServer {
 
 #if os(iOS)
 extension XCTestCase {
-    /// Adds a computer at 127.0.0.1 with one connection, Screen Sharing on
-    /// port 5959 (`test-vncd`).
+    /// Opens the new computer's connection editor and fills the port. Proxmox
+    /// keeps the editor open to set the guest, so its caller controls focus.
     @MainActor
-    func addScreenSharingComputer(_ name: String, in app: XCUIApplication) {
+    private func editEndpoint(_ name: String, in app: XCUIApplication, protocolID: String,
+                              linkID: String, portNumber: String, scrollToProtocol: Bool = false) -> XCUIElement {
         app.element("addMenu").tap()
         app.element("newComputer").tap()
         let n = app.textFields["newComputerName"]
@@ -345,28 +346,43 @@ extension XCTestCase {
         let a = app.textFields["newComputerAddress"]
         a.tap(); a.typeText("127.0.0.1")
         app.switches["protocol-ssh"].switches.firstMatch.tap()
-        app.switches["protocol-screenSharing"].switches.firstMatch.tap()
+        let toggle = app.switches[protocolID]
+        if scrollToProtocol { toggle.scrollIntoView(in: app) }
+        toggle.switches.firstMatch.tap()
         app.buttons["createComputer"].tap()
         let row = app.buttons["node-\(name)"]
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.swipeLeft()
         app.buttons["edit-\(name)"].tap()
-        let link = app.buttons["link-Screen Sharing (default)"]
+        let link = app.buttons[linkID]
         link.scrollIntoView(in: app)
         link.tap()
         let port = app.textFields["input-port"]
-        XCTAssertTrue(port.waitForExistence(timeout: 5))
+        XCTAssertTrue(port.waitForExistence(timeout: 5), app.debugDescription)
         port.tap()
-        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "5959")
+        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + portNumber)
+        return row
+    }
+
+    @MainActor
+    private func leaveEditor(_ row: XCUIElement, in app: XCUIApplication, beforeLeaving: () -> Void = {}) {
         // Number pad has no Return: move to a text field, submit, then leave the editor.
         let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
         other?.tap()
         other?.typeText("\n")
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5),
                       "Dismiss the keyboard before popping the connection editor")
+        beforeLeaving()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(row.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func addScreenSharingComputer(_ name: String, in app: XCUIApplication) {
+        let row = editEndpoint(name, in: app, protocolID: "protocol-screenSharing",
+                               linkID: "link-Screen Sharing (default)", portNumber: "5959")
+        leaveEditor(row, in: app)
     }
 
     /// Taps a Screen Sharing computer, accepts "isn't encrypted" and signs in.
@@ -376,87 +392,26 @@ extension XCTestCase {
         let insecure = app.buttons["insecureContinue"]
         XCTAssertTrue(insecure.waitForExistence(timeout: 10), app.debugDescription)
         insecure.tap()
-        let user = app.textFields["promptUser"]
-        XCTAssertTrue(user.waitForExistence(timeout: 10))
-        user.tap(); user.typeText("halo")
-        let secret = app.secureTextFields["promptSecret"]
-        secret.tap(); secret.typeText("halo-test")
-        if save {
-            let toggle = app.switches["promptSave"]
-            toggle.switches.firstMatch.tap()
-            XCTAssertEqual(toggle.value as? String, "1", "Save should be on")
-        }
-        app.buttons["promptConnect"].tap()
+        answerSignInPrompt(save: save, in: app)
         waitUntilConnected(name, in: app)
     }
 
-    /// Adds a computer at 127.0.0.1 with one connection, Remote Desktop on
-    /// port 3390 (`test-rdpd`), with its sound off so the tests stay quiet.
     @MainActor
     func addRemoteDesktopComputer(_ name: String, in app: XCUIApplication) {
-        app.element("addMenu").tap()
-        app.element("newComputer").tap()
-        let n = app.textFields["newComputerName"]
-        XCTAssertTrue(n.waitForExistence(timeout: 5))
-        n.tap(); n.typeText(name)
-        let a = app.textFields["newComputerAddress"]
-        a.tap(); a.typeText("127.0.0.1")
-        app.switches["protocol-ssh"].switches.firstMatch.tap()
-        app.switches["protocol-rdp"].switches.firstMatch.tap()
-        app.buttons["createComputer"].tap()
-        let row = app.buttons["node-\(name)"]
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
-        row.swipeLeft()
-        app.buttons["edit-\(name)"].tap()
-        let link = app.buttons["link-Remote Desktop (RDP) (default)"]
-        link.scrollIntoView(in: app)
-        link.tap()
-        let port = app.textFields["input-port"]
-        XCTAssertTrue(port.waitForExistence(timeout: 5))
-        port.tap()
-        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "3390")
-        // Number pad has no Return: move to a text field, submit, then leave the editor.
-        let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
-        other?.tap()
-        other?.typeText("\n")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5),
-                      "Dismiss the keyboard before popping the connection editor")
-        let audio = app.descendants(matching: .any)["field-rdp.audio"]
-        audio.scrollIntoView(in: app)
-        audio.buttons.firstMatch.tap()
-        app.buttons["Off"].tap()
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        let row = editEndpoint(name, in: app, protocolID: "protocol-rdp",
+                               linkID: "link-Remote Desktop (RDP) (default)", portNumber: "3390")
+        leaveEditor(row, in: app) {
+            let audio = app.descendants(matching: .any)["field-rdp.audio"]
+            audio.scrollIntoView(in: app)
+            audio.buttons.firstMatch.tap()
+            app.buttons["Off"].tap()
+        }
     }
 
-    /// Adds a computer at 127.0.0.1 with one connection, Proxmox Console on
-    /// port 8007 (`test-pved`), and leaves its connection's settings open.
     @MainActor
     func addProxmoxComputer(_ name: String, in app: XCUIApplication) {
-        app.element("addMenu").tap()
-        app.element("newComputer").tap()
-        let n = app.textFields["newComputerName"]
-        XCTAssertTrue(n.waitForExistence(timeout: 5))
-        n.tap(); n.typeText(name)
-        let a = app.textFields["newComputerAddress"]
-        a.tap(); a.typeText("127.0.0.1")
-        app.switches["protocol-ssh"].switches.firstMatch.tap()
-        let proxmox = app.switches["protocol-proxmox"]
-        proxmox.scrollIntoView(in: app)
-        proxmox.switches.firstMatch.tap()
-        app.buttons["createComputer"].tap()
-        let row = app.buttons["node-\(name)"]
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
-        row.swipeLeft()
-        app.buttons["edit-\(name)"].tap()
-        let link = app.buttons["link-Proxmox Console (default)"]
-        link.scrollIntoView(in: app)
-        link.tap()
-        let port = app.textFields["input-port"]
-        XCTAssertTrue(port.waitForExistence(timeout: 5))
-        port.tap()
-        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "8007")
+        _ = editEndpoint(name, in: app, protocolID: "protocol-proxmox",
+                         linkID: "link-Proxmox Console (default)", portNumber: "8007", scrollToProtocol: true)
         // Number pad has no Return: commit by moving focus to another field. The editor stays
         // open, so keep that keyboard up: dismissing it changes where the Form scrolls once the
         // guest fields take focus, and lazily drops the Guest summary row the test then reads.
@@ -464,42 +419,11 @@ extension XCTestCase {
         other?.tap()
     }
 
-    /// Adds a computer at 127.0.0.1 with one connection, GL.iNet / PiKVM on
-    /// port 8443 (`test-kvmd`), and goes back to the list.
     @MainActor
     func addKvmComputer(_ name: String, in app: XCUIApplication) {
-        app.element("addMenu").tap()
-        app.element("newComputer").tap()
-        let n = app.textFields["newComputerName"]
-        XCTAssertTrue(n.waitForExistence(timeout: 5))
-        n.tap(); n.typeText(name)
-        let a = app.textFields["newComputerAddress"]
-        a.tap(); a.typeText("127.0.0.1")
-        app.switches["protocol-ssh"].switches.firstMatch.tap()
-        let kvm = app.switches["protocol-piKvm"]
-        kvm.scrollIntoView(in: app)
-        kvm.switches.firstMatch.tap()
-        app.buttons["createComputer"].tap()
-        let row = app.buttons["node-\(name)"]
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
-        row.swipeLeft()
-        app.buttons["edit-\(name)"].tap()
-        let link = app.buttons["link-GL.iNet / PiKVM (default)"]
-        link.scrollIntoView(in: app)
-        link.tap()
-        let port = app.textFields["input-port"]
-        XCTAssertTrue(port.waitForExistence(timeout: 5), app.debugDescription)
-        port.tap()
-        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "8443")
-        // Number pad has no Return: move to a text field, submit, then leave the editor.
-        let other = app.textFields.allElementsBoundByIndex.first { $0.identifier != "input-port" && $0.exists && $0.isHittable }
-        other?.tap()
-        other?.typeText("\n")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5),
-                      "Dismiss the keyboard before popping the connection editor")
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        let row = editEndpoint(name, in: app, protocolID: "protocol-piKvm",
+                               linkID: "link-GL.iNet / PiKVM (default)", portNumber: "8443", scrollToProtocol: true)
+        leaveEditor(row, in: app)
     }
 
     /// Taps a Remote Desktop computer, trusts its certificate and signs in.
@@ -509,19 +433,19 @@ extension XCTestCase {
         let trust = app.buttons["certificateConnect"]
         XCTAssertTrue(trust.waitForExistence(timeout: 10), app.debugDescription)
         trust.tap()
-        signInToRemoteDesktop(save: save, in: app)
+        answerSignInPrompt(save: save, in: app)
         waitUntilConnected(name, in: app)
     }
 
-    /// Answers `test-rdpd`'s sign-in prompt.
     @MainActor
-    func signInToRemoteDesktop(save: Bool, in app: XCUIApplication) {
+    func answerSignInPrompt(save: Bool, in app: XCUIApplication) {
         let user = app.textFields["promptUser"]
         XCTAssertTrue(user.waitForExistence(timeout: 10))
         user.tap(); user.typeText("halo")
         let secret = app.secureTextFields["promptSecret"]
         secret.tap(); secret.typeText("halo-test")
         if save {
+            // Tapping the row centre can hit the label instead of the switch.
             let toggle = app.switches["promptSave"]
             toggle.switches.firstMatch.tap()
             XCTAssertEqual(toggle.value as? String, "1", "Save should be on")

@@ -5,7 +5,7 @@ import OSLog
 /// "the last 500 log lines, with no secrets and no addresses"). Logs are read from
 /// this process only, so earlier launches aren't included. A process reading its own
 /// log can see values logged as private, so nothing secret may be logged at all;
-/// `redact` takes out any IP address or host name.
+/// `redact` takes out IP addresses and dotted host names.
 enum DiagnosticsLog {
     static let subsystem = "com.spencermcguire.halord"
     static let lineLimit = 500
@@ -44,21 +44,25 @@ enum DiagnosticsLog {
 
     /// IPv4 addresses, with an optional port.
     private static var ipv4: Regex<Substring> { /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/ }
-    /// IPv6 addresses: all eight groups, or shortened with "::" after at least one group
-    /// ("fe80::1", "2001:db8::"), and "::1". Two colons alone, as in a time, don't count.
-    private static var ipv6: Regex<Substring> { /\b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}\b|\b(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5}\b)?|::1\b/ }
+    /// Full IPv6 or a compressed address with groups on either side of "::" optional.
+    /// Match the whole suffix even for leading compression, while leaving times alone.
+    private static var ipv6: Regex<Substring> { /\b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}\b|(?:\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6}\b)?/ }
     /// Host names with at least one dot whose last label is letters, like "pc.local" or
     /// "rdp.example.com", with an optional port. A file name such as "notes.txt" looks the
-    /// same and is removed too, which is the safe side. Swift's own type names in a value's
-    /// description ("Halo.NetworkKind.refused") are kept.
+    /// same and is removed too, which is the safe side. Only known network cases are kept.
     private static var hostName: Regex<Substring> { /\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}(?::\d{1,5})?\b/ }
 
-    /// `text` with every IP address and host name replaced by "<address>".
+    /// `text` with IP addresses and dotted host names replaced by "<address>".
     static func redact(_ text: String) -> String {
-        text.replacing(ipv6, with: "<address>")
-            .replacing(ipv4, with: "<address>")
+        // Remove the dotted tail of IPv4-mapped IPv6 before matching any hex groups.
+        text.replacing(ipv4, with: "<address>")
+            .replacing(ipv6, with: "<address>")
             .replacing(hostName) { match in
-                match.output.hasPrefix("Halo.") || match.output.hasPrefix("Swift.") ? String(match.output) : "<address>"
+                switch match.output {
+                case "Halo.NetworkKind.dns", "Halo.NetworkKind.refused", "Halo.NetworkKind.timeout",
+                     "Halo.NetworkKind.unreachable", "Halo.NetworkKind.lost": String(match.output)
+                default: "<address>"
+                }
             }
     }
 }

@@ -46,12 +46,12 @@ enum TestServer {
     static func pvedLog() -> String { log(port: 8008) }
 
     /// Everything a log port sends before it closes.
-    private static func log(port: UInt16) -> String {
+    fileprivate static func log(port: UInt16, timeoutSeconds: Int = 5) -> String {
         let fd = connected(port)
         guard fd >= 0 else { return "" }
         defer { close(fd) }
         // A server that keeps the connection open can't hang the test.
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var out = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
@@ -100,29 +100,7 @@ enum TestHaloServer {
 
     /// A code the server hasn't accepted yet.
     static func code() -> String {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return "" }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(8788).bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
-        }
-        guard ok else { return "" }
-        var timeout = timeval(tv_sec: 40, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        var out = Data()
-        var buffer = [UInt8](repeating: 0, count: 64)
-        while true {
-            let n = read(fd, &buffer, buffer.count)
-            if n <= 0 { break }
-            out.append(contentsOf: buffer[..<n])
-        }
-        return String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        TestServer.log(port: 8788, timeoutSeconds: 40).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Signs `store` in and unlocks the key pair, setting it up when this server's user has

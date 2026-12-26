@@ -27,6 +27,15 @@ impl Page {
         field(&self.body, name).unwrap_or_else(|| panic!("no field {name} in:\n{}", self.body))
     }
 
+    /// Only the cells of the table row with this exact ID.
+    pub fn row(&self, id: &str) -> &str {
+        self.body
+            .split_once(&format!(r#"<tr id="{id}">"#))
+            .and_then(|(_, cells)| cells.split_once("</tr>"))
+            .map(|(cells, _)| cells)
+            .unwrap_or_else(|| panic!("missing table row {id}"))
+    }
+
     /// The raw `Set-Cookie` headers.
     pub fn set_cookies(&self) -> Vec<String> {
         self.headers

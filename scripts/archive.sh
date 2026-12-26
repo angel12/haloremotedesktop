@@ -26,7 +26,13 @@ while (( $# )); do
     --development) method=development ;;
     --app-store) method=app-store-connect ;;
     --ios) platform=ios ;;
-    --notarize) notary_profile=${2:?--notarize needs a keychain profile name}; shift ;;
+    --notarize)
+      if [[ -z ${2:-} || $2 == --* ]]; then
+        echo "--notarize needs a keychain profile name" >&2
+        exit 2
+      fi
+      notary_profile=$2
+      shift ;;
     *) echo "unknown option: $1"; exit 2 ;;
   esac
   shift
@@ -34,7 +40,10 @@ done
 if [[ -z $method ]]; then
   if [[ $platform == mac ]]; then method=developer-id; else method=app-store-connect; fi
 fi
-[[ $platform == ios && $method == developer-id ]] && { echo "Developer ID is Mac only"; exit 2; }
+if [[ -n $notary_profile && $method != developer-id ]]; then
+  echo "only Developer ID builds can be notarized" >&2
+  exit 2
+fi
 
 build_number=${BUILD_NUMBER:-$(git rev-list --count HEAD)}
 if [[ -n $(git status --porcelain) ]]; then
@@ -85,7 +94,6 @@ elif [[ $platform == mac ]]; then
   echo "entitlements:"
   codesign -d --entitlements - --xml $app | plutil -p - | grep -E 'keychain|sandbox|network|files|Z4JCFHY88D' || true
   if [[ -n $notary_profile ]]; then
-    [[ $method == developer-id ]] || { echo "only Developer ID builds can be notarized"; exit 2; }
     ditto -c -k --keepParent $app $export_dir/Halo.zip
     xcrun notarytool submit $export_dir/Halo.zip --keychain-profile $notary_profile --wait
     xcrun stapler staple $app

@@ -81,13 +81,19 @@ enum SecretPasteboard {
             options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
         )
         #else
+        copy(code, to: .general)
+        #endif
+    }
+
+    #if os(macOS)
+    @MainActor
+    static func copy(_ code: String, to pasteboard: NSPasteboard) {
         // The concealed marker asks clipboard managers not to record the code.
         let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.declareTypes([.string, concealed], owner: nil)
         pasteboard.setString(code, forType: .string)
         pasteboard.setString("", forType: concealed)
-        #endif
     }
+    #endif
 }

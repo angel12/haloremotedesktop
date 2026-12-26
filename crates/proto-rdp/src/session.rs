@@ -3,7 +3,9 @@
 //! task, and copying changed rectangles into the shared framebuffer.
 
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use halo_framebuffer::{Framebuffer, Rect};
 use ironrdp_cliprdr::CliprdrClient;
@@ -24,7 +26,8 @@ use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
 };
 use ironrdp_svc::SvcProcessorMessages;
-use ironrdp_tokio::{split_tokio_framed, FramedWrite as _};
+use ironrdp_tokio::split_tokio_framed;
+use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::clipboard::{cost, ClipEvent, Clipboard, ClipboardPart};
@@ -261,14 +264,43 @@ impl PendingInput {
 
 enum Msg {
     Frame(Action, Vec<u8>),
-    ReadFailed(RdpError),
+    TransportFailed(RdpError),
     ClipboardTimeout,
     ExpireClipboardLocks,
     Input(Vec<FastPathInputEvent>),
     Clipboard(Vec<ClipboardPart>),
     Resize(DisplayRequest),
     Rail(RailCommand),
-    Close,
+    Close(oneshot::Sender<()>),
+}
+
+// Leave room inside the session supervisor's two-second close deadline.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+struct CloseAudio(Option<Arc<AudioQueue>>);
+
+impl Drop for CloseAudio {
+    fn drop(&mut self) {
+        if let Some(queue) = &self.0 {
+            queue.close();
+        }
+    }
+}
+
+async fn write_frames(
+    mut write: impl ironrdp_tokio::FramedWrite,
+    mut outgoing: halo_bounded_queue::Receiver<Outbound>,
+    mut cancel: halo_bounded_queue::Cancellation,
+) -> Result<(), RdpError> {
+    tokio::select! {
+        _ = cancel.cancelled() => Err(RdpError::Lost),
+        result = async {
+            while let Some(frame) = outgoing.recv().await {
+                write.write_all(&frame.into_bytes()).await?;
+            }
+            Ok(())
+        } => result,
+    }
 }
 
 // The socket writer must not survive worker shutdown, even during a stalled
@@ -349,7 +381,10 @@ impl RdpWriter {
 
     /// Ends the session politely.
     pub async fn close(&self) {
-        let _ = self.inbox.send(Msg::Close);
+        let (done, drained) = oneshot::channel();
+        if self.inbox.send(Msg::Close(done)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), drained).await;
+        }
     }
 }
 
@@ -370,9 +405,10 @@ impl Connected {
             rail_events,
             ..
         } = self;
-        let (mut read, mut write) = split_tokio_framed(framed);
+        let audio = CloseAudio(audio);
+        let (mut read, write) = split_tokio_framed(framed);
         let (inbox, mut messages) = halo_bounded_queue::channel(Msg::cost);
-        let (out, mut outgoing) = halo_bounded_queue::channel(Outbound::cost);
+        let (out, outgoing) = halo_bounded_queue::channel(Outbound::cost);
         let (events, event_rx) = halo_bounded_queue::channel(|event| match event {
             RdpEvent::Cursor { rgba, .. } => rgba.capacity(),
             RdpEvent::Clipboard(text) => text.capacity(),
@@ -400,26 +436,16 @@ impl Connected {
                         }
                     }
                     Err(e) => {
-                        let _ = frames.send(Msg::ReadFailed(RdpError::from(e))).await;
+                        let _ = frames.send(Msg::TransportFailed(RdpError::from(e))).await;
                         return;
                     }
                 }
             }
         })
         .abort_handle();
-        let mut cancel = out.cancellation();
-        let writer = tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel.cancelled() => {},
-                _ = async {
-                    while let Some(frame) = outgoing.recv().await {
-                        let bytes = frame.into_bytes();
-                        if write.write_all(&bytes).await.is_err() { return; }
-                    }
-                } => {}
-            }
-        })
-        .abort_handle();
+        let mut writer_task = tokio::spawn(write_frames(write, outgoing, out.cancellation()));
+        let writer = writer_task.abort_handle();
+        let writer_guard = AbortOnDrop(writer.clone());
 
         let (width, height) = (result.desktop_size.width, result.desktop_size.height);
         if !fb.try_resize(u32::from(width), u32::from(height)) {
@@ -477,14 +503,13 @@ impl Connected {
             pending_input: PendingInput::default(),
             events: events.clone(),
             cookie: cookie.clone(),
-            audio: audio.clone(),
         };
         worker.send(vec![crate::input::locks_off()]);
         let runtime = tokio::runtime::Handle::current();
-        let writer_guard = AbortOnDrop(writer.clone());
         let thread = std::thread::Builder::new()
             .name("halo-rdp-session".into())
             .spawn(move || {
+                let _audio = audio;
                 let _writer_guard = writer_guard;
                 let mut lock_cleanup = runtime.block_on(async {
                     tokio::time::interval(std::time::Duration::from_secs(30))
@@ -494,18 +519,33 @@ impl Connected {
                     let deadline = worker.clipboard.recovery_deadline();
                     tokio::select! {
                         biased;
+                        result = &mut writer_task => {
+                            let error = result.ok().and_then(Result::err).unwrap_or(RdpError::Lost);
+                            Some(Msg::TransportFailed(error))
+                        },
                         _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await } }, if deadline.is_some() => Some(Msg::ClipboardTimeout),
                         _ = lock_cleanup.tick(), if worker.clip_events.is_some() => Some(Msg::ExpireClipboardLocks),
                         msg = messages.recv() => msg,
                         frame = net.recv() => frame,
                     }
                 }) {
-                    if !worker.handle(msg) {
+                    if let ControlFlow::Break(close) = worker.handle(msg) {
+                        if let Some(done) = close {
+                            // Closing the last sender preserves every queued frame in FIFO order.
+                            drop(worker.out);
+                            let drain = runtime.block_on(async {
+                                tokio::time::timeout(DRAIN_TIMEOUT, writer_task)
+                                    .await
+                                    .map_err(|_| RdpError::Timeout)?
+                                    .map_err(|_| RdpError::Lost)?
+                            });
+                            if let Err(error) = drain {
+                                let _ = worker.events.send(RdpEvent::Lost(error));
+                            }
+                            let _ = done.send(());
+                        }
                         break;
                     }
-                }
-                if let Some(audio) = &worker.audio {
-                    audio.close();
                 }
             });
         if thread.is_err() {
@@ -541,15 +581,21 @@ struct Worker {
     pending_input: PendingInput,
     events: halo_bounded_queue::Sender<RdpEvent>,
     cookie: Arc<std::sync::Mutex<Option<ReconnectCookie>>>,
-    audio: Option<Arc<AudioQueue>>,
+}
+
+fn channel_failed(
+    clipboard: Option<&halo_bounded_queue::Receiver<ClipEvent>>,
+    rail: Option<&halo_bounded_queue::Receiver<RailEvent>>,
+) -> bool {
+    clipboard.is_some_and(|rx| rx.is_failed()) || rail.is_some_and(|rx| rx.is_failed())
 }
 
 impl Worker {
-    /// Handles one message; `false` ends the session.
-    fn handle(&mut self, msg: Msg) -> bool {
+    /// Only an intentional close asks the worker to drain before exiting.
+    fn handle(&mut self, msg: Msg) -> ControlFlow<Option<oneshot::Sender<()>>> {
         let result = match msg {
             Msg::Frame(action, frame) => self.frame(action, &frame),
-            Msg::ReadFailed(e) => Err(e),
+            Msg::TransportFailed(e) => Err(e),
             Msg::ExpireClipboardLocks => {
                 if let Some(client) = self.stage.get_svc_processor_mut::<CliprdrClient>() {
                     let messages = client.drive_timeouts().ok();
@@ -577,7 +623,7 @@ impl Worker {
                 }
                 Ok(true)
             }
-            Msg::Close => {
+            Msg::Close(done) => {
                 if let Ok(outputs) = self.stage.graceful_shutdown() {
                     for output in outputs {
                         if let ActiveStageOutput::ResponseFrame(frame) = output {
@@ -585,7 +631,7 @@ impl Worker {
                         }
                     }
                 }
-                Ok(false)
+                return ControlFlow::Break(Some(done));
             }
             Msg::Rail(command) => {
                 self.rail_command(command);
@@ -598,15 +644,17 @@ impl Worker {
             }
         };
         match result {
-            Ok(go_on) => {
-                go_on
-                    && !self.out.is_failed()
+            Ok(true)
+                if !self.out.is_failed()
                     && !self.events.is_failed()
-                    && !self.clip_events.as_ref().is_some_and(|rx| rx.is_failed())
+                    && !channel_failed(self.clip_events.as_ref(), self.rail_events.as_ref()) =>
+            {
+                ControlFlow::Continue(())
             }
+            Ok(_) => ControlFlow::Break(None),
             Err(e) => {
                 let _ = self.events.send(RdpEvent::Lost(e));
-                false
+                ControlFlow::Break(None)
             }
         }
     }
@@ -837,12 +885,8 @@ impl Worker {
         let Some(rx) = &mut self.rail_events else {
             return;
         };
-        let mut heard = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            heard.push(event);
-        }
-        for event in heard {
-            self.emit(RdpEvent::RemoteApp(event));
+            let _ = self.events.send(RdpEvent::RemoteApp(event));
         }
     }
 
@@ -890,7 +934,6 @@ impl Worker {
 impl Msg {
     fn cost(&self) -> usize {
         match self {
-            Self::Frame(_, bytes) => bytes.capacity(),
             Self::Input(events) => events
                 .len()
                 .saturating_mul(std::mem::size_of::<FastPathInputEvent>()),
@@ -903,6 +946,53 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn writer_reports_a_broken_socket_without_another_send() {
+        let (socket, peer) = tokio::io::duplex(1);
+        drop(peer);
+        let (out, outgoing) = halo_bounded_queue::channel(Outbound::cost);
+        let writer = tokio::spawn(write_frames(
+            ironrdp_tokio::TokioFramed::new(socket),
+            outgoing,
+            out.cancellation(),
+        ));
+        assert!(out.send(Outbound::Frame(vec![1])).is_ok());
+        let result = tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("writer stayed idle")
+            .unwrap();
+        assert_eq!(result, Err(RdpError::Lost));
+    }
+
+    #[tokio::test]
+    async fn failed_start_releases_audio_waiter() {
+        let queue = Arc::new(AudioQueue::default());
+        let guard = CloseAudio(Some(queue.clone()));
+        let waiter = tokio::spawn(async move { queue.next().await });
+        tokio::task::yield_now().await;
+        // A failed thread spawn drops the closure without running it.
+        drop(move || drop(guard));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .unwrap()
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn rail_overflow_is_terminal_even_without_clipboard() {
+        let (tx, mut rx) = halo_bounded_queue::channel(crate::rail::cost);
+        assert!(!channel_failed(None, Some(&rx)));
+        for _ in 0..halo_bounded_queue::MAX_ITEMS {
+            tx.send(RailEvent::SystemParam { param: 1 }).unwrap();
+        }
+        assert!(tx.send(RailEvent::SystemParam { param: 2 }).is_err());
+        assert!(rx.try_recv().is_err());
+        assert!(channel_failed(None, Some(&rx)));
+    }
 
     #[tokio::test]
     async fn stalled_upload_coalesces_moves_on_each_side_of_a_click() {

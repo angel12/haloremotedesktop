@@ -162,13 +162,6 @@ pub async fn run(
     if let Some(link) = admin::ensure_setup_link(&state).await? {
         tracing::warn!("No admin yet. Create one at {}", link.url);
     }
-    let tailer = audit::Tailer::spawn(&state, Box::new(std::io::stdout())).await?;
-    record_start(&state).await?;
-    let backups = tokio::spawn(backup::nightly(state.clone()));
-    let sync = tokio::spawn(directory_sync::scheduler(
-        state.clone(),
-        directory_sync::Timing::production(),
-    ));
     let config = state.config().clone();
     let listener = TcpListener::bind(config.listen)
         .await
@@ -176,10 +169,22 @@ pub async fn run(
             addr: config.listen,
             source,
         })?;
+    let tls = match (&config.tls_cert, &config.tls_key) {
+        (Some(cert), Some(key)) => Some(tls::load_config(cert, key).map_err(ServeError::Tls)?),
+        _ => None,
+    };
+    let _tailer = audit::Tailer::spawn(&state, Box::new(std::io::stdout())).await?;
+    record_start(&state).await?;
+    // Dropping the set also aborts both workers if run itself is cancelled.
+    let mut workers = tokio::task::JoinSet::new();
+    workers.spawn(backup::nightly(state.clone()));
+    workers.spawn(directory_sync::scheduler(
+        state.clone(),
+        directory_sync::Timing::production(),
+    ));
     let app = api::app_with(state, extra);
-    let result = match (&config.tls_cert, &config.tls_key) {
-        (Some(cert), Some(key)) => {
-            let tls = tls::load_config(cert, key).map_err(ServeError::Tls)?;
+    let result = match tls {
+        Some(tls) => {
             tracing::info!(
                 "halo-server {} listening on https://{}",
                 crate::VERSION,
@@ -187,7 +192,7 @@ pub async fn run(
             );
             serve_tls_on(listener, tls, app, shutdown).await
         }
-        _ => {
+        None => {
             tracing::info!(
                 "halo-server {} listening on http://{}",
                 crate::VERSION,
@@ -196,9 +201,7 @@ pub async fn run(
             serve_on(listener, app, shutdown).await
         }
     };
-    backups.abort();
-    sync.abort();
-    tailer.abort();
+    workers.shutdown().await;
     Ok(result?)
 }
 

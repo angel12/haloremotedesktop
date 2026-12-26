@@ -171,12 +171,12 @@ mod tests {
     #[test]
     fn what_the_server_sent_reaches_the_error_short_and_quoted() {
         let long = "x".repeat(10_000);
-        let text = format!(r#"{{"event_type":"{long}\u0007","event":{{}}}}"#);
+        let text = format!(r#"{{"event_type":"xxxx\u0007{long}","event":{{}}}}"#);
         let Err(PiKvmError::Protocol(message)) = parse_media_info(&text) else {
             panic!("expected a protocol error");
         };
         assert!(message.len() < 200, "{} bytes", message.len());
-        assert!(message.contains(r#""xxxx"#), "{message}");
+        assert!(message.contains(r#""xxxx\u{7}x"#), "{message}");
         assert!(!message.contains('\u{7}'), "{message}");
         let garbage = format!("{{{long}");
         let Err(PiKvmError::Protocol(message)) = parse_media_info(&garbage) else {

@@ -367,13 +367,20 @@ impl ApiClient {
         cursor: u64,
         limit: u32,
     ) -> Result<ChangesResponse, ClientError> {
-        self.json(
-            Method::GET,
-            &format!("/vaults/{vault}/changes?cursor={cursor}&limit={limit}"),
-            Some(access),
-            None::<&()>,
-        )
-        .await
+        let page: ChangesResponse = self
+            .json(
+                Method::GET,
+                &format!("/vaults/{vault}/changes?cursor={cursor}&limit={limit}"),
+                Some(access),
+                None::<&()>,
+            )
+            .await?;
+        if page.more && page.next_cursor <= cursor {
+            return Err(ClientError::Protocol(
+                "changes page has more results but its cursor did not advance".into(),
+            ));
+        }
+        Ok(page)
     }
 
     /// `POST /vaults/{v}/records`.

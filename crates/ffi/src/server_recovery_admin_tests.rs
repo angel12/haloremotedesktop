@@ -17,7 +17,7 @@ use crate::{ErrorKind, KeyTrust, RecoveryRole, ServerAccount};
 
 const PASSPHRASE: &str = "correct horse";
 
-fn flag(h: &Harness, user: &TestUser) {
+pub(crate) fn flag(h: &Harness, user: &TestUser) {
     h.admin(admin::change_recovery_admin(
         &h.server.state,
         &AuditActor::cli(),
@@ -34,7 +34,7 @@ fn signed_in(h: &Harness, user: &TestUser, device: &Device) -> Arc<ServerAccount
     account
 }
 
-fn public_of(seed: &RecoverySeed) -> PublicKeys {
+pub(crate) fn public_of(seed: &RecoverySeed) -> PublicKeys {
     let p = seed.key_pair().public();
     PublicKeys {
         x25519: p.x25519,
@@ -42,7 +42,7 @@ fn public_of(seed: &RecoverySeed) -> PublicKeys {
     }
 }
 
-fn digits(keys: &PublicKeys) -> String {
+pub(crate) fn digits(keys: &PublicKeys) -> String {
     fingerprint(&UserPublicKeys {
         x25519: keys.x25519,
         ed25519: keys.ed25519,

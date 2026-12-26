@@ -1094,7 +1094,7 @@ impl SyncEngine {
             let hold = !may_merge(store)?;
             let unlocked = matches!(inner.phase, Phase::Unlocked { .. });
             let now = now_ms();
-            let mut removed = Vec::new();
+            let mut changed = false;
             for id in ids.iter().filter(|id| id.as_str() != HEADER_RECORD_ID) {
                 let Ok(uuid) = parse_id(id) else { continue };
                 let store = store_of(&mut inner.phase)?;
@@ -1112,7 +1112,7 @@ impl SyncEngine {
                 }
                 // An unpushed edit is set aside in quarantine, never lost.
                 if store.apply_remote_delete(uuid, now).map_err(st)?.is_some() {
-                    removed.push(id.clone());
+                    changed = true;
                 }
             }
             let mut fx = Effects::status();
@@ -1126,27 +1126,9 @@ impl SyncEngine {
                 fx.change = change;
                 return Ok((report, fx));
             }
-            if !removed.is_empty() {
-                if let Phase::Unlocked {
-                    repo,
-                    tree,
-                    credentials,
-                    status,
-                    ..
-                } = &mut inner.phase
-                {
-                    reload(repo, tree, credentials, status, now)?;
-                    fx.change = Some(ChangeSet {
-                        nodes: removed.clone(),
-                        structure: true,
-                        credentials: true,
-                        vault: false,
-                    });
-                }
-            }
             let report = ApplyReport {
                 requeued: Vec::new(),
-                changed: !removed.is_empty(),
+                changed,
             };
             Ok((report, fx))
         })
@@ -1963,6 +1945,21 @@ mod tests {
             .get(Uuid::parse_str(id).unwrap())
             .unwrap()
             .is_some()
+    }
+
+    #[test]
+    fn locked_remote_deletes_report_only_actual_changes() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = activate(&core);
+        let id = folder(&core);
+        flush(&sync);
+        core.lock();
+
+        let ids = vec![id.clone(), Uuid::new_v4().to_string()];
+        assert!(sync.remote_deleted(ids.clone()).unwrap().changed);
+        assert!(!has_row(&core, &id));
+        assert!(!sync.remote_deleted(ids).unwrap().changed);
+        assert_eq!(inbox_len(&core), 0);
     }
 
     #[test]

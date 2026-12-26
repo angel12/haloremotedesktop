@@ -50,8 +50,8 @@ final class ServerStoreTests: XCTestCase {
     }
 
     func testATokenTheKeychainRefusesIsReportedUnsaved() {
-        let bridge = ServerBridge(keyStore: RefusingKeyStore(), onStatus: {}, onVaultStatus: { _ in },
-                                  onVaultGone: { _ in })
+        let bridge = ServerBridge(keyStore: RefusingKeyStore(status: -25293), onStatus: {},
+                                  onVaultStatus: { _ in }, onVaultGone: { _ in })
         XCTAssertFalse(bridge.saveRefreshToken(accountId: "u1", token: "t"))
     }
 
@@ -84,7 +84,6 @@ final class ServerStoreTests: XCTestCase {
         let arrived = names.map { expectation(description: $0) }
         let hop: @Sendable (Int, String) -> Void = { index, value in
             Task { @MainActor in
-                MainActor.assertIsolated()
                 seen.values.append("\(names[index]) \(value)")
                 arrived[index].fulfill()
             }
@@ -124,12 +123,8 @@ final class ServerStoreTests: XCTestCase {
         XCTAssertEqual(lock.withLock { sequences }, [1, 2, 3])
     }
 
-    func testRecoveryCountsRequestStateAndProgress() {
+    func testRecoveryProgress() {
         var state = ServerRecoveryState()
-        state.requestCount = 3
-        state.waitingHolderCount = 1
-        state.requestState = .open
-        XCTAssertEqual([state.requestCount, state.waitingHolderCount], [3, 1])
         XCTAssertTrue(state.progress(done: 1, total: 4, sequence: 2))
         XCTAssertEqual(state.progress, VaultStore.RotationProgress(done: 1, total: 4))
         XCTAssertFalse(state.progress(done: 0, total: 4, sequence: 1), "an older update is ignored")
@@ -261,11 +256,4 @@ extension ServerStoreTests {
 @MainActor
 private final class Seen: Sendable {
     var values: [String] = []
-}
-
-/// Every save fails.
-private struct RefusingKeyStore: VaultKeyStore {
-    func save(key: Data, account: String) throws { throw KeychainError(status: -25293) }
-    func load(accounts: [String], reason: String) async throws -> [String: Data] { [:] }
-    func delete(account: String) {}
 }

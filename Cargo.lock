@@ -2650,7 +2650,6 @@ version = "0.1.0"
 dependencies = [
  "form_urlencoded",
  "futures-util",
- "halo-proto-pikvm",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2814,9 +2813,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ironrdp-connector 0.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rcgen",
  "roxmltree",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "url",
  "zeroize",
 ]
 
@@ -2855,6 +2858,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

@@ -107,8 +107,9 @@ impl fmt::Debug for RefreshRequest {
     }
 }
 
-/// `POST /auth/refresh` → 200. The old refresh token is now spent: presenting
-/// it again revokes the device.
+/// `POST /auth/refresh` → 200. After rotation, the immediately previous token
+/// can be retried once within the grace period if the reply was lost. Any
+/// other detected reuse of a retired refresh token revokes the device.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshResponse {
     pub refresh: String,

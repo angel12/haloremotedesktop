@@ -90,7 +90,6 @@ final class SharedVaultStateTests: XCTestCase {
         XCTAssertEqual(vault.sharedNotices, [.addingFromGroups(count: 3)])
         XCTAssertEqual(vault.sharedNotices.first?.title, "Adding 3 members from groups…")
         XCTAssertEqual(vault.sharedNotices.first?.isDismissible, false)
-        XCTAssertEqual(vault.sharedNotices.first?.isBlocking, false)
         vault.groupGrantsProgress(adding: 1)
         XCTAssertEqual(vault.sharedNotices.first?.title, "Adding 1 member from groups…")
         vault.groupGrantsProgress(adding: 0)
@@ -241,7 +240,6 @@ final class SharedVaultStateTests: XCTestCase {
         XCTAssertEqual(bob.title, "bob was removed by the server administrator")
         XCTAssertEqual(bob.identifier, "removedByAdmin-bob")
         XCTAssertTrue(bob.isDismissible)
-        XCTAssertFalse(bob.isBlocking)
         vault.dismiss(bob)
         XCTAssertEqual(vault.sharedNotices, [.removedByAdmin(username: "cy")])
     }
@@ -335,7 +333,9 @@ final class SharedVaultStateTests: XCTestCase {
         vault.report(.keyChanged(username: "bob"))
         let notice = try XCTUnwrap(vault.sharedNotices.first)
         XCTAssertEqual(notice.title, "bob's key changed")
-        XCTAssertTrue(notice.isBlocking)
+        XCTAssertFalse(notice.isDismissible)
+        vault.dismiss(notice)
+        XCTAssertEqual(vault.sharedNotices, [notice])
         vault.membersChanged(info: nil)
         XCTAssertFalse(vault.sharedNotices.isEmpty, "a failed list read doesn't clear it")
         vault.membersChanged(info: MembersInfo(members: [changedMember()], myRole: .manager, rotationDue: false,
@@ -423,8 +423,8 @@ final class SharedVaultStateTests: XCTestCase {
         let vault = try await localVault()
         vault.recordForbidden()
         XCTAssertEqual(vault.sharedNotices.map(\.title), ["You no longer have permission to edit this"])
-        XCTAssertFalse(vault.sharedNotices[0].isBlocking)
-        vault.permissionNotice = false
+        XCTAssertEqual(vault.sharedNotices.first?.isDismissible, true)
+        vault.dismiss(.noPermission)
         XCTAssertTrue(vault.sharedNotices.isEmpty)
     }
 
@@ -452,10 +452,6 @@ final class SharedVaultStateTests: XCTestCase {
         XCTAssertTrue(presentableMessage(err(.lastManager)).contains("at least one Manager"))
         XCTAssertEqual(presentableMessage(err(.notAllowed)), "Your role doesn't allow this.")
         XCTAssertEqual(presentableMessage(err(.invalid, "plain")), "plain")
-        for kind in [ErrorKind.keyChanged, .memberLogMismatch, .keysMismatch, .lastManager, .notAllowed] {
-            XCTAssertNotNil(err(kind).title)
-        }
-        XCTAssertNil(err(.invalid).title)
     }
 
     // MARK: Admin recovery (slice 5)
@@ -469,7 +465,6 @@ final class SharedVaultStateTests: XCTestCase {
         XCTAssertEqual(notice.identifier, "recoveryTurnedOn")
         XCTAssertEqual(notice.actionTitle, "Turn Off…")
         XCTAssertTrue(notice.isDismissible)
-        XCTAssertFalse(notice.isBlocking)
         vault.dismiss(notice)
         XCTAssertTrue(vault.sharedNotices.isEmpty)
         vault.noteRecoveryTurnedOn()

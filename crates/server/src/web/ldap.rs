@@ -18,6 +18,7 @@ use halo_server_ldap::{
     test_connection, LdapSettings, Preset, Provisioning, StepStatus, TestReport,
 };
 use serde::Deserialize;
+use uuid::Uuid;
 
 use super::flash::Flash;
 use super::format::when_opt;
@@ -38,51 +39,30 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The form's fields as typed.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct LdapForm {
-    #[serde(default)]
     enabled: Option<String>,
-    #[serde(default)]
     urls: String,
-    #[serde(default)]
     allow_unencrypted: Option<String>,
-    #[serde(default)]
     custom_ca_pem: String,
-    #[serde(default)]
     custom_ca_only: Option<String>,
-    #[serde(default)]
     bind_dn: String,
-    #[serde(default)]
     bind_password: String,
-    #[serde(default)]
     preset: String,
-    #[serde(default)]
     user_base: String,
-    #[serde(default)]
     user_filter: String,
-    #[serde(default)]
     username_attr: String,
-    #[serde(default)]
     id_attr: String,
-    #[serde(default)]
     disabled_filter: String,
-    #[serde(default)]
     group_base: String,
-    #[serde(default)]
     membership_filter: String,
-    #[serde(default)]
     group_name_attr: String,
-    #[serde(default)]
     required_group: String,
-    #[serde(default)]
     admin_group: String,
-    #[serde(default)]
     provisioning: String,
-    #[serde(default)]
     require_totp: Option<String>,
-    #[serde(default)]
     test_username: String,
     /// The preset button pressed (`/admin/ldap/preset`).
-    #[serde(default)]
     fill: String,
 }
 
@@ -298,11 +278,11 @@ pub(crate) struct SyncView {
     pub removed: u32,
     /// Failed: the reason. Paused: what would change. Ok: a warning, if any.
     pub message: Option<String>,
-    pub paused: bool,
+    pub pause: Option<Uuid>,
 }
 
 impl SyncView {
-    pub(crate) fn new(status: &SyncStatus) -> SyncView {
+    pub(crate) fn new(status: &SyncStatus, pause: Option<Uuid>) -> SyncView {
         let (outcome, class) = match status.outcome {
             SyncOutcome::Ok => ("Ok", "step-ok"),
             SyncOutcome::Failed => ("Failed", "step-failed"),
@@ -319,7 +299,7 @@ impl SyncView {
             pending: status.counts.pending,
             removed: status.counts.removed,
             message: status.error.clone().filter(|e| !e.is_empty()),
-            paused: status.outcome == SyncOutcome::Paused,
+            pause: pause.filter(|_| status.outcome == SyncOutcome::Paused),
         }
     }
 }
@@ -354,13 +334,18 @@ fn env_password() -> Option<String> {
 struct Stored {
     settings: Option<LdapSettings>,
     sync: Option<SyncStatus>,
+    pause: Option<Uuid>,
 }
 
 async fn load(state: &AppState) -> Result<Stored, AdminError> {
+    // Read the token first. If the status changes while loading, this
+    // token expires and can never approve the replacement run.
+    let pause = state.directory_pause();
     state
         .db()
-        .run(|conn| {
+        .run(move |conn| {
             Ok::<_, AdminError>(Stored {
+                pause,
                 settings: store::get_ldap_settings(conn)?,
                 sync: store::get_sync_status(conn)?,
             })
@@ -392,7 +377,10 @@ fn build_page(
         password_from_env: env_password().is_some(),
         target_changed: credentials_target_changed(shown, stored.settings.as_ref()),
         report,
-        sync: stored.sync.as_ref().map(SyncView::new),
+        sync: stored
+            .sync
+            .as_ref()
+            .map(|status| SyncView::new(status, stored.pause)),
         directory_enabled: stored.settings.as_ref().is_some_and(|s| s.enabled),
     }
 }
@@ -558,7 +546,7 @@ pub async fn test(
     let nav = Nav::new(&auth, "ldap");
     let shown = form.to_settings();
     // Incomplete settings can't be tested; say what is missing.
-    if let Err(err) = shown.check_for_test() {
+    if let Err(err) = check_for_test(&shown) {
         return rerender(
             StatusCode::BAD_REQUEST,
             &stored,
@@ -689,21 +677,9 @@ pub async fn save(
     // With the environment password set, any new target (enabled or not)
     // needs the password typed again, so a later test or enable with an empty
     // field can never send it to a target nobody confirmed.
-    if env_password().is_some() {
-        if let Err(text) = password_to_send(&form, &stored) {
-            return rerender(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &stored,
-                nav,
-                &shown,
-                &form,
-                Msgs::error(text),
-            );
-        }
-    }
-    if settings.enabled {
-        let password = match password_to_send(&form, &stored) {
-            Ok(password) => password,
+    let test_password = if settings.enabled || env_password().is_some() {
+        match password_to_send(&form, &stored) {
+            Ok(password) => settings.enabled.then_some(password),
             Err(text) => {
                 return rerender(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -714,7 +690,11 @@ pub async fn save(
                     Msgs::error(text),
                 );
             }
-        };
+        }
+    } else {
+        None
+    };
+    if let Some(password) = test_password {
         let effective = LdapSettings {
             bind_password: password,
             ..settings.clone()
@@ -800,15 +780,26 @@ pub async fn sync_now(
     )
 }
 
+#[derive(Deserialize)]
+pub struct ApplyForm {
+    pause: Option<Uuid>,
+}
+
 /// `POST /admin/ldap/sync/apply`: "Apply anyway" for a paused sync.
 pub async fn sync_apply(
     State(state): State<AppState>,
     Extension(flashes): Extension<Flashes>,
     ClientIp(ip): ClientIp,
-    AdminPost { auth, .. }: AdminPost<NoFields>,
+    AdminPost { auth, form }: AdminPost<ApplyForm>,
 ) -> Response {
+    if !form
+        .pause
+        .is_some_and(|pause| state.approve_directory_sync(pause))
+    {
+        return redirect_with(&state, &flashes, &auth, LDAP,
+            Flash::error("This paused sync is no longer current. Review the latest sync before applying changes."));
+    }
     record(&state, &auth, ip, audit::admin::LDAP_BRAKE_APPLIED).await;
-    state.request_directory_sync(true);
     tracing::info!(admin = %auth.user.username, "paused directory sync applied anyway");
     redirect_with(
         &state,
@@ -853,16 +844,10 @@ fn capitalise(text: &str) -> String {
 }
 
 /// What "Test connection" needs before it can run.
-trait CheckForTest {
-    fn check_for_test(&self) -> Result<(), String>;
-}
-
-impl CheckForTest for LdapSettings {
-    fn check_for_test(&self) -> Result<(), String> {
-        let mut complete = self.clone();
-        complete.enabled = true;
-        complete
-            .validate()
-            .map_err(|err| format!("{}.", capitalise(&err.to_string())))
-    }
+fn check_for_test(settings: &LdapSettings) -> Result<(), String> {
+    let mut complete = settings.clone();
+    complete.enabled = true;
+    complete
+        .validate()
+        .map_err(|err| format!("{}.", capitalise(&err.to_string())))
 }

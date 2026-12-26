@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::MissedTickBehavior;
 
-use crate::driver::{ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
+use crate::driver::{resolved_target, ConnectCtx, ConnectError, Driver, ReadEvent, Reader, Writer};
 use crate::events::{
     CredentialPromptKind, InputEvent, MouseButton, NetworkKind, PromptReason, SessionEvent,
     SessionState, TermSize,
@@ -359,16 +359,7 @@ impl<E: PiKvmEnvironment> Driver for PiKvmDriver<E> {
         &mut self,
         ctx: ConnectCtx<'_>,
     ) -> Result<(PiKvmReader, PiKvmWriter), ConnectError> {
-        let target = match self.env.resolve() {
-            Ok(target) => {
-                self.cached = Some(target.clone());
-                target
-            }
-            Err(e) => match &self.cached {
-                Some(target) => target.clone(),
-                None => return Err(ConnectError::Internal(e.to_string())),
-            },
-        };
+        let target = resolved_target(self.env.resolve(), &mut self.cached)?;
         let sha256 = self.trust(&ctx, &target).await?;
         if !ctx.reconnect {
             ctx.events

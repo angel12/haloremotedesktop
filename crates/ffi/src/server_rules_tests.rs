@@ -8,6 +8,7 @@ use halo_vault_log::{replay, Role, Scope};
 use uuid::Uuid;
 
 use crate::server_members_tests::{add_credential, all, kind, selected, trio, Trio};
+use crate::server_rotation_tests::log_kinds as kinds;
 use crate::server_testing::eventually;
 use crate::server_trust::test_vault;
 use crate::server_trust_tests::{create_legacy_vault, sealed_vk_for};
@@ -130,15 +131,6 @@ fn legacy_vault(
     core.lock();
     t.ada.unlock_vault(entry.id.clone()).unwrap();
     (t.ada.vault_members(entry.id).unwrap(), core, vault)
-}
-
-fn kinds(core: &crate::HaloCore) -> Vec<&'static str> {
-    core.stored_trust()
-        .unwrap()
-        .log
-        .iter()
-        .map(|e| e.body().kind_name())
-        .collect()
 }
 
 #[test]
@@ -304,6 +296,16 @@ fn members_list_the_groups_that_keep_them() {
         crate::server_rules::via_groups(&names, &[other, id, id]),
         ["eng"]
     );
+}
+
+#[test]
+fn via_groups_deduplicates_exact_names_across_case_variants() {
+    let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    let names = ids
+        .into_iter()
+        .zip(["A", "a", "A"].map(String::from))
+        .collect();
+    assert_eq!(crate::server_rules::via_groups(&names, &ids), ["A", "a"]);
 }
 
 #[test]

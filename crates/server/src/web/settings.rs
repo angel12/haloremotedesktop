@@ -60,15 +60,12 @@ pub(crate) struct SettingsPage {
 
 /// The form's fields as typed.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct SessionsForm {
-    #[serde(default)]
     access_ttl_minutes: String,
-    #[serde(default)]
     idle_limit_days: String,
-    #[serde(default)]
     passphrase_every_days: String,
     /// Empty (a form without the field) keeps the current interval.
-    #[serde(default)]
     directory_sync_minutes: String,
 }
 
@@ -114,7 +111,7 @@ impl SessionsForm {
     }
 
     /// Parses the fields; ranges are checked by `ServerSettings::validate`.
-    fn parse(&self, current: &ServerSettings) -> Result<ServerSettings, String> {
+    fn parse(&self) -> Result<impl FnOnce(&mut ServerSettings) + 'static, String> {
         let minutes: i64 =
             self.access_ttl_minutes.trim().parse().map_err(|_| {
                 "The re-check interval must be a whole number of minutes.".to_string()
@@ -130,19 +127,22 @@ impl SessionsForm {
         };
         let sync_minutes = self.directory_sync_minutes.trim();
         let directory_sync_secs = if sync_minutes.is_empty() {
-            current.directory_sync_secs
+            None
         } else {
             let minutes: i64 = sync_minutes.parse().map_err(|_| {
                 "The directory sync interval must be a whole number of minutes.".to_string()
             })?;
-            minutes.saturating_mul(60)
+            Some(minutes.saturating_mul(60))
         };
-        Ok(ServerSettings {
-            access_ttl_secs: minutes.saturating_mul(60),
-            idle_limit_days: days(&self.idle_limit_days, "idle limit")?,
-            passphrase_every_days: days(&self.passphrase_every_days, "passphrase interval")?,
-            directory_sync_secs,
-            ..*current
+        let idle = days(&self.idle_limit_days, "idle limit")?;
+        let passphrase = days(&self.passphrase_every_days, "passphrase interval")?;
+        Ok(move |settings: &mut ServerSettings| {
+            settings.access_ttl_secs = minutes.saturating_mul(60);
+            settings.idle_limit_days = idle;
+            settings.passphrase_every_days = passphrase;
+            if let Some(interval) = directory_sync_secs {
+                settings.directory_sync_secs = interval;
+            }
         })
     }
 }
@@ -157,7 +157,7 @@ pub struct AuditForm {
 impl AuditForm {
     /// Empty is Forever; anything else must be a whole number of days (the
     /// range is checked by `ServerSettings::validate`).
-    fn parse(&self, current: &ServerSettings) -> Result<ServerSettings, String> {
+    fn parse(&self) -> Result<impl FnOnce(&mut ServerSettings) + 'static, String> {
         let text = self.audit_retention_days.trim();
         let audit_retention_days = if text.is_empty() {
             None
@@ -166,9 +166,8 @@ impl AuditForm {
                 "Keep events for must be a whole number of days, or empty for Forever.".to_string()
             })?)
         };
-        Ok(ServerSettings {
-            audit_retention_days,
-            ..*current
+        Ok(move |settings: &mut ServerSettings| {
+            settings.audit_retention_days = audit_retention_days
         })
     }
 }
@@ -183,23 +182,17 @@ pub async fn page(
     auth: AdminAuth,
 ) -> Response {
     let (mut nav, flash) = Nav::with_flash(&state, &flashes, &auth, "settings");
-    let form = match SessionsForm::from_flash(&flash) {
-        Some(form) => form,
-        None => match admin::get_settings(&state).await {
-            Ok(settings) => SessionsForm::from_settings(&settings),
-            Err(err) => return super::service_error_page(&err),
-        },
+    let settings = match admin::get_settings(&state).await {
+        Ok(settings) => settings,
+        Err(err) => return super::service_error_page(&err),
     };
-    let audit_retention_days = match flash.field("audit_retention_days") {
-        Some(typed) => typed.to_string(),
-        None => match admin::get_settings(&state).await {
-            Ok(settings) => settings
-                .audit_retention_days
-                .map(|d| d.to_string())
-                .unwrap_or_default(),
-            Err(err) => return super::service_error_page(&err),
-        },
-    };
+    let form =
+        SessionsForm::from_flash(&flash).unwrap_or_else(|| SessionsForm::from_settings(&settings));
+    let audit_retention_days = flash
+        .field("audit_retention_days")
+        .map(str::to_string)
+        .or_else(|| settings.audit_retention_days.map(|days| days.to_string()))
+        .unwrap_or_default();
     let backup = match admin::last_backup(&state).await {
         Ok(backup) => backup.as_ref().map(BackupView::new),
         Err(err) => {
@@ -233,14 +226,11 @@ pub async fn save_sessions(
     ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<SessionsForm>,
 ) -> Response {
-    let saved = match admin::get_settings(&state).await {
-        Ok(current) => match form.parse(&current) {
-            Ok(settings) => admin::set_settings(&state, &auth.actor(ip), settings)
-                .await
-                .map_err(|err| error_text(&err)),
-            Err(error) => Err(error),
-        },
-        Err(err) => Err(error_text(&err)),
+    let saved = match form.parse() {
+        Ok(edit) => admin::update_settings(&state, &auth.actor(ip), edit)
+            .await
+            .map_err(|err| error_text(&err)),
+        Err(error) => Err(error),
     };
     let flash = match saved {
         Ok(()) => {
@@ -265,14 +255,11 @@ pub async fn save_audit(
     ClientIp(ip): ClientIp,
     AdminPost { auth, form }: AdminPost<AuditForm>,
 ) -> Response {
-    let saved = match admin::get_settings(&state).await {
-        Ok(current) => match form.parse(&current) {
-            Ok(settings) => admin::set_settings(&state, &auth.actor(ip), settings)
-                .await
-                .map_err(|err| error_text(&err)),
-            Err(error) => Err(error),
-        },
-        Err(err) => Err(error_text(&err)),
+    let saved = match form.parse() {
+        Ok(edit) => admin::update_settings(&state, &auth.actor(ip), edit)
+            .await
+            .map_err(|err| error_text(&err)),
+        Err(error) => Err(error),
     };
     let flash = match saved {
         Ok(()) => {
@@ -300,4 +287,40 @@ pub async fn backup_now(
         Err(err) => Flash::error(error_text(&err)),
     };
     redirect_with(&state, &flashes, &auth, SETTINGS, flash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{audit::AuditActor, testing::TestServer};
+
+    #[tokio::test]
+    async fn independently_submitted_forms_preserve_each_others_fields() {
+        let server = TestServer::start().await;
+        let actor = AuditActor::system();
+        let sessions = SessionsForm {
+            access_ttl_minutes: "15".into(),
+            ..Default::default()
+        }
+        .parse()
+        .unwrap();
+        let audit = AuditForm {
+            audit_retention_days: "90".into(),
+        }
+        .parse()
+        .unwrap();
+        admin::update_settings(&server.state, &actor, |s| s.directory_sync_secs = 7200)
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            admin::update_settings(&server.state, &actor, sessions),
+            admin::update_settings(&server.state, &actor, audit),
+        );
+        a.unwrap();
+        b.unwrap();
+        let saved = admin::get_settings(&server.state).await.unwrap();
+        assert_eq!(saved.access_ttl_secs, 900);
+        assert_eq!(saved.audit_retention_days, Some(90));
+        assert_eq!(saved.directory_sync_secs, 7200);
+    }
 }

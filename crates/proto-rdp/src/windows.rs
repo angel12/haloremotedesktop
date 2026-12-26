@@ -111,6 +111,10 @@ impl WindowTracker {
                 WindowingOrder::Window(w) => match w.body {
                     WindowOrderBody::Deleted => {
                         self.windows.remove(&w.window_id);
+                        self.z_order.retain(|&id| id != w.window_id);
+                        if self.active == Some(w.window_id) {
+                            self.active = None;
+                        }
                     }
                     _ => {
                         let entry =
@@ -255,6 +259,33 @@ mod tests {
         let windows = t.snapshot().windows;
         assert_eq!(windows.len(), 1);
         assert!(windows[0].minimized());
+    }
+
+    #[test]
+    fn reused_id_inherits_neither_focus_nor_z_order() {
+        let mut t = WindowTracker::default();
+        t.apply(&[
+            shown(1, 0, 0, 5, 5),
+            shown(2, 0, 0, 5, 5),
+            desktop(|d| {
+                d.active_window_id = Some(1);
+                d.z_order = Some(vec![2, 1]);
+            }),
+        ]);
+        assert!(t.apply(&[
+            WindowingOrder::Window(WindowOrder {
+                window_id: 1,
+                is_new: false,
+                body: WindowOrderBody::Deleted,
+            }),
+            shown(1, 0, 0, 5, 5),
+        ]));
+        let snapshot = t.snapshot();
+        assert_eq!(snapshot.active, None);
+        assert_eq!(
+            snapshot.windows.iter().map(|w| w.id).collect::<Vec<_>>(),
+            [2, 1]
+        );
     }
 
     #[test]

@@ -637,24 +637,29 @@ mod tests {
         let push = |records: &[RecordIn]| {
             apply_push(&conn, vault, &manager, records, 1).unwrap();
         };
-        push(&[rec("live", "host", 0, 1), rec("gone", "host", 0, 1)]);
-        let gone = changes(&conn, vault, &manager, 0, 100)
-            .unwrap()
-            .records
-            .into_iter()
-            .find(|r| r.id == "gone")
-            .unwrap();
+        push(&[
+            rec("live", "host", 0, 1),
+            rec("gone", "host", 0, 1),
+            rec("ov", "overlay", 0, 1),
+        ]);
         push(&[RecordIn {
             deleted: true,
             envelope: Blob::default(),
-            ..rec("gone", "host", gone.seq, 1)
+            ..rec("gone", "host", 2, 1)
         }]);
+        // A stale sequence would mask failure to exclude tombstones or overlays.
+        let current = changes(&conn, vault, &manager, 0, 100).unwrap().records;
+        let at_head = |id: &str| {
+            let record = current.iter().find(|r| r.id == id).unwrap();
+            staged(id, record.seq, 1)
+        };
         let unknown = unstageable_ids(
             &conn,
             vault,
             &[
-                staged("live", 1, 1),
-                staged("gone", 1, 1),
+                at_head("live"),
+                at_head("gone"),
+                at_head("ov"),
                 staged("never", 1, 1),
                 staged("never", 1, 2),
                 StagedRecord {
@@ -664,12 +669,12 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(unknown, vec!["gone".to_string(), "never".to_string()]);
+        assert_eq!(unknown, ["gone", "never", "ov"]);
         // Another vault's live record is not this vault's.
         let other = Uuid::new_v4();
         create_vault(&conn, other, ada, &[1], 0).unwrap();
         assert_eq!(
-            unstageable_ids(&conn, other, &[staged("live", 1, 1)]).unwrap(),
+            unstageable_ids(&conn, other, &[at_head("live")]).unwrap(),
             vec!["live".to_string()]
         );
     }
@@ -732,14 +737,7 @@ mod tests {
             ..rec(id, rtype, 0, 1)
         };
         apply_push(&conn, vault, &manager, &[big("x", "host")], 1).unwrap();
-        let live: i64 = conn
-            .query_row(
-                "SELECT SUM(LENGTH(envelope)) FROM records WHERE vault_id = ?1",
-                [vault],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(live, 1024);
+        assert_eq!(staging_cap(&conn, vault, 0).unwrap(), 2048);
         assert_eq!(
             staging_cap(&conn, vault, MIN_STAGED_BYTES).unwrap(),
             MIN_STAGED_BYTES

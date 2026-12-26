@@ -56,14 +56,10 @@ async fn a_recording_replays_to_the_same_frame() {
 
     let (w, h, px) = replay(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!((w, h), (320, 200));
-    let opaque: Vec<u8> = want
-        .chunks(4)
-        .flat_map(|p| [p[0], p[1], p[2], 0xff])
-        .collect();
     let replayed: Vec<u8> = px
         .chunks(4)
         .flat_map(|p| [p[0], p[1], p[2], 0xff])
         .collect();
-    assert_eq!(image_hash(&replayed), image_hash(&opaque));
+    assert_eq!(image_hash(&replayed), image_hash(&want));
     std::fs::remove_dir_all(&dir).unwrap();
 }

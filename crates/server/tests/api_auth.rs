@@ -4,10 +4,9 @@ mod common;
 
 use common::{client, expect_error, sign_in, sign_in_request};
 use halo_server::store;
-use halo_server::testing::{TestServer, TestUser};
+use halo_server::testing::{wrong_totp, TestServer, TestUser};
 use halo_server_api::{
-    Blob, ErrorCode, InviteInfo, KeyPair, RefreshResponse, SignInRequest, SignInResponse,
-    MAX_BODY_BYTES,
+    Blob, ErrorCode, KeyPair, RefreshResponse, SignInRequest, SignInResponse, MAX_BODY_BYTES,
 };
 use halo_server_auth::{hash_token, new_token, INVITE_TTL_SECS};
 use reqwest::StatusCode;
@@ -95,8 +94,7 @@ async fn sign_in_with_code(server: &TestServer, ada: &TestUser, code: &str) -> r
 }
 
 fn wrong_code(server: &TestServer, ada: &TestUser) -> String {
-    let good: u32 = server.totp(ada).parse().unwrap();
-    format!("{:06}", (good + 1) % 1_000_000)
+    wrong_totp(ada.totp_secret.as_bytes(), server.state.now())
 }
 
 #[tokio::test]
@@ -113,6 +111,7 @@ async fn wrong_codes_back_off_like_wrong_passwords_and_five_lock() {
     let err = expect_error(resp, 429, ErrorCode::Throttled).await;
     assert_eq!(err.retry_after, Some(2));
     server.clock.advance(2);
+    let wrong = wrong_code(&server, &ada);
     let resp = sign_in_with_code(&server, &ada, &wrong).await;
     let err = expect_error(resp, 429, ErrorCode::TotpLocked).await;
     assert_eq!(err.retry_after, Some(900));
@@ -142,8 +141,8 @@ async fn a_code_signs_in_once() {
     sign_in(&server, &ada).await;
 }
 
-/// Fires `n` sign-ins at once from one address; returns how many got each status.
-async fn parallel_sign_ins(server: &TestServer, req: SignInRequest, n: usize) -> (usize, usize) {
+/// Fires `n` sign-ins at once from one address; counts attempts that reached credential checks.
+async fn parallel_sign_ins(server: &TestServer, req: SignInRequest, n: usize) -> usize {
     let mut tasks = Vec::new();
     for _ in 0..n {
         let (url, req) = (server.api("/auth/signin"), req.clone());
@@ -158,15 +157,15 @@ async fn parallel_sign_ins(server: &TestServer, req: SignInRequest, n: usize) ->
                 .as_u16()
         }));
     }
-    let (mut checked, mut refused) = (0, 0);
+    let mut checked = 0;
     for task in tasks {
         match task.await.unwrap() {
             401 => checked += 1,
-            429 => refused += 1,
+            429 => (),
             other => panic!("unexpected status {other}"),
         }
     }
-    (checked, refused)
+    checked
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -175,16 +174,21 @@ async fn parallel_wrong_codes_get_no_more_tries_than_serial_ones() {
     let ada = server.add_user("ada", "password-1").await;
     let mut req = sign_in_request(&server, &ada);
     req.totp = wrong_code(&server, &ada);
-    let (checked, refused) = parallel_sign_ins(&server, req.clone(), 40).await;
-    assert!(checked <= 4, "{checked} codes checked in parallel");
-    assert_eq!(checked + refused, 40);
+    let checked = parallel_sign_ins(&server, req.clone(), 40).await;
+    assert!(
+        (1..=4).contains(&checked),
+        "{checked} codes checked in parallel"
+    );
     // Wrong passwords from the same address, other usernames: same bound.
     let server = TestServer::start().await;
     server.add_user("bob", "password-2").await;
     req.username = "bob".into();
     req.password = "wrong-password".into();
-    let (checked, _) = parallel_sign_ins(&server, req, 40).await;
-    assert!(checked <= 4, "{checked} passwords checked in parallel");
+    let checked = parallel_sign_ins(&server, req, 40).await;
+    assert!(
+        (1..=4).contains(&checked),
+        "{checked} passwords checked in parallel"
+    );
 }
 
 #[tokio::test]
@@ -509,13 +513,9 @@ async fn invite_lookup_shows_username_and_server_only() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let info: InviteInfo = resp.json().await.unwrap();
     assert_eq!(
-        info,
-        InviteInfo {
-            username: "newbie".into(),
-            server: "https://halo.example.com".into()
-        }
+        resp.json::<serde_json::Value>().await.unwrap(),
+        json!({"username": "newbie", "server": "https://halo.example.com"})
     );
     let resp = client()
         .get(server.api(&format!("/invite/{}", used.token)))

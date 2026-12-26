@@ -92,7 +92,7 @@ pub(crate) fn wait_rotated(t: &Trio, key_id: u32) {
     });
 }
 
-fn log_kinds(core: &HaloCore) -> Vec<&'static str> {
+pub(crate) fn log_kinds(core: &HaloCore) -> Vec<&'static str> {
     core.stored_trust()
         .unwrap()
         .log

@@ -28,6 +28,11 @@ const MAX_IDLE: usize = 4;
 /// Ids per lookup query (R4).
 const ID_BATCH: usize = 50;
 
+enum SearchLimit {
+    Complete(usize),
+    Suggestions(usize),
+}
+
 /// A directory account as Halo sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryUser {
@@ -87,7 +92,7 @@ struct Inner {
     record: Option<PeerCert>,
     idle: Mutex<Vec<Ldap>>,
     /// Bounds concurrent service connections (idle and in use) to `MAX_IDLE`.
-    permits: Arc<Semaphore>,
+    permits: Semaphore,
 }
 
 /// A directory client: settings, a TLS config, and up to four pooled service
@@ -281,7 +286,7 @@ impl Directory {
                 tls,
                 record,
                 idle: Mutex::new(Vec::new()),
-                permits: Arc::new(Semaphore::new(MAX_IDLE)),
+                permits: Semaphore::new(MAX_IDLE),
             }),
         })
     }
@@ -387,9 +392,21 @@ impl Directory {
 
     /// A one-entry read of `base` (base scope), for "is it readable".
     pub(crate) async fn read_base(&self, base: &str) -> Result<(), DirectoryError> {
-        self.search_raw(base, Scope::Base, "(objectClass=*)", &["1.1"], 1)
-            .await
-            .map(|_| ())
+        let entries = self
+            .search_raw(
+                base,
+                Scope::Base,
+                "(objectClass=*)",
+                &["1.1"],
+                SearchLimit::Complete(1),
+            )
+            .await?;
+        if entries.is_empty() {
+            return Err(DirectoryError::Protocol(
+                "the user base search returned no visible entry".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn checkin(&self, ldap: Ldap) {
@@ -408,21 +425,23 @@ impl Directory {
         scope: Scope,
         filter: &str,
         attrs: &[&str],
-        limit: usize,
+        limit: SearchLimit,
     ) -> Result<Vec<SearchEntry>, DirectoryError> {
+        let size = match limit {
+            SearchLimit::Complete(n) | SearchLimit::Suggestions(n) => n,
+        };
         // At most four service connections at once; the permit lives until the search is done.
         let _permit = self
             .inner
             .permits
-            .clone()
-            .acquire_owned()
+            .acquire()
             .await
             .map_err(|_| DirectoryError::Protocol("connection pool closed".to_string()))?;
         for attempt in 0..2 {
             let (mut ldap, pooled) = self.checkout().await?;
             let r = ldap
                 .with_search_options(
-                    SearchOptions::new().sizelimit(limit.try_into().unwrap_or(i32::MAX)),
+                    SearchOptions::new().sizelimit(size.try_into().unwrap_or(i32::MAX)),
                 )
                 .with_timeout(OP_TIMEOUT)
                 .search(base, scope, filter, attrs.to_vec())
@@ -431,10 +450,9 @@ impl Directory {
                 Ok(ldap3::SearchResult(entries, res)) => {
                     match res.rc {
                         0 => {}
-                        // 4 = size limit exceeded: with a limit we asked for, the entries
-                        // returned are the answer. Without one, the server cut the answer
-                        // short and a partial result must never pass for a full one.
-                        4 if limit > 0 => {}
+                        // A server can cap a two-entry uniqueness check at one.
+                        // Only suggestions can use a truncated result.
+                        4 if matches!(limit, SearchLimit::Suggestions(_)) => {}
                         4 => {
                             return Err(DirectoryError::Protocol(
                                 "the directory's size limit was reached; the answer would be \
@@ -484,7 +502,7 @@ impl Directory {
         base: &str,
         scope: Scope,
         extra: &str,
-        limit: usize,
+        limit: SearchLimit,
     ) -> Result<Vec<SearchEntry>, DirectoryError> {
         let s = &self.inner.settings;
         let filter = if extra.is_empty() {
@@ -530,7 +548,13 @@ impl Directory {
                     .collect();
                 let filter = format!("(&(|{ids}){})", s.disabled_filter);
                 let hit = self
-                    .search_raw(&s.user_base, Scope::Subtree, &filter, &["1.1"], 0)
+                    .search_raw(
+                        &s.user_base,
+                        Scope::Subtree,
+                        &filter,
+                        &["1.1"],
+                        SearchLimit::Complete(0),
+                    )
                     .await?;
                 let dns: HashSet<String> = hit.iter().map(|e| normalize_dn(&e.dn)).collect();
                 for u in chunk {
@@ -557,7 +581,7 @@ impl Directory {
                 Scope::Subtree,
                 &filter,
                 &["1.1"],
-                0,
+                SearchLimit::Complete(0),
             )
             .await?;
         Ok(found.into_iter().map(|e| e.dn).collect())
@@ -578,7 +602,12 @@ impl Directory {
         let s = &self.inner.settings;
         let extra = format!("({}={})", s.username_attr, escape_filter_value(username));
         let found = self
-            .search_user_entries(&s.user_base, Scope::Subtree, &extra, 2)
+            .search_user_entries(
+                &s.user_base,
+                Scope::Subtree,
+                &extra,
+                SearchLimit::Complete(2),
+            )
             .await?;
         // Zero or several matches are not a sign-in.
         let Some(dn) = (found.len() == 1).then(|| found[0].dn.clone()) else {
@@ -606,7 +635,9 @@ impl Directory {
             _ => return Ok(BindOutcome::WrongCredentials),
         }
 
-        let entries = self.search_user_entries(&dn, Scope::Base, "", 0).await?;
+        let entries = self
+            .search_user_entries(&dn, Scope::Base, "", SearchLimit::Complete(0))
+            .await?;
         let mut users = self.hydrate(entries, true).await?;
         match users.pop() {
             Some(u) if users.is_empty() => Ok(BindOutcome::Ok(u)),
@@ -622,7 +653,12 @@ impl Directory {
         let s = &self.inner.settings;
         let extra = format!("({}={})", s.username_attr, escape_filter_value(username));
         let entries = self
-            .search_user_entries(&s.user_base, Scope::Subtree, &extra, 2)
+            .search_user_entries(
+                &s.user_base,
+                Scope::Subtree,
+                &extra,
+                SearchLimit::Complete(2),
+            )
             .await?;
         if entries.len() != 1 {
             return Ok(None);
@@ -645,7 +681,12 @@ impl Directory {
                 .collect();
             let extra = format!("(|{or})");
             let entries = self
-                .search_user_entries(&s.user_base, Scope::Subtree, &extra, 0)
+                .search_user_entries(
+                    &s.user_base,
+                    Scope::Subtree,
+                    &extra,
+                    SearchLimit::Complete(0),
+                )
                 .await?;
             for u in self.hydrate(entries, true).await? {
                 out.insert(u.directory_id.clone(), u);
@@ -667,7 +708,12 @@ impl Directory {
         let s = &self.inner.settings;
         let extra = format!("({}={}*)", s.username_attr, escape_filter_value(prefix));
         let entries = self
-            .search_user_entries(&s.user_base, Scope::Subtree, &extra, limit)
+            .search_user_entries(
+                &s.user_base,
+                Scope::Subtree,
+                &extra,
+                SearchLimit::Suggestions(limit),
+            )
             .await?;
         let mut users = self.hydrate(entries, false).await?;
         users.truncate(limit);
@@ -699,7 +745,7 @@ impl Directory {
                 Scope::Subtree,
                 &filter,
                 &[s.group_name_attr.as_str()],
-                limit,
+                SearchLimit::Suggestions(limit),
             )
             .await?;
         Ok(entries

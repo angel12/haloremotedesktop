@@ -11,7 +11,7 @@
 //! seed is sealed for the current key.
 
 use halo_server_api::RequestState;
-use halo_vault_log::{LogEntry, PublicKeys, SignedKeyReset};
+use halo_vault_log::{PublicKeys, SignedKeyReset};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
@@ -907,18 +907,11 @@ pub fn logged_vaults(conn: &Connection, user: Uuid) -> Result<Vec<LoggedVault>, 
         let rows = stmt.query_map([user], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<Result<_, _>>()?
     };
-    let corrupt = |_| StoreError::Corrupt("membership log");
     let mut out = Vec::new();
     for (vault_id, recoverable) in candidates {
-        let entries = super::load_log(conn, vault_id)?
-            .iter()
-            .map(|bytes| LogEntry::from_bytes(bytes))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(corrupt)?;
-        if entries.is_empty() {
+        let Some(state) = super::replay_stored(conn, vault_id)? else {
             continue;
-        }
-        let state = halo_vault_log::replay(vault_id, &entries).map_err(corrupt)?;
+        };
         if let Some(member) = state.member(user) {
             out.push(LoggedVault {
                 vault_id,
@@ -1171,12 +1164,7 @@ mod tests {
             [ada],
         )
         .unwrap();
-        let listed: Vec<_> = recoverable_pending(&conn)
-            .unwrap()
-            .iter()
-            .map(|p| (p.vault_id, p.user_id))
-            .collect();
-        assert_eq!(listed, vec![(on, ada)]);
+        assert_eq!(listed(&conn), [(on, ada)]);
         // Reset keys leave nothing to recover from: no longer listed.
         assert!(crate::store::reset_key_pair(&conn, ada, 21).unwrap());
         assert!(recoverable_pending(&conn).unwrap().is_empty());

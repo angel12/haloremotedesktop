@@ -35,13 +35,7 @@ impl Account {
     pub async fn new(server: &TestServer, name: &str) -> Account {
         let user = server.add_user(name, "password-1").await;
         let session = sign_in(server, &user).await;
-        ensure_keys(server, &session).await;
-        Account {
-            api: server.api(""),
-            name: name.into(),
-            keys: keys_for(session.user_id),
-            session,
-        }
+        Self::adopt(server, name, session, true).await
     }
 
     /// An account for a session that already exists (a directory user's),
@@ -150,8 +144,7 @@ impl Account {
     /// The entry carrying `body` that follows the server's log, signed by
     /// this account.
     pub async fn entry(&self, vault: Uuid, body: EntryBody) -> LogEntry {
-        let state = self.state(vault).await;
-        sign_entry(&self.keys, state.next_entry(self.id(), 1_700_000_100, body))
+        self.entry_by(self, vault, body).await
     }
 
     /// As [`entry`](Self::entry) but signed by `signer`, who needn't be able
@@ -300,24 +293,36 @@ pub async fn open_stream(server: &TestServer, session: &SignInResponse) -> Socke
     socket
 }
 
-/// The next text message as an event (skipping pings); `None` on a timeout
-/// or a closed socket.
+/// Wait for one event or closure under a single deadline, including pings.
 pub async fn next_event(socket: &mut Socket) -> Option<StreamEvent> {
-    loop {
-        let message = tokio::time::timeout(WAIT, socket.next())
-            .await
-            .ok()??
-            .ok()?;
-        match message {
-            Message::Text(text) => return Some(serde_json::from_str(text.as_str()).unwrap()),
-            Message::Ping(_) | Message::Pong(_) => continue,
-            _ => return None,
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Text(text))) => return Some(serde_json::from_str(&text).unwrap()),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Close(_))) | None => return None,
+                other => panic!("expected a stream event or close, received {other:?}"),
+            }
         }
-    }
+    })
+    .await
+    .expect("timed out waiting for a stream event or close")
 }
 
 /// Asserts nothing arrives within a short while.
 pub async fn assert_quiet(socket: &mut Socket) {
     let waited = tokio::time::timeout(Duration::from_millis(300), socket.next()).await;
     assert!(waited.is_err(), "unexpected stream message: {waited:?}");
+}
+
+/// Ada adds `user` with the keys the scope needs (a CAK for All, a
+/// credential key per selected id).
+pub async fn add(ada: &Account, vault: Uuid, user: &Account, role: Role, scope: Scope) {
+    let grant = match &scope {
+        Scope::All => grant_keys(user.id(), true, &[]),
+        Scope::None => grant_keys(user.id(), false, &[]),
+        Scope::Selected(ids) => grant_keys(user.id(), false, ids),
+    };
+    let body = ada.add_body(vault, user, role, scope);
+    ada.append_ok(vault, body, Some(grant)).await;
 }

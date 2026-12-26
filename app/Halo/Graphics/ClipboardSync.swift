@@ -136,10 +136,7 @@ struct ClipboardSync {
     mutating func shouldSend(changeCount: Int, forPaste: Bool = false) -> Bool {
         guard enabled, automatic || forPaste else { return false }
         guard changeCount != seen || (forPaste && pasteOnly == changeCount) else { return false }
-        retryAfterEcho = nil
-        localOffer = nil
-        pasteOnly = nil
-        seen = changeCount
+        wrote(changeCount: changeCount)
         return true
     }
 

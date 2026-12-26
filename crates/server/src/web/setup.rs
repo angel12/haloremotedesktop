@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::qr::TotpView;
 use super::session::{self, AdminPost, NoFields, PublicPost};
-use super::{error_status, error_text, message_page, render};
+use super::{error_status, error_text, message_page, render, service_error_page};
 use crate::admin::{self, AdminError, SetupTarget};
 use crate::api::extract::ClientIp;
 use crate::audit::{self, AuditActor, AuditEvent};
@@ -370,7 +370,7 @@ pub async fn setup_page(
     let target = match admin::check_setup_token(&state, &token).await {
         Ok(target) => target,
         Err(AdminError::InvalidLink) => return invalid_link(&state, ip).await,
-        Err(err) => return render_error(&err),
+        Err(err) => return service_error_page(&err),
     };
     let (csrf, cookie) = session::form_token(&state, &headers);
     let (first_admin, username) = match target {
@@ -390,10 +390,6 @@ pub async fn setup_page(
         error: None,
     };
     session::with_cookie(render(StatusCode::OK, &page), cookie)
-}
-
-fn render_error(err: &AdminError) -> Response {
-    message_page(error_status(err), "Error", &error_text(err), None)
 }
 
 #[derive(Deserialize)]
@@ -425,7 +421,7 @@ pub async fn setup(
     let target = match admin::check_setup_token(&state, &form.token).await {
         Ok(target) => target,
         Err(AdminError::InvalidLink) => return invalid_link(&state, ip).await,
-        Err(err) => return render_error(&err),
+        Err(err) => return service_error_page(&err),
     };
     let Ok(secret) = TotpSecret::from_base32(&form.secret) else {
         return message_page(
@@ -470,7 +466,9 @@ pub async fn setup(
         Ok(_) if first_admin => see_other("/admin/setup/done", None),
         Ok(_) => see_other("/admin/setup/done?reset=1", None),
         Err(AdminError::InvalidLink) => invalid_link(&state, ip).await,
-        Err(err) if error_status(&err) == StatusCode::INTERNAL_SERVER_ERROR => render_error(&err),
+        Err(err) if error_status(&err) == StatusCode::INTERNAL_SERVER_ERROR => {
+            service_error_page(&err)
+        }
         Err(err) => again(error_status(&err), error_text(&err)),
     }
 }

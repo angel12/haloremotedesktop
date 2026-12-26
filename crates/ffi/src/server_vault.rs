@@ -10,8 +10,8 @@
 //! [`ServerEngine`] adapts the passive [`SyncEngine`] to `halo-sync-http`'s
 //! [`Engine`] trait. Server vaults never send or take the vault header record.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use halo_core_model::Tree;
 use halo_core_store::{sync_keys, Repository, Store, VaultKeys};
@@ -40,6 +40,29 @@ pub(crate) const META_SERVER_GRANT: &str = "server_grant";
 /// The user id the grant is sealed for (its associated data).
 pub(crate) const META_SERVER_USER: &str = "server_user";
 
+/// One background pass per vault in each operation's registry.
+pub(crate) struct PassGuard {
+    passes: &'static Mutex<HashSet<Uuid>>,
+    vault: Uuid,
+}
+
+impl PassGuard {
+    pub(crate) fn claim(passes: &'static Mutex<HashSet<Uuid>>, vault: Uuid) -> Option<Self> {
+        let mut held = passes.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.insert(vault) {
+            return None;
+        }
+        Some(Self { passes, vault })
+    }
+}
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        let mut held = self.passes.lock().unwrap_or_else(|e| e.into_inner());
+        held.remove(&self.vault);
+    }
+}
+
 /// Passphrase and Recovery Key unlocks don't apply to a server-only header.
 pub(crate) fn refuse_secret_unlock(header: &VaultHeader) -> Result<(), HaloError> {
     if header.has_secret_wraps() {
@@ -55,63 +78,41 @@ fn st(e: halo_core_store::StoreError) -> HaloError {
     HaloError::from_store(e)
 }
 
-/// A server vault's own state, kept across a restore into it: the cached
-/// grant, the user it is sealed for, the verified log and checkpoint (a
-/// restore must not roll the checkpoint back), and the `server:` sync account.
-pub(crate) struct ServerState {
-    grant: Option<Vec<u8>>,
-    user: Option<Vec<u8>>,
-    log: Option<Vec<u8>>,
-    checkpoint: Option<Vec<u8>>,
-    account: Vec<u8>,
-}
-
-/// The server state of `live` when its sync account is a server's. A store
-/// whose meta can't be read has none to carry.
-pub(crate) fn server_state_of(live: &Store) -> Option<ServerState> {
-    let account = live.meta_get(META_ACCOUNT).ok()??;
-    if !account.starts_with(SERVER_ACCOUNT_PREFIX.as_bytes()) {
-        return None;
-    }
-    Some(ServerState {
-        grant: live.meta_get(META_SERVER_GRANT).ok()?,
-        user: live.meta_get(META_SERVER_USER).ok()?,
-        log: live.meta_get(META_SERVER_LOG).ok()?,
-        checkpoint: live.meta_get(META_SERVER_CHECKPOINT).ok()?,
-        account,
-    })
-}
-
 /// Gives a prepared restore (`staged`, before it replaces the live database)
 /// the live vault's server state, or none at all.
 ///
-/// With `carried` (the live vault syncs with a server), the copy gets the
+/// When the live vault syncs with a server, the copy gets the
 /// live grant, user and account and awaits a first fetch, whatever the
 /// backup had: the vault stays the server vault it is registered as and
-/// unlocks with the grant. Without, the server-only keys a backup may still
+/// unlocks with the grant. Otherwise, the server-only keys a backup may still
 /// carry (one made before backups dropped them) are removed, and a `server:`
 /// account with them, sync off: the copy is a plain vault, not half a server
 /// vault. Another account (iCloud) stays as the backup has it.
 pub(crate) fn settle_restored_server_state(
     staged: &mut Store,
-    carried: Option<ServerState>,
+    live: &Store,
 ) -> Result<(), halo_core_store::StoreError> {
-    let set = |store: &mut Store, key: &str, value: Option<&[u8]>| match value {
-        Some(value) => store.meta_set(key, value),
-        None => store.meta_remove(key),
-    };
-    match carried {
-        Some(state) => {
-            set(staged, META_SERVER_GRANT, state.grant.as_deref())?;
-            set(staged, META_SERVER_USER, state.user.as_deref())?;
-            set(staged, META_SERVER_LOG, state.log.as_deref())?;
-            set(staged, META_SERVER_CHECKPOINT, state.checkpoint.as_deref())?;
-            staged.meta_set(META_ACCOUNT, &state.account)?;
+    // A missing key is valid. An unreadable account or checkpoint must abort
+    // the restore before the live database is replaced.
+    match live.meta_get(META_ACCOUNT)? {
+        Some(account) if account.starts_with(SERVER_ACCOUNT_PREFIX.as_bytes()) => {
+            for key in [
+                META_SERVER_GRANT,
+                META_SERVER_USER,
+                META_SERVER_LOG,
+                META_SERVER_CHECKPOINT,
+            ] {
+                match live.meta_get(key)? {
+                    Some(value) => staged.meta_set(key, &value)?,
+                    None => staged.meta_remove(key)?,
+                }
+            }
+            staged.meta_set(META_ACCOUNT, &account)?;
             // The sync starts over, so what the old cursor covered is moot.
             staged.meta_remove(META_SERVER_COVERAGE)?;
             staged.meta_set(sync_keys::PHASE, sync_keys::PHASE_AWAITING)?;
         }
-        None => {
+        _ => {
             for key in [
                 META_SERVER_GRANT,
                 META_SERVER_USER,
@@ -680,6 +681,43 @@ mod tests {
         core.create_server_vault(vault, vault_keys.clone(), &cache, user)
             .unwrap();
         (dir, core, vault_keys, cache)
+    }
+
+    #[test]
+    fn unreadable_server_metadata_aborts_both_restore_paths() {
+        let (dir, core) = crate::halo_core::unlocked_test_core();
+        let backup = dir.path().join("backup.sqlite");
+        let path = backup.to_str().unwrap().to_owned();
+        core.export_backup(path.clone()).unwrap();
+        let db = dir.path().join("halo.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![META_ACCOUNT, b"server:test".as_slice()],
+            )
+            .unwrap();
+            // SQLite accepts an integer here, but meta_get requires a blob.
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, 1)",
+                [META_SERVER_CHECKPOINT],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            core.restore_backup(path.clone()).unwrap_err().kind(),
+            ErrorKind::Storage
+        );
+        assert_eq!(core.state(), VaultState::Unlocked);
+        drop(core);
+        let mut live = Store::open(&db).unwrap();
+        live.meta_set(META_HEADER, b"broken").unwrap();
+        drop(live);
+        let err = crate::recover_backup(dir.path().to_str().unwrap().into(), path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Storage);
+        let live = Store::open(&db).unwrap();
+        assert_eq!(live.meta_get(META_HEADER).unwrap().unwrap(), b"broken");
+        assert!(!dir.path().join("snapshots").exists());
     }
 
     #[test]

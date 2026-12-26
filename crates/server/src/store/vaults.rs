@@ -514,10 +514,7 @@ mod tests {
             CreateVault::ExistsLive
         );
         let grant = grant_for(&conn, id, ada.id).unwrap().unwrap();
-        assert_eq!(
-            (grant.role, grant.scope.clone()),
-            (Role::Manager, Scope::All)
-        );
+        assert_eq!((grant.role, grant.scope), (Role::Manager, Scope::All));
         assert_eq!(grant.wrapped_vk, vec![5; 40]);
         assert!(grant_for(&conn, id, bob.id).unwrap().is_none());
         let mine = vaults_for_user(&conn, ada.id).unwrap();
@@ -588,10 +585,7 @@ mod tests {
             CreateVault::Created
         );
         let grant = grant_for(&conn, id, ada.id).unwrap().unwrap();
-        assert_eq!(
-            (grant.role, grant.scope.clone()),
-            (Role::Manager, Scope::All)
-        );
+        assert_eq!((grant.role, grant.scope), (Role::Manager, Scope::All));
         assert_eq!((grant.key_id, grant.cak_key_id), (1, 2));
         assert_eq!(grant.wrapped_cak, Some(vec![6; 40]));
         assert_eq!(grant.wrapped_cks, vec![]);

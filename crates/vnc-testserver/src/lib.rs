@@ -11,8 +11,9 @@ use halo_proto_vnc::decode::ZrleEncoder;
 use halo_proto_vnc::messages::{self as m, PixelFormat};
 use num_bigint::{BigUint, RandBigInt};
 use rand::RngCore;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -189,17 +190,17 @@ impl TestVncServer {
             .expect("bind a local port")
     }
 
-    pub async fn start_on(addr: &str, config: TestVncConfig) -> std::io::Result<TestVncServer> {
+    pub async fn start_on(addr: &str, mut config: TestVncConfig) -> std::io::Result<TestVncServer> {
         let listener = TcpListener::bind(addr).await?;
         let port = listener.local_addr()?.port();
         let frame = Frame {
             w: config.width,
             h: config.height,
-            pixels: match &config.picture {
+            pixels: match config.picture.take() {
                 Some(p)
                     if p.len() == usize::from(config.width) * usize::from(config.height) * 4 =>
                 {
-                    p.clone()
+                    p
                 }
                 _ => pattern(config.width, config.height),
             },
@@ -219,15 +220,16 @@ impl TestVncServer {
                     continue;
                 }
                 lock(&accept_state.log).connections += 1;
-                // A pipe the server can cut, so tests can simulate a lost network.
-                let (ours, theirs) = tokio::io::duplex(256 * 1024);
-                let pipe = tokio::spawn(async move {
-                    let (mut tcp, mut ours) = (stream, ours);
-                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ours).await;
-                });
                 let (tx, rx) = mpsc::unbounded_channel();
-                lock(&accept_state.sessions).push((pipe.abort_handle(), tx.clone()));
-                tokio::spawn(serve(accept_state.clone(), theirs, tx, rx));
+                let state = accept_state.clone();
+                let sender = tx.clone();
+                // Register before the task can prune its own closed channel.
+                let mut sessions = lock(&accept_state.sessions);
+                let session = tokio::spawn(async move {
+                    serve(&state, stream, tx, rx).await;
+                    lock(&state.sessions).retain(|(_, tx)| !tx.is_closed());
+                });
+                sessions.push((session.abort_handle(), sender));
             }
         })
         .abort_handle();
@@ -267,7 +269,7 @@ impl TestVncServer {
         self.state.notify_all(|| Push::Changed);
     }
 
-    /// Copies a rectangle within the frame and sends it as CopyRect.
+    /// Copies a rectangle within the frame and uses CopyRect for clients that support it.
     pub fn copy(&self, src_x: u16, src_y: u16, x: u16, y: u16, w: u16, h: u16) {
         {
             let mut f = lock(&self.state.frame);
@@ -295,39 +297,35 @@ impl TestVncServer {
 
     /// Cuts every live connection: clients see their TCP stream end.
     pub fn drop_connections(&self) {
-        for (pipe, _) in lock(&self.state.sessions).drain(..) {
-            pipe.abort();
+        for (session, _) in lock(&self.state.sessions).drain(..) {
+            session.abort();
         }
     }
 }
 
 async fn serve(
-    state: Arc<State>,
-    stream: DuplexStream,
+    state: &State,
+    stream: TcpStream,
     tx: mpsc::UnboundedSender<Push>,
     rx: mpsc::UnboundedReceiver<Push>,
 ) {
-    let (mut rd, mut wr) = tokio::io::split(stream);
-    let Ok(apple) = handshake(&state, &mut rd, &mut wr).await else {
+    let (mut rd, mut wr) = stream.into_split();
+    let Ok(apple) = handshake(state, &mut rd, &mut wr).await else {
         return;
     };
-    let encodings = Arc::new(Mutex::new(Vec::new()));
-    let watching = Arc::new(AtomicBool::new(false));
-    tokio::spawn(writer(
-        state.clone(),
-        wr,
-        rx,
-        encodings.clone(),
-        apple.then(|| watching.clone()),
-    ));
-    let _ = reader(&state, &mut rd, &tx, &encodings, &watching).await;
+    let encodings = Mutex::new(Vec::new());
+    let watching = AtomicBool::new(false);
+    tokio::select! {
+        _ = reader(state, &mut rd, &tx, &encodings, &watching) => {}
+        _ = writer(state, wr, rx, &encodings, apple.then_some(&watching)) => {}
+    }
 }
 
 /// Runs the handshake; true when the client answered Apple's revision.
 async fn handshake(
     state: &State,
-    rd: &mut ReadHalf<DuplexStream>,
-    wr: &mut WriteHalf<DuplexStream>,
+    rd: &mut OwnedReadHalf,
+    wr: &mut OwnedWriteHalf,
 ) -> std::io::Result<bool> {
     let config = &state.config;
     let version: &[u8] = if config.apple_version {
@@ -423,7 +421,7 @@ async fn handshake(
 
 async fn reader(
     state: &State,
-    rd: &mut ReadHalf<DuplexStream>,
+    rd: &mut OwnedReadHalf,
     tx: &mpsc::UnboundedSender<Push>,
     encodings: &Mutex<Vec<i32>>,
     watching: &AtomicBool,
@@ -550,12 +548,12 @@ async fn reader(
 }
 
 async fn writer(
-    state: Arc<State>,
-    mut wr: WriteHalf<DuplexStream>,
+    state: &State,
+    mut wr: OwnedWriteHalf,
     mut rx: mpsc::UnboundedReceiver<Push>,
-    encodings: Arc<Mutex<Vec<i32>>>,
+    encodings: &Mutex<Vec<i32>>,
     // On Apple's revision: whether the client started AutoPasteboard.
-    watching: Option<Arc<AtomicBool>>,
+    watching: Option<&AtomicBool>,
 ) -> std::io::Result<()> {
     let mut zrle = ZrleEncoder::default();
     let mut pasteboard = String::new();
@@ -571,7 +569,7 @@ async fn writer(
             Push::Resized(status) => ext_status = Some(status),
             Push::Copied(c) => copies.push(c),
             Push::Clipboard(text) => {
-                match &watching {
+                match watching {
                     // A Mac says its pasteboard changed, after a heartbeat.
                     Some(w) if w.load(Ordering::SeqCst) => {
                         pasteboard = text;
@@ -595,7 +593,7 @@ async fn writer(
         if only_copies && copies.is_empty() {
             continue;
         }
-        let encs = lock(&encodings).clone();
+        let encs = lock(encodings).clone();
         let (w, h, pixels) = {
             let f = lock(&state.frame);
             (f.w, f.h, f.pixels.clone())
@@ -620,7 +618,7 @@ async fn writer(
             r.extend_from_slice(&m::screen(1, 0, 0, w, h, 0));
             rects.push(r);
         }
-        if only_copies {
+        if only_copies && encs.contains(&m::ENC_COPYRECT) {
             for [sx, sy, x, y, w, h] in copies.drain(..) {
                 let mut r = m::rect_header(x, y, w, h, m::ENC_COPYRECT);
                 r.extend_from_slice(&sx.to_be_bytes());
@@ -654,6 +652,24 @@ async fn writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_handshakes_leave_no_session_handles() {
+        let server = TestVncServer::start(TestVncConfig::default()).await;
+        let mut client = TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .unwrap();
+        client.read_exact(&mut [0; 12]).await.unwrap();
+        assert_eq!(lock(&server.state.sessions).len(), 1);
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !lock(&server.state.sessions).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session handle retained after disconnect");
+    }
 
     #[test]
     fn the_report_lists_keys_and_clipboard_text() {

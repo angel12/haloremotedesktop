@@ -103,17 +103,14 @@ fn alt_names(cert: &Certificate) -> (Vec<String>, Vec<IpAddr>) {
         for name in san.0 {
             match name {
                 GeneralName::DnsName(d) => dns.push(d.to_string()),
-                GeneralName::IpAddress(o) => match o.as_bytes().len() {
-                    4 => {
-                        let b: [u8; 4] = o.as_bytes().try_into().unwrap_or_default();
-                        ips.push(IpAddr::from(b));
+                GeneralName::IpAddress(o) => {
+                    let bytes = o.as_bytes();
+                    if let Ok(v4) = <[u8; 4]>::try_from(bytes) {
+                        ips.push(IpAddr::from(v4));
+                    } else if let Ok(v6) = <[u8; 16]>::try_from(bytes) {
+                        ips.push(IpAddr::from(v6));
                     }
-                    16 => {
-                        let b: [u8; 16] = o.as_bytes().try_into().unwrap_or_default();
-                        ips.push(IpAddr::from(b));
-                    }
-                    _ => {}
-                },
+                }
                 _ => {}
             }
         }
@@ -237,6 +234,14 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_uses_uppercase_colon_separated_bytes() {
+        assert_eq!(
+            fingerprint(b"abc"),
+            "BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:96:17:7A:9C:B4:10:FF:61:F2:00:15:AD"
+        );
+    }
+
+    #[test]
     fn reads_names_validity_and_fingerprint() {
         let der = self_signed(
             vec![SanType::DnsName("pc01.home.arpa".try_into().unwrap())],
@@ -244,11 +249,6 @@ mod tests {
         );
         let info = CertInfo::parse(&der, "PC01.home.arpa").unwrap();
         assert_eq!(info.sha256, fingerprint(&der));
-        assert_eq!(info.sha256.len(), 32 * 3 - 1);
-        assert!(info
-            .sha256
-            .chars()
-            .all(|c| c == ':' || c.is_ascii_hexdigit()));
         assert_eq!(info.subject, "CN=PC01");
         assert_eq!(info.issuer, "CN=PC01");
         assert!(info.not_before_ms < info.not_after_ms);
@@ -261,10 +261,14 @@ mod tests {
     #[test]
     fn matches_ip_addresses_and_falls_back_to_the_common_name() {
         let ip = self_signed(
-            vec![SanType::IpAddress("10.0.0.5".parse().unwrap())],
+            vec![
+                SanType::IpAddress("10.0.0.5".parse().unwrap()),
+                SanType::IpAddress("2001:db8::1".parse().unwrap()),
+            ],
             "PC01",
         );
         assert!(CertInfo::parse(&ip, "10.0.0.5").unwrap().name_matches);
+        assert!(CertInfo::parse(&ip, "[2001:db8::1]").unwrap().name_matches);
         assert!(!CertInfo::parse(&ip, "pc01").unwrap().name_matches);
         // Windows' own certificate: no alternative names, CN = computer name.
         let windows = self_signed(Vec::new(), "PC01");
@@ -274,6 +278,21 @@ mod tests {
                 .unwrap()
                 .name_matches
         );
+    }
+
+    #[test]
+    fn ignores_malformed_ip_lengths_without_losing_valid_names() {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        // Two IP SANs, a three-byte address followed by 10.0.0.5.
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 17],
+                vec![0x30, 11, 0x87, 3, 1, 2, 3, 0x87, 4, 10, 0, 0, 5],
+            ));
+        let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        let parsed = Certificate::from_der(cert.der()).unwrap();
+        assert_eq!(alt_names(&parsed).1, [IpAddr::from([10, 0, 0, 5])]);
     }
 
     #[test]

@@ -35,7 +35,6 @@ struct SessionPlaceholderView: View {
                                 sessions.open(host: row, endpoint: ep, library: library)
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(!SessionStore.canConnect(ep))
                             .accessibilityIdentifier("connect-\(ep.protocol.title)")
                             if let credential = library.effectiveCredential(host: row.id, endpoint: ep.id) {
                                 Label(credential, systemImage: "key")

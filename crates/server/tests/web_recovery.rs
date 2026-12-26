@@ -4,86 +4,34 @@
 mod common;
 
 use common::browser::Browser;
+use common::recovery::{put_body, rows_newest_first, sealed_for, WebAdmin};
 use common::shared::Account;
-use halo_core_vault::{fingerprint, seal_recovery_seed, RecoverySeed};
+use halo_core_vault::{fingerprint, RecoverySeed};
 use halo_server::store;
-use halo_server::store::audit::{self as audit_store, AuditFilter, AuditRow};
-use halo_server::testing::{TestServer, TestUser};
-use halo_server_api::{Blob, PutRecoveryKey, ShareSeed};
+use halo_server_api::ShareSeed;
 use uuid::Uuid;
 
-struct Env {
-    server: TestServer,
-    root: TestUser,
-    browser: Browser,
-    csrf: String,
-}
-
-async fn env() -> Env {
-    let server = TestServer::start().await;
-    let root = server.add_admin("root", "password-1").await;
-    let mut browser = Browser::new(&server);
-    browser.sign_in(&server, &root).await;
-    let csrf = browser.csrf("/admin/users").await;
-    Env {
-        server,
-        root,
-        browser,
-        csrf,
-    }
-}
-
-impl Env {
+impl WebAdmin {
     /// Posts a user action; returns the page it redirects to.
     async fn act(&mut self, user: Uuid, action: &str) -> common::browser::Page {
-        let csrf = self.csrf.clone();
         self.browser
-            .submit(&format!("/admin/users/{user}/{action}"), &[("csrf", &csrf)])
+            .submit(
+                &format!("/admin/users/{user}/{action}"),
+                &[("csrf", &self.csrf)],
+            )
             .await
-    }
-
-    async fn rows(&self, event: &str) -> Vec<AuditRow> {
-        let filter = AuditFilter {
-            event_prefix: Some(event.to_string()),
-            ..AuditFilter::default()
-        };
-        let mut rows = self
-            .server
-            .state
-            .db()
-            .run(move |conn| audit_store::query(conn, &filter, None, 1000))
-            .await
-            .unwrap();
-        rows.retain(|r| r.event == event);
-        rows
-    }
-
-    /// The one `event` row, by root through the web admin, about `target`.
-    async fn one(&self, event: &str, target: Uuid) -> AuditRow {
-        let rows = self.rows(event).await;
-        assert_eq!(rows.len(), 1, "{event}: {rows:?}");
-        let row = rows.into_iter().next().unwrap();
-        assert_eq!(row.actor_kind, "admin");
-        assert_eq!(row.actor_id, Some(self.root.id));
-        assert_eq!(row.target_id, Some(target));
-        row
     }
 }
 
 /// `account` sets up the server's key with `seed`.
 async fn set_up(account: &Account, seed: &RecoverySeed) {
-    let public = seed.key_pair().public();
-    let body = PutRecoveryKey {
-        public_x25519: Blob(public.x25519.to_vec()),
-        public_ed25519: Blob(public.ed25519.to_vec()),
-        sealed_seed: Blob(seal_recovery_seed(&account.keys.public(), account.id(), seed).unwrap()),
-    };
+    let body = put_body(account, seed);
     assert_eq!(account.put("/recovery/key", &body).await.status(), 201);
 }
 
 #[tokio::test]
 async fn the_recovery_page_without_a_key() {
-    let mut env = env().await;
+    let mut env = WebAdmin::new().await;
     let page = env.browser.get("/admin/settings/recovery").await;
     page.assert_status(200)
         .assert_contains("A Recovery admin sets this up in the Halo app")
@@ -99,7 +47,7 @@ async fn the_recovery_page_without_a_key() {
 
 #[tokio::test]
 async fn making_and_removing_recovery_admins() {
-    let mut env = env().await;
+    let mut env = WebAdmin::new().await;
     let ada = Account::new(&env.server, "ada").await;
 
     // The user page offers the action; afterwards ada waits (no key yet).
@@ -110,7 +58,9 @@ async fn making_and_removing_recovery_admins() {
         .assert_contains("Recovery admin (waiting)")
         .assert_contains("Remove Recovery admin");
     env.one("user.recovery_admin_granted", ada.id()).await;
-    assert!(env.rows("recovery.holder_waiting").await.is_empty());
+    assert!(rows_newest_first(&env.server, "recovery.holder_waiting")
+        .await
+        .is_empty());
     env.browser
         .get("/admin/users")
         .await
@@ -140,7 +90,7 @@ async fn making_and_removing_recovery_admins() {
         .put(
             &format!("/recovery/holders/{}", bob.id()),
             &ShareSeed {
-                sealed_seed: Blob(seal_recovery_seed(&bob.keys.public(), bob.id(), &seed).unwrap()),
+                sealed_seed: sealed_for(&bob, &seed),
             },
         )
         .await;
@@ -159,19 +109,28 @@ async fn making_and_removing_recovery_admins() {
     env.act(ada.id(), "remove-recovery-admin").await;
     let page = env.browser.get("/admin/settings/recovery").await;
     page.assert_contains("Only the break-glass code remains");
-    assert_eq!(env.rows("recovery.holder_removed").await.len(), 2);
+    assert_eq!(
+        rows_newest_first(&env.server, "recovery.holder_removed")
+            .await
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
 async fn a_key_pair_is_needed_even_for_oneself() {
-    let mut env = env().await;
+    let mut env = WebAdmin::new().await;
     let dan = env.server.add_user("dan", "password-1").await;
     let page = env.browser.get(&format!("/admin/users/{}", dan.id)).await;
     page.assert_not_contains("Make Recovery admin")
         .assert_contains("needs a key pair");
     let page = env.act(dan.id, "make-recovery-admin").await;
     page.assert_contains("That user has no key pair yet");
-    assert!(env.rows("user.recovery_admin_granted").await.is_empty());
+    assert!(
+        rows_newest_first(&env.server, "user.recovery_admin_granted")
+            .await
+            .is_empty()
+    );
 
     // An admin may make themselves a Recovery admin, once they have keys.
     let root = env.root.id;
@@ -181,7 +140,11 @@ async fn a_key_pair_is_needed_even_for_oneself() {
     env.act(root, "make-recovery-admin")
         .await
         .assert_contains("That user has no key pair yet");
-    assert!(env.rows("user.recovery_admin_granted").await.is_empty());
+    assert!(
+        rows_newest_first(&env.server, "user.recovery_admin_granted")
+            .await
+            .is_empty()
+    );
 
     let session = common::sign_in(&env.server, &env.root).await;
     common::ensure_keys(&env.server, &session).await;
@@ -191,8 +154,7 @@ async fn a_key_pair_is_needed_even_for_oneself() {
         .await
         .assert_contains("root is now a Recovery admin.")
         .assert_contains("Remove Recovery admin");
-    let row = env.one("user.recovery_admin_granted", root).await;
-    assert_eq!(row.actor_id, row.target_id);
+    env.one("user.recovery_admin_granted", root).await;
     let flagged = env
         .server
         .state
@@ -211,7 +173,7 @@ async fn a_key_pair_is_needed_even_for_oneself() {
 
 #[tokio::test]
 async fn removing_the_last_confirmed_holder_warns_first() {
-    let mut env = env().await;
+    let mut env = WebAdmin::new().await;
     let ada = Account::new(&env.server, "ada").await;
     let bob = Account::new(&env.server, "bob").await;
     env.act(ada.id(), "make-recovery-admin").await;
@@ -229,7 +191,7 @@ async fn removing_the_last_confirmed_holder_warns_first() {
         .put(
             &format!("/recovery/holders/{}", bob.id()),
             &ShareSeed {
-                sealed_seed: Blob(seal_recovery_seed(&bob.keys.public(), bob.id(), &seed).unwrap()),
+                sealed_seed: sealed_for(&bob, &seed),
             },
         )
         .await;
@@ -246,7 +208,7 @@ async fn removing_the_last_confirmed_holder_warns_first() {
 
 #[tokio::test]
 async fn the_page_counts_vaults_on_a_previous_key() {
-    let mut env = env().await;
+    let mut env = WebAdmin::new().await;
     let ada = Account::new(&env.server, "ada").await;
     env.act(ada.id(), "make-recovery-admin").await;
     set_up(&ada, &RecoverySeed::generate()).await;
@@ -277,7 +239,7 @@ async fn the_page_counts_vaults_on_a_previous_key() {
 
 #[tokio::test]
 async fn recovery_admin_actions_need_the_csrf_token() {
-    let mut env = env().await;
+    let mut env = WebAdmin::new().await;
     let ada = Account::new(&env.server, "ada").await;
     for action in ["make-recovery-admin", "remove-recovery-admin"] {
         let path = format!("/admin/users/{}/{action}", ada.id());
@@ -300,20 +262,23 @@ async fn recovery_admin_actions_need_the_csrf_token() {
         .await
         .unwrap();
     assert!(!flagged);
-    assert!(env.rows("user.recovery_admin_granted").await.is_empty());
+    assert!(
+        rows_newest_first(&env.server, "user.recovery_admin_granted")
+            .await
+            .is_empty()
+    );
 }
 
 #[tokio::test]
 async fn deleting_a_confirmed_holder_removes_them_and_suggests_replacing() {
-    let mut env = env().await;
+    let mut env = WebAdmin::new().await;
     let ada = Account::new(&env.server, "ada").await;
     env.act(ada.id(), "make-recovery-admin").await;
     set_up(&ada, &RecoverySeed::generate()).await;
-    let csrf = env.csrf.clone();
     env.browser
         .submit(
             &format!("/admin/users/{}/delete", ada.id()),
-            &[("csrf", &csrf), ("vaults", "keep")],
+            &[("csrf", &env.csrf), ("vaults", "keep")],
         )
         .await
         .assert_contains("Deleted ada.");

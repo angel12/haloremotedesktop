@@ -262,12 +262,6 @@ final class GraphicalController {
         source = nil
     }
 
-    /// The tab is closing for good.
-    func stop() {
-        view.stopDisplayLink()
-        detach()
-    }
-
     func desktopResized(width: UInt32, height: UInt32) {
         geometry.desktop = CGSize(width: Int(width), height: Int(height))
         geometry.settle()
@@ -564,10 +558,6 @@ final class GraphicalController {
     /// Not wrapped in sticky modifiers: ⌘ held around a paste would turn it into shortcuts.
     func typeText(_ text: String) {
         onInput?(.text(text: text))
-    }
-
-    func toggleKeyboard() {
-        view.toggleKeyboard()
     }
 
     // MARK: Clipboard

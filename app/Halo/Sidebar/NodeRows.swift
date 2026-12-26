@@ -76,7 +76,7 @@ struct NodeActions: ViewModifier {
                     .disabled(!library.canEdit)
                 Divider()
             } else {
-                if let endpoint = SessionStore.defaultEndpoint(of: row), SessionStore.canConnect(endpoint) {
+                if let endpoint = SessionStore.defaultEndpoint(of: row) {
                     Button("Connect", systemImage: "play.fill") {
                         sessions.open(host: row, library: library)
                         sessions.showingSessions = true
@@ -93,7 +93,6 @@ struct NodeActions: ViewModifier {
                                 sessions.open(host: row, endpoint: endpoint, library: library)
                                 sessions.showingSessions = true
                             }
-                            .disabled(!SessionStore.canConnect(endpoint))
                         }
                     }
                 }

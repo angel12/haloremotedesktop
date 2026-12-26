@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use halo_server_api::{ErrorCode, RequestState, SessionSettings, SignInResponse};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -76,6 +76,7 @@ impl Default for RefreshTiming {
 }
 
 struct Tokens {
+    save_failed: watch::Sender<bool>,
     refresh: Zeroizing<String>,
     /// The refresh token still has to reach the sink; the access token that
     /// came with it waits here until it has.
@@ -96,6 +97,7 @@ pub struct Session {
     api: ApiClient,
     sink: Arc<dyn TokenSink>,
     tokens: Arc<Mutex<Tokens>>,
+    pub(crate) save_failed: watch::Receiver<bool>,
     timing: RefreshTiming,
     /// A copy of the latest settings, readable without waiting for a refresh.
     last_settings: Arc<std::sync::Mutex<Option<SessionSettings>>>,
@@ -114,8 +116,11 @@ fn lifetime(settings: &SessionSettings) -> Duration {
 
 fn save_pending(sink: &dyn TokenSink, t: &mut Tokens) -> Result<(), ClientError> {
     if t.unsaved.is_some() {
-        sink.save_refresh_token(&t.refresh)
-            .map_err(ClientError::Persist)?;
+        let result = sink.save_refresh_token(&t.refresh);
+        if *t.save_failed.borrow() != result.is_err() {
+            t.save_failed.send_replace(result.is_err());
+        }
+        result.map_err(ClientError::Persist)?;
         t.access = t.unsaved.take();
     }
     Ok(())
@@ -184,7 +189,7 @@ async fn refresh_task(
     };
     t.outcome_unknown_at = None;
     t.directory_down_until = None;
-    t.refresh = Zeroizing::new(reply.refresh.clone());
+    t.refresh = Zeroizing::new(reply.refresh);
     t.access = None;
     t.settings = Some(reply.settings);
     *last_settings.lock().unwrap_or_else(|e| e.into_inner()) = Some(reply.settings);
@@ -193,7 +198,7 @@ async fn refresh_task(
         recovery_admin: reply.recovery_admin,
         recovery_request: reply.recovery_request,
     });
-    let access = Zeroizing::new(reply.access.clone());
+    let access = Zeroizing::new(reply.access);
     // Persist before use: until the sink has it, the new access token stays unused.
     t.unsaved = Some((access.clone(), Instant::now() + lifetime(&reply.settings)));
     save_pending(sink.as_ref(), &mut t)?;
@@ -211,6 +216,7 @@ impl Session {
         Session {
             api,
             sink,
+            save_failed: tokens.save_failed.subscribe(),
             tokens: Arc::new(Mutex::new(tokens)),
             timing: RefreshTiming::default(),
             last_settings: Arc::new(std::sync::Mutex::new(settings)),
@@ -221,6 +227,7 @@ impl Session {
     /// A session from a stored refresh token (app launch). The first call refreshes.
     pub fn resume(api: ApiClient, refresh: String, sink: Arc<dyn TokenSink>) -> Self {
         let tokens = Tokens {
+            save_failed: watch::channel(false).0,
             refresh: Zeroizing::new(refresh),
             unsaved: None,
             access: None,
@@ -236,6 +243,7 @@ impl Session {
     /// `signed_in.refresh` (it gets it from the response).
     pub fn signed_in(api: ApiClient, signed_in: &SignInResponse, sink: Arc<dyn TokenSink>) -> Self {
         let tokens = Tokens {
+            save_failed: watch::channel(false).0,
             refresh: Zeroizing::new(signed_in.refresh.clone()),
             unsaved: None,
             access: Some((
@@ -358,11 +366,14 @@ impl Session {
         Fut: std::future::Future<Output = Result<T, ClientError>>,
     {
         let access = self.access().await?;
-        match call(access.clone()).await {
+        let result = match call(access.clone()).await {
             Err(e) if e.code() == Some(ErrorCode::Unauthorized) => {
                 let fresh = self.refresh_after(&access).await?;
                 call(fresh).await
             }
+            other => other,
+        };
+        match result {
             Err(e) if e.code().is_some_and(ends_session) => {
                 self.mark_signed_out(e.code()).await;
                 Err(ClientError::SignedOut(e.code()))

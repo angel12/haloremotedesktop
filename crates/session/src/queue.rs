@@ -149,13 +149,12 @@ impl EventQueue {
     }
 
     pub fn has_room(&self) -> bool {
-        {
-            let inner = self.lock();
-            inner.backlog <= MAX_BACKLOG && inner.events.len() < 256
-        }
+        let inner = self.lock();
+        inner.backlog <= MAX_BACKLOG && inner.events.len() < 256
     }
 
-    /// Returns once the output backlog is at or below [`MAX_BACKLOG`].
+    /// Returns once the output backlog is at or below [`MAX_BACKLOG`]
+    /// and fewer than 256 events are queued.
     pub async fn wait_for_room(&self) {
         while !self.has_room() {
             self.drained.notified().await;

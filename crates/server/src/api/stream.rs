@@ -18,7 +18,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use halo_server_api::{ErrorCode, SignOutReason, StreamAuth, StreamEvent};
-use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
+use tokio::time::{interval, timeout_at, Instant, MissedTickBehavior};
 
 use super::extract::authenticate_access;
 use super::Failure;
@@ -55,9 +55,10 @@ async fn sign_out(mut socket: WebSocket, reason: SignOutReason) {
 
 /// Reads the first text message as `StreamAuth`.
 async fn read_auth(socket: &mut WebSocket) -> Option<String> {
-    loop {
-        match timeout(AUTH_TIMEOUT, socket.recv()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    while Instant::now() < deadline {
+        match timeout_at(deadline, socket.recv()).await {
+            Ok(Some(Ok(Message::Text(text)))) if Instant::now() < deadline => {
                 return serde_json::from_str::<StreamAuth>(text.as_str())
                     .ok()
                     .map(|a| a.access);
@@ -66,13 +67,16 @@ async fn read_auth(socket: &mut WebSocket) -> Option<String> {
             _ => return None,
         }
     }
+    None
 }
 
 async fn run(state: AppState, mut socket: WebSocket, waiting: Unauthenticated) {
     let Some(token) = read_auth(&mut socket).await else {
+        drop(waiting);
         return sign_out(socket, SignOutReason::InvalidToken).await;
     };
     let Ok(Some(auth)) = authenticate_access(&state, &token).await else {
+        drop(waiting);
         return sign_out(socket, SignOutReason::InvalidToken).await;
     };
     drop(waiting);

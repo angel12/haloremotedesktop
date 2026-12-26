@@ -115,7 +115,7 @@ struct TwoVaultsSheet: View {
                             }
                         Button("Keep This Vault on This Device Only") {
                             Task {
-                                await sync.keepLocalOnly()
+                                await sync.turnOff()
                                 finish()
                             }
                         }

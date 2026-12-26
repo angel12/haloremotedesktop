@@ -608,6 +608,7 @@ final class VaultStore: Identifiable {
                 onLibrary?(library)
             }
         } else {
+            workspace.cancelPendingSelection(in: id)
             library?.invalidatePublicKeyLoads()
             library = nil
             // Nothing may act on a locked vault, nor be hosted in another vault's library.
@@ -682,13 +683,6 @@ enum SharedVaultNotice: Equatable {
         }
     }
 
-    /// Blocking: the person has to deal with it (it can't be dismissed).
-    var isBlocking: Bool {
-        if case .trust = self { return true }
-        return false
-    }
-
-    /// The person can dismiss it.
     var isDismissible: Bool {
         switch self {
         case .noPermission, .removedByAdmin, .grantRefused, .leftGroups, .rulesRemovedByAdmin: true

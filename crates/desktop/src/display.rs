@@ -171,6 +171,21 @@ impl DisplaySettings {
         }
     }
 
+    /// Reopening a Match Display tab must preserve the monitor dimensions
+    /// used to open it. A resize event only reports the tab's viewport.
+    pub fn reopen(
+        &self,
+        protocol: ProtocolTag,
+        view: Size,
+        scale: f32,
+        open: &mut halo_ffi::GraphicalOpen,
+    ) {
+        if protocol == ProtocolTag::Rdp && self.resolution == Resolution::MatchDisplay {
+            return;
+        }
+        (open.width, open.height, open.scale_percent) = self.first(protocol, view, None, scale);
+    }
+
     /// A live resize for a tab of `view` logical pixels, if the desktop follows it.
     pub fn request(
         &self,
@@ -213,6 +228,33 @@ mod tests {
         assert_eq!(
             s.first(ProtocolTag::Rdp, view, screen, 1.5),
             (2880, 1800, 150)
+        );
+    }
+
+    #[test]
+    fn reopening_retains_monitor_size_but_fit_window_tracks_the_view() {
+        let mut open = halo_ffi::GraphicalOpen {
+            width: 2880,
+            height: 1800,
+            scale_percent: 150,
+            keyboard_layout: "auto".into(),
+            phone: false,
+        };
+        let mut settings = DisplaySettings {
+            resolution: Resolution::MatchDisplay,
+            ..Default::default()
+        };
+        let view = Size::new(800.0, 600.0);
+        settings.reopen(ProtocolTag::Rdp, view, 1.0, &mut open);
+        assert_eq!(
+            (open.width, open.height, open.scale_percent),
+            (2880, 1800, 150)
+        );
+        settings.resolution = Resolution::FitWindow;
+        settings.reopen(ProtocolTag::Rdp, view, 1.0, &mut open);
+        assert_eq!(
+            (open.width, open.height, open.scale_percent),
+            (800, 600, 100)
         );
     }
 

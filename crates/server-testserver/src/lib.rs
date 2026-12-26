@@ -247,16 +247,29 @@ impl TestHaloServer {
     /// Starts on `127.0.0.1:port` (0 = any) with the code port right above
     /// it (any free port when `port` is 0).
     pub async fn start(port: u16) -> Result<TestHaloServer, StartError> {
+        let (listener, codes) = Self::bind_ports(port)
+            .await
+            .map_err(|(what, error)| fail(what)(error.to_string()))?;
+        Self::start_on(listener, codes).await
+    }
+
+    async fn bind_ports(
+        port: u16,
+    ) -> Result<(TcpListener, TcpListener), (&'static str, std::io::Error)> {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .await
-            .map_err(|e| fail("bind the API port")(e.to_string()))?;
-        let api_addr = listener
-            .local_addr()
-            .map_err(|e| fail("API port")(e.to_string()))?;
+            .map_err(|e| ("bind the API port", e))?;
         let code_port = if port == 0 { 0 } else { port.saturating_add(1) };
         let codes = TcpListener::bind(("127.0.0.1", code_port))
             .await
-            .map_err(|e| fail("bind the code port")(e.to_string()))?;
+            .map_err(|e| ("bind the code port", e))?;
+        Ok((listener, codes))
+    }
+
+    async fn start_on(listener: TcpListener, codes: TcpListener) -> Result<Self, StartError> {
+        let api_addr = listener
+            .local_addr()
+            .map_err(|e| fail("API port")(e.to_string()))?;
         let codes_addr = codes
             .local_addr()
             .map_err(|e| fail("code port")(e.to_string()))?;
@@ -421,4 +434,27 @@ async fn seed(state: &AppState) -> Result<(), StartError> {
         })
         .await
         .map_err(|e| fail("seed the users")(e.to_string()))
+}
+
+#[tokio::test]
+async fn a_fixed_port_gets_the_code_port_above_it() {
+    for _ in 0..10 {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        if port == u16::MAX {
+            continue;
+        }
+        drop(probe);
+        let (listener, codes) = match TestHaloServer::bind_ports(port).await {
+            Ok(ports) => ports,
+            Err((_, error)) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err((what, error)) => panic!("{what}: {error}"),
+        };
+        let server = TestHaloServer::start_on(listener, codes).await.unwrap();
+        assert_eq!(server.api.port(), port);
+        assert_eq!(server.codes.port(), port + 1);
+        assert_eq!(server.url(), format!("http://127.0.0.1:{port}"));
+        return;
+    }
+    panic!("could not bind adjacent loopback ports in 10 attempts");
 }
