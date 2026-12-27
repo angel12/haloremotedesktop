@@ -331,14 +331,6 @@ pub fn is_manager_anywhere(conn: &Connection, user_id: Uuid) -> Result<bool, Sto
     )?)
 }
 
-/// Live vaults the user owns.
-pub fn vaults_owned_by(conn: &Connection, owner_id: Uuid) -> Result<Vec<Uuid>, StoreError> {
-    let mut stmt =
-        conn.prepare("SELECT id FROM vaults WHERE owner_id = ?1 AND deleted_at IS NULL")?;
-    let rows = stmt.query_map([owner_id], |row| row.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
 /// Tombstones a live vault and erases its records and grants. Its `seq`
 /// counter stays, so a re-created vault carries on above every `seq` a
 /// client saw. Returns the former members, or `None` if it was unknown or
