@@ -28,7 +28,9 @@ all standard checks.
 
 - PRs run Rust checks for changed crates and their downstream consumers,
   including direct consumers of test dependencies. Integration tests,
-  examples and benches stay local to their crate. Formatting checks the workspace.
+  examples, benches and test-only modules under `src/` (`*_tests.rs`, `*_e2e.rs`,
+  `tests.rs`) stay local to their crate and don't rebuild the app. Formatting checks
+  the workspace.
 - App source changes run unit tests and the UI groups for affected areas.
   For example, terminal changes select sessions and RDP changes select desktop.
   Mixed areas combine their groups. Shared code and unknown UI helpers select
@@ -69,14 +71,15 @@ main saves Cargo dependency caches: they are large, and the repository's 10 GB
 limit evicts main's caches when PRs save their own.
 Swift package sources are cached separately using the XcodeGen spec.
 
-Each platform builds once. One-day artifacts carry the test bundles and servers
-to separate hosted runners. Rerun the builds if they expire. GitHub runs five
-macOS jobs at once and each spends about five minutes booting a simulator, so
+Each platform builds once. The macOS job then tests the app it built, on the same
+runner. A one-day artifact carries the iOS test bundles and servers to separate
+hosted runners, which don't wait for macOS. Rerun the build if it expires. GitHub
+runs five macOS jobs at once and each spends about five minutes booting a simulator, so
 `RUNNERS` in `scripts/ci_changes.py` packs the groups onto five runners, balanced
 by measured test time. `scripts/ci-apple-tests.sh` runs a runner's groups in order
 and continues past a failed one. Sessions, desktop and console tests keep each
-class together because tests rotate certificates and count log entries. Unit
-tests and the four account flows each get a fresh Halo server to isolate account
+class together because tests rotate certificates and count log entries. Each
+platform's unit tests and the four account flows get a fresh Halo server to isolate account
 mutations. New UI classes join the catch-all group. The required `apple` check
 verifies every selected job.
 

@@ -33,10 +33,10 @@ jobs:
       proxmox_key: ${{ steps.scope.outputs.proxmox_key }}
       pikvm_key: ${{ steps.scope.outputs.pikvm_key }}
       server_key: ${{ steps.scope.outputs.server_key }}
-      apple: ${{ steps.scope.outputs.apple }}
-      apple_platforms: ${{ steps.scope.outputs.apple_platforms }}
-      apple_tests: ${{ steps.scope.outputs.apple_tests }}
-      apple_suites: ${{ steps.scope.outputs.apple_suites }}
+      ios_targets: ${{ steps.scope.outputs.ios_targets }}
+      ios_suites: ${{ steps.scope.outputs.ios_suites }}
+      macos_targets: ${{ steps.scope.outputs.macos_targets }}
+      macos_suite: ${{ steps.scope.outputs.macos_suite }}
       notices: ${{ steps.scope.outputs.notices }}
       msrv: ${{ steps.scope.outputs.msrv }}
       rust: ${{ steps.scope.outputs.rust }}
@@ -282,25 +282,26 @@ jobs:
           cargo clippy --locked -p halo-h264 --all-targets -- -D warnings
           cargo test --locked -p halo-h264 -p halo-session -p halo-ffi -p halo-proto-pikvm
 
+  # GitHub Actions has no merge keys, so the steps both Apple builds share are aliased one by one.
   apple-build:
-    name: Apple build (${{ matrix.platform.name }})
+    name: Apple build (ios)
     needs: changes
-    if: needs.changes.outputs.apple == 'true'
+    if: needs.changes.outputs.ios_targets != ''
     runs-on: xcode-27
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(needs.changes.outputs.apple_platforms) }}
     env:
-      TARGETS: ${{ matrix.platform.targets }}
-      # The iOS build also carries the test servers.
-      SERVERS: ${{ matrix.platform.name == 'ios' }}
+      PLATFORM: ios
+      TARGETS: ${{ needs.changes.outputs.ios_targets }}
+      TESTS: ${{ needs.changes.outputs.ios_suites != '[]' }}
+      # This build also carries the test servers to the simulator runners.
+      SERVERS: true
       HALO_SERVER: ${{ needs.changes.outputs.halo_server }}
       HALO_DERIVED: ${{ github.workspace }}/build/DerivedData
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v6
-      - name: Identify the native toolchain
+      - &checkout
+        uses: actions/checkout@v6
+      - &toolchain
+        name: Identify the native toolchain
         id: toolchain
         run: |
           {
@@ -313,57 +314,68 @@ jobs:
       # Each target and server has a separate exact key. Keep these files
       # outside target/ so Cargo dependency restores cannot overwrite them.
       # scripts/ci_changes.py looks these keys up by prefix.
-      - uses: actions/cache@v5
-        if: contains(format(' {0} ', matrix.platform.targets), ' aarch64-apple-darwin ')
+      - &cache-mac
+        uses: actions/cache@v5
+        if: contains(format(' {0} ', env.TARGETS), ' aarch64-apple-darwin ')
         with:
           path: build/native/aarch64-apple-darwin
           key: slice-v2-mac-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
-      - uses: actions/cache@v5
-        if: contains(format(' {0} ', matrix.platform.targets), ' aarch64-apple-ios-sim ')
+      - &cache-sim
+        uses: actions/cache@v5
+        if: contains(format(' {0} ', env.TARGETS), ' aarch64-apple-ios-sim ')
         with:
           path: build/native/aarch64-apple-ios-sim
           key: slice-v2-sim-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
-      - uses: actions/cache@v5
-        if: contains(format(' {0} ', matrix.platform.targets), ' aarch64-apple-ios ')
+      - &cache-device
+        uses: actions/cache@v5
+        if: contains(format(' {0} ', env.TARGETS), ' aarch64-apple-ios ')
         with:
           path: build/native/aarch64-apple-ios
           key: slice-v2-device-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
-      - uses: actions/cache@v5
-        if: contains(format(' {0} ', matrix.platform.targets), ' x86_64-apple-darwin ')
+      - &cache-intel
+        uses: actions/cache@v5
+        if: contains(format(' {0} ', env.TARGETS), ' x86_64-apple-darwin ')
         with:
           path: build/native/x86_64-apple-darwin
           key: slice-v2-intel-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
-      - uses: actions/cache@v5
+      - &cache-sshd
+        uses: actions/cache@v5
         if: env.SERVERS == 'true'
         with:
           path: build/servers/test-sshd
           key: server-v1-ssh-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ssh_key }}
-      - uses: actions/cache@v5
+      - &cache-vncd
+        uses: actions/cache@v5
         if: env.SERVERS == 'true'
         with:
           path: build/servers/test-vncd
           key: server-v1-vnc-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.vnc_key }}
-      - uses: actions/cache@v5
+      - &cache-rdpd
+        uses: actions/cache@v5
         if: env.SERVERS == 'true'
         with:
           path: build/servers/test-rdpd
           key: server-v1-rdp-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.rdp_key }}
-      - uses: actions/cache@v5
+      - &cache-pved
+        uses: actions/cache@v5
         if: env.SERVERS == 'true'
         with:
           path: build/servers/test-pved
           key: server-v1-proxmox-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.proxmox_key }}
-      - uses: actions/cache@v5
+      - &cache-kvmd
+        uses: actions/cache@v5
         if: env.SERVERS == 'true'
         with:
           path: build/servers/test-kvmd
           key: server-v1-pikvm-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.pikvm_key }}
-      - uses: actions/cache@v5
+      - &cache-halo-server
+        uses: actions/cache@v5
         if: env.SERVERS == 'true' && env.HALO_SERVER == 'true'
         with:
           path: build/servers/test-halo-server
           key: server-v1-server-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.server_key }}
-      - name: Check for missing native outputs
+      - &missing
+        name: Check for missing native outputs
         id: missing
         run: |
           for target in $TARGETS; do
@@ -383,16 +395,21 @@ jobs:
               break
             fi
           done
-      - uses: Swatinem/rust-cache@v2
+      - &rust-cache
+        uses: Swatinem/rust-cache@v2
         if: steps.missing.outputs.cargo == 'true'
         with:
-          key: ${{ matrix.platform.name }}
+          # The job name is spelled out so both Apple builds keep one naming scheme.
+          key: ${{ env.PLATFORM }}-apple-build
+          add-job-id-key: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Assemble XCFramework
+      - &xcframework
+        name: Assemble XCFramework
         run: |
           read -ra targets <<< "$TARGETS"
           scripts/build-xcframework.sh --ci "${targets[@]}"
-      - name: Build missing test servers
+      - &servers
+        name: Build missing test servers
         if: env.SERVERS == 'true' && steps.missing.outputs.cargo == 'true'
         run: |
           mkdir -p build/servers
@@ -411,43 +428,37 @@ jobs:
             for bin in "${bins[@]}"; do cp "target/debug/$bin" build/servers/; done
           fi
       # A run without tests is main refilling its native caches, which ends here.
-      - name: Cache Swift package sources
-        if: needs.changes.outputs.apple_tests == 'true'
+      - &swift-packages
+        name: Cache Swift package sources
+        if: env.TESTS == 'true'
         uses: actions/cache@v5
         with:
           path: build/DerivedData/SourcePackages
           key: swiftpm-v1-${{ runner.arch }}-${{ hashFiles('app/project.yml') }}
-      - name: XcodeGen
-        if: needs.changes.outputs.apple_tests == 'true'
+      - &xcodegen
+        name: XcodeGen
+        if: env.TESTS == 'true'
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
-      - name: Metal Toolchain
-        if: needs.changes.outputs.apple_tests == 'true'
+      - &metal
+        name: Metal Toolchain
+        if: env.TESTS == 'true'
         # SwiftTerm compiles a Metal shader. Since Xcode 26 the Metal toolchain is a separate
         # download.
         run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
-      - name: Generate project
-        if: needs.changes.outputs.apple_tests == 'true'
+      - &project
+        name: Generate project
+        if: env.TESTS == 'true'
         run: xcodegen generate --spec app/project.yml
       - name: Build iOS Simulator tests
-        if: needs.changes.outputs.apple_tests == 'true' && matrix.platform.name == 'ios'
+        if: env.TESTS == 'true'
         run: |
           xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath "$HALO_DERIVED" \
             -skipPackagePluginValidation ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
           cd "$HALO_DERIVED/Build/Products"
           mv ./Halo_iphonesimulator*.xctestrun ios.xctestrun
-      - name: Build macOS tests
-        if: needs.changes.outputs.apple_tests == 'true' && matrix.platform.name == 'macos'
-        run: |
-          xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo \
-            -destination 'platform=macOS' \
-            -derivedDataPath "$HALO_DERIVED" -skipPackagePluginValidation \
-            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
-            HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
-          cd "$HALO_DERIVED/Build/Products"
-          mv ./Halo_macosx*.xctestrun macos.xctestrun
       - name: Preserve test bundle symlinks and executable modes
-        if: needs.changes.outputs.apple_tests == 'true'
+        if: env.TESTS == 'true'
         run: |
           # The static libraries are already linked into the apps.
           mkdir -p build/servers
@@ -455,9 +466,9 @@ jobs:
             -C build servers \
             -C "$HALO_DERIVED/Build/Products" .
       - uses: actions/upload-artifact@v7
-        if: needs.changes.outputs.apple_tests == 'true'
+        if: env.TESTS == 'true'
         with:
-          name: apple-tests-${{ matrix.platform.name }}
+          name: apple-tests-ios
           path: tests.tar
           overwrite: true
           retention-days: 1
@@ -466,34 +477,25 @@ jobs:
   apple-tests:
     name: Apple tests (${{ matrix.suite.name }})
     needs: [changes, apple-build]
-    if: needs.apple-build.result == 'success' && needs.changes.outputs.apple_tests == 'true'
+    if: needs.apple-build.result == 'success' && needs.changes.outputs.ios_suites != '[]'
     runs-on: xcode-27
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(needs.changes.outputs.apple_suites) }}
+        suite: ${{ fromJSON(needs.changes.outputs.ios_suites) }}
     env:
       SUITE: ${{ toJSON(matrix.suite) }}
-      # The unit phase, when present, is a runner's first.
-      MACOS: ${{ matrix.suite.phases[0].name == 'unit' || matrix.suite.name == 'mac-ui' }}
-      IOS: ${{ matrix.suite.name != 'mac-ui' }}
+      SERVERS: ${{ matrix.suite.name != 'ipad' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
-        if: env.IOS == 'true'
         with:
           name: apple-tests-ios
-          path: artifacts/ios
-      - uses: actions/download-artifact@v8
-        if: env.MACOS == 'true'
-        with:
-          name: apple-tests-macos
-          path: artifacts/macos
+          path: artifacts
       - run: |
           mkdir -p build
-          for tests in artifacts/*/tests.tar; do tar -xf "$tests" -C build; done
+          tar -xf artifacts/tests.tar -C build
       - name: Simulator
-        if: env.IOS == 'true'
         env:
           FAMILY: ${{ matrix.suite.name == 'ipad' && 'iPad' || 'iPhone' }}
         run: |
@@ -514,8 +516,9 @@ jobs:
           echo "created $udid: $devicetype on $runtime"
           echo "HALO_SIM=id=$udid" >> "$GITHUB_ENV"
           xcrun simctl boot "$udid"
-      - name: Start test-sshd, test-vncd, test-rdpd, test-pved and test-kvmd
-        if: matrix.suite.name != 'mac-ui' && matrix.suite.name != 'ipad'
+      - &start-servers
+        name: Start test-sshd, test-vncd, test-rdpd, test-pved and test-kvmd
+        if: env.SERVERS == 'true'
         # UI and session tests sign in to them (the simulator shares this network): test-sshd on
         # 127.0.0.1:2222, test-vncd on 127.0.0.1:5959 with the log the UI tests read on 5960, and
         # test-rdpd on 127.0.0.1:3390 with its log on 3391 (3392 rotates its certificate, so don't probe it),
@@ -548,12 +551,75 @@ jobs:
             build/test-*.log
             build/sim-*.log
 
+  # Builds the Mac app and tests it on the same runner: no simulator to boot and no
+  # artifact to pass on, and the simulator runners don't wait for it.
+  apple-macos:
+    name: Apple build and tests (macos)
+    needs: changes
+    if: needs.changes.outputs.macos_targets != ''
+    runs-on: xcode-27
+    env:
+      PLATFORM: macos
+      TARGETS: ${{ needs.changes.outputs.macos_targets }}
+      TESTS: ${{ needs.changes.outputs.macos_suite != '' }}
+      SUITE: ${{ needs.changes.outputs.macos_suite }}
+      # Only the unit tests sign in to them.
+      SERVERS: ${{ contains(needs.changes.outputs.macos_suite, 'mac-unit') }}
+      HALO_SERVER: ${{ needs.changes.outputs.halo_server }}
+      HALO_DERIVED: ${{ github.workspace }}/build/DerivedData
+      HALO_PRODUCTS: ${{ github.workspace }}/build/DerivedData/Build/Products
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache-mac
+      - *cache-sim
+      - *cache-device
+      - *cache-intel
+      - *cache-sshd
+      - *cache-vncd
+      - *cache-rdpd
+      - *cache-pved
+      - *cache-kvmd
+      - *cache-halo-server
+      - *missing
+      - *rust-cache
+      - *xcframework
+      - *servers
+      - *swift-packages
+      - *xcodegen
+      - *metal
+      - *project
+      - name: Build macOS tests
+        if: env.TESTS == 'true'
+        run: |
+          xcodebuild build-for-testing -project app/Halo.xcodeproj -scheme Halo \
+            -destination 'platform=macOS' \
+            -derivedDataPath "$HALO_DERIVED" -skipPackagePluginValidation \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
+            HALO_MAC_ENTITLEMENTS=Halo/Resources/Halo-macOS-adhoc.entitlements
+          cd "$HALO_DERIVED/Build/Products"
+          mv ./Halo_macosx*.xctestrun macos.xctestrun
+      - *start-servers
+      - name: Tests
+        if: env.TESTS == 'true'
+        timeout-minutes: 60
+        run: scripts/ci-apple-tests.sh
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: xcresults-macos-${{ github.run_attempt }}
+          path: |
+            build/*.xcresult
+            build/test-*.log
+            build/sim-*.log
+
   # Keep the existing check name and require every selected group to pass.
   apple:
-    needs: [changes, apple-rust, apple-build, apple-tests]
+    needs: [changes, apple-rust, apple-build, apple-tests, apple-macos]
     if: >-
       always() && !cancelled() &&
-      (needs.changes.result != 'success' || needs.changes.outputs.apple_rust == 'true' || needs.changes.outputs.apple == 'true')
+      (needs.changes.result != 'success' || needs.changes.outputs.apple_rust == 'true' || needs.changes.outputs.ios_targets != '' || needs.changes.outputs.macos_targets != '')
     runs-on: ubuntu-latest
     steps:
       - name: Verify selected Apple jobs
@@ -561,14 +627,18 @@ jobs:
           RUST: ${{ needs.apple-rust.result }}
           BUILD: ${{ needs.apple-build.result }}
           TESTS: ${{ needs.apple-tests.result }}
+          MACOS: ${{ needs.apple-macos.result }}
         run: |
           test "${{ needs.changes.result }}" = success
           if [[ "${{ needs.changes.outputs.apple_rust }}" == true ]]; then
             test "$RUST" = success
           fi
-          if [[ "${{ needs.changes.outputs.apple }}" == true ]]; then
+          if [[ -n "${{ needs.changes.outputs.ios_targets }}" ]]; then
             test "$BUILD" = success
           fi
-          if [[ "${{ needs.changes.outputs.apple_tests }}" == true ]]; then
+          if [[ "${{ needs.changes.outputs.ios_suites != '[]' }}" == true ]]; then
             test "$TESTS" = success
+          fi
+          if [[ -n "${{ needs.changes.outputs.macos_targets }}" ]]; then
+            test "$MACOS" = success
           fi

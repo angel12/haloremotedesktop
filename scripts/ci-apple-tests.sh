@@ -1,6 +1,7 @@
 #!/bin/bash
 # Runs one CI runner's Apple test phases (SUITE, from scripts/ci_changes.py) in order
-# against prebuilt bundles in build/. HALO_SIM is the booted simulator's destination.
+# against prebuilt bundles in HALO_PRODUCTS (default build/). HALO_SIM is the booted
+# simulator's destination; the macOS job has none.
 # A failed phase doesn't stop the next one; the script fails if any did.
 set -euo pipefail
 
@@ -50,7 +51,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 
 # bundle, destination, result name, then xcodebuild arguments
 run_tests() {
-  xcodebuild test-without-building -xctestrun "build/$1.xctestrun" -destination "$2" \
+  xcodebuild test-without-building -xctestrun "${HALO_PRODUCTS:-build}/$1.xctestrun" -destination "$2" \
     -resultBundlePath "build/$3.xcresult" "${@:4}"
 }
 
@@ -60,14 +61,10 @@ run_phase() {
   if [[ "$account" == true ]]; then start_account_server "$name" || return 1; fi
   case "$name" in
     unit)
-      # Both platforms report, even when the first fails.
-      local failed=0
-      run_tests macos platform=macOS unit-macos "${filters[@]}" || failed=1
-      run_tests ios "$HALO_SIM" unit-ios "${filters[@]}" || failed=1
-      return "$failed"
+      run_tests ios "$HALO_SIM" unit-ios "${filters[@]}"
       ;;
-    mac-ui)
-      run_tests macos platform=macOS mac-ui "${filters[@]}"
+    mac-*)
+      run_tests macos platform=macOS "$name" "${filters[@]}"
       ;;
     *)
       local policy=(-default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600
