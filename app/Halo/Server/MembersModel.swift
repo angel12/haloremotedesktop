@@ -190,8 +190,16 @@ final class MembersModel {
     /// Signs your own removal. The server then reports the vault gone for this device.
     func leave() async -> Bool { await run({ try $0.leave() }) != nil }
 
+    /// `shown` is the fingerprint on screen: only that key is marked as compared.
     @discardableResult
-    func markVerified(userId: String) async -> Bool { await mutate { try $0.markVerified(userId: userId) } }
+    func markVerified(userId: String, shown: FingerprintInfo) async -> Bool {
+        if await mutate({ try $0.markVerified(userId: userId, shown: shown) }) { return true }
+        // Their key may be another one now: opening the sheet again must show the current one.
+        let refusal = error
+        await reload()
+        error = refusal
+        return false
+    }
 
     /// A scanned code for the person `userId`, whose key trust here is `trust` (nil: no pin
     /// yet): compares it with the key pinned for them and, on a match, reloads the list (they

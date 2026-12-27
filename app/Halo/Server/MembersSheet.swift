@@ -869,7 +869,7 @@ struct VerifyFingerprintSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Mark as Verified") {
                         Task {
-                            if await model.markVerified(userId: userId) {
+                            if await model.markVerified(userId: userId, shown: fingerprint) {
                                 onVerified()
                                 dismiss()
                             }

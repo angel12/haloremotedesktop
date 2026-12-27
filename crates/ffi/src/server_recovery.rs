@@ -44,7 +44,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::{ErrorKind, HaloError};
-use crate::server_account::{from_client, ServerAccount};
+use crate::server_account::{from_client, RecoverySession, ServerAccount};
 use crate::server_members::trust_of;
 use crate::server_trust::{now_secs, PinCheck, PinStore};
 use crate::KeyTrust;
@@ -217,6 +217,12 @@ impl ServerAccount {
     #[cfg(test)]
     pub(crate) fn has_break_glass_for_tests(&self) -> bool {
         self.with_recovery(|m| m.break_glass.is_some())
+    }
+
+    /// Whether a new recovery key waits for its code to be typed back.
+    #[cfg(test)]
+    pub(crate) fn has_pending_seed_for_tests(&self) -> bool {
+        self.with_recovery(|m| m.pending.is_some())
     }
 }
 
@@ -586,6 +592,7 @@ fn role(account: &ServerAccount, current: &PublicKeys) -> Result<RecoveryRole, H
 
 /// [`ServerAccount::set_up_recovery`].
 pub(crate) fn set_up(account: &ServerAccount) -> Result<String, HaloError> {
+    let started = account.recovery_session()?;
     if server_key(account)?.is_some() {
         return Err(HaloError::invalid(
             "This server already has a recovery key.",
@@ -596,31 +603,52 @@ pub(crate) fn set_up(account: &ServerAccount) -> Result<String, HaloError> {
     account.keys_copy()?;
     let seed = RecoverySeed::generate();
     let code = seed.break_glass_code();
-    account.with_recovery(|m| {
+    account.with_current_recovery(&started, |m| {
         m.pending = Some(Pending {
             seed,
             replaces: None,
         });
-    });
+    })?;
     Ok(code.to_string())
 }
 
 /// [`ServerAccount::replace_recovery_key`].
 pub(crate) fn replace(account: &ServerAccount) -> Result<String, HaloError> {
+    replace_with(account, || {})
+}
+
+/// [`replace`] with a test seam: `before_store` runs between the network
+/// calls and keeping the seed (where a lock could happen in real life).
+pub(crate) fn replace_with(
+    account: &ServerAccount,
+    before_store: impl FnOnce(),
+) -> Result<String, HaloError> {
+    let started = account.recovery_session()?;
     let current = usable_seed(account)?;
     let seed = RecoverySeed::generate();
     let code = seed.break_glass_code();
-    account.with_recovery(|m| {
+    before_store();
+    account.with_current_recovery(&started, |m| {
         m.pending = Some(Pending {
             seed,
             replaces: Some(current.keys),
         });
-    });
+    })?;
     Ok(code.to_string())
 }
 
 /// [`ServerAccount::confirm_break_glass_code`].
 pub(crate) fn confirm(account: &ServerAccount, typed: &str) -> Result<(), HaloError> {
+    confirm_with(account, typed, || {})
+}
+
+/// [`confirm`] with the test seam of [`replace_with`].
+pub(crate) fn confirm_with(
+    account: &ServerAccount,
+    typed: &str,
+    before_store: impl FnOnce(),
+) -> Result<(), HaloError> {
+    let started = account.recovery_session()?;
     let pending =
         account.with_recovery(|m| m.pending.as_ref().map(|p| (copy_seed(&p.seed), p.replaces)));
     let Some((seed, replaces)) = pending else {
@@ -634,7 +662,7 @@ pub(crate) fn confirm(account: &ServerAccount, typed: &str) -> Result<(), HaloEr
     }
     match replaces {
         None => upload_first(account, &seed)?,
-        Some(old) => upload_successor(account, &seed, &old)?,
+        Some(old) => upload_successor(account, &started, &seed, &old, before_store)?,
     }
     forget_pending(account, &seed);
     Ok(())
@@ -708,8 +736,10 @@ fn upload_first(account: &ServerAccount, seed: &RecoverySeed) -> Result<(), Halo
 /// `waiting_holders` shows them. Moves the pin.
 fn upload_successor(
     account: &ServerAccount,
+    started: &RecoverySession,
     new_seed: &RecoverySeed,
     old: &PublicKeys,
+    before_store: impl FnOnce(),
 ) -> Result<(), HaloError> {
     let current = usable_seed(account)?;
     if current.keys != *old {
@@ -776,13 +806,30 @@ fn upload_successor(
     if current.break_glass {
         // The session goes on with the new seed; the old proof named the old key.
         let proved = prove(account, new_seed).is_ok();
-        account.with_recovery(|m| m.break_glass = proved.then(|| copy_seed(new_seed)));
+        before_store();
+        // A lock or sign-out meanwhile already ended that session, and must not
+        // get the seed back. The replacement itself stands either way.
+        account
+            .with_current_recovery(started, |m| {
+                m.break_glass = proved.then(|| copy_seed(new_seed));
+            })
+            .ok();
     }
     Ok(())
 }
 
 /// [`ServerAccount::use_break_glass_code`].
 pub(crate) fn use_break_glass(account: &ServerAccount, code: &str) -> Result<(), HaloError> {
+    use_break_glass_with(account, code, || {})
+}
+
+/// [`use_break_glass`] with the test seam of [`replace_with`].
+pub(crate) fn use_break_glass_with(
+    account: &ServerAccount,
+    code: &str,
+    before_store: impl FnOnce(),
+) -> Result<(), HaloError> {
+    let started = account.recovery_session()?;
     let seed = RecoverySeed::parse_break_glass_code(code).map_err(break_glass_format)?;
     let server = server_key(account)?.ok_or_else(not_set_up)?;
     let typed = keys_of(&seed);
@@ -801,8 +848,8 @@ pub(crate) fn use_break_glass(account: &ServerAccount, code: &str) -> Result<(),
         return Err(key_changed(&server.keys));
     }
     prove(account, &seed)?;
-    account.with_recovery(|m| m.break_glass = Some(seed));
-    Ok(())
+    before_store();
+    account.with_current_recovery(&started, |m| m.break_glass = Some(seed))
 }
 
 /// [`ServerAccount::make_me_a_holder`].
