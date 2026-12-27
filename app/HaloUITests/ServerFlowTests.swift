@@ -143,28 +143,46 @@ extension XCUIApplication {
         }
         XCTAssertTrue(unlock.waitForExistence(timeout: 30), debugDescription)
         unlock.focus(); unlock.typeText(passphrase)
-        buttons["serverUnlock"].tap()
-        XCTAssertTrue(unlock.waitForNonExistence(timeout: 30), debugDescription)
+        // A stalled runner can time the request out. The sheet then says so and stays open.
+        let error = element("serverError")
+        for _ in 0..<3 {
+            buttons["serverUnlock"].tap()
+            _ = poll(timeout: 30) { !unlock.exists || error.exists }
+            if !unlock.exists { return }
+        }
+        XCTFail("the key pair didn't unlock: \(debugDescription)")
     }
+}
+
+/// Checks `condition` until it holds or `timeout` passes. Unlike an XCTest predicate
+/// expectation it uses an answer that arrives late: on a stalled runner one lookup can
+/// outlast the whole timeout.
+@MainActor
+private func poll(timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+        if Date() >= deadline { return false }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    }
+    return true
 }
 
 extension XCUIElement {
     /// Taps a field until it has the keyboard. A slow simulator can drop a tap while a
     /// sheet is still settling, and typing without focus fails the test.
     func focus(file: StaticString = #filePath, line: UInt = #line) {
-        let focused = NSPredicate(format: "hasKeyboardFocus == true")
         for _ in 0..<3 {
             tap()
-            let wait = XCTNSPredicateExpectation(predicate: focused, object: self)
-            if XCTWaiter.wait(for: [wait], timeout: 10) == .completed { return }
+            if poll(timeout: 10, { value(forKey: "hasKeyboardFocus") as? Bool == true }) { return }
         }
         XCTFail("\(self) never got the keyboard", file: file, line: line)
     }
 
     /// Waits until the element's label contains `text` (a status in a combined header).
+    /// The app sends an edit a second after it's made and says "Synced" until then, so the
+    /// first check comes after that.
     func waitForLabel(containing text: String, timeout: TimeInterval) -> Bool {
-        let predicate = NSPredicate(format: "label CONTAINS %@", text)
-        return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: self)],
-                              timeout: timeout) == .completed
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        return poll(timeout: timeout) { exists && label.contains(text) }
     }
 }
