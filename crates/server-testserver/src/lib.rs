@@ -20,10 +20,10 @@
 //! stores the last accepted 30-second step for each user), so the port hands
 //! out a code for a step that is later than the last step accepted for **any**
 //! of the three users: a code that is unused for all of them, whoever signs
-//! in next. When the current step isn't past all of those, it waits for the
-//! next step (up to 30 s per sign-in; three sign-ins one after another take up
-//! to a minute). This is deliberately simple, and a code never depends on
-//! which user will use it. **Read the port again for every sign-in** (and every
+//! in next. The server takes codes one step either side of its clock, so a
+//! second code comes at once, from the next step; a third in the same step
+//! waits for the clock (up to 30 s). This is deliberately simple, and a code
+//! never depends on which user will use it. **Read the port again for every sign-in** (and every
 //! password change). Computing codes from the secret (RFC 6238, HMAC-SHA1,
 //! 30-second steps, 6 digits) works too, with the same once-per-step rule per user.
 //!
@@ -55,7 +55,7 @@
 //!   user has enrolled, otherwise from the secret of the user's pending
 //!   enrolment (the one the last `totp_enrolment_required` answer carried).
 //!   The code is for the first step later than the last one that user used,
-//!   waiting for it if needed (up to 30 s). A user with neither gets
+//!   waiting if that is more than one step ahead (up to 30 s). A user with neither gets
 //!   `ERR no secret for <name>\n`; a name that isn't a known user gets
 //!   `ERR unknown user\n`. Names match without regard to case. A name
 //!   without a newline counts once the connection has been quiet for 1 s.
@@ -147,20 +147,19 @@ fn code_with(secret: &[u8], step: u64) -> String {
 }
 
 /// The step to use: the current one, or, when that isn't later than the last
-/// used one, the one after it, after waiting for it.
+/// used one, the one after it. The server accepts the next step's code already,
+/// so this only waits when the step is further ahead than that.
 async fn unused_step(last: Option<u64>) -> u64 {
-    let mut step = now_secs() / TOTP_STEP_SECS;
-    if let Some(used) = last.filter(|used| step <= *used) {
-        step = used + 1;
-        let wait = (step * TOTP_STEP_SECS).saturating_sub(now_secs());
-        tokio::time::sleep(Duration::from_secs(wait)).await;
-    }
+    let now = now_secs();
+    let step = last.map_or(0, |used| used + 1).max(now / TOTP_STEP_SECS);
+    let wait = ((step - 1) * TOTP_STEP_SECS).saturating_sub(now);
+    tokio::time::sleep(Duration::from_secs(wait)).await;
     step
 }
 
 /// A code that is unused for every seeded user: the current step's, or, when
 /// that step isn't later than the last one any of them used, the step after
-/// the latest used one, after waiting for it.
+/// the latest used one (see [`unused_step`]).
 pub async fn next_code(state: &AppState) -> String {
     let last = state
         .db()
