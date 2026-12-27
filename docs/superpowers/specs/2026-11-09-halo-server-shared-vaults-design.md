@@ -154,6 +154,8 @@ The server replays the log too, as defence in depth, and keeps `grants` in step 
 | `POST /vaults/{v}/records` | Each record adds `key_id`. A record under a `key_id` older than the vault's gets the per-record result `stale_key` (overlays carry `key_id` 0 and are exempt) |
 | `GET /stream` | Adds `{ "members_changed": v }` and `{ "rekeyed": v, "key_id": n }`; a removed member gets `{ "vault_gone": v }` |
 
+**Accepted: any signed-in user can search all users.** `GET /users` needs a session but no shared vault, so any account can list the usernames and public keys of the server's enabled users who have a key pair. This is deliberate (decided 2026-12-26): it assumes one server serves one organization, and you can't add someone you can't find. The keys are public by design, and devices pin them on first sight (§4.4). Revisit this if a server should ever host people who mustn't know about each other; the alternative is to search only people who share a vault with the caller, plus exact usernames.
+
 ### 5.3 Committing a rotation
 
 One transaction:
