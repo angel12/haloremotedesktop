@@ -159,7 +159,7 @@ async fn unused_step(last: Option<u64>) -> u64 {
 
 /// A code that is unused for every seeded user: the current step's, or, when
 /// that step isn't later than the last one any of them used, the step after
-/// the latest used one (see [`unused_step`]).
+/// the latest used one (see `unused_step`).
 pub async fn next_code(state: &AppState) -> String {
     let last = state
         .db()
