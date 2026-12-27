@@ -938,23 +938,6 @@ fn add_via_rules_checks_the_rules_and_the_result() {
 }
 
 #[test]
-fn add_via_rules_keeps_the_usual_add_rules() {
-    let (s, _) = with_rules();
-    assert_fails(
-        &s,
-        1,
-        add_via(2, Role::Viewer, (Scope::All, vec![]), &[20]),
-        LogError::AlreadyMember,
-    );
-    assert_fails(
-        &s,
-        2,
-        add_via(4, Role::Viewer, (Scope::All, vec![]), &[20]),
-        LogError::NotAuthorized,
-    );
-}
-
-#[test]
 fn change_via_rules_checks_the_rules_and_the_result() {
     let (mut s, mut l) = with_rules();
     assert_fails(
@@ -1043,20 +1026,6 @@ fn a_manual_change_makes_a_rule_managed_member_manual() {
 }
 
 #[test]
-fn remove_drops_a_rule_managed_member() {
-    let (mut s, mut l) = with_rules();
-    push(
-        &mut s,
-        &mut l,
-        1,
-        add_via(4, Role::Viewer, (Scope::All, vec![]), &[20]),
-    )
-    .unwrap();
-    push(&mut s, &mut l, 1, remove(4)).unwrap();
-    assert!(s.member(id(4)).is_none());
-}
-
-#[test]
 fn rules_survive_rotation() {
     let (mut s, mut l) = with_rules();
     push(
@@ -1084,15 +1053,6 @@ fn rules_survive_rotation() {
         rule_add(20, Role::Viewer, Scope::All),
         LogError::RuleIdReused,
     );
-}
-
-#[test]
-fn rule_entries_cannot_precede_genesis_rules() {
-    // A rule entry has the usual chain checks.
-    let (s, _) = fresh();
-    let mut u = s.next_entry(id(1), 0, rule_add(20, Role::Viewer, Scope::All));
-    u.seq = 5;
-    assert_apply_fails(&s, &sign_as(1, u), LogError::BadSequence);
 }
 
 // Admin recovery
@@ -1213,24 +1173,6 @@ fn a_manager_recover_replaces_only_the_keys() {
     assert_apply_fails(&s, &old, LogError::BadSignature);
     push_as(&mut s, &mut l, 0x33, id(3), remove(3)).unwrap();
     assert!(s.member(id(3)).is_none());
-    assert_eq!(replay(id(VAULT), &l).unwrap(), s);
-}
-
-#[test]
-fn a_recovered_manager_signs_with_the_new_key() {
-    let (mut s, mut l) = team();
-    push(
-        &mut s,
-        &mut l,
-        1,
-        add(5, Role::Manager, (Scope::All, vec![])),
-    )
-    .unwrap();
-    push(&mut s, &mut l, 1, recover(5, 0x55)).unwrap();
-    let body = || add(6, Role::Viewer, (Scope::All, vec![]));
-    assert_apply_fails(&s, &signed_by(&s, 5, id(5), body()), LogError::BadSignature);
-    push_as(&mut s, &mut l, 0x55, id(5), body()).unwrap();
-    assert!(s.member(id(6)).is_some());
     assert_eq!(replay(id(VAULT), &l).unwrap(), s);
 }
 

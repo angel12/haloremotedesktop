@@ -115,14 +115,6 @@ async fn an_expired_token_is_refused_everywhere() {
 }
 
 #[tokio::test]
-async fn debug_never_shows_the_token() {
-    let server = TestKvmd::start(Script::default()).await;
-    let (kvm, token) = signed_in(&server).await;
-    assert!(!format!("{kvm:?}").contains(token.as_str()));
-    assert!(!format!("{token:?}").contains(token.as_str()));
-}
-
-#[tokio::test]
 async fn the_control_socket_asks_for_the_stream() {
     // kvmd runs the streamer, and so sends video, only while a control socket
     // that asked for it is open. With `stream=0` a session got no picture

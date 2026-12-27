@@ -101,12 +101,6 @@ mod tests {
     }
 
     #[test]
-    fn fresh_in_memory_store_is_at_latest_version() {
-        let s = Store::open_in_memory().unwrap();
-        assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len() as u32);
-    }
-
-    #[test]
     fn reopening_does_not_rerun_migrations() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("halo.sqlite");

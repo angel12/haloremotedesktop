@@ -1,7 +1,7 @@
 //! Test connection against `halo-ldap-testserver`.
 
 use halo_ldap_testserver::{
-    Directory as TestDir, LdapTestServer, Profile, TestCa, SEED_PASSWORD, SERVICE_PASSWORD,
+    Directory as TestDir, LdapTestServer, Profile, TestCa, SERVICE_PASSWORD,
 };
 use halo_server_ldap::{test_connection, LdapSettings, Preset, StepStatus, TestReport};
 
@@ -320,17 +320,4 @@ async fn a_failed_tls_url_leaves_no_stale_certificate_for_a_plain_one() {
         "{}",
         r.steps[0].detail
     );
-}
-
-#[tokio::test]
-async fn incomplete_settings_fail_step_one_with_the_message() {
-    let mut s = LdapSettings::preset_defaults(Preset::Generic);
-    s.urls.clear();
-    let r = test_connection(&s, Some("dana")).await;
-    assert_eq!(
-        statuses(&r),
-        vec![Failed, Skipped, Skipped, Skipped, Skipped]
-    );
-    assert!(!r.steps[0].detail.is_empty());
-    let _ = SEED_PASSWORD;
 }

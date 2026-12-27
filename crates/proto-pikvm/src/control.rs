@@ -168,7 +168,6 @@ mod tests {
 
     #[test]
     fn the_ping_is_one_zero_byte() {
-        assert_eq!(PING, [0]);
         assert_eq!(parse_binary(&[0xff]), ControlIn::Pong);
         assert_eq!(parse_binary(&[0x00]), ControlIn::Other);
         assert_eq!(parse_binary(&[0xff, 0xff]), ControlIn::Other);

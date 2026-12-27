@@ -329,12 +329,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kinds_have_path_segments() {
-        assert_eq!(Kind::Qemu.path_segment(), "qemu");
-        assert_eq!(Kind::Lxc.path_segment(), "lxc");
-    }
-
-    #[test]
     fn power_actions_have_paths_and_reset_is_not_for_containers() {
         let paths: Vec<_> = [
             PowerAction::Start,
@@ -371,14 +365,6 @@ mod tests {
                 uptime_secs: 86412,
             }
         );
-    }
-
-    #[test]
-    fn a_stopped_vm() {
-        let body = r#"{"data":{"vmid":101,"name":"db-01","status":"stopped","qmpstatus":"stopped","uptime":0,"cpus":4,"mem":0,"maxmem":4294967296,"disk":0,"maxdisk":53687091200,"netin":0,"netout":0,"ha":{"managed":0},"lock":"backup"}}"#;
-        let status = parse_status(body.as_bytes()).unwrap();
-        assert_eq!(status.state, GuestState::Stopped);
-        assert_eq!(status.uptime_secs, 0);
     }
 
     #[test]

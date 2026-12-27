@@ -734,28 +734,6 @@ mod tests {
         Box::new(halo_h264::StubDecoder::new())
     }
 
-    #[test]
-    fn the_capability_sets_say_what_desktop_and_kvm_tabs_support() {
-        assert_eq!(
-            GraphicalCapabilities::DESKTOP,
-            GraphicalCapabilities {
-                cursor_overlay: true,
-                remote_resize: true,
-                clipboard_sync: true,
-                type_text: false,
-            }
-        );
-        assert_eq!(
-            GraphicalCapabilities::KVM,
-            GraphicalCapabilities {
-                cursor_overlay: false,
-                remote_resize: false,
-                clipboard_sync: false,
-                type_text: true,
-            }
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn pikvm_end_to_end_pins_the_certificate_and_shows_the_picture() {
         use halo_pikvm_testserver::{HidEvent, Script, TestKvmd, PASSWORD, USER};

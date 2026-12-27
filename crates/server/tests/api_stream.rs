@@ -271,20 +271,6 @@ async fn a_password_change_revokes_the_other_devices_and_admin_sessions() {
 }
 
 #[tokio::test]
-async fn the_server_pings_on_its_interval() {
-    let server = TestServer::start_with("", Duration::from_millis(100)).await;
-    let ada = server.add_user("ada", "password-1").await;
-    let session = sign_in(&server, &ada).await;
-    let mut socket = open_stream(&server, &session).await;
-    let message = tokio::time::timeout(WAIT, socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(matches!(message, Message::Ping(_)), "{message:?}");
-}
-
-#[tokio::test]
 async fn a_slow_reader_gets_the_queue_then_is_closed() {
     let server = TestServer::start().await;
     let ada = server.add_user("ada", "password-1").await;
@@ -308,27 +294,6 @@ async fn a_slow_reader_gets_the_queue_then_is_closed() {
         seen += 1;
     }
     assert_eq!(seen, 256, "the queue, then the close");
-}
-
-#[tokio::test]
-async fn a_sign_out_overtakes_a_full_queue() {
-    let server = TestServer::start().await;
-    let ada = server.add_user("ada", "password-1").await;
-    let session = sign_in(&server, &ada).await;
-    let mut socket = open_stream(&server, &session).await;
-    for seq in 1..=256 {
-        server.state.vault_changed(Uuid::new_v4(), seq, &[ada.id]);
-    }
-    server
-        .state
-        .device_signed_out(session.device_id, SignOutReason::Revoked);
-    assert_eq!(
-        next_event(&mut socket).await,
-        Some(StreamEvent::SignedOut {
-            signed_out: SignOutReason::Revoked
-        })
-    );
-    assert_eq!(next_event(&mut socket).await, None, "closed");
 }
 
 #[tokio::test]

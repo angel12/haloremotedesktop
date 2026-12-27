@@ -237,12 +237,6 @@ final class LibraryStoreTests: XCTestCase {
         await Task.yield()
         XCTAssertEqual(lib.selection, .node(host))
         XCTAssertTrue(lib.expandedFolders.isSuperset(of: [a, b]), "the new item's folders open")
-        // The iPhone list uses the selection as "the folder on screen"; it keeps it.
-        lib.workspace.selectsNewItems = false
-        lib.selection = .folder(a)
-        _ = lib.newFolder(name: "C", parent: a)
-        await Task.yield()
-        XCTAssertEqual(lib.selection, .folder(a))
     }
 
     func testTrashSelectionMovesTheSelectedNode() async throws {

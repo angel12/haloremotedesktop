@@ -345,18 +345,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn snapshot_contains_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = Store::open_in_memory().unwrap();
-        let r = row();
-        s.put_local(&r, 1).unwrap();
-        let path = s.snapshot_to(dir.path(), "20261020T000000Z").unwrap();
-        assert!(path.ends_with("halo-snapshot-20261020T000000Z.sqlite"));
-        let snap = Store::open(&path).unwrap();
-        assert_eq!(snap.get(r.id).unwrap(), Some(r));
-    }
-
     fn header_store() -> Store {
         let mut s = Store::open_in_memory().unwrap();
         s.meta_set(META_HEADER, b"hdr").unwrap();

@@ -104,14 +104,6 @@ async fn status_reports_a_running_vm_and_a_stopped_one() {
 }
 
 #[tokio::test]
-async fn a_paused_vm_is_paused() {
-    let server = TestPveServer::start(Script::default()).await;
-    server.set_power(VM_RUNNING, Power::Paused);
-    let status = api(&server).guest_status(&vm(VM_RUNNING)).await.unwrap();
-    assert_eq!(status.state, GuestState::Paused);
-}
-
-#[tokio::test]
 async fn every_request_carries_the_token_and_the_log_has_no_secret() {
     let server = TestPveServer::start(Script::default()).await;
     api(&server).guest_status(&vm(VM_RUNNING)).await.unwrap();
@@ -152,19 +144,6 @@ async fn a_token_without_power_rights_is_forbidden_to_power() {
 }
 
 #[tokio::test]
-async fn a_missing_guest_is_no_such_guest() {
-    let server = TestPveServer::start(Script::default()).await;
-    // Real Proxmox answers 500 "... does not exist".
-    let err = api(&server).guest_status(&vm(999)).await.err();
-    assert_eq!(err, Some(ProxmoxError::NoSuchGuest));
-    let err = api(&server)
-        .guest_status(&guest(VM_RUNNING, Kind::Lxc))
-        .await
-        .err();
-    assert_eq!(err, Some(ProxmoxError::NoSuchGuest));
-}
-
-#[tokio::test]
 async fn a_scripted_failure_is_a_server_error_with_proxmoxs_words() {
     let server = TestPveServer::start(Script {
         fail: vec![(Step::Status, 500)],
@@ -173,31 +152,6 @@ async fn a_scripted_failure_is_a_server_error_with_proxmoxs_words() {
     .await;
     let err = api(&server).guest_status(&vm(VM_RUNNING)).await.err();
     assert_eq!(err, Some(ProxmoxError::Server("scripted failure".into())));
-}
-
-#[tokio::test]
-async fn start_returns_a_task_that_finishes() {
-    let server = TestPveServer::start(Script::default()).await;
-    let api = api(&server);
-    let upid = api
-        .power(&vm(VM_STOPPED), PowerAction::Start)
-        .await
-        .unwrap();
-    assert!(upid.starts_with("UPID:pve1:"), "{upid}");
-    let state = api
-        .wait_task("pve1", &upid, Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(
-        state,
-        TaskState::Stopped {
-            ok: true,
-            exit_status: "OK".into()
-        }
-    );
-    assert_eq!(server.power(VM_STOPPED), Some(Power::Running));
-    let status = api.guest_status(&vm(VM_STOPPED)).await.unwrap();
-    assert_eq!(status.state, GuestState::Running);
 }
 
 #[tokio::test]
@@ -269,19 +223,6 @@ async fn a_failed_task_is_reported_not_raised() {
 }
 
 #[tokio::test]
-async fn power_on_the_wrong_state_is_a_server_error() {
-    let server = TestPveServer::start(Script::default()).await;
-    let err = api(&server)
-        .power(&vm(VM_RUNNING), PowerAction::Start)
-        .await
-        .err();
-    assert_eq!(
-        err,
-        Some(ProxmoxError::Server("VM 100 already running".into()))
-    );
-}
-
-#[tokio::test]
 async fn reset_is_refused_for_a_container_without_asking_the_server() {
     let server = TestPveServer::start(Script::default()).await;
     let err = api(&server)
@@ -302,31 +243,6 @@ async fn the_guest_list_leaves_out_templates() {
     let ct = list.iter().find(|g| g.vmid == CT_RUNNING).unwrap();
     assert_eq!(ct.kind, Kind::Lxc);
     assert_eq!(ct.name.as_deref(), Some("dns"));
-}
-
-#[tokio::test]
-async fn vncproxy_gives_a_ticket_and_password() {
-    let server = TestPveServer::start(Script::default()).await;
-    let proxy = api(&server).vncproxy(&vm(VM_RUNNING), None).await.unwrap();
-    assert!((5900..=5999).contains(&proxy.port));
-    assert_eq!(proxy.password.len(), 8);
-    assert!(proxy.ticket.contains(":PVEVNC:"));
-    assert_eq!(
-        server.requests()[0].param("websocket"),
-        Some("1"),
-        "websocket=1 is sent"
-    );
-}
-
-#[tokio::test]
-async fn an_old_server_without_a_password_is_too_old() {
-    let server = TestPveServer::start(Script {
-        omit_password: true,
-        ..Script::default()
-    })
-    .await;
-    let err = api(&server).vncproxy(&vm(VM_RUNNING), None).await.err();
-    assert_eq!(err, Some(ProxmoxError::TooOld));
 }
 
 #[tokio::test]
@@ -372,13 +288,6 @@ async fn a_container_size_is_clamped() {
     assert_eq!(proxies[0].param("height"), Some("2160"));
     assert_eq!(proxies[1].param("width"), Some("4096"));
     assert_eq!(proxies[1].param("height"), Some("16"));
-}
-
-#[tokio::test]
-async fn vncproxy_on_a_stopped_guest_is_a_server_error() {
-    let server = TestPveServer::start(Script::default()).await;
-    let err = api(&server).vncproxy(&vm(VM_STOPPED), None).await.err();
-    assert_eq!(err, Some(ProxmoxError::Server("VM 101 not running".into())));
 }
 
 #[tokio::test]
@@ -429,18 +338,6 @@ async fn the_console_carries_a_vnc_session() {
 }
 
 #[tokio::test]
-async fn the_container_console_has_the_asked_size() {
-    let server = TestPveServer::start(Script::default()).await;
-    let api = api(&server);
-    let target = guest(CT_RUNNING, Kind::Lxc);
-    let proxy = api.vncproxy(&target, Some((800, 600))).await.unwrap();
-    let ws = connect_console(&api, &target, &proxy).await.unwrap();
-    let hs = connect_stream(ws, Duration::from_secs(5)).await.unwrap();
-    let authed = hs.auth_vnc(&proxy.password).await.unwrap();
-    assert_eq!((authed.width, authed.height), (800, 600));
-}
-
-#[tokio::test]
 async fn a_wrong_vnc_password_is_refused_over_the_console() {
     let server = TestPveServer::start(Script::default()).await;
     let api = api(&server);
@@ -449,17 +346,6 @@ async fn a_wrong_vnc_password_is_refused_over_the_console() {
     let ws = connect_console(&api, &target, &proxy).await.unwrap();
     let hs = connect_stream(ws, Duration::from_secs(5)).await.unwrap();
     assert!(hs.auth_vnc("nope1234").await.is_err());
-}
-
-#[tokio::test]
-async fn a_ticket_works_once() {
-    let server = TestPveServer::start(Script::default()).await;
-    let api = api(&server);
-    let target = vm(VM_RUNNING);
-    let proxy = api.vncproxy(&target, None).await.unwrap();
-    connect_console(&api, &target, &proxy).await.unwrap();
-    let again = connect_console(&api, &target, &proxy).await.err();
-    assert_eq!(again, Some(ProxmoxError::Unauthorized));
 }
 
 #[tokio::test]

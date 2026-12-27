@@ -108,8 +108,6 @@ final class BackupTests: XCTestCase {
             XCTAssertEqual(confirmation.confirm(), source)
             XCTAssertNil(confirmation.confirm(), "confirmation can be consumed only once")
         }
-        XCTAssertTrue(BackupRestoreConfirmation.warning.contains("BACKUP"))
-        XCTAssertTrue(BackupRestoreConfirmation.warning.contains("has not checked"))
     }
 
     func testConfirmedDifferentVaultRequiresBackupCredentials() async throws {

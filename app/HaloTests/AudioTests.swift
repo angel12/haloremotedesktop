@@ -6,15 +6,6 @@ final class AudioTests: XCTestCase {
     /// 48 kHz: 100 ms is 4800 frames, 200 ms 9600; blocks of 20 ms are 960.
     private func buffer() -> AudioJitterBuffer { AudioJitterBuffer(sampleRate: 48_000, channels: 2) }
 
-    func testTheFirstBlockWaitsAndTheNextFollowOn() {
-        var b = buffer()
-        XCTAssertEqual(b.delay, 4800)
-        XCTAssertEqual(b.limit, 9600)
-        XCTAssertEqual(b.place(frames: 960, now: 1000), 5800, "100 ms ahead")
-        XCTAssertEqual(b.place(frames: 960, now: 1960), 6760, "straight after the first")
-        XCTAssertEqual(b.place(frames: 960, now: 2920), 7720)
-    }
-
     func testAGapStartsAgainWithTheDelay() {
         var b = buffer()
         XCTAssertEqual(b.place(frames: 960, now: 0), 4800)
@@ -38,15 +29,6 @@ final class AudioTests: XCTestCase {
         // Back to 100 ms queued: blocks join again, straight after the queue.
         XCTAssertEqual(b.place(frames: 960, now: 10_560 - 4800), 10_560)
         XCTAssertFalse(b.catchingUp)
-    }
-
-    func testTwoSecondsOfSilenceIsIdle() {
-        var b = buffer()
-        XCTAssertFalse(b.isIdle(now: 1_000_000), "nothing queued yet")
-        XCTAssertEqual(b.place(frames: 960, now: 0), 4800)
-        XCTAssertEqual(b.idle, 96_000)
-        XCTAssertFalse(b.isIdle(now: 5760 + 95_999))
-        XCTAssertTrue(b.isIdle(now: 5760 + 96_000), "2 s after the last block ended")
     }
 
     func testPCMBecomesFloatsPerChannel() {

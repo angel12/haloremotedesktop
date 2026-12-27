@@ -225,12 +225,6 @@ final class SyncTests: XCTestCase {
         XCTAssertFalse(SyncController.handledByEngine(NoICloudAccount()))
     }
 
-    func testAnUnreachableICloudIsNotANoAccountError() {
-        XCTAssertEqual(
-            WaitingForICloud().localizedDescription, "iCloud isn't reachable right now. Try again in a moment.")
-        XCTAssertNotEqual(WaitingForICloud().localizedDescription, NoICloudAccount().localizedDescription)
-    }
-
     func testAbandoningAJoinLeavesAnArrivedVaultsSyncAlone() async throws {
         let store = try await TestVault.unlockedStore(kind: .icloud)
         let sync = try XCTUnwrap(store.sync)

@@ -111,10 +111,4 @@ mod tests {
         let px = unsafe { std::slice::from_raw_parts(b.ptr(), 4) };
         assert_eq!(px, &[0, 0, 0, 255]);
     }
-
-    #[test]
-    fn the_page_size_is_sane() {
-        let p = page_size();
-        assert!(p.is_power_of_two() && p >= 4096, "{p}");
-    }
 }

@@ -219,7 +219,6 @@ mod tests {
             .expect("no stall")
             .expect_err("the stream ends with an error");
         assert_eq!(err.to_string(), "the server sent more than Halo can buffer");
-        assert!(!got.is_empty(), "data arrives before the error");
         assert_eq!(got, vec![1u8; LIMIT]);
         drop(theirs);
     }

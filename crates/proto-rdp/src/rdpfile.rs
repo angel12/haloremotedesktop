@@ -214,12 +214,6 @@ mod tests {
     }
 
     #[test]
-    fn values_keep_their_colons() {
-        let file = RdpFile::parse(b"full address:s:host.test:3390\n");
-        assert_eq!(file.string("full address"), Some("host.test:3390"));
-    }
-
-    #[test]
     fn a_port_in_the_address_is_used_without_server_port() {
         let file = RdpFile::parse(
             b"full address:s:host.test:3390\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||App\n",

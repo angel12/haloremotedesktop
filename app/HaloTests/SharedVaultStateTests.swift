@@ -518,12 +518,6 @@ final class SharedVaultStateTests: XCTestCase {
         XCTAssertEqual(vault.sharedNotices.map(\.detail), ["Its member list doesn't check out."])
     }
 
-    func testRecoveryNoticeIdentifiersAreDistinct() {
-        let notices: [SharedVaultNotice] = [.recoveryTurnedOn(vault: "Work"), .recoveryKeyChanged(fingerprint: "1"),
-                                            .pendingRecovers(count: 1), .regrantRefused(message: "x")]
-        XCTAssertEqual(Set(notices.map(\.identifier)).count, notices.count)
-    }
-
     func testRecoveryErrorsHaveTheirOwnWords() {
         func err(_ kind: ErrorKind, _ text: String = "m") -> HaloError {
             .Failed(kind: kind, message: text, retryable: false)

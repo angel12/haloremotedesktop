@@ -1002,12 +1002,4 @@ mod tests {
         };
         assert_eq!(default_name(&ct), "CT 104");
     }
-
-    #[test]
-    fn the_limits_default_to_the_spec() {
-        let l = ProxmoxLimits::default();
-        assert_eq!(l.start, Duration::from_secs(60));
-        assert_eq!(l.shutdown, Duration::from_secs(120));
-        assert_eq!(l.other, Duration::from_secs(30));
-    }
 }

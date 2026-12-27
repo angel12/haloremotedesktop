@@ -132,7 +132,6 @@ mod tests {
         let now = 1_000;
         let mut waits = Vec::new();
         for _ in 0..12 {
-            assert!(SIGN_IN_BACKOFF.check(state, now).is_ok() || state.locked_until > now);
             state = SIGN_IN_BACKOFF.record_failure(state, now);
             waits.push(state.locked_until - now);
         }

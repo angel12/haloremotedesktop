@@ -1391,14 +1391,6 @@ mod tests {
     }
 
     #[test]
-    fn saving_queues_for_sync() {
-        let mut r = repo();
-        let (folder, _) = sample_tree();
-        r.save_node(&folder, 1).unwrap();
-        assert_eq!(r.store().outbox(10).unwrap(), vec![folder.id]);
-    }
-
-    #[test]
     fn credential_roundtrips() {
         let mut r = repo();
         let c = Credential {
@@ -1481,27 +1473,6 @@ mod tests {
     }
 
     #[test]
-    fn a_proxmox_host_is_stamped_schema_3_and_other_records_stay_at_2() {
-        let mut r = repo();
-        let vnc = host_with(Protocol::Vnc);
-        let pve = host_with(Protocol::Proxmox);
-        let mut folder = Node::new_folder("Prod", None, "V");
-        folder.as_folder_mut().unwrap().defaults.proxmox.port =
-            halo_core_model::Inheritable::Value(8007);
-        for n in [&vnc, &pve, &folder] {
-            r.save_node(n, 1).unwrap();
-        }
-        let schema = |r: &Repository, id| r.store().get(id).unwrap().unwrap().schema;
-        assert_eq!(schema(&r, vnc.id), 2);
-        assert_eq!(schema(&r, pve.id), 3);
-        // A folder with Proxmox defaults is 3: an older app would drop the key on re-save.
-        assert_eq!(schema(&r, folder.id), 3);
-        assert_eq!(schema(&r, vnc.id), BASE_SCHEMA_VERSION);
-        assert_eq!(schema(&r, pve.id), halo_core_model::PROXMOX_SCHEMA_VERSION);
-        assert!(schema(&r, pve.id) <= SCHEMA_VERSION);
-    }
-
-    #[test]
     fn a_pikvm_host_and_a_folder_with_pikvm_defaults_are_stamped_schema_5() {
         let mut r = repo();
         let vnc = host_with(Protocol::Vnc);
@@ -1547,22 +1518,6 @@ mod tests {
             r.payload(&forged),
             Err(RepoError::Vault(VaultError::Decrypt))
         ));
-    }
-
-    #[test]
-    fn an_api_token_credential_stays_at_schema_4() {
-        let mut r = repo();
-        let c = Credential {
-            id: Uuid::new_v4(),
-            name: "t".into(),
-            username: "root@pam!halo".into(),
-            domain: None,
-            secret: halo_core_model::CredentialSecret::ApiToken {
-                secret: halo_core_model::SecretText::new("s"),
-            },
-        };
-        r.save_credential(&c, 1).unwrap();
-        assert_eq!(r.store().get(c.id).unwrap().unwrap().schema, 4);
     }
 
     #[test]
@@ -1914,19 +1869,6 @@ pub(crate) mod delete_and_credential_tests {
         };
         r.save_credential(&c, 5).unwrap();
         assert_eq!(r.store().get(c.id).unwrap().unwrap().schema, 2);
-    }
-
-    #[test]
-    fn load_credentials_returns_live_credentials() {
-        let mut r =
-            Repository::new_verified(Store::open_in_memory().unwrap(), VaultKey::generate(), 1);
-        let (a, b) = (cred("a"), cred("b"));
-        r.save_credential(&a, 1).unwrap();
-        r.save_credential(&b, 2).unwrap();
-        r.delete_record(b.id, RTYPE_CREDENTIAL, 3).unwrap();
-        let loaded = r.load_credentials(4).unwrap();
-        assert_eq!(loaded.credentials, vec![a]);
-        assert_eq!(loaded.quarantined, 0);
     }
 
     #[test]

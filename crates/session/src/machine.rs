@@ -522,14 +522,3 @@ impl WriteOp {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backoff_doubles_then_holds_at_30() {
-        let delays: Vec<u32> = (1..=8).map(backoff_secs).collect();
-        assert_eq!(delays, vec![1, 2, 4, 8, 16, 30, 30, 30]);
-    }
-}

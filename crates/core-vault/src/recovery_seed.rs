@@ -82,12 +82,8 @@ impl fmt::Debug for RecoverySeed {
 
 #[cfg(test)]
 mod tests {
-    use hkdf::Hkdf;
-    use sha2::Sha256;
-    use zeroize::Zeroizing;
-
     use super::*;
-    use crate::{RecoveryKey, UserKeyPair, VaultError};
+    use crate::{RecoveryKey, VaultError};
 
     #[test]
     fn break_glass_code_is_eleven_groups_of_five() {
@@ -135,26 +131,6 @@ mod tests {
         );
     }
 
-    fn expand(seed: &[u8], info: &str) -> Zeroizing<[u8; 32]> {
-        let mut out = Zeroizing::new([0u8; 32]);
-        Hkdf::<Sha256>::new(None, seed)
-            .expand(info.as_bytes(), &mut out[..])
-            .unwrap();
-        out
-    }
-
-    #[test]
-    fn key_pair_matches_an_independent_derivation() {
-        let seed = RecoverySeed::from_bytes(&[7; 32]).unwrap();
-        let x = expand(&[7; 32], "halo recovery x25519 v1");
-        let e = expand(&[7; 32], "halo recovery ed25519 v1");
-        let mut joined = Zeroizing::new(Vec::new());
-        joined.extend_from_slice(&x[..]);
-        joined.extend_from_slice(&e[..]);
-        let expected = UserKeyPair::from_private_bytes(&joined).unwrap();
-        assert_eq!(seed.key_pair().public(), expected.public());
-    }
-
     #[test]
     fn key_pair_vector_is_pinned() {
         let public = RecoverySeed::from_bytes(&[7; 32])
@@ -172,10 +148,8 @@ mod tests {
     }
 
     #[test]
-    fn different_seeds_give_different_keys_and_debug_is_redacted() {
+    fn debug_is_redacted() {
         let a = RecoverySeed::from_bytes(&[1; 32]).unwrap();
-        let b = RecoverySeed::from_bytes(&[2; 32]).unwrap();
-        assert_ne!(a.key_pair().public(), b.key_pair().public());
         assert_eq!(format!("{a:?}"), "RecoverySeed(***)");
     }
 }

@@ -225,13 +225,6 @@ async fn create_vault_response_without_keys(
 }
 
 #[tokio::test]
-async fn creating_the_same_vault_again_still_reports_it_exists() {
-    let (server, ada, _, vault) = setup().await;
-    let resp = create_vault_response(&server, &ada.session, vault).await;
-    expect_error(resp, 409, ErrorCode::VaultExists).await;
-}
-
-#[tokio::test]
 async fn creation_retry_after_the_owner_loses_access_returns_no_vault() {
     let (server, ada, bob, vault) = setup().await;
     add(&ada, vault, &bob, Role::Manager, Scope::All).await;

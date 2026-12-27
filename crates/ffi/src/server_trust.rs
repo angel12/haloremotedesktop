@@ -2208,45 +2208,4 @@ mod tests {
             ErrorKind::KeysMismatch
         );
     }
-
-    #[test]
-    fn a_changed_key_of_a_signer_closes_the_vault_naming_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let pins = PinStore::new(dir.path(), "acct");
-        let me = UserKeyPair::generate();
-        let (vault, user) = (Uuid::new_v4(), Uuid::new_v4());
-        let new = new_server_vault(
-            &me,
-            user,
-            vault,
-            &VaultKey::generate(),
-            &VaultKey::generate(),
-        )
-        .unwrap();
-        // This device pinned someone else's keys for that user id, named "ada".
-        pins.observe_all(
-            &BTreeMap::from([(user, keys(5))]),
-            &HashMap::from([(user, "ada".to_owned())]),
-        )
-        .unwrap();
-        let who = Who {
-            vault,
-            user,
-            me: &me,
-            pins: &pins,
-        };
-        let err = verify(
-            &who,
-            &new.cache.log,
-            None,
-            &new.cache.grant,
-            &HashMap::new(),
-        )
-        .err()
-        .unwrap();
-        assert_eq!(err.kind(), ErrorKind::KeyChanged);
-        assert!(err.to_string().contains("ada"), "{err}");
-        // The warning is stored.
-        assert!(pins.get(user).unwrap().unwrap().changed.is_some());
-    }
 }

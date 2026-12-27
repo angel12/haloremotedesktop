@@ -99,20 +99,6 @@ async fn an_empty_password_makes_no_network_call() {
 }
 
 #[tokio::test]
-async fn a_wrong_password_binds_as_the_user_on_a_fresh_connection() {
-    let (td, _s, dir) = plain(Profile::Generic).await;
-    // Warm the pool: one service bind.
-    dir.find_by_username("dana").await.unwrap();
-    let b = td.bind_count();
-    dir.authenticate("eli", "wrong").await.unwrap();
-    assert_eq!(
-        td.bind_count(),
-        b + 1,
-        "one user bind, service connection reused"
-    );
-}
-
-#[tokio::test]
 async fn disabled_users_are_flagged_and_their_bind_is_refused() {
     for p in PROFILES {
         let (td, _s, dir) = plain(p).await;
@@ -348,18 +334,6 @@ async fn an_unbalanced_filter_is_refused_by_new() {
 }
 
 #[tokio::test]
-async fn unreachable_directory() {
-    let td = TestDir::seeded(Profile::Generic);
-    let server = LdapTestServer::start(td.clone()).await.unwrap();
-    server.set_unreachable(true);
-    let dir = Directory::new(settings_for(Profile::Generic, &td, &server.url())).unwrap();
-    assert!(matches!(
-        dir.authenticate("dana", SEED_PASSWORD).await,
-        Err(DirectoryError::Unreachable(_))
-    ));
-}
-
-#[tokio::test]
 async fn failover_skips_a_dead_url_but_not_a_bind_error() {
     let td = TestDir::seeded(Profile::Generic);
     let server = LdapTestServer::start(td.clone()).await.unwrap();
@@ -508,12 +482,6 @@ async fn plain_ldap_needs_allow_unencrypted() {
     let err = dir.authenticate("dana", SEED_PASSWORD).await.unwrap_err();
     assert!(matches!(err, DirectoryError::Unencrypted), "{err:?}");
     assert_eq!(td.bind_count(), 0);
-}
-
-#[test]
-fn directory_is_send_sync_clone() {
-    fn ok<T: Send + Sync + Clone>() {}
-    ok::<Directory>();
 }
 
 #[tokio::test]

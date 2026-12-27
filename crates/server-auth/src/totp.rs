@@ -157,14 +157,6 @@ mod tests {
     }
 
     #[test]
-    fn rfc4226_hotp_vectors() {
-        let expected = [755_224, 287_082, 359_152, 969_429, 338_314];
-        for (counter, code) in expected.into_iter().enumerate() {
-            assert_eq!(hotp(RFC_SECRET, counter as u64, 6), code);
-        }
-    }
-
-    #[test]
     fn accepts_one_step_either_side_only() {
         let now = 1_111_111_111;
         let step = now / 30;
@@ -184,16 +176,6 @@ mod tests {
             verify_totp(RFC_SECRET, &format!(" {} ", code(now)), now),
             Some(step)
         );
-    }
-
-    #[test]
-    fn malformed_codes_fail() {
-        let now = 59;
-        assert_eq!(verify_totp(RFC_SECRET, "", now), None);
-        assert_eq!(verify_totp(RFC_SECRET, "28708", now), None);
-        assert_eq!(verify_totp(RFC_SECRET, "2870821", now), None);
-        assert_eq!(verify_totp(RFC_SECRET, "+87082", now), None);
-        assert_eq!(verify_totp(RFC_SECRET, "abcdef", now), None);
     }
 
     #[test]

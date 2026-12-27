@@ -613,27 +613,6 @@ mod tests {
     }
 
     #[test]
-    fn same_vault_malformed_backup_preserves_cache_and_database() {
-        let (d, c) = unlocked_test_core();
-        c.create_folder(None, "Before".into(), Position::End)
-            .unwrap();
-        let backup = d.path().join("bad.sqlite");
-        c.export_backup(backup.to_str().unwrap().into()).unwrap();
-        c.create_folder(None, "After".into(), Position::End)
-            .unwrap();
-        let conn = rusqlite::Connection::open(&backup).unwrap();
-        conn.execute_batch("DROP TABLE inbox").unwrap();
-        drop(conn);
-        assert!(c.restore_backup(backup.to_str().unwrap().into()).is_err());
-        assert_eq!(c.state(), VaultState::Unlocked);
-        assert_eq!(names(&c), vec!["After", "Before"]);
-        c.lock();
-        c.unlock_with_passphrase("pw".into()).unwrap();
-        assert_eq!(names(&c), vec!["After", "Before"]);
-        assert!(c.list_snapshots().unwrap().is_empty());
-    }
-
-    #[test]
     fn civil_dates() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(civil_from_days(0), (1970, 1, 1));

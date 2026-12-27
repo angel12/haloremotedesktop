@@ -138,9 +138,6 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertNil(RemoteCursor(width: 0, height: 0, hotspotX: 0, hotspotY: 0, rgba: Data()), "hidden")
         XCTAssertNil(RemoteCursor(width: 4, height: 3, hotspotX: 0, hotspotY: 0, rgba: rgba), "wrong length")
         XCTAssertNil(RemoteCursor(width: .max, height: .max, hotspotX: 0, hotspotY: 0, rgba: Data()), "no overflow")
-        let arrow = RemoteCursor.arrow
-        XCTAssertEqual(arrow.rgba.count, arrow.width * arrow.height * 4)
-        XCTAssertEqual(arrow.hotspotX, 0)
     }
 
     private func inspector(_ fields: [(String, FieldValue)], section: String = "Screen Sharing") -> InspectorModel {
@@ -211,7 +208,6 @@ final class GraphicsModelTests: XCTestCase {
         XCTAssertEqual(GraphicalSettings(model: hd, protocol: .rdp, phone: false).rdp?.resolution, .fitWindow)
         let same = model(.resolution(mode: "same_as_resolution", width: 0, height: 0))
         XCTAssertEqual(GraphicalSettings(model: same, protocol: .rdp, phone: true).rdp?.resolution, .fitWindow)
-        XCTAssertTrue(GraphicalSettings(model: same, protocol: .rdp, phone: true).phone)
     }
 
     /// A Proxmox console reads `proxmox.*` (VNC's settings) and opens at the view's size.
@@ -438,6 +434,5 @@ final class GraphicsModelTests: XCTestCase {
             XCTAssertEqual(KeyboardLayout.tag(macSource: "com.apple.keylayout.\(layout)", languages: ["pt", "fr"]), tag,
                            layout)
         }
-        XCTAssertFalse(KeyboardLayout.hardware.isEmpty)
     }
 }

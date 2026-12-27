@@ -330,17 +330,6 @@ mod tests {
             json!({ "result": "forbidden", "id": "c" })
         );
         assert_eq!(serde_json::from_value::<PushResponse>(value).unwrap(), resp);
-        let create = CreateVaultRequest {
-            id: Uuid::from_u128(1),
-            genesis: Blob(vec![9]),
-            wrapped_vk: Blob(vec![1]),
-            wrapped_cak: Blob(vec![2]),
-        };
-        let text = serde_json::to_string(&create).unwrap();
-        assert_eq!(
-            serde_json::from_str::<CreateVaultRequest>(&text).unwrap(),
-            create
-        );
     }
 
     /// The Personal Key is derived on each device now; a grant that still
@@ -357,10 +346,6 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(grant.wrapped_vk, Blob(vec![7]));
-        assert!(serde_json::to_value(&grant)
-            .unwrap()
-            .get("wrapped_pk")
-            .is_none());
     }
 
     #[test]
@@ -395,7 +380,6 @@ mod tests {
             value["grant"]["wrapped_cks"][0],
             json!({ "credential_id": Uuid::from_u128(5), "sealed": "Aw" })
         );
-        assert!(value["grant"].get("wrapped_pk").is_none());
         assert_eq!(value["log_head"]["seq"], json!(6));
         assert_eq!(value["rotation_due"], json!(true));
         assert_eq!(

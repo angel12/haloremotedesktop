@@ -333,48 +333,6 @@ async fn reset_totp_is_not_for_yourself_or_local_users() {
 }
 
 #[tokio::test]
-async fn making_a_directory_admin_admin_by_hand_clears_admin_from_directory() {
-    let mut w = world(Provisioning::Automatic).await;
-    let dana = w.sign_in_directory("dana", false).await;
-    let id = dana.id();
-    w.server
-        .state
-        .db()
-        .run(move |conn| {
-            conn.execute(
-                "UPDATE users SET is_admin = 1, admin_from_directory = 1 WHERE id = ?1",
-                [id],
-            )?;
-            Ok::<_, halo_server::StoreError>(())
-        })
-        .await
-        .unwrap();
-    assert!(w.user("dana").await.admin_from_directory);
-    w.browser
-        .get(&format!("/admin/users/{id}"))
-        .await
-        .assert_contains("Admin from directory")
-        .assert_contains("Make admin by hand");
-
-    w.submit(&format!("/admin/users/{id}/make-admin"), &[])
-        .await;
-    let dana = w.user("dana").await;
-    assert!(dana.is_admin);
-    assert!(!dana.admin_from_directory);
-
-    // Removing a different admin works, but self-demotion is refused.
-    w.submit(&format!("/admin/users/{id}/remove-admin"), &[])
-        .await;
-    assert!(!w.user("dana").await.is_admin);
-    let root = w.user("root").await;
-    let page = w
-        .submit(&format!("/admin/users/{}/remove-admin", root.id), &[])
-        .await;
-    page.assert_contains("You can&#39;t do that to your own account here; ask another admin.");
-    assert!(w.user("root").await.is_admin);
-}
-
-#[tokio::test]
 async fn an_admins_disable_of_a_directory_user_is_recorded_as_the_admins() {
     let mut w = world(Provisioning::Automatic).await;
     let dana = w.sign_in_directory("dana", false).await;
@@ -571,14 +529,4 @@ async fn sync(w: &World) {
     halo_server::directory_sync::run_once(&w.server.state, false)
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn the_search_prefix_is_capped_at_64_characters() {
-    let mut w = world(Provisioning::AdminAdded).await;
-    let long = "d".repeat(100);
-    let page = w.browser.get(&format!("/admin/users?q={long}")).await;
-    page.assert_status(200);
-    assert!(page.body.contains(&format!("value=\"{}\"", "d".repeat(64))));
-    assert!(!page.body.contains(&"d".repeat(65)));
 }

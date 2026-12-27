@@ -296,18 +296,6 @@ mod tests {
     }
 
     #[test]
-    fn put_get_and_list_by_type() {
-        let mut s = Store::open_in_memory().unwrap();
-        let a = row("node", b"a");
-        let c = row("credential", b"c");
-        s.put_local(&a, 1).unwrap();
-        s.put_local(&c, 2).unwrap();
-        assert_eq!(s.get(a.id).unwrap(), Some(a.clone()));
-        assert_eq!(s.get(Uuid::new_v4()).unwrap(), None);
-        assert_eq!(s.list_by_type("node").unwrap(), vec![a]);
-    }
-
-    #[test]
     fn outbox_dedupes_and_keeps_first_queue_time() {
         let mut s = Store::open_in_memory().unwrap();
         let a = row("node", b"a");

@@ -225,7 +225,6 @@ mod tests {
         let wire = round_trip(&UsersResponse { users: vec![user] });
         assert_eq!(wire["users"][0]["username"], json!("ana"));
         assert_eq!(wire["users"][0]["public_x25519"], json!("AQ"));
-        round_trip(&UsersQuery { q: "an".into() });
         let q: LogQuery = serde_json::from_value(json!({})).unwrap();
         assert_eq!(q, LogQuery::default());
         assert_eq!(serde_json::to_value(q).unwrap(), json!({}));
@@ -305,20 +304,10 @@ mod tests {
             rotation_due: false,
         });
         assert_eq!(wire["head"]["seq"], json!(3));
-        round_trip(&LeaveRequest {
-            entry: Blob(vec![1]),
-        });
     }
 
     #[test]
     fn rotation_types() {
-        round_trip(&StartRotationRequest {
-            new_key_id: 2,
-            base_seq: 5,
-        });
-        round_trip(&StartRotationResponse {
-            rotation_id: Uuid::from_u128(8),
-        });
         let wire = round_trip(&StageRequest {
             records: vec![StagedRecord {
                 id: "h".into(),

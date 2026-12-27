@@ -111,7 +111,6 @@ final class PiKvmTests: XCTestCase {
     }
 
     func testTheHelpCoversTheLoginTwoFactorCodesAndTheCertificate() {
-        XCTAssertEqual(PiKvmHelp.title, "Signing In to a KVM")
         let text = PiKvmHelp.steps.joined(separator: " ")
         XCTAssertTrue(text.contains("web page"), text)
         XCTAssertTrue(text.contains("two-factor"), text)

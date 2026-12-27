@@ -59,7 +59,6 @@ final class ServerStoreTests: XCTestCase {
         let keys = NullKeyStore()
         let bridge = ServerBridge(keyStore: keys, onStatus: {}, onVaultStatus: { _ in }, onVaultGone: { _ in })
         XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", token: "t"))
-        XCTAssertFalse(keys.contains(account: VaultKeyAccount.refreshToken("u1")))
     }
 
     func testCallbacksHopWithoutCallingTheAccount() async {

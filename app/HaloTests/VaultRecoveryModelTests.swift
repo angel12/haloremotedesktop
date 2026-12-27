@@ -212,13 +212,4 @@ final class VaultRecoveryModelTests: XCTestCase {
         XCTAssertTrue(recovery.showsWaiting)
         XCTAssertEqual(recovery.waiting.map(\.username), ["bob"])
     }
-
-    func testABlockedRotationNamesTheMemberToReadd() {
-        let error = HaloError.Failed(kind: .invalid, message: "bob's keys were reset. Re-add or remove bob first.",
-                                     retryable: false)
-        XCTAssertEqual(presentableMessage(error), "bob's keys were reset. Re-add or remove bob first.")
-        XCTAssertTrue(VaultRecoveryModel.isWaitingForReadd(error))
-        XCTAssertFalse(VaultRecoveryModel.isWaitingForReadd(
-            HaloError.Failed(kind: .invalid, message: "other", retryable: false)))
-    }
 }

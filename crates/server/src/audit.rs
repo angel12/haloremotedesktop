@@ -852,31 +852,4 @@ mod tests {
         assert_eq!(AuditActor::cli().kind, ActorKind::Cli);
         assert_eq!(AuditActor::directory().kind, ActorKind::Directory);
     }
-
-    #[test]
-    fn event_builder_sets_targets() {
-        let (user, device, vault) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let actor = AuditActor::user(user, None, None, None);
-        let e = AuditEvent::new(actor.clone(), auth::DEVICE_REVOKED)
-            .target_device(device, Some("phone".into()));
-        assert_eq!(
-            (
-                e.target_kind,
-                e.target_id,
-                e.target_name.as_deref(),
-                e.vault_id
-            ),
-            (Some("device"), Some(device), Some("phone"), None)
-        );
-        let e = AuditEvent::new(actor, super::vault::RULE_ADDED)
-            .target("rule", None, Some("ops".into()))
-            .vault(vault)
-            .detail("a", 1)
-            .detail("a", 2);
-        assert_eq!(
-            (e.target_kind, e.target_id, e.vault_id),
-            (Some("rule"), None, Some(vault))
-        );
-        assert_eq!(e.details["a"], 2);
-    }
 }

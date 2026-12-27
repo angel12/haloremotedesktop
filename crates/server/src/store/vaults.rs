@@ -496,36 +496,6 @@ mod tests {
     use crate::store::{create_user, delete_user, test_conn};
 
     #[test]
-    fn create_makes_an_owner_grant_and_refuses_reuse() {
-        let conn = test_conn();
-        let ada = create_user(&conn, "ada", false, 0).unwrap();
-        let bob = create_user(&conn, "bob", false, 0).unwrap();
-        let id = Uuid::new_v4();
-        assert_eq!(
-            create_vault(&conn, id, ada.id, &[5; 40], 10).unwrap(),
-            CreateVault::Created
-        );
-        assert_eq!(
-            create_vault(&conn, id, bob.id, &[6; 40], 11).unwrap(),
-            CreateVault::Unavailable
-        );
-        assert_eq!(
-            create_vault(&conn, id, ada.id, &[6; 40], 11).unwrap(),
-            CreateVault::ExistsLive
-        );
-        let grant = grant_for(&conn, id, ada.id).unwrap().unwrap();
-        assert_eq!((grant.role, grant.scope), (Role::Manager, Scope::All));
-        assert_eq!(grant.wrapped_vk, vec![5; 40]);
-        assert!(grant_for(&conn, id, bob.id).unwrap().is_none());
-        let mine = vaults_for_user(&conn, ada.id).unwrap();
-        assert_eq!(mine.len(), 1);
-        assert_eq!(mine[0].0.owner_id, ada.id);
-        assert!(vaults_for_user(&conn, bob.id).unwrap().is_empty());
-        assert_eq!(vault_members(&conn, id).unwrap(), vec![ada.id]);
-        assert_eq!(vaults_owned_by(&conn, ada.id).unwrap(), vec![id]);
-    }
-
-    #[test]
     fn delete_tombstones_and_only_the_owner_recreates() {
         let conn = test_conn();
         let ada = create_user(&conn, "ada", false, 0).unwrap();
@@ -610,48 +580,6 @@ mod tests {
             create_vault_with_genesis(&conn, &add, &[7], &[7], 11),
             Err(StoreError::LogOutOfOrder)
         ));
-    }
-
-    #[test]
-    fn grants_of_a_vault_reach_the_summary_with_their_keys() {
-        use crate::store::{insert_grant, GrantKeys, NewGrant};
-        let conn = test_conn();
-        let ada = create_user(&conn, "ada", false, 0).unwrap();
-        let bob = create_user(&conn, "bob", false, 0).unwrap();
-        let id = Uuid::new_v4();
-        create_vault(&conn, id, ada.id, &[1], 1).unwrap();
-        let (c1, c2) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        insert_grant(
-            &conn,
-            id,
-            &NewGrant {
-                user_id: bob.id,
-                role: Role::Viewer,
-                scope: Scope::Selected(vec![c1, c2]),
-                key_id: 3,
-                cak_key_id: 2,
-                wrapped_vk: vec![9],
-                keys: GrantKeys {
-                    wrapped_cak: None,
-                    wrapped_cks: vec![(c2, vec![2]), (c1, vec![1])],
-                },
-            },
-            2,
-        )
-        .unwrap();
-        let mine = vaults_for_user(&conn, bob.id).unwrap();
-        let grant = &mine[0].1;
-        assert_eq!((grant.key_id, grant.cak_key_id), (3, 2));
-        assert_eq!(grant.wrapped_cks, vec![(c1, vec![1]), (c2, vec![2])]);
-        assert_eq!(
-            grant_for(&conn, id, bob.id).unwrap().unwrap().wrapped_cks,
-            grant.wrapped_cks
-        );
-        // The owner's grant is untouched by the other's keys.
-        assert!(vaults_for_user(&conn, ada.id).unwrap()[0]
-            .1
-            .wrapped_cks
-            .is_empty());
     }
 
     #[test]

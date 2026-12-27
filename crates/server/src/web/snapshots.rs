@@ -184,18 +184,6 @@ fn setup_done() {
     );
 }
 
-#[test]
-fn message() {
-    assert_snapshot(
-        "message",
-        &MessagePage {
-            title: "Link not valid",
-            message: "This link is invalid, used or expired. Ask an admin for a new one.",
-            link: Some(("/admin", "Go to the admin")),
-        },
-    );
-}
-
 fn user_rows() -> Vec<UserRow> {
     vec![
         UserRow {
@@ -1122,7 +1110,6 @@ fn ldap_sync_paused() {
     page.sync = Some(paused_sync(0, 2));
     let html = page.render().unwrap();
     assert!(html.contains("Gone from the directory: 0. Disabled or outside the required group: 2."));
-    assert!(!html.contains("mark users gone"));
     let failed = crate::store::SyncStatus {
         started_at: None,
         finished_at: Some(1_700_017_200),

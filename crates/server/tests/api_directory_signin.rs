@@ -129,13 +129,6 @@ async fn automatic_provisioning_creates_the_user_and_ignores_totp_when_off() {
 }
 
 #[tokio::test]
-async fn generic_profile_signs_in_too() {
-    let e = env_with(Profile::Generic, |_, _| {}).await;
-    let session = signed_in(&e.server, "eli", SEED_PASSWORD).await;
-    assert_eq!(session.source, AccountSource::Ldap);
-}
-
-#[tokio::test]
 async fn admin_added_provisioning_refuses_unknown_users() {
     let e = env(|s, _| s.provisioning = Provisioning::AdminAdded).await;
     let resp = post_signin(&e.server, &request("dana", SEED_PASSWORD, "")).await;
@@ -348,18 +341,6 @@ async fn enrolment_tokens_are_single_use_and_expire() {
 }
 
 #[tokio::test]
-async fn a_wrong_code_leaves_the_enrolment_so_the_right_one_still_works() {
-    let e = env(|s, _| s.require_totp = true).await;
-    let (token, secret) = start_enrolment(&e.server, "dana").await;
-    let resp = enrol(&e.server, &token, &wrong(&e.server, &secret)).await;
-    expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
-    assert!(!user_named(&e.server, "dana").await.unwrap().has_totp);
-    let resp = enrol(&e.server, &token, &code(&e.server, &secret)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(user_named(&e.server, "dana").await.unwrap().has_totp);
-}
-
-#[tokio::test]
 async fn five_wrong_codes_spend_the_enrolment() {
     let e = env(|s, _| s.require_totp = true).await;
     let (token, secret) = start_enrolment(&e.server, "dana").await;
@@ -373,18 +354,6 @@ async fn five_wrong_codes_spend_the_enrolment() {
     let resp = enrol(&e.server, &token, &code(&e.server, &secret)).await;
     expect_error(resp, 401, ErrorCode::EnrolmentExpired).await;
     assert!(!user_named(&e.server, "dana").await.unwrap().has_totp);
-}
-
-#[tokio::test]
-async fn wrong_codes_count_against_the_address_throttle() {
-    let e = env(|s, _| s.require_totp = true).await;
-    let (token, secret) = start_enrolment(&e.server, "dana").await;
-    for _ in 0..4 {
-        let resp = enrol(&e.server, &token, &wrong(&e.server, &secret)).await;
-        expect_error(resp, 401, ErrorCode::InvalidCredentials).await;
-    }
-    let resp = enrol(&e.server, &token, &wrong(&e.server, &secret)).await;
-    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]

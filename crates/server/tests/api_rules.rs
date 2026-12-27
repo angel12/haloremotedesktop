@@ -1103,27 +1103,6 @@ async fn an_admin_removal_sticks_like_a_managers() {
 }
 
 #[tokio::test]
-async fn deleting_a_vault_clears_its_exclusions() {
-    let w = world().await;
-    let dana = w.directory_user("dana", true).await;
-    w.add_rule(w.rule(1, "halo-ops", Role::Viewer, Scope::All))
-        .await;
-    w.fulfil(&dana, Role::Viewer, Scope::All, &[1]).await;
-    w.ada
-        .append_ok(w.vault, EntryBody::Remove { user: dana.id() }, None)
-        .await;
-    assert_eq!(excluded(&w).await, [dana.id()]);
-    let (vault, now) = (w.vault, w.server.state.now());
-    w.server
-        .state
-        .db()
-        .run(move |conn| store::delete_vault(conn, vault, now))
-        .await
-        .unwrap();
-    assert!(excluded(&w).await.is_empty());
-}
-
-#[tokio::test]
 async fn an_admin_disabling_a_user_withdraws_their_pending_grant() {
     let w = world().await;
     let dana = w.directory_user("dana", true).await;

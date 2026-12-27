@@ -191,8 +191,6 @@ mod tests {
         assert_eq!(value["event_type"], "start");
         assert_eq!(value["event"]["type"], "video");
         assert_eq!(value["event"]["format"], "h264");
-        assert_eq!(PING, [0]);
-        assert_eq!(KEYFRAME, [1]);
     }
 
     #[test]

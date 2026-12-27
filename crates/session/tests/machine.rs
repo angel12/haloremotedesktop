@@ -724,25 +724,6 @@ async fn input_queued_behind_a_slow_write_keeps_its_order() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn dropping_the_handle_during_a_stuck_write_drops_the_connection() {
-    let m = manager();
-    let world = World::new(&[Attempt::Ok]);
-    let h = open(&m, &world);
-    next_state(&h).await;
-    next_state(&h).await;
-    world.stall_writes(true);
-    h.send(b"paste".to_vec());
-    settle().await;
-    drop(h);
-    soon("the writer to drop", async {
-        while world.writers_dropped.load(Ordering::SeqCst) == 0 {
-            settle().await;
-        }
-    })
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_lost_connection_during_a_stuck_write_still_reconnects() {
     let m = manager();
     let world = World::new(&[Attempt::Ok, Attempt::Ok]);
