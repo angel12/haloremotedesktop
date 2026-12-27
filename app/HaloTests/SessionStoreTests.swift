@@ -53,6 +53,15 @@ final class SessionStoreTests: XCTestCase {
         }
     }
 
+    /// Waits for `tab` to ask about its server's certificate. Reconnects if the connection
+    /// timed out: a stalled CI runner can use up the app's whole connect timeout.
+    private func waitForCertificatePrompt(_ tab: SessionTab, in f: Fixture) async {
+        await waitUntil {
+            if tab.phase == .closed(.network(kind: .timeout)) { f.sessions.connect(tab, library: f.library) }
+            return if case .certificate? = tab.prompt { true } else { false }
+        }
+    }
+
     private static func screen(of tab: SessionTab) -> String {
         String(decoding: tab.terminal!.view.getTerminal().getBufferAsData(), as: UTF8.self)
     }
@@ -686,7 +695,7 @@ final class SessionStoreTests: XCTestCase {
         graphics.space = { DisplaySpace(view: CGSize(width: 800, height: 600), screen: .zero, pointScale: 1) }
         graphics.viewResized(pixels: CGSize(width: 800, height: 600))
 
-        await waitUntil { if case .certificate? = tab.prompt { true } else { false } }
+        await waitForCertificatePrompt(tab, in: f)
         guard case .certificate(_, let details)? = tab.prompt else {
             return XCTFail("expected a certificate prompt, got \(String(describing: tab.prompt))")
         }
@@ -737,7 +746,7 @@ final class SessionStoreTests: XCTestCase {
         audio.output = output
         graphics.space = { DisplaySpace(view: CGSize(width: 800, height: 600), screen: .zero, pointScale: 1) }
         graphics.viewResized(pixels: CGSize(width: 800, height: 600))
-        await waitUntil { if case .certificate? = tab.prompt { true } else { false } }
+        await waitForCertificatePrompt(tab, in: f)
         tab.answerTrust(true)
         await waitUntil { if case .credential? = tab.prompt { true } else { false } }
         tab.answerCredential(CredentialAnswer(username: "halo", secret: "halo-test", save: false))
@@ -868,7 +877,7 @@ final class SessionStoreTests: XCTestCase {
         f.sessions.open(host: host, endpoint: endpoint, library: f.library)
         let tab = try XCTUnwrap(f.sessions.selected)
 
-        await waitUntil { if case .certificate? = tab.prompt { true } else { false } }
+        await waitForCertificatePrompt(tab, in: f)
         guard case .certificate(_, let details)? = tab.prompt else {
             return XCTFail("expected a certificate prompt, got \(String(describing: tab.prompt))")
         }
