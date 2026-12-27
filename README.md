@@ -62,11 +62,11 @@ design/            App icon source
   `rust-toolchain.toml` selects stable with rustfmt and clippy.
 - The app: macOS with Xcode 26 (deployment target macOS 26.0 / iOS 26.0),
   [XcodeGen](https://github.com/yonaskolb/XcodeGen), and the Rust targets
-  `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-apple-darwin` and
-  `x86_64-apple-darwin`.
+  `aarch64-apple-ios`, `aarch64-apple-ios-sim` and `aarch64-apple-darwin`.
+  Macs need Apple silicon.
 
 ```bash
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin x86_64-apple-darwin
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin
 ```
 
 ## Rust: build and test
@@ -335,7 +335,7 @@ same servers in-process.
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every pull request and on
 pushes to `main`. [Changed paths and dependencies](docs/rust-ci.md#which-checks-run)
 select the checks. `main` skips the ones a merged PR already passed on identical code.
-Nightly runs, manual runs and `v*` tags run everything, build device and Intel slices
+Nightly runs, manual runs and `v*` tags run everything, build the device slice
 and check the iPad and Mac sidebar. All jobs use GitHub-hosted runners.
 
 - `msrv` (Linux): the policy script and `cargo check` on Rust 1.94.0.

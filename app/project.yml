@@ -19,6 +19,8 @@ settings:
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
+    # HaloCore has no Intel slice.
+    "ARCHS[sdk=macosx*]": arm64
 targets:
   Halo:
     type: application

@@ -38,8 +38,8 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(names(plan(["app/HaloTests/StoreTests.swift"], "pull_request")[2]), ["ios", "macos"])
         self.assertEqual(names([]), [])
         self.assertEqual(names([], missing={"macos"}), ["macos"])
-        targets = " ".join(apple_platforms(plan(None, "schedule", exhaustive=True)[2], all_arch=True).values())
-        self.assertEqual(len(set(targets.split())), 4)
+        targets = " ".join(apple_platforms(plan(None, "schedule", exhaustive=True)[2], device=True).values())
+        self.assertEqual(len(set(targets.split())), 3)
 
     def test_ui_classes_run_once(self):
         classes = set()

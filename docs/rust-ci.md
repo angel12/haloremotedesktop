@@ -45,7 +45,7 @@ all standard checks.
 - A PR that edits `LibraryFlowTests.swift` or `UITestSupport.swift` also runs the Mac
   sidebar UI checks, which otherwise wait for the nightly.
 - Nightly at 08:17 UTC, manual dispatches and `v*` tags run every check, plus iOS
-  device and Intel Mac builds and iPad and Mac sidebar UI checks. This is where
+  device builds and iPad and Mac sidebar UI checks. This is where
   a break outside a PR's selected areas shows up. A nightly run is skipped when
   one already passed on the same commit.
 - Markdown documentation alone needs no application build. Text contracts
@@ -58,8 +58,8 @@ to check routing. To replay a merge, run
 ## Apple build and test jobs
 
 Apple Rust tests run alongside separate iOS and macOS builds. Each builds only its
-own slice: arm64 Simulator or arm64 Mac, plus device or Intel in exhaustive runs.
-Local builds without flags keep all four targets. `--ci target...` assembles just
+own slice: arm64 Simulator or arm64 Mac, plus device in exhaustive runs.
+Local builds without flags keep all three targets. `--ci target...` assembles just
 those targets and assumes a clean checkout with matching restored files in `build/native`.
 
 Each architecture and test server has its own cache keyed by toolchain,

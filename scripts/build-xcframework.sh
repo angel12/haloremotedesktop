@@ -7,10 +7,10 @@ cd $root
 export IPHONEOS_DEPLOYMENT_TARGET=26.0
 export MACOSX_DEPLOYMENT_TARGET=26.0
 lib=libhalo_ffi.a
-# Local builds and archives always use Cargo and all four targets. Hosted
+# Local builds and archives always use Cargo and all three targets. Hosted
 # runners restore each slice independently into a clean, job-local directory.
 host=$(rustc -vV | awk '/^host:/ {print $2}')
-all=(aarch64-apple-ios-sim aarch64-apple-darwin aarch64-apple-ios x86_64-apple-darwin)
+all=(aarch64-apple-ios-sim aarch64-apple-darwin aarch64-apple-ios)
 targets=($all)
 if [[ $# -gt 0 ]]; then
   targets=(${@:2})
@@ -54,7 +54,7 @@ out=$root/target/xcframework
 # identical files would still make Xcode recompile everything that imports them.
 stage=$root/target/xcframework-stage
 rm -rf $stage
-mkdir -p $stage/headers $stage/macos
+mkdir -p $stage/headers
 cp $gen/halo_ffiFFI.h $stage/headers/
 # Xcode looks for module.modulemap inside each slice's Headers.
 cp $gen/halo_ffiFFI.modulemap $stage/headers/module.modulemap
@@ -63,17 +63,9 @@ cp crates/ffi/include/halo_fb.h $stage/headers/
 perl -0pi -e 's/(header "halo_ffiFFI.h"\n)/$1    header "halo_fb.h"\n/' $stage/headers/module.modulemap
 grep -q 'header "halo_fb.h"' $stage/headers/module.modulemap || { echo "halo_fb.h missing from the modulemap"; exit 1; }
 libs=()
-mac=()
 for triple in $targets; do
-  case $triple in
-    *-darwin) mac+=($native/$triple/$lib) ;;
-    *) libs+=($native/$triple/$lib) ;;
-  esac
+  libs+=($native/$triple/$lib)
 done
-if (( ${#mac} )); then
-  lipo -create $mac -output $stage/macos/$lib
-  libs+=($stage/macos/$lib)
-fi
 mkdir -p $out $root/app/Generated
 sum=$(cat $libs $stage/headers/* | shasum -a 256 | cut -d' ' -f1)
 if [[ -d $out/HaloCore.xcframework && $(cat $out/inputs.sha256 2>/dev/null) == $sum ]]; then
