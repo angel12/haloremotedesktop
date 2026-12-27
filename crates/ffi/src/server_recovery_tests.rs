@@ -408,7 +408,14 @@ mod readd {
         assert_eq!(pin.x25519.as_bytes(), new_keys.public().x25519);
         assert!(!pin.verified && pin.changed.is_none());
         // Comparing in person makes it Verified.
-        cy_m.mark_verified(Trio::id(&t.bob)).unwrap();
+        let bobs = cy_m
+            .list()
+            .unwrap()
+            .members
+            .into_iter()
+            .find(|m| m.user_id == Trio::id(&t.bob))
+            .unwrap();
+        cy_m.mark_verified(bobs.user_id, bobs.fingerprint).unwrap();
         assert_eq!(trust_of(&cy_m, &t.bob), KeyTrust::Verified);
 
         // An entry bob signs with his new keys doesn't close the vault for

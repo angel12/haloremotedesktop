@@ -962,10 +962,12 @@ impl MembersPane {
             return (Task::none(), Outcome::Stay);
         };
         let id = form.user_id.clone();
-        match handle.0.mark_verified(id.clone()) {
+        match handle.0.mark_verified(id.clone(), form.theirs.clone()) {
             Err(e) => {
                 self.error = Some(e.to_string());
-                (Task::none(), Outcome::Stay)
+                // Their key may be another one now: opening the page again
+                // must show the current fingerprint.
+                (self.load_list(), Outcome::Stay)
             }
             Ok(()) => {
                 self.leave_mode();
@@ -1016,7 +1018,10 @@ impl MembersPane {
                     self.rotation = None;
                 }
                 self.info = Some(info);
-                self.error = None;
+                // On the Verify page the line says why the mark was refused.
+                if !matches!(self.mode, Mode::Verify(_)) {
+                    self.error = None;
+                }
                 if self.first_list {
                     // Only Managers can ask these.
                     self.first_list = false;
@@ -2396,6 +2401,29 @@ mod tests {
         };
         assert!(!v.mine.digits.is_empty() && !v.theirs.digits.is_empty());
         assert!(v.my_qr.is_some() && v.their_qr.is_some());
+
+        // Her key moved while the page showed another one: she isn't marked, and
+        // the reason stays through the reload.
+        let shown = v.theirs.clone();
+        let (prefix, hex) = shown.qr_payload.rsplit_once(':').unwrap();
+        let other = format!("{prefix}:{}", "0".repeat(hex.len()));
+        let Mode::Verify(v) = &mut pane.mode else {
+            unreachable!()
+        };
+        v.theirs.qr_payload = other;
+        let _ = pane.update(MembersMessage::MarkVerified);
+        reload(&mut pane).await;
+        let refused = pane.error.as_deref().unwrap_or_default();
+        assert!(
+            refused.contains("changed while you were comparing"),
+            "{refused}"
+        );
+        assert!(matches!(pane.mode, Mode::Verify(_)));
+        assert_eq!(member(&pane, "bea").unwrap().trust, KeyTrust::New);
+        let _ = pane.update(MembersMessage::Back);
+        assert!(pane.error.is_none());
+
+        let _ = pane.update(MembersMessage::StartVerify(bea.user_id.clone()));
         let _ = pane.update(MembersMessage::MarkVerified);
         assert!(pane.error.is_none(), "{:?}", pane.error);
         assert!(matches!(pane.mode, Mode::List));
