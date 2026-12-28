@@ -332,12 +332,6 @@ jobs:
         with:
           path: build/native/aarch64-apple-ios
           key: slice-v2-device-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
-      - &cache-intel
-        uses: actions/cache@v5
-        if: contains(format(' {0} ', env.TARGETS), ' x86_64-apple-darwin ')
-        with:
-          path: build/native/x86_64-apple-darwin
-          key: slice-v2-intel-${{ steps.toolchain.outputs.version }}-${{ needs.changes.outputs.ffi_key }}
       - &cache-sshd
         uses: actions/cache@v5
         if: env.SERVERS == 'true'
@@ -575,7 +569,6 @@ jobs:
       - *cache-mac
       - *cache-sim
       - *cache-device
-      - *cache-intel
       - *cache-sshd
       - *cache-vncd
       - *cache-rdpd

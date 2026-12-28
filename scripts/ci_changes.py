@@ -289,13 +289,12 @@ def plan(paths, event, *, exhaustive=False, tested=False):
     return flags, packages, suites
 
 
-def apple_platforms(suites, *, all_arch=False, missing=()):
+def apple_platforms(suites, *, device=False, missing=()):
     """The Xcode builds to run: those the suites need, or those whose caches main lacks."""
     needed = set(missing) | {"macos" if suite["name"] == "macos" else "ios" for suite in suites}
     targets = {"ios": ["aarch64-apple-ios-sim"], "macos": ["aarch64-apple-darwin"]}
-    if all_arch:
+    if device:
         targets["ios"].append("aarch64-apple-ios")
-        targets["macos"].append("x86_64-apple-darwin")
     return {name: " ".join(targets[name]) for name in targets if name in needed}
 
 
@@ -367,7 +366,7 @@ def main():
             flags, packages, suites = plan(None, event, exhaustive=exhaustive)
         if product:
             missing = attempt(uncached_platforms, dict(native_keys()), default={"ios", "macos"})
-    platforms = apple_platforms(suites, all_arch=exhaustive, missing=missing)
+    platforms = apple_platforms(suites, device=exhaustive, missing=missing)
     if tested:
         print("The merged PR passed CI on identical code. Native caches to build:", sorted(missing))
     print("Checks:", sorted(flags), packages)

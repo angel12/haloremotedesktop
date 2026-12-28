@@ -50,7 +50,7 @@ vendored = [("halo-proto-vnc", "zdesk Apple Adaptive decoder (commit 73d87ee)", 
 # (FFmpeg's libavcodec, ALSA, the Secret Service) aren't shipped, so aren't listed.
 products = [
     (root / "app/Halo/Resources/ThirdPartyNotices.txt", "halo-ffi",
-     ["aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-darwin", "x86_64-apple-darwin"],
+     ["aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-darwin"],
      True),
     (root / "crates/desktop/ThirdPartyNotices.txt", "halo-desktop",
      ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
