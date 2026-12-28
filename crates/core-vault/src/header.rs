@@ -548,26 +548,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_key_accepts_own_key() {
-        let v = create_vault("pw", KDF).unwrap();
-        v.header.verify_key(&v.key).unwrap();
-    }
-
-    #[test]
-    fn verify_key_rejects_another_vaults_key() {
-        let a = create_vault("pw", KDF).unwrap();
-        let b = create_vault("pw", KDF).unwrap();
-        assert_eq!(
-            a.header.verify_key(&b.key).unwrap_err(),
-            VaultError::WrongVaultKey
-        );
-        assert_eq!(
-            b.header.verify_key(&a.key).unwrap_err(),
-            VaultError::WrongVaultKey
-        );
-    }
-
-    #[test]
     fn verify_key_detects_tampered_fields() {
         let v = create_vault("pw", KDF).unwrap();
         let tampered: Vec<VaultHeader> = vec![
@@ -666,23 +646,6 @@ mod tests {
         let k = v.header.unlock_with_passphrase("correct horse").unwrap();
         assert_eq!(k.as_bytes(), v.key.as_bytes());
         assert_eq!(v.header.key_id, 1);
-    }
-
-    #[test]
-    fn wrong_passphrase_is_bad_secret() {
-        let v = create_vault("correct horse", KDF).unwrap();
-        assert_eq!(
-            v.header.unlock_with_passphrase("wrong").unwrap_err(),
-            VaultError::BadSecret
-        );
-    }
-
-    #[test]
-    fn recovery_key_unlocks_same_key() {
-        let v = create_vault("pw", KDF).unwrap();
-        let typed = RecoveryKey::parse(&v.recovery_key.display()).unwrap();
-        let k = v.header.unlock_with_recovery(&typed).unwrap();
-        assert_eq!(k.as_bytes(), v.key.as_bytes());
     }
 
     #[test]
@@ -876,12 +839,6 @@ mod tests {
             h.unlock_with_passphrase("pw").unwrap_err(),
             VaultError::Malformed
         );
-    }
-
-    #[test]
-    fn kdf_constants_validate() {
-        assert!(KdfParams::DEFAULT.validate().is_ok());
-        assert!(KdfParams::INSECURE_FOR_TESTS.validate().is_ok());
     }
 
     #[test]

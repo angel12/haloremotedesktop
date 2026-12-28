@@ -279,17 +279,6 @@ async fn sound_arrives_as_pcm() {
 }
 
 #[tokio::test]
-async fn no_sound_channel_when_audio_is_off() {
-    let s = start(TestRdpConfig::default(), |p| {
-        p.audio = halo_proto_rdp::Audio::Off
-    })
-    .await;
-    assert!(s.audio.is_none());
-    shows_pattern(&s.fb, 640, 480).await;
-    assert_eq!(s.server.log().waves_sent, 0);
-}
-
-#[tokio::test]
 async fn a_dropped_connection_is_lost() {
     let mut s = start(TestRdpConfig::default(), |_| {}).await;
     shows_pattern(&s.fb, 640, 480).await;

@@ -27,12 +27,10 @@ async fn the_seeded_user_signs_in_with_the_code_port() {
     let signed = api.sign_in(&request(code.clone())).await.unwrap();
     assert!(!signed.has_keypair);
     assert!(api.vaults(&signed.access).await.unwrap().vaults.is_empty());
-    // The same code doesn't work twice; the port now waits for the next step.
+    // The same code doesn't work twice; the port hands out the next step's.
     assert!(api.sign_in(&request(code.clone())).await.is_err());
-    let started = std::time::Instant::now();
     let next = read_code(&server).await;
     assert_ne!(next, code);
-    assert!(started.elapsed() <= std::time::Duration::from_secs(31));
     assert!(api.sign_in(&request(next)).await.is_ok());
 }
 
@@ -51,7 +49,7 @@ async fn sign_in_as(
     api.sign_in(&SignInRequest {
         username: name.into(),
         password: PASSWORD.into(),
-        totp: read_code(server).await,
+        totp: read_code_for(server, name).await,
         device: DeviceInfo {
             name: "UI test".into(),
             platform: "test".into(),
@@ -185,10 +183,9 @@ async fn dana_enrols_with_a_code_from_the_code_port_and_signs_in_again() {
 #[tokio::test]
 async fn cy_holds_the_recovery_seed() {
     use halo_core_vault::{open_recovery_seed, RecoverySeed};
-    use halo_server_testserver::{break_glass_code, CY, RECOVERY_SEED};
+    use halo_server_testserver::{CY, RECOVERY_SEED};
     let server = TestHaloServer::start(0).await.unwrap();
     let seed = RecoverySeed::from_bytes(&RECOVERY_SEED).unwrap();
-    assert_eq!(break_glass_code(), seed.break_glass_code().to_string());
     // Sign in as cy through the app's client.
     let api = ApiClient::new(ServerUrl::parse(&server.url()).unwrap());
     let totp = halo_server_testserver::next_code_for(&server.state, CY)

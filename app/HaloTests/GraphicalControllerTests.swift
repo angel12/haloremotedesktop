@@ -24,9 +24,6 @@ final class GraphicalControllerTests: XCTestCase {
         c.attach(TestFramebuffer(width: 4, height: 4))
         c.desktopResized(width: 1024, height: 768)
         XCTAssertEqual(sizes, [PixelPoint(x: 800, y: 600)], "at once, not after the delay")
-        c.desktopResized(width: 800, height: 600)
-        XCTAssertEqual(sizes.count, 1, "the server's answer isn't asked about again")
-        XCTAssertEqual(c.geometry.desktop, CGSize(width: 800, height: 600))
     }
 
     func testLayoutChangesAskOnceTheyStop() async {

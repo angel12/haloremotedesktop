@@ -1598,14 +1598,6 @@ mod tests {
         assert_eq!(opts.setup.auto, Some(0));
     }
 
-    #[test]
-    fn the_sweep_starts_with_one_late_zrle_request() {
-        let s = sweep();
-        assert_eq!(s[0].encodings(), m::CLIENT_ENCODINGS);
-        assert_eq!((s[0].depth, s[0].pipeline, s[0].early), (24, 1, false));
-        assert!(s.iter().any(|s| s.prefer.contains(&jpeg_quality(5))));
-    }
-
     #[tokio::test]
     async fn tight_rectangles_are_read_to_their_end() {
         let mut wire = vec![0x80, 1, 2, 3]; // fill

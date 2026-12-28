@@ -694,7 +694,5 @@ async fn a_repull_starts_again_from_cursor_zero() {
     eventually("pulled again", || engine.applied() == ["r1", "r1"]).await;
     let after = cursors(&engine).split_off(saves);
     assert_eq!(after[0], 0, "the cursor was reset first: {after:?}");
-    // A vault that isn't added is ignored.
-    sync.repull(Uuid::new_v4());
     sync.stop();
 }

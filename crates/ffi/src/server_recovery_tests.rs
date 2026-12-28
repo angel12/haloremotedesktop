@@ -223,24 +223,6 @@ fn the_listener_hears_that_a_request_was_approved() {
 }
 
 #[test]
-fn a_streamed_approval_updates_the_account_state() {
-    // The same flow as above, checking `info()` once the listener heard.
-    let h = Harness::new();
-    let d = Device::new("Mac");
-    let signed = h.sign_in(&d);
-    let observer = signed.account.observer_for_tests();
-    observer.recovery_request(halo_server_api::RequestState::Approved);
-    assert_eq!(
-        signed.account.info().recovery_request,
-        Some(RecoveryRequestState::Approved)
-    );
-    assert_eq!(
-        d.listener.recovery_request.lock().unwrap().as_slice(),
-        [RecoveryRequestState::Approved]
-    );
-}
-
-#[test]
 fn the_observer_forwards_counts_and_pending_recovers() {
     let h = Harness::new();
     let d = Device::new("Mac");

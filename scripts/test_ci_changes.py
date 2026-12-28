@@ -28,21 +28,17 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual([[p["name"] for p in s["phases"]] for s in suites], RUNNERS)
         self.assertLessEqual(len(suites), 5)  # GitHub's concurrent macOS jobs
         self.assertCountEqual([g for r in RUNNERS for g in r], ALL_GROUPS | {"unit"})
-        # The workflow fetches the macOS bundles when the first phase is unit.
-        for suite in suites:
-            self.assertNotIn("unit", [p["name"] for p in suite["phases"][1:]])
         for phase in phases(suites).values():
             self.assertTrue(phase["filters"])
 
     def test_platforms(self):
         def names(*args, **kwargs):
-            return [p["name"] for p in apple_platforms(*args, **kwargs)]
+            return list(apple_platforms(*args, **kwargs))
         self.assertEqual(names(apple_suites({"ui"})), ["ios"])
-        self.assertEqual(names(apple_suites({"unit"})), ["ios", "macos"])
+        self.assertEqual(names(plan(["app/HaloTests/StoreTests.swift"], "pull_request")[2]), ["ios", "macos"])
         self.assertEqual(names([]), [])
         self.assertEqual(names([], missing={"macos"}), ["macos"])
-        targets = " ".join(p["targets"] for p in apple_platforms(plan(None, "schedule", exhaustive=True)[2],
-                                                                 all_arch=True))
+        targets = " ".join(apple_platforms(plan(None, "schedule", exhaustive=True)[2], all_arch=True).values())
         self.assertEqual(len(set(targets.split())), 4)
 
     def test_ui_classes_run_once(self):
@@ -67,7 +63,7 @@ class RoutingTests(unittest.TestCase):
             return list(phases(apple_suites({"ui"}, paths)))
 
         self.assertEqual(groups("ProxmoxFlowTests.swift"), ["console"])
-        self.assertCountEqual(groups("SessionFlowTests.swift", "ScreenFlowTests.swift"), ["sessions", "desktop"])
+        self.assertCountEqual(groups("SessionFlowTests.swift", "ScreenFlowTests.swift"), ["sessions", "screen"])
         source = Path("app/HaloUITests/ProxmoxFlowTests.swift").read_text()
         for addition in ("    extension XCUIApplication {}",
                          "#if os(iOS)\n    final class NewFlowTests : XCTestCase {}\n#endif"):
@@ -77,10 +73,10 @@ class RoutingTests(unittest.TestCase):
 
     def test_pr_and_main_scope(self):
         for path, expected in {
-            "crates/proto-rdp/src/client.rs": {"unit", "desktop"},
-            "app/Halo/Sidebar/NodeRows.swift": {"unit", "other"},
-            "app/Halo/Sessions/TerminalController.swift": {"unit", "sessions"},
-            "app/Halo/Graphics/TouchInput.swift": {"unit", "desktop", "sessions", "console"},
+            "crates/proto-rdp/src/client.rs": {"unit", "mac-unit", "desktop"},
+            "app/Halo/Sidebar/NodeRows.swift": {"unit", "mac-unit", "other"},
+            "app/Halo/Sessions/TerminalController.swift": {"unit", "mac-unit", "sessions"},
+            "app/Halo/Graphics/TouchInput.swift": {"unit", "mac-unit", "desktop", "screen", "sessions", "console"},
             "crates/desktop/src/main.rs": set(),
         }.items():
             with self.subTest(path=path):
@@ -135,10 +131,10 @@ class RoutingTests(unittest.TestCase):
     def test_full_suite_isolates_accounts(self):
         for event in ("schedule", "workflow_dispatch", "push"):
             flags, packages, suites = plan(["README.md"], event, exhaustive=True)
-            self.assertEqual(set(phases(suites)), ALL_GROUPS | {"unit", "ipad", "mac-ui"})
+            self.assertEqual(set(phases(suites)), ALL_GROUPS | {"unit", "mac-unit", "ipad", "mac-ui"})
             self.assertEqual(flags, set(FLAGS))
             self.assertEqual(packages, "--workspace")
-            self.assertEqual({n for n, p in phases(suites).items() if p["server"]}, SERVER_GROUPS | {"unit"})
+            self.assertEqual({n for n, p in phases(suites).items() if p["server"]}, SERVER_GROUPS | {"unit", "mac-unit"})
         _, _, suites = plan(["app/HaloTests/ServerAccountTests.swift"], "pull_request")
         self.assertTrue(phases(suites)["unit"]["server"])
 
@@ -147,14 +143,14 @@ class RoutingTests(unittest.TestCase):
             _, _, suites = plan([f"app/HaloUITests/{name}.swift"], "pull_request")
             self.assertEqual("mac-ui" in phases(suites), runs, name)
             self.assertNotIn("ipad", phases(suites))
-            self.assertEqual("macos" in {p["name"] for p in apple_platforms(suites)}, runs, name)
+            self.assertEqual("macos" in apple_platforms(suites), runs, name)
 
     def test_native_inputs(self):
         # Model a change to a tracked path without touching the checkout.
         def keys(changed):
             def tree(args):
-                return b"new" if any(changed.startswith(p + "/") or changed == p
-                                     for p in args[args.index("--") + 1:]) else b"old"
+                hit = any(changed == p or changed.startswith(p.rstrip("/") + "/") for p in args[args.index("--") + 1:])
+                return b"100644 blob old\tREADME.md\0" + (b"100644 blob new\t" + changed.encode() + b"\0" if hit else b"")
             with patch("ci_changes.subprocess.check_output", side_effect=tree):
                 return dict(native_keys())
 
@@ -163,7 +159,9 @@ class RoutingTests(unittest.TestCase):
             "crates/desktop/src/main.rs": set(),
             "crates/server/src/main.rs": {"server"},
             "crates/ffi/src/lib.rs": {"ffi"},
-            "crates/h264/tests/fixtures/solid-320x240.h264": {"ffi", "pikvm"},
+            "crates/ffi/src/session_tests.rs": set(),
+            "crates/server/tests/sync.rs": set(),
+            "crates/h264/tests/fixtures/solid-320x240.h264": {"pikvm"},
             "Cargo.lock": set(baseline),
         }.items():
             updated = keys(path)

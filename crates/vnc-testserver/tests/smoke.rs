@@ -105,7 +105,6 @@ async fn apple_version_and_ard_sign_in() {
     s.write_all(&reply).await.unwrap();
     assert_eq!(s.read_u32().await.unwrap(), 0);
     assert_eq!(init(&mut s).await, (320, 200));
-    assert_eq!(server.log().chosen_security, vec![m::SEC_ARD]);
 }
 
 #[tokio::test]

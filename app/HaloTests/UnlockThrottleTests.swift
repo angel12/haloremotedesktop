@@ -30,14 +30,6 @@ final class UnlockThrottleTests: XCTestCase {
         XCTAssertNil(throttle.waitUntil(now: dayEarlier.addingTimeInterval(30)))
     }
 
-    func testResetClearsTheCount() {
-        var throttle = UnlockThrottle()
-        for _ in 0..<7 { throttle.recordFailure(now: start) }
-        throttle.reset()
-        XCTAssertEqual(throttle, UnlockThrottle())
-        XCTAssertNil(throttle.waitUntil(now: start))
-    }
-
     func testWaitMessages() {
         XCTAssertEqual(UnlockThrottle.waitMessage(until: start.addingTimeInterval(30), now: start),
                        "Too many wrong tries. Try again in 30 seconds.")

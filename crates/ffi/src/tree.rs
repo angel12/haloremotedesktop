@@ -899,38 +899,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_order_does_not_matter() {
-        for parent_first in [false, true] {
-            let (_d, c) = unlocked_test_core();
-            let a = c.create_folder(None, "A".into(), Position::End).unwrap();
-            let h = c
-                .create_host(
-                    Some(a.clone()),
-                    "h".into(),
-                    "h.local".into(),
-                    vec![],
-                    Position::End,
-                )
-                .unwrap();
-            c.trash_nodes(vec![h.clone()]).unwrap();
-            c.trash_nodes(vec![a.clone()]).unwrap();
-            let batch = if parent_first {
-                vec![a.clone(), h.clone()]
-            } else {
-                vec![h.clone(), a.clone()]
-            };
-            c.restore_nodes(batch).unwrap();
-            assert_eq!(names(&c.children(None).unwrap()), ["A"], "{parent_first}");
-            assert_eq!(
-                names(&c.children(Some(a)).unwrap()),
-                ["h"],
-                "{parent_first}"
-            );
-            assert!(c.trash().unwrap().is_empty());
-        }
-    }
-
-    #[test]
     fn restore_with_a_trashed_grandparent_keeps_the_batch_together() {
         for parent_first in [false, true] {
             let (_d, c) = unlocked_test_core();

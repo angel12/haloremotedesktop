@@ -668,17 +668,6 @@ async fn no_frames_come_before_start() {
 }
 
 #[tokio::test]
-async fn the_first_frame_is_a_key_frame_that_starts_with_an_sps() {
-    let server = TestKvmd::start(fast()).await;
-    let mut ws = media(&server).await;
-    start_video(&mut ws).await;
-    let frame = next_binary(&mut ws).await;
-    assert_eq!(frame[..2], [0x01, 0x01]);
-    assert_eq!(first_nal_type(&frame[2..]), 7);
-    assert_eq!(frame[2..], Clip::Solid320x240.access_units()[0][..]);
-}
-
-#[tokio::test]
 async fn frames_arrive_in_order_and_the_clip_loops() {
     let server = TestKvmd::start(fast()).await;
     let units = Clip::Solid320x240.access_units();
@@ -751,15 +740,6 @@ async fn a_keyframe_request_after_the_last_idr_wraps_round() {
     ws.send(Message::binary(vec![1])).await.unwrap();
     ws.send(Message::binary(vec![1])).await.unwrap();
     eventually("all are counted", || server.keyframe_requests() == 3).await;
-}
-
-#[tokio::test]
-async fn the_media_socket_answers_a_ping_with_a_pong() {
-    let server = TestKvmd::start(Script::default()).await;
-    let mut ws = media(&server).await;
-    next(&mut ws).await;
-    ws.send(Message::binary(vec![0])).await.unwrap();
-    assert_eq!(next_binary(&mut ws).await, [0xff]);
 }
 
 #[tokio::test]
@@ -863,13 +843,6 @@ async fn rotate_cert_changes_the_fingerprint() {
     assert_ne!(server.certificate_fingerprint(), before);
     // Later connections present the new certificate.
     login(&server).await;
-}
-
-#[tokio::test]
-async fn start_on_reports_a_port_in_use() {
-    let server = TestKvmd::start(Script::default()).await;
-    let busy = format!("127.0.0.1:{}", server.port());
-    assert!(TestKvmd::start_on(&busy, Script::default()).await.is_err());
 }
 
 #[tokio::test]

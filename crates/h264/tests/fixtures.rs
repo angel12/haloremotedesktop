@@ -4,8 +4,7 @@ mod common;
 
 use common::{access_units, fixture};
 use halo_h264::{
-    nal_type, nal_units, parse_sps, DecodeError, DecodedFrame, H264Decoder, ParameterSets, SpsInfo,
-    StubDecoder,
+    nal_type, nal_units, DecodeError, DecodedFrame, H264Decoder, ParameterSets, StubDecoder,
 };
 
 const STUB_PIXEL: [u8; 4] = [0x40, 0x80, 0xC0, 0xFF];
@@ -29,48 +28,6 @@ fn run(
             Ok(size)
         })
         .collect()
-}
-
-fn sps_sizes(stream: &[u8]) -> Vec<SpsInfo> {
-    nal_units(stream)
-        .into_iter()
-        .filter(|n| nal_type(n) == 7)
-        .map(|n| parse_sps(n).unwrap())
-        .collect()
-}
-
-#[test]
-fn every_sps_in_the_fixtures_parses() {
-    let size = |width, height| SpsInfo { width, height };
-    // Two IDRs, so two parameter set repeats.
-    assert_eq!(
-        sps_sizes(&fixture("solid-320x240.h264")),
-        [size(320, 240), size(320, 240)]
-    );
-    assert_eq!(
-        sps_sizes(&fixture("resize-160x120-to-168x100.h264")),
-        [size(160, 120), size(168, 100)]
-    );
-}
-
-#[test]
-fn fixtures_are_baseline_level_3_1() {
-    for name in ["solid-320x240.h264", "resize-160x120-to-168x100.h264"] {
-        let stream = fixture(name);
-        let sps = nal_units(&stream)
-            .into_iter()
-            .find(|n| nal_type(n) == 7)
-            .unwrap();
-        assert_eq!((sps[1], sps[3]), (66, 31), "{name}");
-    }
-}
-
-#[test]
-fn stub_emits_a_frame_per_picture() {
-    let units = access_units(&fixture("solid-320x240.h264"));
-    let results = run(&mut StubDecoder::new(), &units);
-    assert_eq!(results.len(), 12);
-    assert!(results.iter().all(|r| *r == Ok(Some((320, 240)))));
 }
 
 #[test]

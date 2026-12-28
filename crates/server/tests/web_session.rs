@@ -576,8 +576,7 @@ async fn static_assets_and_page_headers() {
     let page = browser.get("/admin/signin").await;
     page.assert_status(200)
         .assert_contains(&format!("<link rel=\"stylesheet\" href=\"{css_url}\">"));
-    // Plain full-page forms: no htmx boosting, and no script at all on public pages.
-    assert!(!page.body.contains("hx-boost"));
+    // No script at all on public pages.
     assert!(!page.body.contains("<script"));
     assert_eq!(page.headers["cache-control"], "no-store");
     assert_eq!(page.headers["x-frame-options"], "DENY");

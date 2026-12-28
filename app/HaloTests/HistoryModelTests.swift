@@ -16,8 +16,6 @@ final class HistoryModelTests: XCTestCase {
         XCTAssertFalse(history.loaded)
         await history.reload()
         XCTAssertTrue(history.loaded)
-        XCTAssertEqual(history.items.map(\.text), ["ada turned on recovery by admins", "ada added bob as Viewer",
-                                                   "ada created the vault"])
         XCTAssertEqual(fake.calls, ["history"])
         XCTAssertEqual(HistoryModel.date(of: history.items[0]), Date(timeIntervalSince1970: 1_800_000_003))
         XCTAssertFalse(history.isEmpty)

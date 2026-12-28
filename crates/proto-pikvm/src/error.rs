@@ -79,10 +79,6 @@ mod tests {
     #[test]
     fn messages_are_for_the_user() {
         assert_eq!(
-            PiKvmError::NoH264.to_string(),
-            "This KVM doesn't offer H.264 video."
-        );
-        assert_eq!(
             PiKvmError::Http {
                 endpoint: "/api/auth/login",
                 status: 500

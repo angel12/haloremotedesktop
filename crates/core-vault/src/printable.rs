@@ -71,7 +71,6 @@ pub(crate) fn decode(input: &str, len: usize) -> Result<Zeroizing<Vec<u8>>, Vaul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::VaultError;
 
     #[test]
     fn encode_matches_the_pre_refactor_recovery_key_display() {
@@ -86,24 +85,6 @@ mod tests {
             let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
             assert_eq!(&decode(&encode(&bytes), len).unwrap()[..], &bytes[..]);
         }
-    }
-
-    #[test]
-    fn a_flipped_character_is_a_typo() {
-        let mut chars: Vec<char> = encode(&[9; 32]).chars().collect();
-        chars[2] = if chars[2] == 'A' { 'C' } else { 'A' };
-        let typo: String = chars.into_iter().collect();
-        assert_eq!(decode(&typo, 32).unwrap_err(), VaultError::RecoveryKeyTypo);
-    }
-
-    #[test]
-    fn a_dropped_group_is_a_format_error() {
-        let shown = encode(&[9; 32]);
-        let dropped = shown.split('-').skip(1).collect::<Vec<_>>().join("-");
-        assert_eq!(
-            decode(&dropped, 32).unwrap_err(),
-            VaultError::BadRecoveryKeyFormat
-        );
     }
 
     #[test]

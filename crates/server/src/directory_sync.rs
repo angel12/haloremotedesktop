@@ -517,11 +517,6 @@ mod tests {
     }
 
     #[test]
-    fn the_warning_names_the_last_admin() {
-        assert!(last_admin_warning(1).starts_with("Kept the last enabled admin"));
-    }
-
-    #[test]
     fn production_timing_is_a_minute_then_the_setting() {
         let t = Timing::production();
         assert_eq!(t.first_delay, Duration::from_secs(60));

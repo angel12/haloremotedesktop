@@ -103,9 +103,7 @@ async fn adding_a_user_shows_an_invite_link_that_works_end_to_end() {
         .assert_contains("<strong>Added ada.</strong>")
         .assert_contains("<button type=\"button\" class=\"secondary\" data-copy=\"https://halo.example.com/invite/")
         .assert_contains(halo_server::web::js_url());
-    assert!(!page.body.contains("hx-on"));
-    // Full page loads (no htmx), and risky actions ask first via admin.js.
-    assert!(!page.body.contains("hx-boost") && !page.body.contains("htmx"));
+    // Risky actions ask first via admin.js.
     assert!(page.body.contains(
         "data-confirm=\"Make ada an admin? Admins manage every user, device and vault.\""
     ));

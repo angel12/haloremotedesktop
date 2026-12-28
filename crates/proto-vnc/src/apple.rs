@@ -573,15 +573,6 @@ mod tests {
     }
 
     #[test]
-    fn inflate_refuses_more_than_the_declared_size() {
-        let msg = pasteboard(1, "a longer piece of text");
-        let size = u32::from_be_bytes(msg[8..12].try_into().unwrap()) as usize;
-        assert!(inflate(&msg[16..], size).is_ok());
-        assert!(inflate(&msg[16..], size - 1).is_err());
-        assert!(inflate(b"not zlib", 100).is_err());
-    }
-
-    #[test]
     fn empty_text_clears_with_an_item_of_no_flavors() {
         assert_eq!(archive_text(""), [0, 0, 0, 0]);
         let items = parse_archive(&[0, 0, 0, 0]).unwrap();

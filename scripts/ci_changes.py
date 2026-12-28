@@ -10,6 +10,9 @@ import tomllib
 FLAGS = "msrv notices rust apple_rust unit ui desktop docker rdp proxmox pikvm".split()
 APPLE_TESTS = {"halo-ffi", "halo-session", "halo-proto-pikvm", "halo-h264"}
 SERVERS = {f"halo-{p}-testserver" for p in ("ssh", "rdp", "vnc", "proxmox", "pikvm")}
+# Files that only test builds compile: a crate's tests/, benches/ and examples/, and
+# modules in src/ declared under #[cfg(test)]. They can't change what the app links.
+TEST_ONLY = re.compile(r"crates/[^/]+/(?:(?:tests|benches|examples)/|src/(?:.+/)?(?:\w+_)?(?:tests|e2e)\.rs$)")
 
 
 def changed_files():
@@ -72,10 +75,14 @@ def native_keys():
         paths = common + [members[d] for d in sorted(deps)]
         if name == "halo-ffi":
             paths.append("scripts/build-xcframework.sh")
-        if "halo-pikvm-testserver" in deps:
-            paths.append("crates/h264/tests/fixtures")
-        tree = subprocess.check_output(["git", "ls-tree", "-z", "HEAD", "--", *paths])
-        yield name.split("-")[1], hashlib.sha256(tree).hexdigest()
+        fixtures = "crates/h264/tests/fixtures/" if "halo-pikvm-testserver" in deps else None
+        tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", "HEAD", "--", *paths, *filter(None, [fixtures])])
+        digest = hashlib.sha256()
+        for entry in tree.split(b"\0"):
+            path = os.fsdecode(entry.partition(b"\t")[2])
+            if not TEST_ONLY.match(path) or (fixtures and path.startswith(fixtures)):
+                digest.update(entry + b"\0")
+        yield name.split("-")[1], digest.hexdigest()
 
 
 def select(paths):
@@ -90,7 +97,7 @@ def select(paths):
             member = "/".join(parts[:2])
             if path == "crates/desktop/ThirdPartyNotices.txt":
                 flags.update(("msrv", "notices", "desktop"))
-            elif parts[2] in ("tests", "benches", "examples"):
+            elif TEST_ONLY.match(path):
                 tests_only.add(member)
                 # Cross-crate include_bytes!/include_str! are invisible to Cargo.
                 if path.startswith("crates/h264/tests/fixtures/"):
@@ -151,7 +158,8 @@ def select(paths):
 # classes run in the catch-all group without maintaining a second list.
 UI_GROUPS = {
     "sessions": ["SessionFlowTests"],
-    "desktop": ["RemoteDesktopFlowTests", "ScreenFlowTests"],
+    "desktop": ["RemoteDesktopFlowTests"],
+    "screen": ["ScreenFlowTests"],
     "console": ["ProxmoxFlowTests", "PiKvmFlowTests"],
     # Each account flow mutates the seeded users and needs its own fresh server.
     "server": ["ServerFlowTests"],
@@ -173,10 +181,10 @@ SERVER_GROUPS = {"server", "directory", "recovery", "sharing"}
 PR_GROUPS = {
     ("crates/proto-ssh/", "crates/ssh-testserver/", "app/Halo/Sessions/Terminal"): {"sessions"},
     ("crates/proto-rdp/", "crates/rdp-testserver/", "crates/rdweb/", "app/Halo/RemoteApp/"): {"desktop"},
-    ("crates/proto-vnc/", "crates/vnc-testserver/"): {"sessions", "desktop", "console"},
+    ("crates/proto-vnc/", "crates/vnc-testserver/"): {"sessions", "desktop", "screen", "console"},
     ("crates/proto-pikvm/", "crates/pikvm-testserver/", "crates/h264/",
      "crates/proto-proxmox/", "crates/proxmox-testserver/"): {"console"},
-    ("app/Halo/Graphics/", "app/Halo/Sessions/", "crates/session/"): {"sessions", "desktop", "console"},
+    ("app/Halo/Graphics/", "app/Halo/Sessions/", "crates/session/"): {"sessions", "desktop", "screen", "console"},
     ("app/Halo/Vault/", "app/Halo/Credentials/", "app/Halo/Library/", "app/Halo/Sidebar/", "app/Halo/Inspector/",
      "app/Halo/Settings/", "app/Halo/Sync/"): {"other"},
     ("app/Halo/Server/Directory", "crates/server-ldap/"): {"directory"},
@@ -213,13 +221,14 @@ def ui_groups(paths):
 
 
 # GitHub runs five macOS jobs at once and each one spends about five minutes booting
-# a simulator, so groups share five runners, balanced by measured test time.
+# a simulator, so groups share five runners, balanced by measured test time. The last
+# one is the shortest: it waits for the macOS job to give up its slot.
 RUNNERS = [
-    ["desktop"],
-    ["sessions"],
+    ["desktop", "screen"],
+    ["sessions", "console"],
     ["recovery", "other"],
-    ["sharing", "directory", "server"],
-    ["unit", "console"],
+    ["sharing", "directory"],
+    ["unit", "server"],
 ]
 
 
@@ -227,7 +236,7 @@ MAC_UI_TESTS = {"app/HaloUITests/LibraryFlowTests.swift", "app/HaloUITests/UITes
 
 
 def apple_suites(flags, paths=None):
-    """One entry per runner. Its phases run in order, each account flow on a fresh server."""
+    """One entry per simulator runner. Its phases run in order, each account flow on a fresh server."""
     selected = ui_groups(paths) if "ui" in flags else set()
     phases = {}
     if "unit" in flags:
@@ -264,35 +273,30 @@ def plan(paths, event, *, exhaustive=False, tested=False):
         flags &= keep
         return flags, packages if "rust" in flags else "", []
     suites = apple_suites(flags, paths)
-    # These checks skip on iPhone or compile only for macOS. A PR that edits the
-    # Mac UI tests runs them; otherwise they wait for the nightly.
-    extra = {
-        "ipad": "-only-testing:HaloUITests/LibraryFlowTests/testSidebarAddBesideSearch "
-                "-only-testing:HaloUITests/LibraryFlowTests/testInspectorCollapseButton",
-        "mac-ui": "-only-testing:HaloUITests/LibraryFlowTests",
-    }
+    # These checks skip on iPhone.
     if exhaustive:
-        names = list(extra)
-    else:
-        names = ["mac-ui"] if set(paths or []) & MAC_UI_TESTS else []
-    suites.extend({"name": name, "phases": [{"name": name, "server": False, "filters": extra[name]}]}
-                  for name in names)
+        suites.append({"name": "ipad", "phases": [{
+            "name": "ipad", "server": False,
+            "filters": "-only-testing:HaloUITests/LibraryFlowTests/testSidebarAddBesideSearch "
+                       "-only-testing:HaloUITests/LibraryFlowTests/testInspectorCollapseButton"}]})
+    # The macOS job tests the app it built, so these need no simulator and no artifact.
+    # A PR that edits the Mac UI tests runs them; otherwise they wait for the nightly.
+    mac = [{**phase, "name": "mac-unit"} for suite in suites for phase in suite["phases"] if phase["name"] == "unit"]
+    if exhaustive or set(paths or []) & MAC_UI_TESTS:
+        mac.append({"name": "mac-ui", "server": False, "filters": "-only-testing:HaloUITests/LibraryFlowTests"})
+    if mac:
+        suites.append({"name": "macos", "phases": mac})
     return flags, packages, suites
 
 
 def apple_platforms(suites, *, all_arch=False, missing=()):
     """The Xcode builds to run: those the suites need, or those whose caches main lacks."""
-    phases = {phase["name"] for suite in suites for phase in suite["phases"]}
-    needed = set(missing)
-    if phases - {"mac-ui"}:
-        needed.add("ios")
-    if phases & {"unit", "mac-ui"}:
-        needed.add("macos")
+    needed = set(missing) | {"macos" if suite["name"] == "macos" else "ios" for suite in suites}
     targets = {"ios": ["aarch64-apple-ios-sim"], "macos": ["aarch64-apple-darwin"]}
     if all_arch:
         targets["ios"].append("aarch64-apple-ios")
         targets["macos"].append("x86_64-apple-darwin")
-    return [{"name": name, "targets": " ".join(targets[name])} for name in targets if name in needed]
+    return {name: " ".join(targets[name]) for name in targets if name in needed}
 
 
 def github(path):
@@ -376,10 +380,12 @@ def main():
                 print(f"{key}_key={digest}", file=output)
         for flag in FLAGS:
             print(f"{flag}={str(flag in flags).lower()}", file=output)
-        print(f"apple={str(bool(platforms)).lower()}", file=output)
-        print(f"apple_platforms={json.dumps(platforms)}", file=output)
-        print(f"apple_tests={str(bool(suites)).lower()}", file=output)
-        print(f"apple_suites={json.dumps(suites)}", file=output)
+        # Each platform's Rust targets, empty when its job isn't needed.
+        for name in ("ios", "macos"):
+            print(f"{name}_targets={platforms.get(name, '')}", file=output)
+        mac = [suite for suite in suites if suite["name"] == "macos"]
+        print(f"macos_suite={json.dumps(mac[0]) if mac else ''}", file=output)
+        print(f"ios_suites={json.dumps([suite for suite in suites if suite not in mac])}", file=output)
         print(f"packages={packages}", file=output)
 
 

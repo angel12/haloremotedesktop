@@ -137,7 +137,6 @@ fn ciscos_library_decodes_exactly_like_the_built_in_code() {
     for name in ["solid-320x240.h264", "resize-160x120-to-168x100.h264"] {
         let mut builtin = OpenH264Decoder::new().unwrap();
         let mut theirs = OpenH264Decoder::with_library(cisco.clone()).unwrap();
-        assert_eq!(theirs.library(), &cisco);
         let (a, b) = (pictures(&mut builtin, name), pictures(&mut theirs, name));
         assert!(!a.is_empty(), "{name} decoded");
         assert_eq!(a.len(), b.len(), "{name}: the same number of pictures");

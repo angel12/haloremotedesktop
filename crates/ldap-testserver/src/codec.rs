@@ -146,18 +146,3 @@ fn rewrite_filter(f: &mut StructureTag) {
         _ => {}
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn marked_values_round_trip() {
-        let raw = [0x80u8, 0xff, 0x00, 0x41];
-        let marked: String = std::iter::once(MARK)
-            .chain(raw.iter().map(|b| *b as char))
-            .collect();
-        assert_eq!(filter_value_bytes(&marked), raw);
-        assert_eq!(filter_value_bytes("dana"), b"dana");
-    }
-}

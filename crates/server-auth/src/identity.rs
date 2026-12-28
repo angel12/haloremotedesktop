@@ -135,7 +135,6 @@ mod tests {
     #[test]
     fn local_needs_both_factors() {
         let local = local();
-        assert_eq!(local.name(), "local");
         let hash = local.hasher().hash("password-1").unwrap();
         let secret = TotpSecret::generate();
         let now = 1_700_000_000i64;

@@ -84,8 +84,8 @@ pub use users::{
 pub use vaults::{
     clear_rotation_due, create_vault, create_vault_with_genesis, delete_vault, get_vault,
     grant_for, is_manager_anywhere, set_rotation_due, set_vault_key_id, set_vault_recovery,
-    vault_members, vault_stats, vaults_for_user, vaults_owned_by, CreateVault, GrantRow, Vault,
-    VaultRecovery, VaultStats,
+    vault_members, vault_stats, vaults_for_user, CreateVault, GrantRow, Vault, VaultRecovery,
+    VaultStats,
 };
 
 #[cfg(test)]

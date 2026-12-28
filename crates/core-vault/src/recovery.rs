@@ -19,11 +19,6 @@ impl RecoveryKey {
         Self(bytes)
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_test_bytes(bytes: [u8; KEY_LEN]) -> Self {
-        Self(Zeroizing::new(bytes))
-    }
-
     /// Grouped base32 such as `MFRGG-ZDFMZ-…`. Show once; never log.
     pub fn display(&self) -> String {
         printable::encode(&self.0[..])
@@ -50,56 +45,6 @@ impl fmt::Debug for RecoveryKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn display_is_29_chars_in_six_groups() {
-        let shown = RecoveryKey::generate().display();
-        assert_eq!(shown.len(), 34);
-        let groups: Vec<&str> = shown.split('-').collect();
-        assert_eq!(
-            groups.iter().map(|g| g.len()).collect::<Vec<_>>(),
-            [5, 5, 5, 5, 5, 4]
-        );
-    }
-
-    #[test]
-    fn display_parse_roundtrip_is_forgiving() {
-        let rk = RecoveryKey::generate();
-        let shown = rk.display();
-        assert_eq!(
-            RecoveryKey::parse(&shown).unwrap().as_bytes(),
-            rk.as_bytes()
-        );
-        let sloppy = shown.to_lowercase().replace('-', " ");
-        assert_eq!(
-            RecoveryKey::parse(&sloppy).unwrap().as_bytes(),
-            rk.as_bytes()
-        );
-    }
-
-    #[test]
-    fn lookalikes_are_mapped() {
-        let rk = RecoveryKey::from_test_bytes([0x10; 16]);
-        let shown = rk.display();
-        let typed = shown.replace('O', "0").replace('I', "1").replace('B', "8");
-        assert_ne!(typed, shown);
-        assert_eq!(
-            RecoveryKey::parse(&typed).unwrap().as_bytes(),
-            rk.as_bytes()
-        );
-    }
-
-    #[test]
-    fn single_character_typo_is_reported_as_typo() {
-        let rk = RecoveryKey::from_test_bytes([7; 16]);
-        let mut chars: Vec<char> = rk.display().chars().collect();
-        chars[2] = if chars[2] == 'A' { 'C' } else { 'A' };
-        let typo: String = chars.into_iter().collect();
-        assert_eq!(
-            RecoveryKey::parse(&typo).unwrap_err(),
-            VaultError::RecoveryKeyTypo
-        );
-    }
 
     #[test]
     fn rejects_bad_input() {

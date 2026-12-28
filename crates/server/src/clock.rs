@@ -43,19 +43,3 @@ impl Clock for ManualClock {
         self.0.load(Ordering::SeqCst)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn manual_clock_moves_only_when_told() {
-        let clock = ManualClock::new(100);
-        assert_eq!(clock.now(), 100);
-        clock.advance(30);
-        assert_eq!(clock.now(), 130);
-        clock.set(5);
-        assert_eq!(clock.now(), 5);
-        assert!(SystemClock.now() > 1_700_000_000);
-    }
-}

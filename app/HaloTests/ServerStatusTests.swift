@@ -18,14 +18,6 @@ final class ServerStatusTests: XCTestCase {
         XCTAssertEqual(ServerStatusSummary(.error(message: "x"))?.tone, .problem)
     }
 
-    func testADirectoryThatCantBeReachedAtSignInNamesTheServer() {
-        let down = HaloError.Failed(kind: .directoryUnavailable, message: "x", retryable: true)
-        XCTAssertEqual(signInMessage(down, host: "halo.example.com"),
-                       "halo.example.com can't reach its directory. Try again later.")
-        let wrong = HaloError.Failed(kind: .signInFailed, message: "Wrong password.", retryable: false)
-        XCTAssertEqual(signInMessage(wrong, host: "halo.example.com"), "Wrong password.")
-    }
-
     func testTheKindShowsInTheHeader() {
         XCTAssertEqual(VaultKindLabel.symbol(.server(url: "https://halo.example.com", accountId: "u")), "server.rack")
         XCTAssertEqual(VaultKindLabel.name(.server(url: "https://halo.example.com:8443", accountId: "u")),

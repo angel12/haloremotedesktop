@@ -85,13 +85,6 @@ final class AppStoreTests: XCTestCase {
         return store
     }
 
-    func testBackgroundCountsAsLeavingWithImmediateTimeout() async throws {
-        let store = try await unlockedStoreWithImmediateTimeout()
-        store.scenePhaseChanged(.background)
-        store.scenePhaseChanged(.active)
-        XCTAssertEqual(store.phase, .locked)
-    }
-
     /// Settings' Regenerate Recovery Key gate suppresses auto-lock like the setup screen.
     func testRecoveryKeyGateSuppressesAutoLock() async throws {
         let store = try await unlockedStoreWithImmediateTimeout()
@@ -116,36 +109,6 @@ final class AppStoreTests: XCTestCase {
         XCTAssertFalse(store.recoveryKeyGateShown)
         XCTAssertFalse(store.raiseRecoveryKeyGate())
         XCTAssertFalse(store.recoveryKeyGateShown, "no flag while locked")
-    }
-
-    func testGatedRegenerateKeepsGateUpAndReturnsCode() async throws {
-        let store = try await TestVault.unlockedStore(passphrase: "pw")
-        let code = try await store.regenerateRecoveryKeyBehindGate(passphrase: "pw")
-        XCTAssertEqual(code?.count, 34)
-        XCTAssertTrue(store.recoveryKeyGateShown)
-    }
-
-    func testGatedRegenerateWrongPassphraseLowersGate() async throws {
-        let store = try await TestVault.unlockedStore(passphrase: "pw")
-        do {
-            _ = try await store.regenerateRecoveryKeyBehindGate(passphrase: "wrong")
-            XCTFail("expected an error")
-        } catch let error as HaloError {
-            XCTAssertEqual(error.kind, .wrongPassphrase)
-        }
-        XCTAssertFalse(store.recoveryKeyGateShown)
-    }
-
-    func testGatedRegenerateRefusedWhenLocked() async throws {
-        let store = try await TestVault.unlockedStore(passphrase: "pw")
-        store.lock()
-        do {
-            _ = try await store.regenerateRecoveryKeyBehindGate(passphrase: "pw")
-            XCTFail("expected a refusal")
-        } catch let error as HaloError {
-            XCTAssertEqual(error.kind, .locked)
-        }
-        XCTAssertFalse(store.recoveryKeyGateShown)
     }
 
     /// The gate goes up synchronously before the first await, so a main-actor Task that

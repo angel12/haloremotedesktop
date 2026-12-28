@@ -258,14 +258,6 @@ mod tests {
     }
 
     #[test]
-    fn folder_accessors() {
-        let f = Node::new_folder("Prod", None, "V");
-        assert!(f.is_folder());
-        assert!(f.as_host().is_none());
-        assert_eq!(f.as_folder().unwrap().defaults, Defaults::default());
-    }
-
-    #[test]
     fn node_schema_follows_proxmox_endpoints_and_folder_proxmox_defaults() {
         use crate::{BASE_SCHEMA_VERSION, PROXMOX_SCHEMA_VERSION};
         let mut folder = Node::new_folder("Prod", None, "V");

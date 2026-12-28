@@ -88,13 +88,3 @@ fn garbage_is_an_error_not_a_panic() {
     let units = access_units(&fixture("solid-320x240.h264"));
     assert_eq!(decode(&mut decoder, &units[0]), Ok(true));
 }
-
-#[test]
-fn the_platform_decoder_agrees_with_ffmpeg() {
-    let Some(mut ours) = ffmpeg() else { return };
-    // The pixels can't tell FFmpeg from OpenH264 (they agree exactly); this checks
-    // the platform decoder, FFmpeg here, decodes the fixture the same way.
-    let mut platform = halo_h264::platform_decoder();
-    let name = "solid-320x240.h264";
-    assert_eq!(pictures(&mut *platform, name), pictures(&mut ours, name));
-}

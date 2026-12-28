@@ -28,7 +28,6 @@ def vector(name, keylen, p, g, b_priv, a_seed, need_pad):
     print(f'const {name}_PRIME: &str = "{p.to_bytes(keylen,"big").hex()}";')
     print(f'const {name}_SERVER_PUB: &str = "{server_pub.to_bytes(keylen,"big").hex()}";')
     print(f'const {name}_CLIENT_PRIV: &str = "{abytes.hex()}";')
-    print(f'const {name}_AES_KEY: &str = "{key.hex()}";')
     print(f'const {name}_RESPONSE: &str = "{resp.hex()}";')
     print(f'const {name}_FILLER: &str = "{filler.hex()}";')
     return s

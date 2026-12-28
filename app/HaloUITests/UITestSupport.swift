@@ -156,14 +156,17 @@ extension XCUIElement {
 
     #if os(macOS)
     /// Drags this window left by its toolbar until its right edge is on screen. With the
-    /// inspector open the window is wider than a hosted runner's 1024-point display.
+    /// inspector open the window is wider than a hosted runner's 1024-point display. A drag
+    /// can stop short with the window's left edge at the screen's, so go well past the edge
+    /// and drag again if that wasn't enough.
     func dragRightEdgeOnScreen() {
         guard let screen = NSScreen.main else { return XCTFail("no screen") }
-        let overflow = frame.maxX - screen.frame.maxX
-        guard overflow > 0 else { return }
-        let grip = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0)).withOffset(CGVector(dx: 0, dy: 26))
-        // A drag moves the window a few points less than the pointer, so go past the edge.
-        grip.click(forDuration: 0.2, thenDragTo: grip.withOffset(CGVector(dx: -overflow - 20, dy: 0)))
+        for _ in 0..<3 {
+            let overflow = frame.maxX - screen.frame.maxX
+            guard overflow > 0 else { return }
+            let grip = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0)).withOffset(CGVector(dx: 0, dy: 26))
+            grip.click(forDuration: 0.2, thenDragTo: grip.withOffset(CGVector(dx: -overflow - 60, dy: 0)))
+        }
         XCTAssertLessThanOrEqual(frame.maxX, screen.frame.maxX, "the window's right edge is on screen")
     }
 

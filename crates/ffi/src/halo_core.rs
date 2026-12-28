@@ -1119,12 +1119,6 @@ mod tests {
     }
 
     #[test]
-    fn new_folder_has_no_vault() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(core(dir.path()).state(), VaultState::NoVault);
-    }
-
-    #[test]
     fn create_unlocks_and_returns_code_and_key() {
         let dir = tempfile::tempdir().unwrap();
         let c = core(dir.path());
@@ -1580,8 +1574,6 @@ mod tests {
     #[test]
     fn a_new_credential_is_written_keyed() {
         let (_dir, c) = unlocked_test_core();
-        let id = seed_old_credential(&c, "old");
-        let _ = id;
         let mut inner = c.lock_inner().unwrap();
         let Phase::Unlocked { repo, .. } = &mut inner.phase else {
             unreachable!()

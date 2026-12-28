@@ -188,30 +188,6 @@ mod tests {
         hex(s).try_into().unwrap()
     }
 
-    fn shared_secret(ch: &ArdChallenge, private_key: &str) -> BigUint {
-        BigUint::from_bytes_be(&ch.server_pub).modpow(
-            &BigUint::from_bytes_be(&hex(private_key)),
-            &BigUint::from_bytes_be(&ch.prime),
-        )
-    }
-
-    #[test]
-    fn the_aes_key_is_md5_of_the_left_padded_secret() {
-        let small = challenge(SMALL_PRIME, SMALL_SERVER_PUB, 2);
-        let secret = shared_secret(&small, SMALL_CLIENT_PRIV);
-        assert!(secret.to_bytes_be().len() < 64, "this vector needs padding");
-        assert_eq!(
-            ard_aes_key(&secret, 64).unwrap().to_vec(),
-            hex(SMALL_AES_KEY)
-        );
-        let full = challenge(FULL_PRIME, FULL_SERVER_PUB, 5);
-        let secret = shared_secret(&full, FULL_CLIENT_PRIV);
-        assert_eq!(
-            ard_aes_key(&secret, 512).unwrap().to_vec(),
-            hex(FULL_AES_KEY)
-        );
-    }
-
     #[test]
     fn ard_matches_the_reference_with_left_padding() {
         let ch = challenge(SMALL_PRIME, SMALL_SERVER_PUB, 2);

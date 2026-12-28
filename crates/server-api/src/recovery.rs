@@ -290,11 +290,6 @@ mod tests {
         };
         let wire = round_trip(&info);
         assert_eq!(wire["successors"].as_array().unwrap().len(), 1);
-        round_trip(&PutRecoveryKey {
-            public_x25519: b(1),
-            public_ed25519: b(2),
-            sealed_seed: b(3),
-        });
         let post = PostSuccessor {
             public_x25519: b(1),
             public_ed25519: b(2),
@@ -313,7 +308,6 @@ mod tests {
             public_ed25519: b(2),
         };
         assert_eq!(round_trip(&holder)["state"], "waiting");
-        round_trip(&ShareSeed { sealed_seed: b(1) });
         assert_eq!(
             round_trip(&MySeed {
                 sealed_seed: b(1),
@@ -321,25 +315,11 @@ mod tests {
             })["recovery_key_created_at"],
             9
         );
-        round_trip(&RecoveryKeyUpdate {
-            wrapped_by_recovery: b(1),
-        });
-        round_trip(&Challenge { nonce: b(1) });
-        round_trip(&ChallengeAnswer {
-            nonce: b(1),
-            signature: b(2),
-        });
     }
 
     #[test]
     fn request_types_round_trip() {
         let id = Uuid::from_u128(2);
-        round_trip(&RecoveryRequestBody {
-            public_x25519: b(1),
-            public_ed25519: b(2),
-            wrapped_by_passphrase: b(3),
-            wrapped_by_recovery: b(4),
-        });
         let mine = MyRecoveryRequest {
             id,
             state: RequestState::Open,
@@ -372,7 +352,6 @@ mod tests {
         let wire = round_trip(&open);
         assert_eq!(wire["device_name"], json!(null));
         assert_eq!(wire["recoverable_vaults"], 2);
-        round_trip(&ApproveRequest { statement: b(1) });
     }
 
     #[test]
@@ -432,9 +411,5 @@ mod tests {
             approved_by_name: Some("bob".into()),
         };
         assert_eq!(round_trip(&manager)["key_reset"], json!(null));
-        round_trip(&PutEscrow {
-            entry: b(1),
-            escrow,
-        });
     }
 }

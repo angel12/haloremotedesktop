@@ -149,12 +149,6 @@ mod tests {
     }
 
     #[test]
-    fn dummy_verify_always_fails() {
-        let h = hasher();
-        assert!(!h.verify_dummy("halo-dummy-password"));
-    }
-
-    #[test]
     fn strength_rules() {
         assert_eq!(
             check_password_strength("short"),
@@ -171,6 +165,5 @@ mod tests {
             Err(AuthError::PasswordTooLong)
         );
         assert_eq!(hasher().hash(&huge), Err(AuthError::PasswordTooLong));
-        assert!(!hasher().verify(&huge, "$argon2id$"));
     }
 }

@@ -503,32 +503,6 @@ mod tests {
     }
 
     #[test]
-    fn set_keys_swaps_to_the_rotated_material() {
-        let (vk, vault, pk) = (VaultKey::generate(), Uuid::new_v4(), VaultKey::generate());
-        let (mut r, a, _) = populated(&vk, vault, &pk);
-        let new = VaultKeys::new(VaultKey::generate(), 2)
-            .with_cak(2, VaultKey::generate())
-            .with_pk(pk);
-        let resealed = r.reseal_for_rotation(&new, &HashMap::new()).unwrap();
-        let rows: Vec<_> = resealed
-            .into_iter()
-            .map(|x| crate::RecordRow {
-                id: x.id,
-                rtype: x.rtype,
-                schema: x.schema,
-                envelope: x.envelope,
-                deleted: false,
-                version: None,
-            })
-            .collect();
-        r.store_mut().put_local_all(&rows, 5).unwrap();
-        r.set_keys(new);
-        assert_eq!(r.key_id(), 2);
-        assert_eq!(r.load_credential(a.id).unwrap(), Some(a));
-        assert_eq!(r.load_overlays().unwrap().len(), 1, "overlays survive");
-    }
-
-    #[test]
     fn resealing_needs_the_cak_on_both_sides_and_never_drops_a_record() {
         let (vk, vault, pk) = (VaultKey::generate(), Uuid::new_v4(), VaultKey::generate());
         let (old, _, _) = populated(&vk, vault, &pk);

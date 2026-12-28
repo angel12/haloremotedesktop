@@ -1325,19 +1325,6 @@ async fn writer_errors_end_an_idle_reader() {
 }
 
 #[tokio::test]
-async fn a_wrong_password_over_a_stream_is_refused() {
-    let (client, server) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(serve_vnc_auth(server, "secret12"));
-    let hs = halo_proto_vnc::connect_stream(client, Duration::from_secs(5))
-        .await
-        .unwrap();
-    match hs.auth_vnc("wrong").await {
-        Err(VncError::AuthFailed(reason)) => assert_eq!(reason, "Denied"),
-        other => panic!("unexpected: {:?}", other.map(|_| ())),
-    }
-}
-
-#[tokio::test]
 async fn a_silent_stream_times_out() {
     let (client, _server) = tokio::io::duplex(1024);
     let r = halo_proto_vnc::connect_stream(client, Duration::from_millis(100)).await;

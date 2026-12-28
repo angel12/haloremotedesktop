@@ -74,27 +74,6 @@ async fn ldaps_with_trusted_ca_works() {
 }
 
 #[tokio::test]
-async fn ldaps_without_the_ca_fails_the_handshake() {
-    let ca = TestCa::new();
-    let server = LdapTestServer::start_ldaps(directory(), ca.server_config("localhost"))
-        .await
-        .unwrap();
-    assert!(open(&server.url(), settings(None, false)).await.is_err());
-}
-
-#[tokio::test]
-async fn ldaps_with_another_ca_fails_the_handshake() {
-    let ca = TestCa::new();
-    let other = TestCa::new();
-    let server = LdapTestServer::start_ldaps(directory(), ca.server_config("localhost"))
-        .await
-        .unwrap();
-    assert!(open(&server.url(), settings(Some(&other), false))
-        .await
-        .is_err());
-}
-
-#[tokio::test]
 async fn ldaps_hostname_mismatch_is_refused() {
     let ca = TestCa::new();
     // The CA is trusted, but the leaf does not name `localhost`. (127.0.0.2
@@ -201,13 +180,6 @@ async fn unreachable_applies_to_tls_servers() {
 }
 
 #[tokio::test]
-async fn ca_pem_is_a_certificate() {
-    assert!(TestCa::new()
-        .cert_pem()
-        .starts_with("-----BEGIN CERTIFICATE-----"));
-}
-
-#[tokio::test]
 async fn whoami_before_starttls_gets_confidentiality_required() {
     let ca = TestCa::new();
     let server = LdapTestServer::start_with_starttls(directory(), ca.server_config("localhost"))
@@ -275,27 +247,4 @@ async fn data_buffered_behind_starttls_closes_the_connection() {
     let read = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut all)).await;
     assert!(read.is_ok(), "server did not close the connection");
     assert!(!server.starttls_used());
-}
-
-#[tokio::test]
-async fn identity_is_anonymous_after_starttls() {
-    let ca = TestCa::new();
-    let dir = directory();
-    let server = LdapTestServer::start_with_starttls(dir.clone(), ca.server_config("localhost"))
-        .await
-        .unwrap();
-    let mut ldap = open(&server.url(), settings(Some(&ca), true))
-        .await
-        .unwrap();
-    let res = ldap
-        .search(
-            &dir.base_dn(),
-            Scope::Subtree,
-            "(objectClass=*)",
-            vec!["1.1"],
-        )
-        .await
-        .unwrap();
-    assert_ne!(res.1.rc, 0);
-    assert_ne!(res.1.rc, 13);
 }

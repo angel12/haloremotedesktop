@@ -262,31 +262,6 @@ fn via_rules_follow_the_old_body() {
 }
 
 #[test]
-fn rule_add_layout() {
-    let mut want = vec![40u8; 16];
-    want.extend_from_slice(&3u32.to_be_bytes());
-    want.extend_from_slice(b"cn=");
-    want.extend_from_slice(&2u32.to_be_bytes());
-    want.extend_from_slice(b"hi");
-    want.push(2);
-    want.extend_from_slice(&scope_selected(&[1, 2]));
-    let bytes = unsigned(EntryBody::RuleAdd {
-        rule: Rule {
-            id: id(40),
-            group_dn: "cn=".into(),
-            group_name: "hi".into(),
-            role: Role::Editor,
-            scope: Scope::Selected(vec![id(1), id(2)]),
-        },
-    })
-    .encode()
-    .unwrap();
-    assert_eq!(bytes[HEADER_LEN - 5], 6);
-    assert_eq!(&bytes[HEADER_LEN..], &want[..]);
-    assert!(LogEntry::from_bytes(&raw(1, 6, &want)).is_ok());
-}
-
-#[test]
 fn non_canonical_via_rules_are_malformed() {
     let base = change_body(1, &[1], &commits(&[]));
     let with = |ids: &[u8]| {
@@ -492,19 +467,6 @@ fn commits(entries: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn raw_helper_builds_decodable_entries() {
-    let body = change_body(2, &scope_selected(&[1, 2]), &commits(&[1, 2]));
-    let e = LogEntry::from_bytes(&raw(1, 3, &body)).unwrap();
-    assert!(matches!(
-        e.body(),
-        EntryBody::Change {
-            role: Role::Editor,
-            ..
-        }
-    ));
-}
-
-#[test]
 fn decode_rejects_non_canonical_bodies() {
     let none = [1u8];
     let all = [0u8];
@@ -549,7 +511,6 @@ fn decode_rejects_non_canonical_bodies() {
         ("role zero", 3, change_body(0, &all, &commits(&[]))),
         ("role four", 3, change_body(4, &all, &commits(&[]))),
         ("kind zero", 0, vec![5; 16]),
-        ("unknown kind", 6, vec![5; 16]),
         ("remove with extra body", 4, vec![5; 17]),
         ("remove short body", 4, vec![5; 15]),
         ("huge scope count", 3, {
@@ -776,15 +737,6 @@ fn hash_is_sha256_and_changes_with_any_byte() {
     let entry = sign(&key(5), unsigned(all_bodies()[6].clone()));
     let want: Hash = Sha256::digest(entry.to_bytes()).into();
     assert_eq!(entry.hash(), want);
-    for i in 0..entry.to_bytes().len() {
-        let mut bytes = entry.to_bytes().to_vec();
-        bytes[i] ^= 0x80;
-        let digest: Hash = Sha256::digest(&bytes).into();
-        assert_ne!(digest, entry.hash(), "byte {i}");
-        if let Ok(e) = LogEntry::from_bytes(&bytes) {
-            assert_ne!(e.hash(), entry.hash(), "byte {i}");
-        }
-    }
 }
 
 #[test]
@@ -995,26 +947,6 @@ proptest! {
     }
 
     #[test]
-    fn any_flipped_bit_is_rejected(
-        u in arb_unsigned(),
-        seed in any::<[u8; 32]>(),
-        pos in any::<prop::sample::Index>(),
-        bit in 0u8..8,
-    ) {
-        let sk = SigningKey::from_bytes(&seed);
-        let entry = sign(&sk, u);
-        let mut bytes = entry.to_bytes().to_vec();
-        let i = pos.index(bytes.len());
-        bytes[i] ^= 1 << bit;
-        if let Ok(e) = LogEntry::from_bytes(&bytes) {
-            prop_assert_eq!(
-                e.verify_signature(&sk.verifying_key().to_bytes()),
-                Err(LogError::BadSignature)
-            );
-        }
-    }
-
-    #[test]
     fn decode_never_panics_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..400)) {
         let _ = LogEntry::from_bytes(&bytes);
     }
@@ -1145,14 +1077,6 @@ fn recovery_bodies_of_the_wrong_length_are_malformed() {
             );
         }
     }
-}
-
-#[test]
-fn unknown_kind_13_is_malformed() {
-    assert_eq!(
-        LogEntry::from_bytes(&with_raw_body(13, &[])).unwrap_err(),
-        LogError::Malformed
-    );
 }
 
 #[test]

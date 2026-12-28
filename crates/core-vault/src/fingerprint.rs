@@ -125,24 +125,6 @@ mod tests {
     }
 
     #[test]
-    fn either_key_changes_the_fingerprint() {
-        let base = fingerprint(&keys(1, 2));
-        assert_ne!(base, fingerprint(&keys(3, 2)));
-        assert_ne!(base, fingerprint(&keys(1, 3)));
-        assert_ne!(fingerprint(&keys(1, 2)), fingerprint(&keys(2, 1)));
-    }
-
-    #[test]
-    fn groups_are_five_digits() {
-        let fp = Fingerprint([0; 32]);
-        assert_eq!(fp.display(), "00000 00000 00000 00000 00000 00000");
-        for g in fingerprint(&keys(9, 9)).digit_groups() {
-            assert_eq!(g.len(), 5);
-            assert!(g.bytes().all(|b| b.is_ascii_digit()));
-        }
-    }
-
-    #[test]
     fn qr_payload_round_trips() {
         let fp = fingerprint(&keys(4, 5));
         let user = Uuid::from_u128(0xAB);

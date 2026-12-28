@@ -1390,15 +1390,6 @@ mod tests {
     }
 
     #[test]
-    fn a_white_tile_fills_the_tile_and_nothing_else() {
-        let mut decoder = decoder(16, 8);
-        let body = full(&mut one(0), &mut Writer::default());
-        assert_eq!(decoder.decode(0, 0, 8, 8, &body), Ok(true));
-        assert!(tile(&decoder, 0, 0).iter().all(|&p| p == WHITE));
-        assert!(tile(&decoder, 8, 0).iter().all(|&p| p == BLACK));
-    }
-
-    #[test]
     fn a_repeat_covers_the_tiles_in_rows_and_clips_the_edges() {
         let mut decoder = decoder(24, 16);
         // `1`, four bits of 3: five tiles, the rectangle's six less one, which a

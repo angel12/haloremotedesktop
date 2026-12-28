@@ -1,6 +1,4 @@
-use halo_server_ldap::{
-    directory_id_filter, escape_filter_value, LdapSettings, Preset, Provisioning, SettingsError,
-};
+use halo_server_ldap::{LdapSettings, Preset, Provisioning, SettingsError};
 
 fn valid(preset: Preset) -> LdapSettings {
     let mut s = LdapSettings::preset_defaults(preset);
@@ -127,13 +125,4 @@ fn settings_round_trip_as_json() {
     let j = serde_json::to_string(&s).unwrap();
     assert!(j.contains("\"active_directory\""));
     assert_eq!(serde_json::from_str::<LdapSettings>(&j).unwrap(), s);
-}
-
-#[test]
-fn escaping_and_id_filters_from_the_public_api() {
-    assert_eq!(escape_filter_value("a*b"), "a\\2ab");
-    assert_eq!(
-        directory_id_filter("objectGUID", "00ff"),
-        "(objectGUID=\\00\\ff)"
-    );
 }

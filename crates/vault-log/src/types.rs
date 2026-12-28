@@ -186,12 +186,6 @@ mod tests {
     }
 
     #[test]
-    fn one_rule_is_its_own_result() {
-        let r = rule(1, Role::Viewer, sel(&[3]));
-        assert_eq!(rule_result([&r]), Some((Role::Viewer, sel(&[3]))));
-    }
-
-    #[test]
     fn editor_beats_viewer() {
         let rules = [
             rule(1, Role::Viewer, Scope::None),

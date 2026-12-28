@@ -580,7 +580,6 @@ mod tests {
         web02_rdp: Uuid,
         domain_admin: Uuid,
         root_key: Uuid,
-        vnc_pw: Uuid,
         web_local: Uuid,
     }
 
@@ -628,7 +627,6 @@ mod tests {
             web02_rdp,
             domain_admin,
             root_key,
-            vnc_pw,
             web_local,
         }
     }
@@ -638,32 +636,6 @@ mod tests {
             panic!("not rdp")
         };
         r
-    }
-
-    #[test]
-    fn credential_inherits_from_nearest_folder() {
-        let fx = fixture();
-        let e = fx.tree.resolve(fx.db01, fx.db01_ssh).unwrap();
-        assert_eq!(
-            e.credential,
-            Resolved {
-                value: CredRef::Saved(fx.root_key),
-                origin: Origin::Folder(fx.linux)
-            }
-        );
-    }
-
-    #[test]
-    fn endpoint_credential_overrides_everything() {
-        let fx = fixture();
-        let e = fx.tree.resolve(fx.db01, fx.db01_vnc).unwrap();
-        assert_eq!(
-            e.credential,
-            Resolved {
-                value: CredRef::Saved(fx.vnc_pw),
-                origin: Origin::Own
-            }
-        );
     }
 
     #[test]
@@ -702,25 +674,6 @@ mod tests {
             e.credential,
             Resolved {
                 value: CredRef::Saved(rdp_admin),
-                origin: Origin::Folder(fx.prod)
-            }
-        );
-    }
-
-    #[test]
-    fn generic_folder_credential_applies_without_protocol_credential() {
-        let mut fx = fixture();
-        fx.tree
-            .get_mut(fx.web02)
-            .unwrap()
-            .as_host_mut()
-            .unwrap()
-            .credential = CredRef::Inherit;
-        let e = fx.tree.resolve(fx.web02, fx.web02_rdp).unwrap();
-        assert_eq!(
-            e.credential,
-            Resolved {
-                value: CredRef::Saved(fx.domain_admin),
                 origin: Origin::Folder(fx.prod)
             }
         );

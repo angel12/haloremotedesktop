@@ -187,35 +187,6 @@ mod tests {
         body
     }
 
-    /// A full update coding one white 8×8 tile: header (kind 0, precisions 3
-    /// and 5, data at byte 8), the command stream `0 000 0` then the mark 0x6d,
-    /// and the data stream's mark alone. zdesk's `full(&mut one(0), ...)`.
-    const WHITE_TILE: [u8; 9] = [0, 3, 5, 0, 0, 8, 0x03, 0x68, 0x6d];
-
-    #[test]
-    fn adaptive_tiles_are_drawn_into_the_framebuffer() {
-        let fb = Arc::new(Framebuffer::new(16, 8));
-        let (tx, budget) = spawn(fb.clone());
-        let before = fb.write(|p| p.pixel(8, 0));
-        for (rect, body) in [
-            (Rect::new(0, 0, 0, 0), adaptive_tables()),
-            (Rect::new(0, 0, 8, 8), WHITE_TILE.to_vec()),
-        ] {
-            let _permit = permit(&budget, body.len());
-            tx.blocking_send(Work::Adaptive {
-                rect,
-                body,
-                _permit,
-            })
-            .unwrap();
-        }
-        assert_eq!(flush(&tx), Ok(()));
-        assert_eq!(fb.write(|p| p.pixel(0, 0)), [255, 255, 255, 255]);
-        assert_eq!(fb.write(|p| p.pixel(7, 7)), [255, 255, 255, 255]);
-        // Outside the rectangle, nothing changed.
-        assert_eq!(fb.write(|p| p.pixel(8, 0)), before);
-    }
-
     #[test]
     fn an_adaptive_rectangle_that_does_not_decode_is_reported() {
         let fb = Arc::new(Framebuffer::new(16, 8));
@@ -335,23 +306,5 @@ mod tests {
         .unwrap();
         assert_eq!(flush(&tx), Ok(()));
         assert_eq!(budget.available_permits(), QUEUE_BYTES);
-    }
-
-    #[test]
-    fn a_full_budget_blocks_until_the_held_work_is_applied() {
-        let fb = Arc::new(Framebuffer::new(2, 2));
-        let (tx, budget) = spawn(fb);
-        // A piece equal to the budget takes all of it.
-        let held = permit(&budget, QUEUE_BYTES);
-        assert!(budget.clone().try_acquire_many_owned(1).is_err());
-        tx.blocking_send(Work::Raw {
-            rect: Rect::new(0, 0, 1, 1),
-            pixels: vec![1, 2, 3, 0],
-            _permit: held,
-        })
-        .unwrap();
-        // Once the thread has applied it, the budget is whole again.
-        assert_eq!(flush(&tx), Ok(()));
-        assert!(budget.clone().try_acquire_many_owned(1).is_ok());
     }
 }

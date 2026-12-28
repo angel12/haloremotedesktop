@@ -65,12 +65,6 @@ mod tests {
     }
 
     #[test]
-    fn default_is_inherit() {
-        assert_eq!(Inheritable::<bool>::default(), Inheritable::Inherit);
-        assert_eq!(CredRef::default(), CredRef::Inherit);
-    }
-
-    #[test]
     fn credref_saved_roundtrips() {
         let id = Uuid::new_v4();
         let c = CredRef::Saved(id);

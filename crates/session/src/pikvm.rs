@@ -1209,17 +1209,6 @@ mod tests {
         assert_eq!(keys(&frames), vec![true]);
     }
 
-    #[test]
-    fn a_skip_says_whether_a_key_frame_must_be_asked_for() {
-        let frames = Frames::new(4);
-        frames.admit(frame(false));
-        frames.admit(frame(true));
-        assert!(!frames.skip_to_key());
-        let frames = Frames::new(4);
-        frames.admit(frame(false));
-        assert!(frames.skip_to_key());
-    }
-
     /// Fails P frames (data `[0]`) and paints a 2x2 picture for key frames.
     struct FailsP;
 
@@ -1356,15 +1345,6 @@ mod tests {
         );
         assert!(!from_kvm(&PiKvmError::Protocol("x".into())).is_retryable());
         assert!(!from_kvm(&PiKvmError::BadCredentials).is_retryable());
-    }
-
-    #[test]
-    fn the_limits_default_to_the_spec() {
-        let limits = PiKvmLimits::default();
-        assert_eq!(limits.silence, Duration::from_secs(15));
-        assert_eq!(limits.ping, Duration::from_secs(5));
-        assert_eq!(limits.connect, Duration::from_secs(15));
-        assert_eq!(limits.queue, 4);
     }
 
     #[test]

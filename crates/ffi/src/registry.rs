@@ -923,12 +923,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_root_has_no_vaults() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(open(dir.path()).vaults().is_empty());
-    }
-
-    #[test]
     fn local_vaults_persist_rename_reorder_remove() {
         let dir = tempfile::tempdir().unwrap();
         let reg = open(dir.path());

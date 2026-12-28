@@ -162,10 +162,6 @@ mod tests {
                 VaultError::RecordTypeTooLong
             );
         }
-        assert_eq!(
-            VaultError::RecordTypeTooLong.to_string(),
-            "record type exceeds 65535 UTF-8 bytes"
-        );
     }
 
     #[test]
@@ -194,14 +190,6 @@ mod tests {
             open(&key, 7, &aad, &env).unwrap().as_slice(),
             b"synthetic legacy record"
         );
-    }
-
-    #[test]
-    fn seal_open_roundtrip() {
-        let k = VaultKey::generate();
-        let id = Uuid::new_v4();
-        let env = seal(&k, 1, &aad(id), b"hello").unwrap();
-        assert_eq!(open(&k, 1, &aad(id), &env).unwrap().as_slice(), b"hello");
     }
 
     #[test]

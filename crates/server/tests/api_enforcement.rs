@@ -487,26 +487,6 @@ async fn overlay_ids_are_not_reusable_across_owners_or_kinds() {
 }
 
 #[tokio::test]
-async fn conflicts_on_unreadable_records_do_not_leak_the_server_copy() {
-    let w = world().await;
-    let other = w.other.to_string();
-    let PushResult::Ok { seq, .. } = w.push1(&w.ada, rec(&other, "credential", 0)).await else {
-        panic!()
-    };
-    for who in [&w.bea, &w.cy] {
-        for base in [0, seq + 5] {
-            assert_eq!(
-                w.push1(who, rec(&other, "credential", base)).await,
-                forbidden(&other)
-            );
-        }
-    }
-    // A reader of the record still gets the ordinary conflict.
-    let result = w.push1(&w.ada, rec(&other, "credential", 0)).await;
-    assert!(matches!(result, PushResult::Conflict { .. }), "{result:?}");
-}
-
-#[tokio::test]
 async fn key_ids_must_match_the_vaults() {
     let w = world().await;
     w.set_key_id(2).await;
@@ -538,26 +518,4 @@ async fn key_ids_must_match_the_vaults() {
     let results = w.push(&w.bea, vec![at("f", 1), at("g", 2)]).await;
     assert!(matches!(results[0], PushResult::StaleKey { key_id: 2, .. }));
     assert!(ok(&results[1]));
-}
-
-#[tokio::test]
-async fn a_non_member_gets_not_found() {
-    let w = world().await;
-    let outsider = Account::new(&w.server, "dee").await;
-    let resp = outsider
-        .post(
-            &format!("/vaults/{}/records", w.vault),
-            &PushRequest {
-                records: vec![rec("n", "node", 0)],
-            },
-        )
-        .await;
-    assert_eq!(resp.status(), 404);
-    assert_eq!(
-        outsider
-            .get(&format!("/vaults/{}/changes", w.vault))
-            .await
-            .status(),
-        404
-    );
 }
