@@ -957,7 +957,9 @@ pub async fn members(
 }
 
 /// `GET /users?q=`: users with a key pair who aren't disabled and whose
-/// username starts with `q`, for the member picker.
+/// username starts with `q`, for the member picker. Any signed-in user may
+/// search everyone, without sharing a vault: accepted in the shared-vaults
+/// design, section 5.2.
 pub async fn users(
     State(state): State<AppState>,
     _auth: Authed,
