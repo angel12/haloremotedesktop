@@ -3,53 +3,45 @@ import XCTest
 @testable import Halo
 
 final class KeychainReplacementTests: XCTestCase {
-    func testLockedItemIsNeverReplacedByAnAdd() {
-        XCTAssertThrowsError(try KeychainVault.save(key: Data([1]), account: "test", update: { _, _ in
-            errSecInteractionNotAllowed
-        }, add: { _ in
-            XCTFail("A failed update must preserve the previous item")
-            return errSecSuccess
-        })) { error in
-            XCTAssertEqual((error as? KeychainError)?.status, errSecInteractionNotAllowed)
+    func testInterruptedReplacementKeepsNewestValueAcrossWraparound() throws {
+        for account in [VaultKeyAccount.of("test"), VaultKeyAccount.serverKey("test"),
+                        VaultKeyAccount.refreshToken("test")] {
+            var items = [account: Data([0])]
+            func current() -> String? {
+                KeychainVault.currentSlot(account, exists: { items[$0] != nil })
+            }
+            for value in 1...4 {
+                let old = try XCTUnwrap(current())
+                let key = Data([UInt8(value)])
+                // Simulate a crash after insertion by failing the old item's deletion.
+                XCTAssertThrowsError(try KeychainVault.save(key: key, account: account,
+                    exists: { items[$0] != nil }, remove: { query in
+                        let name = (query as NSDictionary)[kSecAttrAccount] as! String
+                        if name == old { return errSecNotAvailable }
+                        items[name] = nil
+                        return errSecSuccess
+                    }, add: { query in
+                        let item = query as NSDictionary
+                        let name = item[kSecAttrAccount] as! String
+                        XCTAssertNil(items[name])
+                        XCTAssertNotNil(item[kSecAttrAccessControl])
+                        items[name] = item[kSecValueData] as? Data
+                        return errSecSuccess
+                    }))
+                XCTAssertEqual(items.count, 2)
+                XCTAssertEqual(items[try XCTUnwrap(current())], key)
+            }
         }
     }
 
-    func testBackgroundRotationPreservesTokenOnInsertionFailure() {
+    func testFailedInsertionKeepsCurrentItem() {
         let name = VaultKeyAccount.refreshToken("test")
-        XCTAssertThrowsError(try KeychainVault.save(key: Data([2]), account: name, update: { _, _ in
-            XCTFail("A background rotation must not update a protected item")
-            return errSecInteractionNotAllowed
-        }, remove: { query in
-            XCTAssertNotEqual((query as NSDictionary)[kSecAttrAccount] as? String, name)
-            return errSecItemNotFound
-        }, add: { query in
-            (query as NSDictionary)[kSecAttrAccount] as? String == name ? errSecDuplicateItem : errSecNotAvailable
-        })) { error in
-            XCTAssertEqual((error as? KeychainError)?.status, errSecNotAvailable)
-        }
-    }
-
-    func testExistingKeyIsUpdatedInPlace() throws {
-        let key = Data([2])
-        try KeychainVault.save(key: key, account: "test", update: { query, changes in
-            XCTAssertEqual((query as NSDictionary)[kSecAttrAccount] as? String, "test")
-            XCTAssertEqual((changes as NSDictionary)[kSecValueData] as? Data, key)
-            return errSecSuccess
-        }, add: { _ in
-            XCTFail("Unexpected insertion")
-            return errSecDuplicateItem
-        })
-    }
-
-    func testOnlyMissingItemsAreAddedWithAccessControl() throws {
-        var added = false
-        try KeychainVault.save(key: Data([3]), account: "test", update: { _, _ in
-            errSecItemNotFound
-        }, add: { query in
-            added = true
-            XCTAssertNotNil((query as NSDictionary)[kSecAttrAccessControl])
-            return errSecSuccess
-        })
-        XCTAssertTrue(added)
+        XCTAssertThrowsError(try KeychainVault.save(key: Data([2]), account: name,
+            exists: { $0 == name }, remove: { query in
+                XCTAssertNotEqual((query as NSDictionary)[kSecAttrAccount] as? String, name)
+                return errSecItemNotFound
+            }, add: { _ in errSecNotAvailable })) { error in
+                XCTAssertEqual((error as? KeychainError)?.status, errSecNotAvailable)
+            }
     }
 }

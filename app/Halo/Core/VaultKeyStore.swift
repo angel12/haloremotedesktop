@@ -64,62 +64,57 @@ struct KeychainVault: VaultKeyStore {
         return query
     }
 
-    private static let tokenLock = NSLock()
+    private static let writeLock = NSLock()
 
-    private static func alternate(_ account: String) -> String? {
-        account.hasPrefix(VaultKeyAccount.refreshToken("")) ? account + ".next" : nil
+    // Advance around three fixed names. Normally just one exists. If an add
+    // committed before a crash, the successor of the other item is newer,
+    // including across wraparound. No clock or separate commit marker is needed.
+    private static func slots(_ account: String) -> [String] {
+        [account, account + ".next", account + ".third"]
+    }
+
+    static func currentSlot(_ account: String, exists: (String) throws -> Bool) rethrows -> String? {
+        let names = slots(account)
+        let present = try names.map(exists)
+        for i in names.indices where present[i] && !present[(i + 1) % names.count] {
+            return names[i]
+        }
+        return nil
     }
 
     func save(key: Data, account: String) throws {
-        try Self.save(key: key, account: account, update: SecItemUpdate,
-                      add: { SecItemAdd($0, nil) })
+        try Self.save(key: key, account: account, exists: Self.exists,
+                      remove: SecItemDelete, add: { SecItemAdd($0, nil) })
     }
 
-    static func save(key: Data, account: String,
-                     update: (CFDictionary, CFDictionary) -> OSStatus,
-                     remove: (CFDictionary) -> OSStatus = SecItemDelete,
-                     add: (CFDictionary) -> OSStatus) throws {
-        // Preserve the existing access control and value if replacement fails.
-        var query = Self.query(account)
-        if alternate(account) == nil {
-            let result = update(query as CFDictionary, [kSecValueData as String: key] as CFDictionary)
-            if result == errSecSuccess { return }
-            guard result == errSecItemNotFound else { throw KeychainError(status: result) }
-        }
+    static func save(key: Data, account: String, exists: (String) throws -> Bool,
+                     remove: (CFDictionary) -> OSStatus, add: (CFDictionary) -> OSStatus) throws {
         var cfError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             nil, Self.accessibility(for: account), .userPresence, &cfError
         ) else {
             throw cfError?.takeRetainedValue() ?? KeychainError(status: errSecParam)
         }
-        query[kSecValueData as String] = key
-        query[kSecAttrAccessControl as String] = access
-        // Updating a presence-protected item can prompt. Rotate between two
-        // protected slots so the previous token survives a failed insertion.
-        if let other = alternate(account) {
-            try tokenLock.withLock {
-                var old = other
-                var status = add(query as CFDictionary)
-                if status == errSecDuplicateItem {
-                    // The primary wins if a previous rotation was interrupted.
-                    let cleanup = remove(Self.query(other) as CFDictionary)
-                    guard cleanup == errSecSuccess || cleanup == errSecItemNotFound else {
-                        throw KeychainError(status: cleanup)
-                    }
-                    old = account
-                    query[kSecAttrAccount as String] = other
-                    status = add(query as CFDictionary)
-                }
-                guard status == errSecSuccess else { throw KeychainError(status: status) }
-                let removed = remove(Self.query(old) as CFDictionary)
-                guard removed == errSecSuccess || removed == errSecItemNotFound else {
-                    throw KeychainError(status: removed)
+        try writeLock.withLock {
+            let names = slots(account)
+            let current = try currentSlot(account, exists: exists)
+            let index = current.flatMap { names.firstIndex(of: $0) }
+            let next = names[((index ?? -1) + 1) % names.count]
+            func discard(_ name: String) throws {
+                let status = remove(query(name) as CFDictionary)
+                guard status == errSecSuccess || status == errSecItemNotFound else {
+                    throw KeychainError(status: status)
                 }
             }
-            return
+            // Finish an interrupted cleanup before inserting another item.
+            if let index { try discard(names[(index + 2) % names.count]) }
+            var item = query(next)
+            item[kSecValueData as String] = key
+            item[kSecAttrAccessControl as String] = access
+            let status = add(item as CFDictionary)
+            guard status == errSecSuccess else { throw KeychainError(status: status) }
+            if let current { try discard(current) }
         }
-        let status = add(query as CFDictionary)
-        guard status == errSecSuccess else { throw KeychainError(status: status) }
     }
 
     /// One prompt for every item: a single query reads all of Halo's items, and only the
@@ -142,31 +137,33 @@ struct KeychainVault: VaultKeyStore {
             case errSecItemNotFound, errSecUserCanceled, errSecAuthFailed: return [:]
             default: throw KeychainError(status: status)
             }
-            let wanted = Set(accounts + accounts.compactMap(Self.alternate))
+            let wanted = Set(accounts.flatMap(Self.slots))
             var keys: [String: Data] = [:]
             for item in result as? [[String: Any]] ?? [] {
                 guard let account = item[kSecAttrAccount as String] as? String, wanted.contains(account),
                       let data = item[kSecValueData as String] as? Data else { continue }
                 keys[account] = data
             }
+            var selected: [String: Data] = [:]
             for account in accounts {
-                if let other = Self.alternate(account), let token = keys.removeValue(forKey: other), keys[account] == nil {
-                    keys[account] = token
+                if let slot = Self.currentSlot(account, exists: { keys[$0] != nil }) {
+                    selected[account] = keys[slot]
                 }
             }
-            return keys
+            return selected
         }.value
     }
 
     func delete(account: String) {
-        Self.tokenLock.withLock {
-            if let other = Self.alternate(account) { SecItemDelete(Self.query(other) as CFDictionary) }
-            SecItemDelete(Self.query(account) as CFDictionary)
+        Self.writeLock.withLock {
+            for slot in Self.slots(account) { SecItemDelete(Self.query(slot) as CFDictionary) }
         }
     }
 
     func contains(account: String) -> Bool {
-        Self.exists(account) || Self.alternate(account).map(Self.exists) == true
+        Self.writeLock.withLock {
+            Self.slots(account).contains { (try? Self.exists($0)) == true }
+        }
     }
 
     /// Refresh tokens are rotated by sync while the device may be locked (Halo in the
@@ -181,7 +178,7 @@ struct KeychainVault: VaultKeyStore {
     /// Whether an item exists, never prompting. Asking for attributes alone can still show
     /// Face ID / Touch ID for a `.userPresence` item (one extra prompt per unlock), so the
     /// query runs on a context that refuses interaction: an item that would need it exists.
-    private static func exists(_ account: String) -> Bool {
+    private static func exists(_ account: String) throws -> Bool {
         let context = LAContext()
         context.interactionNotAllowed = true
         var query = query(account)
@@ -190,7 +187,11 @@ struct KeychainVault: VaultKeyStore {
         query[kSecUseAuthenticationContext as String] = context
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        return status == errSecSuccess || status == errSecInteractionNotAllowed
+        switch status {
+        case errSecSuccess, errSecInteractionNotAllowed: return true
+        case errSecItemNotFound: return false
+        default: throw KeychainError(status: status)
+        }
     }
 }
 

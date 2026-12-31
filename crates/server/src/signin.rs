@@ -59,6 +59,21 @@ pub fn throttle_addr(ip: IpAddr) -> String {
     }
 }
 
+/// Recheck in the transaction that issues a device or admin session. A reset,
+/// disable, or password change may have committed since verification.
+pub(crate) fn current_user(
+    conn: &Connection,
+    verified: &UserSecrets,
+) -> Result<Option<store::User>, StoreError> {
+    Ok(store::user_secrets(conn, verified.user.id)?
+        .filter(|current| {
+            !current.user.disabled
+                && current.totp_secret == verified.totp_secret
+                && current.password_hash == verified.password_hash
+        })
+        .map(|current| current.user))
+}
+
 pub fn ip_key(ip: IpAddr) -> String {
     format!("ip:{}", throttle_addr(ip))
 }

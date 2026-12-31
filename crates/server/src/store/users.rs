@@ -828,7 +828,14 @@ mod tests {
             (Some(vec![7; 20]), Some(55))
         );
         let pending = crate::store::create_enrolment(&conn, dana.id, &[5; 20], 10).unwrap();
+        let verified = user_secrets(&conn, dana.id).unwrap().unwrap();
+        assert!(crate::signin::current_user(&conn, &verified)
+            .unwrap()
+            .is_some());
         assert!(clear_totp(&conn, dana.id).unwrap());
+        assert!(crate::signin::current_user(&conn, &verified)
+            .unwrap()
+            .is_none());
         assert!(crate::store::find_enrolment(&conn, &pending.hash, 11)
             .unwrap()
             .is_none());

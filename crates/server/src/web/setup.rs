@@ -44,12 +44,18 @@ fn too_many(retry_after: u64) -> Response {
 
 /// Signs the admin in (`admin.signin.ok` in the session's transaction) and
 /// goes to the admin home.
-async fn signed_in(state: &AppState, user: &store::User, ip: std::net::IpAddr) -> Response {
+async fn signed_in(
+    state: &AppState,
+    verified: store::UserSecrets,
+    ip: std::net::IpAddr,
+) -> Response {
+    let user = &verified.user;
     let actor = AuditActor::admin(user.id, user.username.clone(), Some(ip));
     let event = AuditEvent::new(actor, audit::admin::ADMIN_SIGNIN_OK)
         .target_user(user.id, user.username.clone());
-    match session::start_session(state, user.id, Some(event)).await {
-        Ok(cookie) => see_other("/admin", Some(cookie)),
+    match session::start_session(state, verified, event).await {
+        Ok(None) => see_other("/admin/signin", None),
+        Ok(Some(cookie)) => see_other("/admin", Some(cookie)),
         Err(err) => server_error(&err),
     }
 }
@@ -145,7 +151,7 @@ pub async fn signin(
             if let Err(err) = session::end_presented_session(&state, &headers).await {
                 return server_error(&err);
             }
-            signed_in(&state, &secrets.user, ip).await
+            signed_in(&state, *secrets, ip).await
         }
         Ok(SignInCheck::Ok(secrets)) => {
             if let Err(err) = not_admin(&state, &secrets.user, ip).await {
@@ -233,7 +239,7 @@ pub async fn signin_enrol(
             if let Err(err) = session::end_presented_session(&state, &headers).await {
                 return server_error(&err);
             }
-            signed_in(&state, &secrets.user, ip).await
+            signed_in(&state, *secrets, ip).await
         }
         Ok(Some(SignInCheck::Ok(secrets))) => {
             if let Err(err) = not_admin(&state, &secrets.user, ip).await {

@@ -149,20 +149,12 @@ async fn start_device(
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
-            // A reset can commit after verification but before device issuance.
-            let user = store::user_secrets(&tx, verified.user.id)?
-                .filter(|current| {
-                    !current.user.disabled
-                        && current.totp_secret == verified.totp_secret
-                        && current.password_hash == verified.password_hash
-                })
-                .ok_or_else(|| {
-                    Failure::new(
-                        ErrorCode::InvalidCredentials,
-                        "credentials changed; sign in again",
-                    )
-                })?
-                .user;
+            let user = signin::current_user(&tx, &verified)?.ok_or_else(|| {
+                Failure::new(
+                    ErrorCode::InvalidCredentials,
+                    "credentials changed; sign in again",
+                )
+            })?;
             let settings = store::get_settings(&tx)?;
             let refresh = new_token();
             let device = store::create_device(
