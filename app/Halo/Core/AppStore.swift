@@ -726,6 +726,24 @@ final class AppStore {
         serverSignIn = ServerSignInRequest(link: link)
     }
 
+    // The account ID is only known after sign-in. Serialize interactive account
+    // changes through Keychain cleanup, including across suspension points.
+    @ObservationIgnored private var changingAccount = false
+    @ObservationIgnored private var accountWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func beginAccountChange() async {
+        if changingAccount {
+            await withCheckedContinuation { accountWaiters.append($0) }
+        } else {
+            changingAccount = true
+        }
+    }
+
+    private func endAccountChange() {
+        if accountWaiters.isEmpty { changingAccount = false }
+        else { accountWaiters.removeFirst().resume() }
+    }
+
     /// Signs in to a server: the device is registered under this Mac's or iPhone's name,
     /// the refresh token goes into the Keychain, and the account starts syncing. Signing
     /// in again to the same server and user reuses its account (and resumes its vaults).
@@ -733,6 +751,9 @@ final class AppStore {
     func signInToServer(url: String, username: String, password: String, totp: String) async throws
         -> ServerSignInStep<ServerSignedInAccount> {
         guard let registry else { throw Self.noRegistry }
+        await beginAccountChange()
+        defer { endAccountChange() }
+        try Task.checkCancellation()
         let request = ServerSignIn(url: url, username: username, password: password, totp: totp,
                                    deviceName: DeviceIdentity.name, platform: DeviceIdentity.platform)
         let outcome = try await Task.detached { try registry.signInToServer(request: request) }.value
@@ -747,6 +768,9 @@ final class AppStore {
     /// from `.totpEnrolment`). A wrong code throws `.signInFailed` and spends nothing.
     func enrolTotpOnServer(url: String, token: String, totp: String) async throws -> ServerSignedInAccount {
         guard let registry else { throw Self.noRegistry }
+        await beginAccountChange()
+        defer { endAccountChange() }
+        try Task.checkCancellation()
         let request = ServerTotpEnrolment(url: url, token: token, totp: totp,
                                           deviceName: DeviceIdentity.name, platform: DeviceIdentity.platform)
         let signedIn = try await Task.detached { try registry.enrolTotpOnServer(request: request) }.value
@@ -945,6 +969,8 @@ final class AppStore {
     /// server also revoked the device (false: offline or refused).
     @discardableResult
     func signOutOfServer(_ server: ServerStore) async -> Bool {
+        await beginAccountChange()
+        defer { endAccountChange() }
         let account = server.account
         // First, so a rotation racing the sign-out can't put the token back.
         server.beginSignOut()
@@ -980,6 +1006,9 @@ final class AppStore {
     /// (`.inUse`) while any of its vaults is on this device.
     func removeServerAccount(_ server: ServerStore) async throws {
         guard let registry else { throw Self.noRegistry }
+        await beginAccountChange()
+        defer { endAccountChange() }
+        try Task.checkCancellation()
         let accountId = server.id
         try await Task.detached { try registry.removeServerAccount(accountId: accountId) }.value
         server.stopSavingTokens()

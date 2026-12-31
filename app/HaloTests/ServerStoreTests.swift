@@ -29,14 +29,20 @@ final class ServerStoreTests: XCTestCase {
     }
 
     /// After a sign-out a late rotation must not put back the deleted item.
-    func testASignedOutBridgeRefusesTokensUntilSignedInAgain() {
+    func testASignedOutBridgeRefusesTokensUntilSignedInAgain() throws {
         let keys = EphemeralKeyStore()
-        let bridge = ServerBridge(keyStore: keys, onStatus: {}, onVaultStatus: { _ in }, onVaultGone: { _ in })
+        let defaults = try Self.freshDefaults()
+        let marker = ServerBridge.signOutKey("u1")
+        defaults.set(true, forKey: marker)
+        let bridge = ServerBridge(keyStore: keys, defaults: defaults, onStatus: {},
+                                  onVaultStatus: { _ in }, onVaultGone: { _ in })
         bridge.setSaving(false)
         XCTAssertFalse(bridge.saveRefreshToken(accountId: "u1", token: "late"))
         XCTAssertTrue(keys.items.isEmpty)
+        XCTAssertTrue(defaults.bool(forKey: marker))
         bridge.setSaving(true)
         XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", token: "new"))
+        XCTAssertFalse(defaults.bool(forKey: marker))
     }
 
     /// Refresh tokens rotate while the device may be locked; keys stay WhenUnlocked.

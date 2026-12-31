@@ -10,7 +10,10 @@ import UIKit
 /// (its blocking methods fail inside a callback).
 final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     private let keyStore: VaultKeyStore
-    /// Guards `saving`.
+    private let defaults: UserDefaults
+    static func signOutKey(_ id: String) -> String { "HaloServerSignedOut.\(id)" }
+
+    /// Serializes token writes with sign-out.
     private let lock = NSLock()
     private var saving = true
     private var progressSequence: UInt64 = 0
@@ -35,7 +38,7 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     private let onRecoveryProgress: @Sendable (UInt32, UInt32, UInt64) -> Void
     private let onRegrantRefused: @Sendable (String, String) -> Void
 
-    init(keyStore: VaultKeyStore, onStatus: @escaping @Sendable () -> Void,
+    init(keyStore: VaultKeyStore, defaults: UserDefaults = .standard, onStatus: @escaping @Sendable () -> Void,
          onVaultStatus: @escaping @Sendable (String) -> Void, onVaultGone: @escaping @Sendable (String) -> Void,
          onMembers: @escaping @Sendable (String) -> Void = { _ in },
          onRotation: @escaping @Sendable (String, UInt32, UInt32) -> Void = { _, _, _ in },
@@ -55,6 +58,7 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
          onRecoveryProgress: @escaping @Sendable (UInt32, UInt32, UInt64) -> Void = { _, _, _ in },
          onRegrantRefused: @escaping @Sendable (String, String) -> Void = { _, _ in }) {
         self.keyStore = keyStore
+        self.defaults = defaults
         self.onStatus = onStatus
         self.onVaultStatus = onVaultStatus
         self.onVaultGone = onVaultGone
@@ -81,12 +85,16 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     /// Refused once the account signed out or was removed, so a late rotation can't put
     /// back the item the sign-out deleted.
     func saveRefreshToken(accountId: String, token: String) -> Bool {
-        guard lock.withLock({ saving }) else { return false }
-        do {
-            try keyStore.save(key: Data(token.utf8), account: VaultKeyAccount.refreshToken(accountId))
-            return true
-        } catch {
-            return false
+        lock.withLock {
+            guard saving else { return false }
+            do {
+                try keyStore.save(key: Data(token.utf8), account: VaultKeyAccount.refreshToken(accountId))
+                // A rotation can recover from a failed initial token write.
+                defaults.removeObject(forKey: Self.signOutKey(accountId))
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
@@ -245,9 +253,9 @@ final class ServerStore: Identifiable {
         id = info.accountId
         self.info = info
         status = account.status()
-        needsSignIn = passphrases.defaults.bool(forKey: Self.signOutKey(id))
+        needsSignIn = passphrases.defaults.bool(forKey: ServerBridge.signOutKey(id))
         let bridge = ServerBridge(
-            keyStore: keyStore,
+            keyStore: keyStore, defaults: passphrases.defaults,
             onStatus: { [weak self] in Task { @MainActor in self?.refresh() } },
             onVaultStatus: { [weak self] entry in Task { @MainActor in self?.refreshVault(entry) } },
             onVaultGone: { [weak self] entry in Task { @MainActor in self?.onVaultGone?(entry) } },
@@ -291,6 +299,7 @@ final class ServerStore: Identifiable {
                 Task { @MainActor in self?.onRegrantRefused?(vaultId, message) }
             }
         )
+        bridge.setSaving(!needsSignIn)
         self.bridge = bridge
         account.setListener(listener: bridge)
     }
@@ -427,17 +436,15 @@ final class ServerStore: Identifiable {
         refresh()
     }
 
-    private static func signOutKey(_ id: String) -> String { "HaloServerSignedOut.\(id)" }
-
     /// Prevent a retained Keychain item from undoing an offline sign-out on relaunch.
     func beginSignOut() {
-        passphrases.defaults.set(true, forKey: Self.signOutKey(id))
         stopSavingTokens()
+        passphrases.defaults.set(true, forKey: ServerBridge.signOutKey(id))
         needsSignIn = true
     }
 
     func signedIn(tokenSaved: Bool) {
-        passphrases.defaults.set(!tokenSaved, forKey: Self.signOutKey(id))
+        passphrases.defaults.set(!tokenSaved, forKey: ServerBridge.signOutKey(id))
         bridge?.setSaving(true)
         resumed = true
         needsSignIn = false
