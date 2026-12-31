@@ -245,6 +245,7 @@ final class ServerStore: Identifiable {
         id = info.accountId
         self.info = info
         status = account.status()
+        needsSignIn = passphrases.defaults.bool(forKey: Self.signOutKey(id))
         let bridge = ServerBridge(
             keyStore: keyStore,
             onStatus: { [weak self] in Task { @MainActor in self?.refresh() } },
@@ -426,8 +427,17 @@ final class ServerStore: Identifiable {
         refresh()
     }
 
-    /// After a sign-in: the new refresh token is already in the Keychain.
-    func signedIn() {
+    private static func signOutKey(_ id: String) -> String { "HaloServerSignedOut.\(id)" }
+
+    /// Prevent a retained Keychain item from undoing an offline sign-out on relaunch.
+    func beginSignOut() {
+        passphrases.defaults.set(true, forKey: Self.signOutKey(id))
+        stopSavingTokens()
+        needsSignIn = true
+    }
+
+    func signedIn(tokenSaved: Bool) {
+        passphrases.defaults.set(!tokenSaved, forKey: Self.signOutKey(id))
         bridge?.setSaving(true)
         resumed = true
         needsSignIn = false
@@ -455,12 +465,6 @@ final class ServerStore: Identifiable {
         refresh()
     }
 
-    /// Marks the account signed out locally (after `signOut()`).
-    func markSignedOut() {
-        stopSavingTokens()
-        needsSignIn = true
-        refresh()
-    }
 }
 
 extension VaultEntry {

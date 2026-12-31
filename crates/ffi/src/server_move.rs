@@ -352,7 +352,7 @@ impl ServerAccount {
 }
 
 /// The steps of `finish_move_to_server`, in order. Each leaves a state the
-/// next launch can repair ([`repair_moves`]).
+/// next launch can repair ([`repair_move`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FinishStep {
     /// Remember that an iCloud copy exists (for Delete iCloud Copy).

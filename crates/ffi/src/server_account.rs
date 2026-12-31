@@ -2445,7 +2445,10 @@ impl VaultRegistry {
             }
         }
         let account = self.checked_account(&accounts, &record)?;
-        let prepared = account.shared.prepare_sync(true)?;
+        // Only a live session needs protection against a failed replacement.
+        let prepared = account
+            .shared
+            .prepare_sync(account.status() != ServerStatus::SignedOut)?;
         match all.iter_mut().find(|a| a.account_id == record.account_id) {
             Some(existing) => *existing = record.clone(),
             None => all.push(record.clone()),
@@ -2897,17 +2900,13 @@ mod tests {
     fn unreadable_vault_preserves_old_session_on_sign_in() {
         let h = Harness::new();
         let mac = Device::new("Mac");
-        let account = h.sign_in(&mac).account;
-        let before = account.info();
-        let old = account.shared.session().unwrap();
-        let path = mac.dir.path().join(ACCOUNTS_FILE);
-        let saved = fs::read(&path).unwrap();
+        // Obstruct the database before a sync callback can open it.
         let entry = mac
             .registry
             .add_server_entry(
                 Uuid::new_v4(),
-                &account.shared.url.to_string(),
-                &before.account_id,
+                &h.server.url(),
+                &h.user.id.to_string(),
                 "Broken",
             )
             .unwrap();
@@ -2919,6 +2918,12 @@ mod tests {
                 .join("halo.sqlite"),
         )
         .unwrap();
+        // Fresh sign-in succeeds. Replacing that live session must fail safely.
+        let account = h.sign_in(&mac).account;
+        let before = account.info();
+        let old = account.shared.session().unwrap();
+        let path = mac.dir.path().join(ACCOUNTS_FILE);
+        let saved = fs::read(&path).unwrap();
         assert!(mac
             .registry
             .clone()

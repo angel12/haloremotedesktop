@@ -242,6 +242,16 @@ final class ServerStoreTests: XCTestCase {
         let signedOut = try XCTUnwrap(third.servers.first)
         XCTAssertTrue(signedOut.needsSignIn)
         XCTAssertEqual(signedOut.status(ofVault: vault.id), .signedOut)
+
+        // Simulate termination before remote revocation and Keychain cleanup.
+        resumed.beginSignOut()
+        XCTAssertNotNil(keys.items[resumed.refreshTokenAccount])
+        let offline = AppStore(root: root, keyStore: keys, defaults: defaults)
+        await offline.start()
+        let retained = try XCTUnwrap(offline.servers.first)
+        XCTAssertTrue(retained.needsSignIn)
+        XCTAssertFalse(retained.resumed)
+        XCTAssertFalse(offline.serverItems(resuming: []).contains(retained.privateKeyAccount))
     }
 }
 

@@ -755,9 +755,12 @@ final class AppStore {
 
     private func completeSignIn(_ signedIn: ServerSignedIn) async -> ServerSignedInAccount {
         let accountId = signedIn.account.info().accountId
+        let tokenSaved: Bool
         do {
             try keyStore.save(key: Data(signedIn.refreshToken.utf8), account: VaultKeyAccount.refreshToken(accountId))
+            tokenSaved = true
         } catch {
+            tokenSaved = false
             message = "Halo couldn't keep the sign-in in the Keychain; you'll sign in again next time."
         }
         let server: ServerStore
@@ -767,7 +770,7 @@ final class AppStore {
             server = makeServer(signedIn.account)
             servers.append(server)
         }
-        server.signedIn()
+        server.signedIn(tokenSaved: tokenSaved)
         await reconcileEntries()
         resumePendingMoves()
         return ServerSignedInAccount(server: server, hasKeyPair: signedIn.hasKeyPair)
@@ -944,11 +947,11 @@ final class AppStore {
     func signOutOfServer(_ server: ServerStore) async -> Bool {
         let account = server.account
         // First, so a rotation racing the sign-out can't put the token back.
-        server.stopSavingTokens()
+        server.beginSignOut()
         let revoked = await Task.detached { account.signOut() }.value
         server.deleteKeychainItems()
         passphrases.forget(server.id)
-        server.markSignedOut()
+        server.refresh()
         for vault in vaults where vault.serverAccountId == server.id {
             vault.refreshPhase()
             if workspace.sheet?.vault == vault.id { workspace.sheet = nil }
@@ -1287,7 +1290,7 @@ final class AppStore {
     /// passphrase is due. Server vaults open only when their key was read in this prompt.
     func serverItems(resuming waiting: [ServerStore]) -> [String] {
         var items = waiting.map(\.refreshTokenAccount)
-        for server in servers where !server.passphraseDue {
+        for server in servers where !server.needsSignIn && !server.passphraseDue {
             items.append(server.privateKeyAccount)
         }
         return items
@@ -1298,7 +1301,7 @@ final class AppStore {
     /// Returns the accounts whose key pair is now unlocked from the Keychain.
     private func resumeServers(_ waiting: [ServerStore], keys: [String: Data]) async -> Set<String> {
         var unlocked: Set<String> = []
-        for server in servers {
+        for server in servers where !server.needsSignIn {
             let key = keys[server.privateKeyAccount]
             if waiting.contains(where: { $0 === server }) {
                 let token = keys[server.refreshTokenAccount].map { String(decoding: $0, as: UTF8.self) }
