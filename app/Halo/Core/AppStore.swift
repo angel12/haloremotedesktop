@@ -399,6 +399,7 @@ final class AppStore {
     func unlockWithBiometrics() async {
         let locked = vaults.filter { $0.phase == .locked }
         let waiting = servers.filter { !$0.resumed && !$0.needsSignIn }
+        let devices = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0.info.deviceId) })
         guard !busy, !locked.isEmpty || !waiting.isEmpty else { return }
         busy = true
         authenticating = true
@@ -420,7 +421,7 @@ final class AppStore {
         var legacy = keys[VaultKeyAccount.legacy]
         var legacyRefusals = Set<String>()
         var notices: [(VaultStore, String)] = []
-        let unlockedServers = await resumeServers(waiting, keys: keys)
+        let unlockedServers = await resumeServers(waiting, devices: devices, keys: keys)
         // A resume may have finished a move Rust repaired: such a vault's store was replaced.
         for vault in locked.compactMap({ self.vault($0.id) }) where vault.phase == .locked {
             if let accountId = vault.serverAccountId {
@@ -1328,9 +1329,14 @@ final class AppStore {
     /// Resumes the accounts in `waiting` with what the prompt read (launch: the
     /// listener is already set), and hands the key pair to accounts already running.
     /// Returns the accounts whose key pair is now unlocked from the Keychain.
-    private func resumeServers(_ waiting: [ServerStore], keys: [String: Data]) async -> Set<String> {
+    private func resumeServers(_ waiting: [ServerStore], devices: [String: String],
+                               keys: [String: Data]) async -> Set<String> {
+        // Keep the biometric prompt outside the queue. Ignore credentials read
+        // for a device that was replaced while the prompt was open.
+        await beginAccountChange()
+        defer { endAccountChange() }
         var unlocked: Set<String> = []
-        for server in servers where !server.needsSignIn {
+        for server in servers where !server.needsSignIn && devices[server.id] == server.info.deviceId {
             let key = keys[server.privateKeyAccount]
             if waiting.contains(where: { $0 === server }) {
                 let token = keys[server.refreshTokenAccount].map { String(decoding: $0, as: UTF8.self) }
@@ -1362,8 +1368,9 @@ final class AppStore {
         // Never reconnected this launch (the prompt was cancelled): read its refresh token
         // first, with a prompt of its own. The key pair needs the session.
         if !server.resumed, !server.needsSignIn {
+            let devices = [server.id: server.info.deviceId]
             let keys = (try? await keyStore.load(accounts: [server.refreshTokenAccount], reason: "Unlock Halo")) ?? [:]
-            _ = await resumeServers([server], keys: keys)
+            _ = await resumeServers([server], devices: devices, keys: keys)
             if !server.resumed, !server.needsSignIn {
                 let text = "Unlock with Face ID / Touch ID first to reconnect to \(server.host)."
                 if phase == .locked { message = text } else { notify(server, text) }

@@ -759,6 +759,8 @@ pub(crate) struct Shared {
     inner: Mutex<Inner>,
     /// Serialize installation with removal, without holding this across revocation.
     membership: Mutex<()>,
+    /// Refresh tasks can outlive their driver. Serialize sink replacement with writes.
+    active_sink: Mutex<Weak<Sink>>,
     listener: Mutex<Option<Arc<dyn ServerAccountListener>>>,
     timing: Timing,
     /// Rotations and rekeys in flight (see [`crate::server_rotation`]).
@@ -793,6 +795,10 @@ impl TokenSink for Sink {
             .clone()
             .ok_or("no listener to store the token")?;
         let account = shared.account_id();
+        let active = lock(&shared.active_sink);
+        if !std::ptr::eq(active.as_ptr(), self) {
+            return Err("the session was replaced".into());
+        }
         if listener.save_refresh_token(account, token.to_owned()) {
             Ok(())
         } else {
@@ -936,6 +942,14 @@ impl SyncObserver for Observer {
 }
 
 impl Shared {
+    fn new_sink(self: &Arc<Self>) -> Arc<Sink> {
+        let sink = Arc::new(Sink {
+            shared: Arc::downgrade(self),
+        });
+        *lock(&self.active_sink) = Arc::downgrade(&sink);
+        sink
+    }
+
     /// The listener, cloned so no lock is held while calling it.
     fn listener(&self) -> Option<Arc<dyn ServerAccountListener>> {
         lock(&self.listener).clone()
@@ -1137,6 +1151,7 @@ impl Shared {
     }
 
     fn stop(&self) {
+        *lock(&self.active_sink) = Weak::new();
         let driver = {
             let mut inner = lock(&self.inner);
             inner.session = None;
@@ -1243,6 +1258,7 @@ impl ServerAccount {
                 api: ApiClient::new(url.clone()),
                 url,
                 membership: Mutex::new(()),
+                active_sink: Mutex::new(Weak::new()),
                 inner: Mutex::new(Inner {
                     record,
                     session: None,
@@ -1616,9 +1632,7 @@ impl ServerAccount {
             let session = Arc::new(Session::resume(
                 self.shared.api.clone(),
                 refresh_token.to_string(),
-                Arc::new(Sink {
-                    shared: Arc::downgrade(&self.shared),
-                }),
+                self.shared.new_sink(),
             ));
             self.shared.start(session)?;
         }
@@ -2485,13 +2499,6 @@ impl VaultRegistry {
                 // A rejected sign-in already registered a device.
                 let _ = block_on(api.sign_out(&resp.access));
             })?;
-        let session = Arc::new(Session::signed_in(
-            api,
-            &resp,
-            Arc::new(Sink {
-                shared: Arc::downgrade(&account.shared),
-            }),
-        ));
         // The new session replaces the old one; the keys stay if unlocked. A
         // device still signed in is revoked on the server first (best effort),
         // so signing in again leaves no live device behind. Its sync stops
@@ -2507,6 +2514,7 @@ impl VaultRegistry {
         if let Some(old) = old {
             account.shared.revoke_session(&old);
         }
+        let session = Arc::new(Session::signed_in(api, &resp, account.shared.new_sink()));
         account.shared.install_sync(session, prepared);
         Ok(ServerSignedIn {
             account,
@@ -2721,8 +2729,14 @@ mod tests {
         eventually("synced", || a.status() == ServerStatus::Synced);
         let first = Uuid::parse_str(&a.info().device_id).unwrap();
 
+        // A detached refresh may still hold the old sink after driver shutdown.
+        let old_sink = lock(&a.shared.active_sink).upgrade().unwrap();
         let again = h.sign_in(&mac);
         assert!(Arc::ptr_eq(&again.account, &a));
+        assert!(old_sink.save_refresh_token("late").is_err());
+        assert!(!lock(&mac.listener.tokens)
+            .iter()
+            .any(|token| token == "late"));
         let second = Uuid::parse_str(&a.info().device_id).unwrap();
         assert_ne!(first, second);
         let revoked =
