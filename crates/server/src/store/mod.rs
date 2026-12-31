@@ -28,7 +28,7 @@ pub use admin_sessions::{
 pub use devices::{
     access_token_owner, create_access_token, create_device, device_by_refresh,
     device_by_retired_refresh, get_device, list_devices, purge_expired_access_tokens, purge_stale,
-    rename_device, replace_current_refresh, revoke_device, revoke_devices_except,
+    purge_throttle, rename_device, replace_current_refresh, revoke_device, revoke_devices_except,
     revoke_other_devices, revoke_user_devices, rotate_refresh, set_passphrase_at,
     take_refresh_grace, Device, TokenOwner, REFRESH_GRACE_SECS,
 };

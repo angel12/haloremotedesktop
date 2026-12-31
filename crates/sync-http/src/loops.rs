@@ -285,19 +285,17 @@ pub async fn push(
     Ok(report)
 }
 
-/// Sets the saved cursor back to 0 (keeping the store epoch), so the next
-/// [`pull`] reads every record again: after a key rotation the server
-/// re-wrote them all under new keys.
 fn validate_results<'a>(
     ids: impl ExactSizeIterator<Item = &'a str>,
     results: &[PushResult],
 ) -> Result<(), ClientError> {
     if ids.len() != results.len()
         || !ids.zip(results).all(|(expected, result)| match result {
-            PushResult::Ok { id, .. }
-            | PushResult::Forbidden { id }
-            | PushResult::StaleKey { id, .. } => id == expected,
-            PushResult::Conflict { id, server } => id == expected && server.id == expected,
+            PushResult::Ok { id, seq } => id == expected && *seq != 0,
+            PushResult::Forbidden { id } | PushResult::StaleKey { id, .. } => id == expected,
+            PushResult::Conflict { id, server } => {
+                id == expected && server.id == expected && server.seq != 0
+            }
         })
     {
         return Err(ClientError::Protocol(
@@ -318,6 +316,10 @@ fn validate_entire_push_response() {
     assert!(check(&[ok.clone(), PushResult::Forbidden { id: "b".into() }]).is_ok());
     for bad in [
         ok.clone(),
+        PushResult::Ok {
+            id: "b".into(),
+            seq: 0,
+        },
         PushResult::Forbidden { id: "x".into() },
         PushResult::StaleKey {
             id: "x".into(),
@@ -340,6 +342,9 @@ fn validate_entire_push_response() {
     }
 }
 
+/// Sets the saved cursor back to 0 (keeping the store epoch), so the next
+/// [`pull`] reads every record again: after a key rotation the server
+/// re-wrote them all under new keys.
 pub(crate) fn reset_cursor(engine: &dyn Engine) -> Result<(), EngineError> {
     let mut state = ServerState::decode(engine.load_state()?.as_deref());
     state.cursor = 0;

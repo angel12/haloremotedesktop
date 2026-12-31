@@ -5,8 +5,8 @@ import UIKit
 #endif
 
 /// Receives a server account's callbacks on Halo's sync thread (server spec §5.1 step 4).
-/// A rotated refresh token is written inline: a Keychain delete + add, which never
-/// prompts. Everything else hops to the main actor; nothing here calls the account
+/// A rotated refresh token is written inline to a fresh Keychain slot without
+/// reading the protected value. Everything else hops to the main actor; nothing here calls the account
 /// (its blocking methods fail inside a callback).
 final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     private let keyStore: VaultKeyStore

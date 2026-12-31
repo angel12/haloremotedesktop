@@ -489,7 +489,6 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
     })
 }
 
-/// CredSSP only needs the network for Kerberos, which v1 doesn't do.
 fn check_upgrade_buffer(bytes: &[u8]) -> Result<(), RdpError> {
     if bytes.is_empty() {
         Ok(())
@@ -500,6 +499,7 @@ fn check_upgrade_buffer(bytes: &[u8]) -> Result<(), RdpError> {
     }
 }
 
+/// CredSSP only needs the network for Kerberos, which v1 doesn't do.
 struct NoNetwork;
 
 impl NetworkClient for NoNetwork {

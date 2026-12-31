@@ -64,6 +64,12 @@ struct KeychainVault: VaultKeyStore {
         return query
     }
 
+    private static let tokenLock = NSLock()
+
+    private static func alternate(_ account: String) -> String? {
+        account.hasPrefix(VaultKeyAccount.refreshToken("")) ? account + ".next" : nil
+    }
+
     func save(key: Data, account: String) throws {
         try Self.save(key: key, account: account, update: SecItemUpdate,
                       add: { SecItemAdd($0, nil) })
@@ -71,12 +77,15 @@ struct KeychainVault: VaultKeyStore {
 
     static func save(key: Data, account: String,
                      update: (CFDictionary, CFDictionary) -> OSStatus,
+                     remove: (CFDictionary) -> OSStatus = SecItemDelete,
                      add: (CFDictionary) -> OSStatus) throws {
         // Preserve the existing access control and value if replacement fails.
         var query = Self.query(account)
-        let result = update(query as CFDictionary, [kSecValueData as String: key] as CFDictionary)
-        if result == errSecSuccess { return }
-        guard result == errSecItemNotFound else { throw KeychainError(status: result) }
+        if alternate(account) == nil {
+            let result = update(query as CFDictionary, [kSecValueData as String: key] as CFDictionary)
+            if result == errSecSuccess { return }
+            guard result == errSecItemNotFound else { throw KeychainError(status: result) }
+        }
         var cfError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             nil, Self.accessibility(for: account), .userPresence, &cfError
@@ -85,6 +94,30 @@ struct KeychainVault: VaultKeyStore {
         }
         query[kSecValueData as String] = key
         query[kSecAttrAccessControl as String] = access
+        // Updating a presence-protected item can prompt. Rotate between two
+        // protected slots so the previous token survives a failed insertion.
+        if let other = alternate(account) {
+            try tokenLock.withLock {
+                var old = other
+                var status = add(query as CFDictionary)
+                if status == errSecDuplicateItem {
+                    // The primary wins if a previous rotation was interrupted.
+                    let cleanup = remove(Self.query(other) as CFDictionary)
+                    guard cleanup == errSecSuccess || cleanup == errSecItemNotFound else {
+                        throw KeychainError(status: cleanup)
+                    }
+                    old = account
+                    query[kSecAttrAccount as String] = other
+                    status = add(query as CFDictionary)
+                }
+                guard status == errSecSuccess else { throw KeychainError(status: status) }
+                let removed = remove(Self.query(old) as CFDictionary)
+                guard removed == errSecSuccess || removed == errSecItemNotFound else {
+                    throw KeychainError(status: removed)
+                }
+            }
+            return
+        }
         let status = add(query as CFDictionary)
         guard status == errSecSuccess else { throw KeychainError(status: status) }
     }
@@ -94,7 +127,7 @@ struct KeychainVault: VaultKeyStore {
     /// never prompts (`exists` itself never prompts).
     func load(accounts: [String], reason: String) async throws -> [String: Data] {
         try await Task.detached {
-            guard accounts.contains(where: Self.exists) else { return [:] }
+            guard accounts.contains(where: self.contains) else { return [:] }
             let context = LAContext()
             context.localizedReason = reason
             var query = Self.query(nil)
@@ -109,22 +142,32 @@ struct KeychainVault: VaultKeyStore {
             case errSecItemNotFound, errSecUserCanceled, errSecAuthFailed: return [:]
             default: throw KeychainError(status: status)
             }
-            let wanted = Set(accounts)
+            let wanted = Set(accounts + accounts.compactMap(Self.alternate))
             var keys: [String: Data] = [:]
             for item in result as? [[String: Any]] ?? [] {
                 guard let account = item[kSecAttrAccount as String] as? String, wanted.contains(account),
                       let data = item[kSecValueData as String] as? Data else { continue }
                 keys[account] = data
             }
+            for account in accounts {
+                if let other = Self.alternate(account), let token = keys.removeValue(forKey: other), keys[account] == nil {
+                    keys[account] = token
+                }
+            }
             return keys
         }.value
     }
 
     func delete(account: String) {
-        SecItemDelete(Self.query(account) as CFDictionary)
+        Self.tokenLock.withLock {
+            if let other = Self.alternate(account) { SecItemDelete(Self.query(other) as CFDictionary) }
+            SecItemDelete(Self.query(account) as CFDictionary)
+        }
     }
 
-    func contains(account: String) -> Bool { Self.exists(account) }
+    func contains(account: String) -> Bool {
+        Self.exists(account) || Self.alternate(account).map(Self.exists) == true
+    }
 
     /// Refresh tokens are rotated by sync while the device may be locked (Halo in the
     /// background), so they are writable after the first unlock; reading still needs

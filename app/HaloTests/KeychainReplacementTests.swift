@@ -14,6 +14,21 @@ final class KeychainReplacementTests: XCTestCase {
         }
     }
 
+    func testBackgroundRotationPreservesTokenOnInsertionFailure() {
+        let name = VaultKeyAccount.refreshToken("test")
+        XCTAssertThrowsError(try KeychainVault.save(key: Data([2]), account: name, update: { _, _ in
+            XCTFail("A background rotation must not update a protected item")
+            return errSecInteractionNotAllowed
+        }, remove: { query in
+            XCTAssertNotEqual((query as NSDictionary)[kSecAttrAccount] as? String, name)
+            return errSecItemNotFound
+        }, add: { query in
+            (query as NSDictionary)[kSecAttrAccount] as? String == name ? errSecDuplicateItem : errSecNotAvailable
+        })) { error in
+            XCTAssertEqual((error as? KeychainError)?.status, errSecNotAvailable)
+        }
+    }
+
     func testExistingKeyIsUpdatedInPlace() throws {
         let key = Data([2])
         try KeychainVault.save(key: key, account: "test", update: { query, changes in

@@ -494,6 +494,14 @@ pub async fn prune_audit(state: &AppState) -> Result<u64, StoreError> {
 /// Failures are logged, not returned.
 pub async fn nightly_run(state: &AppState) {
     let keep = state.config().backup_keep as usize;
+    let now = state.now();
+    if let Err(e) = state
+        .db()
+        .run(move |conn| crate::store::purge_throttle(conn, now))
+        .await
+    {
+        tracing::error!("removing expired throttle entries failed: {e}");
+    }
     match crate::web::session::sweep_expired_sessions(state).await {
         Ok(0) => {}
         Ok(n) => tracing::info!(sessions = n, "expired admin sessions removed"),

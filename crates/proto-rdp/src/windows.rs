@@ -179,16 +179,17 @@ impl WindowTracker {
         // Each visible window retains an RGBA image. Budget 256 MiB across
         // the desktop, preferring the frontmost windows.
         let mut pixels = 64 * 1024 * 1024;
-        windows.reverse();
-        windows.retain(|w| {
-            let area = w.width * w.height;
-            if area > pixels {
-                return false;
+        let mut keep = std::collections::BTreeSet::new();
+        for minimized in [false, true] {
+            for w in windows.iter().rev().filter(|w| w.minimized() == minimized) {
+                let area = w.width * w.height;
+                if area <= pixels {
+                    pixels -= area;
+                    keep.insert(w.id);
+                }
             }
-            pixels -= area;
-            true
-        });
-        windows.reverse();
+        }
+        windows.retain(|w| keep.contains(&w.id));
         WindowSnapshot {
             active: self.active.filter(|a| windows.iter().any(|w| w.id == *a)),
             windows,
@@ -243,8 +244,11 @@ mod tests {
             shown(1, 0, 0, 8192, 4096),
             shown(2, 0, 0, 8192, 4096),
             shown(3, 0, 0, 8192, 4096),
+            state(3, false, |s| s.show_state = Some(ShowState::Minimized)),
         ]);
-        assert_eq!(t.snapshot().windows.len(), 2);
+        let windows = t.snapshot().windows;
+        assert_eq!(windows.len(), 2);
+        assert!(windows.iter().all(|w| !w.minimized()));
     }
 
     #[test]

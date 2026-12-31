@@ -27,6 +27,8 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub enum Merged {
     /// The local copy already matched; nothing changed here.
     Unchanged,
+    /// Keep the incoming version in the inbox until a compatible build can merge it.
+    Deferred,
     /// The local copy changed and now equals the server's.
     Changed,
     /// The merge differs from the server's copy: stored, and queued to push.
@@ -91,7 +93,7 @@ impl Repository {
             .as_ref()
             .is_some_and(|row| !row.deleted && row.schema > SCHEMA_VERSION)
         {
-            return Ok(Merged::Unchanged);
+            return Ok(Merged::Deferred);
         }
         let theirs = match self.payload(&remote_row) {
             Ok(p) => p,
@@ -208,6 +210,7 @@ impl Repository {
         }
         self.store_mut()
             .meta_set(PENDING_REPORT, &serde_json::to_vec(&intent)?)?;
+        let mut deferred = BTreeSet::new();
         let merged = (|| -> Result<(), RepoError> {
             for entry in &entries {
                 if entry.rtype == RTYPE_DELETED_MARKER {
@@ -242,6 +245,9 @@ impl Repository {
                         report.changed.push(entry.id);
                         report.queued.push(entry.id);
                         report.types.insert(entry.rtype.clone());
+                    }
+                    Merged::Deferred => {
+                        deferred.insert(entry.id);
                     }
                     Merged::Quarantined => report.quarantined += 1,
                 }
@@ -282,7 +288,7 @@ impl Repository {
         self.store_mut()
             .meta_set(PENDING_REPORT, &serde_json::to_vec(&report)?)?;
         for entry in entries {
-            if entry.rtype != RTYPE_VAULT_HEADER {
+            if entry.rtype != RTYPE_VAULT_HEADER && !deferred.contains(&entry.id) {
                 self.store_mut().inbox_remove(entry.id)?;
             }
         }
@@ -1289,9 +1295,22 @@ mod tests {
                 r.store_mut().drop_outbox(f.id, entry.generation).unwrap();
             }
             let queue = r.store().outbox(10).unwrap();
-            assert_eq!(r.merge_remote(&remote, 3).unwrap(), Merged::Unchanged);
+            r.store_mut().inbox_put(&remote).unwrap();
+            r.drain_inbox(3).unwrap();
+            assert_eq!(r.store().inbox().unwrap(), vec![remote.clone()]);
             assert_eq!(r.store().get(f.id).unwrap(), Some(future));
             assert_eq!(r.store().outbox(10).unwrap(), queue);
+            // Simulate the row becoming readable after upgrade.
+            let mut readable = r.store().get(f.id).unwrap().unwrap();
+            readable.schema = remote.schema;
+            readable.envelope = remote.envelope.clone();
+            r.store_mut().put_remote(&readable).unwrap();
+            r.drain_inbox(4).unwrap();
+            assert!(r.store().inbox().unwrap().is_empty());
+            assert_eq!(
+                r.store().get(f.id).unwrap().unwrap().version,
+                Some(remote.version)
+            );
         }
     }
 

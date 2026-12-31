@@ -749,7 +749,7 @@ struct Inner {
 
 struct PreparedSync {
     runtime: &'static Runtime,
-    vaults: Vec<(String, Uuid, Arc<HaloCore>)>,
+    registry: Arc<VaultRegistry>,
 }
 
 pub(crate) struct Shared {
@@ -757,6 +757,8 @@ pub(crate) struct Shared {
     url: ServerUrl,
     api: ApiClient,
     inner: Mutex<Inner>,
+    /// Serialize installation with removal, without holding this across revocation.
+    membership: Mutex<()>,
     listener: Mutex<Option<Arc<dyn ServerAccountListener>>>,
     timing: Timing,
     /// Rotations and rekeys in flight (see [`crate::server_rotation`]).
@@ -1015,16 +1017,10 @@ impl Shared {
         if !sync.is_server_mode()? {
             return Ok(());
         }
-        self.attach_ready(entry_id, vault, core);
-        Ok(())
-    }
-
-    fn attach_ready(self: &Arc<Self>, entry_id: &str, vault: Uuid, core: &Arc<HaloCore>) {
-        let sync = core.clone().sync();
         let mut inner = lock(&self.inner);
         inner.vault_entries.insert(vault, entry_id.to_owned());
         let Some(driver) = inner.sync.as_ref() else {
-            return;
+            return Ok(());
         };
         let weak = Arc::downgrade(self);
         let forbidden = {
@@ -1062,6 +1058,7 @@ impl Shared {
                 }
             }
         })));
+        Ok(())
     }
 
     // Resolve all fallible local work before replacing a saved device or session.
@@ -1069,16 +1066,13 @@ impl Shared {
         let runtime = runtime()?;
         let registry = self.registry()?;
         crate::server_move::repair_moves(&registry, &self.account_id(), &self.sync_label())?;
-        let mut vaults = Vec::new();
         for entry in self.entries() {
-            let core = registry.core(entry.id.clone())?;
-            if let Some(vault) = core.header_vault_id() {
-                if core.clone().sync().is_server_mode()? {
-                    vaults.push((entry.id, vault, core));
-                }
+            let core = registry.core(entry.id)?;
+            if core.header_vault_id().is_some() {
+                core.sync().is_server_mode()?;
             }
         }
-        Ok(PreparedSync { runtime, vaults })
+        Ok(PreparedSync { runtime, registry })
     }
 
     fn start(self: &Arc<Self>, session: Arc<Session>) -> Result<(), HaloError> {
@@ -1104,14 +1098,22 @@ impl Shared {
                 old.stop();
             }
         }
-        for (id, vault, core) in prepared.vaults {
-            self.attach_ready(&id, vault, &core);
+        // Membership may change while the old device is being revoked. A later
+        // registration attaches itself to the installed driver.
+        let _membership = lock(&self.membership);
+        for entry in self.entries() {
+            if let Ok(core) = prepared.registry.core(entry.id.clone()) {
+                // Already validated before committing the device. Never lose
+                // its refresh token if a concurrent vault change now fails.
+                let _ = self.attach_sync(&entry.id, &core);
+            }
         }
     }
 
     /// Stops syncing one vault: its worker and the core's outbox hook. Before
     /// the vault is removed or locked for good.
     fn detach(&self, core: &Arc<HaloCore>) {
+        let _membership = lock(&self.membership);
         core.set_server_hook(None);
         let Some(vault) = core.header_vault_id() else {
             return;
@@ -1229,6 +1231,7 @@ impl ServerAccount {
                 registry: Arc::downgrade(registry),
                 api: ApiClient::new(url.clone()),
                 url,
+                membership: Mutex::new(()),
                 inner: Mutex::new(Inner {
                     record,
                     session: None,
@@ -3168,7 +3171,9 @@ mod tests {
         let core = mac.registry.core(entry.id.clone()).unwrap();
         let vault = core.header_vault_id().unwrap();
         assert_eq!(a.syncing_vaults(), vec![vault]);
+        let prepared = a.shared.prepare_sync().unwrap();
         mac.registry.remove(entry.id.clone(), false).unwrap();
+        a.shared.install_sync(a.shared.session().unwrap(), prepared);
         assert!(a.syncing_vaults().is_empty());
         assert!(core.server_hook.lock().unwrap().is_none());
         assert_eq!(core.state(), VaultState::Locked);

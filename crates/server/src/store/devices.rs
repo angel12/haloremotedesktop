@@ -326,17 +326,20 @@ pub fn purge_expired_access_tokens(conn: &Connection, now: i64) -> Result<usize,
     Ok(conn.execute("DELETE FROM access_tokens WHERE expires_at <= ?1", [now])?)
 }
 
+/// Both sign-in policies forget failures within an hour of locked_until.
+pub fn purge_throttle(conn: &Connection, now: i64) -> Result<usize, StoreError> {
+    Ok(conn.execute(
+        "DELETE FROM throttle WHERE locked_until <= ?1",
+        [now.saturating_sub(3600)],
+    )?)
+}
+
 /// Housekeeping, run with refreshes: expired access tokens, rotated refresh
 /// tokens retired before `history_before` (reuse of anything older is then
 /// just an unknown token), expired invites, and used or expired setup
 /// tokens. Returns the rows removed.
 pub fn purge_stale(conn: &Connection, now: i64, history_before: i64) -> Result<usize, StoreError> {
     let mut removed = purge_expired_access_tokens(conn, now)?;
-    // Both sign-in policies forget failures within an hour of locked_until.
-    removed += conn.execute(
-        "DELETE FROM throttle WHERE locked_until <= ?1",
-        [now.saturating_sub(3600)],
-    )?;
     removed += conn.execute(
         "DELETE FROM refresh_history WHERE retired_at < ?1",
         [history_before],
@@ -437,7 +440,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(purge_stale(&conn, 4100, 0).unwrap(), 1);
+        assert_eq!(purge_throttle(&conn, 4100).unwrap(), 1);
         assert_eq!(
             crate::store::get_throttle(&conn, "old").unwrap().failures,
             0
