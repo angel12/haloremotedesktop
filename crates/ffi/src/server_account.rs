@@ -1062,21 +1062,32 @@ impl Shared {
     }
 
     // Resolve all fallible local work before replacing a saved device or session.
-    fn prepare_sync(&self) -> Result<PreparedSync, HaloError> {
+    fn prepare_sync(&self, replacing_device: bool) -> Result<PreparedSync, HaloError> {
         let runtime = runtime()?;
         let registry = self.registry()?;
-        crate::server_move::repair_moves(&registry, &self.account_id(), &self.sync_label())?;
-        for entry in self.entries() {
-            let core = registry.core(entry.id)?;
-            if core.header_vault_id().is_some() {
-                core.sync().is_server_mode()?;
+        let account_id = self.account_id();
+        let label = self.sync_label();
+        for entry in registry.vaults() {
+            let repair = crate::server_move::repair_move(&registry, &entry, &account_id, &label);
+            // Resume has no device to revoke. An unavailable vault must not
+            // prevent the other registered vaults attaching to the driver.
+            if replacing_device {
+                repair?;
+            }
+        }
+        if replacing_device {
+            for entry in self.entries() {
+                let core = registry.core(entry.id)?;
+                if core.header_vault_id().is_some() {
+                    core.sync().is_server_mode()?;
+                }
             }
         }
         Ok(PreparedSync { runtime, registry })
     }
 
     fn start(self: &Arc<Self>, session: Arc<Session>) -> Result<(), HaloError> {
-        self.install_sync(session, self.prepare_sync()?);
+        self.install_sync(session, self.prepare_sync(false)?);
         Ok(())
     }
 
@@ -2434,7 +2445,7 @@ impl VaultRegistry {
             }
         }
         let account = self.checked_account(&accounts, &record)?;
-        let prepared = account.shared.prepare_sync()?;
+        let prepared = account.shared.prepare_sync(true)?;
         match all.iter_mut().find(|a| a.account_id == record.account_id) {
             Some(existing) => *existing = record.clone(),
             None => all.push(record.clone()),
@@ -3095,6 +3106,23 @@ mod tests {
         mac.relaunch();
 
         let account = mac.registry.clone().server_account(account_id).unwrap();
+        let broken = mac
+            .registry
+            .add_server_entry(
+                Uuid::new_v4(),
+                &account.shared.url.to_string(),
+                &account.account_id(),
+                "Unavailable",
+            )
+            .unwrap();
+        fs::create_dir(
+            mac.dir
+                .path()
+                .join("vaults")
+                .join(broken.id)
+                .join("halo.sqlite"),
+        )
+        .unwrap();
         assert_eq!(account.status(), ServerStatus::SignedOut);
         account.set_listener(Some(mac.listener.clone()));
         account
@@ -3171,7 +3199,7 @@ mod tests {
         let core = mac.registry.core(entry.id.clone()).unwrap();
         let vault = core.header_vault_id().unwrap();
         assert_eq!(a.syncing_vaults(), vec![vault]);
-        let prepared = a.shared.prepare_sync().unwrap();
+        let prepared = a.shared.prepare_sync(true).unwrap();
         mac.registry.remove(entry.id.clone(), false).unwrap();
         a.shared.install_sync(a.shared.session().unwrap(), prepared);
         assert!(a.syncing_vaults().is_empty());

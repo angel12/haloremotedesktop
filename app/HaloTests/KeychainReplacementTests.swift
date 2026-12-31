@@ -14,7 +14,7 @@ final class KeychainReplacementTests: XCTestCase {
                 let old = try XCTUnwrap(current())
                 let key = Data([UInt8(value)])
                 // Simulate a crash after insertion by failing the old item's deletion.
-                XCTAssertThrowsError(try KeychainVault.save(key: key, account: account,
+                try KeychainVault.save(key: key, account: account,
                     exists: { items[$0] != nil }, remove: { query in
                         let name = (query as NSDictionary)[kSecAttrAccount] as! String
                         if name == old { return errSecNotAvailable }
@@ -27,11 +27,24 @@ final class KeychainReplacementTests: XCTestCase {
                         XCTAssertNotNil(item[kSecAttrAccessControl])
                         items[name] = item[kSecValueData] as? Data
                         return errSecSuccess
-                    }))
+                    })
                 XCTAssertEqual(items.count, 2)
                 XCTAssertEqual(items[try XCTUnwrap(current())], key)
             }
         }
+    }
+
+    func testFailedDeletionAfterWraparoundCannotExposeStaleItem() {
+        let name = VaultKeyAccount.refreshToken("test")
+        var items: Set = [name, name + ".third"]
+        XCTAssertThrowsError(try KeychainVault.delete(account: name,
+            exists: { items.contains($0) }, remove: { query in
+                let slot = (query as NSDictionary)[kSecAttrAccount] as! String
+                if slot == name + ".third" { return errSecNotAvailable }
+                items.remove(slot)
+                return errSecSuccess
+            }))
+        XCTAssertEqual(KeychainVault.currentSlot(name, exists: items.contains), name)
     }
 
     func testFailedInsertionKeepsCurrentItem() {

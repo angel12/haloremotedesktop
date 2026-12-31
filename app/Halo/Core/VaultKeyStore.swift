@@ -100,20 +100,15 @@ struct KeychainVault: VaultKeyStore {
             let current = try currentSlot(account, exists: exists)
             let index = current.flatMap { names.firstIndex(of: $0) }
             let next = names[((index ?? -1) + 1) % names.count]
-            func discard(_ name: String) throws {
-                let status = remove(query(name) as CFDictionary)
-                guard status == errSecSuccess || status == errSecItemNotFound else {
-                    throw KeychainError(status: status)
-                }
-            }
             // Finish an interrupted cleanup before inserting another item.
-            if let index { try discard(names[(index + 2) % names.count]) }
+            if let index { try discard(names[(index + 2) % names.count], remove: remove) }
             var item = query(next)
             item[kSecValueData as String] = key
             item[kSecAttrAccessControl as String] = access
             let status = add(item as CFDictionary)
             guard status == errSecSuccess else { throw KeychainError(status: status) }
-            if let current { try discard(current) }
+            // Insertion commits the new value. A later save retries cleanup.
+            if let current { try? discard(current, remove: remove) }
         }
     }
 
@@ -154,9 +149,28 @@ struct KeychainVault: VaultKeyStore {
         }.value
     }
 
+    private static func discard(_ name: String, remove: (CFDictionary) -> OSStatus) throws {
+        let status = remove(query(name) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError(status: status)
+        }
+    }
+
     func delete(account: String) {
-        Self.writeLock.withLock {
-            for slot in Self.slots(account) { SecItemDelete(Self.query(slot) as CFDictionary) }
+        do {
+            try Self.delete(account: account, exists: Self.exists, remove: SecItemDelete)
+        } catch {
+            vaultLog.error("Keychain deletion failed")
+        }
+    }
+
+    static func delete(account: String, exists: (String) throws -> Bool,
+                       remove: (CFDictionary) -> OSStatus) throws {
+        try writeLock.withLock {
+            // A partial deletion must never make an obsolete key current again.
+            let current = try currentSlot(account, exists: exists)
+            for name in slots(account) where name != current { try discard(name, remove: remove) }
+            if let current { try discard(current, remove: remove) }
         }
     }
 

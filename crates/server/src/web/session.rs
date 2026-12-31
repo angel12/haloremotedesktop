@@ -116,6 +116,7 @@ fn is_token(text: &str) -> bool {
 /// transaction.
 pub async fn start_session(
     state: &AppState,
+    headers: &HeaderMap,
     verified: store::UserSecrets,
     audit: AuditEvent,
 ) -> Result<Option<HeaderValue>, StoreError> {
@@ -128,12 +129,18 @@ pub async fn start_session(
         idle_at: now + SESSION_IDLE_SECS,
     };
     let hash = token.hash;
+    let name = cookie_name(state.secure_cookies(), ADMIN_COOKIE);
+    let previous = cookie(headers, &name).map(hash_token);
     let issued = state
         .db()
         .run(move |conn| -> Result<bool, StoreError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if !crate::signin::current_user(&tx, &verified)?.is_some_and(|u| u.is_admin) {
                 return Ok(false);
+            }
+            // Replace the browser's previous session only if issuance commits.
+            if let Some(previous) = previous {
+                store::delete_admin_session(&tx, &previous)?;
             }
             store::create_admin_session(&tx, &hash, &session)?;
             store::audit::append(&tx, &audit, now)?;
@@ -151,23 +158,6 @@ pub async fn start_session(
         &token.token,
         Some(SESSION_MAX_SECS),
     )))
-}
-
-/// Deletes the admin session the request's cookie names, if any (at sign-in,
-/// so signing in again never leaves the old session alive).
-pub async fn end_presented_session(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<(), StoreError> {
-    let name = cookie_name(state.secure_cookies(), ADMIN_COOKIE);
-    if let Some(token) = cookie(headers, &name) {
-        let hash = hash_token(token);
-        state
-            .db()
-            .run(move |conn| store::delete_admin_session(conn, &hash))
-            .await?;
-    }
-    Ok(())
 }
 
 /// Deletes expired admin sessions (run nightly). Returns how many.

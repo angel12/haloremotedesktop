@@ -424,38 +424,37 @@ impl ServerAccount {
 /// - A `Server` entry of this account whose engine isn't in server mode is
 ///   switched to it.
 /// - A leftover progress record on a `Server` entry is removed.
-pub(crate) fn repair_moves(
+pub(crate) fn repair_move(
     registry: &crate::VaultRegistry,
+    entry: &VaultEntry,
     account_id: &str,
     label: &str,
 ) -> Result<(), HaloError> {
-    for entry in registry.vaults() {
-        let Ok(core) = registry.core(entry.id.clone()) else {
-            continue;
-        };
-        if core.header_vault_id().is_none() {
-            continue;
-        }
-        let progress = core.move_progress().ok().flatten();
-        let server_mode = core.clone().sync().is_server_mode()?;
-        match &entry.kind {
-            VaultKind::Icloud => {
-                if let Some(p) = progress.filter(|p| p.account_id == account_id && server_mode) {
-                    registry.switch_to_server(&entry.id, &p.url, &p.account_id)?;
-                    core.set_meta(META_ICLOUD_COPY, Some(b"1"))?;
-                    core.set_meta(META_SERVER_MOVE, None)?;
-                }
+    let Ok(core) = registry.core(entry.id.clone()) else {
+        return Ok(());
+    };
+    if core.header_vault_id().is_none() {
+        return Ok(());
+    }
+    let progress = core.move_progress().ok().flatten();
+    let server_mode = core.clone().sync().is_server_mode()?;
+    match &entry.kind {
+        VaultKind::Icloud => {
+            if let Some(p) = progress.filter(|p| p.account_id == account_id && server_mode) {
+                registry.switch_to_server(&entry.id, &p.url, &p.account_id)?;
+                core.set_meta(META_ICLOUD_COPY, Some(b"1"))?;
+                core.set_meta(META_SERVER_MOVE, None)?;
             }
-            VaultKind::Server { account_id: a, .. } if a == account_id => {
-                if !server_mode {
-                    core.clone().sync().enable_server(label)?;
-                }
-                if progress.is_some() {
-                    core.set_meta(META_SERVER_MOVE, None)?;
-                }
-            }
-            _ => {}
         }
+        VaultKind::Server { account_id: a, .. } if a == account_id => {
+            if !server_mode {
+                core.clone().sync().enable_server(label)?;
+            }
+            if progress.is_some() {
+                core.set_meta(META_SERVER_MOVE, None)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
