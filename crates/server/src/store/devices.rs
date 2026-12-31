@@ -332,6 +332,11 @@ pub fn purge_expired_access_tokens(conn: &Connection, now: i64) -> Result<usize,
 /// tokens. Returns the rows removed.
 pub fn purge_stale(conn: &Connection, now: i64, history_before: i64) -> Result<usize, StoreError> {
     let mut removed = purge_expired_access_tokens(conn, now)?;
+    // Both sign-in policies forget failures within an hour of locked_until.
+    removed += conn.execute(
+        "DELETE FROM throttle WHERE locked_until <= ?1",
+        [now.saturating_sub(3600)],
+    )?;
     removed += conn.execute(
         "DELETE FROM refresh_history WHERE retired_at < ?1",
         [history_before],
@@ -416,6 +421,30 @@ mod tests {
         assert!(!replace_current_refresh(&conn, device.id, &hash_token("r6"), None, 201).unwrap());
         let revoked = device_by_refresh(&conn, &r5).unwrap().unwrap();
         assert_eq!(revoked.revoked_at, Some(201));
+    }
+
+    #[test]
+    fn throttle_cleanup_keeps_recent_failures_and_active_locks() {
+        let conn = test_conn();
+        for (key, until) in [("old", 1), ("recent", 4000), ("locked", 5000)] {
+            crate::store::put_throttle(
+                &conn,
+                key,
+                halo_server_auth::ThrottleState {
+                    failures: 1,
+                    locked_until: until,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(purge_stale(&conn, 4100, 0).unwrap(), 1);
+        assert_eq!(
+            crate::store::get_throttle(&conn, "old").unwrap().failures,
+            0
+        );
+        for key in ["recent", "locked"] {
+            assert_eq!(crate::store::get_throttle(&conn, key).unwrap().failures, 1);
+        }
     }
 
     #[test]

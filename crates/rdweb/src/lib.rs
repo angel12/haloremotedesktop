@@ -174,13 +174,14 @@ pub async fn load(
     // Optional downloads may reconnect with a different certificate.
     let certificate = http.certificate.take();
     let mut resources = Vec::with_capacity(feed.resources.len());
+    let mut remaining = 64 * 1024 * 1024;
     for resource in feed.resources {
         let rdp_file = match &resource.rdp_url {
-            Some(url) => download(&mut http, &feed_path, url).await,
+            Some(url) => download(&mut http, &feed_path, url, &mut remaining).await?,
             None => None,
         };
         let icon = match &resource.icon_url {
-            Some(url) => download(&mut http, &feed_path, url).await,
+            Some(url) => download(&mut http, &feed_path, url, &mut remaining).await?,
             None => None,
         };
         resources.push(WorkspaceResource {
@@ -197,10 +198,30 @@ pub async fn load(
 }
 
 /// A file from the server, or `None` if it didn't come.
-async fn download(http: &mut Http, base: &str, url: &str) -> Option<Vec<u8>> {
-    let path = http.resolve(base, url).ok()?;
-    let reply = http.get(&path, None, false).await.ok()?;
-    (reply.status == 200).then(|| reply.body.to_vec())
+async fn download(
+    http: &mut Http,
+    base: &str,
+    url: &str,
+    remaining: &mut usize,
+) -> Result<Option<Vec<u8>>, FeedError> {
+    let Ok(path) = http.resolve(base, url) else {
+        return Ok(None);
+    };
+    let Ok(reply) = http.get(&path, None, false).await else {
+        return Ok(None);
+    };
+    if reply.status != 200 {
+        return Ok(None);
+    }
+    charge_download(remaining, reply.body.len())?;
+    Ok(Some(reply.body.to_vec()))
+}
+
+fn charge_download(remaining: &mut usize, size: usize) -> Result<(), FeedError> {
+    *remaining = remaining
+        .checked_sub(size)
+        .ok_or_else(|| FeedError::Protocol("workspace downloads exceed 64 MiB".into()))?;
+    Ok(())
 }
 
 async fn fetch_feed(
@@ -323,6 +344,15 @@ async fn sign_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_and_files_share_a_download_budget() {
+        let mut left = 12;
+        charge_download(&mut left, 8).unwrap();
+        assert!(charge_download(&mut left, 5).is_err());
+        charge_download(&mut left, 4).unwrap();
+        assert!(charge_download(&mut left, 1).is_err());
+    }
 
     #[test]
     fn addresses() {

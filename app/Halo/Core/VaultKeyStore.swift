@@ -65,17 +65,27 @@ struct KeychainVault: VaultKeyStore {
     }
 
     func save(key: Data, account: String) throws {
-        delete(account: account)
+        try Self.save(key: key, account: account, update: SecItemUpdate,
+                      add: { SecItemAdd($0, nil) })
+    }
+
+    static func save(key: Data, account: String,
+                     update: (CFDictionary, CFDictionary) -> OSStatus,
+                     add: (CFDictionary) -> OSStatus) throws {
+        // Preserve the existing access control and value if replacement fails.
+        var query = Self.query(account)
+        let result = update(query as CFDictionary, [kSecValueData as String: key] as CFDictionary)
+        if result == errSecSuccess { return }
+        guard result == errSecItemNotFound else { throw KeychainError(status: result) }
         var cfError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             nil, Self.accessibility(for: account), .userPresence, &cfError
         ) else {
             throw cfError?.takeRetainedValue() ?? KeychainError(status: errSecParam)
         }
-        var query = Self.query(account)
         query[kSecValueData as String] = key
         query[kSecAttrAccessControl as String] = access
-        let status = SecItemAdd(query as CFDictionary, nil)
+        let status = add(query as CFDictionary)
         guard status == errSecSuccess else { throw KeychainError(status: status) }
     }
 

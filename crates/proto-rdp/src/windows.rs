@@ -43,6 +43,11 @@ impl RemoteWindow {
             Some(ShowState::Show | ShowState::Maximized | ShowState::Minimized)
         ) && self.width > 0
             && self.height > 0
+            && self.width <= 16384
+            && self.height <= 16384
+            && self.width * self.height <= 32 * 1024 * 1024
+            && self.x.unsigned_abs() <= 65536
+            && self.y.unsigned_abs() <= 65536
     }
 
     pub fn minimized(&self) -> bool {
@@ -117,6 +122,9 @@ impl WindowTracker {
                         }
                     }
                     _ => {
+                        if self.windows.len() >= 256 && !self.windows.contains_key(&w.window_id) {
+                            continue;
+                        }
                         let entry =
                             self.windows
                                 .entry(w.window_id)
@@ -168,9 +176,22 @@ impl WindowTracker {
             .take_while(|w| rank(w.id) == usize::MAX)
             .count();
         windows.rotate_left(unranked);
+        // Each visible window retains an RGBA image. Budget 256 MiB across
+        // the desktop, preferring the frontmost windows.
+        let mut pixels = 64 * 1024 * 1024;
+        windows.reverse();
+        windows.retain(|w| {
+            let area = w.width * w.height;
+            if area > pixels {
+                return false;
+            }
+            pixels -= area;
+            true
+        });
+        windows.reverse();
         WindowSnapshot {
+            active: self.active.filter(|a| windows.iter().any(|w| w.id == *a)),
             windows,
-            active: self.active.filter(|a| self.windows.contains_key(a)),
         }
     }
 }
@@ -213,6 +234,34 @@ mod tests {
         let mut d = MonitoredDesktop::default();
         f(&mut d);
         WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(d))
+    }
+
+    #[test]
+    fn large_windows_share_a_pixel_budget() {
+        let mut t = WindowTracker::default();
+        t.apply(&[
+            shown(1, 0, 0, 8192, 4096),
+            shown(2, 0, 0, 8192, 4096),
+            shown(3, 0, 0, 8192, 4096),
+        ]);
+        assert_eq!(t.snapshot().windows.len(), 2);
+    }
+
+    #[test]
+    fn unreasonable_geometry_is_never_published() {
+        let mut t = WindowTracker::default();
+        t.apply(&[
+            shown(1, 0, 0, 1, u32::MAX),
+            shown(2, 0, i32::MAX, 40, 40),
+            shown(3, 0, 0, 16384, 16384),
+            shown(4, -40, 0, 3840, 2160),
+        ]);
+        assert_eq!(t.snapshot().windows.len(), 1);
+        assert_eq!(t.snapshot().windows[0].id, 4);
+        for i in 5..300 {
+            t.apply(&[shown(i, 0, 0, 1, 1)]);
+        }
+        assert_eq!(t.windows.len(), 256);
     }
 
     #[test]

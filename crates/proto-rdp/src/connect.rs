@@ -469,6 +469,7 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
     .map_err(|_| RdpError::Timeout)?
     .map_err(from_connector)?;
     let (tcp, leftover) = framed.into_inner();
+    check_upgrade_buffer(&leftover)?;
     // RDP's TLS carries CredSSP, which needs no ALPN.
     let (tls, presented) = timeout_at(deadline, halo_tls::connect(tcp, &params.host, &[]))
         .await
@@ -476,7 +477,7 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
     let certificate = CertInfo::parse(presented.leaf.as_ref(), &params.host)?;
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     Ok(Handshake {
-        framed: TokioFramed::new_with_leftover(tls, leftover),
+        framed: TokioFramed::new(tls),
         connector,
         upgraded,
         certificate,
@@ -489,6 +490,16 @@ pub async fn connect(params: &ConnectParams) -> Result<Handshake, RdpError> {
 }
 
 /// CredSSP only needs the network for Kerberos, which v1 doesn't do.
+fn check_upgrade_buffer(bytes: &[u8]) -> Result<(), RdpError> {
+    if bytes.is_empty() {
+        Ok(())
+    } else {
+        Err(RdpError::Protocol(
+            "unexpected plaintext at TLS upgrade".into(),
+        ))
+    }
+}
+
 struct NoNetwork;
 
 impl NetworkClient for NoNetwork {
@@ -660,6 +671,15 @@ pub(crate) fn from_connector(e: ConnectorError) -> RdpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_upgrade_requires_an_empty_read_buffer() {
+        assert!(check_upgrade_buffer(&[]).is_ok());
+        assert!(matches!(
+            check_upgrade_buffer(&[1]),
+            Err(RdpError::Protocol(_))
+        ));
+    }
 
     #[test]
     fn sound_brings_an_empty_device_redirection_channel() {

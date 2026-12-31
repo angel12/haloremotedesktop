@@ -747,6 +747,11 @@ struct Inner {
     lock_generation: u64,
 }
 
+struct PreparedSync {
+    runtime: &'static Runtime,
+    vaults: Vec<(String, Uuid, Arc<HaloCore>)>,
+}
+
 pub(crate) struct Shared {
     registry: Weak<VaultRegistry>,
     url: ServerUrl,
@@ -1010,10 +1015,16 @@ impl Shared {
         if !sync.is_server_mode()? {
             return Ok(());
         }
+        self.attach_ready(entry_id, vault, core);
+        Ok(())
+    }
+
+    fn attach_ready(self: &Arc<Self>, entry_id: &str, vault: Uuid, core: &Arc<HaloCore>) {
+        let sync = core.clone().sync();
         let mut inner = lock(&self.inner);
         inner.vault_entries.insert(vault, entry_id.to_owned());
         let Some(driver) = inner.sync.as_ref() else {
-            return Ok(());
+            return;
         };
         let weak = Arc::downgrade(self);
         let forbidden = {
@@ -1051,15 +1062,40 @@ impl Shared {
                 }
             }
         })));
+    }
+
+    // Resolve all fallible local work before replacing a saved device or session.
+    fn prepare_sync(&self) -> Result<PreparedSync, HaloError> {
+        let runtime = runtime()?;
+        let registry = self.registry()?;
+        crate::server_move::repair_moves(&registry, &self.account_id(), &self.sync_label())?;
+        let mut vaults = Vec::new();
+        for entry in self.entries() {
+            let core = registry.core(entry.id.clone())?;
+            if let Some(vault) = core.header_vault_id() {
+                if core.clone().sync().is_server_mode()? {
+                    vaults.push((entry.id, vault, core));
+                }
+            }
+        }
+        Ok(PreparedSync { runtime, vaults })
+    }
+
+    fn start(self: &Arc<Self>, session: Arc<Session>) -> Result<(), HaloError> {
+        self.install_sync(session, self.prepare_sync()?);
         Ok(())
     }
 
-    /// (Re)starts the driver with `session` and every server vault of this account.
-    fn start(self: &Arc<Self>, session: Arc<Session>) -> Result<(), HaloError> {
+    fn install_sync(self: &Arc<Self>, session: Arc<Session>, prepared: PreparedSync) {
         let observer = Arc::new(Observer {
             shared: Arc::downgrade(self),
         });
-        let driver = ServerSync::start(runtime()?.handle(), session.clone(), observer, self.timing);
+        let driver = ServerSync::start(
+            prepared.runtime.handle(),
+            session.clone(),
+            observer,
+            self.timing,
+        );
         {
             let mut inner = lock(&self.inner);
             inner.session = Some(session);
@@ -1068,13 +1104,9 @@ impl Shared {
                 old.stop();
             }
         }
-        let registry = self.registry()?;
-        crate::server_move::repair_moves(&registry, &self.account_id(), &self.sync_label())?;
-        for entry in self.entries() {
-            let core = registry.core(entry.id.clone())?;
-            self.attach_sync(&entry.id, &core)?;
+        for (id, vault, core) in prepared.vaults {
+            self.attach_ready(&id, vault, &core);
         }
-        Ok(())
     }
 
     /// Stops syncing one vault: its worker and the core's outbox hook. Before
@@ -2382,7 +2414,7 @@ impl VaultRegistry {
     fn save_sign_in(
         self: &Arc<Self>,
         record: AccountRecord,
-    ) -> Result<Arc<ServerAccount>, HaloError> {
+    ) -> Result<(Arc<ServerAccount>, PreparedSync), HaloError> {
         let mut accounts = self.accounts()?;
         let mut all = read_accounts(self.root())?;
         for other in &all {
@@ -2399,6 +2431,7 @@ impl VaultRegistry {
             }
         }
         let account = self.checked_account(&accounts, &record)?;
+        let prepared = account.shared.prepare_sync()?;
         match all.iter_mut().find(|a| a.account_id == record.account_id) {
             Some(existing) => *existing = record.clone(),
             None => all.push(record.clone()),
@@ -2408,7 +2441,7 @@ impl VaultRegistry {
             .map
             .insert(record.account_id.clone(), account.clone());
         lock(&account.shared.inner).record = record;
-        Ok(account)
+        Ok((account, prepared))
     }
 
     /// Everything after the server accepted a sign-in: the account record,
@@ -2428,7 +2461,7 @@ impl VaultRegistry {
             device_id: resp.device_id,
             source: resp.source.into(),
         };
-        let (_change, account) = self
+        let (_change, (account, prepared)) = self
             .begin_account_change(&record.account_id)
             .and_then(|change| self.save_sign_in(record).map(|account| (change, account)))
             .inspect_err(|_| {
@@ -2457,7 +2490,7 @@ impl VaultRegistry {
         if let Some(old) = old {
             account.shared.revoke_session(&old);
         }
-        account.shared.start(session)?;
+        account.shared.install_sync(session, prepared);
         Ok(ServerSignedIn {
             account,
             refresh_token: resp.refresh.clone(),
@@ -2844,6 +2877,42 @@ mod tests {
             .server_account(before.account_id)
             .unwrap();
         assert!(Arc::ptr_eq(&listed, &account));
+    }
+
+    #[test]
+    fn unreadable_vault_preserves_old_session_on_sign_in() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        let account = h.sign_in(&mac).account;
+        let before = account.info();
+        let old = account.shared.session().unwrap();
+        let path = mac.dir.path().join(ACCOUNTS_FILE);
+        let saved = fs::read(&path).unwrap();
+        let entry = mac
+            .registry
+            .add_server_entry(
+                Uuid::new_v4(),
+                &account.shared.url.to_string(),
+                &before.account_id,
+                "Broken",
+            )
+            .unwrap();
+        fs::create_dir(
+            mac.dir
+                .path()
+                .join("vaults")
+                .join(entry.id)
+                .join("halo.sqlite"),
+        )
+        .unwrap();
+        assert!(mac
+            .registry
+            .clone()
+            .sign_in_to_server(h.sign_in_form("Mac"))
+            .is_err());
+        assert_eq!(account.info(), before);
+        assert_eq!(fs::read(path).unwrap(), saved);
+        assert!(Arc::ptr_eq(&old, &account.shared.session().unwrap()));
     }
 
     #[test]

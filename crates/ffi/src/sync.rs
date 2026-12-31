@@ -1023,6 +1023,10 @@ impl SyncEngine {
                             continue;
                         }
                         if let Some(row) = store.get(id).map_err(st)? {
+                            // Leave future edits queued for a build that can resolve conflicts.
+                            if row.schema > halo_core_model::SCHEMA_VERSION {
+                                continue;
+                            }
                             ids.push(PendingChange {
                                 id: id.to_string(),
                                 delete: row.deleted,
@@ -1615,7 +1619,11 @@ fn outgoing_row(
     let uuid = parse_id(&id)?;
     let entry = store.outbox_entry(uuid).map_err(st)?;
     let record = match (entry, store.get(uuid).map_err(st)?) {
-        (Some(e), Some(row)) if !e.flagged && !store.in_inbox(uuid).map_err(st)? => {
+        (Some(e), Some(row))
+            if row.schema <= halo_core_model::SCHEMA_VERSION
+                && !e.flagged
+                && !store.in_inbox(uuid).map_err(st)? =>
+        {
             Some(OutgoingRecord {
                 id,
                 record_type: row.rtype,
@@ -1687,6 +1695,42 @@ mod tests {
         local_header(&core.lock_inner().unwrap().phase)
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn future_edits_remain_queued_but_are_not_sent() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = core.clone().sync();
+        let id = Uuid::new_v4();
+        {
+            let mut inner = core.lock_inner().unwrap();
+            let store = store_of(&mut inner.phase).unwrap();
+            set_phase(store, SyncPhase::Active).unwrap();
+            store
+                .put_local(
+                    &halo_core_store::RecordRow {
+                        id,
+                        rtype: halo_core_store::RTYPE_NODE.into(),
+                        schema: halo_core_model::SCHEMA_VERSION + 1,
+                        envelope: vec![8],
+                        deleted: false,
+                        version: None,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        assert!(!sync
+            .pending_changes(50)
+            .unwrap()
+            .iter()
+            .any(|item| item.id == id.to_string()));
+        assert!(sync.outgoing(id.to_string()).unwrap().is_none());
+        assert!(store_of(&mut core.lock_inner().unwrap().phase)
+            .unwrap()
+            .outbox_entry(id)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

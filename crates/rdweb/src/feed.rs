@@ -129,13 +129,18 @@ pub fn parse(xml: &str) -> Result<Feed, FeedError> {
         .first()
         .map(|p| attr(*p, "Name"))
         .unwrap_or_default();
-    let resources = publishers
+    const MAX_RESOURCES: usize = 1024;
+    let resources: Vec<_> = publishers
         .iter()
         .flat_map(|p| children(*p, "Resources"))
         .flat_map(|r| children(r, "Resource"))
+        .take(MAX_RESOURCES + 1)
         .map(resource)
-        .filter(|r| !r.id.is_empty())
         .collect();
+    if resources.len() > MAX_RESOURCES {
+        return Err(FeedError::Protocol("too many workspace resources".into()));
+    }
+    let resources = resources.into_iter().filter(|r| !r.id.is_empty()).collect();
     Ok(Feed {
         publisher,
         resources,
@@ -181,6 +186,12 @@ mod tests {
     </Resources>
   </Publisher>
 </ResourceCollection>"#;
+
+    #[test]
+    fn oversized_feed_is_rejected() {
+        let xml=format!("<ResourceCollection><Publisher><Resources>{}</Resources></Publisher></ResourceCollection>","<Resource ID='x'/>".repeat(1025));
+        assert!(matches!(parse(&xml), Err(FeedError::Protocol(_))));
+    }
 
     #[test]
     fn reads_resources() {

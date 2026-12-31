@@ -63,12 +63,22 @@ pub fn ip_key(ip: IpAddr) -> String {
     format!("ip:{}", throttle_addr(ip))
 }
 
+// Bound raw input before copying or normalizing it, including directory aliases.
+const MAX_SIGNIN_NAME_BYTES: usize = 256;
+
+fn throttle_name(username: &str) -> String {
+    if username.len() > MAX_SIGNIN_NAME_BYTES {
+        return String::new();
+    }
+    username.trim().to_lowercase()
+}
+
 pub fn user_key(username: &str) -> String {
-    format!("user:{}", username.trim().to_lowercase())
+    format!("user:{}", throttle_name(username))
 }
 
 pub fn totp_key(username: &str) -> String {
-    format!("totp:{}", username.trim().to_lowercase())
+    format!("totp:{}", throttle_name(username))
 }
 
 pub fn invite_ip_key(ip: IpAddr) -> String {
@@ -584,6 +594,9 @@ pub async fn check_sign_in(
     require_totp_override: bool,
 ) -> Result<SignInCheck, StoreError> {
     let state = state.clone();
+    if username.len() > MAX_SIGNIN_NAME_BYTES {
+        return Ok(SignInCheck::WrongCredentials);
+    }
     let (username, password, totp) = (username.to_string(), password.to_string(), totp.to_string());
     let task = tokio::spawn(async move {
         let now = state.now();
@@ -880,6 +893,14 @@ mod tests {
             0,
             "nothing left in flight"
         );
+    }
+
+    #[test]
+    fn oversized_names_never_enter_throttle_keys() {
+        let long = "é".repeat(129);
+        assert_eq!(user_key(&long), "user:");
+        assert_eq!(totp_key(&long), "totp:");
+        assert_eq!(user_key(" ADA "), "user:ada");
     }
 
     #[test]

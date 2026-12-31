@@ -236,6 +236,12 @@ pub async fn push(
             })
             .await
             .map_err(SyncError::from_vault_call)?;
+        // The wire contract requires one result per record in request order.
+        // Validate the entire reply before acknowledging or discarding any edit.
+        validate_results(
+            request.records.iter().map(|r| r.id.as_str()),
+            &reply.results,
+        )?;
         for result in reply.results {
             match result {
                 PushResult::Ok { id, seq } => {
@@ -282,6 +288,58 @@ pub async fn push(
 /// Sets the saved cursor back to 0 (keeping the store epoch), so the next
 /// [`pull`] reads every record again: after a key rotation the server
 /// re-wrote them all under new keys.
+fn validate_results<'a>(
+    ids: impl ExactSizeIterator<Item = &'a str>,
+    results: &[PushResult],
+) -> Result<(), ClientError> {
+    if ids.len() != results.len()
+        || !ids.zip(results).all(|(expected, result)| match result {
+            PushResult::Ok { id, .. }
+            | PushResult::Forbidden { id }
+            | PushResult::StaleKey { id, .. } => id == expected,
+            PushResult::Conflict { id, server } => id == expected && server.id == expected,
+        })
+    {
+        return Err(ClientError::Protocol(
+            "push results do not match submitted records".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn validate_entire_push_response() {
+    let ok = PushResult::Ok {
+        id: "a".into(),
+        seq: 1,
+    };
+    let check = |results: &[PushResult]| validate_results(["a", "b"].into_iter(), results);
+    assert!(check(std::slice::from_ref(&ok)).is_err());
+    assert!(check(&[ok.clone(), PushResult::Forbidden { id: "b".into() }]).is_ok());
+    for bad in [
+        ok.clone(),
+        PushResult::Forbidden { id: "x".into() },
+        PushResult::StaleKey {
+            id: "x".into(),
+            key_id: 3,
+        },
+        PushResult::Conflict {
+            id: "b".into(),
+            server: RecordOut {
+                id: "x".into(),
+                rtype: String::new(),
+                schema: 1,
+                seq: 1,
+                envelope: vec![].into(),
+                deleted: true,
+                key_id: 1,
+            },
+        },
+    ] {
+        assert!(check(&[ok.clone(), bad]).is_err());
+    }
+}
+
 pub(crate) fn reset_cursor(engine: &dyn Engine) -> Result<(), EngineError> {
     let mut state = ServerState::decode(engine.load_state()?.as_deref());
     state.cursor = 0;

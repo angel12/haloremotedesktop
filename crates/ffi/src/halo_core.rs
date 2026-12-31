@@ -246,9 +246,22 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn private_dir_builder() -> std::fs::DirBuilder {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
+
 impl HaloCore {
     pub(crate) fn open_with_kdf(data_dir: &Path, kdf: KdfParams) -> Result<Arc<Self>, HaloError> {
-        std::fs::create_dir_all(data_dir).map_err(HaloError::io)?;
+        private_dir_builder()
+            .recursive(true)
+            .create(data_dir)
+            .map_err(HaloError::io)?;
         let store = Store::open(&data_dir.join(DB_FILE)).map_err(HaloError::from_store)?;
         let phase = match store.meta_get(META_HEADER).map_err(HaloError::from_store)? {
             None => Phase::NoVault { store },

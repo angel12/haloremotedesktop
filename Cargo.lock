@@ -2496,6 +2496,7 @@ dependencies = [
  "halo-core-model",
  "halo-core-sync",
  "halo-core-vault",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

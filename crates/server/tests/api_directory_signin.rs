@@ -98,6 +98,23 @@ async fn user_named(server: &TestServer, name: &str) -> Option<store::User> {
 }
 
 #[tokio::test]
+async fn oversized_signin_name_is_rejected_before_directory_lookup() {
+    let e = env(|_, _| {}).await;
+    let response = post_signin(&e.server, &request(&"x".repeat(257), SEED_PASSWORD, "")).await;
+    assert_eq!(response.status(), 401);
+    let count = e
+        .server
+        .state
+        .db()
+        .run(|conn| -> Result<i64, halo_server::StoreError> {
+            Ok(conn.query_row("SELECT COUNT(*) FROM throttle", [], |row| row.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
 async fn automatic_provisioning_creates_the_user_and_ignores_totp_when_off() {
     let e = env(|_, _| {}).await;
     let session = signed_in(&e.server, "dana", SEED_PASSWORD).await;
