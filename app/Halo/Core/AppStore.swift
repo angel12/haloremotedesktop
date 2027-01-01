@@ -1144,6 +1144,10 @@ final class AppStore {
             if moves[entryId] == nil { moves[entryId] = .waitingForICloud(uploaded: 0) }
             return
         }
+        // Keep sign-in reconciliation and sign-out out of the registry switch.
+        await beginAccountChange()
+        defer { endAccountChange() }
+        guard current(), self.server(accountId) === server else { return }
         let previous = moves[entryId]
         moves[entryId] = .finishing
         await vault.sync?.shutDown()
@@ -1209,6 +1213,13 @@ final class AppStore {
     /// a server vault in place (unlocked); unsent local edits are pushed and merge.
     func convertMovedVault(_ vault: VaultStore, server: ServerStore) async throws {
         let (account, id) = (server.account, vault.id)
+        let attempt = try account.beginKeyPairUnlock()
+        await beginAccountChange()
+        defer { endAccountChange() }
+        try Task.checkCancellation()
+        guard self.vault(id) === vault, vault.isICloud, !server.isSignedOut, attempt.isCurrent() else {
+            throw CancellationError()
+        }
         await vault.sync?.shutDown()
         let entry: VaultEntry
         do {

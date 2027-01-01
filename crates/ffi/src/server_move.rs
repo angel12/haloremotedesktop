@@ -392,6 +392,15 @@ impl ServerAccount {
                 true,
             ));
         }
+        let registry = self.registry()?;
+        let _change = registry.begin_account_change(&progress.account_id)?;
+        // A locked vault can finish locally before the account has resumed.
+        let session = self.recovery_session().ok();
+        if session.is_none() {
+            registry
+                .clone()
+                .server_account(progress.account_id.clone())?;
+        }
         // An unlocked vault takes the server keys now, so nothing it sends
         // is framed under the derived CAK; a locked one does so at its unlock.
         if core.state() == crate::VaultState::Unlocked {
@@ -407,9 +416,11 @@ impl ServerAccount {
         if last == FinishStep::EnableServer {
             return Ok(entry);
         }
-        let switched =
-            self.registry()?
-                .switch_to_server(&entry.id, &progress.url, &progress.account_id)?;
+        let switched = registry.switch_to_server(&entry.id, &progress.url, &progress.account_id)?;
+        // Sign-out could have swept this account before the entry switched.
+        if session.is_none_or(|s| s.session.signed_in_guard().is_err()) {
+            core.lock();
+        }
         if last == FinishStep::SwitchEntry {
             return Ok(switched);
         }
@@ -586,6 +597,10 @@ impl ServerAccount {
         // vault's (its own header's check).
         let fetched = self.fetch_trust(vault, &core.stored_trust()?, Some(&core), &me)?;
         core.verify_vault_key(&fetched.verified.keys.vk)?;
+        // Reserve only the local switch, after network work. No replacement
+        // session can open this entry between registration and cleanup.
+        let registry = self.registry()?;
+        let _change = registry.begin_account_change(&self.account_id())?;
         drop(
             session
                 .signed_in_guard()
@@ -593,11 +608,8 @@ impl ServerAccount {
         );
         core.save_trust_cache(&fetched.cache, self.user_id())?;
         core.clone().sync().enable_server(&self.sync_label())?;
-        let switched = self.registry()?.switch_to_server(
-            &entry.id,
-            &self.url().to_string(),
-            &self.account_id(),
-        )?;
+        let switched =
+            registry.switch_to_server(&entry.id, &self.url().to_string(), &self.account_id())?;
         // A sign-out before the registry switch could not see this iCloud
         // entry in its sweep. This also covers a previously unlocked copy.
         if session.signed_in_guard().is_err() {

@@ -284,6 +284,19 @@ fn the_icloud_vault_moves_and_a_second_device_converts() {
     // Signing in on the phone converts its entry in place; its edit reaches the Mac.
     let b = h.sign_in(&phone).account;
     b.unlock_key_pair("server pw".into()).unwrap();
+    // A concurrent sign-in owns the registry until the new session is installed.
+    let replacing = phone
+        .registry
+        .begin_account_change(&b.info().account_id)
+        .unwrap();
+    assert!(
+        matches!(b.convert_moved_vault(entry_p.id.clone()), Err(e) if e.kind() == crate::ErrorKind::InUse)
+    );
+    assert!(matches!(
+        phone.registry.entry(&entry_p.id).unwrap().kind,
+        VaultKind::Icloud
+    ));
+    drop(replacing);
     let converted = b.convert_moved_vault(entry_p.id.clone()).unwrap();
     assert_eq!(converted.id, entry_p.id);
     assert!(matches!(converted.kind, VaultKind::Server { .. }));

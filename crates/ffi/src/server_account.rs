@@ -752,10 +752,17 @@ impl KeyPairUnlock {
     }
 
     fn install(&self, keys: UserKeyPair) -> Result<KeyHandoff, HaloError> {
-        let handoff = KeyHandoff {
-            bytes: keys.private_bytes().to_vec(),
+        let handoff = {
+            let mut inner = self.account.recovery_inner(&self.started)?;
+            let _permit = self
+                .started
+                .session
+                .signed_in_guard()
+                .map_err(|_| HaloError::new(ErrorKind::SignedOut, "Sign in again.", false))?;
+            let bytes = keys.private_bytes().to_vec();
+            inner.keys = Some(keys);
+            KeyHandoff { bytes }
         };
-        self.account.recovery_inner(&self.started)?.keys = Some(keys);
         self.account.keys_ready();
         Ok(handoff)
     }
@@ -771,7 +778,7 @@ impl KeyPairUnlock {
                 !matches!(
                     inner.sync.as_ref().and_then(ServerSync::halted),
                     Some(SyncState::SignedOut)
-                )
+                ) && self.started.session.signed_in_guard().is_ok()
             })
     }
 
@@ -2470,7 +2477,7 @@ impl Accounts {
 
 /// Keep a second sign-in or removal from overtaking session replacement
 /// while the previous device is revoked. No mutex spans the network call.
-struct AccountChange<'a> {
+pub(crate) struct AccountChange<'a> {
     registry: &'a VaultRegistry,
     id: String,
 }
@@ -2484,7 +2491,7 @@ impl Drop for AccountChange<'_> {
 }
 
 impl VaultRegistry {
-    fn begin_account_change(&self, id: &str) -> Result<AccountChange<'_>, HaloError> {
+    pub(crate) fn begin_account_change(&self, id: &str) -> Result<AccountChange<'_>, HaloError> {
         if !self.accounts()?.changing.insert(id.to_owned()) {
             return Err(HaloError::in_use(
                 "This server account is being updated. Try again.".into(),
@@ -3252,6 +3259,22 @@ mod tests {
     }
 
     #[test]
+    fn revocation_blocks_a_fetched_key_pair_before_the_driver_halts() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        let a = h.sign_in(&mac).account;
+        a.setup_key_pair("pw".into()).unwrap();
+        let fetched = a.keys_copy().unwrap();
+        a.stop_sync_for_tests();
+        a.lock_key_pair();
+        let attempt = a.begin_key_pair_unlock().unwrap();
+        attempt.started.session.invalidate();
+        assert!(!attempt.is_current());
+        assert_eq!(kind(attempt.install(fetched)), ErrorKind::SignedOut);
+        assert!(!a.info().key_pair_unlocked);
+    }
+
+    #[test]
     fn revocation_before_grant_install_does_not_wait_for_the_observer() {
         let h = Harness::new();
         let mac = Device::new("Mac");
@@ -3262,7 +3285,13 @@ mod tests {
         a.stop_sync_for_tests();
         core.lock();
         let mut header = core.locked_header().unwrap();
-        let session = a.shared.session().unwrap();
+        // A stopped driver may still deliver its last lock notification.
+        // Use a session never given to a driver to isolate the install check.
+        let session = Arc::new(Session::resume(
+            a.shared.api.clone(),
+            "unused".into(),
+            a.shared.new_sink(),
+        ));
         header.session = Some(session.clone());
         let keys = a.keys_copy().unwrap();
         block_on(session.mark_signed_out(None)).unwrap();

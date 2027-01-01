@@ -103,8 +103,14 @@ final class MoveToServerTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.2)
             return result
         }
+        await store.beginAccountChange()
         async let first: Void = store.finishMove(vault.id)
         async let second: Void = store.finishMove(vault.id)
+        let deadline = Date().addingTimeInterval(10)
+        while store.queuedAccountChanges == 0 && Date() < deadline { await Task.yield() }
+        XCTAssertEqual(store.queuedAccountChanges, 1)
+        XCTAssertEqual(calls.value, 0)
+        store.endAccountChange()
         _ = await (first, second)
         XCTAssertEqual(calls.value, 1)
         XCTAssertEqual(store.moves[vault.id], .moved(host: server.host))
