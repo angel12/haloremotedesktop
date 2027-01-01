@@ -284,6 +284,22 @@ fn the_icloud_vault_moves_and_a_second_device_converts() {
     // Signing in on the phone converts its entry in place; its edit reaches the Mac.
     let b = h.sign_in(&phone).account;
     b.unlock_key_pair("server pw".into()).unwrap();
+    // Recovery can replace the key pair without changing the session or locking it.
+    core_p.lock();
+    let stale = b.prepare_moved_vault(entry_p.id.clone()).unwrap();
+    let replacement = halo_core_vault::UserKeyPair::generate();
+    let public = replacement.public();
+    b.with_recovery(|m| m.set_requested(Uuid::new_v4(), replacement));
+    b.adopt_keys(&b.recovery_session().unwrap(), public, public)
+        .unwrap();
+    let result = b.commit_moved_vault(stale);
+    assert!(matches!(
+        phone.registry.entry(&entry_p.id).unwrap().kind,
+        VaultKind::Icloud
+    ));
+    assert_eq!(sync_p.moved_to().unwrap(), Some(h.server.url()));
+    assert!(matches!(result, Err(e) if e.kind() == crate::ErrorKind::KeyChanged));
+    b.unlock_key_pair("server pw".into()).unwrap();
     // A concurrent sign-in owns the registry until the new session is installed.
     let replacing = phone
         .registry

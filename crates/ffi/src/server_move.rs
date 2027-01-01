@@ -56,6 +56,7 @@ struct Conversion {
     entry_id: String,
     core: Arc<HaloCore>,
     account: crate::server_account::RecoverySession,
+    recipient: halo_core_vault::UserPublicKeys,
     started: Option<crate::halo_core::LockedHeader>,
     fetched: crate::server_trust::Fetched,
 }
@@ -626,6 +627,7 @@ impl ServerAccount {
                 entry_id,
                 core,
                 account,
+                recipient: me.public(),
                 started,
                 fetched,
             },
@@ -643,6 +645,7 @@ impl ServerAccount {
             entry_id,
             core,
             account,
+            recipient,
             started,
             fetched,
         } = prepared
@@ -661,6 +664,15 @@ impl ServerAccount {
         self.with_current_recovery(&account, |_| ())?;
         let session = account.session;
         let me = self.keys_copy()?;
+        // Recovery or resume can replace keys within the same unlocked session.
+        // Use this same checked pair to open the cached grant after the switch.
+        if me.public() != recipient {
+            return Err(HaloError::new(
+                ErrorKind::KeyChanged,
+                "Your account keys changed. Try moving the vault again.",
+                true,
+            ));
+        }
         drop(
             session
                 .signed_in_guard()
