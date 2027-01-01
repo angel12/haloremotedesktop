@@ -861,13 +861,15 @@ final class AppStore {
     /// vault of that server opens.
     func unlockKeyPair(_ server: ServerStore, secret: String, isRecoveryKey: Bool) async throws {
         let generation = lockGeneration
-        try await verifyKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey)
-        await openLockedVaults(of: server)
-        guard generation == lockGeneration, !server.needsSignIn else { throw CancellationError() }
+        let attempt = try await verifyKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey)
+        await openLockedVaults(of: server, attempt: attempt)
+        guard generation == lockGeneration, !server.needsSignIn, attempt.isCurrent() else {
+            throw CancellationError()
+        }
     }
 
     private func verifyKeyPair(_ server: ServerStore, secret: String, isRecoveryKey: Bool,
-                               countStaleFailure: Bool = false) async throws {
+                               countStaleFailure: Bool = false) async throws -> KeyPairUnlock {
         let generation = lockGeneration
         let attempt = try server.account.beginKeyPairUnlock()
         let result = await Task.detached {
@@ -887,19 +889,30 @@ final class AppStore {
         if !server.savePrivateKey(handoff) { message = Self.biometricsUnavailable }
         passphrases.record(server.id)
         server.refresh()
+        return attempt
     }
 
     /// Opens every locked vault of `server` from its grant (the key pair is unlocked): after
     /// unlocking the key pair, or signing in again while it stayed unlocked.
     func openLockedVaults(of server: ServerStore) async {
+        guard let attempt = try? server.account.beginKeyPairUnlock() else { return }
+        await openLockedVaults(of: server, attempt: attempt)
+    }
+
+    private func openLockedVaults(of server: ServerStore, attempt: KeyPairUnlock) async {
         guard server.keyPairUnlocked else { return }
         for vault in vaults where vault.serverAccountId == server.id && vault.phase == .locked {
+            guard attempt.isCurrent(), !server.needsSignIn else { return }
             do {
                 try await vault.unlock(fromGrantOf: server.account)
+                guard attempt.isCurrent(), !server.needsSignIn else { return }
                 noteOpened(vault, on: server)
             } catch is CancellationError {
                 return
-            } catch { vault.message = presentableMessage(error) }
+            } catch {
+                guard attempt.isCurrent(), !server.needsSignIn else { return }
+                vault.message = presentableMessage(error)
+            }
         }
         derivePhase()
     }
@@ -1455,10 +1468,11 @@ final class AppStore {
         }
         // A verification ahead of us may have activated the retry limit.
         guard !refusedByThrottle(vault: vaults.first { $0.serverAccountId == server.id }?.id) else { return false }
+        let attempt: KeyPairUnlock
         do {
             verifyingServerSecret = true
             defer { verifyingServerSecret = false }
-            try await verifyKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey, countStaleFailure: true)
+            attempt = try await verifyKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey, countStaleFailure: true)
             guard generation == lockGeneration else { return false }
             unlockSucceeded()
         } catch {
@@ -1468,8 +1482,8 @@ final class AppStore {
             if phase == .locked { message = text } else { notify(server, text) }
             return false
         }
-        await openLockedVaults(of: server)
-        return generation == lockGeneration && !server.needsSignIn
+        await openLockedVaults(of: server, attempt: attempt)
+        return generation == lockGeneration && !server.needsSignIn && attempt.isCurrent()
     }
 
     /// A notice in each locked section of `server`'s vaults.

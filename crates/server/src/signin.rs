@@ -609,12 +609,52 @@ pub async fn check_sign_in(
     require_totp_override: bool,
 ) -> Result<SignInCheck, StoreError> {
     let state = state.clone();
-    if username.len() > MAX_SIGNIN_NAME_BYTES {
-        return Ok(SignInCheck::WrongCredentials);
-    }
-    let (username, password, totp) = (username.to_string(), password.to_string(), totp.to_string());
+    let oversized = username.len() > MAX_SIGNIN_NAME_BYTES;
+    let (username, password, totp) = if oversized {
+        (
+            username.chars().take(TYPED_NAME_MAX).collect(),
+            String::new(),
+            String::new(),
+        )
+    } else {
+        (username.to_string(), password.to_string(), totp.to_string())
+    };
     let task = tokio::spawn(async move {
         let now = state.now();
+        if oversized {
+            // No account lookup or user bucket. Check and charge the address in
+            // one transaction, including attempts already being verified.
+            let gate = state.sign_in_gate().clone();
+            let check = state
+                .db()
+                .run(move |conn| {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let key = ip_key(ip);
+                    let pending = gate.lock().get(&key).copied().unwrap_or(0);
+                    if let Err(retry_after) =
+                        SIGN_IN_BACKOFF.check_pending(store::get_throttle(&tx, &key)?, pending, now)
+                    {
+                        return Ok(SignInCheck::Throttled { retry_after });
+                    }
+                    fail_key(&tx, &key, SIGN_IN_BACKOFF, now)?;
+                    let audit = AuditContext {
+                        ip,
+                        username,
+                        web: require_totp_override,
+                        directory: false,
+                    };
+                    audit.failed(&tx, None, "unknown_user", now)?;
+                    tx.commit()?;
+                    Ok::<_, StoreError>(SignInCheck::WrongCredentials)
+                })
+                .await?;
+            if matches!(check, SignInCheck::Throttled { .. }) {
+                state.throttle_summary().note(&ip_key(ip), now);
+            } else {
+                state.audit_written();
+            }
+            return Ok(check);
+        }
         let keys = keys_for(ip, &username);
         let gate = state.sign_in_gate().clone();
         let reserved = {

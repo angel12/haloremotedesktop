@@ -181,6 +181,18 @@ impl HaloCore {
     }
 }
 
+// Conflicts are retries of an interrupted batch. Refusals must never
+// advance the durable checkpoint, even with the right record IDs.
+fn upload_accepted<'a>(
+    ids: impl ExactSizeIterator<Item = &'a str>,
+    results: &[PushResult],
+) -> bool {
+    halo_sync_http::validate_push_results(ids, results).is_ok()
+        && results
+            .iter()
+            .all(|r| matches!(r, PushResult::Ok { .. } | PushResult::Conflict { .. }))
+}
+
 fn record_in(row: &RecordRow) -> RecordIn {
     RecordIn {
         id: row.id.to_string(),
@@ -327,19 +339,12 @@ impl ServerAccount {
                 let request = request.clone();
                 async move { api.push(&access, vault, &request).await }
             })?;
-            let matches = reply.results.len() == batch.len()
-                && reply.results.iter().zip(batch).all(|(result, row)| {
-                    let id = match result {
-                        PushResult::Ok { id, .. }
-                        | PushResult::Conflict { id, .. }
-                        | PushResult::StaleKey { id, .. }
-                        | PushResult::Forbidden { id } => id,
-                    };
-                    *id == row.id.to_string()
-                });
-            if !matches {
+            if !upload_accepted(
+                request.records.iter().map(|r| r.id.as_str()),
+                &reply.results,
+            ) {
                 return Err(HaloError::unexpected(
-                    "The server's answer to the upload didn't match what was sent. Try again.",
+                    "The server didn't accept the full upload. The vault hasn't switched. Try again.",
                 ));
             }
             uploaded += batch.len() as u32;
@@ -605,6 +610,26 @@ mod tests {
     use crate::server_members_tests::kind;
     use crate::server_testing::{eventually, Device, Harness};
     use crate::{Position, ServerStatus, VaultState};
+
+    #[test]
+    fn rejected_records_block_the_move_checkpoint() {
+        for rejection in [
+            PushResult::Forbidden { id: "b".into() },
+            PushResult::StaleKey {
+                id: "b".into(),
+                key_id: 2,
+            },
+        ] {
+            let results = [
+                PushResult::Ok {
+                    id: "a".into(),
+                    seq: 1,
+                },
+                rejection,
+            ];
+            assert!(!upload_accepted(["a", "b"].into_iter(), &results));
+        }
+    }
 
     /// An iCloud vault with some folders, sync on (as the driver would leave it).
     fn icloud_vault(device: &Device, folders: usize) -> (VaultEntry, Arc<HaloCore>) {

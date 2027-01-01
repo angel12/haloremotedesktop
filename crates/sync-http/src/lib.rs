@@ -20,5 +20,7 @@ pub use engine::{
     seq_to_version, version_to_seq, Engine, EngineError, Incoming, Outgoing, ServerState,
 };
 pub use error::ClientError;
-pub use loops::{pull, push, PullReport, PushReport, SyncError};
+pub use loops::{
+    pull, push, validate_results as validate_push_results, PullReport, PushReport, SyncError,
+};
 pub use url::{ServerUrl, UrlError};

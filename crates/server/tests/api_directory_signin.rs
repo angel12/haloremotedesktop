@@ -100,18 +100,22 @@ async fn user_named(server: &TestServer, name: &str) -> Option<store::User> {
 #[tokio::test]
 async fn oversized_signin_name_is_rejected_before_directory_lookup() {
     let e = env(|_, _| {}).await;
-    let response = post_signin(&e.server, &request(&"x".repeat(257), SEED_PASSWORD, "")).await;
-    assert_eq!(response.status(), 401);
+    let oversized = request(&"x".repeat(257), SEED_PASSWORD, "");
+    for status in [401, 401, 401, 401, 429] {
+        assert_eq!(post_signin(&e.server, &oversized).await.status(), status);
+    }
     let count = e
         .server
         .state
         .db()
-        .run(|conn| -> Result<i64, halo_server::StoreError> {
-            Ok(conn.query_row("SELECT COUNT(*) FROM throttle", [], |row| row.get(0))?)
+        .run(|conn| -> Result<_, halo_server::StoreError> {
+            Ok(conn.query_row("SELECT COUNT(*), SUM(key LIKE 'ip:%'),
+                (SELECT COUNT(*) FROM audit_log WHERE event = 'signin.failed' AND length(actor_name) = 64)
+                FROM throttle", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))?)
         })
         .await
         .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count, (1, 1, 4));
 }
 
 #[tokio::test]

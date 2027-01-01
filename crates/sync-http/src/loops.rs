@@ -285,7 +285,9 @@ pub async fn push(
     Ok(report)
 }
 
-fn validate_results<'a>(
+/// Validate the entire response before acknowledging a batch. The caller
+/// must still handle per-record refusals and conflicts.
+pub fn validate_results<'a>(
     ids: impl ExactSizeIterator<Item = &'a str>,
     results: &[PushResult],
 ) -> Result<(), ClientError> {
