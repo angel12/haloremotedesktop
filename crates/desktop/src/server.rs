@@ -154,7 +154,7 @@ struct AccountWatch {
 }
 
 impl ServerAccountListener for AccountWatch {
-    fn save_refresh_token(&self, account_id: String, token: String) -> bool {
+    fn save_refresh_token(&self, account_id: String, _device_id: String, token: String) -> bool {
         if !self.saving.load(Ordering::SeqCst) {
             // Nowhere to keep it: the session still works until Halo quits.
             return true;

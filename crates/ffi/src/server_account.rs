@@ -454,13 +454,13 @@ pub struct ServerInvite {
     pub server: String,
 }
 
-/// Implemented in Swift. Called on Halo's sync thread with no lock held:
-/// don't call blocking `ServerAccount` methods from inside.
+/// Implemented in Swift. Called on Halo's sync thread. Token writes are
+/// serialized with session replacement. Don't call blocking account methods here.
 #[uniffi::export(with_foreign)]
 pub trait ServerAccountListener: Send + Sync {
     /// Store the rotated refresh token (replacing the old one) and return
     /// true only once it is stored. Until then the new session isn't used.
-    fn save_refresh_token(&self, account_id: String, token: String) -> bool;
+    fn save_refresh_token(&self, account_id: String, device_id: String, token: String) -> bool;
     /// `status()` or `info()` may have changed.
     fn status_changed(&self, account_id: String);
     /// `vault_status(entry_id)` may have changed.
@@ -786,6 +786,7 @@ impl fmt::Debug for ServerAccount {
 
 struct Sink {
     shared: Weak<Shared>,
+    device_id: Uuid,
 }
 
 impl TokenSink for Sink {
@@ -799,7 +800,7 @@ impl TokenSink for Sink {
         if !std::ptr::eq(active.as_ptr(), self) {
             return Err("the session was replaced".into());
         }
-        if listener.save_refresh_token(account, token.to_owned()) {
+        if listener.save_refresh_token(account, self.device_id.to_string(), token.to_owned()) {
             Ok(())
         } else {
             Err("the Keychain refused the token".into())
@@ -945,6 +946,7 @@ impl Shared {
     fn new_sink(self: &Arc<Self>) -> Arc<Sink> {
         let sink = Arc::new(Sink {
             shared: Arc::downgrade(self),
+            device_id: lock(&self.inner).record.device_id,
         });
         *lock(&self.active_sink) = Arc::downgrade(&sink);
         sink

@@ -22,8 +22,8 @@ final class ServerStoreTests: XCTestCase {
     func testARotatedTokenReplacesTheItemAndReportsSaved() {
         let keys = EphemeralKeyStore()
         let bridge = ServerBridge(keyStore: keys, onStatus: {}, onVaultStatus: { _ in }, onVaultGone: { _ in })
-        XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", token: "first"))
-        XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", token: "second"))
+        XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", deviceId: "d1", token: "first"))
+        XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", deviceId: "d1", token: "second"))
         XCTAssertEqual(keys.items, [VaultKeyAccount.refreshToken("u1"): Data("second".utf8)])
         XCTAssertEqual(keys.loads, 0, "saving never prompts")
     }
@@ -37,12 +37,16 @@ final class ServerStoreTests: XCTestCase {
         let bridge = ServerBridge(keyStore: keys, defaults: defaults, onStatus: {},
                                   onVaultStatus: { _ in }, onVaultGone: { _ in })
         bridge.setSaving(false)
-        XCTAssertFalse(bridge.saveRefreshToken(accountId: "u1", token: "late"))
+        XCTAssertFalse(bridge.saveRefreshToken(accountId: "u1", deviceId: "d1", token: "late"))
         XCTAssertTrue(keys.items.isEmpty)
         XCTAssertTrue(defaults.bool(forKey: marker))
         bridge.setSaving(true)
-        XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", token: "new"))
+        XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", deviceId: "d1", token: "new"))
+        XCTAssertTrue(bridge.saveInitialToken(accountId: "u1", deviceId: "d1", token: "obsolete"))
+        XCTAssertEqual(keys.items[VaultKeyAccount.refreshToken("u1")], Data("new".utf8))
         XCTAssertFalse(defaults.bool(forKey: marker))
+        XCTAssertTrue(bridge.saveInitialToken(accountId: "u1", deviceId: "d2", token: "replacement"))
+        XCTAssertEqual(keys.items[VaultKeyAccount.refreshToken("u1")], Data("replacement".utf8))
     }
 
     /// Refresh tokens rotate while the device may be locked; keys stay WhenUnlocked.
@@ -58,13 +62,13 @@ final class ServerStoreTests: XCTestCase {
     func testATokenTheKeychainRefusesIsReportedUnsaved() {
         let bridge = ServerBridge(keyStore: RefusingKeyStore(status: -25293), onStatus: {},
                                   onVaultStatus: { _ in }, onVaultGone: { _ in })
-        XCTAssertFalse(bridge.saveRefreshToken(accountId: "u1", token: "t"))
+        XCTAssertFalse(bridge.saveRefreshToken(accountId: "u1", deviceId: "d1", token: "t"))
     }
 
     func testWithoutAKeychainTokensStayInMemoryAndNothingIsFound() {
         let keys = NullKeyStore()
         let bridge = ServerBridge(keyStore: keys, onStatus: {}, onVaultStatus: { _ in }, onVaultGone: { _ in })
-        XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", token: "t"))
+        XCTAssertTrue(bridge.saveRefreshToken(accountId: "u1", deviceId: "d1", token: "t"))
     }
 
     func testCallbacksHopWithoutCallingTheAccount() async {

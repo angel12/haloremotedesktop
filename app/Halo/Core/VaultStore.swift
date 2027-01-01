@@ -450,17 +450,13 @@ final class VaultStore: Identifiable {
         do {
             _ = try await Task.detached { try account.unlockVault(entryId: id) }.value
         } catch {
-            guard generation == lockGeneration else {
-                core?.lock()
-                throw CancellationError()
-            }
+            // Rust rejects stale grants before publishing. A newer attempt may
+            // already have opened this same core, so don't lock it again here.
+            guard generation == lockGeneration else { throw CancellationError() }
             noteOpenError(error)
             throw error
         }
-        guard generation == lockGeneration else {
-            core?.lock()
-            throw CancellationError()
-        }
+        guard generation == lockGeneration else { throw CancellationError() }
         trustProblem = nil
         refreshPhase()
         snapshotIfDue()

@@ -56,6 +56,7 @@ final class AppStore {
     private(set) var sessions: SessionStore?
     private var working = false
     private var serverUnlockGeneration: UInt64?
+    private var verifyingServerSecret = false
     var busy: Bool { working || serverUnlockGeneration != nil }
     /// True while a Face ID / Touch ID prompt may be on screen; its sheet makes the
     /// scene inactive, which must not count as leaving on macOS.
@@ -768,6 +769,8 @@ final class AppStore {
     @ObservationIgnored private var changingAccount = false
     @ObservationIgnored private var accountWaiters: [CheckedContinuation<Void, Never>] = []
 
+    var queuedAccountChanges: Int { accountWaiters.count }
+
     func beginAccountChange() async {
         if changingAccount {
             await withCheckedContinuation { accountWaiters.append($0) }
@@ -822,14 +825,6 @@ final class AppStore {
 
     private func completeSignIn(_ signedIn: ServerSignedIn) async -> ServerSignedInAccount {
         let accountId = signedIn.account.info().accountId
-        let tokenSaved: Bool
-        do {
-            try keyStore.save(key: Data(signedIn.refreshToken.utf8), account: VaultKeyAccount.refreshToken(accountId))
-            tokenSaved = true
-        } catch {
-            tokenSaved = false
-            message = "Halo couldn't keep the sign-in in the Keychain; you'll sign in again next time."
-        }
         let server: ServerStore
         if let existing = self.server(accountId) {
             server = existing
@@ -837,7 +832,9 @@ final class AppStore {
             server = makeServer(signedIn.account)
             servers.append(server)
         }
-        server.signedIn(tokenSaved: tokenSaved)
+        if !server.signedIn(refreshToken: signedIn.refreshToken) {
+            message = "Halo couldn't keep the sign-in in the Keychain; you'll sign in again next time."
+        }
         await reconcileEntries()
         resumePendingMoves()
         return ServerSignedInAccount(server: server, hasKeyPair: signedIn.hasKeyPair)
@@ -1445,6 +1442,8 @@ final class AppStore {
         }
         // A verification ahead of us may have activated the retry limit.
         guard !refusedByThrottle(vault: vaults.first { $0.serverAccountId == server.id }?.id) else { return false }
+        verifyingServerSecret = true
+        defer { verifyingServerSecret = false }
         do {
             try await unlockKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey)
             guard generation == lockGeneration else { return false }
@@ -1527,6 +1526,12 @@ final class AppStore {
 
     private func unlock(_ id: String?, _ call: @escaping @Sendable (HaloCore) throws -> KeyHandoff) async -> Bool {
         guard !busy, let vault = unlockCandidate(id), vault.phase == .locked else { return false }
+        // Relocking releases biometric unlock, but both secret paths share a retry limit.
+        guard !verifyingServerSecret else {
+            let text = "Wait for the previous unlock attempt to finish."
+            if phase == .locked { message = text } else { vault.message = text }
+            return false
+        }
         working = true
         defer { working = false }
         do {

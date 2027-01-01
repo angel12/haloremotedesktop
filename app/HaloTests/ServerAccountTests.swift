@@ -28,6 +28,9 @@ final class ServerAccountTests: XCTestCase {
         while !store.busy && Date() < started { await Task.yield() }
         XCTAssertTrue(store.busy)
         store.lock()
+        let localRetry = await store.unlockWithPassphrase("pw", vault: local.id)
+        XCTAssertFalse(localRetry)
+        XCTAssertEqual(local.phase, .locked)
         // The correct secret queues behind the fifth failure before it is recorded.
         let retry = await store.unlockWithPassphrase(TestHaloServer.passphrase, vault: remote.id)
         let opened = await attempt.value
@@ -41,7 +44,8 @@ final class ServerAccountTests: XCTestCase {
         await store.beginAccountChange()
         let unlock = Task { await store.unlockWithBiometrics() }
         let deadline = Date().addingTimeInterval(10)
-        while store.phase != .unlocked && Date() < deadline { await Task.yield() }
+        while store.queuedAccountChanges < 1 && Date() < deadline { await Task.yield() }
+        XCTAssertEqual(store.queuedAccountChanges, 1)
         XCTAssertEqual(local.phase, .unlocked)
         XCTAssertEqual(remote.phase, .locked)
         XCTAssertFalse(store.authenticating)
@@ -56,11 +60,14 @@ final class ServerAccountTests: XCTestCase {
 
         // The fresh prompt can open the local vault before either resume runs.
         let retryDeadline = Date().addingTimeInterval(10)
-        while store.phase != .unlocked && Date() < retryDeadline { await Task.yield() }
+        while store.queuedAccountChanges < 2 && Date() < retryDeadline { await Task.yield() }
+        XCTAssertEqual(store.queuedAccountChanges, 2)
         XCTAssertEqual(local.phase, .unlocked)
         store.lock()
         store.endAccountChange()
         await unlock.value
+        await store.beginAccountChange() // Both stale resumes have now finished.
+        store.endAccountChange()
         XCTAssertFalse(server.keyPairUnlocked)
         XCTAssertEqual(remote.phase, .locked)
         XCTAssertEqual(store.phase, .locked)

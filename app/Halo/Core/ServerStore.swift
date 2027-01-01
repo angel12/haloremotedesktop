@@ -16,6 +16,7 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     /// Serializes token writes with sign-out.
     private let lock = NSLock()
     private var saving = true
+    private var rotatedDevice: String?
     private var progressSequence: UInt64 = 0
     private let onStatus: @Sendable () -> Void
     private let onVaultStatus: @Sendable (String) -> Void
@@ -84,17 +85,32 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     /// True only once stored: Rust keeps the new token unused until then and asks again.
     /// Refused once the account signed out or was removed, so a late rotation can't put
     /// back the item the sign-out deleted.
-    func saveRefreshToken(accountId: String, token: String) -> Bool {
+    func saveRefreshToken(accountId: String, deviceId: String, token: String) -> Bool {
         lock.withLock {
-            guard saving else { return false }
-            do {
-                try keyStore.save(key: Data(token.utf8), account: VaultKeyAccount.refreshToken(accountId))
-                // A rotation can recover from a failed initial token write.
-                defaults.removeObject(forKey: Self.signOutKey(accountId))
-                return true
-            } catch {
-                return false
-            }
+            guard saving, persist(token, accountId: accountId) else { return false }
+            rotatedDevice = deviceId
+            return true
+        }
+    }
+
+    /// The driver can rotate before the sign-in result reaches the main actor.
+    func saveInitialToken(accountId: String, deviceId: String, token: String) -> Bool {
+        lock.withLock {
+            saving = true
+            if rotatedDevice == deviceId { return true }
+            if persist(token, accountId: accountId) { return true }
+            defaults.set(true, forKey: Self.signOutKey(accountId))
+            return false
+        }
+    }
+
+    private func persist(_ token: String, accountId: String) -> Bool {
+        do {
+            try keyStore.save(key: Data(token.utf8), account: VaultKeyAccount.refreshToken(accountId))
+            defaults.removeObject(forKey: Self.signOutKey(accountId))
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -443,12 +459,12 @@ final class ServerStore: Identifiable {
         needsSignIn = true
     }
 
-    func signedIn(tokenSaved: Bool) {
-        passphrases.defaults.set(!tokenSaved, forKey: ServerBridge.signOutKey(id))
-        bridge?.setSaving(true)
+    func signedIn(refreshToken: String) -> Bool {
+        let saved = bridge?.saveInitialToken(accountId: id, deviceId: account.info().deviceId, token: refreshToken)
         resumed = true
         needsSignIn = false
         refresh()
+        return saved == true
     }
 
     /// Keeps the key pair's private bytes for Face ID / Touch ID. Returns whether saved.

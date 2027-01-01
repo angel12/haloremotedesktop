@@ -288,6 +288,7 @@ impl HaloCore {
 
     /// Verifies the cached grant and log and unlocks. Works offline. Returns
     /// the vault key so Swift may keep it like any other.
+    #[cfg(test)]
     pub(crate) fn unlock_with_grant(
         &self,
         me: &UserKeyPair,
