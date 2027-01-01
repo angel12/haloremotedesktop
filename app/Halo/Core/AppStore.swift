@@ -1221,7 +1221,8 @@ final class AppStore {
         guard self.vault(id) === vault, vault.isICloud, !server.isSignedOut, attempt.isCurrent() else {
             throw CancellationError()
         }
-        await vault.sync?.shutDown()
+        // Share the restore gate so only the operation that stopped iCloud can restart it.
+        try await vault.sync?.beginRestore()
         let entry: VaultEntry
         do {
             entry = try await Task.detached { try account.commitMovedVault(prepared: conversion) }.value

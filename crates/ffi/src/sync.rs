@@ -1316,6 +1316,14 @@ impl SyncEngine {
                 return Ok((AccountCheck::Disabled, Effects::default()));
             }
             let bound = store.meta_get(META_ACCOUNT).map_err(st)?;
+            // A late account check from the old CloudKit driver must not pause
+            // server sync or tell Swift to restart that driver after conversion.
+            if bound
+                .as_deref()
+                .is_some_and(|a| a.starts_with(SERVER_ACCOUNT_PREFIX.as_bytes()))
+            {
+                return Ok((AccountCheck::Disabled, Effects::default()));
+            }
             // A safety pause (another vault, an unverified header, a deleted
             // zone) is never replaced by an account pause.
             let safety = matches!(
@@ -2004,6 +2012,26 @@ mod tests {
         assert!(!has_row(&core, &id));
         assert!(!sync.remote_deleted(ids).unwrap().changed);
         assert_eq!(inbox_len(&core), 0);
+    }
+
+    #[test]
+    fn stale_icloud_account_checks_cannot_pause_server_pushes() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = activate(&core);
+        sync.enable_server("example").unwrap();
+        let id = folder(&core);
+
+        // A restore finishing on the old iCloud controller can still report its account.
+        for account in [Some("acct".into()), None] {
+            let check = sync.account_changed(account).unwrap();
+            assert_eq!(phase(&core), SyncPhase::Active);
+            assert_eq!(check, AccountCheck::Disabled);
+            assert!(sync
+                .pending_changes(100)
+                .unwrap()
+                .iter()
+                .any(|row| row.id == id));
+        }
     }
 
     #[test]
