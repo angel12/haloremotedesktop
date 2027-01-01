@@ -862,7 +862,8 @@ final class AppStore {
     func unlockKeyPair(_ server: ServerStore, secret: String, isRecoveryKey: Bool) async throws {
         let generation = lockGeneration
         let attempt = try await verifyKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey)
-        await openLockedVaults(of: server, attempt: attempt)
+        await openSheetVaults(of: server, attempt: attempt)
+        try Task.checkCancellation()
         guard generation == lockGeneration, !server.needsSignIn, attempt.isCurrent() else {
             throw CancellationError()
         }
@@ -892,10 +893,18 @@ final class AppStore {
         return attempt
     }
 
-    /// Opens every locked vault of `server` from its grant (the key pair is unlocked): after
-    /// unlocking the key pair, or signing in again while it stayed unlocked.
-    func openLockedVaults(of server: ServerStore) async {
+    /// Capture the session before the sign-in sheet dismisses.
+    func reopenVaultsAfterSignIn(_ server: ServerStore) {
         guard let attempt = try? server.account.beginKeyPairUnlock() else { return }
+        Task { await openSheetVaults(of: server, attempt: attempt) }
+    }
+
+    /// Keep session replacement out of the entire grant operation, including
+    /// the detached Rust install. Lock-screen callers already hold this queue.
+    private func openSheetVaults(of server: ServerStore, attempt: KeyPairUnlock) async {
+        await beginAccountChange()
+        defer { endAccountChange() }
+        guard !Task.isCancelled, attempt.isCurrent(), !server.needsSignIn else { return }
         await openLockedVaults(of: server, attempt: attempt)
     }
 

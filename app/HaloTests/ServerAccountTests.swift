@@ -16,7 +16,25 @@ final class ServerAccountTests: XCTestCase {
         let local = try XCTUnwrap(store.vaults.first)
         let server = try await TestHaloServer.signIn(store)
         let remote = try await store.createServerVault(server, name: "Queued unlock")
+        // Sheet grants must wait behind account replacement. A lock while
+        // queued cancels both the sign-in-again and passphrase paths.
+        remote.lock()
+        await store.beginAccountChange()
+        store.reopenVaultsAfterSignIn(server)
+        let sheet = Task {
+            try await store.unlockKeyPair(server, secret: TestHaloServer.passphrase, isRecoveryKey: false)
+        }
+        let sheetDeadline = Date().addingTimeInterval(10)
+        while store.queuedAccountChanges < 2 && Date() < sheetDeadline { await Task.yield() }
+        XCTAssertEqual(store.queuedAccountChanges, 2)
+        XCTAssertEqual(remote.phase, .locked)
         store.lock()
+        store.endAccountChange()
+        do {
+            try await sheet.value
+            XCTFail("A stale sheet reported success")
+        } catch is CancellationError {}
+        XCTAssertEqual(remote.phase, .locked)
 
         // Relocking during verification hides the stale message, but a confirmed
         // wrong passphrase must still count toward the persisted retry limit.

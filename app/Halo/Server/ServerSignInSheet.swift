@@ -198,7 +198,7 @@ struct ServerSignInSheet: View {
         case .addVault, .addVaultFrom: step = .vaults
         case .signInAgain:
             // A refused session locked the vaults while the key pair stayed unlocked.
-            if let server { Task { await store.openLockedVaults(of: server) } }
+            if let server { store.reopenVaultsAfterSignIn(server) }
             dismiss()
         case .convertMoved(let entryId):
             guard let server, let vault = store.vault(entryId) else { return dismiss() }
