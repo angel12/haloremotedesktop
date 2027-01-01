@@ -866,14 +866,24 @@ final class AppStore {
         guard generation == lockGeneration, !server.needsSignIn else { throw CancellationError() }
     }
 
-    private func verifyKeyPair(_ server: ServerStore, secret: String, isRecoveryKey: Bool) async throws {
+    private func verifyKeyPair(_ server: ServerStore, secret: String, isRecoveryKey: Bool,
+                               countStaleFailure: Bool = false) async throws {
         let generation = lockGeneration
         let attempt = try server.account.beginKeyPairUnlock()
-        let handoff = try await Task.detached {
+        let result = await Task.detached {
             isRecoveryKey ? try attempt.unlockKeyPairWithRecovery(code: secret)
                           : try attempt.unlockKeyPair(passphrase: secret)
-        }.value
-        guard generation == lockGeneration, !server.needsSignIn else { throw CancellationError() }
+        }.result
+        guard generation == lockGeneration, !server.needsSignIn, attempt.isCurrent() else {
+            // The lock screen still counts a confirmed failure after relocking.
+            // A stale sheet must never enter setup on a missing-pair response.
+            if countStaleFailure, case .failure(let error as HaloError) = result,
+               error.kind == .wrongPassphrase {
+                throw error
+            }
+            throw CancellationError()
+        }
+        let handoff = try result.get()
         if !server.savePrivateKey(handoff) { message = Self.biometricsUnavailable }
         passphrases.record(server.id)
         server.refresh()
@@ -1448,7 +1458,7 @@ final class AppStore {
         do {
             verifyingServerSecret = true
             defer { verifyingServerSecret = false }
-            try await verifyKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey)
+            try await verifyKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey, countStaleFailure: true)
             guard generation == lockGeneration else { return false }
             unlockSucceeded()
         } catch {

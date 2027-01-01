@@ -739,6 +739,18 @@ pub struct KeyPairUnlock {
 }
 
 impl KeyPairUnlock {
+    fn fetch(&self) -> Result<(KeyPair, UserPublicKeys), HaloError> {
+        let result = self
+            .account
+            .shared
+            .fetch_key_pair_for(&self.started.session);
+        // A missing pair drives the setup sheet. Never forward a stale failure.
+        if result.is_err() {
+            drop(self.account.recovery_inner(&self.started)?);
+        }
+        result
+    }
+
     fn install(&self, keys: UserKeyPair) -> Result<KeyHandoff, HaloError> {
         let handoff = KeyHandoff {
             bytes: keys.private_bytes().to_vec(),
@@ -751,11 +763,16 @@ impl KeyPairUnlock {
 
 #[uniffi::export]
 impl KeyPairUnlock {
+    /// Check again when a background result reaches the UI thread.
+    pub fn is_current(&self) -> bool {
+        self.account.recovery_inner(&self.started).is_ok()
+    }
+
     /// Later device (or after a sign-in): fetches the key pair and opens it
     /// with the Halo passphrase. Slow. Returns the private bytes for the Keychain.
     pub fn unlock_key_pair(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
         let passphrase = Zeroizing::new(passphrase);
-        let (pair, public) = self.account.shared.fetch_key_pair()?;
+        let (pair, public) = self.fetch()?;
         let keys = UserKeyPair::unwrap_with_passphrase(
             pair.wrapped_by_passphrase.as_bytes(),
             &passphrase,
@@ -770,7 +787,7 @@ impl KeyPairUnlock {
         let code = Zeroizing::new(code);
         let recovery = RecoveryKey::parse(&code).map_err(HaloError::from_vault)?;
         drop(code);
-        let (pair, public) = self.account.shared.fetch_key_pair()?;
+        let (pair, public) = self.fetch()?;
         let keys = UserKeyPair::unwrap_with_recovery(
             pair.wrapped_by_recovery.as_bytes(),
             &recovery,
@@ -1271,15 +1288,25 @@ impl Shared {
     }
 
     fn fetch_key_pair(&self) -> Result<(KeyPair, UserPublicKeys), HaloError> {
-        let pair = self
-            .call(|api, access| async move { api.key_pair(&access).await })?
-            .ok_or_else(|| {
-                HaloError::new(
-                    ErrorKind::NoKeyPair,
-                    "This account has no key pair yet. Set one up.",
-                    false,
-                )
-            })?;
+        self.fetch_key_pair_for(self.session()?.as_ref())
+    }
+
+    fn fetch_key_pair_for(
+        &self,
+        session: &Session,
+    ) -> Result<(KeyPair, UserPublicKeys), HaloError> {
+        let pair = block_on(session.call(|access| {
+            let api = self.api.clone();
+            async move { api.key_pair(&access).await }
+        }))?
+        .map_err(|e| from_client(e, &self.host()))?
+        .ok_or_else(|| {
+            HaloError::new(
+                ErrorKind::NoKeyPair,
+                "This account has no key pair yet. Set one up.",
+                false,
+            )
+        })?;
         let public = UserPublicKeys::from_slices(
             pair.public_x25519.as_bytes(),
             pair.public_ed25519.as_bytes(),
@@ -3029,6 +3056,12 @@ mod tests {
         let (mac, phone) = (Device::new("Mac"), Device::new("iPhone"));
         let a = h.sign_in(&mac).account;
         let b = h.sign_in(&phone).account;
+        let stale = b.begin_key_pair_unlock().unwrap();
+        let b = h.sign_in(&phone).account;
+        assert_eq!(
+            kind(stale.unlock_key_pair("pw".into())),
+            ErrorKind::SignedOut
+        );
         assert_eq!(kind(b.unlock_key_pair("pw".into())), ErrorKind::NoKeyPair);
         let setup = a.setup_key_pair("correct horse".into()).unwrap();
         assert_eq!(setup.private_key.bytes.len(), 64);

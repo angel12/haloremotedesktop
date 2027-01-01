@@ -91,6 +91,11 @@ impl RemoteWindow {
     }
 }
 
+// Keep spare metadata for hidden and over-budget windows. Later orders are
+// deltas, so losing even one initial order makes the stream unreliable.
+const MAX_TRACKED: usize = 512;
+const MAX_DRAWN: usize = 256;
+
 /// The server's windows, kept up to date from its orders.
 #[derive(Debug, Default, Clone)]
 pub struct WindowTracker {
@@ -109,7 +114,8 @@ pub struct WindowSnapshot {
 
 impl WindowTracker {
     /// Applies `orders` in order; `true` when [`Self::snapshot`] changed.
-    pub fn apply(&mut self, orders: &[WindowingOrder]) -> bool {
+    /// End the session if the server exceeds the metadata limit.
+    pub fn apply(&mut self, orders: &[WindowingOrder]) -> Result<bool, &'static str> {
         let before = self.snapshot();
         for order in orders {
             match order {
@@ -121,9 +127,11 @@ impl WindowTracker {
                             self.active = None;
                         }
                     }
-                    _ => {
-                        if self.windows.len() >= 256 && !self.windows.contains_key(&w.window_id) {
-                            continue;
+                    WindowOrderBody::State(_) => {
+                        if self.windows.len() >= MAX_TRACKED
+                            && !self.windows.contains_key(&w.window_id)
+                        {
+                            return Err("Too many RemoteApp windows to track.");
                         }
                         let entry =
                             self.windows
@@ -134,6 +142,7 @@ impl WindowTracker {
                                 });
                         entry.apply(w);
                     }
+                    _ => {}
                 },
                 WindowingOrder::NotifyIcon(_) => {}
                 WindowingOrder::Desktop(DesktopOrder::NonMonitored) => {
@@ -152,7 +161,7 @@ impl WindowTracker {
                 }
             }
         }
-        self.snapshot() != before
+        Ok(self.snapshot() != before)
     }
 
     /// The drawable windows, bottom of the Z order first.
@@ -183,7 +192,7 @@ impl WindowTracker {
         for minimized in [false, true] {
             for w in windows.iter().rev().filter(|w| w.minimized() == minimized) {
                 let area = w.width * w.height;
-                if area <= pixels {
+                if keep.len() < MAX_DRAWN && area <= pixels {
                     pixels -= area;
                     keep.insert(w.id);
                 }
@@ -245,7 +254,8 @@ mod tests {
             shown(2, 0, 0, 8192, 4096),
             shown(3, 0, 0, 8192, 4096),
             state(3, false, |s| s.show_state = Some(ShowState::Minimized)),
-        ]);
+        ])
+        .unwrap();
         let windows = t.snapshot().windows;
         assert_eq!(windows.len(), 2);
         assert!(windows.iter().all(|w| !w.minimized()));
@@ -259,13 +269,29 @@ mod tests {
             shown(2, 0, i32::MAX, 40, 40),
             shown(3, 0, 0, 16384, 16384),
             shown(4, -40, 0, 3840, 2160),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(t.snapshot().windows.len(), 1);
         assert_eq!(t.snapshot().windows[0].id, 4);
-        for i in 5..300 {
-            t.apply(&[shown(i, 0, 0, 1, 1)]);
-        }
-        assert_eq!(t.windows.len(), 256);
+    }
+
+    #[test]
+    fn partial_updates_survive_the_draw_limit() {
+        let mut t = WindowTracker::default();
+        let orders: Vec<_> = (1..=257).map(|id| shown(id, 0, 0, 10, 20)).collect();
+        t.apply(&orders).unwrap();
+        assert_eq!(t.snapshot().windows.len(), MAX_DRAWN);
+        t.apply(&[
+            state(257, false, |s| s.show_state = Some(ShowState::Hide)),
+            state(1, false, |s| s.title = Some("updated".into())),
+        ])
+        .unwrap();
+        let snapshot = t.snapshot();
+        let w = snapshot.windows.iter().find(|w| w.id == 1).unwrap();
+        assert_eq!((w.width, w.height, w.title.as_str()), (10, 20, "updated"));
+        let excess: Vec<_> = (258..=513).map(|id| state(id, true, |_| {})).collect();
+        assert!(t.apply(&excess).is_err());
+        assert_eq!(t.windows.len(), MAX_TRACKED);
     }
 
     #[test]
@@ -273,42 +299,50 @@ mod tests {
         let mut t = WindowTracker::default();
         let hidden = state(1, true, |s| s.show_state = Some(ShowState::Hide));
         let empty = state(2, true, |s| s.show_state = Some(ShowState::Show));
-        assert!(!t.apply(&[hidden, empty]));
+        assert!(!t.apply(&[hidden, empty]).unwrap());
         assert!(t.snapshot().windows.is_empty());
-        assert!(t.apply(&[shown(3, 0, 0, 10, 10)]));
+        assert!(t.apply(&[shown(3, 0, 0, 10, 10)]).unwrap());
         assert_eq!(t.snapshot().windows.len(), 1);
     }
 
     #[test]
     fn updates_merge_into_the_window() {
         let mut t = WindowTracker::default();
-        t.apply(&[shown(5, 1, 2, 30, 40)]);
-        assert!(t.apply(&[state(5, false, |s| {
-            s.window_offset = Some(WindowPoint { x: 9, y: 8 })
-        })]));
+        t.apply(&[shown(5, 1, 2, 30, 40)]).unwrap();
+        assert!(t
+            .apply(&[state(5, false, |s| {
+                s.window_offset = Some(WindowPoint { x: 9, y: 8 })
+            })])
+            .unwrap());
         let w = &t.snapshot().windows[0];
         assert_eq!(
             (w.x, w.y, w.width, w.height, w.title.as_str()),
             (9, 8, 30, 40, "w5")
         );
         // Repeating it changes nothing.
-        assert!(!t.apply(&[state(5, false, |s| {
-            s.window_offset = Some(WindowPoint { x: 9, y: 8 })
-        })]));
+        assert!(!t
+            .apply(&[state(5, false, |s| {
+                s.window_offset = Some(WindowPoint { x: 9, y: 8 })
+            })])
+            .unwrap());
     }
 
     #[test]
     fn minimized_windows_stay_and_deleted_ones_go() {
         let mut t = WindowTracker::default();
-        t.apply(&[shown(5, 0, 0, 30, 40), shown(6, 0, 0, 30, 40)]);
-        assert!(t.apply(&[state(5, false, |s| {
-            s.show_state = Some(ShowState::Minimized)
-        })]));
+        t.apply(&[shown(5, 0, 0, 30, 40), shown(6, 0, 0, 30, 40)])
+            .unwrap();
+        assert!(t
+            .apply(&[state(5, false, |s| {
+                s.show_state = Some(ShowState::Minimized)
+            })])
+            .unwrap());
         t.apply(&[WindowingOrder::Window(WindowOrder {
             window_id: 6,
             is_new: false,
             body: WindowOrderBody::Deleted,
-        })]);
+        })])
+        .unwrap();
         let windows = t.snapshot().windows;
         assert_eq!(windows.len(), 1);
         assert!(windows[0].minimized());
@@ -324,15 +358,18 @@ mod tests {
                 d.active_window_id = Some(1);
                 d.z_order = Some(vec![2, 1]);
             }),
-        ]);
-        assert!(t.apply(&[
-            WindowingOrder::Window(WindowOrder {
-                window_id: 1,
-                is_new: false,
-                body: WindowOrderBody::Deleted,
-            }),
-            shown(1, 0, 0, 5, 5),
-        ]));
+        ])
+        .unwrap();
+        assert!(t
+            .apply(&[
+                WindowingOrder::Window(WindowOrder {
+                    window_id: 1,
+                    is_new: false,
+                    body: WindowOrderBody::Deleted,
+                }),
+                shown(1, 0, 0, 5, 5),
+            ])
+            .unwrap());
         let snapshot = t.snapshot();
         assert_eq!(snapshot.active, None);
         assert_eq!(
@@ -344,8 +381,9 @@ mod tests {
     #[test]
     fn not_monitored_discards_everything() {
         let mut t = WindowTracker::default();
-        t.apply(&[shown(5, 0, 0, 30, 40)]);
-        t.apply(&[WindowingOrder::Desktop(DesktopOrder::NonMonitored)]);
+        t.apply(&[shown(5, 0, 0, 30, 40)]).unwrap();
+        t.apply(&[WindowingOrder::Desktop(DesktopOrder::NonMonitored)])
+            .unwrap();
         assert_eq!(t.snapshot(), WindowSnapshot::default());
     }
 
@@ -357,7 +395,8 @@ mod tests {
             shown(2, 0, 0, 5, 5),
             shown(3, 0, 0, 5, 5),
             desktop(|d| d.z_order = Some(vec![2, 1])),
-        ]);
+        ])
+        .unwrap();
         let ids: Vec<u32> = t.snapshot().windows.iter().map(|w| w.id).collect();
         assert_eq!(ids, [1, 2, 3]);
     }
@@ -368,11 +407,14 @@ mod tests {
         t.apply(&[
             shown(1, 0, 0, 5, 5),
             desktop(|d| d.active_window_id = Some(1)),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(t.snapshot().active, Some(1));
-        t.apply(&[desktop(|d| d.active_window_id = Some(NO_WINDOW))]);
+        t.apply(&[desktop(|d| d.active_window_id = Some(NO_WINDOW))])
+            .unwrap();
         assert_eq!(t.snapshot().active, None);
-        t.apply(&[desktop(|d| d.active_window_id = Some(42))]);
+        t.apply(&[desktop(|d| d.active_window_id = Some(42))])
+            .unwrap();
         assert_eq!(t.snapshot().active, None);
     }
 
