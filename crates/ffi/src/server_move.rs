@@ -24,7 +24,7 @@
 //! [`ServerAccount::convert_moved_vault`] converts its entry in place; its
 //! unsent edits are pushed to the server and merge as usual.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use halo_core_store::RecordRow;
 use halo_core_store::VaultKeys;
@@ -47,6 +47,18 @@ use crate::sync::{META_MOVED_TO, META_SERVER_MOVE};
 pub(crate) const META_ICLOUD_COPY: &str = "server_icloud_copy";
 /// Envelopes per upload request stay well under the server's 16 MiB.
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// One verified fetch, consumable once by the same account and vault.
+#[derive(uniffi::Object)]
+pub struct MovedVaultConversion(Mutex<Option<Conversion>>);
+
+struct Conversion {
+    entry_id: String,
+    core: Arc<HaloCore>,
+    account: crate::server_account::RecoverySession,
+    started: Option<crate::halo_core::LockedHeader>,
+    fetched: crate::server_trust::Fetched,
+}
 
 /// Saved in `server_move` while a move runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +218,23 @@ fn record_in(row: &RecordRow) -> RecordIn {
 }
 
 impl ServerAccount {
+    fn check_move_destination(&self, core: &HaloCore) -> Result<(), HaloError> {
+        let moved = core
+            .meta(META_MOVED_TO)?
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        let same_server = moved
+            .as_deref()
+            .and_then(|m| ServerUrl::parse(m).ok())
+            .is_some_and(|m| m == *self.url());
+        if !same_server {
+            return Err(HaloError::invalid(&format!(
+                "This vault didn't move to {}.",
+                self.host()
+            )));
+        }
+        Ok(())
+    }
+
     fn icloud_core(&self, entry_id: &str) -> Result<(VaultEntry, Arc<HaloCore>), HaloError> {
         let registry = self.registry()?;
         let entry = registry.entry(entry_id)?;
@@ -566,29 +595,25 @@ impl ServerAccount {
     /// place. Needs the key pair unlocked; unlocks the vault if it was locked.
     /// Local edits not yet sent are pushed to the server and merge as usual.
     pub fn convert_moved_vault(&self, entry_id: String) -> Result<VaultEntry, HaloError> {
-        let (entry, core) = self.icloud_core(&entry_id)?;
-        let moved = core
-            .meta(META_MOVED_TO)?
-            .map(|b| String::from_utf8_lossy(&b).into_owned());
-        let same_server = moved
-            .as_deref()
-            .and_then(|m| ServerUrl::parse(m).ok())
-            .is_some_and(|m| m == *self.url());
-        if !same_server {
-            return Err(HaloError::invalid(&format!(
-                "This vault didn't move to {}.",
-                self.host()
-            )));
-        }
+        self.commit_moved_vault(self.prepare_moved_vault(entry_id)?)
+    }
+
+    /// Fetch and verify the grant before Swift pauses iCloud or queues an account change.
+    pub fn prepare_moved_vault(
+        &self,
+        entry_id: String,
+    ) -> Result<Arc<MovedVaultConversion>, HaloError> {
+        let (_, core) = self.icloud_core(&entry_id)?;
+        self.check_move_destination(&core)?;
         let vault = core
             .header_vault_id()
             .ok_or_else(|| HaloError::invalid("No vault exists yet."))?;
         // A lock during the fetch must leave the converted vault locked.
-        let session = self.recovery_session()?.session;
+        let account = self.recovery_session()?;
         let started = (core.state() == crate::VaultState::Locked)
             .then(|| {
                 let mut header = core.locked_header()?;
-                header.session = Some(session.clone());
+                header.session = Some(account.session.clone());
                 Ok::<_, HaloError>(header)
             })
             .transpose()?;
@@ -596,11 +621,46 @@ impl ServerAccount {
         // The vault's member list and grant, verified; the key must be this
         // vault's (its own header's check).
         let fetched = self.fetch_trust(vault, &core.stored_trust()?, Some(&core), &me)?;
-        core.verify_vault_key(&fetched.verified.keys.vk)?;
-        // Reserve only the local switch, after network work. No replacement
-        // session can open this entry between registration and cleanup.
+        Ok(Arc::new(MovedVaultConversion(Mutex::new(Some(
+            Conversion {
+                entry_id,
+                core,
+                account,
+                started,
+                fetched,
+            },
+        )))))
+    }
+
+    /// Switch locally after rechecking the identities captured before the network calls.
+    pub fn commit_moved_vault(
+        &self,
+        prepared: Arc<MovedVaultConversion>,
+    ) -> Result<VaultEntry, HaloError> {
         let registry = self.registry()?;
         let _change = registry.begin_account_change(&self.account_id())?;
+        let Conversion {
+            entry_id,
+            core,
+            account,
+            started,
+            fetched,
+        } = prepared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| HaloError::invalid("The conversion was already used."))?;
+        let (entry, current) = self.icloud_core(&entry_id)?;
+        if !Arc::ptr_eq(&current, &core) {
+            return Err(HaloError::invalid("The iCloud vault changed."));
+        }
+        // iCloud was still syncing while the grant was in flight.
+        self.check_move_destination(&core)?;
+        core.verify_vault_key(&fetched.verified.keys.vk)?;
+        self.with_current_recovery(&account, |_| ())?;
+        let session = account.session;
+        let me = self.keys_copy()?;
         drop(
             session
                 .signed_in_guard()

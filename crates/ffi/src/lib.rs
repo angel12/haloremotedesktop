@@ -107,7 +107,7 @@ pub use server_members::{
     CredentialChoice, CredentialScope, FingerprintInfo, KeyTrust, MemberInfo, MemberRole,
     MembersInfo, PendingRecoverInfo, UserCandidate, VaultMembers,
 };
-pub use server_move::ServerMoveProgress;
+pub use server_move::{MovedVaultConversion, ServerMoveProgress};
 pub use server_recovery::{HolderInfo, RecoveryRole, RecoveryStatus};
 pub use server_recovery_requests::{
     RecoveryRequestInfo, RecoveryRequestView, RequestVaultInfo, RequestVaultState,

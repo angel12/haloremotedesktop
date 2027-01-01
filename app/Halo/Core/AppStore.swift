@@ -1214,6 +1214,7 @@ final class AppStore {
     func convertMovedVault(_ vault: VaultStore, server: ServerStore) async throws {
         let (account, id) = (server.account, vault.id)
         let attempt = try account.beginKeyPairUnlock()
+        let conversion = try await Task.detached { try account.prepareMovedVault(entryId: id) }.value
         await beginAccountChange()
         defer { endAccountChange() }
         try Task.checkCancellation()
@@ -1223,7 +1224,7 @@ final class AppStore {
         await vault.sync?.shutDown()
         let entry: VaultEntry
         do {
-            entry = try await Task.detached { try account.convertMovedVault(entryId: id) }.value
+            entry = try await Task.detached { try account.commitMovedVault(prepared: conversion) }.value
         } catch {
             await vault.sync?.finishRestore()
             throw error

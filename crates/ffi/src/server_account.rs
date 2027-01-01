@@ -1708,6 +1708,9 @@ impl ServerAccount {
         private_key: Option<Vec<u8>>,
     ) -> Result<(), HaloError> {
         let refresh_token = Zeroizing::new(refresh_token);
+        // A finish that started before resume may still be locking its new entry.
+        let registry = self.registry()?;
+        let _change = registry.begin_account_change(&self.account_id())?;
         if refresh_token.trim().is_empty() && self.shared.session().is_err() {
             return Err(HaloError::new(
                 ErrorKind::SignedOut,

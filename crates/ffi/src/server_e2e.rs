@@ -289,15 +289,17 @@ fn the_icloud_vault_moves_and_a_second_device_converts() {
         .registry
         .begin_account_change(&b.info().account_id)
         .unwrap();
+    assert!(matches!(b.resume(String::new(), None), Err(e) if e.kind() == crate::ErrorKind::InUse));
+    let prepared = b.prepare_moved_vault(entry_p.id.clone()).unwrap();
     assert!(
-        matches!(b.convert_moved_vault(entry_p.id.clone()), Err(e) if e.kind() == crate::ErrorKind::InUse)
+        matches!(b.commit_moved_vault(prepared.clone()), Err(e) if e.kind() == crate::ErrorKind::InUse)
     );
     assert!(matches!(
         phone.registry.entry(&entry_p.id).unwrap().kind,
         VaultKind::Icloud
     ));
     drop(replacing);
-    let converted = b.convert_moved_vault(entry_p.id.clone()).unwrap();
+    let converted = b.commit_moved_vault(prepared).unwrap();
     assert_eq!(converted.id, entry_p.id);
     assert!(matches!(converted.kind, VaultKind::Server { .. }));
     assert_eq!(sync_p.moved_to().unwrap(), None);
