@@ -1155,11 +1155,15 @@ final class AppStore {
         guard await canFinish() else { return }
         let sent = await iCloudHasSent(vault)
         guard current() else { return }
-        guard sent else {
+        if !sent {
             // A fetch during the send can block a queued save without another send callback.
             guard await canFinish() else { return }
-            if moves[entryId] == nil { moves[entryId] = .waitingForICloud(uploaded: 0) }
-            return
+            // onSent refreshes status before calling us. A concurrent finish
+            // is coalesced above, so consume its result before returning.
+            guard vault.sync?.allSent == true else {
+                if moves[entryId] == nil { moves[entryId] = .waitingForICloud(uploaded: 0) }
+                return
+            }
         }
         // Keep sign-in reconciliation and sign-out out of the registry switch.
         await beginAccountChange()

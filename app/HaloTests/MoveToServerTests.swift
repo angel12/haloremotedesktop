@@ -125,16 +125,28 @@ final class MoveToServerTests: XCTestCase {
             XCTFail("\(String(describing: store.moves[vault.id]))")
         }
 
-        // Two finishes at once (a send and a launch retry): one switch. Test builds can't
-        // reach iCloud, so the switch is stood in for.
+        // Two finishes at once (a send and a launch retry): one real switch.
         let calls = Counter()
-        var switched = vault.entry
-        switched.kind = .server(url: server.url, accountId: server.id)
-        let result = switched
-        store.finishMoveCall = { _, _ in
+        store.finishMoveCall = { account, id in
             calls.add()
-            Thread.sleep(forTimeInterval: 0.2)
-            return result
+            return try account.finishMoveToServer(entryId: id)
+        }
+        // A successful background send can overtake an incomplete send result.
+        let engine = try XCTUnwrap(vault.core).sync()
+        try engine.enable(account: "_account")
+        _ = try engine.initialFetchDone()
+        store.iCloudHasSent = { target in
+            do {
+                for _ in 0..<2 {
+                    for change in try engine.pendingChanges(limit: 100) {
+                        let out = try XCTUnwrap(engine.outgoing(id: change.id))
+                        _ = try engine.pushSucceeded(id: change.id, version: Data([1]), generation: out.generation)
+                    }
+                }
+                target.sync?.refresh()
+                XCTAssertTrue(target.sync?.allSent == true)
+            } catch { XCTFail(String(describing: error)) }
+            return false
         }
         await store.beginAccountChange()
         async let first: Void = store.finishMove(vault.id)
