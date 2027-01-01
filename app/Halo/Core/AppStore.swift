@@ -88,6 +88,7 @@ final class AppStore {
     /// can't flash before the Recovery Key screen.
     @ObservationIgnored private var creating = false
     @ObservationIgnored private var wasInBackground = false
+    @ObservationIgnored private var lockGeneration: UInt64 = 0
     /// When each server account's Halo passphrase was last entered.
     @ObservationIgnored let passphrases: PassphraseSchedule
     /// Moves whose upload finished, waiting for iCloud before they finish: entry → account.
@@ -397,6 +398,7 @@ final class AppStore {
     /// vault whose key is there unlocks. The item from before multiple vaults is read too
     /// and moves to the vault it opens (spec §6 step 4).
     func unlockWithBiometrics() async {
+        let generation = lockGeneration
         let locked = vaults.filter { $0.phase == .locked }
         let waiting = servers.filter { !$0.resumed && !$0.needsSignIn }
         let devices = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0.info.deviceId) })
@@ -416,21 +418,14 @@ final class AppStore {
             message = presentableMessage(error)
             return
         }
+        guard generation == lockGeneration else { return }
         // The pre-multi-vault item is offered to each vault without its own item until one
         // accepts it; it goes only once saved under its owner, or when every vault refused it.
         var legacy = keys[VaultKeyAccount.legacy]
         var legacyRefusals = Set<String>()
         var notices: [(VaultStore, String)] = []
-        let unlockedServers = await resumeServers(waiting, devices: devices, keys: keys)
-        // A resume may have finished a move Rust repaired: such a vault's store was replaced.
-        for vault in locked.compactMap({ self.vault($0.id) }) where vault.phase == .locked {
-            if let accountId = vault.serverAccountId {
-                guard unlockedServers.contains(accountId), let server = server(accountId) else { continue }
-                do {
-                    try await vault.unlock(fromGrantOf: server.account)
-                    noteOpened(vault, on: server)
-                } catch { notices.append((vault, presentableMessage(error))) }
-            } else if let own = keys[vault.key.account] {
+        func unlockLocal(_ vault: VaultStore) async {
+            if let own = keys[vault.key.account] {
                 switch await vault.unlock(withKey: own) {
                 case .unlocked: break
                 case .wrongKey:
@@ -451,6 +446,36 @@ final class AppStore {
                 case .failed(let text):
                     notices.append((vault, text))
                 }
+            }
+        }
+
+        // Only a pending iCloud move needs server repair before we choose its key.
+        let pending = Set(servers.flatMap { $0.account.pendingMoves() })
+        for vault in locked where !vault.isServer && !pending.contains(vault.id) {
+            await unlockLocal(vault)
+            guard generation == lockGeneration else { vault.lock(); return }
+        }
+        derivePhase()
+
+        if !waiting.isEmpty || !pending.isEmpty || servers.contains(where: { keys[$0.privateKeyAccount] != nil }) {
+            await beginAccountChange()
+            defer { endAccountChange() }
+            guard generation == lockGeneration else { return }
+            let unlocked = await resumeServers(waiting, devices: devices, keys: keys, generation: generation)
+            guard generation == lockGeneration else { return }
+            // Hold the queue through grant unlock. Sign-out must lock the vault last.
+            for original in locked where original.isServer || pending.contains(original.id) {
+                guard let vault = vault(original.id), vault.phase == .locked else { continue }
+                if let id = vault.serverAccountId {
+                    guard unlocked.contains(id), let server = server(id) else { continue }
+                    do {
+                        try await vault.unlock(fromGrantOf: server.account)
+                        if generation == lockGeneration { noteOpened(vault, on: server) }
+                    } catch { notices.append((vault, presentableMessage(error))) }
+                } else {
+                    await unlockLocal(vault)
+                }
+                guard generation == lockGeneration else { vault.lock(); return }
             }
         }
         // A previous save may have failed while leaving the owner unlocked. Skipping it
@@ -488,6 +513,7 @@ final class AppStore {
     /// Lock and auto-lock lock every vault.
     /// Server accounts forget their unlocked key pairs too; the Keychain keeps the bytes.
     func lock() {
+        lockGeneration &+= 1
         for vault in vaults { vault.lock() }
         for server in servers { server.lockKeyPair() }
         derivePhase()
@@ -732,7 +758,7 @@ final class AppStore {
     @ObservationIgnored private var changingAccount = false
     @ObservationIgnored private var accountWaiters: [CheckedContinuation<Void, Never>] = []
 
-    private func beginAccountChange() async {
+    func beginAccountChange() async {
         if changingAccount {
             await withCheckedContinuation { accountWaiters.append($0) }
         } else {
@@ -740,7 +766,7 @@ final class AppStore {
         }
     }
 
-    private func endAccountChange() {
+    func endAccountChange() {
         if accountWaiters.isEmpty { changingAccount = false }
         else { accountWaiters.removeFirst().resume() }
     }
@@ -820,11 +846,16 @@ final class AppStore {
     /// Key) unlocks the key pair; its private bytes go into the Keychain and every locked
     /// vault of that server opens.
     func unlockKeyPair(_ server: ServerStore, secret: String, isRecoveryKey: Bool) async throws {
+        let generation = lockGeneration
         let account = server.account
         let handoff = try await Task.detached {
             isRecoveryKey ? try account.unlockKeyPairWithRecovery(code: secret)
                           : try account.unlockKeyPair(passphrase: secret)
         }.value
+        guard generation == lockGeneration, !server.needsSignIn else {
+            server.lockKeyPair()
+            throw CancellationError()
+        }
         if !server.savePrivateKey(handoff) { message = Self.biometricsUnavailable }
         passphrases.record(server.id)
         server.refresh()
@@ -980,7 +1011,8 @@ final class AppStore {
         passphrases.forget(server.id)
         server.refresh()
         for vault in vaults where vault.serverAccountId == server.id {
-            vault.refreshPhase()
+            // Invalidate detached grant unlocks started outside biometric resume too.
+            vault.lock()
             if workspace.sheet?.vault == vault.id { workspace.sheet = nil }
         }
         derivePhase()
@@ -1330,11 +1362,9 @@ final class AppStore {
     /// listener is already set), and hands the key pair to accounts already running.
     /// Returns the accounts whose key pair is now unlocked from the Keychain.
     private func resumeServers(_ waiting: [ServerStore], devices: [String: String],
-                               keys: [String: Data]) async -> Set<String> {
-        // Keep the biometric prompt outside the queue. Ignore credentials read
-        // for a device that was replaced while the prompt was open.
-        await beginAccountChange()
-        defer { endAccountChange() }
+                               keys: [String: Data], generation: UInt64) async -> Set<String> {
+        // The caller holds the account queue. Ignore credentials read for
+        // a device that was replaced while the prompt was open.
         var unlocked: Set<String> = []
         for server in servers where !server.needsSignIn && devices[server.id] == server.info.deviceId {
             let key = keys[server.privateKeyAccount]
@@ -1346,6 +1376,7 @@ final class AppStore {
             } else if key != nil, !server.keyPairUnlocked, server.resumed {
                 await server.resume(refreshToken: "", privateKey: key)
             }
+            guard generation == lockGeneration else { server.lockKeyPair(); return [] }
             if key != nil, server.keyPairUnlocked { unlocked.insert(server.id) }
         }
         await reconcileEntries()
@@ -1367,11 +1398,19 @@ final class AppStore {
         defer { busy = false }
         // Never reconnected this launch (the prompt was cancelled): read its refresh token
         // first, with a prompt of its own. The key pair needs the session.
+        let generation = lockGeneration
+        let device = server.info.deviceId
+        var keys: [String: Data] = [:]
         if !server.resumed, !server.needsSignIn {
-            let devices = [server.id: server.info.deviceId]
-            let keys = (try? await keyStore.load(accounts: [server.refreshTokenAccount], reason: "Unlock Halo")) ?? [:]
-            _ = await resumeServers([server], devices: devices, keys: keys)
-            if !server.resumed, !server.needsSignIn {
+            keys = (try? await keyStore.load(accounts: [server.refreshTokenAccount], reason: "Unlock Halo")) ?? [:]
+        }
+        await beginAccountChange()
+        defer { endAccountChange() }
+        guard generation == lockGeneration, device == server.info.deviceId, !server.needsSignIn else { return false }
+        if !server.resumed {
+            _ = await resumeServers([server], devices: [server.id: device], keys: keys, generation: generation)
+            guard generation == lockGeneration, !server.needsSignIn else { return false }
+            if !server.resumed {
                 let text = "Unlock with Face ID / Touch ID first to reconnect to \(server.host)."
                 if phase == .locked { message = text } else { notify(server, text) }
                 return false

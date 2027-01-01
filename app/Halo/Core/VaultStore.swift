@@ -403,11 +403,18 @@ final class VaultStore: Identifiable {
         case failed(String)
     }
 
+    @ObservationIgnored private var lockGeneration: UInt64 = 0
+
     /// Unlocks with a key read from the Keychain.
     func unlock(withKey key: Data) async -> KeyUnlock {
         guard let core else { return .failed(Self.noCore.userMessage) }
+        let generation = lockGeneration
         do {
             try await Task.detached { try core.unlockWithKey(key: key) }.value
+            guard generation == lockGeneration else {
+                core.lock()
+                return .failed("The vault was locked.")
+            }
         } catch let error as HaloError where error.kind == .wrongVaultKey {
             return .wrongKey
         } catch {
@@ -422,7 +429,12 @@ final class VaultStore: Identifiable {
     /// Returns whether the key was saved.
     func unlock(_ call: @escaping @Sendable (HaloCore) throws -> KeyHandoff) async throws -> Bool {
         guard let core else { throw Self.noCore }
+        let generation = lockGeneration
         let handoff = try await Task.detached { try call(core) }.value
+        guard generation == lockGeneration else {
+            core.lock()
+            throw CancellationError()
+        }
         let saved = (try? key.save(key: handoff.bytes)) != nil
         refreshPhase()
         snapshotIfDue()
@@ -434,11 +446,16 @@ final class VaultStore: Identifiable {
     func unlock(fromGrantOf account: ServerAccount) async throws {
         guard core != nil else { throw Self.noCore }
         let id = id
+        let generation = lockGeneration
         do {
             _ = try await Task.detached { try account.unlockVault(entryId: id) }.value
         } catch {
             noteOpenError(error)
             throw error
+        }
+        guard generation == lockGeneration else {
+            core?.lock()
+            throw CancellationError()
         }
         trustProblem = nil
         refreshPhase()
@@ -446,6 +463,7 @@ final class VaultStore: Identifiable {
     }
 
     func lock() {
+        lockGeneration &+= 1
         core?.lock()
         refreshPhase()
     }

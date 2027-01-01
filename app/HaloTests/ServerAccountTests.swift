@@ -4,6 +4,29 @@ import XCTest
 /// The Server Account sheet's actions against `test-halo-server` (skipped without it).
 @MainActor
 final class ServerAccountTests: XCTestCase {
+    func testLocalUnlockDoesNotWaitForServerAndRelockCancelsQueuedResume() async throws {
+        try XCTSkipUnless(TestHaloServer.isRunning, "test-halo-server isn't running")
+        let store = try await TestVault.unlockedStore()
+        let local = try XCTUnwrap(store.vaults.first)
+        let server = try await TestHaloServer.signIn(store)
+        let remote = try await store.createServerVault(server, name: "Queued unlock")
+        store.lock()
+
+        // Hold the same queue as a slow sign-out without relying on network timing.
+        await store.beginAccountChange()
+        let unlock = Task { await store.unlockWithBiometrics() }
+        let deadline = Date().addingTimeInterval(10)
+        while store.phase != .unlocked && Date() < deadline { await Task.yield() }
+        XCTAssertEqual(local.phase, .unlocked)
+        XCTAssertEqual(remote.phase, .locked)
+        store.lock()
+        store.endAccountChange()
+        await unlock.value
+        XCTAssertFalse(server.keyPairUnlocked)
+        XCTAssertEqual(remote.phase, .locked)
+        XCTAssertEqual(store.phase, .locked)
+    }
+
     /// Sign out locks the server's vaults and forgets its Keychain items but keeps the local
     /// copy; the account can't go while a vault uses it; Remove Local Copies, then it can.
     func testSignOutKeepsLocalCopiesUntilRemovedThenTheAccountGoes() async throws {
