@@ -1990,6 +1990,8 @@ impl ServerAccount {
     /// can't trust is reported (`recovery_key_changed`).
     pub fn unlock_vault(&self, entry_id: String) -> Result<KeyHandoff, HaloError> {
         let core = self.shared.registry()?.core(entry_id.clone())?;
+        // Capture the lock generation before copying keys or fetching a grant.
+        let started = core.locked_header()?;
         // A copy, so no account lock is held while the core unlocks (its
         // outbox hook takes that lock).
         let me = self.shared.keys_copy()?;
@@ -2005,7 +2007,7 @@ impl ServerAccount {
             // The vault opens and moves to its newest keys with nothing else
             // storing a grant or log meanwhile.
             let _held = key_lock.as_ref().map(|l| lock(l));
-            let mut handoff = core.unlock_with_grant(&me, &pins)?;
+            let mut handoff = core.unlock_with_grant_for(started, &me, &pins)?;
             if let Some(fetched) = rotated {
                 // Re-keyed while this device had the vault locked: it opened
                 // with the keys it last cached, and now moves to the new ones.

@@ -139,6 +139,21 @@ impl std::ops::Deref for Creds<'_> {
 pub(crate) struct Inner {
     pub(crate) phase: Phase,
     pub(crate) kdf: KdfParams,
+    lock_generation: u64,
+}
+
+/// A repeated lock cancels earlier unlocks even when the header is unchanged.
+pub(crate) struct LockedHeader {
+    header: VaultHeader,
+    generation: u64,
+}
+
+impl std::ops::Deref for LockedHeader {
+    type Target = VaultHeader;
+
+    fn deref(&self) -> &VaultHeader {
+        &self.header
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -278,7 +293,11 @@ impl HaloCore {
             },
         };
         Ok(Arc::new(Self {
-            inner: Mutex::new(Inner { phase, kdf }),
+            inner: Mutex::new(Inner {
+                phase,
+                kdf,
+                lock_generation: 0,
+            }),
             listener: Mutex::new(None),
             sessions: OnceLock::new(),
             intended_vault_id: OnceLock::new(),
@@ -381,8 +400,9 @@ impl HaloCore {
         });
     }
 
-    pub(crate) fn locked_header(&self) -> Result<VaultHeader, HaloError> {
-        match &self.lock_inner()?.phase {
+    pub(crate) fn locked_header(&self) -> Result<LockedHeader, HaloError> {
+        let inner = self.lock_inner()?;
+        match &inner.phase {
             Phase::Locked { store, header } => {
                 let bytes = store
                     .meta_get(META_HEADER)
@@ -394,7 +414,10 @@ impl HaloCore {
                         "The vault changed. Reopen it before unlocking.",
                     ));
                 }
-                Ok(stored)
+                Ok(LockedHeader {
+                    header: stored,
+                    generation: inner.lock_generation,
+                })
             }
             Phase::Unlocked { .. } => Err(HaloError::invalid("The vault is already unlocked.")),
             Phase::NoVault { .. } => Err(HaloError::invalid("No vault exists yet.")),
@@ -403,7 +426,7 @@ impl HaloCore {
     }
 
     /// Installs a key already verified against `header` and loads the tree.
-    pub(crate) fn install(&self, header: &VaultHeader, key: VaultKey) -> Result<(), HaloError> {
+    pub(crate) fn install(&self, header: &LockedHeader, key: VaultKey) -> Result<(), HaloError> {
         self.install_with(
             header,
             move |current| {
@@ -420,12 +443,15 @@ impl HaloCore {
     /// re-framed under it first, without queueing them for sync.
     pub(crate) fn install_with(
         &self,
-        header: &VaultHeader,
+        header: &LockedHeader,
         keys: impl FnOnce(&VaultHeader) -> VaultKeys,
         server: bool,
     ) -> Result<(), HaloError> {
         {
             let mut inner = self.lock_inner()?;
+            if inner.lock_generation != header.generation {
+                return Err(HaloError::locked());
+            }
             // A move can switch to server sync after the caller read an iCloud
             // key. Check under the same lock as installation, before swapping.
             if !server {
@@ -441,7 +467,7 @@ impl HaloCore {
                 Phase::Locked {
                     store,
                     header: current,
-                } if current == *header => (store, current),
+                } if current == header.header => (store, current),
                 other => {
                     inner.phase = other;
                     return Err(HaloError::invalid("The vault changed while unlocking."));
@@ -503,7 +529,7 @@ impl HaloCore {
 
     pub(crate) fn handoff_and_install(
         &self,
-        header: &VaultHeader,
+        header: &LockedHeader,
         key: VaultKey,
     ) -> Result<KeyHandoff, HaloError> {
         let mut handoff = KeyHandoff {
@@ -936,6 +962,7 @@ impl HaloCore {
                 self.vault_changed();
                 return;
             };
+            inner.lock_generation = inner.lock_generation.wrapping_add(1);
             match std::mem::replace(&mut inner.phase, Phase::Swapping) {
                 Phase::Unlocked { repo, header, .. } => {
                     inner.phase = Phase::Locked {

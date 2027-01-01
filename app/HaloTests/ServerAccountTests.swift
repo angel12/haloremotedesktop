@@ -20,14 +20,22 @@ final class ServerAccountTests: XCTestCase {
 
         // Relocking during verification hides the stale message, but a confirmed
         // wrong passphrase must still count toward the persisted retry limit.
+        for _ in 1..<UnlockThrottle.freeAttempts {
+            _ = await store.unlockWithPassphrase("incorrect", vault: local.id)
+        }
         let attempt = Task { await store.unlockWithPassphrase("incorrect", vault: remote.id) }
         let started = Date().addingTimeInterval(10)
         while !store.busy && Date() < started { await Task.yield() }
         XCTAssertTrue(store.busy)
         store.lock()
+        // The correct secret queues behind the fifth failure before it is recorded.
+        let retry = await store.unlockWithPassphrase(TestHaloServer.passphrase, vault: remote.id)
         let opened = await attempt.value
         XCTAssertFalse(opened)
-        XCTAssertEqual(UnlockThrottle.load(from: root.appending(path: UnlockThrottle.fileName)).failures, 1)
+        XCTAssertFalse(retry)
+        XCTAssertTrue(store.message?.hasPrefix("Too many wrong tries.") == true)
+        XCTAssertEqual(UnlockThrottle.load(from: root.appending(path: UnlockThrottle.fileName)).failures,
+                       UnlockThrottle.freeAttempts)
 
         // Hold the same queue as a slow sign-out without relying on network timing.
         await store.beginAccountChange()

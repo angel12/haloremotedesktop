@@ -450,6 +450,10 @@ final class VaultStore: Identifiable {
         do {
             _ = try await Task.detached { try account.unlockVault(entryId: id) }.value
         } catch {
+            guard generation == lockGeneration else {
+                core?.lock()
+                throw CancellationError()
+            }
             noteOpenError(error)
             throw error
         }

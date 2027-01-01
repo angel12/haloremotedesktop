@@ -523,8 +523,9 @@ final class AppStore {
     func lock() {
         lockGeneration &+= 1
         serverUnlockGeneration = nil
-        for vault in vaults { vault.lock() }
+        // Stop new grant reads before invalidating in-flight vault unlocks.
         for server in servers { server.lockKeyPair() }
+        for vault in vaults { vault.lock() }
         derivePhase()
     }
 
@@ -1442,6 +1443,8 @@ final class AppStore {
                 return false
             }
         }
+        // A verification ahead of us may have activated the retry limit.
+        guard !refusedByThrottle(vault: vaults.first { $0.serverAccountId == server.id }?.id) else { return false }
         do {
             try await unlockKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey)
             guard generation == lockGeneration else { return false }
