@@ -1139,17 +1139,25 @@ final class AppStore {
         // After every suspension: still this iCloud store (not replaced by a reconcile).
         let current = { [unowned self] in self.vault(entryId) === vault && vault.isICloud }
         // A downgraded client cannot drain future edits from a pending move.
-        if let core = vault.core {
+        func canFinish() async -> Bool {
+            guard let core = vault.core else { return current() }
             do { try await Task.detached { try core.checkMoveSchema() }.value }
             catch {
-                if current() { moves[entryId] = .failed(presentableMessage(error)) }
-                return
+                if current() {
+                    moves[entryId] = .failed(presentableMessage(error))
+                    // Stop background retries. The persisted move survives an app update.
+                    if (error as? HaloError)?.kind == .invalid { pendingFinishes[entryId] = nil }
+                }
+                return false
             }
-            guard current() else { return }
+            return current()
         }
+        guard await canFinish() else { return }
         let sent = await iCloudHasSent(vault)
         guard current() else { return }
         guard sent else {
+            // A fetch during the send can block a queued save without another send callback.
+            guard await canFinish() else { return }
             if moves[entryId] == nil { moves[entryId] = .waitingForICloud(uploaded: 0) }
             return
         }
