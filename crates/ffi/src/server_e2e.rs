@@ -117,7 +117,8 @@ fn a_revoked_device_is_signed_out_its_vaults_lock_and_edits_wait() {
         .create_folder(None, "Before".into(), Position::End)
         .unwrap();
     eventually("synced", || name_of(&t.core_b, &folder).is_some());
-    // The phone edits while the server is about to revoke it.
+    // A sheet has captured the account but is still queued when the device is revoked.
+    let attempt = t.b.begin_key_pair_unlock().unwrap();
     let device = Uuid::parse_str(&t.b.info().device_id).unwrap();
     t.h.admin(halo_server::admin::revoke_device(
         &t.h.server.state,
@@ -126,7 +127,14 @@ fn a_revoked_device_is_signed_out_its_vaults_lock_and_edits_wait() {
     ))
     .unwrap();
     eventually("signed out", || t.b.status() == ServerStatus::SignedOut);
+    eventually("revoked vault locked", || {
+        t.core_b.state() == VaultState::Locked
+    });
+    assert!(
+        matches!(t.b.unlock_vault(t.entry_b.id.clone()), Err(e) if e.kind() == crate::ErrorKind::SignedOut)
+    );
     assert_eq!(t.core_b.state(), VaultState::Locked);
+    assert!(!attempt.is_current());
     assert!(*t.phone.listener.status.lock().unwrap() > 0);
     // The Mac is unaffected.
     assert_eq!(t.a.status(), ServerStatus::Synced);

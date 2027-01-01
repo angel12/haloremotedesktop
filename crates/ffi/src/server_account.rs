@@ -765,7 +765,14 @@ impl KeyPairUnlock {
 impl KeyPairUnlock {
     /// Check again when a background result reaches the UI thread.
     pub fn is_current(&self) -> bool {
-        self.account.recovery_inner(&self.started).is_ok()
+        self.account
+            .recovery_inner(&self.started)
+            .is_ok_and(|inner| {
+                !matches!(
+                    inner.sync.as_ref().and_then(ServerSync::halted),
+                    Some(SyncState::SignedOut)
+                )
+            })
     }
 
     /// Later device (or after a sign-in): fetches the key pair and opens it
@@ -2042,9 +2049,9 @@ impl ServerAccount {
     /// Online it first refreshes the vault's grant and member list (verified
     /// as for `attach_vault`, and the cache and checkpoint updated); a
     /// failed check (`KeyChanged`, `MemberLogMismatch`, `KeysMismatch`,
-    /// `WrongVaultKey`) refuses the vault. When the server can't be reached
-    /// or the sign-in is gone, it unlocks from the cached grant and member
-    /// list, with the same checks. The first unlock of a slice 2 vault by its
+    /// `WrongVaultKey`) refuses the vault. When the server can't be reached,
+    /// it unlocks from the cached grant and member list with the same checks.
+    /// A confirmed sign-out requires signing in again. The first unlock of a slice 2 vault by its
     /// owner posts the vault's genesis. A vault that was re-keyed while it was
     /// locked opens and moves to the new keys (the returned key is the new
     /// one). A Manager's unlock starts a rotation in the background when one
@@ -2060,12 +2067,22 @@ impl ServerAccount {
         // A copy, so no account lock is held while the core unlocks (its
         // outbox hook takes that lock).
         let me = self.shared.keys_copy()?;
+        let session = self.shared.session()?;
         let pins = self.pins()?;
         let rotated = if core.state() == crate::VaultState::Locked {
             self.refresh_locked(&core, &me, &pins)?
         } else {
             None
         };
+        // A concurrent request can confirm revocation while the grant fetch
+        // is offline. A later observer lock invalidates the captured header.
+        if block_on(session.is_signed_out())? {
+            return Err(HaloError::new(
+                ErrorKind::SignedOut,
+                "Sign in again.",
+                false,
+            ));
+        }
         let vault = core.header_vault_id();
         let key_lock = vault.map(|v| self.shared.follow.key_lock(v));
         let handoff = {
@@ -2314,7 +2331,7 @@ impl ServerAccount {
         let stored = core.stored_trust()?;
         let fetched = match self.fetch_trust(vault, &stored, Some(core), me) {
             Ok(fetched) => fetched,
-            Err(e) if refuses_vault(&e) => return Err(e),
+            Err(e) if e.kind() == ErrorKind::SignedOut || refuses_vault(&e) => return Err(e),
             // Offline and the like: the cache decides, with the same checks.
             Err(_) => return Ok(None),
         };

@@ -864,7 +864,7 @@ final class AppStore {
         let attempt = try await verifyKeyPair(server, secret: secret, isRecoveryKey: isRecoveryKey)
         await openSheetVaults(of: server, attempt: attempt)
         try Task.checkCancellation()
-        guard generation == lockGeneration, !server.needsSignIn, attempt.isCurrent() else {
+        guard generation == lockGeneration, !server.isSignedOut, attempt.isCurrent() else {
             throw CancellationError()
         }
     }
@@ -877,11 +877,12 @@ final class AppStore {
             isRecoveryKey ? try attempt.unlockKeyPairWithRecovery(code: secret)
                           : try attempt.unlockKeyPair(passphrase: secret)
         }.result
-        guard generation == lockGeneration, !server.needsSignIn, attempt.isCurrent() else {
+        guard generation == lockGeneration, !server.isSignedOut, attempt.isCurrent() else {
             // The lock screen still counts a confirmed failure after relocking.
             // A stale sheet must never enter setup on a missing-pair response.
-            if countStaleFailure, case .failure(let error as HaloError) = result,
-               error.kind == .wrongPassphrase {
+            if case .failure(let error as HaloError) = result,
+               (countStaleFailure && error.kind == .wrongPassphrase)
+                || (generation == lockGeneration && server.isSignedOut && error.kind == .signedOut) {
                 throw error
             }
             throw CancellationError()
@@ -904,22 +905,22 @@ final class AppStore {
     private func openSheetVaults(of server: ServerStore, attempt: KeyPairUnlock) async {
         await beginAccountChange()
         defer { endAccountChange() }
-        guard !Task.isCancelled, attempt.isCurrent(), !server.needsSignIn else { return }
+        guard !Task.isCancelled, attempt.isCurrent(), !server.isSignedOut else { return }
         await openLockedVaults(of: server, attempt: attempt)
     }
 
     private func openLockedVaults(of server: ServerStore, attempt: KeyPairUnlock) async {
         guard server.keyPairUnlocked else { return }
         for vault in vaults where vault.serverAccountId == server.id && vault.phase == .locked {
-            guard attempt.isCurrent(), !server.needsSignIn else { return }
+            guard attempt.isCurrent(), !server.isSignedOut else { return }
             do {
                 try await vault.unlock(fromGrantOf: server.account)
-                guard attempt.isCurrent(), !server.needsSignIn else { return }
+                guard attempt.isCurrent(), !server.isSignedOut else { return }
                 noteOpened(vault, on: server)
             } catch is CancellationError {
                 return
             } catch {
-                guard attempt.isCurrent(), !server.needsSignIn else { return }
+                guard attempt.isCurrent(), !server.isSignedOut else { return }
                 vault.message = presentableMessage(error)
             }
         }
@@ -1403,7 +1404,7 @@ final class AppStore {
     /// passphrase is due. Server vaults open only when their key was read in this prompt.
     func serverItems(resuming waiting: [ServerStore]) -> [String] {
         var items = waiting.map(\.refreshTokenAccount)
-        for server in servers where !server.needsSignIn && !server.passphraseDue {
+        for server in servers where !server.isSignedOut && !server.passphraseDue {
             items.append(server.privateKeyAccount)
         }
         return items
@@ -1417,7 +1418,7 @@ final class AppStore {
         // The caller holds the account queue. Ignore credentials read for
         // a device that was replaced while the prompt was open.
         var unlocked: Set<String> = []
-        for server in servers where !server.needsSignIn && devices[server.id] == server.info.deviceId {
+        for server in servers where !server.isSignedOut && devices[server.id] == server.info.deviceId {
             let key = keys[server.privateKeyAccount]
             if waiting.contains(where: { $0 === server }) {
                 let token = keys[server.refreshTokenAccount].map { String(decoding: $0, as: UTF8.self) }
@@ -1428,7 +1429,7 @@ final class AppStore {
                 await server.resume(refreshToken: "", privateKey: key)
             }
             guard generation == lockGeneration else { server.lockKeyPair(); break }
-            if key != nil, server.keyPairUnlocked { unlocked.insert(server.id) }
+            if key != nil, !server.isSignedOut, server.keyPairUnlocked { unlocked.insert(server.id) }
         }
         await reconcileEntries()
         return unlocked
@@ -1446,7 +1447,7 @@ final class AppStore {
     private func unlockServerVaults(_ server: ServerStore, secret: String, isRecoveryKey: Bool) async -> Bool {
         guard !busy else { return false }
         func needsSignIn() -> Bool {
-            guard server.needsSignIn else { return false }
+            guard server.isSignedOut else { return false }
             let text = "Sign in to \(server.host) again."
             if phase == .locked { message = text } else { notify(server, text) }
             return true
@@ -1492,7 +1493,7 @@ final class AppStore {
             return false
         }
         await openLockedVaults(of: server, attempt: attempt)
-        return generation == lockGeneration && !server.needsSignIn && attempt.isCurrent()
+        return generation == lockGeneration && !server.isSignedOut && attempt.isCurrent()
     }
 
     /// A notice in each locked section of `server`'s vaults.
