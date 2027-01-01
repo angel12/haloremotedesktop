@@ -450,8 +450,12 @@ final class AppStore {
             }
         }
 
-        // Only a pending iCloud move needs server repair before we choose its key.
-        let pending = Set(servers.flatMap { $0.account.pendingMoves() })
+        // Rust may already have switched an entry while Swift is still
+        // shutting down its iCloud driver. Reconcile before choosing its key.
+        var pending = Set(servers.flatMap { $0.account.pendingMoves() })
+        for entry in registry?.vaults() ?? [] where entry.isServer && vault(entry.id)?.isICloud == true {
+            pending.insert(entry.id)
+        }
         for vault in locked where !vault.isServer && !pending.contains(vault.id) {
             await unlockLocal(vault)
             guard generation == lockGeneration else { vault.lock(); return }
@@ -1444,8 +1448,9 @@ final class AppStore {
             unlockSucceeded()
             return true
         } catch {
-            guard generation == lockGeneration else { return false }
+            // A confirmed wrong secret still counts if the screen has relocked.
             let text = unlockFailed(error)
+            guard generation == lockGeneration else { return false }
             if phase == .locked { message = text } else { notify(server, text) }
             return false
         }

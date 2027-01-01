@@ -763,8 +763,15 @@ mod tests {
         assert_eq!(a.pending_moves(), vec![entry.id.clone()]);
         send_to_icloud(&core);
 
+        let old_key = core.vault_key().unwrap().as_bytes().to_vec();
         let switched = a.finish_move_to_server(entry.id.clone()).unwrap();
         assert!(a.pending_moves().is_empty());
+        // Swift may still have the iCloud store and its Keychain item while
+        // reconciling the registry. Only the server grant may open it now.
+        core.lock();
+        assert_eq!(kind(core.unlock_with_key(old_key)), ErrorKind::Invalid);
+        assert_eq!(core.state(), crate::VaultState::Locked);
+        a.unlock_vault(entry.id.clone()).unwrap();
         assert_eq!((switched.id.clone(), switched.order), (entry.id.clone(), 0));
         assert!(switched.kind.is_server());
         assert!(core.has_icloud_copy().unwrap());

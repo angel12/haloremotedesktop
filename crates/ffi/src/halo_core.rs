@@ -426,6 +426,17 @@ impl HaloCore {
     ) -> Result<(), HaloError> {
         {
             let mut inner = self.lock_inner()?;
+            // A move can switch to server sync after the caller read an iCloud
+            // key. Check under the same lock as installation, before swapping.
+            if !server {
+                if let Phase::Locked { store, .. } = &inner.phase {
+                    if crate::sync::server_store(store)? {
+                        return Err(HaloError::invalid(
+                            "This vault is on a server. Unlock it with your server account.",
+                        ));
+                    }
+                }
+            }
             let (store, current) = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
                 Phase::Locked {
                     store,

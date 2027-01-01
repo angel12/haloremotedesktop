@@ -366,7 +366,7 @@ fn moved_away(store: &Store) -> Result<bool, HaloError> {
     Ok(store.meta_get(META_MOVED_TO).map_err(st)?.is_some())
 }
 
-fn server_store(store: &Store) -> Result<bool, HaloError> {
+pub(crate) fn server_store(store: &Store) -> Result<bool, HaloError> {
     Ok(phase_of(store).map_err(st)? != SyncPhase::Off
         && store
             .meta_get(META_ACCOUNT)

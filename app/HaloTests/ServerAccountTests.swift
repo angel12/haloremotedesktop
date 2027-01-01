@@ -8,7 +8,8 @@ final class ServerAccountTests: XCTestCase {
         try XCTSkipUnless(TestHaloServer.isRunning, "test-halo-server isn't running")
         let auto = AutoLock(defaults: try ServerStoreTests.freshDefaults())
         auto.timeoutSeconds = 0
-        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: EphemeralKeyStore(), autoLock: auto)
+        let root = URL(filePath: TestVault.freshDir())
+        let store = AppStore(root: root, keyStore: EphemeralKeyStore(), autoLock: auto)
         await store.start()
         await store.createVault(passphrase: "pw")
         store.confirmRecoveryKeySaved()
@@ -16,6 +17,17 @@ final class ServerAccountTests: XCTestCase {
         let server = try await TestHaloServer.signIn(store)
         let remote = try await store.createServerVault(server, name: "Queued unlock")
         store.lock()
+
+        // Relocking during verification hides the stale message, but a confirmed
+        // wrong passphrase must still count toward the persisted retry limit.
+        let attempt = Task { await store.unlockWithPassphrase("incorrect", vault: remote.id) }
+        let started = Date().addingTimeInterval(10)
+        while !store.busy && Date() < started { await Task.yield() }
+        XCTAssertTrue(store.busy)
+        store.lock()
+        let opened = await attempt.value
+        XCTAssertFalse(opened)
+        XCTAssertEqual(UnlockThrottle.load(from: root.appending(path: UnlockThrottle.fileName)).failures, 1)
 
         // Hold the same queue as a slow sign-out without relying on network timing.
         await store.beginAccountChange()
