@@ -145,6 +145,7 @@ pub(crate) struct Inner {
 /// A repeated lock cancels earlier unlocks even when the header is unchanged.
 pub(crate) struct LockedHeader {
     header: VaultHeader,
+    pub(crate) session: Option<Arc<halo_sync_http::Session>>,
     generation: u64,
 }
 
@@ -416,6 +417,7 @@ impl HaloCore {
                 }
                 Ok(LockedHeader {
                     header: stored,
+                    session: None,
                     generation: inner.lock_generation,
                 })
             }
@@ -505,11 +507,33 @@ impl HaloCore {
                         unreadable: (loaded.unreadable + creds.unreadable) as u32,
                         newer_schema: (loaded.newer_schema + creds.newer_schema) as u32,
                     };
+                    let credentials = creds.credentials.into_iter().map(|c| (c.id, c)).collect();
+                    // Sign-out and publication must be ordered even before
+                    // the sync observer reaches this particular vault.
+                    let _permit = match header
+                        .session
+                        .as_ref()
+                        .map(|s| s.signed_in_guard())
+                        .transpose()
+                    {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            inner.phase = Phase::Locked {
+                                store: repo.into_store(),
+                                header: current,
+                            };
+                            return Err(HaloError::new(
+                                crate::ErrorKind::SignedOut,
+                                "Sign in again.",
+                                false,
+                            ));
+                        }
+                    };
                     inner.phase = Phase::Unlocked {
                         repo,
                         header: current,
                         tree: loaded.tree,
-                        credentials: creds.credentials.into_iter().map(|c| (c.id, c)).collect(),
+                        credentials,
                         status,
                     };
                 }

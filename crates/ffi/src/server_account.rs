@@ -2063,26 +2063,17 @@ impl ServerAccount {
     pub fn unlock_vault(&self, entry_id: String) -> Result<KeyHandoff, HaloError> {
         let core = self.shared.registry()?.core(entry_id.clone())?;
         // Capture the lock generation before copying keys or fetching a grant.
-        let started = core.locked_header()?;
+        let mut started = core.locked_header()?;
         // A copy, so no account lock is held while the core unlocks (its
         // outbox hook takes that lock).
         let me = self.shared.keys_copy()?;
-        let session = self.shared.session()?;
+        started.session = Some(self.shared.session()?);
         let pins = self.pins()?;
         let rotated = if core.state() == crate::VaultState::Locked {
             self.refresh_locked(&core, &me, &pins)?
         } else {
             None
         };
-        // A concurrent request can confirm revocation while the grant fetch
-        // is offline. A later observer lock invalidates the captured header.
-        if block_on(session.is_signed_out())? {
-            return Err(HaloError::new(
-                ErrorKind::SignedOut,
-                "Sign in again.",
-                false,
-            ));
-        }
         let vault = core.header_vault_id();
         let key_lock = vault.map(|v| self.shared.follow.key_lock(v));
         let handoff = {
@@ -2309,8 +2300,8 @@ impl ServerAccount {
     }
 
     /// The locked vault's refresh of its cached grant and member list before
-    /// it opens. Failing checks propagate; any other failure (offline, signed
-    /// out) leaves the cache as it is. A vault that was re-keyed since its
+    /// it opens. Failed checks and confirmed sign-out refuse the unlock.
+    /// Offline, the cache still applies. A vault that was re-keyed since its
     /// cache was written is not cached yet. Its records, header and cache
     /// still belong together under the old keys, so it opens with them first,
     /// and the caller moves it to the returned new state
@@ -3255,6 +3246,28 @@ mod tests {
             kind(account.resume("x".into(), Some(vec![1, 2, 3]))),
             ErrorKind::Invalid
         );
+    }
+
+    #[test]
+    fn revocation_before_grant_install_does_not_wait_for_the_observer() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        let a = h.sign_in(&mac).account;
+        a.setup_key_pair("pw".into()).unwrap();
+        let entry = a.create_vault("Home".into()).unwrap();
+        let core = mac.registry.core(entry.id).unwrap();
+        a.stop_sync_for_tests();
+        core.lock();
+        let mut header = core.locked_header().unwrap();
+        let session = a.shared.session().unwrap();
+        header.session = Some(session.clone());
+        let keys = a.keys_copy().unwrap();
+        block_on(session.mark_signed_out(None)).unwrap();
+        assert_eq!(
+            kind(core.unlock_with_grant_for(header, &keys, &a.pins().unwrap())),
+            ErrorKind::SignedOut
+        );
+        assert_eq!(core.state(), VaultState::Locked);
     }
 
     #[test]

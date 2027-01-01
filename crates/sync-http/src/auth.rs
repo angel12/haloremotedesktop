@@ -75,6 +75,21 @@ impl Default for RefreshTiming {
     }
 }
 
+// Independent of the token mutex, which is held across network retries.
+// Never hold this lock across I/O or while acquiring another lock.
+#[derive(Default)]
+struct Revocation(std::sync::Mutex<Option<Option<ErrorCode>>>);
+
+impl Revocation {
+    fn state(&self) -> std::sync::MutexGuard<'_, Option<Option<ErrorCode>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record(&self, reason: Option<ErrorCode>) {
+        self.state().get_or_insert(reason);
+    }
+}
+
 struct Tokens {
     save_failed: watch::Sender<bool>,
     refresh: Zeroizing<String>,
@@ -83,7 +98,7 @@ struct Tokens {
     unsaved: Option<(Zeroizing<String>, Instant)>,
     access: Option<(Zeroizing<String>, Instant)>,
     settings: Option<SessionSettings>,
-    signed_out: Option<Option<ErrorCode>>,
+    revocation: Arc<Revocation>,
     /// The last refresh gave up without knowing whether the server rotated
     /// (and when): the next one waits a backoff before presenting the token.
     outcome_unknown_at: Option<Instant>,
@@ -97,6 +112,7 @@ pub struct Session {
     api: ApiClient,
     sink: Arc<dyn TokenSink>,
     tokens: Arc<Mutex<Tokens>>,
+    revocation: Arc<Revocation>,
     pub(crate) save_failed: watch::Receiver<bool>,
     timing: RefreshTiming,
     /// A copy of the latest settings, readable without waiting for a refresh.
@@ -138,7 +154,7 @@ async fn refresh_task(
     mut t: OwnedMutexGuard<Tokens>,
     stale: Option<String>,
 ) -> Result<Zeroizing<String>, ClientError> {
-    if let Some(reason) = t.signed_out {
+    if let Some(reason) = *t.revocation.state() {
         return Err(ClientError::SignedOut(reason));
     }
     save_pending(sink.as_ref(), &mut t)?;
@@ -161,6 +177,9 @@ async fn refresh_task(
     let first_send = Instant::now();
     let mut delay = timing.backoff;
     let reply = loop {
+        if let Some(reason) = *t.revocation.state() {
+            return Err(ClientError::SignedOut(reason));
+        }
         match api.refresh(&t.refresh).await {
             Ok(reply) => break reply,
             Err(e) if e.is_offline() => {
@@ -181,12 +200,15 @@ async fn refresh_task(
             }
             Err(e) if e.code().is_some_and(ends_session) => {
                 t.access = None;
-                t.signed_out = Some(e.code());
+                t.revocation.record(e.code());
                 return Err(ClientError::SignedOut(e.code()));
             }
             Err(e) => return Err(e),
         }
     };
+    if let Some(reason) = *t.revocation.state() {
+        return Err(ClientError::SignedOut(reason));
+    }
     t.outcome_unknown_at = None;
     t.directory_down_until = None;
     t.refresh = Zeroizing::new(reply.refresh);
@@ -217,6 +239,7 @@ impl Session {
             api,
             sink,
             save_failed: tokens.save_failed.subscribe(),
+            revocation: tokens.revocation.clone(),
             tokens: Arc::new(Mutex::new(tokens)),
             timing: RefreshTiming::default(),
             last_settings: Arc::new(std::sync::Mutex::new(settings)),
@@ -232,7 +255,7 @@ impl Session {
             unsaved: None,
             access: None,
             settings: None,
-            signed_out: None,
+            revocation: Arc::default(),
             outcome_unknown_at: None,
             directory_down_until: None,
         };
@@ -251,7 +274,7 @@ impl Session {
                 Instant::now() + lifetime(&signed_in.settings),
             )),
             settings: Some(signed_in.settings),
-            signed_out: None,
+            revocation: Arc::default(),
             outcome_unknown_at: None,
             directory_down_until: None,
         };
@@ -303,7 +326,17 @@ impl Session {
     }
 
     pub async fn is_signed_out(&self) -> bool {
-        self.tokens.lock().await.signed_out.is_some()
+        self.revocation.state().is_some()
+    }
+
+    /// Serialize a short local state change with confirmed sign-out. Acquire
+    /// this guard last and drop it before callbacks, I/O or further locking.
+    pub fn signed_in_guard(&self) -> Result<impl Drop + '_, ClientError> {
+        let state = self.revocation.state();
+        if let Some(reason) = *state {
+            return Err(ClientError::SignedOut(reason));
+        }
+        Ok(state)
     }
 
     /// True while the last refresh gave up without an answer: the server may
@@ -314,9 +347,8 @@ impl Session {
 
     /// Forgets the tokens: every later call fails with `SignedOut`.
     pub async fn mark_signed_out(&self, reason: Option<ErrorCode>) {
-        let mut t = self.tokens.lock().await;
-        t.access = None;
-        t.signed_out.get_or_insert(reason);
+        self.revocation.record(reason);
+        self.tokens.lock().await.access = None;
     }
 
     async fn refresh(&self, stale: Option<String>) -> Result<Zeroizing<String>, ClientError> {
@@ -339,7 +371,7 @@ impl Session {
     pub async fn access(&self) -> Result<Zeroizing<String>, ClientError> {
         {
             let mut t = self.tokens.lock().await;
-            if let Some(reason) = t.signed_out {
+            if let Some(reason) = *t.revocation.state() {
                 return Err(ClientError::SignedOut(reason));
             }
             save_pending(self.sink.as_ref(), &mut t)?;

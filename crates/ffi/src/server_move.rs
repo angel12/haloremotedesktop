@@ -574,7 +574,11 @@ impl ServerAccount {
             .ok_or_else(|| HaloError::invalid("No vault exists yet."))?;
         // A lock during the fetch must leave the converted vault locked.
         let started = (core.state() == crate::VaultState::Locked)
-            .then(|| core.locked_header())
+            .then(|| {
+                let mut header = core.locked_header()?;
+                header.session = Some(self.recovery_session()?.session);
+                Ok::<_, HaloError>(header)
+            })
             .transpose()?;
         let me = self.keys_copy()?;
         // The vault's member list and grant, verified; the key must be this
@@ -590,9 +594,9 @@ impl ServerAccount {
         )?;
         if let Some(header) = started.filter(|_| core.state() == crate::VaultState::Locked) {
             // The registry switch is committed. Finish attaching even if a
-            // newer lock cancelled opening the cached grant.
+            // newer lock or sign-out cancelled opening the cached grant.
             if let Err(error) = core.unlock_with_grant_for(header, &me, &self.pins()?) {
-                if error.kind() != ErrorKind::Locked {
+                if !matches!(error.kind(), ErrorKind::Locked | ErrorKind::SignedOut) {
                     return Err(error);
                 }
             }
