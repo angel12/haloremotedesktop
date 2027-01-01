@@ -160,7 +160,8 @@ impl std::ops::Deref for LockedHeader {
 #[derive(uniffi::Object)]
 pub struct HaloCore {
     // Restore replaces the store. A local move spans several separate inner locks.
-    store_change: Mutex<()>,
+    // Count replacements even when the backup has the same key and header.
+    store_change: Mutex<u64>,
     inner: Mutex<Inner>,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
     /// Created on the first `open_ssh`; sessions run on the process-wide runtime.
@@ -309,11 +310,11 @@ impl HaloCore {
             proxmox_seen: Mutex::new(HashMap::new()),
             server_hook: Mutex::new(None),
             access_memo: Mutex::default(),
-            store_change: Mutex::new(()),
+            store_change: Mutex::new(0),
         }))
     }
 
-    pub(crate) fn begin_store_change(&self) -> Result<MutexGuard<'_, ()>, HaloError> {
+    pub(crate) fn begin_store_change(&self) -> Result<MutexGuard<'_, u64>, HaloError> {
         self.store_change
             .try_lock()
             .map_err(|_| HaloError::in_use("A move or restore is in progress. Try again.".into()))
@@ -697,7 +698,7 @@ impl HaloCore {
         let restored_header = VaultHeader::from_json(&bytes).map_err(HaloError::from_vault)?;
         let outcome;
         {
-            let _change = self.begin_store_change()?;
+            let mut generation = self.begin_store_change()?;
             let mut inner = self.lock_inner()?;
             let store = match &inner.phase {
                 Phase::Unlocked { repo, .. } => repo.store(),
@@ -719,6 +720,7 @@ impl HaloCore {
                 Phase::Locked { store, .. } | Phase::NoVault { store } => store,
                 Phase::Swapping => unreachable!("phase checked under the lock"),
             };
+            *generation = generation.wrapping_add(1);
             outcome = replace(&mut store, &staged);
             // Never retain a decrypted tree after replacement was attempted. If reading
             // fails, stay locked; corruption must never become an empty-vault state.

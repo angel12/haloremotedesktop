@@ -53,6 +53,7 @@ const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 pub struct MovedVaultConversion(Mutex<Option<Conversion>>);
 
 struct Conversion {
+    store_generation: u64,
     entry_id: String,
     core: Arc<HaloCore>,
     account: crate::server_account::RecoverySession,
@@ -123,6 +124,8 @@ impl HaloCore {
     pub(crate) fn set_moved_to(&self, url: &str) -> Result<(), HaloError> {
         let url = url.to_owned();
         self.write(move |repo, _, _, now| {
+            // iCloud can deliver newer records while the upload is running.
+            check_move_schema(repo.store())?;
             let mut settings = repo
                 .load_vault_settings()
                 .map_err(HaloError::from_repo)?
@@ -182,6 +185,12 @@ impl HaloCore {
 
 #[uniffi::export]
 impl HaloCore {
+    /// Check before uploading and when resuming a move from another app version.
+    pub fn check_move_schema(&self) -> Result<(), HaloError> {
+        self.with_vault_store(check_move_schema)?;
+        Ok(())
+    }
+
     /// True on the device that moved this vault to a server, until
     /// `forget_icloud_copy`: offer "Delete iCloud Copy…".
     pub fn has_icloud_copy(&self) -> Result<bool, HaloError> {
@@ -192,6 +201,15 @@ impl HaloCore {
     pub fn forget_icloud_copy(&self) -> Result<(), HaloError> {
         self.set_meta(META_ICLOUD_COPY, None)
     }
+}
+
+fn check_move_schema(store: &halo_core_store::Store) -> Result<(), HaloError> {
+    if store.has_future_records().map_err(st)? {
+        return Err(HaloError::invalid(
+            "Update Halo before moving this vault. It contains changes from a newer version.",
+        ));
+    }
+    Ok(())
 }
 
 // Conflicts are retries of an interrupted batch. Refusals must never
@@ -245,6 +263,7 @@ impl ServerAccount {
             ));
         }
         let core = registry.core(entry.id.clone())?;
+        core.check_move_schema()?;
         Ok((entry, core))
     }
 
@@ -315,6 +334,7 @@ impl ServerAccount {
         progress: &mut MoveProgress,
     ) -> Result<(u32, u32), HaloError> {
         let (mut rows, reframed) = core.with_unlocked(|repo, _, _, _| {
+            check_move_schema(repo.store())?;
             let rows = repo.store().all_records().map_err(st)?;
             let reframed = match &keys.cak {
                 Some((id, cak)) if *id != CAK_DERIVED_KEY_ID => repo
@@ -605,6 +625,7 @@ impl ServerAccount {
         entry_id: String,
     ) -> Result<Arc<MovedVaultConversion>, HaloError> {
         let (_, core) = self.icloud_core(&entry_id)?;
+        let store_generation = *core.begin_store_change()?;
         self.check_move_destination(&core)?;
         let vault = core
             .header_vault_id()
@@ -624,6 +645,7 @@ impl ServerAccount {
         let fetched = self.fetch_trust(vault, &core.stored_trust()?, Some(&core), &me)?;
         Ok(Arc::new(MovedVaultConversion(Mutex::new(Some(
             Conversion {
+                store_generation,
                 entry_id,
                 core,
                 account,
@@ -642,6 +664,7 @@ impl ServerAccount {
         let registry = self.registry()?;
         let _change = registry.begin_account_change(&self.account_id())?;
         let Conversion {
+            store_generation,
             entry_id,
             core,
             account,
@@ -660,7 +683,14 @@ impl ServerAccount {
         }
         // A same-vault restore can preserve the grant key and move marker
         // but replace the header that unlock will check after the switch.
-        let _store_change = core.begin_store_change()?;
+        let current_generation = core.begin_store_change()?;
+        if *current_generation != store_generation {
+            return Err(HaloError::new(
+                ErrorKind::Invalid,
+                "The vault was restored. Try again.",
+                true,
+            ));
+        }
         if let Some(header) = &started {
             core.check_move_header(header)?;
         }
@@ -771,6 +801,43 @@ mod tests {
     }
 
     #[test]
+    fn future_edits_block_a_move_before_the_server_upload() {
+        let h = Harness::new();
+        let device = Device::new("Mac");
+        let account = h.sign_in(&device).account;
+        account.setup_key_pair("pw".into()).unwrap();
+        let (entry, core) = icloud_vault(&device, 0);
+        let id = Uuid::new_v4();
+        {
+            let mut inner = core.lock_inner().unwrap();
+            let Phase::Unlocked { repo, .. } = &mut inner.phase else {
+                unreachable!()
+            };
+            repo.store_mut()
+                .put_local(
+                    &RecordRow {
+                        id,
+                        rtype: halo_core_store::RTYPE_NODE.into(),
+                        schema: halo_core_model::SCHEMA_VERSION + 1,
+                        envelope: vec![8],
+                        deleted: false,
+                        version: None,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        let error = account.move_vault_to_server(entry.id).unwrap_err();
+        assert!(error.to_string().contains("Update Halo"));
+        assert!(account.list_vaults().unwrap().is_empty());
+        assert!(core.settings_moved_to().unwrap().is_none());
+        assert!(core
+            .with_vault_store(|s| Ok(s.outbox_entry(id).map_err(st)?.is_some()))
+            .unwrap()
+            .unwrap());
+    }
+
+    #[test]
     fn restore_invalidates_a_prepared_conversion() {
         let h = Harness::new();
         let device = Device::new("Mac");
@@ -785,6 +852,7 @@ mod tests {
         let backup = path.to_str().unwrap();
         core.export_backup(backup.into()).unwrap();
         core.change_passphrase("pw".into(), "new".into()).unwrap();
+        let unlocked = account.prepare_moved_vault(entry.id.clone()).unwrap();
         core.lock();
         let prepared = account.prepare_moved_vault(entry.id.clone()).unwrap();
         let change = core.begin_store_change().unwrap();
@@ -793,9 +861,11 @@ mod tests {
         );
         drop(change);
         core.restore_backup(backup.into()).unwrap();
-        assert!(
-            matches!(account.commit_moved_vault(prepared), Err(e) if e.kind() == ErrorKind::Invalid)
-        );
+        for attempt in [prepared, unlocked] {
+            assert!(
+                matches!(account.commit_moved_vault(attempt), Err(e) if e.kind() == ErrorKind::Invalid)
+            );
+        }
         assert_eq!(
             device.registry.entry(&entry.id).unwrap().kind,
             VaultKind::Icloud

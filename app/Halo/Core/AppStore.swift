@@ -1138,6 +1138,15 @@ final class AppStore {
         defer { finishing.remove(entryId) }
         // After every suspension: still this iCloud store (not replaced by a reconcile).
         let current = { [unowned self] in self.vault(entryId) === vault && vault.isICloud }
+        // A downgraded client cannot drain future edits from a pending move.
+        if let core = vault.core {
+            do { try await Task.detached { try core.checkMoveSchema() }.value }
+            catch {
+                if current() { moves[entryId] = .failed(presentableMessage(error)) }
+                return
+            }
+            guard current() else { return }
+        }
         let sent = await iCloudHasSent(vault)
         guard current() else { return }
         guard sent else {
