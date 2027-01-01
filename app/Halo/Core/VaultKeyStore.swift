@@ -64,19 +64,52 @@ struct KeychainVault: VaultKeyStore {
         return query
     }
 
+    private static let writeLock = NSLock()
+
+    // Advance around three fixed names. Normally just one exists. If an add
+    // committed before a crash, the successor of the other item is newer,
+    // including across wraparound. No clock or separate commit marker is needed.
+    private static func slots(_ account: String) -> [String] {
+        [account, account + ".next", account + ".third"]
+    }
+
+    static func currentSlot(_ account: String, exists: (String) throws -> Bool) rethrows -> String? {
+        let names = slots(account)
+        let present = try names.map(exists)
+        for i in names.indices where present[i] && !present[(i + 1) % names.count] {
+            return names[i]
+        }
+        return nil
+    }
+
     func save(key: Data, account: String) throws {
-        delete(account: account)
+        try Self.save(key: key, account: account, exists: Self.exists,
+                      remove: SecItemDelete, add: { SecItemAdd($0, nil) })
+    }
+
+    static func save(key: Data, account: String, exists: (String) throws -> Bool,
+                     remove: (CFDictionary) -> OSStatus, add: (CFDictionary) -> OSStatus) throws {
         var cfError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             nil, Self.accessibility(for: account), .userPresence, &cfError
         ) else {
             throw cfError?.takeRetainedValue() ?? KeychainError(status: errSecParam)
         }
-        var query = Self.query(account)
-        query[kSecValueData as String] = key
-        query[kSecAttrAccessControl as String] = access
-        let status = SecItemAdd(query as CFDictionary, nil)
-        guard status == errSecSuccess else { throw KeychainError(status: status) }
+        try writeLock.withLock {
+            let names = slots(account)
+            let current = try currentSlot(account, exists: exists)
+            let index = current.flatMap { names.firstIndex(of: $0) }
+            let next = names[((index ?? -1) + 1) % names.count]
+            // Finish an interrupted cleanup before inserting another item.
+            if let index { try discard(names[(index + 2) % names.count], remove: remove) }
+            var item = query(next)
+            item[kSecValueData as String] = key
+            item[kSecAttrAccessControl as String] = access
+            let status = add(item as CFDictionary)
+            guard status == errSecSuccess else { throw KeychainError(status: status) }
+            // Insertion commits the new value. A later save retries cleanup.
+            if let current { try? discard(current, remove: remove) }
+        }
     }
 
     /// One prompt for every item: a single query reads all of Halo's items, and only the
@@ -84,7 +117,7 @@ struct KeychainVault: VaultKeyStore {
     /// never prompts (`exists` itself never prompts).
     func load(accounts: [String], reason: String) async throws -> [String: Data] {
         try await Task.detached {
-            guard accounts.contains(where: Self.exists) else { return [:] }
+            guard accounts.contains(where: self.contains) else { return [:] }
             let context = LAContext()
             context.localizedReason = reason
             var query = Self.query(nil)
@@ -99,22 +132,53 @@ struct KeychainVault: VaultKeyStore {
             case errSecItemNotFound, errSecUserCanceled, errSecAuthFailed: return [:]
             default: throw KeychainError(status: status)
             }
-            let wanted = Set(accounts)
+            let wanted = Set(accounts.flatMap(Self.slots))
             var keys: [String: Data] = [:]
             for item in result as? [[String: Any]] ?? [] {
                 guard let account = item[kSecAttrAccount as String] as? String, wanted.contains(account),
                       let data = item[kSecValueData as String] as? Data else { continue }
                 keys[account] = data
             }
-            return keys
+            var selected: [String: Data] = [:]
+            for account in accounts {
+                if let slot = Self.currentSlot(account, exists: { keys[$0] != nil }) {
+                    selected[account] = keys[slot]
+                }
+            }
+            return selected
         }.value
     }
 
-    func delete(account: String) {
-        SecItemDelete(Self.query(account) as CFDictionary)
+    private static func discard(_ name: String, remove: (CFDictionary) -> OSStatus) throws {
+        let status = remove(query(name) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError(status: status)
+        }
     }
 
-    func contains(account: String) -> Bool { Self.exists(account) }
+    func delete(account: String) {
+        do {
+            try Self.delete(account: account, exists: Self.exists, remove: SecItemDelete)
+        } catch {
+            vaultLog.error("Keychain deletion failed")
+        }
+    }
+
+    static func delete(account: String, exists: (String) throws -> Bool,
+                       remove: (CFDictionary) -> OSStatus) throws {
+        try writeLock.withLock {
+            // A partial deletion must never make an obsolete key current again.
+            let current = try currentSlot(account, exists: exists)
+            for name in slots(account) where name != current { try discard(name, remove: remove) }
+            if let current { try discard(current, remove: remove) }
+        }
+    }
+
+    func contains(account: String) -> Bool {
+        Self.writeLock.withLock {
+            Self.slots(account).contains { (try? Self.exists($0)) == true }
+        }
+    }
 
     /// Refresh tokens are rotated by sync while the device may be locked (Halo in the
     /// background), so they are writable after the first unlock; reading still needs
@@ -128,7 +192,7 @@ struct KeychainVault: VaultKeyStore {
     /// Whether an item exists, never prompting. Asking for attributes alone can still show
     /// Face ID / Touch ID for a `.userPresence` item (one extra prompt per unlock), so the
     /// query runs on a context that refuses interaction: an item that would need it exists.
-    private static func exists(_ account: String) -> Bool {
+    private static func exists(_ account: String) throws -> Bool {
         let context = LAContext()
         context.interactionNotAllowed = true
         var query = query(account)
@@ -137,7 +201,11 @@ struct KeychainVault: VaultKeyStore {
         query[kSecUseAuthenticationContext as String] = context
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        return status == errSecSuccess || status == errSecInteractionNotAllowed
+        switch status {
+        case errSecSuccess, errSecInteractionNotAllowed: return true
+        case errSecItemNotFound: return false
+        default: throw KeychainError(status: status)
+        }
     }
 }
 

@@ -12,6 +12,51 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_sync.sql"),
 ];
 
+/// SQLite derives new sidecar modes from the database. Secure it before
+/// SQLite opens it, including files left behind by earlier builds.
+pub(crate) fn prepare_database(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::{fs, io};
+        fn restrict(path: &Path) -> io::Result<()> {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a regular database file",
+                ));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => restrict(path)?,
+            Err(e) => return Err(e),
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            if let Err(e) = restrict(Path::new(&name)) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Local SQLite database. Holds only encrypted envelopes plus sync bookkeeping.
 pub struct Store {
     pub(crate) conn: Connection,
@@ -30,12 +75,14 @@ impl Store {
 
     /// Fails with [`StoreError::TooNew`] if the database was written by a newer build.
     pub(crate) fn open_with(path: &Path, migrations: &[&str]) -> Result<Self, StoreError> {
+        prepare_database(path)?;
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         let current = user_version(&conn)? as usize;
         let backup = if current > 0 && current < migrations.len() {
             let backup_path = path.with_extension(format!("pre-v{}.bak", migrations.len()));
+            prepare_database(&backup_path)?;
             conn.backup(DatabaseName::Main, &backup_path, None)?;
             Some(backup_path)
         } else {
@@ -88,6 +135,39 @@ mod tests {
     use super::*;
 
     const V1: &str = MIGRATIONS[0];
+
+    #[test]
+    #[cfg(unix)]
+    fn database_and_exports_are_private_even_after_upgrade() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        drop(Store::open_with(&path, &[V1]).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let s = Store::open(&path).unwrap();
+        let snapshots = dir.path().join("snapshots");
+        let snapshot = s.snapshot_to(&snapshots, "one").unwrap();
+        let export = dir.path().join("export");
+        fs::write(&export, b"old").unwrap();
+        fs::set_permissions(&export, fs::Permissions::from_mode(0o644)).unwrap();
+        s.export_quarantine(&export).unwrap();
+        for file in [
+            path.clone(),
+            path.with_extension("pre-v2.bak"),
+            dir.path().join("db-wal"),
+            dir.path().join("db-shm"),
+            snapshot,
+            export,
+            snapshots,
+        ] {
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o077,
+                0,
+                "{file:?}"
+            );
+        }
+    }
 
     #[test]
     fn file_store_uses_wal() {

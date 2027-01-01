@@ -112,7 +112,7 @@ pub(crate) struct Recorder {
 }
 
 impl ServerAccountListener for Recorder {
-    fn save_refresh_token(&self, _account_id: String, token: String) -> bool {
+    fn save_refresh_token(&self, _account_id: String, _device_id: String, token: String) -> bool {
         self.tokens.lock().unwrap().push(token);
         true
     }

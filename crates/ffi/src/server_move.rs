@@ -24,7 +24,7 @@
 //! [`ServerAccount::convert_moved_vault`] converts its entry in place; its
 //! unsent edits are pushed to the server and merge as usual.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use halo_core_store::RecordRow;
 use halo_core_store::VaultKeys;
@@ -47,6 +47,20 @@ use crate::sync::{META_MOVED_TO, META_SERVER_MOVE};
 pub(crate) const META_ICLOUD_COPY: &str = "server_icloud_copy";
 /// Envelopes per upload request stay well under the server's 16 MiB.
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// One verified fetch, consumable once by the same account and vault.
+#[derive(uniffi::Object)]
+pub struct MovedVaultConversion(Mutex<Option<Conversion>>);
+
+struct Conversion {
+    store_generation: u64,
+    entry_id: String,
+    core: Arc<HaloCore>,
+    account: crate::server_account::RecoverySession,
+    recipient: halo_core_vault::UserPublicKeys,
+    started: Option<crate::halo_core::LockedHeader>,
+    fetched: crate::server_trust::Fetched,
+}
 
 /// Saved in `server_move` while a move runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +124,8 @@ impl HaloCore {
     pub(crate) fn set_moved_to(&self, url: &str) -> Result<(), HaloError> {
         let url = url.to_owned();
         self.write(move |repo, _, _, now| {
+            // iCloud can deliver newer records while the upload is running.
+            check_move_schema(repo.store())?;
             let mut settings = repo
                 .load_vault_settings()
                 .map_err(HaloError::from_repo)?
@@ -169,6 +185,12 @@ impl HaloCore {
 
 #[uniffi::export]
 impl HaloCore {
+    /// Check before uploading and when resuming a move from another app version.
+    pub fn check_move_schema(&self) -> Result<(), HaloError> {
+        self.with_vault_store(check_move_schema)?;
+        Ok(())
+    }
+
     /// True on the device that moved this vault to a server, until
     /// `forget_icloud_copy`: offer "Delete iCloud Copy…".
     pub fn has_icloud_copy(&self) -> Result<bool, HaloError> {
@@ -179,6 +201,27 @@ impl HaloCore {
     pub fn forget_icloud_copy(&self) -> Result<(), HaloError> {
         self.set_meta(META_ICLOUD_COPY, None)
     }
+}
+
+fn check_move_schema(store: &halo_core_store::Store) -> Result<(), HaloError> {
+    if store.has_future_records().map_err(st)? {
+        return Err(HaloError::invalid(
+            "Update Halo before moving this vault. It contains changes from a newer version.",
+        ));
+    }
+    Ok(())
+}
+
+// Conflicts are retries of an interrupted batch. Refusals must never
+// advance the durable checkpoint, even with the right record IDs.
+fn upload_accepted<'a>(
+    ids: impl ExactSizeIterator<Item = &'a str>,
+    results: &[PushResult],
+) -> bool {
+    halo_sync_http::validate_push_results(ids, results).is_ok()
+        && results
+            .iter()
+            .all(|r| matches!(r, PushResult::Ok { .. } | PushResult::Conflict { .. }))
 }
 
 fn record_in(row: &RecordRow) -> RecordIn {
@@ -194,6 +237,23 @@ fn record_in(row: &RecordRow) -> RecordIn {
 }
 
 impl ServerAccount {
+    fn check_move_destination(&self, core: &HaloCore) -> Result<(), HaloError> {
+        let moved = core
+            .meta(META_MOVED_TO)?
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        let same_server = moved
+            .as_deref()
+            .and_then(|m| ServerUrl::parse(m).ok())
+            .is_some_and(|m| m == *self.url());
+        if !same_server {
+            return Err(HaloError::invalid(&format!(
+                "This vault didn't move to {}.",
+                self.host()
+            )));
+        }
+        Ok(())
+    }
+
     fn icloud_core(&self, entry_id: &str) -> Result<(VaultEntry, Arc<HaloCore>), HaloError> {
         let registry = self.registry()?;
         let entry = registry.entry(entry_id)?;
@@ -203,6 +263,7 @@ impl ServerAccount {
             ));
         }
         let core = registry.core(entry.id.clone())?;
+        core.check_move_schema()?;
         Ok((entry, core))
     }
 
@@ -273,6 +334,7 @@ impl ServerAccount {
         progress: &mut MoveProgress,
     ) -> Result<(u32, u32), HaloError> {
         let (mut rows, reframed) = core.with_unlocked(|repo, _, _, _| {
+            check_move_schema(repo.store())?;
             let rows = repo.store().all_records().map_err(st)?;
             let reframed = match &keys.cak {
                 Some((id, cak)) if *id != CAK_DERIVED_KEY_ID => repo
@@ -327,19 +389,12 @@ impl ServerAccount {
                 let request = request.clone();
                 async move { api.push(&access, vault, &request).await }
             })?;
-            let matches = reply.results.len() == batch.len()
-                && reply.results.iter().zip(batch).all(|(result, row)| {
-                    let id = match result {
-                        PushResult::Ok { id, .. }
-                        | PushResult::Conflict { id, .. }
-                        | PushResult::StaleKey { id, .. }
-                        | PushResult::Forbidden { id } => id,
-                    };
-                    *id == row.id.to_string()
-                });
-            if !matches {
+            if !upload_accepted(
+                request.records.iter().map(|r| r.id.as_str()),
+                &reply.results,
+            ) {
                 return Err(HaloError::unexpected(
-                    "The server's answer to the upload didn't match what was sent. Try again.",
+                    "The server didn't accept the full upload. The vault hasn't switched. Try again.",
                 ));
             }
             uploaded += batch.len() as u32;
@@ -352,7 +407,7 @@ impl ServerAccount {
 }
 
 /// The steps of `finish_move_to_server`, in order. Each leaves a state the
-/// next launch can repair ([`repair_moves`]).
+/// next launch can repair ([`repair_move`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FinishStep {
     /// Remember that an iCloud copy exists (for Delete iCloud Copy).
@@ -387,6 +442,15 @@ impl ServerAccount {
                 true,
             ));
         }
+        let registry = self.registry()?;
+        let _change = registry.begin_account_change(&progress.account_id)?;
+        // A locked vault can finish locally before the account has resumed.
+        let session = self.recovery_session().ok();
+        if session.is_none() {
+            registry
+                .clone()
+                .server_account(progress.account_id.clone())?;
+        }
         // An unlocked vault takes the server keys now, so nothing it sends
         // is framed under the derived CAK; a locked one does so at its unlock.
         if core.state() == crate::VaultState::Unlocked {
@@ -402,9 +466,11 @@ impl ServerAccount {
         if last == FinishStep::EnableServer {
             return Ok(entry);
         }
-        let switched =
-            self.registry()?
-                .switch_to_server(&entry.id, &progress.url, &progress.account_id)?;
+        let switched = registry.switch_to_server(&entry.id, &progress.url, &progress.account_id)?;
+        // Sign-out could have swept this account before the entry switched.
+        if session.is_none_or(|s| s.session.signed_in_guard().is_err()) {
+            core.lock();
+        }
         if last == FinishStep::SwitchEntry {
             return Ok(switched);
         }
@@ -424,38 +490,37 @@ impl ServerAccount {
 /// - A `Server` entry of this account whose engine isn't in server mode is
 ///   switched to it.
 /// - A leftover progress record on a `Server` entry is removed.
-pub(crate) fn repair_moves(
+pub(crate) fn repair_move(
     registry: &crate::VaultRegistry,
+    entry: &VaultEntry,
     account_id: &str,
     label: &str,
 ) -> Result<(), HaloError> {
-    for entry in registry.vaults() {
-        let Ok(core) = registry.core(entry.id.clone()) else {
-            continue;
-        };
-        if core.header_vault_id().is_none() {
-            continue;
-        }
-        let progress = core.move_progress().ok().flatten();
-        let server_mode = core.clone().sync().is_server_mode()?;
-        match &entry.kind {
-            VaultKind::Icloud => {
-                if let Some(p) = progress.filter(|p| p.account_id == account_id && server_mode) {
-                    registry.switch_to_server(&entry.id, &p.url, &p.account_id)?;
-                    core.set_meta(META_ICLOUD_COPY, Some(b"1"))?;
-                    core.set_meta(META_SERVER_MOVE, None)?;
-                }
+    let Ok(core) = registry.core(entry.id.clone()) else {
+        return Ok(());
+    };
+    if core.header_vault_id().is_none() {
+        return Ok(());
+    }
+    let progress = core.move_progress().ok().flatten();
+    let server_mode = core.clone().sync().is_server_mode()?;
+    match &entry.kind {
+        VaultKind::Icloud => {
+            if let Some(p) = progress.filter(|p| p.account_id == account_id && server_mode) {
+                registry.switch_to_server(&entry.id, &p.url, &p.account_id)?;
+                core.set_meta(META_ICLOUD_COPY, Some(b"1"))?;
+                core.set_meta(META_SERVER_MOVE, None)?;
             }
-            VaultKind::Server { account_id: a, .. } if a == account_id => {
-                if !server_mode {
-                    core.clone().sync().enable_server(label)?;
-                }
-                if progress.is_some() {
-                    core.set_meta(META_SERVER_MOVE, None)?;
-                }
-            }
-            _ => {}
         }
+        VaultKind::Server { account_id: a, .. } if a == account_id => {
+            if !server_mode {
+                core.clone().sync().enable_server(label)?;
+            }
+            if progress.is_some() {
+                core.set_meta(META_SERVER_MOVE, None)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -551,37 +616,120 @@ impl ServerAccount {
     /// place. Needs the key pair unlocked; unlocks the vault if it was locked.
     /// Local edits not yet sent are pushed to the server and merge as usual.
     pub fn convert_moved_vault(&self, entry_id: String) -> Result<VaultEntry, HaloError> {
-        let (entry, core) = self.icloud_core(&entry_id)?;
-        let moved = core
-            .meta(META_MOVED_TO)?
-            .map(|b| String::from_utf8_lossy(&b).into_owned());
-        let same_server = moved
-            .as_deref()
-            .and_then(|m| ServerUrl::parse(m).ok())
-            .is_some_and(|m| m == *self.url());
-        if !same_server {
-            return Err(HaloError::invalid(&format!(
-                "This vault didn't move to {}.",
-                self.host()
-            )));
-        }
+        self.commit_moved_vault(self.prepare_moved_vault(entry_id)?)
+    }
+
+    /// Fetch and verify the grant before Swift pauses iCloud or queues an account change.
+    pub fn prepare_moved_vault(
+        &self,
+        entry_id: String,
+    ) -> Result<Arc<MovedVaultConversion>, HaloError> {
+        let (_, core) = self.icloud_core(&entry_id)?;
+        let store_generation = *core.begin_store_change()?;
+        self.check_move_destination(&core)?;
         let vault = core
             .header_vault_id()
             .ok_or_else(|| HaloError::invalid("No vault exists yet."))?;
+        // A lock during the fetch must leave the converted vault locked.
+        let account = self.recovery_session()?;
+        let started = (core.state() == crate::VaultState::Locked)
+            .then(|| {
+                let mut header = core.locked_header()?;
+                header.session = Some(account.session.clone());
+                Ok::<_, HaloError>(header)
+            })
+            .transpose()?;
         let me = self.keys_copy()?;
         // The vault's member list and grant, verified; the key must be this
         // vault's (its own header's check).
         let fetched = self.fetch_trust(vault, &core.stored_trust()?, Some(&core), &me)?;
+        Ok(Arc::new(MovedVaultConversion(Mutex::new(Some(
+            Conversion {
+                store_generation,
+                entry_id,
+                core,
+                account,
+                recipient: me.public(),
+                started,
+                fetched,
+            },
+        )))))
+    }
+
+    /// Switch locally after rechecking the identities captured before the network calls.
+    pub fn commit_moved_vault(
+        &self,
+        prepared: Arc<MovedVaultConversion>,
+    ) -> Result<VaultEntry, HaloError> {
+        let registry = self.registry()?;
+        let _change = registry.begin_account_change(&self.account_id())?;
+        let Conversion {
+            store_generation,
+            entry_id,
+            core,
+            account,
+            recipient,
+            started,
+            fetched,
+        } = prepared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| HaloError::invalid("The conversion was already used."))?;
+        let (entry, current) = self.icloud_core(&entry_id)?;
+        if !Arc::ptr_eq(&current, &core) {
+            return Err(HaloError::invalid("The iCloud vault changed."));
+        }
+        // A same-vault restore can preserve the grant key and move marker
+        // but replace the header that unlock will check after the switch.
+        let current_generation = core.begin_store_change()?;
+        if *current_generation != store_generation {
+            return Err(HaloError::new(
+                ErrorKind::Invalid,
+                "The vault was restored. Try again.",
+                true,
+            ));
+        }
+        if let Some(header) = &started {
+            core.check_move_header(header)?;
+        }
+        // iCloud was still syncing while the grant was in flight.
+        self.check_move_destination(&core)?;
         core.verify_vault_key(&fetched.verified.keys.vk)?;
+        self.with_current_recovery(&account, |_| ())?;
+        let session = account.session;
+        let me = self.keys_copy()?;
+        // Recovery or resume can replace keys within the same unlocked session.
+        // Use this same checked pair to open the cached grant after the switch.
+        if me.public() != recipient {
+            return Err(HaloError::new(
+                ErrorKind::KeyChanged,
+                "Your account keys changed. Try moving the vault again.",
+                true,
+            ));
+        }
+        drop(
+            session
+                .signed_in_guard()
+                .map_err(|_| HaloError::new(ErrorKind::SignedOut, "Sign in again.", false))?,
+        );
         core.save_trust_cache(&fetched.cache, self.user_id())?;
         core.clone().sync().enable_server(&self.sync_label())?;
-        let switched = self.registry()?.switch_to_server(
-            &entry.id,
-            &self.url().to_string(),
-            &self.account_id(),
-        )?;
-        if core.state() == crate::VaultState::Locked {
-            core.unlock_with_grant(&me, &self.pins()?)?;
+        let switched =
+            registry.switch_to_server(&entry.id, &self.url().to_string(), &self.account_id())?;
+        // A sign-out before the registry switch could not see this iCloud
+        // entry in its sweep. This also covers a previously unlocked copy.
+        if session.signed_in_guard().is_err() {
+            core.lock();
+        } else if let Some(header) = started.filter(|_| core.state() == crate::VaultState::Locked) {
+            // The registry switch is committed. Finish attaching even if a
+            // newer lock or sign-out cancelled opening the cached grant.
+            if let Err(error) = core.unlock_with_grant_for(header, &me, &self.pins()?) {
+                if !matches!(error.kind(), ErrorKind::Locked | ErrorKind::SignedOut) {
+                    return Err(error);
+                }
+            }
         } else {
             core.adopt_server_keys(fetched.verified.keys)?;
         }
@@ -596,6 +744,26 @@ mod tests {
     use crate::server_members_tests::kind;
     use crate::server_testing::{eventually, Device, Harness};
     use crate::{Position, ServerStatus, VaultState};
+
+    #[test]
+    fn rejected_records_block_the_move_checkpoint() {
+        for rejection in [
+            PushResult::Forbidden { id: "b".into() },
+            PushResult::StaleKey {
+                id: "b".into(),
+                key_id: 2,
+            },
+        ] {
+            let results = [
+                PushResult::Ok {
+                    id: "a".into(),
+                    seq: 1,
+                },
+                rejection,
+            ];
+            assert!(!upload_accepted(["a", "b"].into_iter(), &results));
+        }
+    }
 
     /// An iCloud vault with some folders, sync on (as the driver would leave it).
     fn icloud_vault(device: &Device, folders: usize) -> (VaultEntry, Arc<HaloCore>) {
@@ -630,6 +798,83 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn future_edits_block_a_move_before_the_server_upload() {
+        let h = Harness::new();
+        let device = Device::new("Mac");
+        let account = h.sign_in(&device).account;
+        account.setup_key_pair("pw".into()).unwrap();
+        let (entry, core) = icloud_vault(&device, 0);
+        let id = Uuid::new_v4();
+        {
+            let mut inner = core.lock_inner().unwrap();
+            let Phase::Unlocked { repo, .. } = &mut inner.phase else {
+                unreachable!()
+            };
+            repo.store_mut()
+                .put_local(
+                    &RecordRow {
+                        id,
+                        rtype: halo_core_store::RTYPE_NODE.into(),
+                        schema: halo_core_model::SCHEMA_VERSION + 1,
+                        envelope: vec![8],
+                        deleted: false,
+                        version: None,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        let error = account.move_vault_to_server(entry.id).unwrap_err();
+        assert!(error.to_string().contains("Update Halo"));
+        assert!(account.list_vaults().unwrap().is_empty());
+        assert!(core.settings_moved_to().unwrap().is_none());
+        assert!(core
+            .with_vault_store(|s| Ok(s.outbox_entry(id).map_err(st)?.is_some()))
+            .unwrap()
+            .unwrap());
+    }
+
+    #[test]
+    fn restore_invalidates_a_prepared_conversion() {
+        let h = Harness::new();
+        let device = Device::new("Mac");
+        let account = h.sign_in(&device).account;
+        account.setup_key_pair("server pw".into()).unwrap();
+        let (entry, core) = icloud_vault(&device, 0);
+        account.move_vault_to_server(entry.id.clone()).unwrap();
+        // Model a device that received the move marker from iCloud.
+        core.set_meta(META_MOVED_TO, Some(h.server.url().as_bytes()))
+            .unwrap();
+        let path = device.dir.path().join("before.sqlite");
+        let backup = path.to_str().unwrap();
+        core.export_backup(backup.into()).unwrap();
+        core.change_passphrase("pw".into(), "new".into()).unwrap();
+        let unlocked = account.prepare_moved_vault(entry.id.clone()).unwrap();
+        core.lock();
+        let prepared = account.prepare_moved_vault(entry.id.clone()).unwrap();
+        let change = core.begin_store_change().unwrap();
+        assert!(
+            matches!(core.restore_backup(backup.into()), Err(e) if e.kind() == ErrorKind::InUse)
+        );
+        drop(change);
+        core.restore_backup(backup.into()).unwrap();
+        for attempt in [prepared, unlocked] {
+            assert!(
+                matches!(account.commit_moved_vault(attempt), Err(e) if e.kind() == ErrorKind::Invalid)
+            );
+        }
+        assert_eq!(
+            device.registry.entry(&entry.id).unwrap().kind,
+            VaultKind::Icloud
+        );
+        assert_eq!(
+            core.clone().sync().moved_to().unwrap(),
+            Some(h.server.url())
+        );
+        assert!(account.convert_moved_vault(entry.id).is_ok());
     }
 
     #[test]
@@ -764,8 +1009,15 @@ mod tests {
         assert_eq!(a.pending_moves(), vec![entry.id.clone()]);
         send_to_icloud(&core);
 
+        let old_key = core.vault_key().unwrap().as_bytes().to_vec();
         let switched = a.finish_move_to_server(entry.id.clone()).unwrap();
         assert!(a.pending_moves().is_empty());
+        // Swift may still have the iCloud store and its Keychain item while
+        // reconciling the registry. Only the server grant may open it now.
+        core.lock();
+        assert_eq!(kind(core.unlock_with_key(old_key)), ErrorKind::Invalid);
+        assert_eq!(core.state(), crate::VaultState::Locked);
+        a.unlock_vault(entry.id.clone()).unwrap();
         assert_eq!((switched.id.clone(), switched.order), (entry.id.clone(), 0));
         assert!(switched.kind.is_server());
         assert!(core.has_icloud_copy().unwrap());

@@ -52,6 +52,7 @@ impl Store {
             .to_os_string();
         name.push(".partial");
         let tmp = path.with_file_name(name);
+        crate::store::prepare_database(&tmp)?;
         let result = (|| -> Result<(), StoreError> {
             self.conn.backup(DatabaseName::Main, &tmp, None)?;
             if !changes.is_empty() {
@@ -85,7 +86,13 @@ impl Store {
         if stamp.is_empty() || stamp.contains(['/', '\\']) || stamp.contains("..") {
             return Err(StoreError::InvalidStamp(stamp.to_string()));
         }
-        fs::create_dir_all(dir)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(dir)?;
         let path = dir.join(format!("{SNAPSHOT_PREFIX}{stamp}{SNAPSHOT_SUFFIX}"));
         self.copy_to(&path)?;
         Ok(path)
@@ -302,6 +309,7 @@ pub fn prune_snapshots(dir: &Path, keep: usize) -> Result<Vec<PathBuf>, StoreErr
 /// Replaces the database at `target` with the snapshot. Close any `Store` on `target` first.
 pub fn restore_snapshot(snapshot: &Path, target: &Path) -> Result<(), StoreError> {
     let source = Connection::open_with_flags(snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    crate::store::prepare_database(target)?;
     source.backup(DatabaseName::Main, target, None)?;
     Ok(())
 }

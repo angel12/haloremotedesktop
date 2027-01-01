@@ -27,6 +27,8 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub enum Merged {
     /// The local copy already matched; nothing changed here.
     Unchanged,
+    /// Keep the incoming version in the inbox until a compatible build can merge it.
+    Deferred,
     /// The local copy changed and now equals the server's.
     Changed,
     /// The merge differs from the server's copy: stored, and queued to push.
@@ -49,8 +51,8 @@ pub struct DrainReport {
 
 impl Repository {
     /// Merges one remote record with the local copy (spec §4 "Applying
-    /// remote records"). The remote version is kept in every case, so the
-    /// next push carries the server's change tag.
+    /// remote records"). Keep the server's change tag for the next push
+    /// unless the local row needs a newer app to merge it.
     pub fn merge_remote(&mut self, remote: &InboxRow, now_ms: i64) -> Result<Merged, RepoError> {
         let local = self.store().get(remote.id)?;
 
@@ -84,6 +86,14 @@ impl Repository {
                 self.store_mut().put_remote(&remote_row)?;
             }
             return Ok(Merged::Changed);
+        }
+        // A downgraded client cannot merge future fields. Keep the original
+        // change tag too, so a queued edit cannot blindly overwrite the server.
+        if local
+            .as_ref()
+            .is_some_and(|row| !row.deleted && row.schema > SCHEMA_VERSION)
+        {
+            return Ok(Merged::Deferred);
         }
         let theirs = match self.payload(&remote_row) {
             Ok(p) => p,
@@ -121,10 +131,6 @@ impl Repository {
                 self.store_mut()
                     .set_version(remote.id, Some(&remote.version))?;
                 return Ok(Merged::Unchanged);
-            }
-            Some(row) if row.schema > SCHEMA_VERSION => {
-                self.store_mut().put_remote(&remote_row)?;
-                return Ok(Merged::Changed);
             }
             Some(row) => row,
         };
@@ -204,6 +210,7 @@ impl Repository {
         }
         self.store_mut()
             .meta_set(PENDING_REPORT, &serde_json::to_vec(&intent)?)?;
+        let mut deferred = BTreeSet::new();
         let merged = (|| -> Result<(), RepoError> {
             for entry in &entries {
                 if entry.rtype == RTYPE_DELETED_MARKER {
@@ -238,6 +245,9 @@ impl Repository {
                         report.changed.push(entry.id);
                         report.queued.push(entry.id);
                         report.types.insert(entry.rtype.clone());
+                    }
+                    Merged::Deferred => {
+                        deferred.insert(entry.id);
                     }
                     Merged::Quarantined => report.quarantined += 1,
                 }
@@ -278,7 +288,7 @@ impl Repository {
         self.store_mut()
             .meta_set(PENDING_REPORT, &serde_json::to_vec(&report)?)?;
         for entry in entries {
-            if entry.rtype != RTYPE_VAULT_HEADER {
+            if entry.rtype != RTYPE_VAULT_HEADER && !deferred.contains(&entry.id) {
                 self.store_mut().inbox_remove(entry.id)?;
             }
         }
@@ -1264,6 +1274,44 @@ mod tests {
             panic!("not pikvm")
         };
         assert_eq!(s.view_only, halo_core_model::Inheritable::Value(true));
+    }
+
+    #[test]
+    fn older_remote_preserves_future_local_rows_and_queue() {
+        for dirty in [false, true] {
+            let mut r = device(&VaultKey::generate());
+            let f = Node::new_folder("local", None, "V");
+            r.save_node(&f, 1).unwrap();
+            let remote = sent(&r, f.id, b"remote");
+            let mut future = r.store().get(f.id).unwrap().unwrap();
+            future.schema = SCHEMA_VERSION + 1;
+            future.envelope = vec![9; 20];
+            future.version = Some(b"base".to_vec());
+            r.store_mut().put_remote(&future).unwrap();
+            if dirty {
+                r.store_mut().put_local(&future, 2).unwrap();
+            } else {
+                let entry = r.store().outbox_entry(f.id).unwrap().unwrap();
+                r.store_mut().drop_outbox(f.id, entry.generation).unwrap();
+            }
+            let queue = r.store().outbox(10).unwrap();
+            r.store_mut().inbox_put(&remote).unwrap();
+            r.drain_inbox(3).unwrap();
+            assert_eq!(r.store().inbox().unwrap(), vec![remote.clone()]);
+            assert_eq!(r.store().get(f.id).unwrap(), Some(future));
+            assert_eq!(r.store().outbox(10).unwrap(), queue);
+            // Simulate the row becoming readable after upgrade.
+            let mut readable = r.store().get(f.id).unwrap().unwrap();
+            readable.schema = remote.schema;
+            readable.envelope = remote.envelope.clone();
+            r.store_mut().put_remote(&readable).unwrap();
+            r.drain_inbox(4).unwrap();
+            assert!(r.store().inbox().unwrap().is_empty());
+            assert_eq!(
+                r.store().get(f.id).unwrap().unwrap().version,
+                Some(remote.version)
+            );
+        }
     }
 
     #[test]

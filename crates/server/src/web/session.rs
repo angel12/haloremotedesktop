@@ -24,7 +24,6 @@ use halo_server_auth::{hash_token, new_token, TokenHash};
 use rusqlite::TransactionBehavior;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use uuid::Uuid;
 
 use super::message_page;
 use crate::audit::AuditEvent;
@@ -112,59 +111,53 @@ fn is_token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Starts an admin session for `user_id`; returns the `Set-Cookie` value.
+/// Returns no cookie if credentials or admin access changed after verification.
 /// `audit` (the `admin.signin.ok` event) is appended in the session's own
 /// transaction.
 pub async fn start_session(
     state: &AppState,
-    user_id: Uuid,
-    audit: Option<AuditEvent>,
-) -> Result<HeaderValue, StoreError> {
+    headers: &HeaderMap,
+    verified: store::UserSecrets,
+    audit: AuditEvent,
+) -> Result<Option<HeaderValue>, StoreError> {
     let token = new_token();
     let now = state.now();
     let session = AdminSession {
-        user_id,
+        user_id: verified.user.id,
         csrf: new_token().token,
         expires_at: now + SESSION_MAX_SECS,
         idle_at: now + SESSION_IDLE_SECS,
     };
     let hash = token.hash;
-    state
+    let name = cookie_name(state.secure_cookies(), ADMIN_COOKIE);
+    let previous = cookie(headers, &name).map(hash_token);
+    let issued = state
         .db()
-        .run(move |conn| -> Result<(), StoreError> {
+        .run(move |conn| -> Result<bool, StoreError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            store::create_admin_session(&tx, &hash, &session)?;
-            if let Some(event) = &audit {
-                store::audit::append(&tx, event, now)?;
+            if !crate::signin::current_user(&tx, &verified)?.is_some_and(|u| u.is_admin) {
+                return Ok(false);
             }
+            // Replace the browser's previous session only if issuance commits.
+            if let Some(previous) = previous {
+                store::delete_admin_session(&tx, &previous)?;
+            }
+            store::create_admin_session(&tx, &hash, &session)?;
+            store::audit::append(&tx, &audit, now)?;
             tx.commit()?;
-            Ok(())
+            Ok(true)
         })
         .await?;
+    if !issued {
+        return Ok(None);
+    }
     state.audit_written();
-    Ok(set_cookie(
+    Ok(Some(set_cookie(
         state,
         ADMIN_COOKIE,
         &token.token,
         Some(SESSION_MAX_SECS),
-    ))
-}
-
-/// Deletes the admin session the request's cookie names, if any (at sign-in,
-/// so signing in again never leaves the old session alive).
-pub async fn end_presented_session(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<(), StoreError> {
-    let name = cookie_name(state.secure_cookies(), ADMIN_COOKIE);
-    if let Some(token) = cookie(headers, &name) {
-        let hash = hash_token(token);
-        state
-            .db()
-            .run(move |conn| store::delete_admin_session(conn, &hash))
-            .await?;
-    }
-    Ok(())
+    )))
 }
 
 /// Deletes expired admin sessions (run nightly). Returns how many.

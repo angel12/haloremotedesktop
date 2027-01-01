@@ -5,14 +5,18 @@ import UIKit
 #endif
 
 /// Receives a server account's callbacks on Halo's sync thread (server spec §5.1 step 4).
-/// A rotated refresh token is written inline: a Keychain delete + add, which never
-/// prompts. Everything else hops to the main actor; nothing here calls the account
+/// A rotated refresh token is written inline to a fresh Keychain slot without
+/// reading the protected value. Everything else hops to the main actor; nothing here calls the account
 /// (its blocking methods fail inside a callback).
 final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     private let keyStore: VaultKeyStore
-    /// Guards `saving`.
+    private let defaults: UserDefaults
+    static func signOutKey(_ id: String) -> String { "HaloServerSignedOut.\(id)" }
+
+    /// Serializes token writes with sign-out.
     private let lock = NSLock()
     private var saving = true
+    private var rotatedDevice: String?
     private var progressSequence: UInt64 = 0
     private let onStatus: @Sendable () -> Void
     private let onVaultStatus: @Sendable (String) -> Void
@@ -35,7 +39,7 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     private let onRecoveryProgress: @Sendable (UInt32, UInt32, UInt64) -> Void
     private let onRegrantRefused: @Sendable (String, String) -> Void
 
-    init(keyStore: VaultKeyStore, onStatus: @escaping @Sendable () -> Void,
+    init(keyStore: VaultKeyStore, defaults: UserDefaults = .standard, onStatus: @escaping @Sendable () -> Void,
          onVaultStatus: @escaping @Sendable (String) -> Void, onVaultGone: @escaping @Sendable (String) -> Void,
          onMembers: @escaping @Sendable (String) -> Void = { _ in },
          onRotation: @escaping @Sendable (String, UInt32, UInt32) -> Void = { _, _, _ in },
@@ -55,6 +59,7 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
          onRecoveryProgress: @escaping @Sendable (UInt32, UInt32, UInt64) -> Void = { _, _, _ in },
          onRegrantRefused: @escaping @Sendable (String, String) -> Void = { _, _ in }) {
         self.keyStore = keyStore
+        self.defaults = defaults
         self.onStatus = onStatus
         self.onVaultStatus = onVaultStatus
         self.onVaultGone = onVaultGone
@@ -80,10 +85,29 @@ final class ServerBridge: ServerAccountListener, @unchecked Sendable {
     /// True only once stored: Rust keeps the new token unused until then and asks again.
     /// Refused once the account signed out or was removed, so a late rotation can't put
     /// back the item the sign-out deleted.
-    func saveRefreshToken(accountId: String, token: String) -> Bool {
-        guard lock.withLock({ saving }) else { return false }
+    func saveRefreshToken(accountId: String, deviceId: String, token: String) -> Bool {
+        lock.withLock {
+            guard saving, persist(token, accountId: accountId) else { return false }
+            rotatedDevice = deviceId
+            return true
+        }
+    }
+
+    /// The driver can rotate before the sign-in result reaches the main actor.
+    func saveInitialToken(accountId: String, deviceId: String, token: String) -> Bool {
+        lock.withLock {
+            saving = true
+            if rotatedDevice == deviceId { return true }
+            if persist(token, accountId: accountId) { return true }
+            defaults.set(true, forKey: Self.signOutKey(accountId))
+            return false
+        }
+    }
+
+    private func persist(_ token: String, accountId: String) -> Bool {
         do {
             try keyStore.save(key: Data(token.utf8), account: VaultKeyAccount.refreshToken(accountId))
+            defaults.removeObject(forKey: Self.signOutKey(accountId))
             return true
         } catch {
             return false
@@ -245,8 +269,9 @@ final class ServerStore: Identifiable {
         id = info.accountId
         self.info = info
         status = account.status()
+        needsSignIn = passphrases.defaults.bool(forKey: ServerBridge.signOutKey(id))
         let bridge = ServerBridge(
-            keyStore: keyStore,
+            keyStore: keyStore, defaults: passphrases.defaults,
             onStatus: { [weak self] in Task { @MainActor in self?.refresh() } },
             onVaultStatus: { [weak self] entry in Task { @MainActor in self?.refreshVault(entry) } },
             onVaultGone: { [weak self] entry in Task { @MainActor in self?.onVaultGone?(entry) } },
@@ -290,6 +315,7 @@ final class ServerStore: Identifiable {
                 Task { @MainActor in self?.onRegrantRefused?(vaultId, message) }
             }
         )
+        bridge.setSaving(!needsSignIn)
         self.bridge = bridge
         account.setListener(listener: bridge)
     }
@@ -426,12 +452,19 @@ final class ServerStore: Identifiable {
         refresh()
     }
 
-    /// After a sign-in: the new refresh token is already in the Keychain.
-    func signedIn() {
-        bridge?.setSaving(true)
+    /// Prevent a retained Keychain item from undoing an offline sign-out on relaunch.
+    func beginSignOut() {
+        stopSavingTokens()
+        passphrases.defaults.set(true, forKey: ServerBridge.signOutKey(id))
+        needsSignIn = true
+    }
+
+    func signedIn(refreshToken: String) -> Bool {
+        let saved = bridge?.saveInitialToken(accountId: id, deviceId: account.info().deviceId, token: refreshToken)
         resumed = true
         needsSignIn = false
         refresh()
+        return saved == true
     }
 
     /// Keeps the key pair's private bytes for Face ID / Touch ID. Returns whether saved.
@@ -455,12 +488,6 @@ final class ServerStore: Identifiable {
         refresh()
     }
 
-    /// Marks the account signed out locally (after `signOut()`).
-    func markSignedOut() {
-        stopSavingTokens()
-        needsSignIn = true
-        refresh()
-    }
 }
 
 extension VaultEntry {

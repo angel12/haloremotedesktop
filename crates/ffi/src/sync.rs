@@ -366,7 +366,7 @@ fn moved_away(store: &Store) -> Result<bool, HaloError> {
     Ok(store.meta_get(META_MOVED_TO).map_err(st)?.is_some())
 }
 
-fn server_store(store: &Store) -> Result<bool, HaloError> {
+pub(crate) fn server_store(store: &Store) -> Result<bool, HaloError> {
     Ok(phase_of(store).map_err(st)? != SyncPhase::Off
         && store
             .meta_get(META_ACCOUNT)
@@ -1023,6 +1023,10 @@ impl SyncEngine {
                             continue;
                         }
                         if let Some(row) = store.get(id).map_err(st)? {
+                            // Leave future edits queued for a build that can resolve conflicts.
+                            if row.schema > halo_core_model::SCHEMA_VERSION {
+                                continue;
+                            }
                             ids.push(PendingChange {
                                 id: id.to_string(),
                                 delete: row.deleted,
@@ -1312,6 +1316,14 @@ impl SyncEngine {
                 return Ok((AccountCheck::Disabled, Effects::default()));
             }
             let bound = store.meta_get(META_ACCOUNT).map_err(st)?;
+            // A late account check from the old CloudKit driver must not pause
+            // server sync or tell Swift to restart that driver after conversion.
+            if bound
+                .as_deref()
+                .is_some_and(|a| a.starts_with(SERVER_ACCOUNT_PREFIX.as_bytes()))
+            {
+                return Ok((AccountCheck::Disabled, Effects::default()));
+            }
             // A safety pause (another vault, an unverified header, a deleted
             // zone) is never replaced by an account pause.
             let safety = matches!(
@@ -1615,7 +1627,11 @@ fn outgoing_row(
     let uuid = parse_id(&id)?;
     let entry = store.outbox_entry(uuid).map_err(st)?;
     let record = match (entry, store.get(uuid).map_err(st)?) {
-        (Some(e), Some(row)) if !e.flagged && !store.in_inbox(uuid).map_err(st)? => {
+        (Some(e), Some(row))
+            if row.schema <= halo_core_model::SCHEMA_VERSION
+                && !e.flagged
+                && !store.in_inbox(uuid).map_err(st)? =>
+        {
             Some(OutgoingRecord {
                 id,
                 record_type: row.rtype,
@@ -1687,6 +1703,42 @@ mod tests {
         local_header(&core.lock_inner().unwrap().phase)
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn future_edits_remain_queued_but_are_not_sent() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = core.clone().sync();
+        let id = Uuid::new_v4();
+        {
+            let mut inner = core.lock_inner().unwrap();
+            let store = store_of(&mut inner.phase).unwrap();
+            set_phase(store, SyncPhase::Active).unwrap();
+            store
+                .put_local(
+                    &halo_core_store::RecordRow {
+                        id,
+                        rtype: halo_core_store::RTYPE_NODE.into(),
+                        schema: halo_core_model::SCHEMA_VERSION + 1,
+                        envelope: vec![8],
+                        deleted: false,
+                        version: None,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        assert!(!sync
+            .pending_changes(50)
+            .unwrap()
+            .iter()
+            .any(|item| item.id == id.to_string()));
+        assert!(sync.outgoing(id.to_string()).unwrap().is_none());
+        assert!(store_of(&mut core.lock_inner().unwrap().phase)
+            .unwrap()
+            .outbox_entry(id)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -1960,6 +2012,26 @@ mod tests {
         assert!(!has_row(&core, &id));
         assert!(!sync.remote_deleted(ids).unwrap().changed);
         assert_eq!(inbox_len(&core), 0);
+    }
+
+    #[test]
+    fn stale_icloud_account_checks_cannot_pause_server_pushes() {
+        let (_dir, core) = unlocked_test_core();
+        let sync = activate(&core);
+        sync.enable_server("example").unwrap();
+        let id = folder(&core);
+
+        // A restore finishing on the old iCloud controller can still report its account.
+        for account in [Some("acct".into()), None] {
+            let check = sync.account_changed(account).unwrap();
+            assert_eq!(phase(&core), SyncPhase::Active);
+            assert_eq!(check, AccountCheck::Disabled);
+            assert!(sync
+                .pending_changes(100)
+                .unwrap()
+                .iter()
+                .any(|row| row.id == id));
+        }
     }
 
     #[test]

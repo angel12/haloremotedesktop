@@ -59,16 +59,41 @@ pub fn throttle_addr(ip: IpAddr) -> String {
     }
 }
 
+/// Recheck in the transaction that issues a device or admin session. A reset,
+/// disable, or password change may have committed since verification.
+pub(crate) fn current_user(
+    conn: &Connection,
+    verified: &UserSecrets,
+) -> Result<Option<store::User>, StoreError> {
+    Ok(store::user_secrets(conn, verified.user.id)?
+        .filter(|current| {
+            !current.user.disabled
+                && current.totp_secret == verified.totp_secret
+                && current.password_hash == verified.password_hash
+        })
+        .map(|current| current.user))
+}
+
 pub fn ip_key(ip: IpAddr) -> String {
     format!("ip:{}", throttle_addr(ip))
 }
 
+// Bound raw input before copying or normalizing it, including directory aliases.
+const MAX_SIGNIN_NAME_BYTES: usize = 256;
+
+fn throttle_name(username: &str) -> String {
+    if username.len() > MAX_SIGNIN_NAME_BYTES {
+        return String::new();
+    }
+    username.trim().to_lowercase()
+}
+
 pub fn user_key(username: &str) -> String {
-    format!("user:{}", username.trim().to_lowercase())
+    format!("user:{}", throttle_name(username))
 }
 
 pub fn totp_key(username: &str) -> String {
-    format!("totp:{}", username.trim().to_lowercase())
+    format!("totp:{}", throttle_name(username))
 }
 
 pub fn invite_ip_key(ip: IpAddr) -> String {
@@ -584,9 +609,52 @@ pub async fn check_sign_in(
     require_totp_override: bool,
 ) -> Result<SignInCheck, StoreError> {
     let state = state.clone();
-    let (username, password, totp) = (username.to_string(), password.to_string(), totp.to_string());
+    let oversized = username.len() > MAX_SIGNIN_NAME_BYTES;
+    let (username, password, totp) = if oversized {
+        (
+            username.chars().take(TYPED_NAME_MAX).collect(),
+            String::new(),
+            String::new(),
+        )
+    } else {
+        (username.to_string(), password.to_string(), totp.to_string())
+    };
     let task = tokio::spawn(async move {
         let now = state.now();
+        if oversized {
+            // No account lookup or user bucket. Check and charge the address in
+            // one transaction, including attempts already being verified.
+            let gate = state.sign_in_gate().clone();
+            let check = state
+                .db()
+                .run(move |conn| {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let key = ip_key(ip);
+                    let pending = gate.lock().get(&key).copied().unwrap_or(0);
+                    if let Err(retry_after) =
+                        SIGN_IN_BACKOFF.check_pending(store::get_throttle(&tx, &key)?, pending, now)
+                    {
+                        return Ok(SignInCheck::Throttled { retry_after });
+                    }
+                    fail_key(&tx, &key, SIGN_IN_BACKOFF, now)?;
+                    let audit = AuditContext {
+                        ip,
+                        username,
+                        web: require_totp_override,
+                        directory: false,
+                    };
+                    audit.failed(&tx, None, "unknown_user", now)?;
+                    tx.commit()?;
+                    Ok::<_, StoreError>(SignInCheck::WrongCredentials)
+                })
+                .await?;
+            if matches!(check, SignInCheck::Throttled { .. }) {
+                state.throttle_summary().note(&ip_key(ip), now);
+            } else {
+                state.audit_written();
+            }
+            return Ok(check);
+        }
         let keys = keys_for(ip, &username);
         let gate = state.sign_in_gate().clone();
         let reserved = {
@@ -880,6 +948,14 @@ mod tests {
             0,
             "nothing left in flight"
         );
+    }
+
+    #[test]
+    fn oversized_names_never_enter_throttle_keys() {
+        let long = "é".repeat(129);
+        assert_eq!(user_key(&long), "user:");
+        assert_eq!(totp_key(&long), "totp:");
+        assert_eq!(user_key(" ADA "), "user:ada");
     }
 
     #[test]

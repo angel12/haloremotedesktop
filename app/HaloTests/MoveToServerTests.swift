@@ -58,6 +58,39 @@ final class MoveToServerTests: XCTestCase {
         XCTAssertTrue(store.vault(vault.id) === replaced, "only once")
     }
 
+    func testFutureRecordDuringSendRequiresUpdate() async throws {
+        try XCTSkipUnless(TestHaloServer.isRunning, "test-halo-server isn't running")
+        let store = try await TestVault.unlockedStore(kind: .icloud)
+        let vault = try XCTUnwrap(store.vaults.first)
+        let server = try await TestHaloServer.signIn(store)
+        let engine = try XCTUnwrap(vault.core).sync()
+        try engine.enable(account: "_account")
+        _ = try engine.initialFetchDone()
+        let header = try XCTUnwrap(engine.pendingChanges(limit: 1).first)
+        let out = try XCTUnwrap(engine.outgoing(id: header.id))
+        _ = try engine.pushSucceeded(id: header.id, version: Data([1]), generation: out.generation)
+
+        store.iCloudHasSent = { target in
+            target.lock()
+            do {
+                let change = try XCTUnwrap(engine.pendingChanges(limit: 1).first)
+                let record = try XCTUnwrap(engine.outgoing(id: change.id))
+                let newer = RemoteRecord(id: change.id, recordType: record.recordType, schema: .max,
+                                         version: Data([2]), envelope: record.envelope)
+                _ = try engine.applyRemote(records: [newer])
+                XCTAssertNil(try engine.outgoing(id: change.id))
+            } catch { XCTFail(String(describing: error)) }
+            return false
+        }
+        await store.moveToServer(vault, server: server)
+        guard case .failed(let message)? = store.moves[vault.id] else {
+            return XCTFail(String(describing: store.moves[vault.id]))
+        }
+        XCTAssertTrue(message.contains("Update Halo"), message)
+        XCTAssertTrue(store.vault(vault.id)?.isICloud == true)
+        XCTAssertEqual(server.account.pendingMoves(), [vault.id])
+    }
+
     func testTheUploadFinishesAndTheSwitchWaitsForICloud() async throws {
         try XCTSkipUnless(TestHaloServer.isRunning, "test-halo-server isn't running")
         let store = try await TestVault.unlockedStore(kind: .icloud)
@@ -92,19 +125,37 @@ final class MoveToServerTests: XCTestCase {
             XCTFail("\(String(describing: store.moves[vault.id]))")
         }
 
-        // Two finishes at once (a send and a launch retry): one switch. Test builds can't
-        // reach iCloud, so the switch is stood in for.
+        // Two finishes at once (a send and a launch retry): one real switch.
         let calls = Counter()
-        var switched = vault.entry
-        switched.kind = .server(url: server.url, accountId: server.id)
-        let result = switched
-        store.finishMoveCall = { _, _ in
+        store.finishMoveCall = { account, id in
             calls.add()
-            Thread.sleep(forTimeInterval: 0.2)
-            return result
+            return try account.finishMoveToServer(entryId: id)
         }
+        // A successful background send can overtake an incomplete send result.
+        let engine = try XCTUnwrap(vault.core).sync()
+        try engine.enable(account: "_account")
+        _ = try engine.initialFetchDone()
+        store.iCloudHasSent = { target in
+            do {
+                for _ in 0..<2 {
+                    for change in try engine.pendingChanges(limit: 100) {
+                        let out = try XCTUnwrap(engine.outgoing(id: change.id))
+                        _ = try engine.pushSucceeded(id: change.id, version: Data([1]), generation: out.generation)
+                    }
+                }
+                target.sync?.refresh()
+                XCTAssertTrue(target.sync?.allSent == true)
+            } catch { XCTFail(String(describing: error)) }
+            return false
+        }
+        await store.beginAccountChange()
         async let first: Void = store.finishMove(vault.id)
         async let second: Void = store.finishMove(vault.id)
+        let deadline = Date().addingTimeInterval(10)
+        while store.queuedAccountChanges == 0 && Date() < deadline { await Task.yield() }
+        XCTAssertEqual(store.queuedAccountChanges, 1)
+        XCTAssertEqual(calls.value, 0)
+        store.endAccountChange()
         _ = await (first, second)
         XCTAssertEqual(calls.value, 1)
         XCTAssertEqual(store.moves[vault.id], .moved(host: server.host))

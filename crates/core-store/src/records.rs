@@ -207,7 +207,24 @@ impl Store {
     /// Writes every quarantined entry as one JSON object per line. Envelopes stay encrypted.
     pub fn export_quarantine(&self, path: &Path) -> Result<usize, StoreError> {
         let rows = self.quarantined()?;
-        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.set_len(0)?;
+        let mut out = std::io::BufWriter::new(file);
         for q in &rows {
             let line = serde_json::json!({
                 "qid": q.qid,

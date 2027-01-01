@@ -140,7 +140,7 @@ pub(crate) const DIRECTORY_RETRY_SECS: u64 = 60;
 /// Creates the device and its tokens for a signed-in user.
 async fn start_device(
     state: &AppState,
-    user: store::User,
+    verified: store::UserSecrets,
     device: DeviceInfo,
     ip: std::net::IpAddr,
 ) -> Result<SignInResponse, Failure> {
@@ -149,6 +149,12 @@ async fn start_device(
         .db()
         .run(move |conn| -> Result<_, Failure> {
             let tx = immediate(conn)?;
+            let user = signin::current_user(&tx, &verified)?.ok_or_else(|| {
+                Failure::new(
+                    ErrorCode::InvalidCredentials,
+                    "credentials changed; sign in again",
+                )
+            })?;
             let settings = store::get_settings(&tx)?;
             let refresh = new_token();
             let device = store::create_device(
@@ -208,8 +214,8 @@ pub async fn signin(
 ) -> Result<Json<SignInResponse>, Failure> {
     let check =
         signin::check_sign_in(&state, ip, &req.username, &req.password, &req.totp, false).await?;
-    let user = check_failure(check)?.user;
-    Ok(Json(start_device(&state, user, req.device, ip).await?))
+    let verified = check_failure(check)?;
+    Ok(Json(start_device(&state, *verified, req.device, ip).await?))
 }
 
 /// `POST /auth/signin/enrol`: finishes a directory user's first TOTP
@@ -240,8 +246,8 @@ pub async fn enrol(
                 "this enrolment expired or was used; sign in again",
             )
         })?;
-    let user = check_failure(check)?.user;
-    Ok(Json(start_device(&state, user, req.device, ip).await?))
+    let verified = check_failure(check)?;
+    Ok(Json(start_device(&state, *verified, req.device, ip).await?))
 }
 
 /// `POST /auth/refresh`: rotates the refresh token and issues an access token.

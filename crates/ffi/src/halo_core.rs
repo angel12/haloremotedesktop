@@ -139,10 +139,29 @@ impl std::ops::Deref for Creds<'_> {
 pub(crate) struct Inner {
     pub(crate) phase: Phase,
     pub(crate) kdf: KdfParams,
+    lock_generation: u64,
+}
+
+/// A repeated lock cancels earlier unlocks even when the header is unchanged.
+pub(crate) struct LockedHeader {
+    header: VaultHeader,
+    pub(crate) session: Option<Arc<halo_sync_http::Session>>,
+    generation: u64,
+}
+
+impl std::ops::Deref for LockedHeader {
+    type Target = VaultHeader;
+
+    fn deref(&self) -> &VaultHeader {
+        &self.header
+    }
 }
 
 #[derive(uniffi::Object)]
 pub struct HaloCore {
+    // Restore replaces the store. A local move spans several separate inner locks.
+    // Count replacements even when the backup has the same key and header.
+    store_change: Mutex<u64>,
     inner: Mutex<Inner>,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
     /// Created on the first `open_ssh`; sessions run on the process-wide runtime.
@@ -246,9 +265,22 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn private_dir_builder() -> std::fs::DirBuilder {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
+
 impl HaloCore {
     pub(crate) fn open_with_kdf(data_dir: &Path, kdf: KdfParams) -> Result<Arc<Self>, HaloError> {
-        std::fs::create_dir_all(data_dir).map_err(HaloError::io)?;
+        private_dir_builder()
+            .recursive(true)
+            .create(data_dir)
+            .map_err(HaloError::io)?;
         let store = Store::open(&data_dir.join(DB_FILE)).map_err(HaloError::from_store)?;
         let phase = match store.meta_get(META_HEADER).map_err(HaloError::from_store)? {
             None => Phase::NoVault { store },
@@ -265,7 +297,11 @@ impl HaloCore {
             },
         };
         Ok(Arc::new(Self {
-            inner: Mutex::new(Inner { phase, kdf }),
+            inner: Mutex::new(Inner {
+                phase,
+                kdf,
+                lock_generation: 0,
+            }),
             listener: Mutex::new(None),
             sessions: OnceLock::new(),
             intended_vault_id: OnceLock::new(),
@@ -274,7 +310,25 @@ impl HaloCore {
             proxmox_seen: Mutex::new(HashMap::new()),
             server_hook: Mutex::new(None),
             access_memo: Mutex::default(),
+            store_change: Mutex::new(0),
         }))
+    }
+
+    pub(crate) fn begin_store_change(&self) -> Result<MutexGuard<'_, u64>, HaloError> {
+        self.store_change
+            .try_lock()
+            .map_err(|_| HaloError::in_use("A move or restore is in progress. Try again.".into()))
+    }
+
+    pub(crate) fn check_move_header(&self, started: &LockedHeader) -> Result<(), HaloError> {
+        match &self.lock_inner()?.phase {
+            Phase::Locked { header, .. } | Phase::Unlocked { header, .. }
+                if *header == started.header =>
+            {
+                Ok(())
+            }
+            _ => Err(header_changed()),
+        }
     }
 
     pub(crate) fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>, HaloError> {
@@ -368,8 +422,9 @@ impl HaloCore {
         });
     }
 
-    pub(crate) fn locked_header(&self) -> Result<VaultHeader, HaloError> {
-        match &self.lock_inner()?.phase {
+    pub(crate) fn locked_header(&self) -> Result<LockedHeader, HaloError> {
+        let inner = self.lock_inner()?;
+        match &inner.phase {
             Phase::Locked { store, header } => {
                 let bytes = store
                     .meta_get(META_HEADER)
@@ -381,7 +436,11 @@ impl HaloCore {
                         "The vault changed. Reopen it before unlocking.",
                     ));
                 }
-                Ok(stored)
+                Ok(LockedHeader {
+                    header: stored,
+                    session: None,
+                    generation: inner.lock_generation,
+                })
             }
             Phase::Unlocked { .. } => Err(HaloError::invalid("The vault is already unlocked.")),
             Phase::NoVault { .. } => Err(HaloError::invalid("No vault exists yet.")),
@@ -390,7 +449,7 @@ impl HaloCore {
     }
 
     /// Installs a key already verified against `header` and loads the tree.
-    pub(crate) fn install(&self, header: &VaultHeader, key: VaultKey) -> Result<(), HaloError> {
+    pub(crate) fn install(&self, header: &LockedHeader, key: VaultKey) -> Result<(), HaloError> {
         self.install_with(
             header,
             move |current| {
@@ -407,17 +466,38 @@ impl HaloCore {
     /// re-framed under it first, without queueing them for sync.
     pub(crate) fn install_with(
         &self,
-        header: &VaultHeader,
+        header: &LockedHeader,
         keys: impl FnOnce(&VaultHeader) -> VaultKeys,
         server: bool,
     ) -> Result<(), HaloError> {
         {
             let mut inner = self.lock_inner()?;
+            if inner.lock_generation != header.generation {
+                return Err(HaloError::locked());
+            }
+            // Reject an already retired session before any unlock-time writes.
+            // Check again at publication without holding the guard across I/O.
+            if let Some(session) = &header.session {
+                drop(session.signed_in_guard().map_err(|_| {
+                    HaloError::new(crate::ErrorKind::SignedOut, "Sign in again.", false)
+                })?);
+            }
+            // A move can switch to server sync after the caller read an iCloud
+            // key. Check under the same lock as installation, before swapping.
+            if !server {
+                if let Phase::Locked { store, .. } = &inner.phase {
+                    if crate::sync::server_store(store)? {
+                        return Err(HaloError::invalid(
+                            "This vault is on a server. Unlock it with your server account.",
+                        ));
+                    }
+                }
+            }
             let (store, current) = match std::mem::replace(&mut inner.phase, Phase::Swapping) {
                 Phase::Locked {
                     store,
                     header: current,
-                } if current == *header => (store, current),
+                } if current == header.header => (store, current),
                 other => {
                     inner.phase = other;
                     return Err(HaloError::invalid("The vault changed while unlocking."));
@@ -455,11 +535,33 @@ impl HaloCore {
                         unreadable: (loaded.unreadable + creds.unreadable) as u32,
                         newer_schema: (loaded.newer_schema + creds.newer_schema) as u32,
                     };
+                    let credentials = creds.credentials.into_iter().map(|c| (c.id, c)).collect();
+                    // Sign-out and publication must be ordered even before
+                    // the sync observer reaches this particular vault.
+                    let _permit = match header
+                        .session
+                        .as_ref()
+                        .map(|s| s.signed_in_guard())
+                        .transpose()
+                    {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            inner.phase = Phase::Locked {
+                                store: repo.into_store(),
+                                header: current,
+                            };
+                            return Err(HaloError::new(
+                                crate::ErrorKind::SignedOut,
+                                "Sign in again.",
+                                false,
+                            ));
+                        }
+                    };
                     inner.phase = Phase::Unlocked {
                         repo,
                         header: current,
                         tree: loaded.tree,
-                        credentials: creds.credentials.into_iter().map(|c| (c.id, c)).collect(),
+                        credentials,
                         status,
                     };
                 }
@@ -479,7 +581,7 @@ impl HaloCore {
 
     pub(crate) fn handoff_and_install(
         &self,
-        header: &VaultHeader,
+        header: &LockedHeader,
         key: VaultKey,
     ) -> Result<KeyHandoff, HaloError> {
         let mut handoff = KeyHandoff {
@@ -596,6 +698,7 @@ impl HaloCore {
         let restored_header = VaultHeader::from_json(&bytes).map_err(HaloError::from_vault)?;
         let outcome;
         {
+            let mut generation = self.begin_store_change()?;
             let mut inner = self.lock_inner()?;
             let store = match &inner.phase {
                 Phase::Unlocked { repo, .. } => repo.store(),
@@ -617,6 +720,7 @@ impl HaloCore {
                 Phase::Locked { store, .. } | Phase::NoVault { store } => store,
                 Phase::Swapping => unreachable!("phase checked under the lock"),
             };
+            *generation = generation.wrapping_add(1);
             outcome = replace(&mut store, &staged);
             // Never retain a decrypted tree after replacement was attempted. If reading
             // fails, stay locked; corruption must never become an empty-vault state.
@@ -912,6 +1016,7 @@ impl HaloCore {
                 self.vault_changed();
                 return;
             };
+            inner.lock_generation = inner.lock_generation.wrapping_add(1);
             match std::mem::replace(&mut inner.phase, Phase::Swapping) {
                 Phase::Unlocked { repo, header, .. } => {
                     inner.phase = Phase::Locked {

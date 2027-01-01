@@ -265,6 +265,16 @@ impl Store {
         Ok(())
     }
 
+    /// A backend switch must not copy unknown records or clear deferred remote edits.
+    pub fn has_future_records(&self) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM records WHERE schema > ?1)
+                 OR EXISTS(SELECT 1 FROM inbox WHERE schema > ?1)",
+            [halo_core_model::SCHEMA_VERSION],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn outbox_count(&self) -> Result<u32, StoreError> {
         Ok(self
             .conn

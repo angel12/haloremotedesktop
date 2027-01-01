@@ -396,8 +396,12 @@ impl Reader for RdpSessionReader {
                 }
                 RdpEvent::Clipboard(text) => ReadEvent::Event(SessionEvent::Clipboard { text }),
                 RdpEvent::Windows(orders) => {
-                    if !self.windows.apply(&orders) {
-                        continue;
+                    match self.windows.apply(&orders) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(reason) => {
+                            return ReadEvent::Failed(ConnectError::Unsupported(reason.into()))
+                        }
                     }
                     let snapshot = self.windows.snapshot();
                     ReadEvent::Event(SessionEvent::RemoteWindows {

@@ -454,13 +454,13 @@ pub struct ServerInvite {
     pub server: String,
 }
 
-/// Implemented in Swift. Called on Halo's sync thread with no lock held:
-/// don't call blocking `ServerAccount` methods from inside.
+/// Implemented in Swift. Called on Halo's sync thread. Token writes are
+/// serialized with session replacement. Don't call blocking account methods here.
 #[uniffi::export(with_foreign)]
 pub trait ServerAccountListener: Send + Sync {
     /// Store the rotated refresh token (replacing the old one) and return
     /// true only once it is stored. Until then the new session isn't used.
-    fn save_refresh_token(&self, account_id: String, token: String) -> bool;
+    fn save_refresh_token(&self, account_id: String, device_id: String, token: String) -> bool;
     /// `status()` or `info()` may have changed.
     fn status_changed(&self, account_id: String);
     /// `vault_status(entry_id)` may have changed.
@@ -731,6 +731,87 @@ pub(crate) struct RecoverySession {
     pub(crate) request_id: Option<Uuid>,
 }
 
+/// A key-pair unlock belongs to one session and one interval between locks.
+#[derive(uniffi::Object)]
+pub struct KeyPairUnlock {
+    account: Arc<ServerAccount>,
+    started: RecoverySession,
+}
+
+impl KeyPairUnlock {
+    fn fetch(&self) -> Result<(KeyPair, UserPublicKeys), HaloError> {
+        let result = self
+            .account
+            .shared
+            .fetch_key_pair_for(&self.started.session);
+        // A missing pair drives the setup sheet. Never forward a stale failure.
+        if result.is_err() {
+            drop(self.account.recovery_inner(&self.started)?);
+        }
+        result
+    }
+
+    fn install(&self, keys: UserKeyPair) -> Result<KeyHandoff, HaloError> {
+        let handoff = {
+            let mut inner = self.account.recovery_inner(&self.started)?;
+            let _permit = self
+                .started
+                .session
+                .signed_in_guard()
+                .map_err(|_| HaloError::new(ErrorKind::SignedOut, "Sign in again.", false))?;
+            let bytes = keys.private_bytes().to_vec();
+            inner.keys = Some(keys);
+            KeyHandoff { bytes }
+        };
+        self.account.keys_ready();
+        Ok(handoff)
+    }
+}
+
+#[uniffi::export]
+impl KeyPairUnlock {
+    /// Check again when a background result reaches the UI thread.
+    pub fn is_current(&self) -> bool {
+        self.account
+            .recovery_inner(&self.started)
+            .is_ok_and(|inner| {
+                !matches!(
+                    inner.sync.as_ref().and_then(ServerSync::halted),
+                    Some(SyncState::SignedOut)
+                ) && self.started.session.signed_in_guard().is_ok()
+            })
+    }
+
+    /// Later device (or after a sign-in): fetches the key pair and opens it
+    /// with the Halo passphrase. Slow. Returns the private bytes for the Keychain.
+    pub fn unlock_key_pair(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
+        let (pair, public) = self.fetch()?;
+        let keys = UserKeyPair::unwrap_with_passphrase(
+            pair.wrapped_by_passphrase.as_bytes(),
+            &passphrase,
+            &public,
+        )
+        .map_err(HaloError::from_vault)?;
+        self.install(keys)
+    }
+
+    /// "Use Recovery Key instead". Slow.
+    pub fn unlock_key_pair_with_recovery(&self, code: String) -> Result<KeyHandoff, HaloError> {
+        let code = Zeroizing::new(code);
+        let recovery = RecoveryKey::parse(&code).map_err(HaloError::from_vault)?;
+        drop(code);
+        let (pair, public) = self.fetch()?;
+        let keys = UserKeyPair::unwrap_with_recovery(
+            pair.wrapped_by_recovery.as_bytes(),
+            &recovery,
+            &public,
+        )
+        .map_err(HaloError::from_vault)?;
+        self.install(keys)
+    }
+}
+
 struct Inner {
     record: AccountRecord,
     session: Option<Arc<Session>>,
@@ -747,11 +828,20 @@ struct Inner {
     lock_generation: u64,
 }
 
+struct PreparedSync {
+    runtime: &'static Runtime,
+    registry: Arc<VaultRegistry>,
+}
+
 pub(crate) struct Shared {
     registry: Weak<VaultRegistry>,
     url: ServerUrl,
     api: ApiClient,
     inner: Mutex<Inner>,
+    /// Serialize installation with removal, without holding this across revocation.
+    membership: Mutex<()>,
+    /// Refresh tasks can outlive their driver. Serialize sink replacement with writes.
+    active_sink: Mutex<Weak<Sink>>,
     listener: Mutex<Option<Arc<dyn ServerAccountListener>>>,
     timing: Timing,
     /// Rotations and rekeys in flight (see [`crate::server_rotation`]).
@@ -777,6 +867,7 @@ impl fmt::Debug for ServerAccount {
 
 struct Sink {
     shared: Weak<Shared>,
+    device_id: Uuid,
 }
 
 impl TokenSink for Sink {
@@ -786,7 +877,11 @@ impl TokenSink for Sink {
             .clone()
             .ok_or("no listener to store the token")?;
         let account = shared.account_id();
-        if listener.save_refresh_token(account, token.to_owned()) {
+        let active = lock(&shared.active_sink);
+        if !std::ptr::eq(active.as_ptr(), self) {
+            return Err("the session was replaced".into());
+        }
+        if listener.save_refresh_token(account, self.device_id.to_string(), token.to_owned()) {
             Ok(())
         } else {
             Err("the Keychain refused the token".into())
@@ -929,6 +1024,15 @@ impl SyncObserver for Observer {
 }
 
 impl Shared {
+    fn new_sink(self: &Arc<Self>) -> Arc<Sink> {
+        let sink = Arc::new(Sink {
+            shared: Arc::downgrade(self),
+            device_id: lock(&self.inner).record.device_id,
+        });
+        *lock(&self.active_sink) = Arc::downgrade(&sink);
+        sink
+    }
+
     /// The listener, cloned so no lock is held while calling it.
     fn listener(&self) -> Option<Arc<dyn ServerAccountListener>> {
         lock(&self.listener).clone()
@@ -1054,12 +1158,46 @@ impl Shared {
         Ok(())
     }
 
-    /// (Re)starts the driver with `session` and every server vault of this account.
+    // Resolve all fallible local work before replacing a saved device or session.
+    fn prepare_sync(&self, replacing_device: bool) -> Result<PreparedSync, HaloError> {
+        let runtime = runtime()?;
+        let registry = self.registry()?;
+        let account_id = self.account_id();
+        let label = self.sync_label();
+        for entry in registry.vaults() {
+            let repair = crate::server_move::repair_move(&registry, &entry, &account_id, &label);
+            // Resume has no device to revoke. An unavailable vault must not
+            // prevent the other registered vaults attaching to the driver.
+            if replacing_device {
+                repair?;
+            }
+        }
+        if replacing_device {
+            for entry in self.entries() {
+                let core = registry.core(entry.id)?;
+                if core.header_vault_id().is_some() {
+                    core.sync().is_server_mode()?;
+                }
+            }
+        }
+        Ok(PreparedSync { runtime, registry })
+    }
+
     fn start(self: &Arc<Self>, session: Arc<Session>) -> Result<(), HaloError> {
+        self.install_sync(session, self.prepare_sync(false)?);
+        Ok(())
+    }
+
+    fn install_sync(self: &Arc<Self>, session: Arc<Session>, prepared: PreparedSync) {
         let observer = Arc::new(Observer {
             shared: Arc::downgrade(self),
         });
-        let driver = ServerSync::start(runtime()?.handle(), session.clone(), observer, self.timing);
+        let driver = ServerSync::start(
+            prepared.runtime.handle(),
+            session.clone(),
+            observer,
+            self.timing,
+        );
         {
             let mut inner = lock(&self.inner);
             inner.session = Some(session);
@@ -1068,18 +1206,22 @@ impl Shared {
                 old.stop();
             }
         }
-        let registry = self.registry()?;
-        crate::server_move::repair_moves(&registry, &self.account_id(), &self.sync_label())?;
+        // Membership may change while the old device is being revoked. A later
+        // registration attaches itself to the installed driver.
+        let _membership = lock(&self.membership);
         for entry in self.entries() {
-            let core = registry.core(entry.id.clone())?;
-            self.attach_sync(&entry.id, &core)?;
+            if let Ok(core) = prepared.registry.core(entry.id.clone()) {
+                // Already validated before committing the device. Never lose
+                // its refresh token if a concurrent vault change now fails.
+                let _ = self.attach_sync(&entry.id, &core);
+            }
         }
-        Ok(())
     }
 
     /// Stops syncing one vault: its worker and the core's outbox hook. Before
     /// the vault is removed or locked for good.
     fn detach(&self, core: &Arc<HaloCore>) {
+        let _membership = lock(&self.membership);
         core.set_server_hook(None);
         let Some(vault) = core.header_vault_id() else {
             return;
@@ -1092,6 +1234,7 @@ impl Shared {
     }
 
     fn stop(&self) {
+        *lock(&self.active_sink) = Weak::new();
         let driver = {
             let mut inner = lock(&self.inner);
             inner.session = None;
@@ -1124,6 +1267,9 @@ impl Shared {
             let api = api.clone();
             async move { api.sign_out(&access).await }
         }));
+        // All callers retire this device, including replacement and removal.
+        // A successful POST need not be followed by a stream notification.
+        session.invalidate();
         matches!(result, Ok(Ok(())) | Ok(Err(ClientError::SignedOut(_))))
     }
 
@@ -1159,15 +1305,25 @@ impl Shared {
     }
 
     fn fetch_key_pair(&self) -> Result<(KeyPair, UserPublicKeys), HaloError> {
-        let pair = self
-            .call(|api, access| async move { api.key_pair(&access).await })?
-            .ok_or_else(|| {
-                HaloError::new(
-                    ErrorKind::NoKeyPair,
-                    "This account has no key pair yet. Set one up.",
-                    false,
-                )
-            })?;
+        self.fetch_key_pair_for(self.session()?.as_ref())
+    }
+
+    fn fetch_key_pair_for(
+        &self,
+        session: &Session,
+    ) -> Result<(KeyPair, UserPublicKeys), HaloError> {
+        let pair = block_on(session.call(|access| {
+            let api = self.api.clone();
+            async move { api.key_pair(&access).await }
+        }))?
+        .map_err(|e| from_client(e, &self.host()))?
+        .ok_or_else(|| {
+            HaloError::new(
+                ErrorKind::NoKeyPair,
+                "This account has no key pair yet. Set one up.",
+                false,
+            )
+        })?;
         let public = UserPublicKeys::from_slices(
             pair.public_x25519.as_bytes(),
             pair.public_ed25519.as_bytes(),
@@ -1197,6 +1353,8 @@ impl ServerAccount {
                 registry: Arc::downgrade(registry),
                 api: ApiClient::new(url.clone()),
                 url,
+                membership: Mutex::new(()),
+                active_sink: Mutex::new(Weak::new()),
                 inner: Mutex::new(Inner {
                     record,
                     session: None,
@@ -1550,6 +1708,9 @@ impl ServerAccount {
         private_key: Option<Vec<u8>>,
     ) -> Result<(), HaloError> {
         let refresh_token = Zeroizing::new(refresh_token);
+        // A finish that started before resume may still be locking its new entry.
+        let registry = self.registry()?;
+        let _change = registry.begin_account_change(&self.account_id())?;
         if refresh_token.trim().is_empty() && self.shared.session().is_err() {
             return Err(HaloError::new(
                 ErrorKind::SignedOut,
@@ -1570,9 +1731,7 @@ impl ServerAccount {
             let session = Arc::new(Session::resume(
                 self.shared.api.clone(),
                 refresh_token.to_string(),
-                Arc::new(Sink {
-                    shared: Arc::downgrade(&self.shared),
-                }),
+                self.shared.new_sink(),
             ));
             self.shared.start(session)?;
         }
@@ -1658,37 +1817,23 @@ impl ServerAccount {
         })
     }
 
-    /// Later device (or after a sign-in): fetches the key pair and opens it
-    /// with the Halo passphrase. Slow. Returns the private bytes for the Keychain.
-    pub fn unlock_key_pair(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
-        let passphrase = Zeroizing::new(passphrase);
-        let (pair, public) = self.shared.fetch_key_pair()?;
-        let keys = UserKeyPair::unwrap_with_passphrase(
-            pair.wrapped_by_passphrase.as_bytes(),
-            &passphrase,
-            &public,
-        )
-        .map_err(HaloError::from_vault)?;
-        let handoff = self.shared.set_keys(keys);
-        self.keys_ready();
-        Ok(handoff)
+    /// Capture the session before dispatching slow work off the UI thread.
+    pub fn begin_key_pair_unlock(&self) -> Result<Arc<KeyPairUnlock>, HaloError> {
+        Ok(Arc::new(KeyPairUnlock {
+            account: self.handle(),
+            started: self.recovery_session()?,
+        }))
     }
 
-    /// "Use Recovery Key instead". Slow.
+    /// Opens the key pair with the Halo passphrase.
+    pub fn unlock_key_pair(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
+        self.begin_key_pair_unlock()?.unlock_key_pair(passphrase)
+    }
+
+    /// Opens the key pair with the Recovery Key.
     pub fn unlock_key_pair_with_recovery(&self, code: String) -> Result<KeyHandoff, HaloError> {
-        let code = Zeroizing::new(code);
-        let recovery = RecoveryKey::parse(&code).map_err(HaloError::from_vault)?;
-        drop(code);
-        let (pair, public) = self.shared.fetch_key_pair()?;
-        let keys = UserKeyPair::unwrap_with_recovery(
-            pair.wrapped_by_recovery.as_bytes(),
-            &recovery,
-            &public,
-        )
-        .map_err(HaloError::from_vault)?;
-        let handoff = self.shared.set_keys(keys);
-        self.keys_ready();
-        Ok(handoff)
+        self.begin_key_pair_unlock()?
+            .unlock_key_pair_with_recovery(code)
     }
 
     /// Re-wraps the private keys under a new Halo passphrase (the old one
@@ -1917,9 +2062,9 @@ impl ServerAccount {
     /// Online it first refreshes the vault's grant and member list (verified
     /// as for `attach_vault`, and the cache and checkpoint updated); a
     /// failed check (`KeyChanged`, `MemberLogMismatch`, `KeysMismatch`,
-    /// `WrongVaultKey`) refuses the vault. When the server can't be reached
-    /// or the sign-in is gone, it unlocks from the cached grant and member
-    /// list, with the same checks. The first unlock of a slice 2 vault by its
+    /// `WrongVaultKey`) refuses the vault. When the server can't be reached,
+    /// it unlocks from the cached grant and member list with the same checks.
+    /// A confirmed sign-out requires signing in again. The first unlock of a slice 2 vault by its
     /// owner posts the vault's genesis. A vault that was re-keyed while it was
     /// locked opens and moves to the new keys (the returned key is the new
     /// one). A Manager's unlock starts a rotation in the background when one
@@ -1930,9 +2075,12 @@ impl ServerAccount {
     /// can't trust is reported (`recovery_key_changed`).
     pub fn unlock_vault(&self, entry_id: String) -> Result<KeyHandoff, HaloError> {
         let core = self.shared.registry()?.core(entry_id.clone())?;
+        // Capture the lock generation before copying keys or fetching a grant.
+        let mut started = core.locked_header()?;
         // A copy, so no account lock is held while the core unlocks (its
         // outbox hook takes that lock).
         let me = self.shared.keys_copy()?;
+        started.session = Some(self.shared.session()?);
         let pins = self.pins()?;
         let rotated = if core.state() == crate::VaultState::Locked {
             self.refresh_locked(&core, &me, &pins)?
@@ -1945,7 +2093,7 @@ impl ServerAccount {
             // The vault opens and moves to its newest keys with nothing else
             // storing a grant or log meanwhile.
             let _held = key_lock.as_ref().map(|l| lock(l));
-            let mut handoff = core.unlock_with_grant(&me, &pins)?;
+            let mut handoff = core.unlock_with_grant_for(started, &me, &pins)?;
             if let Some(fetched) = rotated {
                 // Re-keyed while this device had the vault locked: it opened
                 // with the keys it last cached, and now moves to the new ones.
@@ -2165,8 +2313,8 @@ impl ServerAccount {
     }
 
     /// The locked vault's refresh of its cached grant and member list before
-    /// it opens. Failing checks propagate; any other failure (offline, signed
-    /// out) leaves the cache as it is. A vault that was re-keyed since its
+    /// it opens. Failed checks and confirmed sign-out refuse the unlock.
+    /// Offline, the cache still applies. A vault that was re-keyed since its
     /// cache was written is not cached yet. Its records, header and cache
     /// still belong together under the old keys, so it opens with them first,
     /// and the caller moves it to the returned new state
@@ -2187,7 +2335,7 @@ impl ServerAccount {
         let stored = core.stored_trust()?;
         let fetched = match self.fetch_trust(vault, &stored, Some(core), me) {
             Ok(fetched) => fetched,
-            Err(e) if refuses_vault(&e) => return Err(e),
+            Err(e) if e.kind() == ErrorKind::SignedOut || refuses_vault(&e) => return Err(e),
             // Offline and the like: the cache decides, with the same checks.
             Err(_) => return Ok(None),
         };
@@ -2332,7 +2480,7 @@ impl Accounts {
 
 /// Keep a second sign-in or removal from overtaking session replacement
 /// while the previous device is revoked. No mutex spans the network call.
-struct AccountChange<'a> {
+pub(crate) struct AccountChange<'a> {
     registry: &'a VaultRegistry,
     id: String,
 }
@@ -2346,7 +2494,7 @@ impl Drop for AccountChange<'_> {
 }
 
 impl VaultRegistry {
-    fn begin_account_change(&self, id: &str) -> Result<AccountChange<'_>, HaloError> {
+    pub(crate) fn begin_account_change(&self, id: &str) -> Result<AccountChange<'_>, HaloError> {
         if !self.accounts()?.changing.insert(id.to_owned()) {
             return Err(HaloError::in_use(
                 "This server account is being updated. Try again.".into(),
@@ -2382,7 +2530,7 @@ impl VaultRegistry {
     fn save_sign_in(
         self: &Arc<Self>,
         record: AccountRecord,
-    ) -> Result<Arc<ServerAccount>, HaloError> {
+    ) -> Result<(Arc<ServerAccount>, PreparedSync), HaloError> {
         let mut accounts = self.accounts()?;
         let mut all = read_accounts(self.root())?;
         for other in &all {
@@ -2399,6 +2547,10 @@ impl VaultRegistry {
             }
         }
         let account = self.checked_account(&accounts, &record)?;
+        // Only a live session needs protection against a failed replacement.
+        let prepared = account
+            .shared
+            .prepare_sync(account.status() != ServerStatus::SignedOut)?;
         match all.iter_mut().find(|a| a.account_id == record.account_id) {
             Some(existing) => *existing = record.clone(),
             None => all.push(record.clone()),
@@ -2408,7 +2560,7 @@ impl VaultRegistry {
             .map
             .insert(record.account_id.clone(), account.clone());
         lock(&account.shared.inner).record = record;
-        Ok(account)
+        Ok((account, prepared))
     }
 
     /// Everything after the server accepted a sign-in: the account record,
@@ -2428,20 +2580,13 @@ impl VaultRegistry {
             device_id: resp.device_id,
             source: resp.source.into(),
         };
-        let (_change, account) = self
+        let (_change, (account, prepared)) = self
             .begin_account_change(&record.account_id)
             .and_then(|change| self.save_sign_in(record).map(|account| (change, account)))
             .inspect_err(|_| {
                 // A rejected sign-in already registered a device.
                 let _ = block_on(api.sign_out(&resp.access));
             })?;
-        let session = Arc::new(Session::signed_in(
-            api,
-            &resp,
-            Arc::new(Sink {
-                shared: Arc::downgrade(&account.shared),
-            }),
-        ));
         // The new session replaces the old one; the keys stay if unlocked. A
         // device still signed in is revoked on the server first (best effort),
         // so signing in again leaves no live device behind. Its sync stops
@@ -2457,7 +2602,8 @@ impl VaultRegistry {
         if let Some(old) = old {
             account.shared.revoke_session(&old);
         }
-        account.shared.start(session)?;
+        let session = Arc::new(Session::signed_in(api, &resp, account.shared.new_sink()));
+        account.shared.install_sync(session, prepared);
         Ok(ServerSignedIn {
             account,
             refresh_token: resp.refresh.clone(),
@@ -2671,8 +2817,14 @@ mod tests {
         eventually("synced", || a.status() == ServerStatus::Synced);
         let first = Uuid::parse_str(&a.info().device_id).unwrap();
 
+        // A detached refresh may still hold the old sink after driver shutdown.
+        let old_sink = lock(&a.shared.active_sink).upgrade().unwrap();
         let again = h.sign_in(&mac);
         assert!(Arc::ptr_eq(&again.account, &a));
+        assert!(old_sink.save_refresh_token("late").is_err());
+        assert!(!lock(&mac.listener.tokens)
+            .iter()
+            .any(|token| token == "late"));
         let second = Uuid::parse_str(&a.info().device_id).unwrap();
         assert_ne!(first, second);
         let revoked =
@@ -2847,6 +2999,44 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_vault_preserves_old_session_on_sign_in() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        // Obstruct the database before a sync callback can open it.
+        let entry = mac
+            .registry
+            .add_server_entry(
+                Uuid::new_v4(),
+                &h.server.url(),
+                &h.user.id.to_string(),
+                "Broken",
+            )
+            .unwrap();
+        fs::create_dir(
+            mac.dir
+                .path()
+                .join("vaults")
+                .join(entry.id)
+                .join("halo.sqlite"),
+        )
+        .unwrap();
+        // Fresh sign-in succeeds. Replacing that live session must fail safely.
+        let account = h.sign_in(&mac).account;
+        let before = account.info();
+        let old = account.shared.session().unwrap();
+        let path = mac.dir.path().join(ACCOUNTS_FILE);
+        let saved = fs::read(&path).unwrap();
+        assert!(mac
+            .registry
+            .clone()
+            .sign_in_to_server(h.sign_in_form("Mac"))
+            .is_err());
+        assert_eq!(account.info(), before);
+        assert_eq!(fs::read(path).unwrap(), saved);
+        assert!(Arc::ptr_eq(&old, &account.shared.session().unwrap()));
+    }
+
+    #[test]
     fn sign_in_records_the_account() {
         let h = Harness::new();
         let mac = Device::new("Mac");
@@ -2887,6 +3077,12 @@ mod tests {
         let (mac, phone) = (Device::new("Mac"), Device::new("iPhone"));
         let a = h.sign_in(&mac).account;
         let b = h.sign_in(&phone).account;
+        let stale = b.begin_key_pair_unlock().unwrap();
+        let b = h.sign_in(&phone).account;
+        assert_eq!(
+            kind(stale.unlock_key_pair("pw".into())),
+            ErrorKind::SignedOut
+        );
         assert_eq!(kind(b.unlock_key_pair("pw".into())), ErrorKind::NoKeyPair);
         let setup = a.setup_key_pair("correct horse".into()).unwrap();
         assert_eq!(setup.private_key.bytes.len(), 64);
@@ -2929,7 +3125,9 @@ mod tests {
         let core = mac.registry.core(entry.id.clone()).unwrap();
         core.lock();
 
+        let stale = a.begin_key_pair_unlock().unwrap();
         a.lock_key_pair();
+        assert_eq!(kind(stale.unlock_key_pair("pw".into())), ErrorKind::Locked);
         assert!(!a.info().key_pair_unlocked);
         assert_eq!(kind(a.unlock_vault(entry.id.clone())), ErrorKind::Locked);
         assert_eq!(kind(a.create_vault("Other".into())), ErrorKind::Locked);
@@ -2944,6 +3142,10 @@ mod tests {
         assert_eq!(core.state(), VaultState::Unlocked);
         a.lock_key_pair();
         a.unlock_key_pair("pw".into()).unwrap();
+        assert_eq!(
+            kind(stale.unlock_key_pair_with_recovery(setup.recovery_code)),
+            ErrorKind::Locked
+        );
         assert!(a.info().key_pair_unlocked);
     }
 
@@ -3023,6 +3225,23 @@ mod tests {
         mac.relaunch();
 
         let account = mac.registry.clone().server_account(account_id).unwrap();
+        let broken = mac
+            .registry
+            .add_server_entry(
+                Uuid::new_v4(),
+                &account.shared.url.to_string(),
+                &account.account_id(),
+                "Unavailable",
+            )
+            .unwrap();
+        fs::create_dir(
+            mac.dir
+                .path()
+                .join("vaults")
+                .join(broken.id)
+                .join("halo.sqlite"),
+        )
+        .unwrap();
         assert_eq!(account.status(), ServerStatus::SignedOut);
         account.set_listener(Some(mac.listener.clone()));
         account
@@ -3043,6 +3262,57 @@ mod tests {
     }
 
     #[test]
+    fn revocation_blocks_a_fetched_key_pair_before_the_driver_halts() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        let a = h.sign_in(&mac).account;
+        a.setup_key_pair("pw".into()).unwrap();
+        let fetched = a.keys_copy().unwrap();
+        a.stop_sync_for_tests();
+        a.lock_key_pair();
+        let attempt = a.begin_key_pair_unlock().unwrap();
+        attempt.started.session.invalidate();
+        assert!(!attempt.is_current());
+        assert_eq!(kind(attempt.install(fetched)), ErrorKind::SignedOut);
+        assert!(!a.info().key_pair_unlocked);
+    }
+
+    #[test]
+    fn revocation_before_grant_install_does_not_wait_for_the_observer() {
+        let h = Harness::new();
+        let mac = Device::new("Mac");
+        let a = h.sign_in(&mac).account;
+        a.setup_key_pair("pw".into()).unwrap();
+        let entry = a.create_vault("Home".into()).unwrap();
+        let core = mac.registry.core(entry.id).unwrap();
+        a.stop_sync_for_tests();
+        core.lock();
+        let mut header = core.locked_header().unwrap();
+        // A stopped driver may still deliver its last lock notification.
+        // Use a session never given to a driver to isolate the install check.
+        let session = Arc::new(Session::resume(
+            a.shared.api.clone(),
+            "unused".into(),
+            a.shared.new_sink(),
+        ));
+        header.session = Some(session.clone());
+        let keys = a.keys_copy().unwrap();
+        block_on(session.mark_signed_out(None)).unwrap();
+        // An unlock normally consumes this marker and rewrites restored records.
+        let pending = halo_core_store::sync_keys::RESTAMP_PENDING;
+        core.set_meta(pending, Some(b"1")).unwrap();
+        assert_eq!(
+            kind(core.unlock_with_grant_for(header, &keys, &a.pins().unwrap())),
+            ErrorKind::SignedOut
+        );
+        assert_eq!(core.state(), VaultState::Locked);
+        assert_eq!(
+            core.meta(pending).unwrap().as_deref(),
+            Some(b"1".as_slice())
+        );
+    }
+
+    #[test]
     fn sign_out_locks_the_vaults_and_forgets_the_keys() {
         let h = Harness::new();
         let mac = Device::new("Mac");
@@ -3055,7 +3325,12 @@ mod tests {
             h.server.totp(&h.user),
         )
         .unwrap();
+        // A conversion may still hold this session before its iCloud entry
+        // becomes visible to the sign-out sweep. No stream event will help.
+        a.stop_sync_for_tests();
+        let captured = a.shared.session().unwrap();
         assert!(a.sign_out());
+        assert!(captured.signed_in_guard().is_err());
         assert_eq!(a.status(), ServerStatus::SignedOut);
         let core = mac.registry.core(entry.id.clone()).unwrap();
         assert_eq!(core.state(), VaultState::Locked);
@@ -3099,7 +3374,9 @@ mod tests {
         let core = mac.registry.core(entry.id.clone()).unwrap();
         let vault = core.header_vault_id().unwrap();
         assert_eq!(a.syncing_vaults(), vec![vault]);
+        let prepared = a.shared.prepare_sync(true).unwrap();
         mac.registry.remove(entry.id.clone(), false).unwrap();
+        a.shared.install_sync(a.shared.session().unwrap(), prepared);
         assert!(a.syncing_vaults().is_empty());
         assert!(core.server_hook.lock().unwrap().is_none());
         assert_eq!(core.state(), VaultState::Locked);
@@ -3129,8 +3406,10 @@ mod tests {
         a.set_listener(Some(mac.listener.clone()));
         a.setup_key_pair("pw".into()).unwrap();
         let entry = a.create_vault("Home".into()).unwrap();
+        let captured = a.shared.session().unwrap();
         rt.block_on(server.stop());
         assert!(!a.sign_out(), "the server was gone");
+        assert!(captured.signed_in_guard().is_err());
         assert_eq!(a.status(), ServerStatus::SignedOut);
         let core = mac.registry.core(entry.id).unwrap();
         assert_eq!(core.state(), VaultState::Locked);

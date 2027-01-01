@@ -288,12 +288,21 @@ impl HaloCore {
 
     /// Verifies the cached grant and log and unlocks. Works offline. Returns
     /// the vault key so Swift may keep it like any other.
+    #[cfg(test)]
     pub(crate) fn unlock_with_grant(
         &self,
         me: &UserKeyPair,
         pins: &PinStore,
     ) -> Result<KeyHandoff, HaloError> {
-        let header = self.locked_header()?;
+        self.unlock_with_grant_for(self.locked_header()?, me, pins)
+    }
+
+    pub(crate) fn unlock_with_grant_for(
+        &self,
+        header: crate::halo_core::LockedHeader,
+        me: &UserKeyPair,
+        pins: &PinStore,
+    ) -> Result<KeyHandoff, HaloError> {
         let verified = self.verified_from_cache(me, pins)?;
         header
             .verify_key(&verified.keys.vk)
@@ -740,6 +749,17 @@ mod tests {
                 .kind(),
             ErrorKind::WrongVaultKey
         );
+        // Simulate a relock while the account fetches a grant. The old
+        // attempt cannot publish unlocked state even with a valid grant.
+        let started = core.locked_header().unwrap();
+        core.lock();
+        assert_eq!(
+            core.unlock_with_grant_for(started, &keys, &pins)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Locked
+        );
+        assert_eq!(core.state(), VaultState::Locked);
         let handoff = core.unlock_with_grant(&keys, &pins).unwrap();
         assert_eq!(handoff.bytes, vk.as_bytes().to_vec());
         assert_eq!(core.children(None).unwrap().len(), 1);

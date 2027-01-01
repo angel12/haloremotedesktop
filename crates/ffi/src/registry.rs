@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{ErrorKind, HaloError};
-use crate::halo_core::{HaloCore, VaultState};
+use crate::halo_core::{private_dir_builder, HaloCore, VaultState};
 
 const REGISTRY_FILE: &str = "vaults.json";
 const VAULTS_DIR: &str = "vaults";
@@ -160,7 +160,10 @@ fn write_registry(root: &Path, entries: &[VaultEntry]) -> Result<(), HaloError> 
         vaults: entries.to_vec(),
     };
     let bytes = serde_json::to_vec_pretty(&file).map_err(|_| corrupt_registry())?;
-    fs::create_dir_all(root).map_err(HaloError::io)?;
+    private_dir_builder()
+        .recursive(true)
+        .create(root)
+        .map_err(HaloError::io)?;
     let tmp = root.join("vaults.json.tmp");
     let write = || -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
@@ -301,7 +304,10 @@ fn upgrade_layout(root: &Path) -> Result<Option<Vec<VaultEntry>>, HaloError> {
     } else {
         return Ok(None);
     };
-    fs::create_dir_all(&target).map_err(HaloError::io)?;
+    private_dir_builder()
+        .recursive(true)
+        .create(&target)
+        .map_err(HaloError::io)?;
     // The database moves last, so "halo.sqlite at the root" still means "unfinished"
     // and the id can be read again.
     let mut names: Vec<String> = fs::read_dir(root)
@@ -338,7 +344,10 @@ fn upgrade_layout(root: &Path) -> Result<Option<Vec<VaultEntry>>, HaloError> {
 
 impl VaultRegistry {
     pub(crate) fn open_with_kdf(root: &Path, kdf: KdfParams) -> Result<Arc<Self>, HaloError> {
-        fs::create_dir_all(root).map_err(HaloError::io)?;
+        private_dir_builder()
+            .recursive(true)
+            .create(root)
+            .map_err(HaloError::io)?;
         let entries = match read_registry(root)? {
             Some(entries) => entries,
             None => upgrade_layout(root)?.unwrap_or_default(),
@@ -384,7 +393,10 @@ impl VaultRegistry {
     /// Reserve a new folder exclusively. Removed vaults may still own their data,
     /// and registered entries may temporarily have no folder on disk.
     fn reserve_folder(&self, state: &State, mut id: Uuid) -> Result<(String, PathBuf), HaloError> {
-        fs::create_dir_all(self.root.join(VAULTS_DIR)).map_err(HaloError::io)?;
+        private_dir_builder()
+            .recursive(true)
+            .create(self.root.join(VAULTS_DIR))
+            .map_err(HaloError::io)?;
         loop {
             if !state
                 .entries
@@ -393,7 +405,7 @@ impl VaultRegistry {
             {
                 let name = id.to_string();
                 let dir = vault_dir(&self.root, &name);
-                match fs::create_dir(&dir) {
+                match private_dir_builder().create(&dir) {
                     Ok(()) => return Ok((name, dir)),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(HaloError::io(e)),
@@ -959,6 +971,23 @@ mod tests {
         assert_eq!(reg.vaults()[0].order, 0);
         drop(reg);
         assert_eq!(open(dir.path()).vaults().len(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn new_registry_and_vault_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        let registry = VaultRegistry::open_with_kdf(&root, KdfParams::DEFAULT).unwrap();
+        let entry = registry.create_local("Private".into()).unwrap();
+        for path in [
+            root.clone(),
+            root.join(VAULTS_DIR),
+            vault_dir(&root, &entry.id),
+        ] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 
     #[test]

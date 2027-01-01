@@ -164,7 +164,7 @@ final class RemoteAppSession {
     /// Remote pixels to a Mac window frame in screen points.
     private func frame(of w: RemoteWindow) -> NSRect {
         NSRect(x: origin.x + CGFloat(w.x) / scale,
-               y: origin.y - CGFloat(w.y + Int32(w.height)) / scale,
+               y: origin.y - (CGFloat(w.y) + CGFloat(w.height)) / scale,
                width: CGFloat(w.width) / scale, height: CGFloat(w.height) / scale)
     }
 
@@ -234,8 +234,9 @@ final class RemoteAppSession {
 
     /// `rect` of the frame as an image; parts off the desktop are black.
     private static func crop(_ frame: LockedFrame, window rect: CGRect) -> CGImage? {
-        let width = Int(rect.width), height = Int(rect.height)
-        guard width > 0, height > 0 else { return nil }
+        guard let width = Int(exactly: rect.width), let height = Int(exactly: rect.height),
+              (1...16384).contains(width), (1...16384).contains(height),
+              width * height <= 32 * 1024 * 1024 else { return nil }
         let bounds = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
         let visible = rect.intersection(bounds)
         let rowBytes = width * 4
@@ -297,6 +298,7 @@ final class RemoteAppSession {
     func pointer(_ point: NSPoint, in window: RemoteAppWindow) {
         let x = max(0, CGFloat(window.info.x) + point.x * scale)
         let y = max(0, CGFloat(window.info.y) + point.y * scale)
+        guard x <= CGFloat(UInt32.max), y <= CGFloat(UInt32.max) else { return }
         send(.pointerMove(x: UInt32(x), y: UInt32(y)))
     }
 

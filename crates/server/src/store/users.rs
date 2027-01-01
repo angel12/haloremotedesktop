@@ -470,6 +470,8 @@ pub fn set_totp_secret(
 /// Forgets the TOTP secret and last step (a directory user enrols again at
 /// next sign-in). Returns false if no such user.
 pub fn clear_totp(conn: &Connection, id: Uuid) -> Result<bool, StoreError> {
+    // The administrator's reset transaction also invalidates pending setup.
+    conn.execute("DELETE FROM totp_enrolments WHERE user_id = ?1", [id])?;
     Ok(conn.execute(
         "UPDATE users SET totp_secret = NULL, totp_last_step = NULL WHERE id = ?1",
         [id],
@@ -825,7 +827,18 @@ mod tests {
             (s.totp_secret, s.totp_last_step),
             (Some(vec![7; 20]), Some(55))
         );
+        let pending = crate::store::create_enrolment(&conn, dana.id, &[5; 20], 10).unwrap();
+        let verified = user_secrets(&conn, dana.id).unwrap().unwrap();
+        assert!(crate::signin::current_user(&conn, &verified)
+            .unwrap()
+            .is_some());
         assert!(clear_totp(&conn, dana.id).unwrap());
+        assert!(crate::signin::current_user(&conn, &verified)
+            .unwrap()
+            .is_none());
+        assert!(crate::store::find_enrolment(&conn, &pending.hash, 11)
+            .unwrap()
+            .is_none());
         let s = user_secrets(&conn, dana.id).unwrap().unwrap();
         assert_eq!(
             (s.totp_secret, s.totp_last_step, s.user.has_totp),
