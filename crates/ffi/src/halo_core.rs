@@ -454,6 +454,13 @@ impl HaloCore {
             if inner.lock_generation != header.generation {
                 return Err(HaloError::locked());
             }
+            // Reject an already retired session before any unlock-time writes.
+            // Check again at publication without holding the guard across I/O.
+            if let Some(session) = &header.session {
+                drop(session.signed_in_guard().map_err(|_| {
+                    HaloError::new(crate::ErrorKind::SignedOut, "Sign in again.", false)
+                })?);
+            }
             // A move can switch to server sync after the caller read an iCloud
             // key. Check under the same lock as installation, before swapping.
             if !server {

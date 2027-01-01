@@ -1260,6 +1260,9 @@ impl Shared {
             let api = api.clone();
             async move { api.sign_out(&access).await }
         }));
+        // All callers retire this device, including replacement and removal.
+        // A successful POST need not be followed by a stream notification.
+        session.invalidate();
         matches!(result, Ok(Ok(())) | Ok(Err(ClientError::SignedOut(_))))
     }
 
@@ -3263,11 +3266,18 @@ mod tests {
         header.session = Some(session.clone());
         let keys = a.keys_copy().unwrap();
         block_on(session.mark_signed_out(None)).unwrap();
+        // An unlock normally consumes this marker and rewrites restored records.
+        let pending = halo_core_store::sync_keys::RESTAMP_PENDING;
+        core.set_meta(pending, Some(b"1")).unwrap();
         assert_eq!(
             kind(core.unlock_with_grant_for(header, &keys, &a.pins().unwrap())),
             ErrorKind::SignedOut
         );
         assert_eq!(core.state(), VaultState::Locked);
+        assert_eq!(
+            core.meta(pending).unwrap().as_deref(),
+            Some(b"1".as_slice())
+        );
     }
 
     #[test]
@@ -3283,7 +3293,12 @@ mod tests {
             h.server.totp(&h.user),
         )
         .unwrap();
+        // A conversion may still hold this session before its iCloud entry
+        // becomes visible to the sign-out sweep. No stream event will help.
+        a.stop_sync_for_tests();
+        let captured = a.shared.session().unwrap();
         assert!(a.sign_out());
+        assert!(captured.signed_in_guard().is_err());
         assert_eq!(a.status(), ServerStatus::SignedOut);
         let core = mac.registry.core(entry.id.clone()).unwrap();
         assert_eq!(core.state(), VaultState::Locked);
@@ -3359,8 +3374,10 @@ mod tests {
         a.set_listener(Some(mac.listener.clone()));
         a.setup_key_pair("pw".into()).unwrap();
         let entry = a.create_vault("Home".into()).unwrap();
+        let captured = a.shared.session().unwrap();
         rt.block_on(server.stop());
         assert!(!a.sign_out(), "the server was gone");
+        assert!(captured.signed_in_guard().is_err());
         assert_eq!(a.status(), ServerStatus::SignedOut);
         let core = mac.registry.core(entry.id).unwrap();
         assert_eq!(core.state(), VaultState::Locked);

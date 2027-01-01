@@ -345,6 +345,12 @@ impl Session {
         self.tokens.lock().await.outcome_unknown_at.is_some()
     }
 
+    /// Retire this device locally, even when remote sign-out failed. Captured
+    /// grants must stop working before the account sweeps its current vaults.
+    pub fn invalidate(&self) {
+        self.revocation.record(None);
+    }
+
     /// Forgets the tokens: every later call fails with `SignedOut`.
     pub async fn mark_signed_out(&self, reason: Option<ErrorCode>) {
         self.revocation.record(reason);

@@ -573,10 +573,11 @@ impl ServerAccount {
             .header_vault_id()
             .ok_or_else(|| HaloError::invalid("No vault exists yet."))?;
         // A lock during the fetch must leave the converted vault locked.
+        let session = self.recovery_session()?.session;
         let started = (core.state() == crate::VaultState::Locked)
             .then(|| {
                 let mut header = core.locked_header()?;
-                header.session = Some(self.recovery_session()?.session);
+                header.session = Some(session.clone());
                 Ok::<_, HaloError>(header)
             })
             .transpose()?;
@@ -585,6 +586,11 @@ impl ServerAccount {
         // vault's (its own header's check).
         let fetched = self.fetch_trust(vault, &core.stored_trust()?, Some(&core), &me)?;
         core.verify_vault_key(&fetched.verified.keys.vk)?;
+        drop(
+            session
+                .signed_in_guard()
+                .map_err(|_| HaloError::new(ErrorKind::SignedOut, "Sign in again.", false))?,
+        );
         core.save_trust_cache(&fetched.cache, self.user_id())?;
         core.clone().sync().enable_server(&self.sync_label())?;
         let switched = self.registry()?.switch_to_server(
@@ -592,7 +598,11 @@ impl ServerAccount {
             &self.url().to_string(),
             &self.account_id(),
         )?;
-        if let Some(header) = started.filter(|_| core.state() == crate::VaultState::Locked) {
+        // A sign-out before the registry switch could not see this iCloud
+        // entry in its sweep. This also covers a previously unlocked copy.
+        if session.signed_in_guard().is_err() {
+            core.lock();
+        } else if let Some(header) = started.filter(|_| core.state() == crate::VaultState::Locked) {
             // The registry switch is committed. Finish attaching even if a
             // newer lock or sign-out cancelled opening the cached grant.
             if let Err(error) = core.unlock_with_grant_for(header, &me, &self.pins()?) {
