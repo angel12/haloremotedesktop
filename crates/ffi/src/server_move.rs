@@ -658,6 +658,12 @@ impl ServerAccount {
         if !Arc::ptr_eq(&current, &core) {
             return Err(HaloError::invalid("The iCloud vault changed."));
         }
+        // A same-vault restore can preserve the grant key and move marker
+        // but replace the header that unlock will check after the switch.
+        let _store_change = core.begin_store_change()?;
+        if let Some(header) = &started {
+            core.check_move_header(header)?;
+        }
         // iCloud was still syncing while the grant was in flight.
         self.check_move_destination(&core)?;
         core.verify_vault_key(&fetched.verified.keys.vk)?;
@@ -762,6 +768,43 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn restore_invalidates_a_prepared_conversion() {
+        let h = Harness::new();
+        let device = Device::new("Mac");
+        let account = h.sign_in(&device).account;
+        account.setup_key_pair("server pw".into()).unwrap();
+        let (entry, core) = icloud_vault(&device, 0);
+        account.move_vault_to_server(entry.id.clone()).unwrap();
+        // Model a device that received the move marker from iCloud.
+        core.set_meta(META_MOVED_TO, Some(h.server.url().as_bytes()))
+            .unwrap();
+        let path = device.dir.path().join("before.sqlite");
+        let backup = path.to_str().unwrap();
+        core.export_backup(backup.into()).unwrap();
+        core.change_passphrase("pw".into(), "new".into()).unwrap();
+        core.lock();
+        let prepared = account.prepare_moved_vault(entry.id.clone()).unwrap();
+        let change = core.begin_store_change().unwrap();
+        assert!(
+            matches!(core.restore_backup(backup.into()), Err(e) if e.kind() == ErrorKind::InUse)
+        );
+        drop(change);
+        core.restore_backup(backup.into()).unwrap();
+        assert!(
+            matches!(account.commit_moved_vault(prepared), Err(e) if e.kind() == ErrorKind::Invalid)
+        );
+        assert_eq!(
+            device.registry.entry(&entry.id).unwrap().kind,
+            VaultKind::Icloud
+        );
+        assert_eq!(
+            core.clone().sync().moved_to().unwrap(),
+            Some(h.server.url())
+        );
+        assert!(account.convert_moved_vault(entry.id).is_ok());
     }
 
     #[test]

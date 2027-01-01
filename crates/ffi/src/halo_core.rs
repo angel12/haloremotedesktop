@@ -159,6 +159,8 @@ impl std::ops::Deref for LockedHeader {
 
 #[derive(uniffi::Object)]
 pub struct HaloCore {
+    // Restore replaces the store. A local move spans several separate inner locks.
+    store_change: Mutex<()>,
     inner: Mutex<Inner>,
     listener: Mutex<Option<Arc<dyn CoreListener>>>,
     /// Created on the first `open_ssh`; sessions run on the process-wide runtime.
@@ -307,7 +309,25 @@ impl HaloCore {
             proxmox_seen: Mutex::new(HashMap::new()),
             server_hook: Mutex::new(None),
             access_memo: Mutex::default(),
+            store_change: Mutex::new(()),
         }))
+    }
+
+    pub(crate) fn begin_store_change(&self) -> Result<MutexGuard<'_, ()>, HaloError> {
+        self.store_change
+            .try_lock()
+            .map_err(|_| HaloError::in_use("A move or restore is in progress. Try again.".into()))
+    }
+
+    pub(crate) fn check_move_header(&self, started: &LockedHeader) -> Result<(), HaloError> {
+        match &self.lock_inner()?.phase {
+            Phase::Locked { header, .. } | Phase::Unlocked { header, .. }
+                if *header == started.header =>
+            {
+                Ok(())
+            }
+            _ => Err(header_changed()),
+        }
     }
 
     pub(crate) fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>, HaloError> {
@@ -677,6 +697,7 @@ impl HaloCore {
         let restored_header = VaultHeader::from_json(&bytes).map_err(HaloError::from_vault)?;
         let outcome;
         {
+            let _change = self.begin_store_change()?;
             let mut inner = self.lock_inner()?;
             let store = match &inner.phase {
                 Phase::Unlocked { repo, .. } => repo.store(),
