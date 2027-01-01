@@ -6,7 +6,12 @@ import XCTest
 final class ServerAccountTests: XCTestCase {
     func testLocalUnlockDoesNotWaitForServerAndRelockCancelsQueuedResume() async throws {
         try XCTSkipUnless(TestHaloServer.isRunning, "test-halo-server isn't running")
-        let store = try await TestVault.unlockedStore()
+        let auto = AutoLock(defaults: try ServerStoreTests.freshDefaults())
+        auto.timeoutSeconds = 0
+        let store = AppStore(root: URL(filePath: TestVault.freshDir()), keyStore: EphemeralKeyStore(), autoLock: auto)
+        await store.start()
+        await store.createVault(passphrase: "pw")
+        store.confirmRecoveryKeySaved()
         let local = try XCTUnwrap(store.vaults.first)
         let server = try await TestHaloServer.signIn(store)
         let remote = try await store.createServerVault(server, name: "Queued unlock")
@@ -19,6 +24,20 @@ final class ServerAccountTests: XCTestCase {
         while store.phase != .unlocked && Date() < deadline { await Task.yield() }
         XCTAssertEqual(local.phase, .unlocked)
         XCTAssertEqual(remote.phase, .locked)
+        XCTAssertFalse(store.authenticating)
+        #if os(macOS)
+        store.scenePhaseChanged(.inactive)
+        #else
+        store.scenePhaseChanged(.background)
+        #endif
+        store.scenePhaseChanged(.active)
+        XCTAssertEqual(store.phase, .locked)
+        XCTAssertFalse(store.busy, "the queued resume no longer owns the unlock screen")
+
+        // The fresh prompt can open the local vault before either resume runs.
+        let retryDeadline = Date().addingTimeInterval(10)
+        while store.phase != .unlocked && Date() < retryDeadline { await Task.yield() }
+        XCTAssertEqual(local.phase, .unlocked)
         store.lock()
         store.endAccountChange()
         await unlock.value

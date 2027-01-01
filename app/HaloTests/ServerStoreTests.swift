@@ -248,6 +248,9 @@ final class ServerStoreTests: XCTestCase {
         let signedOut = try XCTUnwrap(third.servers.first)
         XCTAssertTrue(signedOut.needsSignIn)
         XCTAssertEqual(signedOut.status(ofVault: vault.id), .signedOut)
+        let opened = await third.unlockWithPassphrase("unused", vault: vault.id)
+        XCTAssertFalse(opened)
+        XCTAssertEqual(third.message, "Sign in to \(signedOut.host) again.")
 
         // Simulate termination before remote revocation and Keychain cleanup.
         resumed.beginSignOut()
