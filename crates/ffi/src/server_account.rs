@@ -731,6 +731,56 @@ pub(crate) struct RecoverySession {
     pub(crate) request_id: Option<Uuid>,
 }
 
+/// A key-pair unlock belongs to one session and one interval between locks.
+#[derive(uniffi::Object)]
+pub struct KeyPairUnlock {
+    account: Arc<ServerAccount>,
+    started: RecoverySession,
+}
+
+impl KeyPairUnlock {
+    fn install(&self, keys: UserKeyPair) -> Result<KeyHandoff, HaloError> {
+        let handoff = KeyHandoff {
+            bytes: keys.private_bytes().to_vec(),
+        };
+        self.account.recovery_inner(&self.started)?.keys = Some(keys);
+        self.account.keys_ready();
+        Ok(handoff)
+    }
+}
+
+#[uniffi::export]
+impl KeyPairUnlock {
+    /// Later device (or after a sign-in): fetches the key pair and opens it
+    /// with the Halo passphrase. Slow. Returns the private bytes for the Keychain.
+    pub fn unlock_key_pair(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
+        let passphrase = Zeroizing::new(passphrase);
+        let (pair, public) = self.account.shared.fetch_key_pair()?;
+        let keys = UserKeyPair::unwrap_with_passphrase(
+            pair.wrapped_by_passphrase.as_bytes(),
+            &passphrase,
+            &public,
+        )
+        .map_err(HaloError::from_vault)?;
+        self.install(keys)
+    }
+
+    /// "Use Recovery Key instead". Slow.
+    pub fn unlock_key_pair_with_recovery(&self, code: String) -> Result<KeyHandoff, HaloError> {
+        let code = Zeroizing::new(code);
+        let recovery = RecoveryKey::parse(&code).map_err(HaloError::from_vault)?;
+        drop(code);
+        let (pair, public) = self.account.shared.fetch_key_pair()?;
+        let keys = UserKeyPair::unwrap_with_recovery(
+            pair.wrapped_by_recovery.as_bytes(),
+            &recovery,
+            &public,
+        )
+        .map_err(HaloError::from_vault)?;
+        self.install(keys)
+    }
+}
+
 struct Inner {
     record: AccountRecord,
     session: Option<Arc<Session>>,
@@ -1720,37 +1770,23 @@ impl ServerAccount {
         })
     }
 
-    /// Later device (or after a sign-in): fetches the key pair and opens it
-    /// with the Halo passphrase. Slow. Returns the private bytes for the Keychain.
-    pub fn unlock_key_pair(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
-        let passphrase = Zeroizing::new(passphrase);
-        let (pair, public) = self.shared.fetch_key_pair()?;
-        let keys = UserKeyPair::unwrap_with_passphrase(
-            pair.wrapped_by_passphrase.as_bytes(),
-            &passphrase,
-            &public,
-        )
-        .map_err(HaloError::from_vault)?;
-        let handoff = self.shared.set_keys(keys);
-        self.keys_ready();
-        Ok(handoff)
+    /// Capture the session before dispatching slow work off the UI thread.
+    pub fn begin_key_pair_unlock(&self) -> Result<Arc<KeyPairUnlock>, HaloError> {
+        Ok(Arc::new(KeyPairUnlock {
+            account: self.handle(),
+            started: self.recovery_session()?,
+        }))
     }
 
-    /// "Use Recovery Key instead". Slow.
+    /// Opens the key pair with the Halo passphrase.
+    pub fn unlock_key_pair(&self, passphrase: String) -> Result<KeyHandoff, HaloError> {
+        self.begin_key_pair_unlock()?.unlock_key_pair(passphrase)
+    }
+
+    /// Opens the key pair with the Recovery Key.
     pub fn unlock_key_pair_with_recovery(&self, code: String) -> Result<KeyHandoff, HaloError> {
-        let code = Zeroizing::new(code);
-        let recovery = RecoveryKey::parse(&code).map_err(HaloError::from_vault)?;
-        drop(code);
-        let (pair, public) = self.shared.fetch_key_pair()?;
-        let keys = UserKeyPair::unwrap_with_recovery(
-            pair.wrapped_by_recovery.as_bytes(),
-            &recovery,
-            &public,
-        )
-        .map_err(HaloError::from_vault)?;
-        let handoff = self.shared.set_keys(keys);
-        self.keys_ready();
-        Ok(handoff)
+        self.begin_key_pair_unlock()?
+            .unlock_key_pair_with_recovery(code)
     }
 
     /// Re-wraps the private keys under a new Halo passphrase (the old one
@@ -3035,7 +3071,9 @@ mod tests {
         let core = mac.registry.core(entry.id.clone()).unwrap();
         core.lock();
 
+        let stale = a.begin_key_pair_unlock().unwrap();
         a.lock_key_pair();
+        assert_eq!(kind(stale.unlock_key_pair("pw".into())), ErrorKind::Locked);
         assert!(!a.info().key_pair_unlocked);
         assert_eq!(kind(a.unlock_vault(entry.id.clone())), ErrorKind::Locked);
         assert_eq!(kind(a.create_vault("Other".into())), ErrorKind::Locked);
@@ -3050,6 +3088,10 @@ mod tests {
         assert_eq!(core.state(), VaultState::Unlocked);
         a.lock_key_pair();
         a.unlock_key_pair("pw".into()).unwrap();
+        assert_eq!(
+            kind(stale.unlock_key_pair_with_recovery(setup.recovery_code)),
+            ErrorKind::Locked
+        );
         assert!(a.info().key_pair_unlocked);
     }
 
